@@ -217,20 +217,17 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       if (!engineAttached) v.src = streamUrl;
       ${buildPlayerAudioNormalizerScript("v")}
 
-      // Se foi passado timestamp inicial (ex: retomada após pausa longa ou Continuar Assistindo),
-      // posiciona no segundo salvo assim que os metadados do vídeo estiverem prontos
-      if (initialSeek > 0) {
-        var appliedInitial = false;
-        var applySeek = function() {
-          if (!appliedInitial && v && v.readyState >= 1) {
-            appliedInitial = true;
-            try { v.currentTime = initialSeek; } catch(e) {}
-          }
-        };
-        v.addEventListener("loadedmetadata", applySeek);
-        v.addEventListener("canplay", applySeek);
-        v.addEventListener("play", applySeek);
-      }
+      // Posiciona no segundo salvo (URL ?t= ou SEEK recebido antes do readyState >= 1)
+      var appliedInitial = false;
+      var applySeek = function() {
+        if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
+          appliedInitial = true;
+          try { v.currentTime = initialSeek; } catch(e) {}
+        }
+      };
+      v.addEventListener("loadedmetadata", applySeek);
+      v.addEventListener("canplay", applySeek);
+      v.addEventListener("play", applySeek);
 
       function sendStatus() {
         if (!v) return;
@@ -289,36 +286,50 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 
       // Receptor de comandos da NetflixPlayerSkin
       window.addEventListener("message", function(event) {
-        if (!event.data) return;
+        if (event.source !== window.parent || !event.data) return;
         var d = event.data;
-        if (d.type === "PAUSE" && v) { userPaused = true; recovery.setPaused(true); v.pause(); }
-        if (d.type === "PLAY" && v) { userPaused = false; recovery.setPaused(false); v.play().catch(function(err){ if(err && err.name === "NotAllowedError") { v.muted = true; try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} v.play().catch(function(){}); } }); }
+        if (d.type === "PAUSE" && v) { userPaused = true; recovery.setPaused(true); v.pause(); sendStatus(); }
+        if (d.type === "PLAY" && v) { userPaused = false; recovery.setPaused(false); v.play().then(sendStatus).catch(function(err){ if(err && err.name === "NotAllowedError") { v.muted = true; try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} v.play().then(sendStatus).catch(function(){}); } }); }
+        if (d.type === "TOGGLE_PLAY" && v) {
+          if (v.paused) {
+            userPaused = false; recovery.setPaused(false);
+            v.play().then(sendStatus).catch(function(err){ if(err && err.name === "NotAllowedError") { v.muted = true; try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} v.play().then(sendStatus).catch(function(){}); } });
+          } else {
+            userPaused = true; recovery.setPaused(true); v.pause(); sendStatus();
+          }
+        }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
           recovery.seek(d.targetTime);
           if (v.readyState >= 1) {
             v.currentTime = d.targetTime;
+            sendStatus();
           } else {
             initialSeek = d.targetTime;
+            appliedInitial = false;
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
           recovery.seek(d.time);
           if (v.readyState >= 1) {
             v.currentTime = d.time;
+            sendStatus();
           } else {
             initialSeek = d.time;
+            appliedInitial = false;
           }
         }
-        if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") v.currentTime = v.currentTime + d.seconds;
+        if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") { v.currentTime = Math.max(0, v.currentTime + d.seconds); sendStatus(); }
         if (d.type === "SKIP_INTRO" && v) {
           var secIntro = typeof d.seconds === "number" ? d.seconds : 35;
           v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+          sendStatus();
         }
-        if (d.type === "MUTE" && v) v.muted = true;
-        if (d.type === "UNMUTE" && v) v.muted = false;
-        if (d.type === "SET_MUTED" && v) v.muted = !!d.muted;
-        if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") v.volume = d.volume;
-        if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") v.playbackRate = d.rate;
+        if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
+        if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
+        if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
+        if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (d.volume > 0) v.muted = false; sendStatus(); }
+        if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
+        if (d.type === "REQUEST_STATUS") { sendStatus(); }
       });
 
       // Quando não usa MSE (src direto), inicia imediatamente; com MSE, loadeddata/canplay inicia ao chegar o 1º GOP.

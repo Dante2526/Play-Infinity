@@ -412,7 +412,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (p !== undefined) {
           p.catch(function() {
             v.muted = true;
-            v.play().catch(function() {});
+            v.play().then(function() {
+              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+              sendStatus();
+            }).catch(function() {});
           });
         }
       }
@@ -455,6 +458,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (hls) return;
         hls = new window.Hls({
           enableWorker: true,
+          startPosition: initialSeek > 0 ? initialSeek : -1,
           lowLatencyMode: false,
           capLevelToPlayerSize: false,
           abrEwmaDefaultEstimate: 4000000,
@@ -482,6 +486,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && v.readyState < 2 && /manifest|fragLoadError|levelLoadError|levelParsingError|audioTrackLoadError/i.test(details)) {
             if (!triedNative) {
               triedNative = true;
+              var savedPos = v.currentTime || initialSeek || 0;
+              if (savedPos > 0) { initialSeek = savedPos; appliedInitial = false; }
               try { hls.destroy(); } catch(e) {} hls = null;
               streamUrl = swapPrefer(streamUrl, "mp4");
               v.src = streamUrl;
@@ -507,18 +513,16 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         });
       }
 
-      if (initialSeek > 0) {
-        var appliedInitial = false;
-        var applySeek = function() {
-          if (!appliedInitial && v && v.readyState >= 1) {
-            appliedInitial = true;
-            try { v.currentTime = initialSeek; } catch(e) {}
-          }
-        };
-        v.addEventListener("loadedmetadata", applySeek);
-        v.addEventListener("canplay", applySeek);
-        v.addEventListener("play", applySeek);
-      }
+      var appliedInitial = false;
+      var applySeek = function() {
+        if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
+          appliedInitial = true;
+          try { v.currentTime = initialSeek; } catch(e) {}
+        }
+      };
+      v.addEventListener("loadedmetadata", applySeek);
+      v.addEventListener("canplay", applySeek);
+      v.addEventListener("play", applySeek);
 
       function sendStatus() {
         if (!v || fatalReported) return;
@@ -590,50 +594,80 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       }
 
       window.addEventListener("message", function(event) {
-        if (!event.data) return;
+        if (event.source !== window.parent || !event.data) return;
         var d = event.data;
-        if (d.type === "PAUSE" && v) { v.pause(); }
+        if (d.type === "PAUSE" && v) { v.pause(); sendStatus(); }
         if (d.type === "PLAY" && v) {
-          v.play().catch(function(err) {
+          v.play().then(sendStatus).catch(function(err) {
             if (err && err.name === "NotAllowedError") {
               v.muted = true;
-              v.play().catch(function() {});
+              v.play().then(function() {
+                try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+                sendStatus();
+              }).catch(function() {});
             }
           });
+        }
+        if (d.type === "TOGGLE_PLAY" && v) {
+          if (v.paused) {
+            v.play().then(sendStatus).catch(function(err) {
+              if (err && err.name === "NotAllowedError") {
+                v.muted = true;
+                v.play().then(function() {
+                  try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+                  sendStatus();
+                }).catch(function() {});
+              }
+            });
+          } else {
+            v.pause();
+            sendStatus();
+          }
         }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
           if (v.readyState >= 1) {
             v.currentTime = d.targetTime;
+            sendStatus();
           } else {
             initialSeek = d.targetTime;
+            appliedInitial = false;
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
           if (v.readyState >= 1) {
             v.currentTime = d.time;
+            sendStatus();
           } else {
             initialSeek = d.time;
+            appliedInitial = false;
           }
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
-          v.currentTime = v.currentTime + d.seconds;
+          v.currentTime = Math.max(0, v.currentTime + d.seconds);
+          sendStatus();
         }
         if (d.type === "SKIP_INTRO" && v) {
           var secIntro = typeof d.seconds === "number" ? d.seconds : 45;
           v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+          sendStatus();
         }
-        if (d.type === "MUTE" && v) { v.muted = true; }
-        if (d.type === "UNMUTE" && v) { v.muted = false; }
+        if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
+        if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
         if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
           v.volume = Math.max(0, Math.min(1, d.volume));
           if (d.volume > 0) v.muted = false;
+          sendStatus();
         }
         if (d.type === "SET_MUTED" && v) {
           v.muted = !!d.muted;
+          sendStatus();
         }
         if (d.type === "SET_PLAYBACK_RATE" && v) {
           var rate = typeof d.rate === "number" ? d.rate : d.playbackRate;
-          if (typeof rate === "number") v.playbackRate = rate;
+          if (typeof rate === "number") { v.playbackRate = rate; sendStatus(); }
+        }
+        if (d.type === "REQUEST_STATUS") {
+          sendStatus();
         }
       });
     })();

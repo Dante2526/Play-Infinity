@@ -429,9 +429,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Evita que scripts/anúncios de terceiros dentro do embed falsifiquem status.
   const isTrustedMessageOrigin = useCallback(
     (origin: string, source?: MessageEventSource | null) => {
+      const currentFrameWindow = iframeRef.current?.contentWindow;
       // Se a mensagem veio comprovadamente da janela do nosso próprio iframe, é 100% confiável
-      if (source && iframeRef.current && source === iframeRef.current.contentWindow) {
+      if (source && currentFrameWindow && source === currentFrameWindow) {
         return true;
+      }
+      // Ponte local offline (sem iframe montado): aceita apenas eventos emitidos pela própria window
+      if (!currentFrameWindow && source === window && origin === window.location.origin) {
+        return true;
+      }
+      // Bloqueia mensagens residuais de iframes same-origin já desmontados (ex: episódio/servidor anterior)
+      if (origin === window.location.origin) {
+        return false;
       }
 
       if (!origin) return false;
@@ -441,21 +450,24 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         "https://watchplay.shop",
         "https://playerflix.ink",
         "https://myembed.biz",
-        window.location.origin,
       ]);
 
-      if (TRUSTED_ORIGINS.has(origin)) return true;
+      if (TRUSTED_ORIGINS.has(origin)) {
+        return !source || !currentFrameWindow || source === currentFrameWindow;
+      }
 
       try {
         const iframeSrc = iframeRef.current?.src;
-        if (iframeSrc && new URL(iframeSrc, window.location.href).origin === origin) return true;
+        if (iframeSrc && new URL(iframeSrc, window.location.href).origin === origin) {
+          return !source || !currentFrameWindow || source === currentFrameWindow;
+        }
       } catch {
         // ignora URL inválida
       }
       // Se a origem for "null" por causa de sandbox, mas a janela é o nosso iframe
-      if (origin === "null" && source && iframeRef.current) {
+      if (origin === "null" && source && currentFrameWindow) {
         try {
-          if (source === iframeRef.current.contentWindow) return true;
+          if (source === currentFrameWindow) return true;
         } catch(e){console.warn("Silenced error:", e);}
       }
       return false;
@@ -480,6 +492,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
   }, [episode, season, mediaId]);
+
+  // Ao alternar de servidor no mesmo conteúdo, limpa flags transitórias sem zerar a posição da timeline
+  useEffect(() => {
+    setAutoplayMutedBanner(false);
+    setIsSyncStale(false);
+    setIsSeekingTransition(false);
+    lastSeekTimeRef.current = 0;
+    firstSyncAtRef.current = 0;
+    lastRealStatusAtRef.current = Date.now();
+  }, [activeServerKey]);
 
   useEffect(() => {
     const currentlyPlaying = isEffectiveExternal ? true : !playerStatus.paused;
@@ -707,9 +729,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             iframeRef.current.contentWindow.postMessage({ type: "togglePlay" }, "*");
             iframeRef.current.contentWindow.postMessage({ action: "togglePlay" }, "*");
           } else if (
-            command.type === "SEEK_ABSOLUTE" ||
+            isEffectiveExternal &&
+            (command.type === "SEEK_ABSOLUTE" ||
             command.type === "SEEK" ||
-            command.type === "SEEK_RELATIVE"
+            command.type === "SEEK_RELATIVE")
           ) {
             const t =
               typeof command.time === "number"
@@ -725,9 +748,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               iframeRef.current.contentWindow.postMessage({ type: "seek", time: t }, "*");
               iframeRef.current.contentWindow.postMessage({ action: "seek", time: t }, "*");
             }
-          } else if (command.type === "SET_VOLUME") {
+          } else if (isEffectiveExternal && command.type === "SET_VOLUME") {
             iframeRef.current.contentWindow.postMessage({ type: "setVolume", volume: command.volume }, "*");
-          } else if (command.type === "SET_MUTED") {
+          } else if (isEffectiveExternal && command.type === "SET_MUTED") {
             iframeRef.current.contentWindow.postMessage({ type: "setMuted", muted: command.muted }, "*");
           }
         } catch (e) {
@@ -823,6 +846,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
   }, [sendCommand]);
 
+  const handleSkipIntroAction = useCallback(() => {
+    const sec = skipDurationSeconds || 35;
+    setPlayerStatus((prev) => {
+      const maxDur = prev.duration > 0 ? prev.duration : 99999;
+      const target = Math.max(0, Math.min(prev.currentTime + sec, maxDur - 5));
+      lastSeekTargetRef.current = target;
+      lastSeekTimeRef.current = Date.now();
+      return { ...prev, currentTime: target };
+    });
+    onSkipIntro();
+  }, [onSkipIntro, skipDurationSeconds]);
+
   const handleVoiceCommand = useCallback((action: PlayerVoiceAction, _label: string) => {
     switch (action) {
       case 'PLAY': {
@@ -850,7 +885,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         }
         return;
       case 'SKIP_INTRO':
-        onSkipIntro();
+        handleSkipIntroAction();
         break;
       case 'VOLUME_UP':
         setPlayerStatus(prev => {
@@ -907,7 +942,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, onSkipIntro, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake]);
 
   const handleWakeWord = useCallback(() => {
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)
@@ -1789,7 +1824,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           if (isSeries) {
             e.preventDefault();
             setHasSkippedThisEpisode(true);
-            onSkipIntro();
+            handleSkipIntroAction();
           }
           break;
         case "n":
@@ -1818,7 +1853,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     needsNativeFullscreenPrompt,
     onRequestNativeFullscreen,
     isSeries,
-    onSkipIntro,
+    handleSkipIntroAction,
     onEpisodeChange,
     episode,
   ]);
@@ -2685,7 +2720,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                onSkipIntro();
+                handleSkipIntroAction();
               }}
               className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
               title={`Pular Abertura (+${skipDurationSeconds || 35}s) - Tecla S`}

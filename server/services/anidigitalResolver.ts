@@ -28,6 +28,7 @@
  */
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 
 export const ANIDIGITAL_BASE = "https://animesdigital.org";
@@ -616,6 +617,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
 <script>
 (function() {
   var v = document.getElementById("video");
+  ${buildPlayerAudioNormalizerScript("v")}
   var streamUrl = ${JSON.stringify(streamUrl)};
   var initialSeek = ${Number(initialTime) || 0};
   var audioMode = ${JSON.stringify(audio)};
@@ -704,41 +706,66 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   });
 
   window.addEventListener("message", function(event) {
-    if (!event.data) return;
+    if (event.source !== window.parent || !event.data) return;
     var d = event.data;
-    if (d.type === "PAUSE" && v) { v.pause(); }
+    if (d.type === "PAUSE" && v) { v.pause(); sendStatus(); }
     if (d.type === "PLAY" && v) {
-      v.play().catch(function(err) {
+      v.play().then(sendStatus).catch(function(err) {
         if (err && err.name === "NotAllowedError") {
           v.muted = true;
-          v.play().catch(function() {});
+          v.play().then(function() {
+            try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+            sendStatus();
+          }).catch(function() {});
         }
       });
     }
+    if (d.type === "TOGGLE_PLAY" && v) {
+      if (v.paused) {
+        v.play().then(sendStatus).catch(function(err) {
+          if (err && err.name === "NotAllowedError") {
+            v.muted = true;
+            v.play().then(function() {
+              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+              sendStatus();
+            }).catch(function() {});
+          }
+        });
+      } else {
+        v.pause();
+        sendStatus();
+      }
+    }
     if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
-      if (v.readyState >= 1) v.currentTime = d.targetTime; else initialSeek = d.targetTime;
+      if (v.readyState >= 1) { v.currentTime = d.targetTime; sendStatus(); }
+      else { initialSeek = d.targetTime; appliedInitial = false; }
     }
     if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
-      if (v.readyState >= 1) v.currentTime = d.time; else initialSeek = d.time;
+      if (v.readyState >= 1) { v.currentTime = d.time; sendStatus(); }
+      else { initialSeek = d.time; appliedInitial = false; }
     }
     if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
       v.currentTime = Math.max(0, v.currentTime + d.seconds);
+      sendStatus();
     }
     if (d.type === "SKIP_INTRO" && v) {
       var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
       v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+      sendStatus();
     }
-    if (d.type === "MUTE" && v) { v.muted = true; }
-    if (d.type === "UNMUTE" && v) { v.muted = false; }
+    if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
+    if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
     if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
       v.volume = Math.max(0, Math.min(1, d.volume));
       if (d.volume > 0) v.muted = false;
+      sendStatus();
     }
-    if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; }
+    if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
     if (d.type === "SET_PLAYBACK_RATE" && v) {
       var rate = typeof d.rate === "number" ? d.rate : d.playbackRate;
-      if (typeof rate === "number") v.playbackRate = rate;
+      if (typeof rate === "number") { v.playbackRate = rate; sendStatus(); }
     }
+    if (d.type === "REQUEST_STATUS") { sendStatus(); }
   });
 
   // Inicializacao: hls.js (MSE) — o manifesto vem do nosso dominio com
@@ -746,6 +773,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   if (window.Hls && window.Hls.isSupported()) {
     hls = new window.Hls({
       enableWorker: true,
+      startPosition: initialSeek > 0 ? initialSeek : -1,
       manifestLoadingTimeOut: 10000,
       levelLoadingTimeOut: 10000,
       fragLoadingTimeOut: 20000

@@ -111,10 +111,14 @@ router.get('/api/playback-health' , async (req, res) => {
       return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/saimo-proxy-iframe?${saimoParams}` } : {}) };
     }
     if (key === 'srv_anidigital') {
-      // AnimesDigital: anime FHD via busca textual (sem catálogo tmdb_id).
-      // O lookup resolve nome→episódio→m3u8 (com cache) e devolve o
+      // AnimesDigital: anime FHD via SQLite-first (tmdb_id) com fallback de busca textual.
+      // O lookup resolve tmdb_id/nome→episódio→m3u8 (com cache) e devolve o
       // streamUrl assinado; o probe de mídia valida o manifesto de fato.
-      const anidigitalParams = new URLSearchParams({ name, type, audio: 'dub' });
+      const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
+      const anidigitalParams = new URLSearchParams({ name: cleanName || name, type, audio: 'dub' });
+      if (/^[1-9]\d{0,9}$/.test(id)) {
+        anidigitalParams.set('tmdb_id', id);
+      }
       if (type === 'tv') {
         anidigitalParams.set('s', String(season));
         anidigitalParams.set('e', String(episode));

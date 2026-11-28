@@ -1782,7 +1782,8 @@ export function VideoPlayerModal({
     startupControllerRef.current?.abort();const controller=new AbortController();startupControllerRef.current=controller;
     const id=String(effectiveMovieId||tmdbId||resolvedId),type=isSeries?'tv':'movie';
     const identity=`${type}:${id}:${type==='tv'?`${targetSeason}:${targetEpisode}`:''}`;
-    const result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:title,nixId:nixplaySeriesId?String(nixplaySeriesId):undefined,refresh},controller.signal,health=>{
+    const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
+    const result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,nixId:nixplaySeriesId?String(nixplaySeriesId):undefined,refresh},controller.signal,health=>{
       if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return;
       healthRef.current={identity,servers:health};setServerHealth({identity,servers:health});
       const plan=startupPlanRef.current;
@@ -2362,10 +2363,18 @@ export function VideoPlayerModal({
           const target = lastKnownTimeRef.current;
           if (target > 2 && !hasSeekedInitialTimeRef.current) {
             hasSeekedInitialTimeRef.current = true;
-            iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
-            iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+            if (isOfflineMediaRef.current) {
+              window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+            } else {
+              iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
+              iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+            }
           }
-          iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
+          if (isOfflineMediaRef.current) {
+            window.postMessage({ type: "PLAY" }, "*");
+          } else {
+            iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
+          }
         }
 
         if (!playbackConfirmedRef.current) {
@@ -2401,9 +2410,13 @@ export function VideoPlayerModal({
             if (lastKnownTimeRef.current && lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
               hasSeekedInitialTimeRef.current = true;
               try {
-                iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: lastKnownTimeRef.current }, "*");
-                iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
-                iframeRef.current?.contentWindow?.postMessage({ type: "seek", time: lastKnownTimeRef.current }, "*");
+                if (isOfflineMediaRef.current) {
+                  window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
+                } else {
+                  iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: lastKnownTimeRef.current }, "*");
+                  iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
+                  iframeRef.current?.contentWindow?.postMessage({ type: "seek", time: lastKnownTimeRef.current }, "*");
+                }
               } catch (err) { console.warn("Silenced error:", err); }
             }
           }
@@ -2533,7 +2546,7 @@ export function VideoPlayerModal({
 
     const dispatchLocal = (data: Record<string, any>) => {
       try {
-        window.dispatchEvent(new MessageEvent("message", { data, origin: window.location.origin }));
+        window.dispatchEvent(new MessageEvent("message", { data, origin: window.location.origin, source: window }));
       } catch (e) {
         console.warn("[VideoPlayerModal] Falha no dispatch da ponte local:", e);
       }
@@ -2685,11 +2698,12 @@ export function VideoPlayerModal({
     if (iframeRef.current?.contentWindow) {
       try {
         iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
-        iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: sec }, "*");
+        if (isExternalPlayer) {
+          iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: sec }, "*");
+        }
       } catch (e) { console.warn("Silenced error:", e); }
     }
     window.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
-    window.postMessage({ type: "SEEK_RELATIVE", seconds: sec }, "*");
 
     setLastSkippedSeconds(sec);
     setSkipNotice(`Abertura pulada (+${sec}s)`);
@@ -2705,11 +2719,12 @@ export function VideoPlayerModal({
     if (iframeRef.current?.contentWindow) {
       try {
         iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
-        iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: secToRewind }, "*");
+        if (isExternalPlayer) {
+          iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: secToRewind }, "*");
+        }
       } catch (e) { console.warn("Silenced error:", e); }
     }
     window.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
-    window.postMessage({ type: "SEEK_RELATIVE", seconds: secToRewind }, "*");
     setLastSkippedSeconds(null);
     setSkipNotice(`Retornado (${Math.abs(secToRewind)}s)`);
     setTimeout(() => {
@@ -3599,8 +3614,26 @@ export function VideoPlayerModal({
                     setError("Não foi possível reproduzir o arquivo baixado. Pode estar corrompido.");
                     setIsLoading(false);
                   }}
-                  onLoadedMetadata={() => {
+                  onLoadedMetadata={(e) => {
                     setPlayerSkinReady(true);
+                    const vid = e.currentTarget;
+                    if (vid && vid.paused) {
+                      const p = vid.play();
+                      if (p && typeof p.catch === "function") {
+                        p.catch(() => {
+                          vid.muted = true;
+                          vid.play().then(() => {
+                            try {
+                              window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
+                            } catch {}
+                          }).catch(() => {
+                            setIsLoading(false);
+                            setIframeVisible(true);
+                            playbackConfirmedRef.current = true;
+                          });
+                        });
+                      }
+                    }
                   }}
                 />
               ) : (

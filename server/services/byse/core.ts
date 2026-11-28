@@ -1142,7 +1142,8 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") v.volume = d.volume;
 
-      if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") v.playbackRate = d.rate;
+      if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
+      if (d.type === "REQUEST_STATUS") sendStatus();
 
     });
 
