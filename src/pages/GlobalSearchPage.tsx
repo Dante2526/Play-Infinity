@@ -125,6 +125,88 @@ const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, bac
 
 import { OnPlayHandler } from "../types";
 
+const SearchResultCard = React.memo(function SearchResultCard({
+  item,
+  onItemClick,
+  onPlay
+}: {
+  item: CatalogItem;
+  onItemClick: (id: number, item?: CatalogItem) => void;
+  onPlay?: OnPlayHandler;
+}) {
+  return (
+    <div 
+      tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
+      className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
+    >
+      <img 
+        src={item.posterUrl || item.imageUrl} 
+        alt={item.title} 
+        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
+        loading="lazy" 
+        decoding="async"
+        onError={(e) => handlePosterError(e, item.backdropUrl)}
+      />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
+      
+      {/* Badge Tipo e Nota */}
+      <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
+        <div className="flex items-center gap-1">
+          <span className="px-2 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white border border-white/10 uppercase">
+            {item.type === 'series' ? 'Série' : 'Filme'}
+          </span>
+          {checkIsCam(item.title, item.quality) && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black font-black text-[9px] tracking-wider uppercase shadow">
+              CAM
+            </span>
+          )}
+        </div>
+        <span className="px-2 py-0.5 rounded bg-orange-600/90 text-[10px] font-bold text-white shadow">
+          {item.rating}
+        </span>
+      </div>
+
+      {/* Play Overlay no Hover */}
+      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+        <div 
+          tabIndex={0} role="button" onClick={(e) => {
+            e.stopPropagation();
+            onPlay?.(
+              item.title, 
+              item.playerUrl, 
+              item.type, 
+              item.tmdbId || item.id, 
+              item.imdbId, 
+              1, 
+              1, 
+              item.quality, 
+              checkIsCam(item.title, item.quality),
+              undefined,
+              false,
+              item.imageUrl,
+              item.backdropUrl,
+              item.posterUrl
+            );
+          }}
+          className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center transform scale-90 group-hover:scale-100 transition-transform shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white hover:scale-110"
+          title="Assistir agora"
+        >
+          <Play className="w-5 h-5 fill-current ml-0.5" />
+        </div>
+      </div>
+
+      <div className="absolute bottom-3 inset-x-0 px-3">
+        <span className="block font-bold text-xs md:text-sm text-white drop-shadow-md truncate">
+          {item.title}
+        </span>
+        <span className="block text-[11px] text-neutral-400 mt-0.5">
+          {item.year} • {item.genres?.[0] || (item.type === 'series' ? 'Série' : 'Filme')}
+        </span>
+      </div>
+    </div>
+  );
+});
+
 export function GlobalSearchPage({ 
   onItemClick, 
   onPlay 
@@ -134,6 +216,8 @@ export function GlobalSearchPage({
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv'>('all');
+  const deferredQuery = React.useDeferredValue(searchQuery);
+  const deferredFilter = React.useDeferredValue(activeFilter);
   const [tmdbResults, setTmdbResults] = useState<CatalogItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
 
@@ -175,14 +259,14 @@ export function GlobalSearchPage({
     return () => { controller.abort(); clearTimeout(timeoutId); };
   }, [searchQuery, allCatalogs]);
 
-  // Filtrar resultados por tipo (Todos, Filmes, Séries)
+  // Filtrar resultados por tipo (Todos, Filmes, Séries) usando valor diferido para manter input a 60fps
   // Availability was confirmed by searchCatalog, including sources added after the snapshot.
   const displayedResults = React.useMemo(() => {
     let list = tmdbResults;
-    if (activeFilter === 'movie') return list.filter(i => i.type === 'movie');
-    if (activeFilter === 'tv') return list.filter(i => i.type === 'series');
+    if (deferredFilter === 'movie') return list.filter(i => i.type === 'movie');
+    if (deferredFilter === 'tv') return list.filter(i => i.type === 'series');
     return list;
-  }, [tmdbResults, activeFilter]);
+  }, [tmdbResults, deferredFilter]);
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 px-4 md:px-12 bg-[#0a0a0a]">
@@ -363,6 +447,7 @@ export function GlobalSearchPage({
                         alt={item.title} 
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
                         loading="lazy" 
+                        decoding="async"
                         onError={(e) => handlePosterError(e, item.backdropUrl)}
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
@@ -423,81 +508,18 @@ export function GlobalSearchPage({
             <div>
               <div className="flex items-center justify-between mb-6">
                 <h2 className="text-xl font-bold text-white border-l-4 border-orange-500 pl-3">
-                  Resultados para "{searchQuery}" ({displayedResults.length})
+                  Resultados para "{deferredQuery}" ({displayedResults.length})
                 </h2>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
                 {displayedResults.map((item, idx) => (
-                  <div 
-                    key={`search-${item.type || 'media'}-${item.id}-${idx}`} 
-                    tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
-                    className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
-                  >
-                    <img 
-                      src={item.posterUrl || item.imageUrl} 
-                      alt={item.title} 
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
-                      loading="lazy" 
-                      onError={(e) => handlePosterError(e, item.backdropUrl)}
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
-                    
-                    {/* Badge Tipo e Nota */}
-                    <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
-                      <div className="flex items-center gap-1">
-                        <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-md text-[10px] font-bold text-white border border-white/10 uppercase">
-                          {item.type === 'series' ? 'Série' : 'Filme'}
-                        </span>
-                        {checkIsCam(item.title, item.quality) && (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black font-black text-[9px] tracking-wider uppercase shadow">
-                            CAM
-                          </span>
-                        )}
-                      </div>
-                      <span className="px-2 py-0.5 rounded bg-orange-600/80 backdrop-blur-md text-[10px] font-bold text-white shadow">
-                        {item.rating}
-                      </span>
-                    </div>
-
-                    {/* Play Overlay no Hover */}
-                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                      <div 
-                        tabIndex={0} role="button" onClick={(e) => {
-                          e.stopPropagation();
-                          onPlay?.(
-                            item.title, 
-                            item.playerUrl, 
-                            item.type, 
-                            item.tmdbId || item.id, 
-                            item.imdbId, 
-                            1, 
-                            1, 
-                            item.quality, 
-                            checkIsCam(item.title, item.quality),
-                            undefined,
-                            false,
-                            item.imageUrl,
-                            item.backdropUrl,
-                            item.posterUrl
-                          );
-                        }}
-                        className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white hover:scale-110"
-                        title="Assistir agora"
-                      >
-                        <Play className="w-5 h-5 fill-current ml-0.5" />
-                      </div>
-                    </div>
-
-                    <div className="absolute bottom-3 inset-x-0 px-3">
-                      <span className="block font-bold text-xs md:text-sm text-white drop-shadow-md truncate">
-                        {item.title}
-                      </span>
-                      <span className="block text-[11px] text-neutral-400 mt-0.5">
-                        {item.year} • {item.genres?.[0] || (item.type === 'series' ? 'Série' : 'Filme')}
-                      </span>
-                    </div>
-                  </div>
+                  <SearchResultCard
+                    key={`search-${item.type || 'media'}-${item.id}-${idx}`}
+                    item={item}
+                    onItemClick={onItemClick}
+                    onPlay={onPlay}
+                  />
                 ))}
               </div>
             </div>

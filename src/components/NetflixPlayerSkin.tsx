@@ -1410,7 +1410,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       }
 
       const clampedRatio = Math.max(0, Math.min(1, ratio));
-      const val = 0.2 + clampedRatio * 1.0;
+      const val = Math.round((0.2 + clampedRatio * 1.0) * 100) / 100;
+      if (lastBrightnessValRef.current === val) return;
+      lastBrightnessValRef.current = val;
       setBrightness(val);
       if (onBrightnessChange) {
         onBrightnessChange(val);
@@ -1418,6 +1420,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     },
     [onBrightnessChange]
   );
+
+  const lastBrightnessValRef = useRef<number | null>(null);
+  const brightnessRafRef = useRef<number | null>(null);
+  const pendingBrightnessPtRef = useRef<{ x: number; y: number } | null>(null);
+
+  const scheduleBrightnessUpdate = useCallback((clientX: number, clientY: number) => {
+    pendingBrightnessPtRef.current = { x: clientX, y: clientY };
+    if (brightnessRafRef.current !== null) return;
+    brightnessRafRef.current = requestAnimationFrame(() => {
+      brightnessRafRef.current = null;
+      const pt = pendingBrightnessPtRef.current;
+      if (pt) updateBrightnessFromPoint(pt.x, pt.y);
+    });
+  }, [updateBrightnessFromPoint]);
 
   const handleBrightnessMouseDown = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1436,13 +1452,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       if (isDraggingBrightness) {
-        updateBrightnessFromPoint(e.clientX, e.clientY);
+        scheduleBrightnessUpdate(e.clientX, e.clientY);
       }
     };
     const handleTouchMove = (e: TouchEvent) => {
       if (isDraggingBrightness && e.touches[0]) {
         if (e.cancelable) e.preventDefault();
-        updateBrightnessFromPoint(e.touches[0].clientX, e.touches[0].clientY);
+        scheduleBrightnessUpdate(e.touches[0].clientX, e.touches[0].clientY);
       }
     };
     const handleEnd = () => {
@@ -1463,10 +1479,21 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       window.removeEventListener("touchmove", handleTouchMove);
       window.removeEventListener("touchend", handleEnd);
       window.removeEventListener("touchcancel", handleEnd);
+      if (brightnessRafRef.current !== null) {
+        cancelAnimationFrame(brightnessRafRef.current);
+        brightnessRafRef.current = null;
+      }
     };
-  }, [isDraggingBrightness, updateBrightnessFromPoint]);
+  }, [isDraggingBrightness, scheduleBrightnessUpdate]);
 
   // Controle de Volume da Netflix (Alto-falante à direita - Exibido apenas em Tela Cheia, simétrico ao Brilho)
+  // Ref de muted + coalescência RAF + quantização de 1% para não recriar listeners nem renderizar a 120Hz no drag
+  const isMutedRef = useRef(playerStatus.muted);
+  isMutedRef.current = playerStatus.muted;
+  const lastVolumeValRef = useRef<number | null>(null);
+  const volumeRafRef = useRef<number | null>(null);
+  const pendingVolumePtRef = useRef<{ x: number; y: number } | null>(null);
+
   const updateVolumeFromPoint = useCallback(
     (clientX: number, clientY: number) => {
       const trackEl = volumeTrackRef.current || volumeBarRef.current;
@@ -1482,9 +1509,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         ratio = (rect.bottom - clientY) / Math.max(1, rect.height);
       }
 
-      const clampedRatio = Math.max(0, Math.min(1, ratio));
+      const clampedRatio = Math.round(Math.max(0, Math.min(1, ratio)) * 100) / 100;
+      if (lastVolumeValRef.current === clampedRatio && !(clampedRatio > 0 && isMutedRef.current)) return;
+      lastVolumeValRef.current = clampedRatio;
+
       sendCommand({ type: "SET_VOLUME", volume: clampedRatio });
-      if (clampedRatio > 0 && playerStatus.muted) {
+      if (clampedRatio > 0 && isMutedRef.current) {
         sendCommand({ type: "SET_MUTED", muted: false });
       }
       setPlayerStatus((p) => ({
@@ -1493,8 +1523,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         muted: clampedRatio === 0 ? true : p.muted && clampedRatio === 0,
       }));
     },
-    [sendCommand, playerStatus.muted]
+    [sendCommand]
   );
+
+  const scheduleVolumeUpdate = useCallback((clientX: number, clientY: number) => {
+    pendingVolumePtRef.current = { x: clientX, y: clientY };
+    if (volumeRafRef.current !== null) return;
+    volumeRafRef.current = requestAnimationFrame(() => {
+      volumeRafRef.current = null;
+      const pt = pendingVolumePtRef.current;
+      if (pt) updateVolumeFromPoint(pt.x, pt.y);
+    });
+  }, [updateVolumeFromPoint]);
 
   const handleVolumeMouseDown = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1513,13 +1553,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       if (isDraggingVolume) {
-        updateVolumeFromPoint(e.clientX, e.clientY);
+        scheduleVolumeUpdate(e.clientX, e.clientY);
       }
     };
     const handleTouchMove = (e: TouchEvent) => {
       if (isDraggingVolume && e.touches[0]) {
         if (e.cancelable) e.preventDefault();
-        updateVolumeFromPoint(e.touches[0].clientX, e.touches[0].clientY);
+        scheduleVolumeUpdate(e.touches[0].clientX, e.touches[0].clientY);
       }
     };
     const handleEnd = () => {
@@ -1540,8 +1580,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       window.removeEventListener("touchmove", handleTouchMove);
       window.removeEventListener("touchend", handleEnd);
       window.removeEventListener("touchcancel", handleEnd);
+      if (volumeRafRef.current !== null) {
+        cancelAnimationFrame(volumeRafRef.current);
+        volumeRafRef.current = null;
+      }
     };
-  }, [isDraggingVolume, updateVolumeFromPoint]);
+  }, [isDraggingVolume, scheduleVolumeUpdate]);
 
   // Controle da Barra de Progresso (Scrubber) com Fidelidade de Toque e Suporte a Rotação
   const getTimeFromEvent = useCallback((clientX: number, clientY: number): number => {

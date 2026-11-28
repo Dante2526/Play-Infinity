@@ -395,14 +395,23 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   }, [filteredChannels.length, searchQuery, selectedCategory]);
 
   useEffect(() => {
+    if (visibleCount >= filteredChannels.length) return;
+    let rafId: number | null = null;
     const handleScroll = () => {
-      if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 1200) {
-        setVisibleCount((prev) => Math.min(prev + 36, filteredChannels.length));
-      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 1200) {
+          setVisibleCount((prev) => (prev >= filteredChannels.length ? prev : Math.min(prev + 36, filteredChannels.length)));
+        }
+      });
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, [filteredChannels.length]);
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [filteredChannels.length, visibleCount]);
 
   // Canal em destaque no Banner (Premiere Clubes ou o primeiro de esportes)
   const heroChannel = useMemo(() => {

@@ -72,11 +72,21 @@ function ContentRowInner({
     }
   };
 
+  const scrollRafRef = React.useRef<number | null>(null);
+
   const updateScrollButtons = React.useCallback(() => {
-    if (!rowRef.current) return;
-    const { scrollLeft, scrollWidth, clientWidth } = rowRef.current;
-    setCanScrollLeft(scrollLeft > 15);
-    setCanScrollRight(scrollLeft < scrollWidth - clientWidth - 15);
+    if (typeof window !== "undefined" && window.innerWidth < 640) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = rowRef.current;
+      if (!el) return;
+      const { scrollLeft, scrollWidth, clientWidth } = el;
+      const nextLeft = scrollLeft > 15;
+      const nextRight = scrollLeft < scrollWidth - clientWidth - 15;
+      setCanScrollLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+      setCanScrollRight((prev) => (prev === nextRight ? prev : nextRight));
+    });
   }, []);
 
   React.useEffect(() => {
@@ -84,10 +94,14 @@ function ContentRowInner({
     const el = rowRef.current;
     if (!el) return;
     el.addEventListener("scroll", updateScrollButtons, { passive: true });
-    window.addEventListener("resize", updateScrollButtons);
+    window.addEventListener("resize", updateScrollButtons, { passive: true });
     return () => {
       el.removeEventListener("scroll", updateScrollButtons);
       window.removeEventListener("resize", updateScrollButtons);
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
     };
   }, [items, updateScrollButtons]);
 
@@ -148,7 +162,7 @@ function ContentRowInner({
   };
 
   return (
-    <section className="relative group/row">
+    <section className="relative group/row cv-auto-row">
       {/* Cabeçalho da Seção com Título e Botões Redondos de Navegação */}
       <div className="flex items-center justify-between mb-4 md:mb-6 pl-2 pr-4">
         {customHeader ? (
@@ -286,6 +300,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
                draggable={false}
                className="w-full h-full object-cover pointer-events-none" 
                loading="lazy" 
+               decoding="async"
                onError={(e) => handlePosterError(e, item.backdropUrl)}
              />
              <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent pointer-events-none"></div>
@@ -298,7 +313,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
         <div className={`relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group-hover:border-orange-500/50 transition-colors 
           ${aspect === 'landscape' ? 'w-[240px] md:w-[300px] h-[135px] md:h-[170px]' : 'w-[160px] md:w-[200px] h-[240px] md:h-[300px]'}`}>
           {item.provider && (
-            <span className="absolute top-2 left-2 z-20 px-2 py-0.5 rounded bg-black/80 backdrop-blur-md text-neutral-200 font-bold text-[9px] tracking-wider uppercase border border-white/10 shadow-md">
+            <span className="absolute top-2 left-2 z-20 px-2 py-0.5 rounded bg-black/85 text-neutral-200 font-bold text-[9px] tracking-wider uppercase border border-white/10 shadow-md">
               {item.provider}
             </span>
           )}
@@ -313,6 +328,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
             draggable={false}
             className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500 pointer-events-none" 
             loading="lazy" 
+            decoding="async"
             onError={(e) => handlePosterError(e, item.backdropUrl)}
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent pointer-events-none"></div>

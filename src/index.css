@@ -249,3 +249,20 @@ html.native-webview *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* ==========================================================================
+   Otimização de Renderização (Offscreen Paint & GPU livre durante o Player)
+   - .cv-auto-row: pula estilo/layout/paint de fileiras fora da viewport.
+   - body.player-overlay-active: pausa animações CSS infinitas (animate-ping /
+     animate-pulse) da página oculta atrás do player em tela cheia.
+   ========================================================================== */
+.cv-auto-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}
+
+body.player-overlay-active .app-bg-scene *,
+body.player-overlay-active .app-bg-scene *::before,
+body.player-overlay-active .app-bg-scene *::after {
+  animation-play-state: paused !important;
+}

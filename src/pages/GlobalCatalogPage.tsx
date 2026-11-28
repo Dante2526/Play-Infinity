@@ -9,6 +9,7 @@ import {
   getGenreNames,
   getGenreIdByName,
   formatImageUrl,
+  formatResponsiveBackdropUrl,
   formatPosterUrl,
   hasTmdbArtwork,
   TMDBItem,
@@ -41,7 +42,10 @@ export function GlobalCatalogPage({
   // Combine curated items from data.ts
   const allCatalogs = React.useMemo(() => getAllCatalogItems(), []);
   const typeFilter = type === 'movies' ? 'movie' : 'series';
-  const initialLocalItems = allCatalogs.filter(item => item.type === typeFilter);
+  const initialLocalItems = React.useMemo(
+    () => allCatalogs.filter(item => item.type === typeFilter),
+    [allCatalogs, typeFilter]
+  );
 
   const [items, setItems] = useState<CatalogItem[]>(initialLocalItems);
   const [loading, setLoading] = useState<boolean>(initialLocalItems.length === 0);
@@ -112,7 +116,7 @@ export function GlobalCatalogPage({
                   title: m.title || m.name || "Sem título",
                   imageUrl: poster,
                   posterUrl: poster,
-                  backdropUrl: formatImageUrl(m.backdrop_path || m.poster_path, 'original'),
+                  backdropUrl: formatResponsiveBackdropUrl(m.backdrop_path || m.poster_path),
                   type: 'movie',
                   genres: getGenreNames(m.genre_ids || []),
                   synopsis: m.overview || "Sinopse não disponível no momento.",
@@ -146,7 +150,7 @@ export function GlobalCatalogPage({
                   title: s.name || s.title || "Sem título",
                   imageUrl: poster,
                   posterUrl: poster,
-                  backdropUrl: formatImageUrl(s.backdrop_path || s.poster_path, 'original'),
+                  backdropUrl: formatResponsiveBackdropUrl(s.backdrop_path || s.poster_path),
                   type: 'series',
                   genres: getGenreNames(s.genre_ids || []),
                   synopsis: s.overview || "Sinopse não disponível no momento.",
@@ -300,6 +304,7 @@ export function GlobalCatalogPage({
                     alt={item.title} 
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 bg-neutral-900" 
                     loading="lazy" 
+                    decoding="async"
                     onError={(e) => handlePosterError(e, item.backdropUrl)}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>

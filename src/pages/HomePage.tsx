@@ -156,18 +156,49 @@ const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, bac
 
 import { OnPlayHandler } from "../types";
 
+const PROVIDER_LOGOS: Record<string, { url: string; filter?: string; customClass?: string }> = {
+  "NETFLIX": { url: "https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg", customClass: "h-5 sm:h-6 md:h-7" },
+  "Disney+": {
+    url: "https://upload.wikimedia.org/wikipedia/commons/3/3e/Disney%2B_logo.svg",
+    filter: "brightness(0) invert(1) opacity(0.9)",
+    customClass: "h-8 sm:h-10 md:h-12"
+  },
+  "Max": {
+    url: "https://upload.wikimedia.org/wikipedia/commons/c/ce/Max_logo.svg",
+    filter: "brightness(0) invert(1) opacity(0.9)",
+    customClass: "h-4 sm:h-4.5 md:h-5"
+  },
+  "Prime Video": {
+    url: "https://upload.wikimedia.org/wikipedia/commons/1/11/Amazon_Prime_Video_logo.svg",
+    filter: "brightness(0) invert(1) opacity(0.9)",
+    customClass: "h-4.5 sm:h-5 md:h-6"
+  },
+  "Apple TV+": {
+    url: "https://upload.wikimedia.org/wikipedia/commons/2/28/Apple_TV_Plus_Logo.svg",
+    filter: "brightness(0) invert(1) opacity(0.9)",
+    customClass: "h-5 sm:h-5.5 md:h-6.5"
+  },
+  "Paramount+": {
+    url: "https://upload.wikimedia.org/wikipedia/commons/a/a5/Paramount_Plus.svg",
+    filter: "brightness(0) invert(1) opacity(0.95)",
+    customClass: "h-5 sm:h-5.5 md:h-6.5"
+  },
+};
+
 export function HomePage({ 
   onProviderSelect, 
   onItemClick, 
   onPlay,
   onNavigateToLiveTv,
-  onNavigateToSagas
+  onNavigateToSagas,
+  isOverlayActive = false
 }: { 
   onProviderSelect: (p: string) => void, 
   onItemClick: (id: number, item?: any) => void,
   onPlay?: OnPlayHandler,
   onNavigateToLiveTv?: () => void,
-  onNavigateToSagas?: () => void
+  onNavigateToSagas?: () => void,
+  isOverlayActive?: boolean
 }) {
   // Persistir último trending carregado no localStorage (TTL 24h).
   // Assim, ao reabrir o site, o carrossel já mostra os últimos destaques
@@ -244,13 +275,15 @@ export function HomePage({
   };
 
   // Rotação suave automática do banner de destaque a cada 8 segundos
+  // Pausa quando o player está aberto por cima ou a aba está oculta (evita re-renders invisíveis)
   useEffect(() => {
-    if (heroItems.length <= 1) return;
+    if (heroItems.length <= 1 || isOverlayActive) return;
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       setHeroIndex(prev => (prev + 1) % heroItems.length);
     }, 8000);
     return () => clearInterval(timer);
-  }, [heroItems.length]);
+  }, [heroItems.length, isOverlayActive]);
 
   // Lançamentos: última lista válida em cache, com fallback inicial estático
   const [movieReleases, setMovieReleases] = useState<any[]>(() => {
@@ -1006,36 +1039,7 @@ export function HomePage({
             className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-wrap md:justify-center gap-2.5 sm:gap-3 md:gap-3.5 w-full items-center"
           >
             {providers.map((p) => {
-              const logos: Record<string, { url: string, filter?: string, customClass?: string }> = {
-                "NETFLIX": { url: "https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg", customClass: "h-5 sm:h-6 md:h-7" },
-                "Disney+": { 
-                  url: "https://upload.wikimedia.org/wikipedia/commons/3/3e/Disney%2B_logo.svg",
-                  filter: "brightness(0) invert(1) opacity(0.9)",
-                  customClass: "h-8 sm:h-10 md:h-12"
-                },
-                "Max": { 
-                  url: "https://upload.wikimedia.org/wikipedia/commons/c/ce/Max_logo.svg",
-                  filter: "brightness(0) invert(1) opacity(0.9)",
-                  customClass: "h-4 sm:h-4.5 md:h-5"
-                },
-                "Prime Video": { 
-                  url: "https://upload.wikimedia.org/wikipedia/commons/1/11/Amazon_Prime_Video_logo.svg",
-                  filter: "brightness(0) invert(1) opacity(0.9)",
-                  customClass: "h-4.5 sm:h-5 md:h-6"
-                },
-                "Apple TV+": { 
-                  url: "https://upload.wikimedia.org/wikipedia/commons/2/28/Apple_TV_Plus_Logo.svg",
-                  filter: "brightness(0) invert(1) opacity(0.9)",
-                  customClass: "h-5 sm:h-5.5 md:h-6.5"
-                },
-                "Paramount+": { 
-                  url: "https://upload.wikimedia.org/wikipedia/commons/a/a5/Paramount_Plus.svg",
-                  filter: "brightness(0) invert(1) opacity(0.95)",
-                  customClass: "h-5 sm:h-5.5 md:h-6.5"
-                },
-              };
-
-              const logoInfo = logos[p];
+              const logoInfo = PROVIDER_LOGOS[p];
 
               return (
                 <button

@@ -100,6 +100,193 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 const CastModal = lazyWithRetry(() => import("../components/CastModal").then(m => ({ default: m.CastModal })));
 const ReportBugModal = lazyWithRetry(() => import("../components/ReportBugModal").then(m => ({ default: m.ReportBugModal })));
 
+const EPISODE_PAGE_SIZE = 30;
+
+interface EpisodeRowData {
+  ep: number;
+  name: string;
+  duration: string;
+  desc: string;
+  stillPath: string | null;
+  airDate: string | null;
+}
+
+const EpisodeListItem = React.memo(function EpisodeListItem({
+  ep,
+  selectedSeason,
+  watched,
+  isUpcoming,
+  airDateFormatted,
+  isDownloading,
+  onPrewarm,
+  onPlayEpisode,
+  onToggleWatched,
+  onDownloadEpisode,
+  onCastEpisode,
+  onReportEpisode,
+}: {
+  ep: EpisodeRowData;
+  selectedSeason: number;
+  watched: boolean;
+  isUpcoming: boolean;
+  airDateFormatted: string | null;
+  isDownloading: boolean;
+  onPrewarm: (epNum: number) => void;
+  onPlayEpisode: (epNum: number) => void;
+  onToggleWatched: (epNum: number) => void;
+  onDownloadEpisode: (epNum: number) => void;
+  onCastEpisode: (epNum: number) => void;
+  onReportEpisode: (epNum: number) => void;
+}) {
+  return (
+    <div
+      className={`flex items-center justify-between p-3 sm:p-3.5 border rounded-xl transition-colors group ${
+        watched
+          ? "bg-[#131914] border-emerald-500/30 hover:border-emerald-500/50"
+          : isUpcoming
+          ? "bg-[#141414] border-neutral-800/60 opacity-90"
+          : "bg-[#171717] hover:bg-[#202020] border-neutral-800/80 hover:border-orange-500/40"
+      }`}
+    >
+      <div
+        className={`flex items-center gap-3 sm:gap-3.5 flex-1 min-w-0 ${isUpcoming ? "cursor-default" : "cursor-pointer"}`}
+        tabIndex={isUpcoming ? -1 : 0}
+        role={isUpcoming ? "region" : "button"}
+        onMouseEnter={isUpcoming ? undefined : () => onPrewarm(ep.ep)}
+        onClick={isUpcoming ? undefined : () => onPlayEpisode(ep.ep)}
+      >
+        {ep.stillPath ? (
+          <div className="relative w-16 h-11 sm:w-20 sm:h-13 rounded-lg overflow-hidden shrink-0 bg-neutral-900 border border-neutral-800">
+            <img
+              src={ep.stillPath}
+              alt={ep.name}
+              className={`w-full h-full object-cover transition-transform duration-300 ${isUpcoming ? "opacity-75" : "group-hover:scale-105"}`}
+              loading="lazy"
+              decoding="async"
+              onError={(e) => {
+                (e.currentTarget as HTMLElement).style.display = 'none';
+              }}
+            />
+            <div className={`absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+              watched
+                ? "bg-emerald-950/90 text-emerald-300 border border-emerald-500/40"
+                : "bg-black/80 text-white"
+            }`}>
+              {ep.ep}
+            </div>
+          </div>
+        ) : (
+          <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs transition-colors shrink-0 border ${
+            watched
+              ? "bg-emerald-950/40 text-emerald-300 border-emerald-500/30"
+              : "bg-orange-600/20 text-orange-500 border-orange-500/20 group-hover:bg-orange-600 group-hover:text-white"
+          }`}>
+            {ep.ep}
+          </div>
+        )}
+        <div className="flex-1 min-w-0 pr-1">
+          <div className="flex items-center gap-2 flex-wrap mb-0.5">
+            <span className="text-[11px] font-bold text-orange-400/90 tracking-wide">
+              T{selectedSeason}:E{ep.ep}
+            </span>
+            <h4 className={`text-sm font-bold transition-colors truncate max-w-full ${watched ? "text-neutral-300 opacity-80" : isUpcoming ? "text-neutral-300" : "text-white group-hover:text-orange-400"}`}>
+              {ep.name}
+            </h4>
+          </div>
+          <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed">{ep.desc}</p>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 ml-2 sm:ml-3">
+        <span className="text-xs text-neutral-500 hidden sm:inline mr-1">{ep.duration}</span>
+
+        {isUpcoming ? (
+          <div
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500/10 border border-orange-500/30 text-orange-400 text-xs font-semibold shrink-0"
+            title={`Lançamento agendado para ${airDateFormatted || 'em breve'}`}
+          >
+            <Clock className="w-3.5 h-3.5 stroke-[2] text-orange-400 shrink-0" />
+            <span>Em breve{airDateFormatted ? ` • ${airDateFormatted}` : ''}</span>
+          </div>
+        ) : (
+          <>
+            <button
+              tabIndex={0}
+              role="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleWatched(ep.ep);
+              }}
+              className={`w-8 h-8 rounded-xl flex items-center justify-center transition-colors cursor-pointer border active:scale-95 ${
+                watched
+                  ? "bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-600/30"
+                  : "bg-white/5 hover:bg-white/15 border-white/20 hover:border-white/40 text-white"
+              }`}
+              title={watched ? "Desmarcar como assistido" : "Marcar como assistido"}
+            >
+              <Check className="w-4 h-4 stroke-[3] text-white" />
+            </button>
+
+            <button
+              tabIndex={0}
+              role="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownloadEpisode(ep.ep);
+              }}
+              disabled={isDownloading}
+              className="w-8 h-8 rounded-full bg-blue-500/10 hover:bg-blue-600 flex items-center justify-center text-blue-400 hover:text-white hover:scale-105 active:scale-95 transition-colors cursor-pointer border border-blue-500/30 hover:border-blue-500 shadow-sm"
+              title={`Baixar episódio ${ep.ep} em HD`}
+            >
+              {isDownloading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <div
+              tabIndex={0}
+              role="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCastEpisode(ep.ep);
+              }}
+              className="w-8 h-8 rounded-full bg-orange-500/10 flex items-center justify-center text-orange-400 hover:text-white hover:bg-orange-600 hover:scale-105 active:scale-95 transition-colors cursor-pointer border border-orange-500/30 hover:border-orange-500 shadow-sm"
+              title="Transmitir este episódio"
+            >
+              <Cast className="w-3.5 h-3.5" />
+            </div>
+
+            <div
+              tabIndex={0}
+              role="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReportEpisode(ep.ep);
+              }}
+              className="w-8 h-8 rounded-full bg-red-500/10 flex items-center justify-center text-red-400 hover:text-white hover:bg-red-600 hover:scale-105 active:scale-95 transition-colors cursor-pointer border border-red-500/30 hover:border-red-500 shadow-sm"
+              title="Reportar problema neste episódio"
+            >
+              <Bug className="w-3.5 h-3.5" />
+            </div>
+
+            <div
+              tabIndex={0}
+              role="button"
+              onClick={() => onPlayEpisode(ep.ep)}
+              className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white hover:bg-orange-600 hover:scale-105 active:scale-95 transition-colors cursor-pointer"
+              title="Assistir este episódio"
+            >
+              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
 const WebhookPanelModal = lazyWithRetry(() => import("../components/WebhookPanelModal"));
 const ReleaseCalendarPage = lazyWithRetry(() => import("../components/ReleaseCalendarPage"));
 const LiveTvPage = lazyWithRetry(() => import("../components/LiveTvPage"));
@@ -674,11 +861,128 @@ export function DetailsPage({
   const displayBackdrop = item.backdropUrl || item.imageUrl;
   const displayPoster = item.posterUrl || item.imageUrl;
 
-  const currentGenres: string[] = normalizeGenres(
-    Array.isArray(item.genres) && item.genres.length > 0
-      ? item.genres
-      : tmdbDetails?.genres
+  const currentGenres: string[] = React.useMemo(
+    () =>
+      normalizeGenres(
+        Array.isArray(item.genres) && item.genres.length > 0
+          ? item.genres
+          : tmdbDetails?.genres
+      ),
+    [item.genres, tmdbDetails?.genres]
   );
+
+  // Windowing progressivo para temporadas longas (animes/séries com 100–200+ episódios)
+  const [visibleEpisodeCount, setVisibleEpisodeCount] = useState(EPISODE_PAGE_SIZE);
+  const episodesSentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setVisibleEpisodeCount(EPISODE_PAGE_SIZE);
+  }, [effectiveTmdbId, selectedSeason]);
+
+  useEffect(() => {
+    const sentinel = episodesSentinelRef.current;
+    if (!sentinel || visibleEpisodeCount >= currentEpisodes.length) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleEpisodeCount((prev) => Math.min(prev + EPISODE_PAGE_SIZE, currentEpisodes.length));
+        }
+      },
+      { rootMargin: '400px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleEpisodeCount, currentEpisodes.length]);
+
+  const episodeDownloadsRef = useRef(episodeDownloads);
+  episodeDownloadsRef.current = episodeDownloads;
+
+  const handleEpisodePrewarm = React.useCallback((epNum: number) => {
+    if (effectiveTmdbId) {
+      triggerBysePrewarm({
+        id: Number(effectiveTmdbId),
+        type: 'tv',
+        season: selectedSeason,
+        episode: epNum,
+        name: item.title,
+      });
+    }
+  }, [effectiveTmdbId, selectedSeason, item.title]);
+
+  const handleEpisodePlay = React.useCallback((epNum: number) => {
+    const epUrl = isSeries
+      ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`
+      : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
+    onPlay?.(
+      item.title,
+      epUrl,
+      'series',
+      Number(effectiveTmdbId),
+      item.imdbId,
+      selectedSeason,
+      epNum,
+      item.quality,
+      checkIsCam(item.title, item.quality),
+      undefined,
+      false,
+      item.imageUrl || displayPoster,
+      item.backdropUrl || displayBackdrop,
+      item.posterUrl || displayPoster,
+      isAnimeItem,
+      item.serverKey
+    );
+  }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem]);
+
+  const handleEpisodeToggleWatched = React.useCallback((epNum: number) => {
+    toggleEpisodeWatched(effectiveTmdbId, selectedSeason, epNum);
+  }, [effectiveTmdbId, selectedSeason]);
+
+  const handleEpisodeDownload = React.useCallback(async (epNum: number) => {
+    setDownloadingEp(epNum);
+    try {
+      let info = episodeDownloadsRef.current[epNum];
+      if (!info || !info.available) {
+        const tmdbNum = Number(effectiveTmdbId);
+        info = await checkEpisodeDownloadAvailability(tmdbNum, selectedSeason, epNum, item.title);
+      }
+      if (info && info.directDownloadUrl) {
+        triggerDirectDownload(info.directDownloadUrl, info.fileName, {
+          tmdbId: item.tmdbId || item.id || itemId,
+          title: item.title,
+          type: "series",
+          season: selectedSeason,
+          episode: epNum,
+          posterUrl: item.posterUrl || item.imageUrl,
+          backdropUrl: item.backdropUrl,
+          quality: "HD"
+        });
+      } else {
+        alert("Download indisponível para este episódio no momento.");
+      }
+    } catch (err) {
+      console.warn("Download check failed", err);
+    } finally {
+      setTimeout(() => setDownloadingEp(null), 1500);
+    }
+  }, [effectiveTmdbId, selectedSeason, item, itemId]);
+
+  const handleEpisodeCast = React.useCallback((epNum: number) => {
+    const epUrl = `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`;
+    setCastUrl(epUrl);
+    setCastMediaDetails({
+      mediaType: 'series',
+      tmdbId: Number(effectiveTmdbId),
+      imdbId: item.imdbId,
+      season: selectedSeason,
+      episode: epNum
+    });
+  }, [effectiveTmdbId, selectedSeason, item.imdbId]);
+
+  const handleEpisodeReport = React.useCallback((epNum: number) => {
+    setReportEpisodeInfo(`Temporada ${selectedSeason} - Episódio ${epNum}`);
+    setIsReportModalOpen(true);
+  }, [selectedSeason]);
 
   const similarItems = React.useMemo(() => {
     const list: CatalogItem[] = [];
@@ -1162,231 +1466,39 @@ export function DetailsPage({
               )}
 
               <div className="space-y-3">
-                {currentEpisodes.map(ep => {
+                {currentEpisodes.slice(0, visibleEpisodeCount).map(ep => {
                   const watched = isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep);
                   const isUpcoming = !isSeasonEpisodeReleased(ep.airDate, ep.ep, seasonData?.catalogVerifiedEpisodes);
                   const airDateFormatted = formatEpisodeAirDate(ep.airDate);
-                  const fullEpTitle = `T${selectedSeason}:E${ep.ep} ${ep.name}`;
                   return (
-                    <div 
+                    <EpisodeListItem
                       key={ep.ep}
-                      className={`flex items-center justify-between p-3 sm:p-3.5 border rounded-xl transition-all group ${
-                        watched 
-                          ? "bg-[#131914] border-emerald-500/30 hover:border-emerald-500/50" 
-                          : isUpcoming
-                          ? "bg-[#141414] border-neutral-800/60 opacity-90"
-                          : "bg-[#171717] hover:bg-[#202020] border-neutral-800/80 hover:border-orange-500/40"
-                      }`}
-                    >
-                      <div 
-                        className={`flex items-center gap-3 sm:gap-3.5 flex-1 min-w-0 ${isUpcoming ? "cursor-default" : "cursor-pointer"}`}
-                        tabIndex={isUpcoming ? -1 : 0} role={isUpcoming ? "region" : "button"} onMouseEnter={() => { if (!isUpcoming && effectiveTmdbId) triggerBysePrewarm({ id: Number(effectiveTmdbId), type: 'tv', season: selectedSeason, episode: ep.ep, name: item.title }); }} onClick={isUpcoming ? undefined : () => {
-                          const epUrl = isSeries 
-                            ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${ep.ep}`
-                            : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
-                          onPlay?.(
-                            item.title, 
-                            epUrl, 
-                            'series', 
-                            Number(effectiveTmdbId), 
-                            item.imdbId, 
-                            selectedSeason, 
-                            ep.ep,
-                            item.quality,
-                            checkIsCam(item.title, item.quality),
-                            undefined,
-                            false,
-                            item.imageUrl || displayPoster,
-                            item.backdropUrl || displayBackdrop,
-                            item.posterUrl || displayPoster,
-                            isAnimeItem,
-                            item.serverKey
-                          );
-                        }}
-                      >
-                        {ep.stillPath ? (
-                          <div className="relative w-16 h-11 sm:w-20 sm:h-13 rounded-lg overflow-hidden shrink-0 bg-neutral-900 border border-neutral-800">
-                            <img 
-                              src={ep.stillPath} 
-                              alt={ep.name}
-                              className={`w-full h-full object-cover transition-transform duration-300 ${isUpcoming ? "opacity-75" : "group-hover:scale-105"}`}
-                              loading="lazy"
-                              onError={(e) => {
-                                (e.currentTarget as HTMLElement).style.display = 'none';
-                              }}
-                            />
-                            <div className={`absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                              watched 
-                                ? "bg-emerald-950/90 text-emerald-300 border border-emerald-500/40" 
-                                : "bg-black/75 text-white backdrop-blur-xs"
-                            }`}>
-                              {ep.ep}
-                            </div>
-                          </div>
-                        ) : (
-                          <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs transition-all shrink-0 border ${
-                            watched 
-                              ? "bg-emerald-950/40 text-emerald-300 border-emerald-500/30" 
-                              : "bg-orange-600/20 text-orange-500 border-orange-500/20 group-hover:bg-orange-600 group-hover:text-white"
-                          }`}>
-                            {ep.ep}
-                          </div>
-                        )}
-                        <div className="flex-1 min-w-0 pr-1">
-                          <div className="flex items-center gap-2 flex-wrap mb-0.5">
-                            <span className="text-[11px] font-bold text-orange-400/90 tracking-wide">
-                              T{selectedSeason}:E{ep.ep}
-                            </span>
-                            <h4 className={`text-sm font-bold transition-colors truncate max-w-full ${watched ? "text-neutral-300 opacity-80" : isUpcoming ? "text-neutral-300" : "text-white group-hover:text-orange-400"}`}>
-                              {ep.name}
-                            </h4>
-                          </div>
-                          <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed">{ep.desc}</p>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 ml-2 sm:ml-3">
-                        <span className="text-xs text-neutral-500 hidden sm:inline mr-1">{ep.duration}</span>
-                        
-                        {isUpcoming ? (
-                          <div 
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500/10 border border-orange-500/30 text-orange-400 text-xs font-semibold shrink-0"
-                            title={`Lançamento agendado para ${airDateFormatted || 'em breve'}`}
-                          >
-                            <Clock className="w-3.5 h-3.5 stroke-[2] text-orange-400 shrink-0" />
-                            <span>Em breve{airDateFormatted ? ` • ${airDateFormatted}` : ''}</span>
-                          </div>
-                        ) : (
-                          <>
-                        {/* Botão de marcar/desmarcar visto (Caixinha com setinha branca) */}
-                        <button
-                          tabIndex={0} role="button" onClick={(e) => {
-                            e.stopPropagation();
-                            toggleEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep);
-                          }}
-                          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all cursor-pointer border active:scale-95 ${
-                            watched
-                              ? "bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-600/30"
-                              : "bg-white/5 hover:bg-white/15 border-white/20 hover:border-white/40 text-white"
-                          }`}
-                          title={watched ? "Desmarcar como assistido" : "Marcar como assistido"}
-                        >
-                          <Check className="w-4 h-4 stroke-[3] text-white transition-all" />
-                        </button>
-
-                        {/* Botão de Download do Episódio */}
-                        <button
-                          tabIndex={0}
-                          role="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            setDownloadingEp(ep.ep);
-                            try {
-                              let info = episodeDownloads[ep.ep];
-                              if (!info || !info.available) {
-                                const tmdbNum = Number(effectiveTmdbId);
-                                info = await checkEpisodeDownloadAvailability(tmdbNum, selectedSeason, ep.ep, item.title);
-                              }
-                              if (info && info.directDownloadUrl) {
-                                triggerDirectDownload(info.directDownloadUrl, info.fileName, {
-                                  tmdbId: item.tmdbId || item.id || itemId,
-                                  title: item.title,
-                                  type: "series",
-                                  season: selectedSeason,
-                                  episode: ep.ep,
-                                  posterUrl: item.posterUrl || item.imageUrl,
-                                  backdropUrl: item.backdropUrl,
-                                  quality: "HD"
-                                });
-                              } else {
-                                alert("Download indisponível para este episódio no momento.");
-                              }
-                            } catch (err) {
-                              console.warn("Download check failed", err);
-                            } finally {
-                              setTimeout(() => setDownloadingEp(null), 1500);
-                            }
-                          }}
-                          disabled={downloadingEp === ep.ep}
-                          className="w-8 h-8 rounded-full bg-blue-500/10 hover:bg-blue-600 flex items-center justify-center text-blue-400 hover:text-white hover:scale-105 active:scale-95 transition-all cursor-pointer border border-blue-500/30 hover:border-blue-500 shadow-sm"
-                          title={`Baixar episódio ${ep.ep} em HD`}
-                        >
-                          {downloadingEp === ep.ep ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-
-                        {/* Botão de Transmitir */}
-                        <div 
-                          tabIndex={0} role="button" onClick={(e) => {
-                            e.stopPropagation();
-                            const epUrl = `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${ep.ep}`;
-                            setCastUrl(epUrl);
-                            setCastMediaDetails({
-                              mediaType: 'series',
-                              tmdbId: Number(effectiveTmdbId),
-                              imdbId: item.imdbId,
-                              season: selectedSeason,
-                              episode: ep.ep
-                            });
-                          }}
-                          className="w-8 h-8 rounded-full bg-orange-500/10 flex items-center justify-center text-orange-400 hover:text-white hover:bg-orange-600 hover:scale-105 active:scale-95 transition-all cursor-pointer border border-orange-500/30 hover:border-orange-500 shadow-sm"
-                          title="Transmitir este episódio"
-                        >
-                          <Cast className="w-3.5 h-3.5" />
-                        </div>
-
-                        {/* Botão de Reportar Erro (Episódio) */}
-                        <div
-                          tabIndex={0} role="button" onClick={(e) => {
-                            e.stopPropagation();
-                            setReportEpisodeInfo(`Temporada ${selectedSeason} - Episódio ${ep.ep}`);
-                            setIsReportModalOpen(true);
-                          }}
-                          className="w-8 h-8 rounded-full bg-red-500/10 flex items-center justify-center text-red-400 hover:text-white hover:bg-red-600 hover:scale-105 active:scale-95 transition-all cursor-pointer border border-red-500/30 hover:border-red-500 shadow-sm"
-                          title="Reportar problema neste episódio"
-                        >
-                          <Bug className="w-3.5 h-3.5" />
-                        </div>
-
-                        {/* Botão de Play */}
-                        <div 
-                          tabIndex={0} role="button" onClick={() => {
-                            const epUrl = isSeries 
-                              ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${ep.ep}`
-                              : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
-                            onPlay?.(
-                              item.title, 
-                              epUrl, 
-                              'series', 
-                              Number(effectiveTmdbId), 
-                              item.imdbId, 
-                              selectedSeason, 
-                              ep.ep,
-                              item.quality,
-                              checkIsCam(item.title, item.quality),
-                              undefined,
-                              false,
-                              item.imageUrl || displayPoster,
-                              item.backdropUrl || displayBackdrop,
-                              item.posterUrl || displayPoster,
-                              isAnimeItem,
-                              item.serverKey
-                            );
-                          }}
-                          className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white hover:bg-orange-600 hover:scale-105 active:scale-95 transition-all cursor-pointer"
-                          title="Assistir este episódio"
-                        >
-                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                        </div>
-                          </>
-                        )}
-                      </div>
-                    </div>
+                      ep={ep}
+                      selectedSeason={selectedSeason}
+                      watched={watched}
+                      isUpcoming={isUpcoming}
+                      airDateFormatted={airDateFormatted}
+                      isDownloading={downloadingEp === ep.ep}
+                      onPrewarm={handleEpisodePrewarm}
+                      onPlayEpisode={handleEpisodePlay}
+                      onToggleWatched={handleEpisodeToggleWatched}
+                      onDownloadEpisode={handleEpisodeDownload}
+                      onCastEpisode={handleEpisodeCast}
+                      onReportEpisode={handleEpisodeReport}
+                    />
                   );
                 })}
+                {visibleEpisodeCount < currentEpisodes.length && (
+                  <div ref={episodesSentinelRef} className="pt-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleEpisodeCount((prev) => Math.min(prev + EPISODE_PAGE_SIZE, currentEpisodes.length))}
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 transition-colors cursor-pointer"
+                    >
+                      Mostrar mais episódios ({currentEpisodes.length - visibleEpisodeCount} restantes)
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -45,6 +45,7 @@ import {
   getDetails, 
   getSeasonDetails, 
   formatImageUrl,
+  formatResponsiveBackdropUrl,
   formatPosterUrl,
   hasTmdbArtwork,
   getGenreNames, 
@@ -185,7 +186,7 @@ export function ProviderPage({
             title: (itemType === 'movie' ? item.title || item.name : item.name || item.title) || "Sem título",
             imageUrl: poster,
             posterUrl: poster,
-            backdropUrl: formatImageUrl(item.backdrop_path || item.poster_path, 'original'),
+            backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path || item.poster_path),
             type: itemType,
             genres: getGenreNames(item.genre_ids || []),
             synopsis: item.overview || "Sinopse não disponível.",
@@ -283,10 +284,10 @@ export function ProviderPage({
     return Array.from(new Set<string>(items.flatMap(item => item.genres || []))).sort();
   }, [items]);
 
-  const filteredItems = items.filter(item => {
-    if (filterGenre !== 'all' && (!item.genres || !item.genres.includes(filterGenre))) return false;
-    return true;
-  });
+  const filteredItems = React.useMemo(() => {
+    if (filterGenre === 'all') return items;
+    return items.filter(item => Boolean(item.genres && item.genres.includes(filterGenre)));
+  }, [items, filterGenre]);
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">
@@ -419,6 +420,7 @@ export function ProviderPage({
                     alt={item.title} 
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
                     loading="lazy" 
+                    decoding="async"
                     onError={(e) => handlePosterError(e, item.backdropUrl)}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/30 to-transparent"></div>

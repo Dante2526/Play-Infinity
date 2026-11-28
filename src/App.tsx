@@ -679,6 +679,37 @@ export default function App() {
     navigateTo({ type: 'sagas' });
   }, [navigateTo]);
 
+  const handleNavigateToCalendar = useCallback(() => {
+    navigateTo({ type: 'calendar' });
+  }, [navigateTo]);
+
+  const handleNavigateToSeries = useCallback(() => {
+    navigateTo({ type: 'series' });
+  }, [navigateTo]);
+
+  const handleNavigateByType = useCallback((type: string) => {
+    navigateTo({ type: type as any });
+  }, [navigateTo]);
+
+  const handlePendingLiveEditHandled = useCallback(() => {
+    setPendingLiveEditChannelId(null);
+  }, []);
+
+  const handleAdminBack = useCallback(() => {
+    window.history.replaceState({ type: 'home' }, '', '/');
+    setViewState({ type: 'home' });
+  }, []);
+
+  const isPlayerOverlayActive = playerModal.isOpen || !!activeLiveChannel;
+
+  // Pausa animações CSS infinitas da cena de fundo quando um player cobre a tela
+  useEffect(() => {
+    document.body.classList.toggle('player-overlay-active', isPlayerOverlayActive);
+    return () => {
+      document.body.classList.remove('player-overlay-active');
+    };
+  }, [isPlayerOverlayActive]);
+
   const openPlayer = useCallback((
     title: string, 
     url?: string,
@@ -1019,6 +1050,7 @@ export default function App() {
       </div>
       )}
 
+      <div className="app-bg-scene flex-1 flex flex-col w-full">
       <React.Suspense fallback={<PageLoading view={viewState.type} />}>
         {viewState.type === 'details' && viewState.id ? (
         <DetailsPage 
@@ -1028,7 +1060,7 @@ export default function App() {
           onBack={handleBack} 
           onItemClick={navigateToDetails}
           onPlay={openPlayer}
-          onNavigateToCalendar={() => navigateTo({ type: 'calendar' })}
+          onNavigateToCalendar={handleNavigateToCalendar}
         />
       ) : viewState.type === 'provider' && viewState.id ? (
         <ProviderPage provider={viewState.id} onBack={handleBack} onItemClick={navigateToDetails} onPlay={openPlayer} />
@@ -1042,31 +1074,28 @@ export default function App() {
             onPlayChannel={openLiveChannel}
             onCloseActiveChannel={closeLiveChannel}
             pendingEditChannelId={pendingLiveEditChannelId}
-            onPendingEditHandled={() => setPendingLiveEditChannelId(null)}
+            onPendingEditHandled={handlePendingLiveEditHandled}
           />
         
       ) : viewState.type === 'calendar' ? (
         
-          <ReleaseCalendarPage onItemClick={navigateToDetails} onPlay={openPlayer} onNavigateToSeries={() => navigateTo({ type: 'series' })} />
+          <ReleaseCalendarPage onItemClick={navigateToDetails} onPlay={openPlayer} onNavigateToSeries={handleNavigateToSeries} />
         
       ) : viewState.type === 'search' ? (
         <GlobalSearchPage onItemClick={navigateToDetails} onPlay={openPlayer} />
       ) : viewState.type === 'profile' ? (
-        <UserProfilePage onNavigate={(type) => navigateTo({ type: type as any })} onItemClick={navigateToDetails} onPlay={openPlayer} />
+        <UserProfilePage onNavigate={handleNavigateByType} onItemClick={navigateToDetails} onPlay={openPlayer} />
       ) : viewState.type === 'favorites' ? (
-        <FavoritesPage onBack={handleBack} onItemClick={navigateToDetails} onPlay={openPlayer} onNavigateToCalendar={() => navigateTo({ type: 'calendar' })} />
+        <FavoritesPage onBack={handleBack} onItemClick={navigateToDetails} onPlay={openPlayer} onNavigateToCalendar={handleNavigateToCalendar} />
       ) : viewState.type === 'downloads' ? (
-        <DownloadsPage onItemClick={navigateToDetails} onPlay={openPlayer} onNavigate={(t) => navigateTo({ type: t as any })} />
+        <DownloadsPage onItemClick={navigateToDetails} onPlay={openPlayer} onNavigate={handleNavigateByType} />
       ) : viewState.type === 'sagas' ? (
         <SagasPage onItemClick={navigateToDetails} onPlay={openPlayer} />
       ) : viewState.type === 'privacy' ? (
         <PrivacyPolicyPage />
       ) : viewState.type === 'admin' ? (
         
-          <AdminPage onBack={() => {
-            window.history.replaceState({ type: 'home' }, '', '/');
-            setViewState({ type: 'home' });
-          }} />
+          <AdminPage onBack={handleAdminBack} />
         
       ) : (
         <HomePage 
@@ -1075,9 +1104,11 @@ export default function App() {
           onPlay={openPlayer} 
           onNavigateToLiveTv={handleNavigateToLiveTv}
           onNavigateToSagas={handleNavigateToSagas}
+          isOverlayActive={isPlayerOverlayActive}
         />
       )}
       </React.Suspense>
+      </div>
 
       {/* Footer Area */}
       {viewState.type !== 'admin' && viewState.type !== 'downloads' && viewState.type !== 'privacy' && (
