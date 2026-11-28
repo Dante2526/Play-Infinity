@@ -1,3 +1,12 @@
+## 28/11/2026 — Adequação Google Play (Política para Famílias / IARC 16+) & Renomeação de Rótulos Kids/Infantil (`HomePage.tsx`, `LiveTvPage.tsx`, `liveChannels.ts`, `tmdb.ts`)
+- **Google Play Console:** público-alvo ajustado para **Maiores de 18 anos** (saindo da Política para Famílias), questionário IARC refeito (ClassInd **16 anos**, ESRB **17+**, PEGI **Supervisão adulta**, marcando álcool, tabaco e drogas) e 4 mudanças enviadas para análise na Visão geral da publicação.
+- **Mudanças no app:**
+  - `src/pages/HomePage.tsx`: fileira `"Área Kids"` renomeada para `"Animações & Família"`.
+  - `src/components/LiveTvPage.tsx`: adicionado `formatCategoryLabel()` exibindo `"Animações & Família"` no chip de categoria, cards, hero, busca e select de edição (mantendo o ID interno `'Infantil'` compatível com o backend/M3U/localStorage).
+  - `src/data/liveChannels.ts`: canal `'Pluto TV Junior & Kids'` renomeado para `'Pluto TV Animações'` e descrição ajustada sem menção a público infantil.
+  - `src/services/tmdb.ts`: gênero TMDB `10762` mapeado de `'Kids'` para `'Animação & Família'`.
+- **Verificação:** `npx tsc --noEmit` (**exit 0**).
+
 ## 28/11/2026 — Correção de 5 Bugs Reais: Downloads Offline, Firestore Contas Novas, Colisão Movie/Series & Paginação (`offlineStorage.ts`, `downloadService.ts`, `DownloadsPage.tsx`, `FloatingDownloadWidget.tsx`, `VideoPlayerModal.tsx`, `playbackHistory.ts`, `favorites.ts`, `server/routes/catalog.ts`, `GlobalCatalogPage.tsx`, `ProviderPage.tsx`, v1.5.0 / versionCode 132)
 - **Bugs corrigidos (5 frentes):**
   1. **Downloads Offline Órfãos, Sem Abort & Watchdog Online (`offlineStorage.ts`, `downloadService.ts`, `DownloadsPage.tsx`, `VideoPlayerModal.tsx`):** criado `clearAllBlobs()`, adicionado `AbortController` por download (`activeDownloadControllers`), limpeza efetiva de disco/IndexedDB em `removeDownloadFromHistory` e `clearDownloadHistory`, `URL.revokeObjectURL` na `DownloadsPage` e guarda no Watchdog de `VideoPlayerModal.tsx` para nunca comutar URLs locais offline (`blob:`/`capacitor://`/`file://`/`_capacitor_file_`) para servidores online.

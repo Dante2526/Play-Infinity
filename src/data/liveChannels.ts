@@ -585,12 +585,12 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
   },
   {
     id: 'kids-junior',
-    name: 'Pluto TV Junior & Kids',
+    name: 'Pluto TV Animações',
     category: 'Infantil',
     logo: 'https://images.pluto.tv/channels/5ffcc5130fd98c0007f2e216/colorLogoPNG.png',
     currentProgram: 'Desenhos Animados, Clássicos e Aventuras',
     quality: '720p',
-    description: 'Programação segura e educativa para crianças e toda a família.',
+    description: 'Animações clássicas, séries animadas e aventuras para toda a família.',
     servers: [
       {
         name: 'Servidor 1',

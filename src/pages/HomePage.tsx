@@ -1166,9 +1166,9 @@ export function HomePage({
           onItemClick={onItemClick} 
         />
 
-        {/* Área Kids (Animações e Desenhos) */}
+        {/* Animações & Família */}
         <ContentRow 
-          title="Área Kids" 
+          title="Animações & Família" 
           items={displayedKidsItems} 
           aspect="portait" 
           onItemClick={onItemClick} 

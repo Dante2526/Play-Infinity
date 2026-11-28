@@ -40,6 +40,9 @@ import {
   getLastPlayedChannelId
 } from '../services/liveTvStorage';
 
+const formatCategoryLabel = (category: string): string =>
+  category === 'Infantil' ? 'Animações & Família' : category;
+
 interface LiveTvPageProps {
   onBack?: () => void;
   // Estado e controle do player elevados para o App.tsx (mesmo padrão do player de filmes/séries),
@@ -101,7 +104,7 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
           </div>
 
           <div className="flex items-center gap-2 text-[10px] sm:text-[11px] text-neutral-400 truncate">
-            <span className="text-orange-400/90 font-medium shrink-0">{channel.category}</span>
+            <span className="text-orange-400/90 font-medium shrink-0">{formatCategoryLabel(channel.category)}</span>
             <span className="w-1 h-1 rounded-full bg-neutral-700 shrink-0"></span>
             <span className="truncate">{channel.currentProgram || channel.description || 'Programação contínua'}</span>
           </div>
@@ -234,7 +237,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
       {/* Rodapé do Card */}
       <div className="pt-2.5 sm:pt-4 mt-2 sm:mt-3 border-t border-white/5 flex items-center justify-between text-xs gap-1 min-w-0">
         <span className="text-[10px] sm:text-[11px] font-medium text-neutral-500 truncate min-w-0">
-          {channel.category}
+          {formatCategoryLabel(channel.category)}
         </span>
 
         <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
@@ -365,7 +368,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     { id: 'TV Aberta', label: 'TV Aberta', icon: <Radio className="w-4 h-4" /> },
     { id: 'Notícias', label: 'Notícias', icon: <Flame className="w-4 h-4" /> },
     { id: 'Filmes & Séries', label: 'Filmes & Séries', icon: <Tv className="w-4 h-4" /> },
-    { id: 'Infantil', label: 'Infantil & Anime', icon: <Sparkles className="w-4 h-4" /> },
+    { id: 'Infantil', label: 'Animações & Família', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'Variedades', label: 'Variedades & Docs', icon: <LayoutGrid className="w-4 h-4" /> },
     { id: 'Favoritos', label: 'Meus Favoritos', icon: <Star className="w-4 h-4" /> },
   ];
@@ -377,7 +380,8 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       const matchesSearch = !queryLower ||
         ch.name.toLowerCase().includes(queryLower) ||
         (ch.currentProgram && ch.currentProgram.toLowerCase().includes(queryLower)) ||
-        ch.category.toLowerCase().includes(queryLower);
+        ch.category.toLowerCase().includes(queryLower) ||
+        formatCategoryLabel(ch.category).toLowerCase().includes(queryLower);
 
       if (!matchesSearch) return false;
 
@@ -568,7 +572,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
                   AO VIVO AGORA
                 </span>
                 <span className="px-2.5 sm:px-3 py-0.5 sm:py-1 rounded-full text-[10px] sm:text-xs font-semibold bg-orange-500/20 text-orange-400 border border-orange-500/30">
-                  {heroChannel.category}
+                  {formatCategoryLabel(heroChannel.category)}
                 </span>
                 <span className="px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-full text-[10px] sm:text-xs font-bold bg-white/10 text-neutral-300">
                   {heroChannel.quality}
@@ -955,7 +959,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
                       <option value="TV Aberta">TV Aberta</option>
                       <option value="Notícias">Notícias</option>
                       <option value="Filmes & Séries">Filmes & Séries</option>
-                      <option value="Infantil">Infantil</option>
+                      <option value="Infantil">Animações & Família</option>
                       <option value="Variedades">Variedades</option>
                     </select>
                   </div>
