@@ -283,6 +283,18 @@ export async function listBlobIds(): Promise<string[]> {
 }
 
 /**
+ * Remove TODOS os blobs offline armazenados (arquivos do Filesystem nativo + IndexedDB).
+ */
+export async function clearAllBlobs(): Promise<void> {
+  try {
+    const ids = await listBlobIds();
+    await Promise.all(ids.map((id) => deleteBlob(id).catch(() => {})));
+  } catch (err) {
+    console.warn("[offlineStorage] Erro ao limpar todos os blobs:", err);
+  }
+}
+
+/**
  * Estima uso total do storage (em bytes). Retorna 0 se não suportado.
  */
 export async function getStorageEstimate(): Promise<{ usage: number; quota: number }> {

@@ -1,6 +1,6 @@
 import { providerCatalogs, featured, featuredCarousel, top10, releases, newest, animes, doramas, lgbtContent, kidsContent } from "../data";
 import { CatalogItem, isMediaAvailable } from "../utils/mediaUtils";
-import { getDetails, formatImageUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
+import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 
@@ -32,24 +32,28 @@ const FAVORITES_STORAGE_KEY = "playinfinity_user_favorites";
 // Cache singleton para evitar reconstrução desnecessária do Map a cada verificação
 let cachedCatalogItems: CatalogItem[] | null = null;
 let cachedCatalogMap: Map<number, CatalogItem> | null = null;
+let cachedCatalogTypedMap: Map<string, CatalogItem> | null = null;
 
 // Catálogo completo inicial para busca de itens por ID (Memoizado O(1))
+// Indexado por chave composta `${type}:${id}` para não mesclar Filme e Série com o mesmo TMDB ID
 export const getAllCatalogItems = (): CatalogItem[] => {
   if (cachedCatalogItems) {
     return cachedCatalogItems;
   }
 
-  const map = new Map<number, CatalogItem>();
+  const map = new Map<string, CatalogItem>();
   
   const addItems = (items: any[]) => {
     if (!items) return;
     items.forEach(item => {
       if (item.id) {
-        const prev = map.get(item.id);
-        map.set(item.id, {
+        const normalizedType: 'movie' | 'series' = item.type === 'series' ? 'series' : 'movie';
+        const compositeKey = `${normalizedType}:${item.id}`;
+        const prev = map.get(compositeKey);
+        map.set(compositeKey, {
           ...prev,
           ...item,
-          type: item.type || prev?.type || 'movie',
+          type: item.type || prev?.type || normalizedType,
           tmdbId: item.tmdbId ?? prev?.tmdbId,
           imdbId: item.imdbId ?? prev?.imdbId,
           isAnime: Boolean(item.isAnime || prev?.isAnime),
@@ -61,7 +65,7 @@ export const getAllCatalogItems = (): CatalogItem[] => {
   };
 
   if (featured) {
-    map.set(featured.id, {
+    map.set(`movie:${featured.id}`, {
       id: featured.id,
       tmdbId: featured.tmdbId,
       imdbId: featured.imdbId,
@@ -94,11 +98,22 @@ export const getAllCatalogItems = (): CatalogItem[] => {
 
   cachedCatalogItems = Array.from(map.values()).filter(isMediaAvailable);
   cachedCatalogMap = new Map<number, CatalogItem>();
+  cachedCatalogTypedMap = new Map<string, CatalogItem>();
   for (const item of cachedCatalogItems) {
-    cachedCatalogMap.set(item.id, item);
-    if (item.tmdbId) cachedCatalogMap.set(item.tmdbId, item);
+    const t: 'movie' | 'series' = item.type === 'series' ? 'series' : 'movie';
+    cachedCatalogTypedMap.set(`${t}:${item.id}`, item);
+    if (item.tmdbId) cachedCatalogTypedMap.set(`${t}:${item.tmdbId}`, item);
+    if (!cachedCatalogMap.has(item.id)) cachedCatalogMap.set(item.id, item);
+    if (item.tmdbId && !cachedCatalogMap.has(item.tmdbId)) cachedCatalogMap.set(item.tmdbId, item);
   }
   return cachedCatalogItems;
+};
+
+export const getCatalogItemByTypeAndId = (id: number, type: 'movie' | 'series'): CatalogItem | undefined => {
+  if (!cachedCatalogTypedMap) {
+    getAllCatalogItems();
+  }
+  return cachedCatalogTypedMap!.get(`${type}:${Number(id)}`);
 };
 
 export const getCatalogByIdMap = (): Map<number, CatalogItem> => {
@@ -295,7 +310,7 @@ const buildCatalogItemFromTmdb = (details: TMDBDetails, type: 'movie' | 'series'
   title: (details.title || details.name || "Sem título").toUpperCase(),
   imageUrl: formatImageUrl(details.poster_path, 'w500'),
   posterUrl: formatImageUrl(details.poster_path, 'w500'),
-  backdropUrl: formatImageUrl(details.backdrop_path || details.poster_path, 'original'),
+  backdropUrl: formatResponsiveBackdropUrl(details.backdrop_path || details.poster_path),
   type,
   genres: (details.genres || []).map(g => g.name),
   synopsis: details.overview || "Sem sinopse disponível em português.",

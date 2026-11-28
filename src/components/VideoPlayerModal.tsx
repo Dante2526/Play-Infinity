@@ -1996,6 +1996,15 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (!activeIframeUrl || error) return;
     if (selectedServerKey === 'srv_consumet' || activeIframeUrl.includes('anime-stream')) return;
+    // URLs locais offline (blob:/capacitor:/file:/_capacitor_file_) nunca devem acionar fallback de rede
+    if (
+      activeIframeUrl.startsWith("blob:") ||
+      activeIframeUrl.startsWith("capacitor://") ||
+      activeIframeUrl.startsWith("file://") ||
+      /^https?:\/\/localhost\/_capacitor_file_\//.test(activeIframeUrl)
+    ) {
+      return;
+    }
     const isWatchplay = selectedServerKey === 'srv_watchplay' || activeIframeUrl.includes('watchplay');
     const isMixdrop = selectedServerKey === 'srv_mixdrop' || activeIframeUrl.includes('md-stream') || activeIframeUrl.includes('mixdrop') || activeIframeUrl.includes('mxdrop');
     // Allow bounded source selection, token renewal and one alternate file (and 1.3MB–3.1MB faststart moov headers on 1h episodes).

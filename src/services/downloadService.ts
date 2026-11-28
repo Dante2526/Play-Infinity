@@ -2,7 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
-import { saveBlob, getBlob, deleteBlob } from "./offlineStorage";
+import { saveBlob, getBlob, deleteBlob, clearAllBlobs } from "./offlineStorage";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
 const ORACLE_PROXY_BASE = getApiBaseUrl();
@@ -71,26 +71,42 @@ export function recordDownload(item: Omit<DownloadHistoryItem, "timestamp">): vo
 }
 
 /**
- * Remove um item do histórico de downloads
+ * Remove um item do histórico de downloads, cancela download em andamento (se houver)
+ * e apaga o arquivo/blob offline correspondente para liberar espaço no dispositivo.
  */
 export function removeDownloadFromHistory(id: string): void {
   try {
+    const activeCtrl = activeDownloadControllers.get(id);
+    if (activeCtrl) {
+      activeCtrl.abort();
+      activeDownloadControllers.delete(id);
+    }
+    if (currentActiveDownload && currentActiveDownload.id === id) {
+      dismissActiveDownload();
+    }
     const history = getDownloadHistory();
     const filtered = history.filter(h => h.id !== id);
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(filtered));
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: filtered }));
+    void deleteBlob(id);
   } catch (err) {
     console.warn("[DownloadService] Erro ao remover do histórico:", err);
   }
 }
 
 /**
- * Limpa todo o histórico de downloads
+ * Limpa todo o histórico de downloads, aborta transferências ativas e libera blobs offline.
  */
 export function clearDownloadHistory(): void {
   try {
+    for (const ctrl of activeDownloadControllers.values()) {
+      ctrl.abort();
+    }
+    activeDownloadControllers.clear();
+    dismissActiveDownload();
     safeLocalStorage.removeItem(DOWNLOAD_HISTORY_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: [] }));
+    void clearAllBlobs();
   } catch (err) {
     console.warn("[DownloadService] Erro ao limpar histórico:", err);
   }
@@ -199,11 +215,12 @@ export interface ActiveDownload {
   quality?: string;
   progress: number;
   speed: string;
-  status: "starting" | "downloading" | "completed";
+  status: "starting" | "downloading" | "completed" | "error";
 }
 
 let currentActiveDownload: ActiveDownload | null = null;
 let activeDownloadTimer: any = null;
+const activeDownloadControllers = new Map<string, AbortController>();
 
 export function getActiveDownload(): ActiveDownload | null {
   return currentActiveDownload;
@@ -397,9 +414,33 @@ export function triggerDirectDownload(
       quality: meta.quality
     });
 
-    // NOVO: fetch + save blob no IndexedDB pra reprodução offline real.
-    // Acompanha o progresso REAL do download e atualiza a barra bidirecional.
-    // Em vez de animação fake, usa response.body.getReader() pra ler chunks.
+    // Cancela eventual download anterior do mesmo item antes de iniciar novo
+    const prevCtrl = activeDownloadControllers.get(id);
+    if (prevCtrl) prevCtrl.abort();
+    const abortController = new AbortController();
+    activeDownloadControllers.set(id, abortController);
+
+    const markDownloadFailed = (reasonLabel: string) => {
+      if (currentActiveDownload && currentActiveDownload.id === id) {
+        currentActiveDownload = {
+          ...currentActiveDownload,
+          status: "error",
+          speed: reasonLabel,
+          progress: 0,
+        };
+        window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
+      }
+      // Remove registro quebrado que nunca concluiu blob offline para não ficar preso em "Preparando offline..."
+      const existing = getDownloadHistory().find(h => h.id === id);
+      if (existing && !existing.hasOfflineBlob) {
+        const filtered = getDownloadHistory().filter(h => h.id !== id);
+        safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(filtered));
+        window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: filtered }));
+      }
+    };
+
+    // NOVO: fetch + save blob no IndexedDB/Filesystem pra reprodução offline real.
+    // Acompanha o progresso REAL do download e respeita cancelamento via AbortController.
     (async () => {
       try {
         // PARA a animação fake do startActiveDownloadProgress — vamos usar progresso real
@@ -412,19 +453,11 @@ export function triggerDirectDownload(
         const resolvedUrl = (isNative && url.startsWith('/'))
           ? `${getApiBaseUrl() || 'https://play-infinity.stream'}${url}`
           : url;
-        const response = await fetch(resolvedUrl);
+        const response = await fetch(resolvedUrl, { signal: abortController.signal });
+        if (abortController.signal.aborted) return;
         if (!response.ok) {
           console.warn(`[downloadService] Fetch do blob falhou: HTTP ${response.status}`);
-          // Marca erro no progresso
-          if (currentActiveDownload && currentActiveDownload.id === id) {
-            currentActiveDownload = {
-              ...currentActiveDownload,
-              status: "completed",
-              speed: "Falhou",
-              progress: 100,
-            };
-            window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-          }
+          markDownloadFailed(`Erro HTTP ${response.status}`);
           return;
         }
 
@@ -437,11 +470,17 @@ export function triggerDirectDownload(
         if (!reader) {
           // Fallback: usa response.blob() direto (sem progress)
           const blob = await response.blob();
+          if (abortController.signal.aborted) return;
           if (blob.size < 1024) {
             console.warn(`[downloadService] Blob muito pequeno (${blob.size}B), provavelmente erro`);
+            markDownloadFailed("Arquivo inválido");
             return;
           }
           await saveBlob(id, blob, fileName || `${meta.title}.mp4`);
+          if (abortController.signal.aborted) {
+            void deleteBlob(id);
+            return;
+          }
           markOfflineBlobReady(id, blob.size);
           return;
         }
@@ -451,7 +490,6 @@ export function triggerDirectDownload(
         let lastUpdateAt = Date.now();
         let lastReceivedAt = Date.now();
         let lastReceivedLength = 0;
-        let throttleTimer = 0;
 
         // Atualiza o status pra "downloading"
         if (currentActiveDownload && currentActiveDownload.id === id) {
@@ -465,8 +503,16 @@ export function triggerDirectDownload(
         }
 
         while (true) {
+          if (abortController.signal.aborted) {
+            try { await reader.cancel(); } catch {}
+            return;
+          }
           const { done, value } = await reader.read();
           if (done) break;
+          if (abortController.signal.aborted) {
+            try { await reader.cancel(); } catch {}
+            return;
+          }
 
           chunks.push(value);
           receivedLength += value.length;
@@ -508,14 +554,21 @@ export function triggerDirectDownload(
           }
         }
 
+        if (abortController.signal.aborted) return;
+
         // Concatena todos os chunks num único blob
         const blob = new Blob(chunks, { type: "video/mp4" });
         if (blob.size < 1024) {
           console.warn(`[downloadService] Blob final muito pequeno (${blob.size}B), provavelmente erro`);
+          markDownloadFailed("Arquivo inválido");
           return;
         }
 
         await saveBlob(id, blob, fileName || `${meta.title}.mp4`);
+        if (abortController.signal.aborted) {
+          void deleteBlob(id);
+          return;
+        }
         console.log(`[downloadService] Blob offline salvo: ${(blob.size / 1024 / 1024).toFixed(1)}MB pra id=${id}`);
 
         // Marca no histórico que o blob offline tá pronto
@@ -532,16 +585,14 @@ export function triggerDirectDownload(
           window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
         }
       } catch (err: any) {
+        if (abortController.signal.aborted || err?.name === "AbortError") {
+          return;
+        }
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
-        // Marca erro no progresso
-        if (currentActiveDownload && currentActiveDownload.id === id) {
-          currentActiveDownload = {
-            ...currentActiveDownload,
-            status: "completed",
-            speed: "Erro no download",
-            progress: 100,
-          };
-          window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
+        markDownloadFailed("Erro no download");
+      } finally {
+        if (activeDownloadControllers.get(id) === abortController) {
+          activeDownloadControllers.delete(id);
         }
       }
     })();

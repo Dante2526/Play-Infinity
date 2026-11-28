@@ -153,6 +153,7 @@ export function ProviderPage({
   const [totalCount, setTotalCount] = useState<number>(0);
   const gridSectionRef = useRef<HTMLDivElement>(null);
   const isInitialMount = useRef<boolean>(true);
+  const prevProviderRef = useRef(provider);
 
   const scrollToGrid = () => {
     if (gridSectionRef.current) {
@@ -169,6 +170,13 @@ export function ProviderPage({
   // Fetch from TMDB Discover API to get the real full catalog of this streaming
   useEffect(() => {
     let isMounted = true;
+    const providerChanged = prevProviderRef.current !== provider;
+    prevProviderRef.current = provider;
+    const effectivePage = providerChanged ? 1 : currentPage;
+    if (providerChanged) {
+      if (currentPage !== 1) setCurrentPage(1);
+      if (filterGenre !== 'all') setFilterGenre('all');
+    }
     setLoading(true);
 
     const loadProviderData = async () => {
@@ -201,7 +209,7 @@ export function ProviderPage({
         };
 
         if (filterType === 'movie') {
-          const res = await getProviderMovies(provider, currentPage, moviesSortBy, releaseDateParam);
+          const res = await getProviderMovies(provider, effectivePage, moviesSortBy, releaseDateParam);
           if (!isMounted) return;
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = res.results
@@ -215,7 +223,7 @@ export function ProviderPage({
             setTotalPages(1);
           }
         } else if (filterType === 'series') {
-          const res = await getProviderSeries(provider, currentPage, sortBy, releaseDateParam);
+          const res = await getProviderSeries(provider, effectivePage, sortBy, releaseDateParam);
           if (!isMounted) return;
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = res.results
@@ -231,8 +239,8 @@ export function ProviderPage({
         } else {
           // Both (séries + filmes)
           const [seriesRes, moviesRes] = await Promise.all([
-            getProviderSeries(provider, currentPage, sortBy, releaseDateParam),
-            getProviderMovies(provider, currentPage, moviesSortBy, releaseDateParam)
+            getProviderSeries(provider, effectivePage, sortBy, releaseDateParam),
+            getProviderMovies(provider, effectivePage, moviesSortBy, releaseDateParam)
           ]);
           if (!isMounted) return;
 

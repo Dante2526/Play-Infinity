@@ -1,0 +1,66 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const ROOT = path.resolve(__dirname, '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e marca status error em falhas', () => {
+  const storage = read('src/services/offlineStorage.ts');
+  assert.match(storage, /export async function clearAllBlobs\(\)/);
+
+  const dl = read('src/services/downloadService.ts');
+  assert.match(dl, /activeDownloadControllers = new Map<string, AbortController>\(\)/);
+  assert.match(dl, /status:\s*"starting"\s*\|\s*"downloading"\s*\|\s*"completed"\s*\|\s*"error"/);
+  assert.match(dl, /activeCtrl\.abort\(\)/);
+  assert.match(dl, /void deleteBlob\(id\)/);
+  assert.match(dl, /void clearAllBlobs\(\)/);
+  assert.match(dl, /fetch\(resolvedUrl,\s*\{\s*signal:\s*abortController\.signal\s*\}\)/);
+  assert.match(dl, /status:\s*"error"/);
+
+  const page = read('src/pages/DownloadsPage.tsx');
+  assert.match(page, /URL\.revokeObjectURL\(activeBlobUrlRef\.current\)/);
+
+  const widget = read('src/components/FloatingDownloadWidget.tsx');
+  assert.match(widget, /activeDownload\.status === "error"/);
+
+  const modal = read('src/components/VideoPlayerModal.tsx');
+  assert.match(modal, /activeIframeUrl\.startsWith\("blob:"\)/);
+  assert.match(modal, /_capacitor_file_/);
+});
+
+test('Bug 2: playbackHistory aplica sanitizeForFirestore em todos os setDoc de not-found', () => {
+  const src = read('src/services/playbackHistory.ts');
+  // Garante que nenhuma escrita Firestore envia `historicoReproducao: store` cru (com undefined)
+  assert.equal(/historicoReproducao:\s*store\b/.test(src), false);
+  const sanitizedCount = (src.match(/historicoReproducao:\s*sanitizeForFirestore\(/g) || []).length;
+  assert.ok(sanitizedCount >= 6, `Esperava >= 6 usos de sanitizeForFirestore, encontrado ${sanitizedCount}`);
+});
+
+test('Bug 3: favorites e /api/track-play isolam movie vs series com o mesmo TMDB ID', () => {
+  const fav = read('src/services/favorites.ts');
+  assert.match(fav, /const map = new Map<string, CatalogItem>\(\)/);
+  assert.match(fav, /const compositeKey = `\$\{normalizedType\}:\$\{item\.id\}`/);
+  assert.match(fav, /export const getCatalogItemByTypeAndId/);
+  assert.equal(fav.includes("formatImageUrl(details.backdrop_path || details.poster_path, 'original')"), false);
+
+  const catalog = read('server/routes/catalog.ts');
+  assert.match(catalog, /tmdb:\$\{safeType\}:\$\{tmdbId\}/);
+  assert.match(catalog, /it\.type === safeType/);
+});
+
+test('Bug 4: GlobalCatalogPage e ProviderPage resetam paginação sincronamente sem fetch fantasma', () => {
+  const globalCat = read('src/pages/GlobalCatalogPage.tsx');
+  assert.match(globalCat, /const prevTypeRef = useRef\(type\)/);
+  assert.match(globalCat, /const effectivePage = typeChanged \? 1 : currentPage/);
+  assert.match(globalCat, /discoverMovies\(effectivePage/);
+  assert.match(globalCat, /discoverSeries\(effectivePage/);
+
+  const provider = read('src/pages/ProviderPage.tsx');
+  assert.match(provider, /const prevProviderRef = useRef\(provider\)/);
+  assert.match(provider, /const effectivePage = providerChanged \? 1 : currentPage/);
+  assert.match(provider, /if \(filterGenre !== 'all'\) setFilterGenre\('all'\)/);
+  assert.match(provider, /getProviderMovies\(provider, effectivePage/);
+  assert.match(provider, /getProviderSeries\(provider, effectivePage/);
+});

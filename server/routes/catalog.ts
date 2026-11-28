@@ -143,9 +143,10 @@ const router = Router();
         return res.status(400).json({ success: false, error: "Título inválido ou não fornecido." });
       }
 
-      // Chave de desduplicação por título normalizado
+      // Validação estrita de campos (antes da chave de desduplicação para isolar movie vs series com mesmo TMDB ID)
+      const safeType = type === "series" ? "series" : "movie";
       const normTitle = cleanTitle.toUpperCase();
-      const dedupeKey = tmdbId ? `tmdb:${tmdbId}` : `title:${normTitle}`;
+      const dedupeKey = tmdbId ? `tmdb:${safeType}:${tmdbId}` : `title:${safeType}:${normTitle}`;
 
       // 2. Verificação de rate-limit e anti-inflação de views por IP
       const rateCheck = checkTrackPlayRateLimit(clientIp, dedupeKey);
@@ -153,17 +154,19 @@ const router = Router();
         return res.status(429).json({ success: false, error: rateCheck.error || "Muitas requisições. Aguarde um momento." });
       }
 
-      // Validação estrita de campos
-      const safeType = type === "series" ? "series" : "movie";
       const allowedQualities = ["HD", "FHD", "4K", "CAM", "SD"];
       const safeQuality = allowedQualities.includes(quality) ? quality : "HD";
       const safeImageUrl = sanitizeString(imageUrl, 500) || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=800&q=80";
       const safeBackdropUrl = sanitizeString(backdropUrl, 500) || safeImageUrl;
       const safePlayerUrl = sanitizeString(playerUrl, 500);
 
-      // Procura por tmdbId ou título normalizado diretamente na RAM
+      // Procura por tmdbId/id/título respeitando safeType (filme e série com mesmo TMDB ID nunca colidem)
       let existing = mostWatchedMemoryCache.find(
-        (it) => (tmdbId && it.tmdbId === Number(tmdbId)) || (id && it.id === id) || it.title.toUpperCase() === normTitle
+        (it) =>
+          it.type === safeType &&
+          ((tmdbId && it.tmdbId === Number(tmdbId)) ||
+            (id && String(it.id) === String(id)) ||
+            it.title.toUpperCase() === normTitle)
       );
 
       if (existing) {

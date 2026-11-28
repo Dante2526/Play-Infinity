@@ -23,7 +23,8 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
 
   if (!activeDownload) return null;
 
-  const isCompleted = activeDownload.progress >= 100;
+  const isError = activeDownload.status === "error";
+  const isCompleted = !isError && (activeDownload.status === "completed" || activeDownload.progress >= 100);
 
   return (
     <div className="fixed bottom-20 sm:bottom-6 right-3 sm:right-6 z-50 max-w-sm sm:max-w-md w-[calc(100%-1.5rem)] animate-in fade-in slide-in-from-bottom-6 duration-300 pointer-events-auto">
@@ -89,7 +90,13 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
             height="h-5"
             colorScheme="orange"
             showPercentage={true}
-            statusText={isCompleted ? "Download Pronto no Navegador" : "Iniciando transferência direta..."}
+            statusText={
+              isError
+                ? "Falha ao baixar — tente novamente"
+                : isCompleted
+                  ? "Download concluído"
+                  : "Iniciando transferência direta..."
+            }
           />
         </div>
 

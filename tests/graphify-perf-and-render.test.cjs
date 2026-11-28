@@ -63,6 +63,7 @@ async function compileTsService(relPath, virtualName) {
             export const getDetails = async () => null;
             export const getSeriesDetails = async () => null;
             export const formatImageUrl = (p) => p || '';
+            export const formatResponsiveBackdropUrl = (p) => p || '';
             export const getMovieDetails = async () => null;
             export const FALLBACK_POSTER_IMAGE = '';
             export const FALLBACK_BACKDROP_IMAGE = '';

@@ -117,6 +117,16 @@ export function DownloadsPage({
   // PRIMEIRO tenta tocar do blob offline (IndexedDB) — se existir, é playback 100% offline.
   // Se não tem blob salvo, faz fallback pra streaming do mixdrop do backend.
   const [isPreparingPlay, setIsPreparingPlay] = useState<string | null>(null);
+  const activeBlobUrlRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (activeBlobUrlRef.current) {
+        try { URL.revokeObjectURL(activeBlobUrlRef.current); } catch {}
+        activeBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const handlePlay = async (item: DownloadHistoryItem) => {
     if (!onPlay) {
@@ -140,7 +150,11 @@ export function DownloadsPage({
           console.log(`[DownloadsPage] Reproduzindo offline (mobile, file://): ${stored.size ? (stored.size / 1024 / 1024).toFixed(1) + 'MB' : '?'} de "${item.title}"`);
         } else if (stored.blob && stored.blob.size > 1024) {
           // Web — cria blob URL a partir do blob no IndexedDB
+          if (activeBlobUrlRef.current) {
+            try { URL.revokeObjectURL(activeBlobUrlRef.current); } catch {}
+          }
           playUrl = URL.createObjectURL(stored.blob);
+          activeBlobUrlRef.current = playUrl;
           console.log(`[DownloadsPage] Reproduzindo offline (web, blob): ${(stored.blob.size / 1024 / 1024).toFixed(1)}MB de "${item.title}"`);
         }
 
@@ -238,7 +252,7 @@ export function DownloadsPage({
               </div>
               <button
                 onClick={() => {
-                  if (confirm("Deseja realmente limpar a sua lista de downloads? (Os arquivos já baixados continuarão salvos no seu aparelho)")) {
+                  if (confirm(isNativeApp ? "Deseja realmente limpar todos os downloads e liberar o espaço offline do aplicativo?" : "Deseja realmente limpar toda a lista e os dados offline salvos no navegador?")) {
                     clearDownloadHistory();
                   }
                 }}

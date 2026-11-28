@@ -284,12 +284,16 @@ function syncStoreToCloud(store: Record<string, PlaybackHistoryItem>) {
       });
     } catch (e: any) {
       if (e.code === 'not-found') {
-        const userRef = doc(db, "usuarios", user.uid);
-        const deletedStore = getDeletedStore();
-        await setDoc(userRef, { 
-          historicoReproducao: store,
-          historicoRemovido: deletedStore
-        }, { merge: true });
+        try {
+          const userRef = doc(db, "usuarios", user.uid);
+          const deletedStore = getDeletedStore();
+          await setDoc(userRef, { 
+            historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
+            historicoRemovido: deletedStore
+          }, { merge: true });
+        } catch (setErr) {
+          console.warn("[Firestore Sync] Falha ao criar documento inicial de histórico:", setErr);
+        }
       } else {
         console.warn("[Firestore Sync] Falha ao sincronizar histórico:", e);
       }
@@ -318,7 +322,7 @@ async function syncStoreToCloudImmediate(store: Record<string, PlaybackHistoryIt
       try {
         const userRef = doc(db, "usuarios", user.uid);
         await setDoc(userRef, { 
-          historicoReproducao: store,
+          historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
           historicoRemovido: deletedStore
         }, { merge: true });
       } catch {}
@@ -347,7 +351,7 @@ function flushPendingHistorySync(): void {
     .catch((e: any) => {
       if (e.code === 'not-found') {
         return setDoc(doc(db, "usuarios", user.uid), { 
-          historicoReproducao: store,
+          historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
           historicoRemovido: deletedStore 
         }, { merge: true })
           .catch(() => {});

@@ -57,10 +57,7 @@ export function GlobalCatalogPage({
   const [sortBy, setSortBy] = useState<string>('popularity.desc');
   const gridSectionRef = useRef<HTMLDivElement>(null);
   const isInitialMount = useRef<boolean>(true);
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [type]);
+  const prevTypeRef = useRef(type);
 
   const scrollToGrid = () => {
     if (gridSectionRef.current) {
@@ -93,6 +90,12 @@ export function GlobalCatalogPage({
   // Fetch from TMDB Discover API
   useEffect(() => {
     let isMounted = true;
+    const typeChanged = prevTypeRef.current !== type;
+    prevTypeRef.current = type;
+    const effectivePage = typeChanged ? 1 : currentPage;
+    if (typeChanged && currentPage !== 1) {
+      setCurrentPage(1);
+    }
     setLoading(true);
 
     const loadCatalog = async () => {
@@ -102,7 +105,7 @@ export function GlobalCatalogPage({
         const targetYear = selectedYearObj?.year;
 
         if (type === 'movies') {
-          const res = await discoverMovies(currentPage, genreId, sortBy, targetYear);
+          const res = await discoverMovies(effectivePage, genreId, sortBy, targetYear);
           if (!isMounted) return;
 
           if (res && res.results && res.results.length > 0) {
@@ -136,7 +139,7 @@ export function GlobalCatalogPage({
           }
         } else {
           // Séries
-          const res = await discoverSeries(currentPage, genreId, sortBy, targetYear);
+          const res = await discoverSeries(effectivePage, genreId, sortBy, targetYear);
           if (!isMounted) return;
 
           if (res && res.results && res.results.length > 0) {
