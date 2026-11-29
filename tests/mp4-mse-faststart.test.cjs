@@ -440,7 +440,7 @@ test('streamtape proxy-iframe defers autoplay until canplay when MSE attaches, e
         windowListeners.get(type).push(fn);
       },
       dispatchMessage(data) {
-        for (const fn of (windowListeners.get('message') || [])) fn({ data });
+        for (const fn of (windowListeners.get('message') || [])) fn({ data, source: sandboxWindow.parent });
       },
     };
     if (mseAvailable) {

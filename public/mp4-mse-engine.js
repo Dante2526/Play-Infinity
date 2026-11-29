@@ -324,7 +324,10 @@
       if (entryType === 'mp4a') {
         for (const childStart of candidateChildOffsets(bytes, entryStart, entryEnd, 28)) {
           if (childStart + 8 <= entryEnd && type4(bytes, childStart + 4) === 'esds') {
-            const aot = parseEsdsAudioObjectType(bytes, childStart + 8, u32(bytes, childStart) - 8);
+            const boxEnd = Math.min(entryEnd, childStart + u32(bytes, childStart));
+            const payloadStart = childStart + 8;
+            const descStart = (payloadStart + 4 < boxEnd && bytes[payloadStart + 4] === 0x03) ? payloadStart + 4 : payloadStart;
+            const aot = parseEsdsAudioObjectType(bytes, descStart, boxEnd);
             return 'mp4a.40.' + (aot || 2);
           }
         }
@@ -420,8 +423,19 @@
     return w.build();
   }
 
+  /** Seleciona no máximo 1 track de vídeo + 1 de áudio (MSE rejeita >1 track do mesmo tipo). */
+  function selectedMseTracks(parsed) {
+    const video = parsed.tracks.find(function (t) { return t.handler === 'vide'; });
+    const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
+    const list = [];
+    if (video) list.push(video);
+    if (audio) list.push(audio);
+    return list;
+  }
+
   /** Moov fragmentado: duration zerada, stbl vazia, + mvex/trex. */
   function rewriteMoov(parsed) {
+    const tracks = selectedMseTracks(parsed);
     const out = new BoxWriter();
     out.box('moov', function (m) {
       // ---- mvhd v0 (100 bytes de payload)
@@ -435,9 +449,11 @@
         mv.u32(0); mv.u32(0);             // reserved
         mv.matrix();                      // 36
         mv.u32(0); mv.u32(0); mv.u32(0); mv.u32(0); mv.u32(0); mv.u32(0); // pre_defined
-        mv.u32(parsed.tracks.length + 1); // next_track_id
+        let maxTrackId = 0;
+        for (const tr of tracks) if (tr.trackId > maxTrackId) maxTrackId = tr.trackId;
+        mv.u32(maxTrackId + 1); // next_track_id
       });
-      for (const track of parsed.tracks) {
+      for (const track of tracks) {
         m.box('trak', function (t) {
           // ---- tkhd v0 (84 bytes de payload)
           t.box('tkhd', function (tk) {
@@ -494,7 +510,7 @@
         });
       }
       m.box('mvex', function (mx) {
-        for (const track of parsed.tracks) {
+        for (const track of tracks) {
           mx.box('trex', function (tx) {
             tx.u8(0); tx.u24(0);            // version + flags (FullBox!)
             tx.u32(track.trackId);
@@ -589,7 +605,7 @@
     // descarta media segments que não abrem com sync sample; o alinhamento
     // por GOP (plan) já garante isso.
     const trackWindows = [];
-    for (const track of parsed.tracks) {
+    for (const track of selectedMseTracks(parsed)) {
       const win = [];
       if (track === video && plan.videoStartIdx >= 0) {
         for (let i = plan.videoStartIdx; i < track.samples.length; i++) {
@@ -695,6 +711,7 @@
     const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
     if (video && video.sampleEntryType.indexOf('avc') !== 0) return null; // hev1/etc → sem MSE
     if (video && !video.codec) return null;
+    if (audio && audio.sampleEntryType !== 'mp4a') return null; // ac-3/ec-3/mp3 → fallback nativo imediato
     const codecs = [];
     if (video) codecs.push(video.codec);
     if (audio) codecs.push(audio.codec || 'mp4a.40.2');
@@ -1122,7 +1139,7 @@
     }
 
     function tick() {
-      if (engine.destroyed || !sb || fetchingWindow || eosQueued) return;
+      if (engine.destroyed || !sb || fetchingWindow || eosQueued || restoring) return;
       if (durationSec && nextWindowStart >= durationSec - 0.05) { maybeEos(); return; }
       if (bufferedAhead() < opts.bufferAhead) {
         loadNextWindow();

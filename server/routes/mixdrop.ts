@@ -243,7 +243,7 @@ const router = Router();
             }
           </style>
           <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
-          <script src="/mp4-mse-engine.js?v=3"></script>
+          <script src="/mp4-mse-engine.js?v=4"></script>
         </head>
         <body>
           <div id="artplayer-container"></div>
@@ -270,6 +270,7 @@ const router = Router();
                 var pos = (el && el.currentTime) || initialResumeAt || 0;
                 if (el) {
                   el.src = videoUrl;
+                  try { el.load(); } catch (e) {}
                   var started = false;
                   var startPlayback = function () {
                     if (started) return;
@@ -284,9 +285,15 @@ const router = Router();
                     var p = el.play();
                     if (p && p.catch) {
                       p.catch(function () {
-                        if (window.artInstance && window.artInstance.play) {
-                          window.artInstance.play().catch(function () {});
-                        }
+                        el.muted = true;
+                        el.play().then(function () {
+                          try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
+                          sendStatus();
+                        }).catch(function () {
+                          if (window.artInstance && window.artInstance.play) {
+                            window.artInstance.play().catch(function () {});
+                          }
+                        });
                       });
                     }
                   };

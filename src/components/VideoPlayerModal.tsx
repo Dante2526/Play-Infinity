@@ -32,8 +32,8 @@ import { getAvailableEpisodes, getAvailableSeasonsForSeries } from "../services/
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../services/playbackHealth";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
-import { Capacitor, registerPlugin } from '@capacitor/core';
-const PiP = registerPlugin<any>('PiP');
+import { Capacitor } from '@capacitor/core';
+import { PiP } from '../utils/pipPlugin';
 import { StatusBar } from '../utils/statusBar';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { Chromecast } from '@caprockapps/capacitor-chromecast';
@@ -1943,7 +1943,7 @@ export function VideoPlayerModal({
       retrySameServerRef.current = true;
       forceRetrySameServerRef.current = false;
       hasSeekedInitialTimeRef.current = false;
-      handleServerSwitch(selectedServerKey);
+      handleServerSwitch(selectedServerKey, true);
       return;
     }
 
@@ -3701,10 +3701,11 @@ export function VideoPlayerModal({
                   <button
                     onClick={() => {
                       fallbackAttemptsRef.current.clear();
-    startupExpandedRef.current=false;
+                      startupExpandedRef.current = false;
                       setError(null);
                       setIsLoading(true);
-                      const srv = servers[0];
+                      const retryHealth = serverHealth.identity === healthIdentity ? serverHealth.servers : {};
+                      const srv = servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
                       if (srv) {
                         handleServerSwitch(srv.key);
                       } else {

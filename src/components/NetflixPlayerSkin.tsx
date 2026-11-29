@@ -37,11 +37,10 @@ import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
 import type { PlayerVoiceAction } from "../utils/voiceCommandParser";
 import { savePlaybackProgress } from "../services/playbackHistory";
 import { getTimelinePreviewImages } from "../services/tmdb";
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor } from "@capacitor/core";
 import { parseVtt, findActiveSubtitleText, type VttCue } from "../utils/vttParser";
 import { computeNextEpisode } from "../utils/playerIntegration";
-
-const PiP = registerPlugin<any>("PiP");
+import { PiP } from "../utils/pipPlugin";
 
 export interface NetflixPlayerStatus {
   currentTime: number;

@@ -24,8 +24,8 @@ import { LiveChannel } from '../data/liveChannels';
 import { ChannelLogo } from './ChannelLogo';
 import { CastModal } from './CastModal';
 import { detectConnectionQuality } from '../services/networkQuality';
-import { Capacitor, registerPlugin } from '@capacitor/core';
-const PiP = registerPlugin<any>('PiP');
+import { Capacitor } from '@capacitor/core';
+import { PiP } from '../utils/pipPlugin';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { StatusBar } from '../utils/statusBar';
 
