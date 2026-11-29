@@ -183,14 +183,24 @@ test('mp4-mse-engine: buildMime rejeita áudio não-mp4a (ex: ac-3) para fallbac
     /function tick\(\)\s*\{\s*if\s*\([^)]*\|\|\s*restoring\)\s*return;/,
     'tick() deve aguardar restoring antes de chamar loadNextWindow()'
   );
+  assert.match(
+    src,
+    /function onSeeking\(\)\s*\{\s*if\s*\([^)]*\|\|\s*restoring\)\s*return;/,
+    'onSeeking() deve ignorar seeks espúrios enquanto restoring está ativo'
+  );
+  assert.match(
+    src,
+    /moovSize\s*>\s*4\s*\*\s*1024\s*\*\s*1024/,
+    'MSE deve aceitar moov faststart até 4MB (episódios de 45-65min)'
+  );
 });
 
-test('MixDrop e StreamTape: cache-bust ?v=4 no MSE engine, load() e retomada/autoplay no mseNative', () => {
+test('MixDrop e StreamTape: cache-bust ?v=5 no MSE engine, load() e retomada/autoplay no mseNative', () => {
   const mixdrop = fs.readFileSync(path.join(ROOT, 'server/routes/mixdrop.ts'), 'utf8');
   const streamtape = fs.readFileSync(path.join(ROOT, 'server/routes/streamtapeRoutes.ts'), 'utf8');
 
-  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=4/);
-  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=4/);
+  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=5/);
+  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=5/);
 
   assert.match(
     mixdrop,

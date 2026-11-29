@@ -866,7 +866,7 @@
       if (truncatedMoov) {
         const moovSize = truncatedMoov.size;
         if (moovSize > 64 * 1024 * 1024) throw new Error('mse_moov_huge');
-        if (truncatedMoov.start < 65536 && moovSize > 512 * 1024) {
+        if (truncatedMoov.start < 65536 && moovSize > 4 * 1024 * 1024) {
           throw new Error('mse_moov_faststart_native');
         }
         const moovEnd = truncatedMoov.start + moovSize;
@@ -1008,7 +1008,9 @@
                 appendQueue.push(frag.data);
                 nextWindowStart = frag.windowEndSec;
                 lastAppendedEndSec = Math.max(lastAppendedEndSec, frag.windowEndSec);
-                pendingRestore = rp.restoreTime; // início real (keyframe) da janela
+                pendingRestore = (rp.startAt >= rp.restoreTime && rp.startAt < frag.windowEndSec - 0.25)
+                  ? rp.startAt
+                  : rp.restoreTime; // ponto exato dentro do GOP já decodificável
                 log('janela-reset [' + rp.restoreTime.toFixed(1) + ',' + frag.windowEndSec.toFixed(1) + ')');
               }
             } catch (e) { /* janela inválida: scheduler cobre a partir de startAt */ }
@@ -1199,7 +1201,7 @@
     }
 
     function onSeeking() {
-      if (engine.destroyed || !sb) return;
+      if (engine.destroyed || !sb || restoring) return;
       engine.stats.seekEvents++;
       log('SEEKING t=' + video.currentTime.toFixed(2) + ' buf=[' + rangesStr() + ']');
 

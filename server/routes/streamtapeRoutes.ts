@@ -143,7 +143,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <script src="/mp4-mse-engine.js?v=4"></script>
+  <script src="/mp4-mse-engine.js?v=5"></script>
   <style>
     body, html { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
     #container { width: 100%; height: 100%; position: relative; }
@@ -225,6 +225,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       // Posiciona no segundo salvo (URL ?t= ou SEEK recebido antes do readyState >= 1)
       var appliedInitial = false;
       var applySeek = function() {
+        if (window.__piMseEngine && !window.__piMseNative) return;
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
           try { v.currentTime = initialSeek; } catch(e) {}
@@ -268,8 +269,10 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       });
       v.addEventListener("loadeddata", tryAutoPlay);
       v.addEventListener("canplay", tryAutoPlay);
-      v.addEventListener("play", function() {
+      v.addEventListener("playing", function() {
         hasEverPlayed = true;
+      });
+      v.addEventListener("play", function() {
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
       });
       v.addEventListener("pause", function() {

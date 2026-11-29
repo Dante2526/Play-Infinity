@@ -2367,18 +2367,19 @@ export function VideoPlayerModal({
         if (data.duration > 0 && !metadataStartedRef.current) {
           metadataStartedRef.current = true;
           const target = lastKnownTimeRef.current;
+          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrl || "");
           if (target > 2 && !hasSeekedInitialTimeRef.current) {
             hasSeekedInitialTimeRef.current = true;
             if (isOfflineMediaRef.current) {
               window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
-            } else {
+            } else if (!urlAlreadyCarriesTime) {
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             }
           }
           if (isOfflineMediaRef.current) {
             window.postMessage({ type: "PLAY" }, "*");
-          } else {
+          } else if (!urlAlreadyCarriesTime) {
             iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
           }
         }
@@ -2415,10 +2416,11 @@ export function VideoPlayerModal({
             // Salto automático para o segundo exato salvo se aberto via "Continuar Assistindo"
             if (lastKnownTimeRef.current && lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
               hasSeekedInitialTimeRef.current = true;
+              const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrl || "");
               try {
                 if (isOfflineMediaRef.current) {
                   window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
-                } else {
+                } else if (!urlAlreadyCarriesTime) {
                   iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: lastKnownTimeRef.current }, "*");
                   iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
                   iframeRef.current?.contentWindow?.postMessage({ type: "seek", time: lastKnownTimeRef.current }, "*");

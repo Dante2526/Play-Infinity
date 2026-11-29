@@ -1,3 +1,11 @@
+## 29/11/2026 — Correção Definitiva de `mse_moov_faststart_native` em Retomada de Episódios Longos ("Você S2:E1" `t=1989`, `mp4-mse-engine.js?v=5`, `streamtapeRoutes.ts`, `mixdrop.ts`, `VideoPlayerModal.tsx`)
+- **Causa raiz comprovada ao vivo no Chromium + produção:**
+  - Em episódios de 45–60 min (*Você S2:E1*), o `moov` mede `1.44 MB` (StreamTape) e `2.07 MB` (MixDrop). Com o corte antigo de `512 KB`, o MSE jogava fora os `256 KB` já baixados (`mse_moov_faststart_native`) e caía no `<video>` nativo, que baixava o `moov` inteiro do zero, sofria rajada de seeks redundantes (`17` requests / `ERR_ABORTED`) e só começava a renderizar aos `13.5–15s` — depois que o modal já havia abortado aos `10.5s` / `12.0s`.
+- **Correções aplicadas:**
+  1. **`public/mp4-mse-engine.js` (`?v=5`):** limiar de `moov` faststart elevado de `512 KB` para `4 MB` (`4 * 1024 * 1024`), costurando o prólogo de `256 KB` sem re-download e baixando apenas `1.5s` do GOP alvo (em benchmark real contra `https://play-infinity.stream`, reduziu a retomada `t=1989` para **`3.90s` no StreamTape** e **`8.54s` no MixDrop**, com zero fallback/aborts); `onSeeking()` agora ignora eventos enquanto `restoring === true`, e `pendingRestore` posiciona em `rp.startAt` quando dentro do GOP decodificado.
+  2. **Eliminação de seeks duplicados (`VideoPlayerModal.tsx`, `streamtapeRoutes.ts`, `mixdrop.ts`):** cache-bust `?v=5`; `VideoPlayerModal` não reenvia `SEEK`/`SEEK_ABSOLUTE`/`PLAY` redundantes na abertura quando `activeIframeUrl` já carrega `?t=` num servidor integrado; `streamtapeRoutes.ts` pula `applySeek` quando o MSE está ativo e move `hasEverPlayed = true` de `"play"` para `"playing"`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **139/139 testes aprovados** (incluindo toda a suíte de CI e `mse-fallback-pip-bugfixes.test.cjs`).
+
 ## 29/11/2026 — Desbloqueio da Pipeline de Deploy (`main.yml` / `mixdrop-routing.test.cjs`) & Limpeza de `holding` no `mseNative` (`server/routes/mixdrop.ts`)
 - **Causa raiz do log persistente (`index-DXJ2EKV2.js`):** a VPS Oracle ainda servia o release antigo `6a136be` porque o job `Deploy Automático para Oracle VPS` (`run 46273783919`) falhou no passo 5 (`tests/mixdrop-routing.test.cjs:104`, que exigia literalmente `resumeAt = 620` no HTML gerado pelo `mixdrop.ts`).
 - **Correções aplicadas:**
