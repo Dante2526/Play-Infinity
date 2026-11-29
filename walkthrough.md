@@ -1,3 +1,9 @@
+## 29/11/2026 — Desbloqueio da Pipeline de Deploy (`main.yml` / `mixdrop-routing.test.cjs`) & Limpeza de `holding` no `mseNative` (`server/routes/mixdrop.ts`)
+- **Causa raiz do log persistente (`index-DXJ2EKV2.js`):** a VPS Oracle ainda servia o release antigo `6a136be` porque o job `Deploy Automático para Oracle VPS` (`run 46273783919`) falhou no passo 5 (`tests/mixdrop-routing.test.cjs:104`, que exigia literalmente `resumeAt = 620` no HTML gerado pelo `mixdrop.ts`).
+- **Correções aplicadas:**
+  - `server/routes/mixdrop.ts`: restaurado `var resumeAt = ...` ao lado de `initialResumeAt`, e adicionado `bufferRecovery.command('SEEK')` dentro do `mseNative` ao posicionar `pos > 1` (garantindo que qualquer estado `holding` prévio seja limpo na transição para o `<video>` nativo).
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e 100% da suíte do `.github/workflows/main.yml` + `mse-fallback-pip-bugfixes.test.cjs` (**69/69 pass**).
+
 ## 29/11/2026 — Correção do Console "Você S2:E1" (`t=1977`): `mse_sourcebuffer`, Fallback Nativo Pausado, Retry `BYSE 502` & Plugin `PiP` Duplicado (`mp4-mse-engine.js`, `mixdrop.ts`, `streamtapeRoutes.ts`, `VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx`, `LivePlayerModal.tsx`, `src/utils/pipPlugin.ts`)
 - **Causas raiz corrigidas:**
   1. **MSE `mse_sourcebuffer` na retomada (`public/mp4-mse-engine.js`):** `tick()` agora respeita `restoring` (impedindo corrida entre `loadNextWindow()` e `rp.preFetch` ao retomar com `initialTime > 1`, ex.: `32:57`); `extractCodec` (`esds` FullBox) lê offset/limite reais, `selectedMseTracks` filtra MP4 dual-audio para no máximo 1 vídeo + 1 áudio no `moov` e no `moof`, e `buildMime` rejeita áudio não-`mp4a` antes do `addSourceBuffer`.

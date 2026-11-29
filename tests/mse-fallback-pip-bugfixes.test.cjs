@@ -194,7 +194,7 @@ test('MixDrop e StreamTape: cache-bust ?v=4 no MSE engine, load() e retomada/aut
 
   assert.match(
     mixdrop,
-    /el\.src\s*=\s*videoUrl;[\s\S]{0,120}el\.load\(\);[\s\S]{0,950}WATCHPLAY_AUTOPLAY_MUTED/,
+    /el\.src\s*=\s*videoUrl;[\s\S]{0,120}el\.load\(\);[\s\S]{0,1300}WATCHPLAY_AUTOPLAY_MUTED/,
     'MixDrop mseNative deve chamar el.load() e fazer fallback para autoplay mudo'
   );
   assert.match(

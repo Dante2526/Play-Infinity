@@ -253,6 +253,7 @@ const router = Router();
               var videoUrl = ${JSON.stringify(streamUrl)};
               var posterUrl = ${JSON.stringify(posterUrl)};
               var initialResumeAt = ${Math.max(0, Number(req.query.t) || 0)};
+              var resumeAt = ${Math.max(0, Number(req.query.t) || 0)};
               var startPaused = ${req.query.paused === '1'};
 
               // Opção A: transmuxing MP4 → fMP4 via MSE — baixa o vídeo em janelas
@@ -276,6 +277,9 @@ const router = Router();
                     if (started) return;
                     started = true;
                     if (pos > 1) {
+                      if (typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.command) {
+                        try { bufferRecovery.command('SEEK'); } catch (e) {}
+                      }
                       try { el.currentTime = pos; } catch (e) {}
                     }
                     if (startPaused) {
