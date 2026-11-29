@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 test('skin keeps loading for empty paused status and permits ready paused media',()=>{
  const src=fs.readFileSync('src/components/NetflixPlayerSkin.tsx','utf8');
- const expression=src.match(/buffering: (data.buffering[^\n]+),/)[1];
+ const expression=src.match(/(?:buffering:|const nextBuffering =) (data\.buffering[^\n;]+)[,;]/)[1];
  for(const [data,expected] of [[{duration:0,currentTime:0,paused:true,buffering:false,readyState:0},true],[{duration:120,currentTime:0,paused:true,buffering:false,readyState:2},false],[{duration:0,currentTime:0,paused:true,buffering:false,readyState:2},false]]){
  assert.equal(vm.runInNewContext(expression,{data,prev:{duration:0,currentTime:0}}),expected);
  }

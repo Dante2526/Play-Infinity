@@ -252,6 +252,8 @@ const router = Router();
               window.parent.postMessage({ type: 'WATCHPLAY_SOURCE', provider: 'mixdrop', fileId: ${scriptJson(fileId)}, source: ${scriptJson(selected?.source || 'direct')}, playerFrameUrl: window.location.href }, '*');
               var videoUrl = ${JSON.stringify(streamUrl)};
               var posterUrl = ${JSON.stringify(posterUrl)};
+              var initialResumeAt = ${Math.max(0, Number(req.query.t) || 0)};
+              var startPaused = ${req.query.paused === '1'};
 
               // Opção A: transmuxing MP4 → fMP4 via MSE — baixa o vídeo em janelas
               // de ~6s (fetch Range) e alimenta o MediaSource com buffer controlado.
@@ -265,12 +267,19 @@ const router = Router();
                 if (window.__piMseNative) return; // já está no nativo (recovery pode ter recarregado)
                 window.__piMseNative = true;
                 var el = (window.artInstance && window.artInstance.video) || document.querySelector('video');
-                var pos = (el && el.currentTime) || 0;
+                var pos = (el && el.currentTime) || initialResumeAt || 0;
                 if (el) {
                   el.src = videoUrl;
+                  var started = false;
                   var startPlayback = function () {
+                    if (started) return;
+                    started = true;
                     if (pos > 1) {
                       try { el.currentTime = pos; } catch (e) {}
+                    }
+                    if (startPaused) {
+                      try { el.pause(); } catch (e) {}
+                      return;
                     }
                     var p = el.play();
                     if (p && p.catch) {
@@ -298,6 +307,7 @@ const router = Router();
                   mp4: function (video, url, artInstance) {
                     if (window.PlayInfinityMp4Mse && window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function') {
                       var engine = window.PlayInfinityMp4Mse.attach(video, url, {
+                        initialTime: initialResumeAt > 2 ? initialResumeAt : 0,
                         onFatal: function (reason) { mseNative('fatal:' + reason); },
                         onFallback: function (reason) { mseNative(reason); }
                       });
@@ -467,8 +477,7 @@ const router = Router();
               })();
 
               art.on("ready", function() {
-                var resumeAt = ${Math.max(0, Number(req.query.t) || 0)};
-                if (resumeAt > 0) { try { art.currentTime = resumeAt; } catch(e) {} }
+                if (initialResumeAt > 0 && (!window.__piMseEngine || window.__piMseNative)) { try { art.currentTime = initialResumeAt; } catch(e) {} }
                 notifyReady();
                 var v = art.video || document.querySelector("video");
                 if (v) {
@@ -885,8 +894,14 @@ const router = Router();
                     break;
                   case "SET_VOLUME":
                     if (typeof e.data.volume === "number") {
-                      if (art) art.volume = e.data.volume;
-                      else if (v) v.volume = e.data.volume;
+                      var volVal = Math.max(0, Math.min(1, e.data.volume));
+                      if (art) {
+                        art.volume = volVal;
+                        if (volVal > 0) art.muted = false;
+                      } else if (v) {
+                        v.volume = volVal;
+                        if (volVal > 0) v.muted = false;
+                      }
                       sendStatus();
                     }
                     break;

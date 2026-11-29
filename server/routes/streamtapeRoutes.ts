@@ -190,7 +190,10 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           window.__piMseNative = true;
           var pos = v.currentTime || initialSeek || 0;
           v.src = streamUrl;
+          var started = false;
           var startPlayback = function () {
+            if (started) return;
+            started = true;
             if (pos > 1) {
               try { v.currentTime = pos; } catch (e) {}
             }

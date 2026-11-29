@@ -254,6 +254,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
   const [scrubTime, setScrubTime] = useState<number>(0);
   const scrubTimeRef = useRef<number>(0);
+  const seekOriginTimeRef = useRef<number>(0);
   const lastSeekTargetRef = useRef<number>(0);
   const lastSeekTimeRef = useRef<number>(0);
   const wasPlayingBeforeScrubRef = useRef<boolean>(false);
@@ -304,6 +305,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState<boolean>(false);
   const [showAudioSubtitleModal, setShowAudioSubtitleModal] = useState<boolean>(false);
   const selectedServerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const activeDrawerEpisodeRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!showAudioSubtitleModal) return;
@@ -312,6 +314,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     });
     return () => cancelAnimationFrame(rafId);
   }, [showAudioSubtitleModal]);
+
+  useEffect(() => {
+    if (!showEpisodeDrawer) return;
+    const rafId = requestAnimationFrame(() => {
+      activeDrawerEpisodeRef.current?.scrollIntoView({ block: 'center' });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [showEpisodeDrawer, episode, season]);
 
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_nixplay" ? "nixplay" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_doodstream" ? "doodstream" : activeServerKey === "srv_vidsrc" ? "vidsrc" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
@@ -851,6 +861,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     setPlayerStatus((prev) => {
       const maxDur = prev.duration > 0 ? prev.duration : 99999;
       const target = Math.max(0, Math.min(prev.currentTime + sec, maxDur - 5));
+      seekOriginTimeRef.current = prev.currentTime;
       lastSeekTargetRef.current = target;
       lastSeekTimeRef.current = Date.now();
       return { ...prev, currentTime: target };
@@ -892,6 +903,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const cur = prev.muted ? 0 : prev.volume;
           const next = Math.min(1, Math.max(0, Math.round((cur + 0.1) * 10) / 10));
           sendCommand({ type: "SET_VOLUME", volume: next });
+          if (prev.muted && next > 0) {
+            sendCommand({ type: "SET_MUTED", muted: false });
+            setAutoplayMutedBanner(false);
+          }
           return { ...prev, volume: next, muted: next === 0 };
         });
         break;
@@ -900,6 +915,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const cur = prev.muted ? 0 : prev.volume;
           const next = Math.min(1, Math.max(0, Math.round((cur - 0.1) * 10) / 10));
           sendCommand({ type: "SET_VOLUME", volume: next });
+          if (prev.muted && next > 0) {
+            sendCommand({ type: "SET_MUTED", muted: false });
+            setAutoplayMutedBanner(false);
+          }
           return { ...prev, volume: next, muted: next === 0 };
         });
         break;
@@ -1095,12 +1114,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
         const incomingTime = typeof data.currentTime === "number" ? data.currentTime : null;
 
-        // Se o player voltou a reproduzir normalmente no novo ponto após um seek, encerra a transição de seek imediatamente
-        if (isSeekingTransitionRef.current && !data.paused && incomingTime !== null) {
-          if (incomingTime >= lastSeekTargetRef.current - 0.5) {
-            setIsSeekingTransition(false);
-            if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
-          }
+        // Se o player voltou a reproduzir normalmente no novo ponto após um seek (frente ou trás), encerra a transição imediatamente
+        const seekTarget = lastSeekTargetRef.current;
+        const seekOrigin = seekOriginTimeRef.current;
+        const seekForward = seekTarget >= seekOrigin;
+        const reachedSeekTarget = incomingTime !== null && (
+          Math.abs(incomingTime - seekTarget) <= 1.5 ||
+          (seekForward && incomingTime >= seekTarget - 0.5 && incomingTime <= seekTarget + 12) ||
+          (!seekForward && incomingTime <= seekTarget + 1.5 && incomingTime < seekOrigin - 0.5)
+        );
+        if (isSeekingTransitionRef.current && !data.paused && reachedSeekTarget) {
+          setIsSeekingTransition(false);
+          if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
         }
 
         const nowMs = Date.now();
@@ -1116,19 +1141,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
           if (incomingTime !== null) {
             if (isSeekingLock) {
-              // Durante o lock pós-seek, se o status do player já chegou no novo ponto ou avançou,
-              // sincronizamos de imediato e liberamos o lock
-              const hasReachedTarget =
-                Math.abs(incomingTime - lastSeekTargetRef.current) <= 1.2 ||
-                (lastSeekTargetRef.current > prev.currentTime && incomingTime >= lastSeekTargetRef.current - 0.5) ||
-                (lastSeekTargetRef.current < prev.currentTime && incomingTime <= lastSeekTargetRef.current + 0.5);
-
-              if (hasReachedTarget) {
+              // Durante o lock pós-seek, sincroniza de imediato quando o player alcança o novo ponto (ou keyframe)
+              if (reachedSeekTarget) {
                 updatedTime = incomingTime;
                 lastSeekTimeRef.current = 0;
               } else {
                 // Descarta pacotes obsoletos em trânsito anteriores ao momento do seek
-                updatedTime = lastSeekTargetRef.current;
+                updatedTime = seekTarget;
               }
             } else {
               updatedTime = incomingTime;
@@ -1407,6 +1426,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const shouldResume = !playerStatus.paused;
     const maxDur = playerStatus.duration > 0 ? playerStatus.duration : 99999;
     const newTarget = Math.max(0, Math.min(playerStatus.currentTime + seconds, maxDur - 0.5));
+    seekOriginTimeRef.current = playerStatus.currentTime;
     lastSeekTargetRef.current = newTarget;
     lastSeekTimeRef.current = Date.now();
     sendCommand({ type: "SEEK_RELATIVE", seconds, time: newTarget, resumePlay: shouldResume });
@@ -1706,6 +1726,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const handleGlobalMouseUp = (e: MouseEvent) => {
       if (!isScrubbing) return;
       const time = scrubTimeRef.current;
+      seekOriginTimeRef.current = currentTimeRef.current;
       lastSeekTargetRef.current = time;
       lastSeekTimeRef.current = Date.now();
       const shouldResume = wasPlayingBeforeScrubRef.current;
@@ -1726,6 +1747,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const handleGlobalTouchEnd = (e: TouchEvent) => {
       if (!isScrubbing) return;
       const time = scrubTimeRef.current;
+      seekOriginTimeRef.current = currentTimeRef.current;
       lastSeekTargetRef.current = time;
       lastSeekTimeRef.current = Date.now();
       const shouldResume = wasPlayingBeforeScrubRef.current;
@@ -2912,6 +2934,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                   return (
                     <button
                       key={epNum}
+                      ref={isCurrent ? activeDrawerEpisodeRef : null}
                       onClick={() => {
                         if (onEpisodeChange) onEpisodeChange(epNum);
                         setShowEpisodeDrawer(false);
@@ -2963,6 +2986,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                 Array.from({ length: totalEpisodes }, (_, i) => i + 1).map((epNum) => (
                   <button
                     key={epNum}
+                    ref={episode === epNum ? activeDrawerEpisodeRef : null}
                     onClick={() => {
                       if (onEpisodeChange) onEpisodeChange(epNum);
                       setShowEpisodeDrawer(false);

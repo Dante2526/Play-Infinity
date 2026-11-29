@@ -49,7 +49,7 @@ const isSaimoServerKey = (key: string | null | undefined): boolean =>
 const isAnidigitalServerKey = (key: string | null | undefined): boolean => key === 'srv_anidigital';
 const isSkinSupportedServerKey = (key: string | null | undefined): boolean =>
   key === 'srv_watchplay' || key === 'srv_vip' || key === 'srv_mixdrop' ||
-  key === 'srv_streamtape' || key === 'srv_byse' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidsrc' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
 
 interface VideoPlayerModalProps {
   isOpen: boolean;
@@ -996,7 +996,9 @@ export function VideoPlayerModal({
   // usuário vê a mudança em até 2min sem precisar reabrir o app.
   useEffect(() => {
     if (!isOpen) return;
-    const numId = tmdbId ? Number(tmdbId) : null;
+    const numId = tmdbId
+      ? Number(tmdbId)
+      : (effectiveMovieId ? Number(effectiveMovieId) : (resolvedId && /^\d+$/.test(String(resolvedId)) ? Number(resolvedId) : null));
     if (!numId || isNaN(numId)) {
       setBlockedServerKeys(new Set());
       return;
@@ -1006,7 +1008,7 @@ export function VideoPlayerModal({
       if (!cancelled) setBlockedServerKeys(keys);
     });
     return () => { cancelled = true; };
-  }, [isOpen, tmdbId]);
+  }, [isOpen, tmdbId, effectiveMovieId, resolvedId]);
 
   const buildBalancedMixdropUrl = useCallback((fileId?: string | null, targetSeason = season, targetEpisode = episode, exclude: string[] = []) => {
     const id = effectiveMovieId || tmdbId;
@@ -1648,8 +1650,12 @@ export function VideoPlayerModal({
         key: "srv_vidsrc",
         label: "Seriesflix HD (Dublado)",
         badge: "Seriesflix HD • Stream decifrado • Skin Netflix 100%",
-        buildUrl: (id: string, s?: number, e?: number) =>
-          `/api/vidsrc-player?tmdb=${tmdbId}&season=${s || season || 1}&episode=${e || episode || 1}`,
+        buildUrl: (id: string, s?: number, e?: number) => {
+          const epS = s ?? season ?? 1;
+          const epE = e ?? episode ?? 1;
+          const tParam = (epS === season && epE === episode && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
+          return `/api/vidsrc-player?tmdb=${tmdbId}&season=${epS}&episode=${epE}${tParam}`;
+        },
         isMatch: (u: string) => u.includes("/api/vidsrc-player") || u.includes("/api/vidsrc-stream") || u.includes("/api/vidsrc-proxy"),
         name: "Seriesflix HD (Dublado)"
       });
@@ -1848,7 +1854,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
     // Para o MixDrop liberamos a skin imediatamente; para outros servidores aguardamos evento do stream real
-    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
+    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidsrc" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
     healthPlaybackStartedRef.current = false;
     playbackConfirmedRef.current = false;
     metadataStartedRef.current = false;
@@ -2943,6 +2949,8 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/byse-proxy-iframe") ||
       cleanUrl.startsWith("/api/saimo-stream") ||
       cleanUrl.startsWith("/api/saimo-proxy-iframe") ||
+      cleanUrl.startsWith("/api/anidigital-proxy-iframe") ||
+      cleanUrl.startsWith("/api/anidigital-stream") ||
       cleanUrl.startsWith("/api/vidsrc-player") ||
       cleanUrl.startsWith("/api/vidsrc-stream") ||
       cleanUrl.includes("watchplay.shop") ||

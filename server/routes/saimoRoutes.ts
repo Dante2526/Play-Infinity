@@ -193,8 +193,14 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
 
   const referer = String(req.query.referer || (targetUrl.includes("embedplayer2.xyz") ? "https://embedplayer2.xyz/" : ""));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
-  req.once("close", () => controller.abort());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const armTimer = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), ms);
+  };
+  armTimer(12000);
+  const onClientClose = () => { clearTimeout(timer); controller.abort(); };
+  req.once("close", onClientClose);
 
   try {
     const headers: Record<string, string> = {
@@ -212,9 +218,9 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       checkPrivateHost: isPrivateOrLocalHost,
       validateUrl: (u) => isSaimoUrlAllowed(u.toString()),
     });
-    clearTimeout(timer);
 
     if (!upstream.ok) {
+      clearTimeout(timer);
       return res.status(upstream.status).send(`Upstream HTTP ${upstream.status}`);
     }
 
@@ -230,7 +236,9 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       contentType.includes("text/plain")
     ) && (!Number.isFinite(contentLen) || contentLen <= 4 * 1024 * 1024);
     if (maybePlaylist) {
+      armTimer(12000);
       const buf = Buffer.from(await upstream.arrayBuffer());
+      clearTimeout(timer);
       const head = buf.subarray(0, 512).toString("utf-8").trimStart();
       if (head.startsWith("#EXTM3U")) {
         const text = buf.toString("utf-8");
@@ -251,6 +259,7 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     // Segmento binário de vídeo/áudio: nunca repassa páginas HTML de erro (200 OK text/html)
     // como segmento para o hls.js, pois o demuxer descarta os bytes e trava sem disparar NETWORK_ERROR.
     if (contentType.toLowerCase().includes("text/html")) {
+      clearTimeout(timer);
       try { if (upstream.body && typeof (upstream.body as any).cancel === "function") await (upstream.body as any).cancel(); } catch {}
       return res.status(502).send("Upstream returned HTML instead of media segment");
     }
@@ -258,16 +267,43 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     res.setHeader("Content-Type", contentType || "video/MP2T");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("X-Accel-Buffering", "no");
 
     if (upstream.body) {
       const bodyAny = upstream.body as any;
       const nodeStream = typeof bodyAny.pipe === "function" ? bodyAny : Readable.fromWeb(upstream.body as any);
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearIdle = () => { clearTimeout(timer); clearTimeout(idleTimer); };
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          controller.abort();
+          try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
+          try { if (typeof res.destroy === "function") res.destroy(); } catch {}
+        }, 15000);
+        if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
+      };
+      clearTimeout(timer);
+      armIdle();
+      if (typeof nodeStream.on === "function") {
+        nodeStream.on("data", armIdle);
+        nodeStream.on("end", clearIdle);
+        nodeStream.on("error", () => { clearIdle(); try { if (typeof res.destroy === "function") res.destroy(); } catch {} });
+      }
       nodeStream.pipe(res);
-      req.on("close", () => {
+      const cleanupOnClose = () => {
+        clearIdle();
         try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
-      });
+      };
+      if (typeof res.once === "function") {
+        res.once("finish", clearIdle);
+        res.once("close", cleanupOnClose);
+      } else if (typeof req.on === "function") {
+        req.on("close", cleanupOnClose);
+      }
       return;
     }
+    clearTimeout(timer);
   } catch (err: any) {
     clearTimeout(timer);
     if (err instanceof RedirectBlockedError) {
@@ -839,6 +875,8 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       if (cr) res.setHeader("Content-Range", cr);
 
       res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Accel-Buffering", "no");
 
       if (upstreamRes.body) {
         const bodyAny = upstreamRes.body as any;
@@ -851,18 +889,41 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
           return;
         }
 
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearIdle = () => clearTimeout(idleTimer);
+        const armIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            timeoutCtrl.abort();
+            try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
+            try { if (typeof res.destroy === "function") res.destroy(); } catch {}
+          }, 15000);
+          if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
+        };
+        armIdle();
+
         if (typeof nodeStream.on === "function") {
+          nodeStream.on("data", armIdle);
+          nodeStream.on("end", clearIdle);
           nodeStream.on("error", () => {
-            try { res.destroy(); } catch {}
+            clearIdle();
+            try { if (typeof res.destroy === "function") res.destroy(); } catch {}
           });
         }
 
         nodeStream.pipe(res);
-        req.on("close", () => {
+        const cleanupOnClose = () => {
+          clearIdle();
           try {
             if (typeof nodeStream.destroy === "function") nodeStream.destroy();
           } catch {}
-        });
+        };
+        if (typeof res.once === "function") {
+          res.once("finish", clearIdle);
+          res.once("close", cleanupOnClose);
+        } else if (typeof req.on === "function") {
+          req.on("close", cleanupOnClose);
+        }
         return;
       }
     } catch (e: any) {

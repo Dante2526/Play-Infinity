@@ -467,8 +467,9 @@ const router = Router();
                       break;
                     case "SET_VOLUME":
                       if (typeof e.data.volume === "number") {
-                        if (art) art.volume = e.data.volume;
-                        else if (v) v.volume = e.data.volume;
+                        var volNext = Math.max(0, Math.min(1, e.data.volume));
+                        if (art) { art.volume = volNext; if (volNext > 0) art.muted = false; }
+                        else if (v) { v.volume = volNext; if (volNext > 0) v.muted = false; }
                         sendStatus();
                       }
                       break;

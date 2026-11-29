@@ -17,6 +17,7 @@
  *    - All requests use VPS IP (token IP-bound to VPS)
  */
 import { Router } from "express";
+import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 
 const router = Router();
 const CORS = {
@@ -305,12 +306,17 @@ router.get("/api/vidsrc-proxy", async (req, res) => {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
-    req.on("close", () => controller.abort());
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const armTimeout = (ms: number) => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => controller.abort(), ms);
+    };
+    armTimeout(15000);
+    req.once("close", () => { clearTimeout(timeoutId); controller.abort(); });
 
     const upstream = await fetch(targetUrl, { signal: controller.signal, headers });
-    clearTimeout(timeoutId);
     if (!upstream.ok && upstream.status !== 206) {
+      clearTimeout(timeoutId);
       return res.status(upstream.status).json({ error: `upstream ${upstream.status}` });
     }
 
@@ -329,7 +335,9 @@ router.get("/api/vidsrc-proxy", async (req, res) => {
 
     // Se for m3u8 (playlist), rewrite URLs
     if (contentType.includes("mpegurl") || contentType.includes("m3u8") || targetUrl.includes(".m3u8")) {
+      armTimeout(12000);
       const text = await upstream.text();
+      clearTimeout(timeoutId);
       // Extrair origin da URL alvo
       const origin = parsed.protocol + "//" + parsed.host;
       // Extrair token da URL
@@ -343,25 +351,40 @@ router.get("/api/vidsrc-proxy", async (req, res) => {
     // Senão: segmento binário — proxy streaming direto sem alocar todo o arquivo na RAM da VPS
     res.status(upstream.status);
     res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("X-Accel-Buffering", "no");
     if (!upstream.headers.get("content-type")) {
       res.setHeader("Content-Type", "video/mp2t");
     }
     if (!upstream.body) {
+      clearTimeout(timeoutId);
       return res.end();
     }
     const { Readable } = await import("stream");
     const source = Readable.fromWeb(upstream.body as any);
     let sourceFailed = false;
+    const clearIdle = () => clearTimeout(timeoutId);
+    const armIdle = () => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        controller.abort();
+        try { source.destroy(); } catch {}
+        try { res.destroy(); } catch {}
+      }, 15000);
+    };
+    armIdle();
+    source.on("data", armIdle);
+    source.once("end", clearIdle);
     source.on("error", () => {
+      clearIdle();
       if (sourceFailed || res.writableEnded) return;
       sourceFailed = true;
       controller.abort();
       if (upstream.status === 206) res.destroy();
       else res.end();
     });
-    req.on("close", () => controller.abort());
-    res.on("close", () => controller.abort());
-    res.on("error", () => controller.abort());
+    res.once("finish", clearIdle);
+    res.once("close", () => { clearIdle(); controller.abort(); try { source.destroy(); } catch {} });
+    res.once("error", () => { clearIdle(); controller.abort(); });
     return source.pipe(res);
   } catch (err: any) {
     console.error("[vidsrc-proxy] Error:", err.message);
@@ -390,6 +413,8 @@ router.get("/api/vidsrc-player", async (req, res) => {
     } catch(err) {}
   }
 
+  const rawT = Number(req.query.t);
+  const initialTime = Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
   const streamUrl = `/api/vidsrc-stream?tmdb=${tmdb}&season=${season}&episode=${episode}`;
 
   const html = `<!DOCTYPE html>
@@ -409,28 +434,59 @@ router.get("/api/vidsrc-player", async (req, res) => {
 </head>
 <body>
 <div id="loader"><div class="spinner"></div></div>
-<video id="v" playsinline></video>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<video id="v" playsinline webkit-playsinline></video>
+<script src="/api/byse-hls.js"></script>
 <script>
 var video=document.getElementById('v'),loader=document.getElementById('loader');
+var initialSeek=${initialTime};
+var appliedInitial=false;
+var hls=null;
+var seekPending=false;
+${buildPlayerAudioNormalizerScript("video")}
+function applySeek(){
+  if(!appliedInitial && video && video.readyState>=1 && initialSeek>0){
+    appliedInitial=true;
+    try{ video.currentTime=initialSeek; }catch(e){}
+  }
+}
+function autoPlay(){
+  var p=video.play();
+  if(p!==undefined){
+    p.then(sendStatus).catch(function(){
+      video.muted=true;
+      video.play().then(function(){
+        try{ window.parent.postMessage({type:'WATCHPLAY_AUTOPLAY_MUTED'},'*'); }catch(e){}
+        sendStatus();
+      }).catch(function(){});
+    });
+  }
+}
 function sendStatus(){
   if(!video)return;
+  var bufferedEnd=0;
+  if(video.buffered&&video.buffered.length>0){
+    bufferedEnd=video.buffered.end(video.buffered.length-1);
+  }
   window.parent.postMessage({
     type:'WATCHPLAY_STATUS',
     data:{
       currentTime:video.currentTime||0,
       duration:video.duration||0,
       paused:video.paused,
+      buffering:(video.readyState<2 && !(video.duration>0) && !(video.currentTime>0)) || (video.readyState<3 && !video.paused),
       muted:video.muted,
       volume:video.volume,
-      buffered:video.buffered&&video.buffered.length>0?(video.buffered.end(video.buffered.length-1)/Math.max(video.duration||1,1))*100:0,
+      buffered:bufferedEnd,
+      playbackRate:video.playbackRate||1,
       readyState:video.readyState
     }
   },'*');
 }
 function initHls(url){
   loader.style.display='none';
-  video.addEventListener('play',sendStatus);
+  video.addEventListener('loadedmetadata',applySeek);
+  video.addEventListener('canplay',applySeek);
+  video.addEventListener('play',function(){applySeek();sendStatus();});
   video.addEventListener('pause',sendStatus);
   video.addEventListener('timeupdate',sendStatus);
   video.addEventListener('durationchange',sendStatus);
@@ -439,11 +495,12 @@ function initHls(url){
   video.addEventListener('playing',sendStatus);
   video.addEventListener('waiting',sendStatus);
   video.addEventListener('ended',function(){window.parent.postMessage({type:'WATCHPLAY_VIDEO_ENDED'},'*');});
-  video.addEventListener('error',function(){window.parent.postMessage({type:'WATCHPLAY_ERROR',reason:'video_error'},'*');});
-  setInterval(sendStatus,1000);
+  video.addEventListener('error',function(){if(hls)return;window.parent.postMessage({type:'WATCHPLAY_ERROR',reason:'video_error'},'*');});
+  setInterval(sendStatus,500);
 
-  if(Hls.isSupported()){
-    var hls=new Hls({
+  if(window.Hls&&window.Hls.isSupported()){
+    hls=new window.Hls({
+      startPosition:initialSeek>0?initialSeek:-1,
       maxBufferLength:60,
       maxMaxBufferLength:120,
       maxBufferHole:0.5,
@@ -453,25 +510,21 @@ function initHls(url){
       enableWorker:true,
       lowLatencyMode:false
     });
-    var seekPending=false;
     hls.loadSource(url);
     hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED,function(){
-      video.play().then(function(){
-        window.parent.postMessage({type:'WATCHPLAY_AUTOPLAY_MUTED'},'*');
-      }).catch(function(){
-        // Autoplay blocked — skin shows play button
-      });
+    hls.on(window.Hls.Events.MANIFEST_PARSED,function(){
+      applySeek();
+      autoPlay();
     });
-    hls.on(Hls.Events.ERROR,function(e,data){
-      if(data.fatal){
-        if(data.type===Hls.ErrorTypes.NETWORK_ERROR){hls.startLoad();}
-        else if(data.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();}
+    hls.on(window.Hls.Events.ERROR,function(e,data){
+      if(data&&data.fatal){
+        if(data.type===window.Hls.ErrorTypes.NETWORK_ERROR){hls.startLoad();}
+        else if(data.type===window.Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();}
         else{window.parent.postMessage({type:'WATCHPLAY_ERROR',reason:'hls_fatal:'+data.type},'*');}
       }
     });
     // Fix audio/video desync após seek
-    hls.on(Hls.Events.BUFFER_APPENDED,function(){
+    hls.on(window.Hls.Events.BUFFER_APPENDED,function(){
       if(seekPending){
         seekPending=false;
         try{
@@ -485,9 +538,8 @@ function initHls(url){
   }else if(video.canPlayType('application/vnd.apple.mpegurl')){
     video.src=url;
     video.addEventListener('loadedmetadata',function(){
-      video.play().then(function(){
-        window.parent.postMessage({type:'WATCHPLAY_AUTOPLAY_MUTED'},'*');
-      }).catch(function(){});
+      applySeek();
+      autoPlay();
     });
   }
 }
@@ -495,6 +547,7 @@ initHls('${streamUrl}');
 
 // Receber comandos da NetflixPlayerSkin
 window.addEventListener('message',function(e){
+  if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -528,29 +581,35 @@ window.addEventListener('message',function(e){
   var cmd=e.data;
   if(!cmd||!cmd.type)return;
   try{
-    if(cmd.type==='PLAY'||cmd.type==='play'){video.play().catch(function(){});}
+    if(cmd.type==='PLAY'||cmd.type==='play'){autoPlay();}
     else if(cmd.type==='PAUSE'||cmd.type==='pause'){video.pause();}
-    else if(cmd.type==='TOGGLE_PLAY'||cmd.type==='togglePlay'){if(video.paused){video.play().catch(function(){});}else{video.pause();}}
+    else if(cmd.type==='TOGGLE_PLAY'||cmd.type==='togglePlay'){if(video.paused){autoPlay();}else{video.pause();}}
     else if(cmd.type==='SEEK'||cmd.type==='seek'||cmd.type==='SEEK_ABSOLUTE'||cmd.type==='SEEK_RELATIVE'){
       var target=typeof cmd.time==='number'?cmd.time:cmd.targetTime;
       if(typeof target!=='number'&&typeof cmd.seconds==='number'){target=(video.currentTime||0)+cmd.seconds;}
       if(typeof target==='number'&&!isNaN(target)){
         seekPending=true;
-        video.currentTime=Math.max(0,Math.min(target,(video.duration||99999)));
-        if(typeof hls!=='undefined'&&hls){hls.startLoad();}
+        if(video.readyState>=1){
+          video.currentTime=Math.max(0,Math.min(target,(video.duration||99999)));
+          if(hls){hls.startLoad();}
+        }else{
+          initialSeek=Math.max(0,target);
+          appliedInitial=false;
+        }
       }
     }
     else if(cmd.type==='SKIP_INTRO'){
       var sec=Number(cmd.seconds)||85;
       seekPending=true;
       video.currentTime=Math.max(0,Math.min((video.currentTime||0)+sec,(video.duration||99999)-5));
-      if(typeof hls!=='undefined'&&hls){hls.startLoad();}
+      if(hls){hls.startLoad();}
     }
     else if(cmd.type==='SET_PLAYBACK_RATE'||cmd.type==='setPlaybackRate'){
       video.playbackRate=Number(cmd.rate)||1;
     }
     else if(cmd.type==='SET_VOLUME'&&typeof cmd.volume==='number'){video.volume=Math.max(0,Math.min(1,cmd.volume));video.muted=(cmd.volume===0);}
     else if(cmd.type==='setMuted'||cmd.type==='SET_MUTED'){video.muted=!!cmd.muted;}
+    else if(cmd.type==='REQUEST_STATUS'){sendStatus();return;}
     sendStatus();
   }catch(err){}
 });
