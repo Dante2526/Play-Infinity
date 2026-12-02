@@ -1,3 +1,11 @@
+## 02/12/2026 — Fim da Espera de `10.5s` no BYSE Frio & Pré-Aquecimento Automático do Próximo Episódio (`playbackStartup.ts`, `VideoPlayerModal.tsx`)
+- **Causa raiz observada em `Os Altruístas S1:E7 → S1:E8`:**
+  - Quando o usuário tinha `srv_byse` salvo como preferência (`userPreferred=true`), `startupOrder` + o Fast-Path de `preparePlaybackStartup` forçavam `srv_byse` como #1 mesmo com `warm=false`, travando `10.5s` antes de cair para o MixDrop; além disso, o `VideoPlayerModal` não pré-aquecia o próximo episódio (`E+1`) enquanto o usuário assistia.
+- **Correções aplicadas:**
+  1. **`src/services/playbackStartup.ts`:** quando `srv_byse` está frio (`warm=false`) e existe outro servidor dublado listado (`Saimo / MixDrop / StreamTape`), o player abre direto no servidor rápido (zero espera de `10.5s`) mantendo `srv_byse` no fallback; quando `srv_byse` está `warm=true` (ou é a única fonte dublada listada), abre direto no BYSE como #1.
+  2. **`src/components/VideoPlayerModal.tsx`:** ao pular um BYSE frio na abertura, dispara `triggerBysePrewarm()` em background para aquecer o episódio atual; e após `8s` assistindo qualquer episódio de série, pré-aquece silenciosamente o próximo episódio (`episode + 1`) no BYSE para que o avanço (`E7 → E8 → E9`) já abra `warm=true` em `<1s`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **44/44 testes aprovados** (`playback-startup`, `playback-health`, `player-integration`, `mse-fallback-pip-bugfixes`).
+
 ## 02/12/2026 — Abertura Rápida no MSE (`PROLOGUE 1.5 MB` com Corte Antecipado) & Graça de Metadados no Watchdog (`mp4-mse-engine.js?v=6`, `VideoPlayerModal.tsx`, `mixdrop.ts`, `streamtapeRoutes.ts`)
 - **Causa raiz comprovada em `Os Altruístas S1:E8` (`67738w8jhd1n4p`, `610 MB`, `moov = 987.6 KB`):**
   - Tanto **MixDrop** (`200 OK` / `206 video/mp4`) quanto **StreamTape** (`6om370GM0YI9X8B`, `200 OK`) estavam 100% vivos e já haviam carregado `loadedmetadata` antes dos `10.5s`, mas foram mortos pelo watchdog aos `12.0s` enquanto terminavam de baixar o 1º GOP (~13–15s totais, porque o `PROLOGUE` de `256 KB` forçava um 2º request HTTP pagando `+1.55s` extras de TTFB no `mxcontent.net`).

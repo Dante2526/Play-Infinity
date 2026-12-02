@@ -36,14 +36,22 @@ export function startupOrder(
   const usable = eligible.some(k => effectiveAudioPriority(k) === 0)
     ? eligible.filter(k => effectiveAudioPriority(k) !== 2)
     : eligible;
+  const byseWarm = !!hints.srv_byse?.warm;
+  const hasFastDubbedAlternative = usable.some(
+    other => other !== 'srv_byse' && hints[other]?.listed && effectiveAudioPriority(other) === 0
+  );
   return [...usable].sort((a, b) => {
-    // Quando o usuário escolheu/retomou explicitamente um servidor (Continue Assistindo,
-    // preferência salva da série ou troca de episódio), respeita a escolha mesmo após o
-    // reload de 30m do catálogo (listed=false) ou expiração do cache warm.
-    const byseWarm = !!hints.srv_byse?.warm;
+    // BYSE frio (warm=false) nunca deve travar a abertura por 10.5s quando já existe
+    // outro servidor dublado listado e rápido (Saimo / MixDrop / StreamTape) — mesmo
+    // quando srv_byse veio salvo como preferência. BYSE continua no fallback e é
+    // pré-aquecido em background; quando já está warm=true, abre direto como #1.
     const providerWeight = (k: string) => {
+      if (k === 'srv_byse') {
+        if (byseWarm) return 0;
+        if (hasFastDubbedAlternative) return 3;
+        return isUserTarget(k) ? 0 : 3;
+      }
       if (isUserTarget(k)) return 0;
-      if (k === 'srv_byse') return byseWarm ? 0 : 3;
       return k === preferred ? 1 : 2;
     };
     const score = (k: string) => effectiveAudioPriority(k) * 100 + providerWeight(k);
@@ -91,10 +99,10 @@ export async function preparePlaybackStartup(
 
   const candidates = startupOrder(input.keys, hints, input.preferred, !!input.userPreferred);
 
-  // Fast-Path: se BYSE é o candidato #1 (morno ou escolhido/retomado pelo usuário), inicia direto nele sem cair para Saimo
+  // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros
   if (
     candidates[0] === 'srv_byse' &&
-    (hints.srv_byse?.listed === true || input.userPreferred)
+    (hints.srv_byse?.warm === true || candidates.length === 1)
   ) {
     return { selected: 'srv_byse', candidates, hints, urls: {} };
   }

@@ -62,7 +62,7 @@ test('a HLS alias that resolved to the same MP4 is not retried as a fresh source
  assert.equal(api.nextStartupKey(['srv_saimo_hls','srv_saimo_mp4'],new Set(['srv_saimo_hls']),health),'srv_saimo_mp4');
 });
 
-test('Continue Watching / saved BYSE preference stays on BYSE even hours later when warm cache expired (warm=false)',async()=>{
+test('cold BYSE (warm=false) skips 10.5s wait when fast dubbed hosts exist, even with saved BYSE preference; warm BYSE stays #1',async()=>{
  const resumeInput={
   id:'84958',
   type:'tv',
@@ -72,28 +72,36 @@ test('Continue Watching / saved BYSE preference stays on BYSE even hours later w
   preferred:'srv_byse',
   userPreferred:true
  };
- const coldHoursLater=fixture(
+ // 1. BYSE frio (warm=false) + alternativas dubladas rápidas listadas -> abre rápido sem travar 10.5s e mantém BYSE no fallback
+ const coldWithAlternatives=fixture(
   {srv_byse:hint(true,false),srv_saimo_hls:hint(true,true),srv_saimo_mp4:hint(true,true),srv_mixdrop:hint(true,true)},
-  {}
+  {srv_saimo_hls:{state:'available'},srv_mixdrop:{state:'available'}}
  );
- const plan=await api.preparePlaybackStartup(resumeInput,new AbortController().signal,()=>{},coldHoursLater.fetch);
- assert.equal(plan.selected,'srv_byse','Explicitly saved BYSE must NOT switch to Saimo when warm cache expires');
- assert.equal(plan.candidates[0],'srv_byse');
- // Cenário real dos ~30 minutos: reload do catálogo limpou o override em memória do BYSE
- // (listed=false e audioPriority=2 vindo de Math.min(2) vazio), enquanto Saimo/MixDrop seguem listed=true com audioPriority=0!
- const after30mCatalogReload=fixture(
-  {
-   srv_byse:{listed:false,warm:false,audioPriority:2},
-   srv_saimo_hls:{listed:true,warm:true,audioPriority:0},
-   srv_mixdrop:{listed:true,warm:true,audioPriority:0}
-  },
-  {srv_saimo_hls:{state:'available'}}
+ const coldPlan=await api.preparePlaybackStartup(resumeInput,new AbortController().signal,()=>{},coldWithAlternatives.fetch);
+ assert.notEqual(coldPlan.selected,'srv_byse','Cold BYSE must NOT block startup when fast dubbed hosts are listed');
+ assert.ok(coldPlan.candidates.includes('srv_byse'),'BYSE remains available in fallback queue');
+ assert.equal(coldWithAlternatives.calls[0].searchParams.get('preferred'),'srv_byse');
+
+ // 2. BYSE quente (warm=true, pré-aquecido) -> abre direto no BYSE via Fast-Path (<1s)
+ const warmPlan=await api.preparePlaybackStartup(
+  resumeInput,
+  new AbortController().signal,
+  ()=>{},
+  fixture({srv_byse:hint(true,true),srv_saimo_hls:hint(true,true),srv_mixdrop:hint(true,true)},{}).fetch
  );
- const planAfter30m=await api.preparePlaybackStartup(resumeInput,new AbortController().signal,()=>{},after30mCatalogReload.fetch);
- assert.equal(planAfter30m.selected,'srv_byse','Must still open BYSE after 30m catalog reload when user saved BYSE');
- assert.equal(planAfter30m.candidates[0],'srv_byse');
- assert.equal(after30mCatalogReload.calls[0].searchParams.get('preferred'),'srv_byse');
- // Mas se BYSE estiver explicitamente listado APENAS como legendado (listed=true, audioPriority=2) e houver dublado (audioPriority=0), respeita regra PT-BR
+ assert.equal(warmPlan.selected,'srv_byse','Warm BYSE must open immediately as #1');
+ assert.equal(warmPlan.candidates[0],'srv_byse');
+
+ // 3. BYSE frio (warm=false) SEM nenhum outro servidor dublado listado -> continua selecionando BYSE
+ const coldSolo=await api.preparePlaybackStartup(
+  resumeInput,
+  new AbortController().signal,
+  ()=>{},
+  fixture({srv_byse:hint(true,false),srv_saimo_hls:hint(false),srv_saimo_mp4:hint(false),srv_mixdrop:hint(false)},{}).fetch
+ );
+ assert.equal(coldSolo.selected,'srv_byse','Cold BYSE must still be selected when it is the only listed dubbed host');
+
+ // 4. BYSE explicitamente listado APENAS como legendado (audioPriority=2) perde para dublado (audioPriority=0)
  assert.deepEqual(
   api.startupOrder(
    ['srv_byse','srv_saimo_hls'],

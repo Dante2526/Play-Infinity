@@ -1,4 +1,5 @@
 import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, type CatalogueHint } from "../services/playbackStartup";
+import { triggerBysePrewarm } from "../services/bysePrewarm";
 export const __NIXPLAY_TOTAL_EPISODES_VERSION__ = "2.1.0";
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
@@ -1801,8 +1802,46 @@ export function VideoPlayerModal({
       if(!refresh&&remaining.length){startupExpandedRef.current=true;return prepareStartup(targetSeason,targetEpisode,epoch,undefined,remaining,true);}
       setActiveIframeUrl(null);setIsLoading(false);setError('Nenhuma fonte respondeu disponível para este conteúdo. Tente novamente.');return null;
     }
-    startupPlanRef.current={identity,candidates:result.candidates,urls:result.urls,hints:result.hints};return result.selected;
+    startupPlanRef.current={identity,candidates:result.candidates,urls:result.urls,hints:result.hints};
+    // Se BYSE está listado mas frio (warm=false) e abrimos outro servidor rápido sem esperar 10.5s,
+    // aquece o BYSE silenciosamente em background para troca instantânea ou reabertura.
+    if (result.selected !== 'srv_byse' && result.hints?.srv_byse?.listed && !result.hints?.srv_byse?.warm && !isAnimeMedia && Number(id) > 0) {
+      triggerBysePrewarm({
+        id: Number(id),
+        type,
+        season: type === 'tv' ? targetSeason : undefined,
+        episode: type === 'tv' ? targetEpisode : undefined,
+        name: cleanName,
+      });
+    }
+    return result.selected;
   };
+
+  // Pré-aquecimento silencioso do PRÓXIMO episódio no BYSE enquanto o usuário assiste uma série:
+  // ao avançar (ex.: E7 -> E8), o BYSE já chega warm=true (<1s) sem nunca travar na tela preta.
+  const prewarmedNextEpKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isOpen || !isSeries || isAnimeMedia || error || !activeIframeUrl) return;
+    const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
+    if (!Number.isInteger(targetId) || targetId < 1) return;
+    if (totalSeasonEpisodes <= 0 || episode >= totalSeasonEpisodes) return;
+    const nextEp = episode + 1;
+    const nextKey = `${targetId}:${season}:${nextEp}`;
+    if (prewarmedNextEpKeyRef.current === nextKey) return;
+    const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
+    const timer = setTimeout(() => {
+      if (error || !isOpen) return;
+      prewarmedNextEpKeyRef.current = nextKey;
+      triggerBysePrewarm({
+        id: targetId,
+        type: 'tv',
+        season,
+        episode: nextEp,
+        name: cleanName,
+      });
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, title]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
