@@ -83,7 +83,7 @@ async function mockFetch(url, options = {}) {
   }
   // Servidores de vídeo individuais + players embed. O Byse fica atrás de
   // anti-bot: responde 403 ao probe simples (comportamento real observado).
-  if (href.startsWith('https://n1mwq.org')) {
+  if (href.startsWith('https://bysebuho.com')) {
     return new Response('<html><body>Forbidden</body></html>', { status: 403, headers: { 'content-type': 'text/html' } });
   }
   if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v1\.watchplay\.shop)/.test(href)) {
@@ -189,7 +189,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   // Corpo pequeno (JSON de configuração) não gera métrica de velocidade
   assert.ok(!byName['TMDB API'].speedKbps, 'TMDB (corpo pequeno) não deveria reportar speedKbps');
   assert.equal(byName['Streamtape'].url, 'https://streamtape.com');
-  assert.equal(byName['Byse'].url, 'https://n1mwq.org');
+  assert.equal(byName['Byse'].url, 'https://bysebuho.com');
 });
 
 test('card do AnimesDigital explica por que o catálogo SQLite local está inativo (sem .db ou sem node:sqlite)', async () => {

@@ -79,3 +79,48 @@ test('higher-quality HLS failure falls back to the next valid source',async()=>{
  assert.equal(result.m3u8,'https://r66nv9ed.com/master.m3u8');
  assert.ok(calls.indexOf('/bad.m3u8')<calls.indexOf('/master.m3u8'));
 });
+
+test('rotated BYSE embed_frame_url domain resolves cleanly and re-attests per origin',async()=>{
+ let embedUrl='https://fpgvjbo5k8c8rd.org/4hs1e/9cki45cvicof';
+ const origins=[];
+ const origChain=chain();
+ const baseFetch=global.fetch;
+ global.fetch=async(raw,opts)=>{
+  const url=new URL(raw);
+  if(url.pathname.endsWith('/details'))return Response.json({embed_frame_url:embedUrl});
+  if(url.pathname.endsWith('/attest'))origins.push(url.origin);
+  return baseFetch(raw,opts);
+ };
+ const first=await api.resolveByseStream('9cki45cvicof');
+ assert.equal(first.m3u8,'https://r66nv9ed.com/master.m3u8');
+ assert.equal(api.allowedByseMediaUrl('https://fpgvjbo5k8c8rd.org/path/master.m3u8'),true);
+ assert.equal(api.allowedByseMediaUrl('https://edge2-waw-sprintcdn.novocdn.com/master.m3u8'),true);
+ // Rotação de domínio em runtime dispara novo attest para a nova origem
+ embedUrl='https://next-byse-edge.org/x1/ep2';
+ const second=await api.resolveByseStream('ep2');
+ assert.equal(second.m3u8,'https://r66nv9ed.com/master.m3u8');
+ assert.deepEqual(origins,['https://fpgvjbo5k8c8rd.org','https://next-byse-edge.org']);
+ assert.equal(api.allowedByseMediaUrl('https://next-byse-edge.org/seg.ts'),true);
+ assert.ok(origChain.length>=0);
+});
+
+test('embed_frame_url and media allowlist reject SSRF, private hosts and invalid domains',async()=>{
+ for(const bad of [
+  'http://fpgvjbo5k8c8rd.org/e/x',
+  'https://127.0.0.1/e/x',
+  'https://169.254.169.254/latest/meta-data',
+  'https://localhost/e/x',
+  'https://internal.local/e/x',
+  'https://unrelated.invalid/e/x',
+  'https://user:pass@fpgvjbo5k8c8rd.org/e/x',
+  'https://fpgvjbo5k8c8rd.org:8443/e/x',
+  'https://play-infinity.stream/api/health'
+ ]){
+  assert.equal(api.isAllowedByseEmbedUrl(new URL(bad)),false,`deveria rejeitar ${bad}`);
+  global.fetch=async()=>Response.json({embed_frame_url:bad});
+  await assert.rejects(api.resolveByseStream('ssrfCheck'),/Origem BYSE inválida|embed_frame_url inválido/);
+ }
+ assert.equal(api.allowedByseMediaUrl('https://evil.com/video.m3u8'),false);
+ assert.equal(api.allowedByseMediaUrl('https://edge-sprintcdn.evil.invalid/video.m3u8'),false);
+ assert.equal(api.allowedByseMediaUrl('https://127.0.0.1/video.m3u8'),false);
+});

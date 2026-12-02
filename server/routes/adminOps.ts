@@ -401,10 +401,10 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   const staticTargets: Array<{ name: string; url: string; type: string; category: "server" | "api"; accept403?: boolean; userAgent?: string }> = [
     { name: "MixDrop", url: "https://mxdrop.top", type: "html", category: "server" },
     { name: "Streamtape", url: "https://streamtape.com", type: "html", category: "server" },
-    // Byse (n1mwq.org) fica atrás de anti-bot/Cloudflare: um probe simples leva
-    // HTTP 403 mesmo com o UA real do player (Chrome 131) — a reprodução usa
-    // PoW/tickets. 403 = host vivo; timeout/DNS/5xx = offline de verdade.
-    { name: "Byse", url: "https://n1mwq.org", type: "html", category: "server", accept403: true,
+    // Byse (bysebuho.com — entrypoint oficial que resolve embed_frame_url rotativo)
+    // fica atrás de anti-bot/Cloudflare: um probe simples leva HTTP 403 mesmo com
+    // o UA real do player (Chrome 131). 403 = host vivo; timeout/DNS/5xx = offline.
+    { name: "Byse", url: "https://bysebuho.com", type: "html", category: "server", accept403: true,
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server" },
     { name: "Watchplayer", url: "https://v1.watchplay.shop", type: "html", category: "server" },

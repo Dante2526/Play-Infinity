@@ -228,7 +228,7 @@ interface ByseSession {
 
   publicJwk: { kty: string; crv: string; x: string; y: string };
 
-  attest: { token: string; deviceId: string; confidence: number; expiresAt: number } | null;
+  attest: { origin: string; token: string; deviceId: string; confidence: number; expiresAt: number } | null;
 
 }
 
@@ -366,19 +366,18 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
 
 
-let attestPending: ReturnType<typeof createByseAttest> | undefined;
-
-async function getByseAttest(N1: string, embedUrl: string) {
-
-  return await (attestPending ||= createByseAttest(N1, embedUrl).finally(() => { attestPending = undefined; }));
-
-}
-
-async function createByseAttest(N1: string, embedUrl: string) {
-
-  const sess = getByseSession();
-
-  if (sess.attest && sess.attest.expiresAt > Date.now()) {
+const attestPending = new Map<string, ReturnType<typeof createByseAttest>>();
+async function getByseAttest(N1: string, embedUrl: string) {
+  let pending = attestPending.get(N1);
+  if (!pending) {
+    pending = createByseAttest(N1, embedUrl).finally(() => { attestPending.delete(N1); });
+    attestPending.set(N1, pending);
+  }
+  return await pending;
+}
+async function createByseAttest(N1: string, embedUrl: string) {
+  const sess = getByseSession();
+  if (sess.attest && sess.attest.origin === N1 && sess.attest.expiresAt > Date.now()) {
 
     return { token: sess.attest.token, deviceId: sess.attest.deviceId, confidence: sess.attest.confidence };
 
@@ -436,7 +435,7 @@ async function createByseAttest(N1: string, embedUrl: string) {
 
   const confidence = Number(aj.confidence ?? 0.55);
 
-  sess.attest = { token: aj.token, deviceId: aj.device_id, confidence, expiresAt: Date.now() + 8 * 60 * 1000 };
+  sess.attest = { origin: N1, token: aj.token, deviceId: aj.device_id, confidence, expiresAt: Date.now() + 8 * 60 * 1000 };
 
   return { token: aj.token, deviceId: aj.device_id, confidence };
 
@@ -658,7 +657,11 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
 
   const embedUrl = new URL(embedFrameUrl);
 
-  if (embedUrl.protocol !== 'https:' || embedUrl.username || embedUrl.password || embedUrl.hostname !== 'n1mwq.org' || embedUrl.port) throw new Error('Origem BYSE inválida');
+  if (!isAllowedByseEmbedUrl(embedUrl)) {
+    if (!isTestEnv) console.warn("[byse] Origem embed_frame_url rejeitada:", embedUrl.hostname);
+    throw new Error('Origem BYSE inválida');
+  }
+  rememberByseEmbedHost(embedUrl.hostname);
 
   const N1 = embedUrl.origin;
 
@@ -752,9 +755,13 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
   const quality = (source: any) => Number(String(source.h || source.height || source.quality || source.label || '').match(/\d+/)?.[0] || 0);
   sources.sort((a: any, b: any) => quality(b) - quality(a));
   let m3u8 = '';
+  const rejectedHosts: string[] = [];
   for (const source of sources) {
     let candidate = String(source?.url || '');
-    if (!allowedByseMediaUrl(candidate)) continue;
+    if (!allowedByseMediaUrl(candidate)) {
+      try { rejectedHosts.push(new URL(candidate).hostname); } catch {}
+      continue;
+    }
     try {
       const signal = AbortSignal.timeout(5000);
       for (let hop = 0; hop < 4; hop++) {
@@ -786,7 +793,10 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
     } catch {}
     if (m3u8) break;
   }
-  if (!m3u8) throw new Error('Nenhuma fonte HLS BYSE disponível');
+  if (!m3u8) {
+    if (!isTestEnv && rejectedHosts.length) console.warn("[byse] Fontes HLS rejeitadas pela allowlist:", [...new Set(rejectedHosts)].join(", "));
+    throw new Error('Nenhuma fonte HLS BYSE disponível');
+  }
 
   return { fileId, m3u8: String(m3u8), resolvedAt: Date.now(), expiresAt: Date.now() + BYSE_CACHE_TTL };
 
@@ -880,32 +890,52 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function allowedByseMediaUrl(value: string): boolean {
-
-  try {
-
-    const url = new URL(value);
-
-    if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) return false;
-
-    const h = url.hostname.toLowerCase();
-
-    return (
-
-      /(^|\.)((r66nv9ed|owphbf24)\.com)$/.test(h) ||
-
-      /(^|\.)sprintcdn\.[a-z0-9-]+$/.test(h) ||
-
-      h === "n1mwq.org" || h.endsWith(".n1mwq.org") ||
-
-      h === "bysebuho.com" || h.endsWith(".bysebuho.com") ||
-
-      h === "img-place.com" || h.endsWith(".img-place.com")
-
-    );
-
-  } catch { return false; }
-
+const BYSE_EMBED_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const BYSE_FORBIDDEN_HOST_RE = /(?:^|\.)(?:localhost|local|internal|lan|home|arpa|invalid|test|example|play-infinity\.stream)$/;
+const BYSE_IPV4_RE = /^\d+(?:\.\d+){1,3}$/;
+const BYSE_DEFAULT_EMBED_HOSTS = ["n1mwq.org", "fpgvjbo5k8c8rd.org"];
+const discoveredByseEmbedHosts = new Set<string>(BYSE_DEFAULT_EMBED_HOSTS);
+
+function rememberByseEmbedHost(hostname: string): void {
+  const h = hostname.toLowerCase();
+  if (!h || discoveredByseEmbedHosts.has(h)) return;
+  if (discoveredByseEmbedHosts.size >= 24) {
+    for (const existing of discoveredByseEmbedHosts) {
+      if (!BYSE_DEFAULT_EMBED_HOSTS.includes(existing)) {
+        discoveredByseEmbedHosts.delete(existing);
+        break;
+      }
+    }
+  }
+  discoveredByseEmbedHosts.add(h);
+}
+
+/** Valida embed_frame_url retornado por bysebuho.com (aceita rotação de domínio mantendo bloqueio SSRF). */
+export function isAllowedByseEmbedUrl(url: URL): boolean {
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) return false;
+  const h = url.hostname.toLowerCase();
+  if (!h || h.includes(":") || BYSE_IPV4_RE.test(h)) return false;
+  if (!BYSE_EMBED_HOST_RE.test(h) || BYSE_FORBIDDEN_HOST_RE.test(h)) return false;
+  return true;
+}
+
+export function allowedByseMediaUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) return false;
+    const h = url.hostname.toLowerCase();
+    if (!h || h.includes(":") || BYSE_IPV4_RE.test(h) || BYSE_FORBIDDEN_HOST_RE.test(h)) return false;
+    for (const embedHost of discoveredByseEmbedHosts) {
+      if (h === embedHost || h.endsWith("." + embedHost)) return true;
+    }
+    return (
+      /(^|\.)((r66nv9ed|owphbf24)\.com)$/.test(h) ||
+      /(^|\.)sprintcdn\.[a-z0-9-]+$/.test(h) ||
+      /(^|[.-])sprintcdn\.[a-z0-9-]+\.[a-z]{2,}$/.test(h) ||
+      h === "bysebuho.com" || h.endsWith(".bysebuho.com") ||
+      h === "img-place.com" || h.endsWith(".img-place.com")
+    );
+  } catch { return false; }
 }
 
 
