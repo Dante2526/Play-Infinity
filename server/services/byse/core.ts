@@ -168,7 +168,7 @@ function powStrBytes(t: string): Uint8Array {
 
 
 
-function solveBysePow(nonce: string, difficulty: number, timeoutMs = 30000): string | null {
+function solveBysePow(nonce: string, difficulty: number, timeoutMs = 10000): string | null {
 
   if (difficulty <= 0) return "0";
 
@@ -667,7 +667,10 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
 
 
 
-  const { token, deviceId, confidence } = await getByseAttest(N1, embedUrl.href);
+  const { token, deviceId, confidence } = await getByseAttest(N1, embedUrl.href).catch(err => {
+    recordByseHostFailure(N1);
+    throw err;
+  });
 
   const sess = getByseSession();
 
@@ -687,17 +690,19 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
 
   });
 
-  if (!cap.json || typeof cap.json !== "object" || !("pow_nonce" in cap.json) || typeof (cap.json as any).pow_difficulty !== "number") {
-
-    throw new Error(`captcha falhou (${cap.status}): [upstream]`);
-
-  }
+  if (!cap.json || typeof cap.json !== "object" || !("pow_nonce" in cap.json) || typeof (cap.json as any).pow_difficulty !== "number") {
+    recordByseHostFailure(N1);
+    throw new Error(`captcha falhou (${cap.status}): [upstream]`);
+  }
 
   const cj = cap.json as { pow_nonce: string; pow_difficulty: number; pow_token: string };
 
-  const solution = await solveBysePowAsync(cj.pow_nonce, cj.pow_difficulty);
-
-  if (solution === null) throw new Error("PoW não convergiu em 30s");
+  const solution = await solveBysePowAsync(cj.pow_nonce, cj.pow_difficulty);
+
+  if (solution === null) {
+    recordByseHostFailure(N1);
+    throw new Error("PoW não convergiu em 10s");
+  }
 
 
 
@@ -711,11 +716,10 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
 
   });
 
-  if (!ver.json || typeof ver.json !== "object" || (ver.json as any).status !== "ok" || !(ver.json as any).token) {
-
-    throw new Error(`captcha/verify falhou (${ver.status}): [upstream]`);
-
-  }
+  if (!ver.json || typeof ver.json !== "object" || (ver.json as any).status !== "ok" || !(ver.json as any).token) {
+    recordByseHostFailure(N1);
+    throw new Error(`captcha/verify falhou (${ver.status}): [upstream]`);
+  }
 
   const vj = ver.json as { token: string };
 
@@ -743,11 +747,10 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
 
   });
 
-  if (!pb.json || typeof pb.json !== "object" || !((pb.json as any).playback)) {
-
-    throw new Error(`playback falhou (${pb.status}): [upstream]`);
-
-  }
+  if (!pb.json || typeof pb.json !== "object" || !((pb.json as any).playback)) {
+    recordByseHostFailure(N1);
+    throw new Error(`playback falhou (${pb.status}): [upstream]`);
+  }
 
   const info = decryptBysePlayback((pb.json as any).playback);
 
@@ -795,9 +798,11 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
   }
   if (!m3u8) {
     if (!isTestEnv && rejectedHosts.length) console.warn("[byse] Fontes HLS rejeitadas pela allowlist:", [...new Set(rejectedHosts)].join(", "));
+    recordByseHostFailure(N1);
     throw new Error('Nenhuma fonte HLS BYSE disponível');
   }
 
+  recordByseHostSuccess(N1);
   return { fileId, m3u8: String(m3u8), resolvedAt: Date.now(), expiresAt: Date.now() + BYSE_CACHE_TTL };
 
 }
@@ -896,6 +901,43 @@ const BYSE_FORBIDDEN_HOST_RE = /(?:^|\.)(?:localhost|local|internal|lan|home|arp
 const BYSE_IPV4_RE = /^\d+(?:\.\d+){1,3}$/;
 const BYSE_DEFAULT_EMBED_HOSTS = ["n1mwq.org", "fpgvjbo5k8c8rd.org"];
 const discoveredByseEmbedHosts = new Set<string>(BYSE_DEFAULT_EMBED_HOSTS);
+
+// Circuit breaker por host BYSE (1 falha PoW = pausa 15min — rotação agressiva)
+const byseHostFailures = new Map<string, { count: number; blockedUntil: number }>();
+const BYSE_HOST_MAX_FAILURES = 1;
+const BYSE_HOST_BLOCK_DURATION = 15 * 60 * 1000; // 15 min
+
+function isByseHostBlocked(host: string): boolean {
+  const entry = byseHostFailures.get(host);
+  if (!entry) return false;
+  if (Date.now() < entry.blockedUntil) return true;
+  // Expirou o bloqueio, resetar
+  byseHostFailures.delete(host);
+  return false;
+}
+
+function recordByseHostFailure(host: string): void {
+  const entry = byseHostFailures.get(host) || { count: 0, blockedUntil: 0 };
+  entry.count += 1;
+  if (entry.count >= BYSE_HOST_MAX_FAILURES) {
+    entry.blockedUntil = Date.now() + BYSE_HOST_BLOCK_DURATION;
+    console.warn(`[BYSE] Host ${host} bloqueado por ${BYSE_HOST_BLOCK_DURATION/60000}min após ${entry.count} falhas`);
+  }
+  byseHostFailures.set(host, entry);
+}
+
+function recordByseHostSuccess(host: string): void {
+  byseHostFailures.delete(host);
+}
+
+function getAvailableByseHosts(): string[] {
+  const hosts: string[] = [];
+  for (const host of discoveredByseEmbedHosts) {
+    if (!isByseHostBlocked(host)) hosts.push(host);
+  }
+  // Priorizar n1mwq.org (mais estável)
+  return hosts.sort((a, b) => (a === "n1mwq.org" ? -1 : b === "n1mwq.org" ? 1 : 0));
+}
 
 function rememberByseEmbedHost(hostname: string): void {
   const h = hostname.toLowerCase();

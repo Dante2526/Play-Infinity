@@ -117,7 +117,7 @@ function pump() {
   }
 }
 
-export function solveBysePowAsync(nonce: string, difficulty: number, timeoutMs = 30000): Promise<string | null> {
+export function solveBysePowAsync(nonce: string, difficulty: number, timeoutMs = 10000): Promise<string | null> {
   if (typeof nonce !== 'string' || nonce.length > 256 || !Number.isInteger(difficulty) || difficulty < 0 || difficulty > 24 || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(null);
   if (difficulty === 0) return Promise.resolve('0');
   if (queue.length >= MAX_QUEUE_LENGTH) return Promise.resolve(null);

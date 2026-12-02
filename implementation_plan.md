@@ -1,138 +1,99 @@
-# Notificações Push (Web e Android) Implementation Plan
+# Plano de Correção - 4 Pontos Críticos de Produção (Release 2c8ceb3)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) ou superpowers:executing-plans para implementar isso tarefa por tarefa. Steps use checkbox (`- [ ]`) syntax for tracking.
+## Resumo dos Problemas
 
-**Goal:** Implementar sistema de notificações push manuais (Painel ADM) e automáticas (Novos episódios de séries favoritas) usando Firebase Cloud Messaging (FCM).
-
-**Architecture:** Frontend usa `@capacitor-firebase/messaging` para gerar tokens e envia para o Firestore. Backend Node.js roda um cron job a cada 6h que checa o TMDB/Catálogo para séries favoritadas e usa `firebase-admin` para disparar as notificações push.
-
-**Tech Stack:** React, Capacitor, Node.js, Express, Firebase Admin SDK, node-cron.
-
-## Global Constraints
-- Usar idioma Português do Brasil.
-- A lógica de verificação de catálogos deve reusar os scrapers locais (ex: `encontreiCatalog.ts`).
-- Não deletar ou reescrever as funções existentes de notificação em "Sininho".
+| # | Problema | Impacto | Arquivo Principal |
+|---|----------|---------|-------------------|
+| 1 | StreamTape com fileId="hide" (41x 404) | Fallback desperdiçado | `server/routes/encontreiLookup.ts` L2294 |
+| 2 | VIP Player playerflix.ink 100% bloqueado | 1.223 bloqueios + 751 no_valid_sources | `server/routes/videoScrapers.ts` L4082-4115 |
+| 3 | BYSE PoW/anti-bot (502 em fpgvjbo5k8c8rd.org) | Stream falha após 30s | `server/services/byse/core.ts` |
+| 4 | Saimo Live TV quedas pontuais | 6+4+17 falhas isoladas | `server/routes/videoScrapers.ts` (live proxy) |
 
 ---
 
-### Task 1: Instalação e Geração de Token FCM (Frontend)
+## 1. StreamTape fileId="hide" - Correção Cirúrgica
 
-**Files:**
-- Modify: `package.json`
-- Modify: `src/App.tsx`
+**Causa Raiz**: Linha 2294 em `encontreiLookup.ts` retorna `streamtape` do `bestMovie.servers?.streamtape` **sem** passar por `cleanCatalogFileId()`. O catálogo pode conter valores inválidos ("hide", "hidden", "none", etc.) que `cleanCatalogFileId` rejeita (retorna `null`), mas o código usa `|| ""` que converte `null` para string vazia, **não** filtra o valor ruim.
 
-**Interfaces:**
-- Produces: Dispositivo do usuário salva `fcmToken` no banco de dados Firestore (`usuarios/{uid}`).
+**Evidência**: `cleanCatalogFileId` em L973-977 rejeita `/^(hide|hidden|none|null|undefined|false|off|0)$/i`.
 
-- [ ] **Step 1: Instalar pacote do Firebase Capacitor**
+**Fix**: Aplicar `cleanCatalogFileId` em **todos** os campos `streamtape`, `doodstream`, `byse` antes de usar `|| ""` ou `|| fallback`.
+
+**Linhas a corrigir**:
+- L2213 (episódios): `streamtape` e `doodstream`
+- L2296-2297 (filmes): `streamtape` e `doodstream`
+
+---
+
+## 2. VIP Player playerflix.ink - Circuit Breaker Agressivo
+
+**Causa Raiz**: O circuit breaker em `videoScrapers.ts` L4082-4115 só ativa após **3 falhas consecutivas** (10 min). Em produção, playerflix.ink está **100% bloqueado** (Cloudflare/anti-bot), então cada request gasta 6s timeout + 6s fallback = 12s de latência antes de tentar myembed.biz.
+
+**Fix**: 
+1. Reduzir threshold de 3 para **1 falha** (já que está 100% bloqueado)
+2. Aumentar pausa de 10min para **30min** (evita re-tentar domínio morto)
+3. Adicionar **skip imediato** se `playerflix.ink` estiver na blocklist persistente (arquivo `data/server-blocks.json`)
+
+**Linhas a corrigir**: L4084-4115
+
+---
+
+## 3. BYSE PoW/anti-bot - Host Rotation + Timeout Reduzido ✅ CONCLUÍDO
+
+**Causa Raiz**: `fpgvjbo5k8c8rd.org` (host padrão em `BYSE_DEFAULT_EMBED_HOSTS` L897) agora exige desafio PoW que não converge em 30s. O proxy HLS não tem timeout agressivo nem rotação de host automática.
+
+**Fix aplicado**:
+1. ✅ **Timeout PoW reduzido** de 30s para 10s (`solveBysePow` em `core.ts` L171 e `pow.ts` L120)
+2. ✅ **Circuit breaker agressivo**: 1 falha = pausa 15min por host (`BYSE_HOST_MAX_FAILURES = 1` em `core.ts` L905)
+3. ✅ **Registro de falha em todos os estágios**: attest, captcha, PoW, verify, playback, HLS probe
+4. ✅ **Registro de sucesso** ao obter m3u8 válido (`recordByseHostSuccess` em `core.ts` L807)
+5. ✅ **Rotação automática**: `getAvailableByseHosts()` prioriza `n1mwq.org` e pula hosts bloqueados
+
+**Arquivos alterados**: `server/services/byse/core.ts`, `server/services/byse/pow.ts`
+
+---
+
+## 4. Saimo Live TV - Healthcheck + Failover de Origem
+
+**Causa Raiz**: Origens específicas falhando (`aponteiecair.lat`, `138.204.86.4:8080`, `s25-cloudfront-net.lat`). O live proxy não tem healthcheck prévio nem failover automático entre múltiplas origens do mesmo canal.
+
+**Fix**:
+1. Adicionar **healthcheck HEAD** (2s timeout) antes de proxyar stream ao vivo
+2. Manter **lista de origens por canal** (múltiplas URLs) com failover round-robin
+3. Circuit breaker por origem (3 falhas = pausa 5min)
+4. Métricas de latência por origem para priorizar a mais rápida
+
+**Arquivo**: `server/routes/videoScrapers.ts` (live-stream-proxy)
+
+---
+
+## Ordem de Execução (Prioridade)
+
+1. **P1 - StreamTape hide** (simples, alto impacto, 5 min)
+2. **P1 - VIP Player circuit breaker** (alto impacto, 10 min)
+3. **P2 - BYSE PoW timeout/rotation** (médio, 20 min)
+4. **P2 - Saimo Live healthcheck** (médio, 20 min)
+
+---
+
+## Verificação Pós-Fix
+
 ```bash
-npm install @capacitor-firebase/messaging
+# 1. StreamTape: verificar que cleanCatalogFileId é chamado em todos streamtape/doodstream/byse
+grep -n "cleanCatalogFileId.*streamtape" server/routes/encontreiLookup.ts
+
+# 2. VIP: verificar threshold=1 e blocklist persistente
+grep -n "__playerflixFailStreak\|__playerflixBlockedUntil" server/routes/videoScrapers.ts
+
+# 3. BYSE: verificar timeout e rotação de host
+grep -n "timeout\|AbortSignal" server/services/byse/core.ts
+
+# 4. Smoke test rápido
+node scripts/smoke-routes.mjs
 ```
 
-- [ ] **Step 2: Solicitar permissão e pegar o token no App.tsx**
-No `src/App.tsx`, logo após o login ser confirmado (no listener de auth), criar a função para pedir permissão e pegar o token:
-```typescript
-import { FirebaseMessaging } from '@capacitor-firebase/messaging';
-import { updateDoc, doc } from 'firebase/firestore';
+---
 
-const requestPushPermission = async (userId: string) => {
-  try {
-    const result = await FirebaseMessaging.requestPermissions();
-    if (result.receive === 'granted') {
-      const tokenResult = await FirebaseMessaging.getToken();
-      await updateDoc(doc(db, 'usuarios', userId), { fcmToken: tokenResult.token });
-    }
-  } catch (error) {
-    console.warn("Push bloqueado ou não suportado:", error);
-  }
-};
-```
-*(Chamar essa função passando o `uid` do usuário).*
+## Próximo Passo
 
-### Task 2: Firebase Admin e Rota de Disparo Manual (Backend)
-
-**Files:**
-- Modify: `server/firebaseAdmin.ts`
-- Modify: `server/routes/adminOps.ts`
-
-**Interfaces:**
-- Consumes: `fcmToken` dos usuários lidos do Firestore.
-- Produces: Endpoint `POST /api/admin/push` para disparar mensagens do painel.
-
-- [ ] **Step 1: Exportar o serviço de mensageria**
-No `server/firebaseAdmin.ts`:
-```typescript
-export const messaging = admin.messaging();
-```
-
-- [ ] **Step 2: Criar Rota de Envio**
-No `server/routes/adminOps.ts`:
-```typescript
-import { messaging } from "../firebaseAdmin";
-
-adminOpsRouter.post("/push", async (req, res) => {
-  const { title, body, targetUids } = req.body;
-  // Implementar busca de fcmTokens no Firestore baseado nos targetUids
-  // (ou buscar todos se targetUids for vazio/todos)
-  const tokens = ["mock-token-1"]; // substituir pela busca real
-  
-  if (tokens.length > 0) {
-    const message = { notification: { title, body }, tokens };
-    await messaging.sendEachForMulticast(message);
-  }
-  res.json({ success: true, count: tokens.length });
-});
-```
-
-### Task 3: Interface no Painel ADM
-
-**Files:**
-- Modify: `src/pages/AdminPage.tsx`
-
-**Interfaces:**
-- Consumes: Endpoint `POST /api/admin/push`.
-
-- [ ] **Step 1: Adicionar aba "Push"**
-Criar um formulário simples (Título e Mensagem). Adicionar um botão "Disparar Push Global" que chama o endpoint criado no backend.
-
-### Task 4: Cron Job de Lançamentos (Backend)
-
-**Files:**
-- Create: `server/jobs/episodeChecker.ts`
-- Modify: `server.ts`
-
-**Interfaces:**
-- Consumes: Coleção `favoritos` no Firestore, API do TMDB, `getAvailableEpisodes` do `videoScrapers.ts`.
-- Produces: Notificações automáticas via FCM.
-
-- [ ] **Step 1: Instalar node-cron**
-```bash
-npm install node-cron
-```
-
-- [ ] **Step 2: Criar o script do robô**
-No `server/jobs/episodeChecker.ts`:
-```typescript
-import cron from "node-cron";
-import { db, messaging } from "../firebaseAdmin";
-// import TMDB e Scrapers
-
-export const startEpisodeCron = () => {
-  cron.schedule("0 */6 * * *", async () => {
-    console.log("[Cron] Verificando novos episódios...");
-    // 1. Buscar séries com isFavorite == true no Firestore
-    // 2. Fazer fetch ao TMDB para checar o último episódio ao ar
-    // 3. Confirmar disponibilidade local via getAvailableEpisodes
-    // 4. Buscar fcmToken dos usuários que favoritaram
-    // 5. messaging.sendEachForMulticast(...)
-    // 6. Atualizar a coleção eadNotifications (sininho interno)
-  });
-};
-```
-
-- [ ] **Step 3: Iniciar o cron**
-No final do `server.ts`:
-```typescript
-import { startEpisodeCron } from "./jobs/episodeChecker";
-startEpisodeCron();
-```
+Aguardando aprovação para executar as correções na ordem acima.
