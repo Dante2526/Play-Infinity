@@ -1,3 +1,11 @@
+## 02/12/2026 — Pré-Aquecimento Antecipado do BYSE (DetailsPage 0ms, Hover/Foco nos Cards & Continuar Assistindo) (`bysePrewarm.ts`, `DetailsPage.tsx`, `ContentRow.tsx`, `HomePage.tsx`)
+- **Objetivo:** fazer o BYSE já chegar `warm=true` na 1ª abertura antes mesmo do clique em "Assistir".
+- **Alterações aplicadas:**
+  1. **`src/services/bysePrewarm.ts`:** deduplicação por chave (`activeKey` + cache de 20 min em `warmedKeys`) e `debounceMs` configurável — passar o mouse no card e depois abrir a `DetailsPage` não cancela nem duplica o aquecimento já iniciado.
+  2. **`src/pages/DetailsPage.tsx`:** `triggerBysePrewarm` dispara imediatamente (`50ms`) sem esperar o TMDB retornar `seasonData`, usando o episódio salvo em `playbackHistory` (ou `T1:E1`) e refinando se o 1º episódio não visto diferir.
+  3. **`src/components/ContentRow.tsx` & `src/pages/HomePage.tsx`:** prewarm oportunista no hover/foco de cards (`450ms`, cancela debounce no `onMouseLeave`) e para o item #1 de **Continuar Assistindo** ao abrir a Home (`600ms`).
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **20/20 testes aprovados**.
+
 ## 02/12/2026 — Fim da Espera de `10.5s` no BYSE Frio & Pré-Aquecimento Automático do Próximo Episódio (`playbackStartup.ts`, `VideoPlayerModal.tsx`)
 - **Causa raiz observada em `Os Altruístas S1:E7 → S1:E8`:**
   - Quando o usuário tinha `srv_byse` salvo como preferência (`userPreferred=true`), `startupOrder` + o Fast-Path de `preparePlaybackStartup` forçavam `srv_byse` como #1 mesmo com `warm=false`, travando `10.5s` antes de cair para o MixDrop; além disso, o `VideoPlayerModal` não pré-aquecia o próximo episódio (`E+1`) enquanto o usuário assistia.

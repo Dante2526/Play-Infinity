@@ -845,28 +845,42 @@ export function DetailsPage({
     }
   }, [selectedSeason, totalSeasonEpisodes]);
 
-  // Pré-aquecimento seguro do BYSE em segundo plano com debounce de 1.5s e AbortController
+  // Pré-aquecimento imediato do BYSE em segundo plano (sem esperar TMDB seasonData):
+  // usa o episódio salvo em Continuar Assistindo ou T1:E1 logo na entrada, e refina se o 1º não visto mudar.
   useEffect(() => {
     const targetId = item.tmdbId || item.id || itemId;
     if (targetId && Number(targetId) > 0) {
+      let targetSeason = selectedSeason;
       let targetEp = 1;
       if (isSeries) {
-        if (!seasonData?.episodes || seasonData.episodes.length === 0) return;
-        const releasedEpisodes = currentEpisodes.filter(
-          ep =>
-            (ep.airDate || seasonData.catalogVerifiedEpisodes?.includes(ep.ep)) &&
-            isSeasonEpisodeReleased(ep.airDate, ep.ep, seasonData.catalogVerifiedEpisodes)
-        );
-        if (releasedEpisodes.length === 0) return;
-        const firstUnwatched = releasedEpisodes.find(ep => !isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep));
-        targetEp = firstUnwatched ? firstUnwatched.ep : releasedEpisodes[releasedEpisodes.length - 1].ep;
+        if (seasonData?.episodes && seasonData.episodes.length > 0) {
+          const releasedEpisodes = currentEpisodes.filter(
+            ep =>
+              (ep.airDate || seasonData.catalogVerifiedEpisodes?.includes(ep.ep)) &&
+              isSeasonEpisodeReleased(ep.airDate, ep.ep, seasonData.catalogVerifiedEpisodes)
+          );
+          if (releasedEpisodes.length > 0) {
+            const firstUnwatched = releasedEpisodes.find(ep => !isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep));
+            targetEp = firstUnwatched ? firstUnwatched.ep : releasedEpisodes[releasedEpisodes.length - 1].ep;
+          }
+        } else {
+          // Antes do TMDB responder, já pré-aquece usando o último episódio do histórico (se houver)
+          const saved = getPlaybackHistory().find(
+            h => String(h.tmdbId || h.id) === String(effectiveTmdbId || targetId) && (h.mediaType === 'series' || h.type === 'series')
+          );
+          if (saved && saved.season && saved.episode) {
+            targetSeason = saved.season;
+            targetEp = saved.episode;
+          }
+        }
       }
       triggerBysePrewarm({
         id: Number(targetId),
         type: item.type === 'movie' ? 'movie' : 'tv',
-        season: selectedSeason,
+        season: targetSeason,
         episode: targetEp,
         name: item.title,
+        debounceMs: 50,
       });
     }
     return () => {

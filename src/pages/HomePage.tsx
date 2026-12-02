@@ -138,6 +138,7 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
+import { triggerBysePrewarm } from "../services/bysePrewarm";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -424,6 +425,23 @@ export function HomePage({
     window.addEventListener('playinfinity:history_updated', syncHistory);
     return () => window.removeEventListener('playinfinity:history_updated', syncHistory);
   }, []);
+
+  // Pré-aquece no BYSE o item #1 de "Continuar Assistindo" logo ao abrir a Home
+  useEffect(() => {
+    const first = continueWatchingList[0];
+    if (!first) return;
+    const targetId = Number(first.tmdbId || first.id);
+    if (!Number.isInteger(targetId) || targetId < 1) return;
+    const isSeries = (first.mediaType || first.type) === 'series' || first.type === 'tv';
+    triggerBysePrewarm({
+      id: targetId,
+      type: isSeries ? 'tv' : 'movie',
+      season: isSeries ? (Number(first.season) || 1) : undefined,
+      episode: isSeries ? (Number(first.episodeNumber) || 1) : undefined,
+      name: String(first.title || ''),
+      debounceMs: 600,
+    });
+  }, [continueWatchingList]);
 
   // Busca automática do destaque e dos lançamentos recentes via TMDB
   useEffect(() => {
