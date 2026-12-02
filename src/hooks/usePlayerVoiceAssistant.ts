@@ -745,10 +745,9 @@ export function usePlayerVoiceAssistant({
       const sampleRate = ctx.sampleRate || 48000;
       const bufferSize = sampleRate <= 24000 ? 1024 : 4096;
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(bufferSize, 1, 1);
       const muteGain = ctx.createGain();
       // Usa 1e-9 (-180dB, silêncio absoluto abaixo de 16/24-bit) em vez de 0 exato:
-      // evita que o otimizador propagatesSilence() do Chromium congele onaudioprocess após ~10s!
+      // evita que o otimizador propagatesSilence() do Chromium congele o grafo de áudio após ~10s!
       muteGain.gain.value = 1e-9;
 
       const preRoll: Int16Array[] = [];
@@ -820,11 +819,9 @@ export function usePlayerVoiceAssistant({
           });
       };
 
-      processor.onaudioprocess = (e: AudioProcessingEvent) => {
-        if (stopped) return;
+      const processAudioFrame = (input: Float32Array | null | undefined) => {
+        if (stopped || !input || input.length === 0) return;
         lastAudioFrameAtRef.current = Date.now();
-        const input = e.inputBuffer.getChannelData(0);
-        if (!input || input.length === 0) return;
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) {
           sumSq += input[i] * input[i];
@@ -902,6 +899,46 @@ export function usePlayerVoiceAssistant({
         }
       };
 
+      // Prefere AudioWorkletNode (moderno, fora da thread principal, sem aviso de deprecação);
+      // mantém fallback automático para ScriptProcessorNode apenas em navegadores/ambientes antigos.
+      let processor: any = null;
+      let isWorkletNode = false;
+      const WorkletCtor = (window as any)?.AudioWorkletNode || (typeof AudioWorkletNode !== 'undefined' ? AudioWorkletNode : null);
+      if (WorkletCtor && (ctx as any).audioWorklet && typeof (ctx as any).audioWorklet.addModule === 'function') {
+        try {
+          await (ctx as any).audioWorklet.addModule('/voice-capture-worklet.js');
+          if (!isContinuousRef.current && !oneShotPendingRef.current) {
+            try { stream.getTracks().forEach(t => t.stop()); } catch {}
+            try { if (ctx.state !== 'closed') void ctx.close(); } catch {}
+            isStartingRef.current = false;
+            return;
+          }
+          const workletNode = new WorkletCtor(ctx, 'voice-capture-processor', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [1],
+            processorOptions: { bufferSize },
+          });
+          workletNode.port.onmessage = (ev: MessageEvent) => {
+            if (ev.data instanceof Float32Array) {
+              processAudioFrame(ev.data);
+            }
+          };
+          processor = workletNode;
+          isWorkletNode = true;
+        } catch {
+          processor = null;
+        }
+      }
+
+      if (!processor) {
+        const legacyProcessor = ctx.createScriptProcessor(bufferSize, 1, 1);
+        legacyProcessor.onaudioprocess = (e: AudioProcessingEvent) => {
+          processAudioFrame(e.inputBuffer.getChannelData(0));
+        };
+        processor = legacyProcessor;
+      }
+
       source.connect(processor);
       processor.connect(muteGain);
       muteGain.connect(ctx.destination);
@@ -913,7 +950,13 @@ export function usePlayerVoiceAssistant({
         if (webAudioStreamRef.current === stream) webAudioStreamRef.current = null;
         webAudioNodesRef.current = [];
         lastAudioFrameAtRef.current = 0;
-        try { processor.onaudioprocess = null as any; } catch {}
+        if (isWorkletNode && processor?.port) {
+          try { processor.port.postMessage({ type: 'stop' }); } catch {}
+          try { processor.port.onmessage = null; } catch {}
+          try { processor.port.close?.(); } catch {}
+        } else {
+          try { processor.onaudioprocess = null as any; } catch {}
+        }
         try { source.disconnect(); } catch {}
         try { processor.disconnect(); } catch {}
         try { muteGain.disconnect(); } catch {}

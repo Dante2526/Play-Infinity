@@ -1,3 +1,10 @@
+## 02/12/2026 — Migração do Assistente de Voz de `ScriptProcessorNode` para `AudioWorkletNode` (`public/voice-capture-worklet.js`, `src/hooks/usePlayerVoiceAssistant.ts`)
+- **Motivação:** eliminar o aviso `[Deprecation] The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead` no console do Chrome/Edge e mover o agrupamento de quadros PCM para fora da thread principal.
+- **Alterações aplicadas:**
+  1. **`public/voice-capture-worklet.js`:** criado `VoiceCaptureProcessor` (`AudioWorkletProcessor`) que acumula amostras até `bufferSize` (`1024`/`4096`), envia `Float32Array` via `Transferable` zero-copy e encerra limpo ao receber `{ type: 'stop' }`.
+  2. **`src/hooks/usePlayerVoiceAssistant.ts`:** `startWebAudioCapture` carrega `/voice-capture-worklet.js` e cria `AudioWorkletNode` preferencialmente, mantendo fallback automático para `createScriptProcessor` apenas em ambientes antigos sem suporte a `AudioWorklet`, além de encerramento limpo da `port` em `stopSession()`.
+- **Verificação:** `node --check public/voice-capture-worklet.js` (**exit 0**), `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **28/28 testes do Assistente de Voz aprovados**.
+
 ## 02/12/2026 — Cache Compartilhado do Vizer Entre Workers PM2, Janela Fria de Discovery & Telemetria de Erros do BYSE (`encontreiLookup.ts`, `playbackHealth.ts`, `byse/core.ts`, `byseRoutes.ts`, `streamingAllowlist.ts`)
 - **Causas raízes observadas na VPS Oracle (`308007 S1:E2/E3`):**
   1. **Descoberta a frio > `4.5s` entre workers PM2:** na VPS Oracle, a descoberta completa no `vizer.diy` (`buscarContent` 1.16s + `vizerFetchHtml` 2.35s + `episodesList` 1.06s + `playerData` ~1.0s = `~5.6s`) estourava a janela de `4500ms` do `/api/playback-candidates` (retornando `listed: false` para `S1:E3`) e se repetia do zero quando o request caía no outro worker do cluster PM2.
