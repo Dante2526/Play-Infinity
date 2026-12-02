@@ -1,3 +1,10 @@
+## 02/12/2026 — Abertura Automática na Próxima Temporada Não Concluída (`DetailsPage.tsx`, `watchedEpisodes.ts`)
+- **Funcionalidade:** ao abrir uma série com mais de 1 temporada na lista de episódios, o app pula automaticamente temporadas já concluídas (`T1 Vista` → abre direto na `T2`; `T1` e `T2` vistas → abre direto na `T3`; se todas concluídas, abre na última disponível).
+- **Alterações aplicadas:**
+  1. **`src/services/watchedEpisodes.ts`:** exportada função pura `getInitialUnwatchedSeason(seriesId, availableSeasons, getEpisodeCount)` que percorre as temporadas em ordem crescente e retorna a primeira ainda não concluída (ou a última se todas estiverem vistas).
+  2. **`src/pages/DetailsPage.tsx`:** seleciona automaticamente `getInitialUnwatchedSeason()` uma única vez ao carregar os metadados da série, respeitando sempre cliques manuais do usuário nos botões `T1`/`T2`/`T3` (via `userManuallySelectedSeasonRef` + `autoSeasonResolvedForIdRef`).
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **2/2 testes unitários aprovados** (`tests/watched-episodes-season-auto.test.cjs`).
+
 ## 02/12/2026 — Migração do Assistente de Voz de `ScriptProcessorNode` para `AudioWorkletNode` (`public/voice-capture-worklet.js`, `src/hooks/usePlayerVoiceAssistant.ts`)
 - **Motivação:** eliminar o aviso `[Deprecation] The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead` no console do Chrome/Edge e mover o agrupamento de quadros PCM para fora da thread principal.
 - **Alterações aplicadas:**

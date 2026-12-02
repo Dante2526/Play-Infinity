@@ -177,3 +177,27 @@ export function isSeasonFullyWatched(seriesId: number | string, season: number, 
 export function getAllWatchedEpisodes(): Record<string, boolean> {
   return getStore();
 }
+
+/**
+ * Retorna a primeira temporada disponível que ainda não foi concluída.
+ * Ex.: T1 concluída → retorna T2; T1 e T2 concluídas → retorna T3.
+ * Se todas estiverem concluídas, retorna a última temporada disponível.
+ */
+export function getInitialUnwatchedSeason(
+  seriesId: number | string,
+  availableSeasons: number[],
+  getEpisodeCount: (season: number) => number
+): number {
+  if (!availableSeasons || availableSeasons.length === 0) return 1;
+  const sorted = [...availableSeasons].sort((a, b) => a - b);
+  if (!seriesId || sorted.length === 1) return sorted[0];
+
+  for (const s of sorted) {
+    const count = getEpisodeCount(s);
+    if (count <= 0) return s;
+    if (!isSeasonFullyWatched(seriesId, s, count)) {
+      return s;
+    }
+  }
+  return sorted[sorted.length - 1];
+}

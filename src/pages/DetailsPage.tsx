@@ -309,7 +309,8 @@ import {
   toggleEpisodeWatched,
   markSeasonWatched,
   isSeasonFullyWatched,
-  getSeasonWatchedCount
+  getSeasonWatchedCount,
+  getInitialUnwatchedSeason
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 
@@ -703,6 +704,31 @@ export function DetailsPage({
 
   // Memoriza contagens reais de episódios por temporada descobertas no catálogo/detalhes
   const [knownSeasonCounts, setKnownSeasonCounts] = useState<Record<number, number>>({});
+
+  const userManuallySelectedSeasonRef = React.useRef(false);
+  const autoSeasonResolvedForIdRef = React.useRef<string | null>(null);
+
+  // Reseta a seleção automática quando o usuário abre outra série
+  useEffect(() => {
+    userManuallySelectedSeasonRef.current = false;
+    autoSeasonResolvedForIdRef.current = null;
+  }, [effectiveTmdbId]);
+
+  // Ao abrir uma série com mais de 1 temporada, abre direto na primeira temporada ainda não concluída
+  useEffect(() => {
+    if (!isSeries || !effectiveTmdbId || loadingTmdb || availableSeasons.length <= 1) return;
+    const seriesKey = String(effectiveTmdbId);
+    if (userManuallySelectedSeasonRef.current || autoSeasonResolvedForIdRef.current === seriesKey) return;
+
+    const targetSeason = getInitialUnwatchedSeason(effectiveTmdbId, availableSeasons, (s) => {
+      const tmdbEpCount = tmdbDetails?.seasons?.find(season => season.season_number === s)?.episode_count || 0;
+      return Math.max(knownSeasonCounts[s] || 0, tmdbEpCount);
+    });
+    autoSeasonResolvedForIdRef.current = seriesKey;
+    if (targetSeason !== selectedSeason) {
+      setSelectedSeason(targetSeason);
+    }
+  }, [isSeries, effectiveTmdbId, loadingTmdb, availableSeasons, tmdbDetails, knownSeasonCounts, selectedSeason]);
 
   // Consulta proativa no catálogo para temporadas onde o TMDB possui contagem suspeita (<= 1)
   useEffect(() => {
@@ -1415,7 +1441,11 @@ export function DetailsPage({
                           <button
                             key={s}
                             ref={isCurrent ? currentSeasonButtonRef : undefined}
-                            onClick={() => setSelectedSeason(s)}
+                            onClick={() => {
+                              userManuallySelectedSeasonRef.current = true;
+                              autoSeasonResolvedForIdRef.current = String(effectiveTmdbId || '');
+                              setSelectedSeason(s);
+                            }}
                             className={`relative px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0 ${
                               isCurrent
                                 ? 'bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold'
