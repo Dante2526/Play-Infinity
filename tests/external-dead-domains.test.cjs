@@ -20,8 +20,8 @@ test('externalRoutes forces signed HTTPS proxy for offthesun.net and bolodechoco
   const bolo = fs.readFileSync(path.join(__dirname, '../server/routes/bolodechocolate.ts'), 'utf8');
   assert.match(bolo, /getSaimoDashSource/);
   const liveModal = fs.readFileSync(path.join(__dirname, '../src/components/LivePlayerModal.tsx'), 'utf8');
-  assert.match(liveModal, /kidB64Url/);
-  assert.match(liveModal, /clearkeys:\s*\{\s*\[kidB64Url\]:\s*keyB64Url\s*\}/);
+  assert.match(liveModal, /shaka-player/);
+  assert.match(liveModal, /clearKeys:\s*\{\s*\[cleanKid\]:\s*cleanKey\s*\}/);
 });
 
 test('externalCatalog prioritizes reliable CDNs before probing candidates', () => {

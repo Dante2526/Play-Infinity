@@ -21,7 +21,8 @@ test('admin source details preserve indices and never disclose credentials or UR
  assert.equal(result.sources[0].host,'cdn.example');
  assert.equal(result.sources[0].state,'untested');
  assert.equal(result.sources[1].state,'unavailable');
- assert.equal(result.sources[2].state,'unsupported');
+ assert.equal(result.sources[2].state,'untested');
+ assert.equal(result.sources[2].protocol,'dash');
  assert.doesNotMatch(JSON.stringify(result),/SECRET|PASSWORD|secret-key|https:|\.m3u8/);
  const allDetails=m.exports.getAllExternalSourceDetails();
  assert.ok(allDetails['N SPORTS']);
@@ -31,8 +32,9 @@ test('admin source details preserve indices and never disclose credentials or UR
  m.exports.recordExternalSelection('N SPORTS','https://cdn.example/live/SECRET/PASSWORD/1.m3u8');
  assert.ok(m.exports.getExternalSourceDetails('N SPORTS').sources[0].lastSelectedAt);
  assert.equal(await m.exports.testExternalSource('N SPORTS',99),null);
- const unsupported=await m.exports.testExternalSource('N SPORTS',2);
- assert.equal(unsupported.state,'unsupported');
+ const dashTest=await m.exports.testExternalSource('N SPORTS',2);
+ assert.equal(dashTest.protocol,'dash');
+ assert.ok(['available','failed','blocked'].includes(dashTest.state));
  fs.writeFileSync(path.join(dir,'external-channels.txt'),'canal: Private\nfonte: http://127.0.0.1/secret\n');
  m.exports.clearExternalCatalogCache();
  const blocked=await m.exports.testExternalSource('Private',0);

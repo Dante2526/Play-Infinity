@@ -885,10 +885,40 @@ function isFonteHostBlockedSync(url: string | null): boolean {
 }
 
 /** Administrative metadata only: no upstream paths, tokens or credentials. */
-export function getAllExternalSourceDetails(): Record<string, { channel: string; sources: Array<{ index: number; host: string; quality: string | null; state: string; cached: boolean; lastSelectedAt: number | null }> }> {
+async function probeExternalDashFonte(
+  url: string,
+  opts: { referer?: string; agente?: string; timeoutMs?: number } = {}
+): Promise<boolean> {
+  const cacheKey = `${url}|${opts.referer || ""}|${opts.agente || ""}|d=0`;
+  const cached = probeCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.ok;
+  let ok = false;
+  try {
+    const headers: Record<string, string> = {
+      "User-Agent": opts.agente || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Accept: "application/dash+xml, application/xml, text/xml, */*",
+    };
+    if (opts.referer) headers["Referer"] = opts.referer;
+    const res = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(opts.timeoutMs ?? 3500) });
+    if (res.ok) {
+      const prefix = await readProbePrefix(res, 16 * 1024);
+      const text = new TextDecoder().decode(prefix.bytes);
+      ok = /<MPD[\s>]/i.test(text);
+    } else {
+      await res.body?.cancel();
+    }
+  } catch {
+    ok = false;
+  }
+  probeCache.set(cacheKey, { ok, expires: Date.now() + (ok ? PROBE_POSITIVE_TTL_MS : PROBE_NEGATIVE_TTL_MS) });
+  if (probeCache.size > 5000) probeCache.clear();
+  return ok;
+}
+
+export function getAllExternalSourceDetails(): Record<string, { channel: string; sources: Array<{ index: number; host: string; quality: string | null; protocol: 'dash' | 'hls'; state: string; cached: boolean; lastSelectedAt: number | null }> }> {
   const channels = loadExternalChannels();
   const bases = loadExternalBases();
-  const result: Record<string, { channel: string; sources: Array<{ index: number; host: string; quality: string | null; state: string; cached: boolean; lastSelectedAt: number | null }> }> = {};
+  const result: Record<string, { channel: string; sources: Array<{ index: number; host: string; quality: string | null; protocol: 'dash' | 'hls'; state: string; cached: boolean; lastSelectedAt: number | null }> }> = {};
   for (const channel of channels) {
     const selected = lastExternalSelections.get(normalizeChannelName(channel.name));
     const mappedSources = channel.fontes.map((fonte, index) => {
@@ -899,8 +929,9 @@ export function getAllExternalSourceDetails(): Record<string, { channel: string;
       const fresh = cached && cached.expires > Date.now();
       return {
         index, host, quality: fonte.qualidade || null,
+        protocol: (fonte.chave ? 'dash' : 'hls') as 'dash' | 'hls',
         lastSelectedAt: url && selected?.url === url ? selected.at : null,
-        state: fonte.chave ? 'unsupported' : !url || host.endsWith('.invalid') || isFonteHostBlockedSync(url) ? 'unavailable'
+        state: !url || host.endsWith('.invalid') || isFonteHostBlockedSync(url) ? 'unavailable'
           : fresh ? (cached.ok ? 'available' : 'failed') : 'untested',
         cached: !!fresh,
         _keep: !isFonteHostBlockedSync(url) && (!url || url.startsWith('https://')),
@@ -931,8 +962,9 @@ export function getExternalSourceDetails(name: string) {
     const fresh = cached && cached.expires > Date.now();
     return {
       index, host, quality: fonte.qualidade || null,
+      protocol: (fonte.chave ? 'dash' : 'hls') as 'dash' | 'hls',
       lastSelectedAt: url && selected?.url === url ? selected.at : null,
-      state: fonte.chave ? 'unsupported' : !url || host.endsWith('.invalid') || isFonteHostBlockedSync(url) ? 'unavailable'
+      state: !url || host.endsWith('.invalid') || isFonteHostBlockedSync(url) ? 'unavailable'
         : fresh ? (cached.ok ? 'available' : 'failed') : 'untested',
       cached: !!fresh,
       _keep: !isFonteHostBlockedSync(url) && (!url || url.startsWith('https://')),
@@ -951,14 +983,14 @@ export async function testExternalSource(name: string, index: number) {
   const url = buildFonteUrl(fonte, loadExternalBases());
   const start = Date.now();
   let state = 'blocked';
-  if (fonte.chave) state = 'unsupported';
-  else if (url && await isFonteAllowed(url)) {
+  if (url && await isFonteAllowed(url)) {
     probeCache.delete(`${url}|${fonte.referer || ''}|${fonte.agente || ''}|d=0`);
     probeCache.delete(`${url}|${fonte.referer || ''}|${fonte.agente || ''}|d=1`);
-    state = await probeExternalFonte(url, { referer: fonte.referer, agente: fonte.agente, timeoutMs: 3500 })
-      ? 'available' : 'failed';
+    state = fonte.chave
+      ? (await probeExternalDashFonte(url, { referer: fonte.referer, agente: fonte.agente, timeoutMs: 3500 }) ? 'available' : 'failed')
+      : (await probeExternalFonte(url, { referer: fonte.referer, agente: fonte.agente, timeoutMs: 3500 }) ? 'available' : 'failed');
   }
-  return { index, state, latencyMs: Date.now() - start, checkedAt: Date.now(), cached: false };
+  return { index, protocol: (fonte.chave ? 'dash' : 'hls') as 'dash' | 'hls', state, latencyMs: Date.now() - start, checkedAt: Date.now(), cached: false };
 }
 
 export async function probeAllSourcesForExternalChannel(name: string) {
@@ -974,24 +1006,25 @@ export async function probeAllSourcesForExternalChannel(name: string) {
       try { host = url ? new URL(url).hostname : ''; } catch {}
       const start = Date.now();
       let state = 'blocked';
-      if (fonte.chave) {
-        state = 'unsupported';
-      } else if (!url || host.endsWith('.invalid') || !keep) {
+      if (!url || host.endsWith('.invalid') || !keep) {
         state = 'unavailable';
       } else if (await isFonteAllowed(url)) {
         probeCache.delete(`${url}|${fonte.referer || ''}|${fonte.agente || ''}|d=0`);
         probeCache.delete(`${url}|${fonte.referer || ''}|${fonte.agente || ''}|d=1`);
-        const ok = await probeExternalFonte(url, {
-          referer: fonte.referer,
-          agente: fonte.agente,
-          timeoutMs: 3500,
-        });
+        const ok = fonte.chave
+          ? await probeExternalDashFonte(url, { referer: fonte.referer, agente: fonte.agente, timeoutMs: 3500 })
+          : await probeExternalFonte(url, {
+              referer: fonte.referer,
+              agente: fonte.agente,
+              timeoutMs: 3500,
+            });
         state = ok ? 'available' : 'failed';
       }
       return {
         index,
         host,
         quality: fonte.qualidade || null,
+        protocol: (fonte.chave ? 'dash' : 'hls') as 'dash' | 'hls',
         state,
         latencyMs: Date.now() - start,
         checkedAt: Date.now(),

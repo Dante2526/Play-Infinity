@@ -6,6 +6,7 @@ export interface ExternalSource {
   index: number;
   host: string;
   quality: string | null;
+  protocol?: 'dash' | 'hls';
   state: string;
   cached: boolean;
   latencyMs?: number;
@@ -152,7 +153,8 @@ export function ExternalChannelSources({ name, maxItems }: ExternalChannelSource
     <>
       {displaySources.map(source => {
         const isTesting = testing === source.index;
-        const isDisabled = isTesting || ['unsupported', 'unavailable'].includes(source.state);
+        const isDash = source.protocol === 'dash' || source.state === 'unsupported';
+        const isDisabled = isTesting || source.state === 'unavailable';
 
         return (
           <div
@@ -162,6 +164,11 @@ export function ExternalChannelSources({ name, maxItems }: ExternalChannelSource
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
               {/* Nome "Servidor N" vem do CSS counter do card (numeração contínua) */}
               <span className="server-name text-white/80 truncate font-medium" />
+              {isDash && (
+                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 shrink-0">
+                  DASH
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -177,10 +184,6 @@ export function ExternalChannelSources({ name, maxItems }: ExternalChannelSource
               ) : (source.state === 'failed' || source.state === 'blocked' || source.state === 'unavailable') ? (
                 <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-red-500/20 text-red-300">
                   OFF
-                </span>
-              ) : source.state === 'unsupported' ? (
-                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300">
-                  DASH
                 </span>
               ) : null}
 

@@ -1,3 +1,12 @@
+## 02/12/2026 — Correção do Player DASH ClearKey (Shaka Player) & Teste Real de Fontes DASH no Painel Admin (`LivePlayerModal.tsx`, `externalCatalog.ts`, `ExternalChannelSources.tsx`)
+- **Causas raízes comprovadas em `Premiere Clubes` (`otte.live.fly.ww.aiv-cdn.net`):**
+  1. **DASH pulava para HLS no player:** o `cenc.mpd` da Amazon declara apenas `<ContentProtection>` Widevine + PlayReady (sem `urn:uuid:e2719d58-...` de ClearKey), fazendo o `dash.js@4.7.4` tentar negociar Widevine sem license server e falhar imediatamente, pulando para os outros servidores.
+  2. **Botão `Testar` travado no Painel Admin:** `externalCatalog.ts` ainda marcava fontes `fonte.chave` como `state: 'unsupported'` e `ExternalChannelSources.tsx` desabilitava o botão `Testar`.
+- **Correções aplicadas:**
+  1. **`src/components/LivePlayerModal.tsx`:** migrado o reprodutor DASH de `dash.js@4.7.4` para **Shaka Player 4.11.2** (`drm.clearKeys` com KID/KEY hex direto), que descriptografa nativamente MPDs CENC da Amazon mesmo quando o manifesto só declara Widevine/PlayReady, com `player.destroy()` limpo no unmount.
+  2. **`server/services/externalCatalog.ts` & `src/components/ExternalChannelSources.tsx`:** adicionado `probeExternalDashFonte()` validando `<MPD` real + `protocol: 'dash' | 'hls'`; o Painel Admin agora exibe o selo `DASH` ao lado do status (`200 OK (XXms)` / `OFF`) com o botão **Testar** habilitado.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **14/14 testes aprovados**.
+
 ## 02/12/2026 — Pré-Aquecimento Antecipado do BYSE (DetailsPage 0ms, Hover/Foco nos Cards & Continuar Assistindo) (`bysePrewarm.ts`, `DetailsPage.tsx`, `ContentRow.tsx`, `HomePage.tsx`)
 - **Objetivo:** fazer o BYSE já chegar `warm=true` na 1ª abertura antes mesmo do clique em "Assistir".
 - **Alterações aplicadas:**

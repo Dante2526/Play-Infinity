@@ -607,66 +607,71 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           if (!data.mpd_url) throw new Error('MPD URL não encontrado');
           if (!isMounted) return;
 
-          // 2. Carrega dash.js dinamicamente
-          if (!(window as any).dashjs) {
+          // 2. Carrega Shaka Player dinamicamente (suporta ClearKey em MPDs CENC da Amazon/Prime
+          // mesmo quando o manifesto só declara Widevine/PlayReady sem urn:uuid:e2719d58)
+          if (!(window as any).shaka) {
             await new Promise<void>((resolve, reject) => {
               const script = document.createElement('script');
-              script.src = 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
+              script.src = 'https://cdn.jsdelivr.net/npm/shaka-player@4.11.2/dist/shaka-player.compiled.js';
               script.onload = () => resolve();
-              script.onerror = () => reject(new Error('Falha ao carregar dash.js'));
+              script.onerror = () => reject(new Error('Falha ao carregar Shaka Player'));
               document.head.appendChild(script);
             });
           }
           if (!isMounted) return;
 
-          // 3. Cria player dash.js com ClearKey DRM
-          const dashjs = (window as any).dashjs;
-          const player = dashjs.MediaPlayer().create();
-          (video as any)._dashPlayer = player;
-
-          // Configura ClearKey (DRM sem license server — dash.js exige KID e KEY em Base64URL sem padding '=')
-          if (data.ck_id && data.ck_key) {
-            const hexToB64Url = (hex: string) => {
-              const clean = hex.trim();
-              if (!/^[0-9a-f]+$/i.test(clean) || clean.length % 2 !== 0) {
-                return clean.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-              }
-              const bin = clean.match(/.{2}/g)?.map((h: string) => String.fromCharCode(parseInt(h, 16))).join('') || '';
-              return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-            };
-            const kidB64Url = hexToB64Url(data.ck_id);
-            const keyB64Url = hexToB64Url(data.ck_key);
-            player.setProtectionData({
-              'org.w3.clearkey': {
-                clearkeys: { [kidB64Url]: keyB64Url }
-              }
-            });
+          // 3. Cria player Shaka com ClearKey DRM nativo (aceita KID e KEY em hexadecimal direto)
+          const shaka = (window as any).shaka;
+          if (shaka.polyfill && typeof shaka.polyfill.installAll === 'function') {
+            shaka.polyfill.installAll();
           }
+          if (!shaka.Player || !shaka.Player.isBrowserSupported()) {
+            throw new Error('Navegador sem suporte a Shaka Player / MPEG-DASH');
+          }
+          const player = new shaka.Player();
+          (video as any)._dashPlayer = player;
+          await player.attach(video);
+          if (!isMounted) return;
 
-          player.initialize(video, data.mpd_url, true); // autoplay=true
-          console.log(`[LivePlayer] DASH inicializado: ${data.mpd_url.substring(0, 80)}...`);
-
-          // Eventos para atualizar UI (igual hls.js faz)
-          player.on('streamInitialized', () => {
+          player.addEventListener('error', (e: any) => {
             if (!isMounted) return;
-            setStreamHealth('online');
-            setIsLoading(false);
-            setIsBuffering(false);
-            video.play().catch(() => {
-              video.muted = true;
-              video.play().catch(() => {});
-            });
-          });
-          player.on('error', (e: any) => {
-            if (!isMounted) return;
-            console.warn('[LivePlayer] DASH error:', e);
+            console.warn('[LivePlayer] DASH error:', e?.detail || e);
             triggerDashError('erro dash stream', 'Não foi possível reproduzir o stream DASH.');
           });
+
+          const shakaConfig: any = {
+            streaming: {
+              bufferingGoal: 15,
+              rebufferingGoal: 2,
+              retryParameters: { maxAttempts: 2, baseDelay: 500, backoffFactor: 2 },
+            },
+          };
+          if (data.ck_id && data.ck_key) {
+            const cleanKid = String(data.ck_id).replace(/[^0-9a-f]/gi, '').toLowerCase();
+            const cleanKey = String(data.ck_key).replace(/[^0-9a-f]/gi, '').toLowerCase();
+            if (cleanKid && cleanKey) {
+              shakaConfig.drm = {
+                clearKeys: { [cleanKid]: cleanKey },
+              };
+            }
+          }
+          player.configure(shakaConfig);
 
           video.addEventListener('waiting', handleDashWaiting);
           video.addEventListener('playing', handleDashPlaying);
           video.addEventListener('timeupdate', handleDashTimeUpdate);
           video.addEventListener('canplay', handleDashCanPlay);
+
+          await player.load(data.mpd_url);
+          if (!isMounted) return;
+          console.log(`[LivePlayer] DASH (Shaka) inicializado: ${data.mpd_url.substring(0, 80)}...`);
+          setStreamHealth('online');
+          setIsLoading(false);
+          setIsBuffering(false);
+          video.play().catch(() => {
+            video.muted = true;
+            video.play().catch(() => {});
+          });
         } catch (err: any) {
           if (!isMounted) return;
           console.error('[LivePlayer] DASH init error:', err);
@@ -681,8 +686,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         video.removeEventListener('timeupdate', handleDashTimeUpdate);
         video.removeEventListener('canplay', handleDashCanPlay);
         if ((video as any)._dashPlayer) {
-          try { (video as any)._dashPlayer.reset(); } catch (e) { console.warn("Falha ao resetar dashPlayer:", e); }
+          const dp = (video as any)._dashPlayer;
           delete (video as any)._dashPlayer;
+          try {
+            if (typeof dp.destroy === 'function') void dp.destroy();
+            else if (typeof dp.reset === 'function') dp.reset();
+          } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
         }
       };
     }
