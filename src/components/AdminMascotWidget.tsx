@@ -329,7 +329,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
         ref={asideRef}
         aria-label="Assistente Byte"
         className={`fixed flex flex-col items-end pointer-events-auto select-none ${
-          dragging ? "z-50" : "z-40"
+          dragging || isOpen ? "z-[70]" : "z-[60]"
         }${pos ? "" : " bottom-3 right-3 sm:bottom-6 sm:right-6"}`}
         style={
           pos

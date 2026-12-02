@@ -1,3 +1,8 @@
+## 02/12/2026 — Correção de Sobreposição (`z-index`) do Widget Byte na Aba de Bugs do Painel Admin (`AdminMascotWidget.tsx`, `AdminBugReports.tsx`)
+- **Causa raiz:** o card `Bugs Pendentes` em `AdminBugReports.tsx` usava `z-50`, ficando por cima do widget flutuante `Byte` (`AdminMascotWidget.tsx`), que usava `z-40` quando não estava sendo arrastado.
+- **Correções aplicadas:** `AdminBugReports.tsx` ajustado de `z-50` → `z-20` (mantendo dropdowns acima da seção de resolvidos sem invadir a camada flutuante) e `AdminMascotWidget.tsx` elevado para `z-[60]` / `z-[70]` (quando aberto ou arrastando).
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 02/12/2026 — Abertura Automática na Próxima Temporada Não Concluída (`DetailsPage.tsx`, `watchedEpisodes.ts`)
 - **Funcionalidade:** ao abrir uma série com mais de 1 temporada na lista de episódios, o app pula automaticamente temporadas já concluídas (`T1 Vista` → abre direto na `T2`; `T1` e `T2` vistas → abre direto na `T3`; se todas concluídas, abre na última disponível).
 - **Alterações aplicadas:**
