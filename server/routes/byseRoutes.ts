@@ -80,6 +80,9 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isTest = process.env.NODE_ENV === 'test' || process.argv.some(a => a.includes('test'));
+      if (!isTest) console.warn(`[byse] ${req.path} 502 (id=${req.query.id || req.query.fileId || '?'} s=${req.query.s || '-'} e=${req.query.e || '-'}): ${msg}`);
       const reason = error instanceof Error && error.message === 'timeout' ? 'byse_resolution_timeout' : 'byse_resolution_failed';
       if (req.path === '/api/byse-resolve') return res.status(502).json({success:false,reason,error:'BYSE indisponível para este conteúdo.'});
       res.status(502).type('html').send(buildSilentPlayerErrorPage({ reason: "BYSE indisponível", exhaustedKey: "byseExhausted" }));

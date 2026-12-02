@@ -352,7 +352,7 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
   });
 
-  if (!res.ok) throw new Error('BYSE upstream HTTP ' + res.status);
+  if (!res.ok) { let loc = ''; try { const u = new URL(url); loc = ` (${u.hostname}${u.pathname})`; } catch {} throw new Error('BYSE upstream HTTP ' + res.status + loc); }
 
   const text = await res.text();
 
@@ -874,6 +874,7 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
 
     })
 
+    .catch((err) => { if (!isTestEnv) console.warn(`[byse] Falha ao resolver ${cleanId}: ${err instanceof Error ? err.message : String(err)}`); throw err; })
     .finally(() => byseResolveInflight.delete(cleanId));
 
   byseResolveInflight.set(cleanId, p);

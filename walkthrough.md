@@ -1,3 +1,13 @@
+## 02/12/2026 — Cache Compartilhado do Vizer Entre Workers PM2, Janela Fria de Discovery & Telemetria de Erros do BYSE (`encontreiLookup.ts`, `playbackHealth.ts`, `byse/core.ts`, `byseRoutes.ts`, `streamingAllowlist.ts`)
+- **Causas raízes observadas na VPS Oracle (`308007 S1:E2/E3`):**
+  1. **Descoberta a frio > `4.5s` entre workers PM2:** na VPS Oracle, a descoberta completa no `vizer.diy` (`buscarContent` 1.16s + `vizerFetchHtml` 2.35s + `episodesList` 1.06s + `playerData` ~1.0s = `~5.6s`) estourava a janela de `4500ms` do `/api/playback-candidates` (retornando `listed: false` para `S1:E3`) e se repetia do zero quando o request caía no outro worker do cluster PM2.
+  2. **Falhas do BYSE sem log em produção:** `byseJsonFetch`, `resolveByseStream` e `byseRoutes.ts` devolviam `502` sem registrar qual endpoint/status upstream falhou no PM2.
+- **Correções aplicadas:**
+  1. **`server/routes/encontreiLookup.ts` & `server/routes/playbackHealth.ts`:** adicionado cache de 5 min em `vizerFetchEpisodesList(serieId, season)`, persistência compartilhada entre workers em `data/vizer-fresh-map.json` (sync por mtime + gravação atômica, ignorada em testes) e aumento das janelas de descoberta fria (`playback-candidates` `4.5s → 7s`, `getByseSources` `9s → 12s`, `getCatalogueMediaSources` `7s → 9s`).
+  2. **`server/services/byse/core.ts` & `server/routes/byseRoutes.ts`:** `byseJsonFetch` inclui `(hostname + pathname)` em erros HTTP, e `resolveByseStream` / `byseRoutes.ts` logam falhas em produção (`!isTestEnv`) para diagnóstico imediato no PM2.
+  3. **`src/data/streamingAllowlist.ts` & `.gitignore`:** adicionado `mxdrop.click` (domínio ativo no `playerData` do `vizer.diy`) e ignorados `data/vizer-fresh-map.json` e `data/byse-resolve-cache.json`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **126/126 testes unitários aprovados**.
+
 ## 02/12/2026 — Correção do BYSE `502 Bad Gateway` Global (Rotação de Domínio `n1mwq.org` → `fpgvjbo5k8c8rd.org`) (`server/services/byse/core.ts`, `server/routes/adminOps.ts`)
 - **Causa raiz comprovada em produção:**
   - Desde `28/11/2026 02:50` (último registro em `/home/ubuntu/play-infinity/data/byse-resolve-cache.json`), `bysebuho.com/api/videos/{fileId}/embed/details` passou a retornar `embed_frame_url` em `https://fpgvjbo5k8c8rd.org/...` em vez de `n1mwq.org`. A validação hardcoded `embedUrl.hostname !== 'n1mwq.org'` em `server/services/byse/core.ts` rejeitava 100% das resoluções com `Error('Origem BYSE inválida')`, fazendo `/api/byse-proxy-iframe` devolver `502` em todo o catálogo.

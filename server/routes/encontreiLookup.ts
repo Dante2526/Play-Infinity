@@ -364,6 +364,74 @@ export async function checkVizerSeason(
   return ok;
 }
 
+const _vizerEpisodesListCache = new Map<string, { data: any; expiresAt: number }>();
+const VIZER_EPISODES_LIST_TTL_MS = 5 * 60 * 1000;
+const VIZER_FRESH_MAP_FILE = path.join(process.cwd(), "data", "vizer-fresh-map.json");
+let _vizerFreshMapMtimeMs = 0;
+const _vizerIsTestEnv = process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"));
+
+function syncSharedVizerFreshMap(): void {
+  if (_vizerIsTestEnv) return;
+  try {
+    if (!fs.existsSync(VIZER_FRESH_MAP_FILE)) return;
+    const stat = fs.statSync(VIZER_FRESH_MAP_FILE);
+    if (stat.mtimeMs <= _vizerFreshMapMtimeMs) return;
+    _vizerFreshMapMtimeMs = stat.mtimeMs;
+    const raw = JSON.parse(fs.readFileSync(VIZER_FRESH_MAP_FILE, "utf8"));
+    if (raw?.series && typeof raw.series === "object") {
+      for (const [k, v] of Object.entries(raw.series)) {
+        const tmdb = Number(k), sid = Number(v);
+        if (tmdb > 0 && sid > 0 && !_tmdbToSerieIdMap.has(tmdb)) _tmdbToSerieIdMap.set(tmdb, sid);
+      }
+    }
+    if (raw?.movies && typeof raw.movies === "object") {
+      for (const [k, v] of Object.entries(raw.movies)) {
+        const tmdb = Number(k), mid = Number(v);
+        if (tmdb > 0 && mid > 0 && !_tmdbToVizerMovieIdMap.has(tmdb)) _tmdbToVizerMovieIdMap.set(tmdb, mid);
+      }
+    }
+  } catch { /* ignora erro transitório */ }
+}
+
+function persistSharedVizerFreshMap(kind: "series" | "movies", tmdb: number, targetId: number): void {
+  if (_vizerIsTestEnv || !(tmdb > 0) || !(targetId > 0)) return;
+  try {
+    let data: { series: Record<string, number>; movies: Record<string, number> } = { series: {}, movies: {} };
+    if (fs.existsSync(VIZER_FRESH_MAP_FILE)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(VIZER_FRESH_MAP_FILE, "utf8"));
+        if (prev?.series && typeof prev.series === "object") data.series = prev.series;
+        if (prev?.movies && typeof prev.movies === "object") data.movies = prev.movies;
+      } catch {}
+    }
+    data[kind][String(tmdb)] = targetId;
+    // Limita tamanho para evitar crescimento infinito
+    for (const bucket of ["series", "movies"] as const) {
+      const keys = Object.keys(data[bucket]);
+      if (keys.length > 2000) {
+        for (const oldKey of keys.slice(0, keys.length - 2000)) delete data[bucket][oldKey];
+      }
+    }
+    fs.mkdirSync(path.dirname(VIZER_FRESH_MAP_FILE), { recursive: true });
+    const tmp = `${VIZER_FRESH_MAP_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, VIZER_FRESH_MAP_FILE);
+    _vizerFreshMapMtimeMs = fs.statSync(VIZER_FRESH_MAP_FILE).mtimeMs;
+  } catch { /* ignora erro de IO */ }
+}
+
+async function vizerFetchEpisodesList(serieId: number, season: number): Promise<any | null> {
+  const key = `${serieId}:${season}`;
+  const cached = _vizerEpisodesListCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const data = await vizerFetchJson(`do=episodesList&id=${serieId}&season=${season}&audio=Dublado`, 5000);
+  if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+    if (_vizerEpisodesListCache.size >= 200) _vizerEpisodesListCache.delete(_vizerEpisodesListCache.keys().next().value!);
+    _vizerEpisodesListCache.set(key, { data, expiresAt: Date.now() + VIZER_EPISODES_LIST_TTL_MS });
+  }
+  return data;
+}
+
 export async function resolveVizerEpisode(
   tmdbId: number,
   season: number,
@@ -371,6 +439,7 @@ export async function resolveVizerEpisode(
   name?: string
 ) {
   loadCatalogs();
+  syncSharedVizerFreshMap();
   let serieId = _tmdbToSerieIdMap.get(tmdbId);
   if (!serieId) {
     // Conteúdo NOVO (pós-snapshot): descobre ao vivo nas listagens recentes do
@@ -380,10 +449,7 @@ export async function resolveVizerEpisode(
   }
   if (!serieId) return null;
 
-  const data = await vizerFetchJson(
-    `do=episodesList&id=${serieId}&season=${season}&audio=Dublado`,
-    4000
-  );
+  const data = await vizerFetchEpisodesList(serieId, season);
   if (!data) return null;
   const eps = data.episodes || [];
   if (!eps.length) return null;
@@ -455,6 +521,7 @@ export async function resolveVizerEpisode(
  */
 export async function resolveVizerMovie(tmdbId: number, name?: string) {
   loadVizerMovieIds();
+  syncSharedVizerFreshMap();
   let vizerMovieId = _tmdbToVizerMovieIdMap.get(tmdbId);
   if (!vizerMovieId) {
     // Filme NOVO (pós-snapshot): descobre ao vivo nas listagens recentes do Vizer.
@@ -466,7 +533,7 @@ export async function resolveVizerMovie(tmdbId: number, name?: string) {
 
   const pData = await vizerFetchJson(
     `do=playerData&id=${vizerMovieId}`,
-    3500,
+    5000,
     `/filmes/online/x-${vizerMovieId}/`
   );
   if (!pData) return null;
@@ -715,11 +782,13 @@ async function ensureVizerFreshContent(kind: "series" | "movies", title?: string
         if (kind === "series") {
           if (!_tmdbToSerieIdMap.has(tmdb)) {
             _tmdbToSerieIdMap.set(tmdb, it.id);
+            persistSharedVizerFreshMap("series", tmdb, it.id);
             console.log(`[vizer-fresh] Série nova mapeada: tmdb=${tmdb} → serie_id=${it.id} (${it.slug})`);
           }
         } else {
           if (!_tmdbToVizerMovieIdMap.has(tmdb)) {
             _tmdbToVizerMovieIdMap.set(tmdb, it.id);
+            persistSharedVizerFreshMap("movies", tmdb, it.id);
             console.log(`[vizer-fresh] Filme novo mapeado: tmdb=${tmdb} → vizer_movie_id=${it.id} (${it.slug})`);
           }
           if (!_vizerMovieIndex.has(tmdb)) {
@@ -2469,7 +2538,7 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
         const entry = refresh ? null : lookup.entry;
         const entryId = cleanCatalogFileId(entry?.servers?.[provider]);
         const live = entryId ? null : await Promise.race([
-          lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 7000); }),
+          lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); }),
         ]);
         const fileId = entryId || cleanCatalogFileId(live?.[provider]) || cleanCatalogFileId(lookup.entry?.servers?.[provider]);
         return fileId ? { fileId, source: lookup.source, audio: entry?.audio || live?.audio || lookup.entry?.audio || 'Dublado' } : null;
@@ -2523,17 +2592,19 @@ export async function getByseSources(id: number, season?: number, episode?: numb
           raw = await encontreiPlayerData(movie.video_id);
         }
       } else if (tv) {
+        syncSharedVizerFreshMap();
         if (!_tmdbToSerieIdMap.has(id)) await ensureVizerFreshContent('series', name);
         const series = _tmdbToSerieIdMap.get(id); if (!series) return null;
-        const list = await vizerFetchJson(`do=episodesList&id=${series}&season=${season}&audio=Dublado`, 4000);
+        const list = await vizerFetchEpisodesList(series, season!);
         const ep = list?.episodes?.find((x: any) => Number(x.number) === episode);
         const video = String(ep?.url || '').match(/-(\d+)\/?$/)?.[1]; if (!video) return null;
-        raw = await vizerFetchJson(`do=playerData&id=${video}`, 4000);
+        raw = await vizerFetchJson(`do=playerData&id=${video}`, 5000);
       } else {
         loadVizerMovieIds();
+        syncSharedVizerFreshMap();
         if (!_tmdbToVizerMovieIdMap.has(id)) await ensureVizerFreshContent('movies', name);
         const video = _tmdbToVizerMovieIdMap.get(id); if (!video) return null;
-        raw = await vizerFetchJson(`do=playerData&id=${video}`, 4000);
+        raw = await vizerFetchJson(`do=playerData&id=${video}`, 5000);
       }
       // One playerData discovery supplies hints for all three hosters. Do not
       // perform three independent live scrapes for the same content.
@@ -2563,7 +2634,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
       if (entryByse) return { fileId: entryByse, audio: entry.audio || 'Dublado', source };
       return null;
     };
-    try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); })]); }
+    try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 12000); })]); }
     catch { return null; } finally { clearTimeout(timer); }
   }))).filter((x): x is NonNullable<typeof x> => !!x).sort((a,b) => Number(a.audio !== 'Dublado') - Number(b.audio !== 'Dublado'));
 }

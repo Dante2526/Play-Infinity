@@ -46,3 +46,5 @@ data/test-saimo.db
 data/minhatela-cache.json
 
 data/saimo-live-tokens-cache.json
+data/vizer-fresh-map.json
+data/byse-resolve-cache.json

@@ -28,7 +28,7 @@ router.get('/api/playback-candidates',async(req,res)=>{
       discovery.set(key,{expires:Date.now()+30000,promise:task});
     }
     let timer:ReturnType<typeof setTimeout>|undefined;
-    try{const sources=await Promise.race([task||Promise.resolve([]),new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),4500)})]);
+    try{const sources=await Promise.race([task||Promise.resolve([]),new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),7000)})]);
       hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined);
       if(sources.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,fileIds:sources.map((v:any)=>v.fileId)};
     }finally{clearTimeout(timer);}

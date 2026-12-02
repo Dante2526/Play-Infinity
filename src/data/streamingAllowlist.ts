@@ -63,6 +63,7 @@ export const ALLOWED_STREAMING_DOMAINS: string[] = [
   "mixdrop.ag",
   "mxdrop.to",
   "mxdrop.top",
+  "mxdrop.click",
   "mxcontent.net",
   "nixplay.lat",
   "nixplay.com",
