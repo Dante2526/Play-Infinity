@@ -6,7 +6,7 @@
  * arquivo liveChannels.ts precisem guardar hashes temporários.
  */
 import { Router, Request, Response } from "express";
-import { getSaimoLiveSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
+import { getSaimoLiveHlsSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 import { signProxyUrl } from "../utils/helpers";
 
 const router = Router();
@@ -59,13 +59,13 @@ router.get("/api/saimo-source", async (req: Request, res: Response) => {
 
   res.setHeader("Cache-Control", "no-store");
 
-  // 1. Tenta obter do cache em memória
-  let source = getSaimoLiveSource(channel, sourceIndex);
+  // 1. Tenta obter do cache em memória (apenas fontes HLS vivas, ignorando DASH/hosts mortos)
+  let source = getSaimoLiveHlsSource(channel, sourceIndex);
 
   // 2. Se não encontrou, tenta re-sync rápido
   if (!source) {
     await forceTokenRefresh(channel);
-    source = getSaimoLiveSource(channel, sourceIndex);
+    source = getSaimoLiveHlsSource(channel, sourceIndex);
   }
 
   if (!source || !source.url) {

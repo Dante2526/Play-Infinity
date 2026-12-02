@@ -922,49 +922,44 @@ test('guard: liveChannels.ts migrou os canais esportivos principais para externa
   }
 });
 
-test('guard: getPublicLiveChannels publica somente canais com fonte com referer', () => {
-  const hasRealFile = fs.existsSync(path.join(root, 'data/external-channels.txt'));
-  let tmpDir = null;
-  if (!hasRealFile) {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'extcat-pub-'));
-    writeFixtures(
-      tmpDir,
-      [
-        'canal: Canal Com Referer',
-        'categoria: Esportes',
-        'fonte: https://8.8.8.8/ok.m3u8',
-        'referer: https://exemplo-referer.com/',
-        '',
-        'canal: Canal Sem Referer',
-        'categoria: Esportes',
-        'fonte: https://8.8.4.4/sem-ref.m3u8',
-        '',
-      ].join('\n'),
-      FIXTURE_BASES
-    );
-    process.env.EXTERNAL_CATALOG_DIR = tmpDir;
-    catalog.clearExternalCatalogCache();
-  }
+test('guard: getPublicLiveChannels publica canais com fonte HLS viva ou DASH ClearKey e oculta canais só com cdn8embed morto', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'extcat-pub-'));
+  writeFixtures(
+    tmpDir,
+    [
+      'canal: Canal Vivo HTTPS',
+      'categoria: Esportes',
+      'fonte: https://live.lixe.net/hls/ok/index.m3u8',
+      '',
+      'canal: Canal Dash Oficial',
+      'categoria: Esportes',
+      'fonte: https://otte.live.fly.ww.aiv-cdn.net/test/cenc.mpd',
+      'chave: d23f7433798a652a7d4f6791d9e1036c:4942eebd598b5727c5cc484cc62b52e8',
+      '',
+      'canal: Canal Morto Host',
+      'categoria: Esportes',
+      'fonte: https://dead.vaiagora.vip/dead/index.m3u8',
+      'referer: https://playerembedcanais.site/',
+      '',
+    ].join('\n'),
+    FIXTURE_BASES
+  );
+  const prevDir = process.env.EXTERNAL_CATALOG_DIR;
+  process.env.EXTERNAL_CATALOG_DIR = tmpDir;
+  catalog.clearExternalCatalogCache();
   try {
     const channels = catalog.getPublicLiveChannels();
-    const saimoChannels = channels.filter(c => c.id.startsWith('saimo-'));
-    assert.ok(saimoChannels.length > 0, 'deve conter canais saimo');
-    // Nenhum canal saimo publicado pode vir de canal sem fonte com referer no catalogo
-    const allParsed = catalog.loadExternalChannels();
-    const refererMap = new Map();
-    for (const c of allParsed) {
-      refererMap.set(catalog.normalizeChannelName(c.name), c.fontes.some(f => Boolean(f.referer)));
-    }
-    for (const sc of saimoChannels) {
-      const rawName = catalog.normalizeChannelName(sc.name);
-      assert.equal(refererMap.get(rawName), true, `canal saimo ${sc.name} deve ter fonte com referer`);
-    }
+    const names = channels.map(c => c.name);
+    assert.ok(names.includes('Canal Vivo HTTPS'), 'canal com fonte HLS HTTPS viva deve ser publicado');
+    assert.ok(names.includes('Canal Dash Oficial'), 'canal com fonte DASH ClearKey oficial deve ser publicado');
+    assert.ok(!names.includes('Canal Morto Host'), 'canal somente com host morto bloqueado deve ser ocultado');
+    const dashCh = channels.find(c => c.name === 'Canal Dash Oficial');
+    assert.ok(dashCh.servers.some(s => s.url.startsWith('/api/bolodechocolate?canal=')), 'canal DASH deve apontar para /api/bolodechocolate');
   } finally {
-    if (tmpDir) {
-      delete process.env.EXTERNAL_CATALOG_DIR;
-      catalog.clearExternalCatalogCache();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    if (prevDir !== undefined) process.env.EXTERNAL_CATALOG_DIR = prevDir;
+    else delete process.env.EXTERNAL_CATALOG_DIR;
+    catalog.clearExternalCatalogCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

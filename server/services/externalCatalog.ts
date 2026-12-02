@@ -736,14 +736,55 @@ import {
   minhaTelaKey,
 } from "./minhatelaCatalog";
 
+const CLEARKEY_REGEX = /^([0-9a-f]{16,64}):([0-9a-f]{16,64})$/i;
+
+function hasUsableHlsFonte(ext: ExternalChannel, bases: Map<number, string>): boolean {
+  return ext.fontes.some((f) => {
+    if (f.chave) return false;
+    const u = buildFonteUrl(f, bases);
+    return Boolean(u) && !isFonteHostBlockedSync(u);
+  });
+}
+
+function extractDashClearKey(ext: ExternalChannel, bases: Map<number, string>): { url: string; ckId: string; ckKey: string } | null {
+  for (const f of ext.fontes) {
+    if (!f.chave) continue;
+    const m = f.chave.trim().match(CLEARKEY_REGEX);
+    if (!m) continue;
+    const u = buildFonteUrl(f, bases);
+    if (!u || !u.startsWith("https://") || isFonteHostBlockedSync(u)) continue;
+    return { url: u, ckId: m[1].toLowerCase(), ckKey: m[2].toLowerCase() };
+  }
+  return null;
+}
+
+/** Resolve fonte MPEG-DASH ClearKey oficial (ex.: aiv-cdn.net) diretamente do catálogo Saimo. */
+export function getSaimoDashSource(name: string): { url: string; ckId: string; ckKey: string; channelName: string } | null {
+  const channels = loadExternalChannels();
+  if (channels.length === 0) return null;
+  const bases = loadExternalBases();
+  let ch = findExternalChannel(name, channels);
+  if (!ch) {
+    const compact = normalizeChannelName(name).replace(/[^a-z0-9]/g, "");
+    if (compact.length >= 3) {
+      ch = channels.find((c) => normalizeChannelName(c.name).replace(/[^a-z0-9]/g, "") === compact) || null;
+    }
+  }
+  if (!ch) return null;
+  const dash = extractDashClearKey(ch, bases);
+  if (!dash) return null;
+  return { ...dash, channelName: ch.name };
+}
+
 /** Publish catalogue metadata and internal resolver routes, never upstream credentials. */
 export function getPublicLiveChannels(): LiveChannel[] {
   const loadedExternal = loadExternalChannels();
+  const bases = loadExternalBases();
   const externalByNorm = new Map<string, ExternalChannel>();
   for (const ext of loadedExternal) {
     externalByNorm.set(normalizeChannelName(ext.name), ext);
   }
-  const channels = [...INITIAL_LIVE_CHANNELS];
+  const channels: LiveChannel[] = INITIAL_LIVE_CHANNELS.map((ch) => ({ ...ch, servers: [...ch.servers] }));
   const represented = new Set<string>();
   for (const channel of channels) {
     represented.add(normalizeChannelName(channel.name));
@@ -752,27 +793,24 @@ export function getPublicLiveChannels(): LiveChannel[] {
         const name = new URL(server.url, 'https://play-infinity.stream').searchParams.get('name');
         if (name) represented.add(normalizeChannelName(name));
       }
+      if (server.url.startsWith('/api/bolodechocolate?')) {
+        const canal = new URL(server.url, 'https://play-infinity.stream').searchParams.get('canal');
+        if (canal) represented.add(normalizeChannelName(canal));
+      }
     }
   }
   for (const channel of loadedExternal) {
     if (!validateExternalChannelName(channel.name).ok) continue;
     const normalized = normalizeChannelName(channel.name);
-    // Canais bloqueados por ausência de fonte viva (probe 2 rodadas — ver
-    // blockedLiveChannels.ts). O catálogo bruto permanece na VPS; apagar a
-    // linha da blocklist restaura o canal.
     if (BLOCKED_EXTERNAL_CHANNELS.has(normalized)) continue;
     if (represented.has(normalized)) continue;
     represented.add(normalized);
-    // Preserve the existing product restriction on adult channels.
     if (/adult|\+18|xxx|porn/i.test(`${channel.category || ''} ${channel.name}`)) continue;
 
-    // Filtro mandatário (Ordem do Dono): Somente canais com pelo menos 1 fonte com Referer
-    // (garante streams HTTPS estáveis como cdn13embed/embedTV e expurga links HTTP piratas/caídos).
-    // Em suítes de teste com EXTERNAL_CATALOG_DIR sintético onde nenhuma fonte tem referer,
-    // mantém compatibilidade com as fixtures de teste.
-    const globalHasReferer = loadedExternal.some((c) => c.fontes.some((f) => Boolean(f.referer)));
-    const hasRefererSource = !globalHasReferer || channel.fontes.some((f) => Boolean(f.referer));
-    if (!hasRefererSource) continue;
+    const hasHls = hasUsableHlsFonte(channel, bases);
+    const dash = extractDashClearKey(channel, bases);
+    if (!hasHls && !dash) continue;
+
     const category = normalizeChannelName(channel.category || '');
     const mapped: LiveChannel['category'] = /esport|sport|futebol/.test(category) ? 'Esportes'
       : /noticia|news/.test(category) ? 'Notícias'
@@ -781,30 +819,37 @@ export function getPublicLiveChannels(): LiveChannel[] {
       : /aberta|loca[il]|region/.test(category) ? 'TV Aberta' : 'Variedades';
     let logo = '';
     try { const parsed = new URL(channel.logo || ''); if (parsed.protocol === 'https:') logo = parsed.href; } catch {}
+    const servers: LiveChannel['servers'] = [];
+    if (hasHls) {
+      servers.push({ name: 'Servidor Multi-Fonte Saimo', url: `/api/external-channel?name=${encodeURIComponent(channel.name)}`, isProxy: false });
+    }
+    if (dash) {
+      servers.push({ name: hasHls ? 'Servidor DASH HD' : 'Servidor 1 (DASH HD)', url: `/api/bolodechocolate?canal=${encodeURIComponent(channel.name)}`, isProxy: false });
+    }
     channels.push({
       id: `saimo-${encodeURIComponent(normalized)}`, name: channel.name, category: mapped,
       logo, quality: 'HD',
-      servers: [{ name: 'Servidor Multi-Fonte Saimo', url: `/api/external-channel?name=${encodeURIComponent(channel.name)}`, isProxy: false }],
+      servers,
     });
   }
-    // Filtra canais externos sem fontes ativas no Saimon
-  return channels.filter((ch) => {
+  // Filtra servidores externos/DASH sem fontes utilizáveis no catálogo Saimo atual
+  return channels.map((ch) => {
     const srvs = ch.servers.filter((srv) => {
-      if (!srv.url.startsWith("/api/external-channel?")) return true;
       if (loadedExternal.length === 0) return true;
-      try {
-        const name = new URL(srv.url, "https://play-infinity.stream").searchParams.get("name");
-        if (!name) return false;
-        const ext = externalByNorm.get(normalizeChannelName(name));
-        return Boolean(ext && ext.fontes.length > 0);
-      } catch {
-        return false;
+      if (srv.url.startsWith("/api/external-channel?")) {
+        try {
+          const name = new URL(srv.url, "https://play-infinity.stream").searchParams.get("name");
+          if (!name) return false;
+          const ext = externalByNorm.get(normalizeChannelName(name)) || findExternalChannel(name, loadedExternal);
+          return Boolean(ext && hasUsableHlsFonte(ext, bases));
+        } catch {
+          return false;
+        }
       }
+      return true;
     });
-    ch.servers = srvs;
-    return ch.servers.length > 0;
-  });
-
+    return { ...ch, servers: srvs };
+  }).filter((ch) => ch.servers.length > 0);
 }
 
 const lastExternalSelections = new Map<string, { url: string; at: number }>();

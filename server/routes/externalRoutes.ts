@@ -109,8 +109,12 @@ router.get("/api/external-channel", async (req, res) => {
     // Regra de Mixed Content / cabeçalhos custom:
     // http:// (bloqueado pelo browser em página https) ou referer/agente
     // exigidos → encapsular no proxy interno assinado.
+    const lowerUrl = resolved.url.toLowerCase();
     const needsProxy =
-      resolved.url.toLowerCase().startsWith("http://") || !!resolved.referer || !!resolved.agente;
+      lowerUrl.startsWith("http://") ||
+      lowerUrl.includes("offthesun.net") ||
+      !!resolved.referer ||
+      !!resolved.agente;
 
     let target: string;
     if (needsProxy) {

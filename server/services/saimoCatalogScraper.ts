@@ -225,19 +225,33 @@ export function startSaimoSyncCron(): void {
   if (cronStarted) return;
   cronStarted = true;
 
-  // O cron de sincronização automática de catálogo externo fica desativado por padrão
-  // para preservar os 229 canais auditados estáveis e evitar sobrescrever com domínios mortos (vivlar/vaiagora).
-  if (process.env.ENABLE_SAIMO_AUTO_SYNC !== "true") {
-    console.log("[saimo-scraper] Cron automático desativado (preservando catálogo auditado de 229 canais).");
+  // Cron de sincronização automática ATIVO por padrão (a cada 6h + boot se stale/legado)
+  // para acompanhar rotações semanais de subdomínio do Saimo (ex.: th0711 → th2311 → th3011).
+  // Pode ser desativado explicitamente com ENABLE_SAIMO_AUTO_SYNC=false.
+  if (process.env.ENABLE_SAIMO_AUTO_SYNC === "false") {
+    console.log("[saimo-scraper] Cron automático desativado via ENABLE_SAIMO_AUTO_SYNC=false.");
     return;
   }
 
-  const initialDelayMs = Math.floor(Math.random() * 30 * 1000);
+  const file = channelsFilePath();
+  const hasDeadLegacyCatalog = (() => {
+    try {
+      if (!fs.existsSync(file)) return true;
+      const stat = fs.statSync(file);
+      if (Date.now() - stat.mtimeMs > STALE_AFTER_MS) return true;
+      const content = fs.readFileSync(file, "utf-8");
+      return /th0711|th2311/i.test(content);
+    } catch {
+      return false;
+    }
+  })();
+
+  const initialDelayMs = hasDeadLegacyCatalog ? 1500 : Math.floor(Math.random() * 30 * 1000);
   setTimeout(() => {
     const channelsExists = fs.existsSync(channelsFilePath());
     const channelsStale =
       channelsExists && Date.now() - fs.statSync(channelsFilePath()).mtimeMs > STALE_AFTER_MS;
-    if (!channelsExists || channelsStale) {
+    if (!channelsExists || channelsStale || hasDeadLegacyCatalog) {
       syncSaimoAllDeduped().then((r) => {
         if (r.success) {
           console.log(`[saimo-scraper] Sync inicial: ${r.channelsCount} canais, ${r.basesCount} bases.`);
@@ -253,6 +267,5 @@ export function startSaimoSyncCron(): void {
   setInterval(() => {
     syncSaimoAllDeduped();
   }, SYNC_INTERVAL_MS).unref?.();
-
   console.log(`[saimo-scraper] Cron iniciado (intervalo 6h, jitter inicial ${initialDelayMs}ms).`);
 }

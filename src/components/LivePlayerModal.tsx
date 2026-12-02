@@ -624,16 +624,21 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           const player = dashjs.MediaPlayer().create();
           (video as any)._dashPlayer = player;
 
-          // Configura ClearKey (DRM sem license server — key fornecida direto)
+          // Configura ClearKey (DRM sem license server — dash.js exige KID e KEY em Base64URL sem padding '=')
           if (data.ck_id && data.ck_key) {
-            const kid = data.ck_id;
-            const key = data.ck_key;
-            // ClearKey needs key in base64 format
-            const kidB64 = btoa(kid.match(/.{2}/g)?.map((h: string) => String.fromCharCode(parseInt(h, 16))).join('') || '');
-            const keyB64 = btoa(key.match(/.{2}/g)?.map((h: string) => String.fromCharCode(parseInt(h, 16))).join('') || '');
+            const hexToB64Url = (hex: string) => {
+              const clean = hex.trim();
+              if (!/^[0-9a-f]+$/i.test(clean) || clean.length % 2 !== 0) {
+                return clean.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+              }
+              const bin = clean.match(/.{2}/g)?.map((h: string) => String.fromCharCode(parseInt(h, 16))).join('') || '';
+              return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            };
+            const kidB64Url = hexToB64Url(data.ck_id);
+            const keyB64Url = hexToB64Url(data.ck_key);
             player.setProtectionData({
               'org.w3.clearkey': {
-                clearkeys: { [kid]: key }
+                clearkeys: { [kidB64Url]: keyB64Url }
               }
             });
           }

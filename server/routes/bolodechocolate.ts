@@ -11,6 +11,8 @@
  */
 import { Router } from "express";
 import { Readable } from "stream";
+import { getSaimoDashSource } from "../services/externalCatalog";
+import { getSaimoLiveDashSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 
 const router = Router();
 
@@ -61,6 +63,22 @@ router.get("/api/bolodechocolate", async (req, res) => {
     res.setHeader("Cache-Control", "public, max-age=60");
 
     const canal = (req.query.canal as string) || "premiereclubes";
+
+    // 1. Prioridade: fonte DASH ClearKey oficial (ex.: aiv-cdn.net) direto do catálogo Saimo
+    let saimoDash = getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
+    if (!saimoDash) {
+      await forceTokenRefresh(canal);
+      saimoDash = getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
+    }
+    if (saimoDash) {
+      return res.json({
+        mpd_url: saimoDash.url,
+        ck_id: saimoDash.ckId,
+        ck_key: saimoDash.ckKey,
+        cached: true,
+        source: "saimo",
+      });
+    }
 
     // Cache check por canal (5 min)
     const cached = boloCacheMap.get(canal);

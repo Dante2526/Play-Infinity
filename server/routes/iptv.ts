@@ -196,7 +196,23 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
 
     const isOk = response.status === 200;
     let isHls = false;
-    if (isOk) {
+    if (isOk && targetUrl.startsWith("/api/bolodechocolate")) {
+      try {
+        const data = await response.json();
+        if (data?.mpd_url && /^https:\/\//i.test(data.mpd_url)) {
+          const mpdRes = await fetch(data.mpd_url, {
+            signal: AbortSignal.timeout(timeoutMs),
+            headers: { "User-Agent": "Mozilla/5.0 Chrome/126.0.0.0" },
+          });
+          if (mpdRes.ok) {
+            const mpdText = new TextDecoder().decode(await readHealthPrefix(mpdRes, 4096));
+            isHls = mpdText.includes("<MPD");
+          } else {
+            await mpdRes.body?.cancel();
+          }
+        }
+      } catch {}
+    } else if (isOk) {
       const text = new TextDecoder().decode(await readHealthPrefix(response, 4096));
       isHls = text.includes("#EXTM3U");
     } else {

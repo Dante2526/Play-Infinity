@@ -14,6 +14,16 @@ test('externalCatalog rejects dead hosts and non-media extensions in isFonteAllo
   assert.match(code, /\.endsWith\("\.txt"\)/);
 });
 
+test('externalRoutes forces signed HTTPS proxy for offthesun.net and bolodechocolate supports Saimo DASH ClearKey', () => {
+  const routes = fs.readFileSync(path.join(__dirname, '../server/routes/externalRoutes.ts'), 'utf8');
+  assert.match(routes, /offthesun\.net/);
+  const bolo = fs.readFileSync(path.join(__dirname, '../server/routes/bolodechocolate.ts'), 'utf8');
+  assert.match(bolo, /getSaimoDashSource/);
+  const liveModal = fs.readFileSync(path.join(__dirname, '../src/components/LivePlayerModal.tsx'), 'utf8');
+  assert.match(liveModal, /kidB64Url/);
+  assert.match(liveModal, /clearkeys:\s*\{\s*\[kidB64Url\]:\s*keyB64Url\s*\}/);
+});
+
 test('externalCatalog prioritizes reliable CDNs before probing candidates', () => {
   const code = fs.readFileSync(path.join(__dirname, '../server/services/externalCatalog.ts'), 'utf8');
   assert.match(code, /RELIABLE_CDN_PATTERNS/);

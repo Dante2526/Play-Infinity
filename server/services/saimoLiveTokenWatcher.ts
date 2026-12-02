@@ -25,6 +25,7 @@ export interface SaimoLiveSource {
   referer?: string;
   agente?: string;
   qualidade?: string;
+  chave?: string;
 }
 
 export interface SaimoChannelEntry {
@@ -108,7 +109,8 @@ export function parseSaimoCatalog(content: string): Map<string, SaimoChannelEntr
         url: currentSource.url,
         referer: currentSource.referer,
         agente: currentSource.agente,
-        qualidade: currentSource.qualidade
+        qualidade: currentSource.qualidade,
+        ...(currentSource.chave ? { chave: currentSource.chave } : {})
       });
       currentSource = null;
     }
@@ -151,6 +153,8 @@ export function parseSaimoCatalog(content: string): Map<string, SaimoChannelEntr
       currentSource.referer = line.substring(8).trim();
     } else if (line.startsWith("agente:") && currentSource) {
       currentSource.agente = line.substring(7).trim();
+    } else if (line.startsWith("chave:") && currentSource) {
+      currentSource.chave = line.substring(6).trim();
     }
   }
 
@@ -324,6 +328,62 @@ export function getSaimoLiveSource(channelIdOrName: string, sourceIndex: number)
 
   const idx = sourceIndex - 1;
   return entry.sources[idx] || null;
+}
+
+const WATCHER_DEAD_HOSTS = [
+  "s25-cloudfront-net.lat",
+  "s13-s1001604.lat",
+  "vaiagora.vip",
+  "vivlar.me",
+  "dadinhodetapioca.fun",
+];
+
+function isWatcherSourceDead(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    if (h.endsWith(".invalid")) return true;
+    return WATCHER_DEAD_HOSTS.some((d) => h.includes(d));
+  } catch {
+    return true;
+  }
+}
+
+function findWatcherEntry(channelIdOrName: string): SaimoChannelEntry | undefined {
+  if (!channelIdOrName) return undefined;
+  const rawLower = channelIdOrName.toLowerCase().trim();
+  const aliasKey = CHANNEL_ID_ALIAS_MAP[rawLower];
+  if (aliasKey && memoryCatalog.has(aliasKey)) return memoryCatalog.get(aliasKey);
+  const normKey = normalizeKey(channelIdOrName);
+  if (memoryCatalog.has(normKey)) return memoryCatalog.get(normKey);
+  if (normKey.length >= 3) {
+    for (const [k, v] of memoryCatalog.entries()) {
+      if (k.includes(normKey) || normKey.includes(k)) return v;
+    }
+  }
+  return undefined;
+}
+
+/** Resolve apenas fontes HLS utilizáveis (pula DASH ClearKey e hosts mortos como cdn8embed.xyz). */
+export function getSaimoLiveHlsSource(channelIdOrName: string, sourceIndex: number): SaimoLiveSource | null {
+  if (!channelIdOrName || sourceIndex < 1) return null;
+  const entry = findWatcherEntry(channelIdOrName);
+  if (!entry || !entry.sources?.length) return null;
+  const hlsSources = entry.sources.filter((s) => !s.chave && s.url && !isWatcherSourceDead(s.url));
+  if (hlsSources.length === 0) return null;
+  const idx = sourceIndex - 1;
+  return hlsSources[idx] || hlsSources[0];
+}
+
+/** Resolve fonte MPEG-DASH ClearKey oficial (ex.: aiv-cdn.net) do cache do watcher. */
+export function getSaimoLiveDashSource(channelIdOrName: string): { url: string; ckId: string; ckKey: string } | null {
+  const entry = findWatcherEntry(channelIdOrName);
+  if (!entry || !entry.sources?.length) return null;
+  for (const s of entry.sources) {
+    if (!s.chave || !s.url || !s.url.startsWith("https://") || isWatcherSourceDead(s.url)) continue;
+    const m = s.chave.trim().match(/^([0-9a-f]{16,64}):([0-9a-f]{16,64})$/i);
+    if (m) return { url: s.url, ckId: m[1].toLowerCase(), ckKey: m[2].toLowerCase() };
+  }
+  return null;
 }
 
 /**

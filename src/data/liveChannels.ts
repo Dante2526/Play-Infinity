@@ -43,8 +43,8 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     lockServers: true,
     servers: [
       {
-        name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiereclubes%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=a2ff6820c87b2c7355865ee542d8b5d3d9a6196772ed3ab918fc075a69de766b',
+        name: 'Servidor 1 (DASH HD)',
+        url: '/api/bolodechocolate?canal=Premiere%20Clubes',
         isProxy: false
       },
       {
@@ -62,15 +62,9 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Transmissão Ao Vivo - Rodada Esportiva',
     quality: '720p',
     description: 'Canal secundário Premiere para rodadas simultâneas de jogos.',
-    lockServers: true,
     servers: [
       {
         name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere2%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=b90df3d830710a61cf6391bf6d9b8d6c1b1231195dae9d81dc59bd1a2a0d7959',
-        isProxy: false
-      },
-      {
-        name: 'Servidor 2',
         url: '/api/external-channel?name=Premiere%202',
         isProxy: false
       }
@@ -84,11 +78,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Futebol Ao Vivo - Jogos Simultâneos',
     quality: '720p',
     description: 'Cobertura de todos os lances e partidas dos campeonatos estaduais e nacionais.',
-    lockServers: true,
     servers: [
       {
-        name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere3%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=6ff3e5aac3bc8d114ed0275ec186a678158efb91e8659b0236b44d58c536f3b7',
+        name: 'Servidor 1 (DASH HD)',
+        url: '/api/bolodechocolate?canal=Premiere%203',
         isProxy: false
       },
       {
@@ -106,11 +99,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Copa do Brasil & Campeonatos Estaduais',
     quality: '720p',
     description: 'Canal complementar Premiere com cobertura de futebol 100% brasileira.',
-    lockServers: true,
     servers: [
       {
-        name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere4%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=569ec27bff533b9c1428bd6f63a8e91868f24884ce2148665aa1abedefe4c9ee',
+        name: 'Servidor 1 (DASH HD)',
+        url: '/api/bolodechocolate?canal=Premiere%204',
         isProxy: false
       },
       {
@@ -128,15 +120,9 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Futebol Ao Vivo - Jogos Simultâneos',
     quality: '720p',
     description: 'Canal Premiere 5 com cobertura de jogos ao vivo do futebol nacional.',
-    lockServers: true,
     servers: [
       {
         name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere5%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=4331a33288020afe802df8d3dff5f4cf583c027207f76cc02e14a744865305bb',
-        isProxy: false
-      },
-      {
-        name: 'Servidor 2',
         url: '/api/external-channel?name=Premiere%205',
         isProxy: false
       }
@@ -150,15 +136,9 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Futebol Ao Vivo - Jogos Simultâneos',
     quality: '720p',
     description: 'Canal Premiere 6 com cobertura de jogos ao vivo do futebol nacional.',
-    lockServers: true,
     servers: [
       {
         name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere6%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=eae01b736d303982717498b3ae37166af07d689a70a211952460c696ebc86cf4',
-        isProxy: false
-      },
-      {
-        name: 'Servidor 2',
         url: '/api/external-channel?name=Premiere%206',
         isProxy: false
       }
@@ -172,15 +152,9 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Futebol Ao Vivo - Jogos Simultâneos',
     quality: '720p',
     description: 'Canal Premiere 7 com cobertura de jogos ao vivo do futebol nacional.',
-    lockServers: true,
     servers: [
       {
         name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fpremiere7%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=f998aaf2cce0d96aaae0306b298524af4f98a5b2cf982ac03fa4ff9033e2972e',
-        isProxy: false
-      },
-      {
-        name: 'Servidor 2',
         url: '/api/external-channel?name=Premiere%207',
         isProxy: false
       }
@@ -221,11 +195,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Eventos Olímpicos, Atletismo e Futebol Ao Vivo',
     quality: '720p',
     description: 'Transmissões esportivas variadas e grandes competições mundiais.',
-    lockServers: true,
     servers: [
       {
-        name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fsportv2%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=23b4a0fb427c0542d3485905d485f7743beeae8b307001fe8aa35d44273cf560',
+        name: 'Servidor 1 (DASH HD)',
+        url: '/api/bolodechocolate?canal=SporTV%202',
         isProxy: false
       },
       {
@@ -243,18 +216,15 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Automobilismo, Tênis e Ligas Internacionais',
     quality: '720p',
     description: 'Esportes radicais, automobilismo, lutas e futebol.',
-    // Fontes dinâmicas via /api/saimo-source (resolve rotação de hash automaticamente)
-    // com fallback em /api/external-channel.
-    lockServers: true,
     servers: [
       {
-        name: 'Servidor 1',
-        url: '/api/saimo-source?channel=sportv3&source=1',
+        name: 'Servidor 1 (DASH HD)',
+        url: '/api/bolodechocolate?canal=SporTV%203',
         isProxy: false
       },
       {
         name: 'Servidor 2',
-        url: '/api/saimo-source?channel=sportv3&source=2',
+        url: '/api/saimo-source?channel=sportv3&source=1',
         isProxy: false
       },
       {
@@ -294,15 +264,9 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     currentProgram: 'Transmissão Ao Vivo com Casimiro e Equipe',
     quality: '1080p',
     description: 'O fenômeno do YouTube e transmissões ao vivo de grandes eventos do esporte.',
-    lockServers: true,
     servers: [
       {
         name: 'Servidor 1',
-        url: '/api/live-stream-proxy?url=https%3A%2F%2Fd1-ywppjexvlyulasvmgzjdftfjikth0711oq80soveui6lkbi2iza2zf.cdn8embed.xyz%2Fcazetv%2Findex.m3u8&referer=https%3A%2F%2Fplayerembedcanais.site%2F&agente=Mozilla%2F5.0+%28Windows+NT+10.0%3B+Win64%3B+x64%29+AppleWebKit%2F537.36+%28KHTML%2C+like+Gecko%29+Chrome%2F126.0+Safari%2F537.36&sig=85beeed250151fa27524fe88722bea0b8f7c16a483c9fccc87466c6638011ba7',
-        isProxy: false
-      },
-      {
-        name: 'Servidor 2',
         url: '/api/external-channel?name=CazeTV%201',
         isProxy: false
       }
