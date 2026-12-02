@@ -18,6 +18,7 @@ const SAIMO_DISABLED_HOSTS = new Set([
   "52d080a3e172c33fd6886a37e7288491.s23-cloudfront-net.lat",
   "5c65286fc6ace.streamlock.net",
   "86eb89e9b94c94323705944a729cf618.s25-cloudfront-net.lat",
+  "aponteiecair.lat",
   "aws.s13-s1001604.lat",
   "cdn-s01.pixel-sus-4k-image.com",
   "cdn99xn-n-n-n-n-n-n-n-n-n-n-booster.carloseduardocostadelima45.workers.dev",

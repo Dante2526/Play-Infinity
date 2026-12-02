@@ -258,10 +258,10 @@ function ContentRowInner({
 const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick, hasDraggedRef }: any) => {
   const prewarmCard = () => {
     if (hasDraggedRef.current) return;
-    if (item?.type === "live" || item?.isLive) return;
+    if (item?.type === "live" || item?.isLive || item?.type === "anime" || item?.isAnime) return;
     const targetId = Number(item?.tmdbId || item?.id);
     if (!Number.isInteger(targetId) || targetId < 1) return;
-    const isSeries = item?.mediaType === "series" || item?.type === "series" || item?.type === "tv" || item?.type === "anime";
+    const isSeries = item?.mediaType === "series" || item?.type === "series" || item?.type === "tv";
     triggerBysePrewarm({
       id: targetId,
       type: isSeries ? "tv" : "movie",

@@ -1,3 +1,17 @@
+## 02/12/2026 — Correção de 4 Gargalos de Reprodução VOD (`WatchPlayer v2`, `AnimesDigital T2+`, `Hover Prewarm Anime`, `Saimo Host Morto`)
+- **Problemas encontrados na auditoria ao vivo em `https://play-infinity.stream`:**
+  1. **WatchPlayer migrou para `v2.watchplay.shop`:** `POST https://v1.watchplay.shop/api` retornava `301 → https://v2.watchplay.shop/api` (convertendo `POST` em `GET` e perdendo o body), `/api/watchplayer-stream` só reescrevia `v1.watchplay.shop` e `v2.watchplay.shop` não estava na allowlist.
+  2. **AnimesDigital T2+ (`Solo Leveling S2:E1`, `Jujutsu Kaisen S2:E1`) retornando `404`:** `resolveViaSlugProbe` ignorava `season` e `resolveAnidigitalStream` casava `e=1` da T1 antes de tentar slug/busca da temporada ou numeração absoluta.
+  3. **Hover em cards de Anime disparando `/api/byse-resolve` (`502`):** `ContentRow.tsx` tratava `item?.type === "anime"` como série comum no prewarm.
+  4. **Host morto do Saimo (`aponteiecair.lat`):** causava `ETIMEDOUT` antes do fallback.
+- **Correções aplicadas:**
+  1. **`server/routes/iptv.ts`, `server/routes/videoScrapers.ts` & `src/data/streamingAllowlist.ts`:** upstream de `/api/watchplay-proxy*` atualizado para `https://v2.watchplay.shop/api`, regex/rewrite de `/api/watchplayer-stream` cobrindo `v[12].watchplay.shop` e `v2.watchplay.shop` adicionado na allowlist (VOD e Live).
+  2. **`server/services/anidigitalResolver.ts`:** `resolveViaSlugProbe` agora tenta variantes com temporada (`${slug}-${s}-dublado` / `${slug}-${s}a-temporada-dublado`) para `s >= 2`, e `resolveAnidigitalStream` consulta busca por temporada validando tag de temporada no título antes de cair para numeração absoluta (`[e + (s-1)*12, e + (s-1)*13, e + (s-1)*24]`).
+  3. **`src/components/ContentRow.tsx`:** `prewarmCard()` ignora itens de anime (`item?.type === "anime" || item?.isAnime`).
+  4. **`server/routes/saimoRoutes.ts`:** `aponteiecair.lat` adicionado em `SAIMO_DISABLED_HOSTS`.
+  5. **`tests/anidigital-resolver.test.cjs`:** ajustado disparo de listeners `play`/`pause`/`ended` (`forEach`) para contemplar o listener do normalizador de áudio.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e testes unitários (`anidigital-resolver`, `blacklist-allowlist-guard`, `playback-health`, `public-frontend`) **100% aprovados**.
+
 ## 02/12/2026 — Correção do Player DASH ClearKey (Shaka Player) & Teste Real de Fontes DASH no Painel Admin (`LivePlayerModal.tsx`, `externalCatalog.ts`, `ExternalChannelSources.tsx`)
 - **Causas raízes comprovadas em `Premiere Clubes` (`otte.live.fly.ww.aiv-cdn.net`):**
   1. **DASH pulava para HLS no player:** o `cenc.mpd` da Amazon declara apenas `<ContentProtection>` Widevine + PlayReady (sem `urn:uuid:e2719d58-...` de ClearKey), fazendo o `dash.js@4.7.4` tentar negociar Widevine sem license server e falhar imediatamente, pulando para os outros servidores.

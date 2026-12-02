@@ -298,14 +298,23 @@ async function resolveViaSeriesPage(
  */
 async function resolveViaSlugProbe(
   slug: string,
-  opts: { type: "movie" | "tv"; episode: number; audio: "dub" | "leg" }
+  opts: { type: "movie" | "tv"; season?: number; episode: number; audio: "dub" | "leg" }
 ): Promise<{ m3u8: string; title: string } | null> {
   if (!slug) return null;
 
   const tryPaths: string[] = [];
+  const s = Math.max(1, opts.season || 1);
   if (opts.type === "movie") {
     tryPaths.push(`${ANIDIGITAL_BASE}/filme/${slug}`);
   } else {
+    if (s >= 2) {
+      // No AnimesDigital, temporadas 2+ usam slugs dedicados (-2-dublado, -2a-temporada-dublado)
+      const seasonSlugs = [`${slug}-${s}`, `${slug}-${s}a-temporada`];
+      for (const sSlug of seasonSlugs) {
+        tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${sSlug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
+        if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
+      }
+    }
     tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${slug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${slug}`);
     if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${slug}`);
   }
@@ -453,6 +462,7 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       const slug = slugifyAnidigitalTitle(query);
       const viaSlug = await resolveViaSlugProbe(slug, {
         type: opts.type,
+        season: opts.season,
         episode: Math.max(1, opts.episode || 1),
         audio: wantAudio,
       });
@@ -470,13 +480,19 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       }
 
       // ── (2) Busca no /func/listanime (fallback do slug) ──
-      const results = await searchAnidigital(query, 30);
+      // Para temporadas 2+, tenta primeiro "<nome> <temporada>" se algum resultado realmente mencionar a temporada s.
+      const s = Math.max(1, opts.season || 1);
+      const seasonQuery = opts.type === "tv" && s >= 2 ? `${query} ${s}` : "";
+      const seasonTagRe = new RegExp(`(?:^|\\s)${s}(?:ª|a)?(?:\\s|$)`, "i");
+      const rawSeasonResults = seasonQuery ? await searchAnidigital(seasonQuery, 30) : [];
+      const seasonResults = rawSeasonResults.filter((r) => seasonTagRe.test(stripEpisodeSuffix(r.title)));
+      const results = seasonResults.length ? seasonResults : await searchAnidigital(query, 30);
       dub = results.some((r) => r.audio === "dub");
       leg = results.some((r) => r.audio === "leg");
 
       let target: AnidigitalSearchResult | undefined;
       if (results.length) {
-        const normQuery = normalizeAnidigitalTitle(query);
+        const normQuery = normalizeAnidigitalTitle(seasonResults.length ? seasonQuery : query);
         // Mantém só resultados da MESMA serie (titulo base igual ao buscado)
         const sameSeries = results.filter((r) => {
           const base = normalizeAnidigitalTitle(stripEpisodeSuffix(r.title));
@@ -488,10 +504,12 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
         const audioPool = byAudio.length ? byAudio : pool;
 
         if (opts.type === "tv") {
-          // Numeros candidatos: episodio da temporada + numeracao absoluta (12/13 eps/temp)
-          const s = Math.max(1, opts.season || 1);
           const e = Math.max(1, opts.episode || 1);
-          const candidates = s === 1 ? [e] : [e, e + (s - 1) * 12, e + (s - 1) * 13, e + (s - 1) * 24];
+          // Se encontrou resultados etiquetados com a temporada `s`, usa episódio relativo `e`;
+          // senão prioriza numeração absoluta (evita tocar T1:E1 quando pediu T2:E1).
+          const candidates = (s === 1 || seasonResults.length > 0)
+            ? [e]
+            : [e + (s - 1) * 12, e + (s - 1) * 13, e + (s - 1) * 24];
           for (const epNum of candidates) {
             target = audioPool.find((r) => r.episode === epNum);
             if (target) break;

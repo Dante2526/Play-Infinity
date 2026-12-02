@@ -1433,11 +1433,11 @@ const router = Router();
       html = html.replace(/var AUTO_PLAY_ENABLED = false;/g, "var AUTO_PLAY_ENABLED = true;");
       html = html.replace(/AUTO_PLAY_ENABLED && options\.length == 1/g, "true");
 
-      // 2. Redirecionar requisições da API interna para o proxy local e garantir carregamento dos assets
-      html = html.replace(/var HOME_URL = ['"]https:\/\/v1\.watchplay\.shop['"];/g, "var HOME_URL = '/api/watchplay-proxy';");
+      // 2. Redirecionar requisições da API interna para o proxy local e garantir carregamento dos assets (suporta v1 e v2)
+      html = html.replace(/var HOME_URL = ['"]https:\/\/v[12]\.watchplay\.shop['"];/g, "var HOME_URL = '/api/watchplay-proxy';");
       html = html.replace(/\$\{HOME_URL\}\/api/g, "/api/watchplay-proxy-api");
-      html = html.replace(/src=["']\/assets\//g, 'src="https://v1.watchplay.shop/assets/');
-      html = html.replace(/href=["']\/assets\//g, 'href="https://v1.watchplay.shop/assets/');
+      html = html.replace(/src=["']\/assets\//g, 'src="https://v2.watchplay.shop/assets/');
+      html = html.replace(/href=["']\/assets\//g, 'href="https://v2.watchplay.shop/assets/');
 
       // 3. Remover rastreadores, banners conhecidos, loaders nativos e telas de escolha
       html = html.replace(/_wau\.push\([^)]*\);?/g, "");
@@ -1507,9 +1507,9 @@ const router = Router();
         '<div class="player_container visible" style="position:absolute !important; top:0 !important; left:0 !important; width:100% !important; height:100% !important; transition:none !important;">'
       );
 
-      // 5.1 Garantir que todos os scripts, estilos e fontes carreguem da CDN oficial sem depender de roteamento relativo de deploy (evita 404 no Vercel/Cloud Run)
-      html = html.replace(/(src|href)=["']\/assets\/([^"']+)["']/gi, '$1="https://v1.watchplay.shop/assets/$2"');
-      html = html.replace(/<head>/i, '<head><base href="https://v1.watchplay.shop/">');
+      // 5.1 Garantir que todos os scripts, estilos e fontes carreguem da CDN oficial (v2.watchplay.shop) sem redirect 301 em cascata
+      html = html.replace(/(src|href)=["']\/assets\/([^"']+)["']/gi, '$1="https://v2.watchplay.shop/assets/$2"');
+      html = html.replace(/<head>/i, '<head><base href="https://v2.watchplay.shop/">');
 
       // 6. Injetar CSS de blackout absoluto e script de monitoramento no <head>
       const autoPlayInjection = `

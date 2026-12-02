@@ -30,6 +30,7 @@
 export const ALLOWED_STREAMING_DOMAINS: string[] = [
   "watchplay.shop",
   "v1.watchplay.shop",
+  "v2.watchplay.shop",
   "playerflix.ink",
   "playerflix.biz",
   "myembed.biz",
@@ -113,6 +114,7 @@ export const ALLOWED_LIVE_STREAMING_DOMAINS: string[] = [
   "qzz.io",
   "watchplay.shop",
   "v1.watchplay.shop",
+  "v2.watchplay.shop",
   "vixsrc.to",
   "vixsrc.net",
   "vix-content.net",

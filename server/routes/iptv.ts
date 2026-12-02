@@ -566,13 +566,14 @@ router.get("/api/admin/probe-channel", async (req, res) => {
   });
 
   // API 4: Proxy WatchPlay API (para obter opções de episódio e player sem bloqueio de CORS)
+  // Usa v2.watchplay.shop diretamente para evitar 301 em v1 que converte POST em GET e descarta o body.
   router.all(["/api/watchplay-proxy-api", "/api/watchplay-proxy-api/api", "/api/watchplay-proxy", "/api/watchplay-proxy/api"], async (req, res) => {
     try {
-      const upstreamRes = await fetch("https://v1.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
+      const upstreamRes = await fetch("https://v2.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
-          "Referer": "https://v1.watchplay.shop/",
+          "Referer": "https://v2.watchplay.shop/",
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         },
         body: new URLSearchParams(req.body as Record<string, string>),

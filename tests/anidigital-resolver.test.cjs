@@ -353,12 +353,12 @@ test('wrapper responde aos comandos da skin e emite WATCHPLAY_STATUS sem scripts
   assert.equal(last.muted, true);
   assert.equal(last.volume, 0.5);
 
-  // eventos de play/pause notificam a skin
-  listeners.play[0]();
+  // eventos de play/pause notificam a skin (dispara todos os listeners registrados no evento)
+  listeners.play.forEach(fn => fn());
   assert.ok(messages.some(m => m.type === 'WATCHPLAY_VIDEO_PLAYING'));
-  listeners.pause[0]();
+  listeners.pause.forEach(fn => fn());
   assert.ok(messages.some(m => m.type === 'WATCHPLAY_VIDEO_PAUSED'));
-  listeners.ended[0]();
+  listeners.ended.forEach(fn => fn());
   assert.ok(messages.some(m => m.type === 'WATCHPLAY_VIDEO_ENDED'));
 });
 
