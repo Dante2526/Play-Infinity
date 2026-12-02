@@ -2491,7 +2491,7 @@ export function VideoPlayerModal({
             fromCommittedFrame = !!reportedFrameUrl && !!committedUrl &&
               reportedFrameUrl === new URL(committedUrl, window.location.origin).href;
           } catch { fromCommittedFrame = false; }
-          if (!(fromCommittedFrame || event.data?.byseExhausted === true || event.data?.vizerExhausted === true || event.data?.streamtapeExhausted === true || (isSaimoServerKey(selectedServerKey) && event.data?.saimoExhausted === true))) {
+          if (!(fromCommittedFrame || event.data?.byseExhausted === true || event.data?.vizerExhausted === true || event.data?.streamtapeExhausted === true || (selectedServerKey === 'srv_vip' && event.data?.vipExhausted === true) || (isSaimoServerKey(selectedServerKey) && event.data?.saimoExhausted === true))) {
             console.warn(`[VideoPlayerModal] Erro de player ignorado — iframe anterior em descarte (${msSinceTransition}ms após a troca): ${event.data.reason || event.data.type}`);
             return;
           }
@@ -2517,6 +2517,9 @@ export function VideoPlayerModal({
           forceRetrySameServerRef.current = false;
         }
 
+        if (fallbackAttemptsRef.current.has(selectedServerKey)) {
+          return;
+        }
         console.warn(`[VideoPlayerModal] Servidor informou erro/indisponibilidade (${event.data.reason || event.data.type}). Acionando fallback automático para próximo servidor homologado...`);
         silentFallbackRef.current();
       }

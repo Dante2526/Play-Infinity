@@ -4053,12 +4053,21 @@ const router = Router();
 </head>
 <body>
   <script>
-    try {
-      window.parent.postMessage({ 
-        type: "VIP_UNAVAILABLE", 
-        reason: "${reason}" 
-      }, "*");
-    } catch(e) {}
+    (function() {
+      function report() {
+        try {
+          window.parent.postMessage({
+            type: "VIP_UNAVAILABLE",
+            reason: ${JSON.stringify(reason)},
+            vipExhausted: true,
+            playerFrameUrl: window.location.href
+          }, "*");
+        } catch(e) {}
+      }
+      report();
+      setTimeout(report, 500);
+      setTimeout(report, 1500);
+    })();
   </script>
 </body>
 </html>`);

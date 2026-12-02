@@ -13,7 +13,8 @@ async function compileEncontreiHelpers() {
         encSlugMatchesTitle,
         parseVideoboxSearchLinks,
         isEncontreiHtmlChallenge,
-        pickMixdrop
+        pickMixdrop,
+        cleanCatalogFileId
       } from './server/routes/encontreiLookup.ts';`,
       resolveDir: root,
       loader: 'ts'
@@ -105,6 +106,18 @@ test('pickMixdrop strictly prioritizes PT-BR servers_dub over servers_leg and ex
     byse: 'legByse',
     audio: 'Legendado'
   });
+
+  // Descarta placeholders "hide" / "none" emitidos pelo vizer.diy quando provedor está oculto
+  const withHide = pickMixdrop({
+    servers_dub: 'mixdrop=dkk47o0ohxl6lp&streamtape=hide&byse=9cki45cvicof&doodstream=none'
+  });
+  assert.deepEqual(withHide, {
+    mixdrop: 'dkk47o0ohxl6lp',
+    streamtape: null,
+    doodstream: null,
+    byse: '9cki45cvicof',
+    audio: 'Dublado'
+  });
 });
 
 test('playback-candidates checks catalogue hosters explicitly (not Saimo alone) and grants > 800ms discovery window', () => {
@@ -112,4 +125,21 @@ test('playback-candidates checks catalogue hosters explicitly (not Saimo alone) 
   const src = fs.readFileSync(path.join(root, 'server/routes/playbackHealth.ts'), 'utf8');
   assert.match(src, /srv_byse.*srv_mixdrop.*srv_streamtape/);
   assert.doesNotMatch(src, /new Promise<any\[\]>\(r=>\{timer=setTimeout\(\(\)=>r\(\[\]\),800\)\}\)/);
+});
+
+test('cleanCatalogFileId rejects Vizer placeholders across live discovery and VIP 404 bypasses stale guard', async () => {
+  const { cleanCatalogFileId } = await compileEncontreiHelpers();
+  for (const bad of ['hide', 'HIDE', 'hidden', 'none', 'null', 'undefined', 'false', 'off', '0', '', '  ']) {
+    assert.equal(cleanCatalogFileId(bad), null);
+  }
+  assert.equal(cleanCatalogFileId('9cki45cvicof'), '9cki45cvicof');
+  assert.equal(cleanCatalogFileId('dkk47o0ohxl6lp'), 'dkk47o0ohxl6lp');
+
+  const root = path.resolve(__dirname, '..');
+  const scrapers = fs.readFileSync(path.join(root, 'server/routes/videoScrapers.ts'), 'utf8');
+  const modal = fs.readFileSync(path.join(root, 'src/components/VideoPlayerModal.tsx'), 'utf8');
+  assert.match(scrapers, /vipExhausted:\s*true/);
+  assert.match(scrapers, /playerFrameUrl:\s*window\.location\.href/);
+  assert.match(modal, /selectedServerKey\s*===\s*'srv_vip'\s*&&\s*event\.data\?\.vipExhausted\s*===\s*true/);
+  assert.match(modal, /if\s*\(fallbackAttemptsRef\.current\.has\(selectedServerKey\)\)\s*return;/);
 });

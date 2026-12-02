@@ -901,15 +901,22 @@ async function encontreiEpisodeId(
   }
 }
 
+export function cleanCatalogFileId(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  if (!t || !/^[a-zA-Z0-9_-]{1,100}$/.test(t) || /^(hide|hidden|none|null|undefined|false|off|0)$/i.test(t)) return null;
+  return t;
+}
+
 /** Extrai servidores de um playerData JSON com prioridade estrita PT-BR (servers_dub antes de servers_leg). */
 export function pickMixdrop(d: any): { mixdrop: string; streamtape?: string | null; doodstream?: string | null; byse?: string | null; audio: "Dublado" | "Legendado" } | null {
   if (!d || typeof d !== "object") return null;
   const extract = (raw: unknown) => {
     const s = String(raw || "").replace(/&amp;/g, "&");
-    const mixdrop = s.match(/(?:^|&)mixdrop=([a-zA-Z0-9_-]+)/i)?.[1] || "";
-    const streamtape = s.match(/(?:^|&)streamtape=([a-zA-Z0-9_-]+)/i)?.[1] || null;
-    const doodstream = s.match(/(?:^|&)doodstream=([a-zA-Z0-9_-]+)/i)?.[1] || null;
-    const byse = s.match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1] || null;
+    const mixdrop = cleanCatalogFileId(s.match(/(?:^|&)mixdrop=([a-zA-Z0-9_-]+)/i)?.[1]) || "";
+    const streamtape = cleanCatalogFileId(s.match(/(?:^|&)streamtape=([a-zA-Z0-9_-]+)/i)?.[1]);
+    const doodstream = cleanCatalogFileId(s.match(/(?:^|&)doodstream=([a-zA-Z0-9_-]+)/i)?.[1]);
+    const byse = cleanCatalogFileId(s.match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1]);
     return (mixdrop || streamtape || doodstream || byse) ? { mixdrop, streamtape, doodstream, byse } : null;
   };
   const dub = extract(d.servers_dub);
@@ -2460,11 +2467,12 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const entry = refresh ? null : lookup.entry;
-        const live = entry?.servers?.[provider] ? null : await Promise.race([
+        const entryId = cleanCatalogFileId(entry?.servers?.[provider]);
+        const live = entryId ? null : await Promise.race([
           lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 7000); }),
         ]);
-        const fileId = entry?.servers?.[provider] || live?.[provider] || lookup.entry?.servers?.[provider];
-        return /^[a-zA-Z0-9_-]{1,100}$/.test(fileId || '') ? { fileId: String(fileId), source: lookup.source, audio: entry?.audio || live?.audio || lookup.entry?.audio || 'Dublado' } : null;
+        const fileId = entryId || cleanCatalogFileId(live?.[provider]) || cleanCatalogFileId(lookup.entry?.servers?.[provider]);
+        return fileId ? { fileId, source: lookup.source, audio: entry?.audio || live?.audio || lookup.entry?.audio || 'Dublado' } : null;
       } catch { return null; }
       finally { clearTimeout(timer); }
     }));
@@ -2492,14 +2500,16 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   const key = `${id}:${season}:${episode}`;
   const liveKey = tv ? `tv:${key}` : `movie:${id}`;
   const cachedLive = !refresh ? _liveDiscoveredServers.get(liveKey) : undefined;
-  if (cachedLive?.servers?.byse) {
-    return [{ fileId: cachedLive.servers.byse, audio: cachedLive.server_audio?.byse || 'Dublado', source: 'encontrei' as const }];
+  const cachedByse = cleanCatalogFileId(cachedLive?.servers?.byse);
+  if (cachedByse) {
+    return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || 'Dublado', source: 'encontrei' as const }];
   }
   return (await Promise.all((['encontrei', 'vizer'] as const).map(async source => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = async () => {
       const entry = source === 'encontrei' ? (tv ? _encontreiEpisodeIndex.get(key) : _encontreiMovieIndex.get(id)) : (tv ? _vizerEpisodeIndex.get(key) : _vizerMovieIndex.get(id));
-      if (!refresh && entry?.servers?.byse) return { fileId: String(entry.servers.byse), audio: entry.audio || 'Dublado', source };
+      const entryByse = cleanCatalogFileId(entry?.servers?.byse);
+      if (!refresh && entryByse) return { fileId: entryByse, audio: entry.audio || 'Dublado', source };
       let raw: any;
       if (source === 'encontrei') {
         if (tv) {
@@ -2531,7 +2541,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
       for(const [field,audio] of [['servers_dub','Dublado'],['servers_leg','Legendado']]){
         const value=String(raw?.[field]||'').replace(/&amp;/g,'&');
         for(const provider of ['byse','mixdrop','streamtape']){
-          const fileId=value.match(new RegExp('(?:^|&)'+provider+'=([a-zA-Z0-9_-]+)','i'))?.[1];
+          const fileId=cleanCatalogFileId(value.match(new RegExp('(?:^|&)'+provider+'=([a-zA-Z0-9_-]+)','i'))?.[1]);
           if(fileId&&!liveServers[provider]){liveServers[provider]=fileId;serverAudio[provider]=audio;}
         }
       }
@@ -2547,10 +2557,10 @@ export async function getByseSources(id: number, season?: number, episode?: numb
         });
       }
       for (const [field, audio] of [['servers_dub', 'Dublado'], ['servers_leg', 'Legendado']]) {
-        const fileId = String(raw?.[field] || '').replace(/&amp;/g, '&').match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1];
+        const fileId = cleanCatalogFileId(String(raw?.[field] || '').replace(/&amp;/g, '&').match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1]);
         if (fileId) return { fileId, audio, source };
       }
-      if (entry?.servers?.byse) return { fileId: String(entry.servers.byse), audio: entry.audio || 'Dublado', source };
+      if (entryByse) return { fileId: entryByse, audio: entry.audio || 'Dublado', source };
       return null;
     };
     try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); })]); }
@@ -2564,7 +2574,7 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
   const tv=season!==undefined&&episode!==undefined,key=`${id}:${season}:${episode}`;
   const liveEntry=_liveDiscoveredServers.get(tv?`tv:${key}`:`movie:${id}`);
   const entries=[tv?_encontreiEpisodeIndex.get(key):_encontreiMovieIndex.get(id),tv?_vizerEpisodeIndex.get(key):_vizerMovieIndex.get(id),liveEntry].filter(Boolean);
-  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>['srv_'+provider,{audioPriority:Math.min(2,...entries.filter(e=>!!e.servers?.[provider]).map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)),listed:entries.some(e=>!!e.servers?.[provider]),fileIds:[...new Set(entries.map(e=>String(e.servers?.[provider]||'')).filter(Boolean))]}]));
+  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)),listed:validEntries.length>0,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
   const saimoStore = getSaimoStore();
   const saimoItem = saimoStore ? (tv ? saimoStore.findEpisode(id, season, episode) : saimoStore.findMovie(id)) : null;
   if (saimoItem) {
