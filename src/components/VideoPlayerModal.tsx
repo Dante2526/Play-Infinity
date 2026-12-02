@@ -1915,7 +1915,9 @@ export function VideoPlayerModal({
         : srv.buildUrl(resolvedId);
     }
     if (selectionEpoch !== serverSelectionEpochRef.current) return;
-    if(automatic&&startupPlanRef.current?.urls[serverKey])newUrl=startupPlanRef.current.urls[serverKey]+'&t='+lastKnownTimeRef.current;
+    if (automatic && startupPlanRef.current?.urls[serverKey]) {
+      newUrl = withResumeTimeParam(startupPlanRef.current.urls[serverKey], lastKnownTimeRef.current);
+    }
     setUrlInput(newUrl);
     setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
     setExtractedSource(newUrl);
@@ -2262,7 +2264,9 @@ export function VideoPlayerModal({
           }
         }
 
-        if(startupPlanRef.current?.urls[targetServerKey])targetUrl=startupPlanRef.current.urls[targetServerKey]+'&t='+lastKnownTimeRef.current;
+        if (startupPlanRef.current?.urls[targetServerKey]) {
+          targetUrl = withResumeTimeParam(startupPlanRef.current.urls[targetServerKey], lastKnownTimeRef.current);
+        }
         if (targetServerKey === 'srv_mixdrop' && (effectiveMovieId || tmdbId)) targetUrl = buildBalancedMixdropUrl(undefined, targetSeason, targetEpisode) || targetUrl;
         if (initialSelectionEpoch !== serverSelectionEpochRef.current) return;
         setSelectedServerKey(targetServerKey);
@@ -2285,6 +2289,17 @@ export function VideoPlayerModal({
     return () => { serverSelectionEpochRef.current++; startupControllerRef.current?.abort(); startupPlanRef.current=null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, defaultUrl, isSeries, resolvedId, initialSeason, initialEpisode, imdbId]);
+
+  // Anexa ou substitui ?t=<segundos inteiros> sem duplicar o parâmetro (evita req.query.t virar array/NaN)
+  // e respeitando URLs que ainda não possuem query string.
+  const withResumeTimeParam = (url: string, seconds: number) => {
+    const cleanSec = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (!url || cleanSec <= 0) return url;
+    if (/[?&]t=[^&]*/.test(url)) {
+      return url.replace(/([?&])t=[^&]*/, `$1t=${cleanSec}`);
+    }
+    return `${url}${url.includes("?") ? "&" : "?"}t=${cleanSec}`;
+  };
 
   // Converte URLs do WatchPlayer e MixDrop para endpoints otimizados com autoplay instantâneo e Skin Netflix
   const resolveStreamIframeUrl = (url: string) => {
@@ -2323,6 +2338,7 @@ export function VideoPlayerModal({
     const allowedOrigins = [
       window.location.origin,
       "https://v1.watchplay.shop",
+      "https://v2.watchplay.shop",
       "https://watchplay.shop",
       "https://api.NO_LONGER_USED.stream",
       "https://NO_LONGER_USED.stream",
@@ -2393,19 +2409,12 @@ export function VideoPlayerModal({
           }
         }
 
-        // 3. Aplica o cronômetro
+        // 3. Aplica o cronômetro (nunca mata um player que retomou reprodução normalmente após pausa;
+        // se o token realmente tiver expirado, o próprio player/watchdog reage ao erro/travamento real)
         if (isPaused === true) {
           if (!pausedAtRef.current) pausedAtRef.current = Date.now();
         } else if (isPaused === false) {
           hasPlayedRef.current = true;
-          if (selectedServerKey !== "srv_byse" && !isOfflineMediaRef.current && pausedAtRef.current && Date.now() - pausedAtRef.current > 3 * 60 * 1000) {
-            console.warn("[VideoPlayerModal] Pausa longa detectada (> 3 min). Forçando reload proativo...");
-            pausedAtRef.current = null;
-            retrySameServerRef.current = false;
-            forceRetrySameServerRef.current = true;
-            silentFallbackRef.current();
-            return;
-          }
           pausedAtRef.current = null;
         }
 

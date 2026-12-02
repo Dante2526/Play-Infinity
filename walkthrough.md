@@ -1,3 +1,14 @@
+## 02/12/2026 — Remoção do Reload Destrutivo Pós-Pausa (> 3 min) & Correção de `?t=` Duplicado (`VideoPlayerModal.tsx`)
+- **Causa raiz comprovada no console ao retomar MixDrop após pausa > 3 min:**
+  1. `VideoPlayerModal.tsx` disparava `[VideoPlayerModal] Pausa longa detectada (> 3 min). Forçando reload proativo...` mesmo com o player vivo e já retomando reprodução (`paused: false`), destruindo o iframe do MixDrop e disparando cascata de fallback em todos os servidores.
+  2. Ao recarregar/comutar via `startupPlanRef.current.urls[serverKey] + '&t=' + lastKnownTimeRef.current`, duplicava `t=` (fazendo `req.query.t` virar array/`NaN`) ou quebrava URLs sem `?` (como `watchplay.shop`).
+  3. `allowedOrigins` não incluía `https://v2.watchplay.shop`.
+- **Correções aplicadas em `src/components/VideoPlayerModal.tsx`:**
+  1. Removido o reload proativo cego após 3 min de pausa — o player continua tocando direto do buffer; só recarrega se ocorrer erro ou travamento real.
+  2. Criado helper `withResumeTimeParam(url, seconds)` (inteiro `Math.floor`, substitui `t=` existente e respeita `?` vs `&`).
+  3. Adicionado `https://v2.watchplay.shop` em `allowedOrigins`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 02/12/2026 — Correção de 4 Gargalos de Reprodução VOD (`WatchPlayer v2`, `AnimesDigital T2+`, `Hover Prewarm Anime`, `Saimo Host Morto`)
 - **Problemas encontrados na auditoria ao vivo em `https://play-infinity.stream`:**
   1. **WatchPlayer migrou para `v2.watchplay.shop`:** `POST https://v1.watchplay.shop/api` retornava `301 → https://v2.watchplay.shop/api` (convertendo `POST` em `GET` e perdendo o body), `/api/watchplayer-stream` só reescrevia `v1.watchplay.shop` e `v2.watchplay.shop` não estava na allowlist.
