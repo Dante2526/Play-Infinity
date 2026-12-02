@@ -2207,13 +2207,14 @@ router.get("/api/encontrei-lookup", async (req, res) => {
       }
 
       if (bestEp) {
-        const mixdrop_encontrei = encontreiEp?.servers?.mixdrop || null;
-        const mixdrop_vizer = vizerEp?.servers?.mixdrop || null;
-        const streamtape = bestEp.servers?.streamtape || encontreiEp?.servers?.streamtape || vizerEp?.servers?.streamtape || null;
-        const doodstream = bestEp.servers?.doodstream || encontreiEp?.servers?.doodstream || vizerEp?.servers?.doodstream || null;
+        const mixdrop = cleanCatalogFileId(bestEp.servers?.mixdrop) || "";
+        const mixdrop_encontrei = cleanCatalogFileId(encontreiEp?.servers?.mixdrop);
+        const mixdrop_vizer = cleanCatalogFileId(vizerEp?.servers?.mixdrop);
+        const streamtape = cleanCatalogFileId(bestEp.servers?.streamtape) || cleanCatalogFileId(encontreiEp?.servers?.streamtape) || cleanCatalogFileId(vizerEp?.servers?.streamtape) || "";
+        const doodstream = cleanCatalogFileId(bestEp.servers?.doodstream) || cleanCatalogFileId(encontreiEp?.servers?.doodstream) || cleanCatalogFileId(vizerEp?.servers?.doodstream) || "";
 
         result = {
-          mixdrop: bestEp.servers.mixdrop,
+          mixdrop,
           mixdrop_encontrei,
           mixdrop_vizer,
           streamtape,
@@ -2289,13 +2290,14 @@ router.get("/api/encontrei-lookup", async (req, res) => {
       if (bestMovie) {
         // Retornar ambos os IDs de fallback (encontrei e vizer) para que o player
         // possa tentar o Vizer se o Encontrei falhar e vice-versa
-        const mixdrop_encontrei = encontreiMovie?.servers?.mixdrop || null;
-        const mixdrop_vizer = vizerMovie?.servers?.mixdrop || null;
-        const streamtape = bestMovie.servers?.streamtape || encontreiMovie?.servers?.streamtape || vizerMovie?.servers?.streamtape || null;
-        const doodstream = bestMovie.servers?.doodstream || encontreiMovie?.servers?.doodstream || vizerMovie?.servers?.doodstream || null;
+        const mixdrop = cleanCatalogFileId(bestMovie.servers?.mixdrop) || "";
+        const mixdrop_encontrei = cleanCatalogFileId(encontreiMovie?.servers?.mixdrop);
+        const mixdrop_vizer = cleanCatalogFileId(vizerMovie?.servers?.mixdrop);
+        const streamtape = cleanCatalogFileId(bestMovie.servers?.streamtape) || cleanCatalogFileId(encontreiMovie?.servers?.streamtape) || cleanCatalogFileId(vizerMovie?.servers?.streamtape) || "";
+        const doodstream = cleanCatalogFileId(bestMovie.servers?.doodstream) || cleanCatalogFileId(encontreiMovie?.servers?.doodstream) || cleanCatalogFileId(vizerMovie?.servers?.doodstream) || "";
 
         result = {
-          mixdrop: bestMovie.servers.mixdrop,
+          mixdrop,
           mixdrop_encontrei,
           mixdrop_vizer,
           streamtape,

@@ -1,3 +1,12 @@
+## 02/12/2026 — Filtro Anti-Placeholder (`hide`) no StreamTape/Lookup & Circuit-Breaker do `playerflix.ink` (`encontreiLookup.ts`, `streamtapeRoutes.ts`, `videoScrapers.ts`)
+- **Causas raízes encontradas nos logs da VPS Oracle (`2c8ceb3`):**
+  1. `41x [StreamTape Resolver] {"fileId":"hide","stage":"embed","code":"upstream_http","status":404}` — `/api/encontrei/lookup` ainda devolvia `servers?.streamtape` sem filtrar por `cleanCatalogFileId()`.
+  2. `1223x [MyEmbed Stream] playerflix.ink bloqueado ou sem stream` — `playerflix.ink` falhava com timeout de `15s` em praticamente 100% das chamadas antes de tentar `myembed.biz`.
+- **Correções aplicadas:**
+  1. **`server/routes/encontreiLookup.ts` & `server/routes/streamtapeRoutes.ts`:** higienizados `mixdrop`, `streamtape` e `doodstream` via `cleanCatalogFileId()` na resposta de `/api/encontrei/lookup` (filmes e episódios) e adicionada guarda `PLACEHOLDER_FILE_ID_RE` na entrada de `resolveStreamTapeDetails()` (rejeita `hide`/`none`/`null` em `0ms` sem request HTTP).
+  2. **`server/routes/videoScrapers.ts`:** adicionado circuit-breaker de 10 minutos para `playerflix.ink` após 3 bloqueios consecutivos (pulando direto para `myembed.biz`) e timeout reduzido de `15s` para `6s`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **68/68 testes unitários aprovados**.
+
 ## 02/12/2026 — Correção de Sobreposição (`z-index`) do Widget Byte na Aba de Bugs do Painel Admin (`AdminMascotWidget.tsx`, `AdminBugReports.tsx`)
 - **Causa raiz:** o card `Bugs Pendentes` em `AdminBugReports.tsx` usava `z-50`, ficando por cima do widget flutuante `Byte` (`AdminMascotWidget.tsx`), que usava `z-40` quando não estava sendo arrastado.
 - **Correções aplicadas:** `AdminBugReports.tsx` ajustado de `z-50` → `z-20` (mantendo dropdowns acima da seção de resolvidos sem invadir a camada flutuante) e `AdminMascotWidget.tsx` elevado para `z-[60]` / `z-[70]` (quando aberto ou arrastando).

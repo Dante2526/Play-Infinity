@@ -4079,30 +4079,81 @@ const router = Router();
         return sendVipUnavailablePage("no_valid_sources");
       }
 
-      let myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(15000),
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": "https://myembed.biz/",
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+      // Circuit-breaker agressivo para playerflix.ink: 1 falha = pausa 30min + blocklist persistente.
+      // playerflix.ink está 100% bloqueado (Cloudflare/anti-bot) em produção.
+      const g = globalThis as any;
+      const nowMs = Date.now();
+      
+      // Carregar blocklist persistente (data/server-blocks.json)
+      let persistentBlocked = false;
+      try {
+        const fs = await import("fs");
+        const path = await import("path");
+        const blocksPath = path.resolve("data/server-blocks.json");
+        if (fs.existsSync(blocksPath)) {
+          const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
+          persistentBlocked = blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"));
         }
-      });
+      } catch {}
+      
+      const skipPlayerflix = persistentBlocked || (typeof g.__playerflixBlockedUntil === "number" && nowMs < g.__playerflixBlockedUntil);
+      const vipHeaders = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://myembed.biz/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+      };
 
-      let playerHtml = await myembedRes.text();
+      let playerHtml = "";
+      let primaryBlocked = skipPlayerflix;
 
-      if (looksBlocked(playerHtml, myembedRes.status)) {
-        console.warn(`[MyEmbed Stream] playerflix.ink bloqueado ou sem stream. Tentando myembed.biz...`);
+      if (!skipPlayerflix) {
+        try {
+          const myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(6000), headers: vipHeaders });
+          playerHtml = await myembedRes.text();
+          primaryBlocked = looksBlocked(playerHtml, myembedRes.status);
+        } catch {
+          primaryBlocked = true;
+        }
+        if (primaryBlocked) {
+          g.__playerflixFailStreak = (g.__playerflixFailStreak || 0) + 1;
+          // Threshold reduzido de 3 para 1 (já está 100% bloqueado)
+          if (g.__playerflixFailStreak >= 1) {
+            g.__playerflixBlockedUntil = Date.now() + 30 * 60 * 1000; // 30 min (era 10)
+            // Adicionar à blocklist persistente
+            try {
+              const fs = await import("fs");
+              const path = await import("path");
+              const blocksPath = path.resolve("data/server-blocks.json");
+              let blocks: any[] = [];
+              if (fs.existsSync(blocksPath)) {
+                blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
+              }
+              if (!blocks.some((b: any) => b.serverKey === "playerflix.ink")) {
+                blocks.push({
+                  id: `playerflix_ink_${Date.now()}`,
+                  serverKey: "playerflix.ink",
+                  reason: "100% bloqueado por Cloudflare/anti-bot em produção",
+                  blockedAt: new Date().toISOString(),
+                  blockedBy: "auto-circuit-breaker"
+                });
+                fs.writeFileSync(blocksPath, JSON.stringify(blocks, null, 2));
+              }
+            } catch {}
+            console.warn(`[MyEmbed Stream] playerflix.ink bloqueado (${g.__playerflixFailStreak}x) — pausando 30min e indo direto para myembed.biz. Blocklist persistente atualizada.`);
+          } else {
+            console.warn(`[MyEmbed Stream] playerflix.ink bloqueado ou sem stream. Tentando myembed.biz...`);
+          }
+        } else {
+          g.__playerflixFailStreak = 0;
+        }
+      }
+
+      if (primaryBlocked) {
         const fallbackUrl = (type === "tv" || type === "series")
           ? `https://myembed.biz/serie/${resolvedId}/${season}/${episode}`
           : `https://myembed.biz/filme/${resolvedId}`;
 
-        const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(15000),
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://myembed.biz/",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
-          }
-        });
-
+        const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(6000), headers: vipHeaders });
         const fallbackHtml = await fallbackRes.text();
 
         if (looksBlocked(fallbackHtml, fallbackRes.status)) {

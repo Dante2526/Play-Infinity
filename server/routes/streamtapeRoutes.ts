@@ -11,8 +11,13 @@ export const streamtapeRouter = Router();
 
 const tokenResolver = createStreamtapeResolver();
 const directUrlToFileId = new Map<string, string>();
+const PLACEHOLDER_FILE_ID_RE = /^(hide|hidden|none|null|undefined|false|off|0)$/i;
 async function resolveStreamTapeDetails(fileId: string, refresh = false) {
-  const result = await tokenResolver.resolve(fileId, refresh);
+  const clean = String(fileId || "").trim();
+  if (!clean || PLACEHOLDER_FILE_ID_RE.test(clean)) {
+    return { directUrl: null, failure: { stage: "input" as const, code: "placeholder_file_id" as const } };
+  }
+  const result = await tokenResolver.resolve(clean, refresh);
   if (result.directUrl) {
     if (directUrlToFileId.size >= 1000) directUrlToFileId.delete(directUrlToFileId.keys().next().value!);
     directUrlToFileId.set(result.directUrl, fileId);
