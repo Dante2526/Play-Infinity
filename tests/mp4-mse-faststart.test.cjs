@@ -268,9 +268,32 @@ async function waitUntil(pred, timeoutMs = 4000) {
   throw new Error('Timed out waiting for condition');
 }
 
-test('mp4-mse-engine uses 256KB prologue, stitches remaining moov bytes without re-fetch, and loads 1.5s initial window', async () => {
-  const fixture = buildSyntheticMp4({ extraMoovPad: 320 * 1024, moovAtTail: false });
-  assert.ok(fixture.ftypSize + fixture.moovSize > 256 * 1024);
+test('mp4-mse-engine uses 1.5MB streaming prologue, stitches remaining moov bytes without re-fetch, and loads 1.5s initial window', async () => {
+  // Caso A: moov típico (320 KB <= 1.5 MB) resolve em 1 único request de header (sem 2º TTFB!)
+  const smallFixture = buildSyntheticMp4({ extraMoovPad: 320 * 1024, moovAtTail: false });
+  const smallHarness = createMseTestHarness(smallFixture.bytes);
+  let smallEng;
+  try {
+    let fallback = null, fatal = null;
+    smallEng = smallHarness.mse.attach(smallHarness.video, 'https://example.invalid/small.mp4', {
+      onFallback: (r) => { fallback = r; },
+      onFatal: (r) => { fatal = r; },
+    });
+    await waitUntil(() => smallEng.stats.windows >= 1 || fallback || fatal);
+    assert.equal(fallback, null);
+    assert.equal(fatal, null);
+    assert.equal(smallHarness.requests[0].range, 'bytes=0-1572863');
+    // Req 1 já vai direto para a janela inicial (não precisou de 2º request de moov!)
+    assert.equal(smallHarness.requests[1].start, smallFixture.dataOffset);
+    assert.equal(smallHarness.requests[1].bytes, 4000);
+  } finally {
+    if (smallEng) smallEng.destroy();
+    smallHarness.restore();
+  }
+
+  // Caso B: moov gigante (1.7 MB > 1.5 MB) costura o restante sem re-baixar o prologue
+  const fixture = buildSyntheticMp4({ extraMoovPad: 1700 * 1024, moovAtTail: false });
+  assert.ok(fixture.ftypSize + fixture.moovSize > 1536 * 1024);
   const harness = createMseTestHarness(fixture.bytes);
   let eng;
   try {
@@ -284,11 +307,11 @@ test('mp4-mse-engine uses 256KB prologue, stitches remaining moov bytes without 
     assert.equal(fallback, null);
     assert.equal(fatal, null);
 
-    // Sem Range 0-0 redundante; Req 0 = prologue 256 KB; Req 1 = resto do moov a partir de 262144
+    // Sem Range 0-0 redundante; Req 0 = prologue 1.5 MB; Req 1 = resto do moov a partir de 1572864
     assert.equal(harness.requests.some((r) => r.range === 'bytes=0-0'), false);
-    assert.equal(harness.requests[0].range, 'bytes=0-262143');
+    assert.equal(harness.requests[0].range, 'bytes=0-1572863');
     const expectedMoovEnd = fixture.ftypSize + fixture.moovSize - 1;
-    assert.equal(harness.requests[1].range, `bytes=262144-${expectedMoovEnd}`);
+    assert.equal(harness.requests[1].range, `bytes=1572864-${expectedMoovEnd}`);
 
     // Janela inicial usa initialSegmentSeconds (1.5s -> keyframe 2.0s = 4 samples = 4000B)
     // Segunda janela usa segmentSeconds (6s -> [2s..8s) = 12 samples = 12000B)
@@ -303,7 +326,7 @@ test('mp4-mse-engine uses 256KB prologue, stitches remaining moov bytes without 
 });
 
 test('mp4-mse-engine reuses Content-Range totalFileBytes on tail-moov files without Range bytes=0-0', async () => {
-  const fixture = buildSyntheticMp4({ mdatBytes: 300 * 1024, moovAtTail: true });
+  const fixture = buildSyntheticMp4({ mdatBytes: 2 * 1024 * 1024, moovAtTail: true });
   const harness = createMseTestHarness(fixture.bytes);
   let eng;
   try {
@@ -317,7 +340,7 @@ test('mp4-mse-engine reuses Content-Range totalFileBytes on tail-moov files with
     assert.equal(fallback, null);
     assert.equal(fatal, null);
 
-    assert.equal(harness.requests[0].range, 'bytes=0-262143');
+    assert.equal(harness.requests[0].range, 'bytes=0-1572863');
     assert.equal(harness.requests.some((r) => r.range === 'bytes=0-0'), false);
     // Req 1 busca tail com moov no final do arquivo; Req 2 baixa apenas os 4000B da janela inicial
     assert.equal(harness.requests[1].end, fixture.bytes.length - 1);

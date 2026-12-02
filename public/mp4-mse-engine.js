@@ -778,7 +778,7 @@
     const off = function () { for (const l of listeners) l[2].removeEventListener(l[0], l[1]); listeners.length = 0; };
 
     // ---------- fetch com Range ----------
-    async function fetchRange(start, end, timeoutMs) {
+    async function fetchRange(start, end, timeoutMs, stopCheck) {
       const controller = new AbortController();
       fetchController = controller;
       const timer = setTimeout(function () { controller.abort(); }, timeoutMs || opts.segmentTimeoutMs);
@@ -800,14 +800,14 @@
           if (start > 0 || cl > (end - start + 1)) throw new Error('mse_range_unsupported');
           if (!totalFileBytes && cl > 0) totalFileBytes = cl;
         }
-        return await readWithIdle(response, controller);
+        return await readWithIdle(response, controller, stopCheck);
       } finally {
         clearTimeout(timer);
         if (fetchController === controller) fetchController = null;
       }
     }
 
-    function readWithIdle(response, controller) {
+    function readWithIdle(response, controller, stopCheck) {
       return new Promise(function (resolve, reject) {
         const reader = response.body && response.body.getReader ? response.body.getReader() : null;
         if (!reader) {
@@ -825,6 +825,13 @@
             if (p && typeof p.catch === 'function') p.catch(function () {});
           } catch (e) {}
         };
+        const finish = function () {
+          cleanup();
+          const out = new Uint8Array(size);
+          let o = 0;
+          for (const c of chunks) { out.set(c, o); o += c.length; }
+          resolve(out);
+        };
         (function pump() {
           if (done) return;
           if (idle) clearTimeout(idle);
@@ -832,15 +839,16 @@
           reader.read().then(function (r) {
             if (done) return;
             if (r.done) {
-              cleanup();
-              const out = new Uint8Array(size);
-              let o = 0;
-              for (const c of chunks) { out.set(c, o); o += c.length; }
-              resolve(out);
+              finish();
               return;
             }
             chunks.push(r.value); size += r.value.length;
             if (size >= 512 * 1024 * 1024) { cleanup(); reject(new Error('mse_too_big')); return; }
+            if (stopCheck) {
+              try {
+                if (stopCheck(chunks, size)) { finish(); return; }
+              } catch (e) {}
+            }
             pump();
           }, function (err) { if (!done) { cleanup(); reject(err); } });
         })();
@@ -849,8 +857,47 @@
 
     // ---------- fase 1: headers (ftyp + moov) ----------
     async function loadHeader() {
-      const PROLOGUE = 256 * 1024;
-      const first = await fetchRange(0, PROLOGUE - 1, opts.headerTimeoutMs);
+      // Prologue de 1.5 MB com corte antecipado no stream:
+      // - Faststart com moov <= 1.5 MB (caso típico de episódios de 45-60 min): baixa ftyp+moov
+      //   em 1 único request HTTP (sem pagar 2º TTFB) e cancela o stream assim que moovEnd chega.
+      // - Não-faststart (mdat antes de moov): detecta no 1º chunk e cancela imediatamente.
+      const PROLOGUE = 1536 * 1024;
+      let inspected = false, targetEnd = 0, abortEarly = false;
+      const headerStopCheck = function (chunks, size) {
+        if (abortEarly) return true;
+        if (targetEnd > 0) return size >= targetEnd;
+        if (!inspected && size >= 64) {
+          const headLen = Math.min(size, 65536);
+          const head = new Uint8Array(headLen);
+          let o = 0;
+          for (const c of chunks) {
+            const take = Math.min(c.length, headLen - o);
+            head.set(c.subarray(0, take), o);
+            o += take;
+            if (o >= headLen) break;
+          }
+          const bs = walkBoxes(head, 0, head.length);
+          const mv = bs.find(function (b) { return b.type === 'moov'; });
+          if (mv && mv.size > 0) {
+            inspected = true;
+            const mvEnd = mv.start + mv.size;
+            if (mvEnd <= PROLOGUE) {
+              targetEnd = mvEnd;
+              return size >= targetEnd;
+            }
+            // moov > 1.5 MB: aproveita o prologue inteiro de 1.5 MB e busca só o restante depois
+            return false;
+          }
+          const md = bs.find(function (b) { return b.type === 'mdat' && b.truncated; });
+          if (md) {
+            inspected = true;
+            abortEarly = true;
+            return true;
+          }
+        }
+        return false;
+      };
+      const first = await fetchRange(0, PROLOGUE - 1, opts.headerTimeoutMs, headerStopCheck);
       const boxes = walkBoxes(first, 0, first.length);
       const ftyp = boxes.find(function (b) { return b.type === 'ftyp' && !b.truncated; });
       const ftypBytes = ftyp ? first.subarray(ftyp.start, ftyp.end) : null;

@@ -195,12 +195,12 @@ test('mp4-mse-engine: buildMime rejeita áudio não-mp4a (ex: ac-3) para fallbac
   );
 });
 
-test('MixDrop e StreamTape: cache-bust ?v=5 no MSE engine, load() e retomada/autoplay no mseNative', () => {
+test('MixDrop e StreamTape: cache-bust ?v=6 no MSE engine, load() e retomada/autoplay no mseNative', () => {
   const mixdrop = fs.readFileSync(path.join(ROOT, 'server/routes/mixdrop.ts'), 'utf8');
   const streamtape = fs.readFileSync(path.join(ROOT, 'server/routes/streamtapeRoutes.ts'), 'utf8');
 
-  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=5/);
-  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=5/);
+  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=6/);
+  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=6/);
 
   assert.match(
     mixdrop,

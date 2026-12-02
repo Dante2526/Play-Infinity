@@ -1,3 +1,11 @@
+## 02/12/2026 — Abertura Rápida no MSE (`PROLOGUE 1.5 MB` com Corte Antecipado) & Graça de Metadados no Watchdog (`mp4-mse-engine.js?v=6`, `VideoPlayerModal.tsx`, `mixdrop.ts`, `streamtapeRoutes.ts`)
+- **Causa raiz comprovada em `Os Altruístas S1:E8` (`67738w8jhd1n4p`, `610 MB`, `moov = 987.6 KB`):**
+  - Tanto **MixDrop** (`200 OK` / `206 video/mp4`) quanto **StreamTape** (`6om370GM0YI9X8B`, `200 OK`) estavam 100% vivos e já haviam carregado `loadedmetadata` antes dos `10.5s`, mas foram mortos pelo watchdog aos `12.0s` enquanto terminavam de baixar o 1º GOP (~13–15s totais, porque o `PROLOGUE` de `256 KB` forçava um 2º request HTTP pagando `+1.55s` extras de TTFB no `mxcontent.net`).
+- **Correções aplicadas:**
+  1. **`public/mp4-mse-engine.js` (`?v=6`):** `loadHeader()` elevado para `PROLOGUE = 1.5 MB` com `stopCheck` streaming — baixa `ftyp + moov` (até 1.5 MB) em **1 único request HTTP**, cancelando o stream assim que `moovEnd` chega (ou imediatamente no 1º chunk se detectar `mdat` sem faststart), eliminando o 2º round-trip de TTFB (`~2–3s` mais rápido). Cache-bust `?v=6` atualizado em `mixdrop.ts` e `streamtapeRoutes.ts`.
+  2. **`src/components/VideoPlayerModal.tsx`:** quando o watchdog de `12s` dispara mas `metadataStartedRef.current === true` (vídeo vivo com metadados carregados aguardando apenas o 1º quadro), concede 1 única extensão de `+6s` antes de trocar de servidor (mantendo fallback rápido em `10.5s`/`12s` para servidores sem metadados).
+- **Verificação:** `node --check public/mp4-mse-engine.js` (**exit 0**), `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e **78/78 testes aprovados** (`mp4-mse-faststart`, `mse-fallback-pip-bugfixes`, `mixdrop`, `mixdrop-routing`, `streamtape`, `playback-startup`).
+
 ## 02/12/2026 — Filtro Anti-Placeholder (`hide`) no StreamTape/Lookup & Circuit-Breaker do `playerflix.ink` (`encontreiLookup.ts`, `streamtapeRoutes.ts`, `videoScrapers.ts`)
 - **Causas raízes encontradas nos logs da VPS Oracle (`2c8ceb3`):**
   1. `41x [StreamTape Resolver] {"fileId":"hide","stage":"embed","code":"upstream_http","status":404}` — `/api/encontrei/lookup` ainda devolvia `servers?.streamtape` sem filtrar por `cleanCatalogFileId()`.

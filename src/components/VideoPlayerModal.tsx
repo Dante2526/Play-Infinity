@@ -2022,8 +2022,21 @@ export function VideoPlayerModal({
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey]);
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current
       ? startupClockRef.current.remaining(`${activeIframeUrl}:${transitionEpochRef.current}`,limit):providerTimeout;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       if (!(plan?healthPlaybackStartedRef.current:playbackConfirmedRef.current) && !error) {
+        // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
+        // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
+        if (metadataStartedRef.current) {
+          console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
+          graceTimer = setTimeout(() => {
+            if (!(plan?healthPlaybackStartedRef.current:playbackConfirmedRef.current) && !error) {
+              console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
+              handleSilentFallback();
+            }
+          }, 6000);
+          return;
+        }
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${timeoutDuration / 1000}s sem iniciar. Tentando fallback automático.`);
         handleSilentFallback();
       }
@@ -2036,6 +2049,7 @@ export function VideoPlayerModal({
     }, 10500) : undefined;
     return () => {
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
       if (fastMetaTimer) clearTimeout(fastMetaTimer);
     };
   }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia, handleSilentFallback]);
