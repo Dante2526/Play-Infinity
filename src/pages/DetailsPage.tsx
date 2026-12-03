@@ -312,7 +312,7 @@ import {
   getSeasonWatchedCount,
   getInitialUnwatchedSeason
 } from "../services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -954,6 +954,13 @@ export function DetailsPage({
     const epUrl = isSeries
       ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`
       : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
+    const savedResume = isSeries
+      ? getSavedEpisodeResume(
+          { id: item.id, tmdbId: effectiveTmdbId, imdbId: item.imdbId },
+          selectedSeason,
+          epNum
+        )
+      : null;
     onPlay?.(
       item.title,
       epUrl,
@@ -964,13 +971,13 @@ export function DetailsPage({
       epNum,
       item.quality,
       checkIsCam(item.title, item.quality),
-      undefined,
+      savedResume?.currentTime,
       false,
       item.imageUrl || displayPoster,
       item.backdropUrl || displayBackdrop,
       item.posterUrl || displayPoster,
       isAnimeItem,
-      item.serverKey
+      savedResume?.serverKey || item.serverKey
     );
   }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem]);
 

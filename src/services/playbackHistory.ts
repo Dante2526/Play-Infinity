@@ -764,3 +764,60 @@ export function removePlaybackItem(id: string | number, type?: 'movie' | 'series
   }
 }
 
+/**
+ * Procura no histórico ("Continue Assistindo") se o episódio exato clicado na grade
+ * já tem tempo salvo em andamento (> 5s e não finalizado) para retomar de onde parou.
+ */
+export function findSavedEpisodeResume(
+  history: PlaybackHistoryItem[],
+  identifiers: { id?: string | number; tmdbId?: string | number; imdbId?: string },
+  season: number,
+  episode: number
+): { currentTime: number; serverKey?: string } | null {
+  if (!Array.isArray(history) || history.length === 0) return null;
+  const targetSeason = Number(season);
+  const targetEpisode = Number(episode);
+  if (!Number.isFinite(targetSeason) || !Number.isFinite(targetEpisode)) return null;
+
+  const candidateIds = new Set<string>();
+  if (identifiers.tmdbId !== undefined && identifiers.tmdbId !== null && String(identifiers.tmdbId).trim() !== "") {
+    candidateIds.add(String(identifiers.tmdbId).trim());
+  }
+  if (identifiers.id !== undefined && identifiers.id !== null && String(identifiers.id).trim() !== "") {
+    candidateIds.add(String(identifiers.id).trim());
+  }
+  const cleanImdb = identifiers.imdbId ? String(identifiers.imdbId).trim() : "";
+
+  const match = history.find((h) => {
+    if (!h) return false;
+    const isSeriesEntry = normalizeHistoryMediaType(h.mediaType || h.type) === "series";
+    if (!isSeriesEntry) return false;
+    const idMatches =
+      (h.tmdbId !== undefined && h.tmdbId !== null && candidateIds.has(String(h.tmdbId).trim())) ||
+      (h.id !== undefined && h.id !== null && candidateIds.has(String(h.id).trim())) ||
+      (Boolean(cleanImdb) && h.imdbId === cleanImdb);
+    if (!idMatches) return false;
+    return Number(h.season) === targetSeason && Number(h.episode) === targetEpisode;
+  });
+
+  if (!match) return null;
+  const savedTime = Number(match.currentTime) || 0;
+  const duration = Number(match.duration) || 0;
+  const progress = Number(match.progressPercent) || (duration > 0 ? (savedTime / duration) * 100 : 0);
+  if (savedTime <= 5) return null;
+  if (duration > 0 && progress >= 95) return null;
+
+  return {
+    currentTime: Math.floor(savedTime),
+    serverKey: match.serverKey,
+  };
+}
+
+export function getSavedEpisodeResume(
+  identifiers: { id?: string | number; tmdbId?: string | number; imdbId?: string },
+  season: number,
+  episode: number
+): { currentTime: number; serverKey?: string } | null {
+  return findSavedEpisodeResume(getPlaybackHistory(), identifiers, season, episode);
+}
+

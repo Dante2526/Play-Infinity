@@ -1,3 +1,10 @@
+## 02/12/2026 — Retomar de Onde Parou ao Clicar no Episódio pela Grade (`DetailsPage.tsx`, `playbackHistory.ts`)
+- **Comportamento:** ao clicar em um episódio diretamente na grade de episódios da tela de detalhes da série, se esse mesmo episódio (mesma temporada e número) estiver no "Continue Assistindo" com progresso salvo (`> 5s` e `< 95%`), o player abre exatamente de onde o usuário parou (preservando também o `serverKey` salvo) em vez de reiniciar do zero.
+- **Alterações aplicadas:**
+  1. **`src/services/playbackHistory.ts`:** exportados `findSavedEpisodeResume()` e `getSavedEpisodeResume()`.
+  2. **`src/pages/DetailsPage.tsx`:** `handleEpisodePlay()` consulta `getSavedEpisodeResume()` e repassa `initialTime` + `serverKey` para `onPlay`.
+- **Verificação:** `node --test tests/episode-grid-resume.test.cjs` (**3/3 aprovados**) e `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 02/12/2026 — Remoção do Reload Destrutivo Pós-Pausa (> 3 min) & Correção de `?t=` Duplicado (`VideoPlayerModal.tsx`)
 - **Causa raiz comprovada no console ao retomar MixDrop após pausa > 3 min:**
   1. `VideoPlayerModal.tsx` disparava `[VideoPlayerModal] Pausa longa detectada (> 3 min). Forçando reload proativo...` mesmo com o player vivo e já retomando reprodução (`paused: false`), destruindo o iframe do MixDrop e disparando cascata de fallback em todos os servidores.
