@@ -114,6 +114,63 @@ export async function checkVipMovie(
   }
 }
 
+/**
+ * Valida se o HTML retornado pelo WatchPlayer (`v2.watchplay.shop`) realmente aponta
+ * para um stream reproduzível (ex.: `.m3u8` respondendo HTTP 200 com `#EXTM3U`).
+ * Evita falso positivo em temporadas/episódios fantasmas onde o WatchPlayer devolve
+ * a casca HTML HTTP 200 (2.6 KB) mas o `playlist.m3u8` na CDN retorna HTTP 404.
+ */
+export async function verifyWatchPlayerHtmlHasLiveStream(
+  html: string,
+  timeoutMs = 2200
+): Promise<boolean> {
+  if (!html || html.length < 300) return false;
+  const lower = html.toLowerCase();
+  if (
+    lower.includes("404") ||
+    lower.includes("login-card") ||
+    lower.includes("login-page") ||
+    lower.includes("não encontrado") ||
+    lower.includes("série não encontrada") ||
+    lower.includes("filme não encontrado")
+  ) {
+    return false;
+  }
+
+  const match = html.match(/url\s*:\s*["'](https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
+  if (!match || !match[1]) return false;
+  const streamUrl = match[1].replace(/\\\//g, "/").trim();
+  if (!/^https?:\/\//i.test(streamUrl)) return false;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const isHls = /\.m3u8(\?|$)/i.test(streamUrl);
+    const res = await fetch(streamUrl, {
+      method: "GET",
+      headers: {
+        "Referer": "https://v2.watchplay.shop/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        ...(isHls ? {} : { Range: "bytes=0-100" }),
+      },
+      signal: controller.signal,
+    });
+    if (isHls) {
+      if (res.status !== 200) return false;
+      const body = await res.text();
+      return body.includes("#EXTM3U");
+    }
+    if (res.status !== 200 && res.status !== 206) return false;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("text/html")) return false;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function checkWatchPlayerMovie(
   tmdb: string | number
 ): Promise<boolean> {
@@ -125,9 +182,9 @@ export async function checkWatchPlayerMovie(
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`https://v1.watchplay.shop/movie/${tmdb}`, {
+    const res = await fetch(`https://v2.watchplay.shop/movie/${tmdb}`, {
       headers: {
-        "Referer": "https://v1.watchplay.shop/",
+        "Referer": "https://v2.watchplay.shop/",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
       },
       signal: controller.signal,
@@ -136,16 +193,7 @@ export async function checkWatchPlayerMovie(
     clearTimeout(timeout);
     if (res.status === 200) {
       const text = await res.text();
-      const lower = text.toLowerCase();
-      const isBad = (
-        lower.includes("404") ||
-        lower.includes("login-card") ||
-        lower.includes("login-page") ||
-        lower.includes("não encontrado") ||
-        lower.includes("filme não encontrado") ||
-        text.length < 300
-      );
-      const ok = !isBad;
+      const ok = await verifyWatchPlayerHtmlHasLiveStream(text, 2200);
       watchPlayerMovieCache.set(key, { ok, timestamp: Date.now() });
       return ok;
     }
@@ -359,7 +407,19 @@ export async function checkVizerSeason(
     `do=episodesList&id=${serieId}&season=${numericSeason}&audio=Dublado`,
     3000
   );
-  const ok = !!(data && Array.isArray(data.episodes) && data.episodes.length > 0);
+  // VALIDAÇÃO CRÍTICA: garantir que os episódios retornados pertencem à temporada solicitada
+  // O vizer/encontrei pode ignorar o parâmetro 'season' e retornar T1 sempre
+  let ok = false;
+  if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+    // Verifica se pelo menos um episódio pertence à temporada correta
+    ok = data.episodes.some((e: any) => {
+      const epSeason = parseInt(e.season, 10) || parseInt(e.season_number, 10) || 1;
+      return epSeason === numericSeason;
+    });
+    if (!ok) {
+      console.warn(`[checkVizerSeason] TMDB ${numericTmdb} S${numericSeason}: episódios retornados mas nenhum pertence à temporada ${numericSeason} (provavelmente T1).`);
+    }
+  }
   vizerSeasonCache.set(key, { ok, timestamp: Date.now() });
   return ok;
 }
@@ -951,7 +1011,27 @@ async function encontreiEpisodeId(
     if (!eps.length) return null;
 
     // Mesma lógica do resolveVizerEpisode: match por e.number, fallback posicional
-    const target = eps.find((e: any) => parseInt(e.number, 10) === episode) || (strict ? undefined : eps[episode - 1]);
+    // VALIDAÇÃO CRÍTICA: garantir que o episódio pertence à temporada solicitada
+    // O encontrei.me pode ignorar o parâmetro 'season' e retornar T1 sempre
+    const target = eps.find((e: any) => {
+      const epNum = parseInt(e.number, 10);
+      const epSeason = parseInt(e.season, 10) || parseInt(e.season_number, 10) || 1;
+      return epNum === episode && epSeason === season;
+    }) || (strict ? undefined : eps[episode - 1]);
+    
+    // Fallback adicional: se não achou com validação de temporada, tenta sem (compatibilidade)
+    // mas loga warning
+    if (!target) {
+      const fallbackTarget = eps.find((e: any) => parseInt(e.number, 10) === episode) || (strict ? undefined : eps[episode - 1]);
+      if (fallbackTarget) {
+        const fallbackSeason = parseInt(fallbackTarget.season, 10) || parseInt(fallbackTarget.season_number, 10) || 1;
+        if (fallbackSeason !== season) {
+          console.warn(`[encontrei-live] Episódio ${episode} encontrado mas pertence à temporada ${fallbackSeason}, não ${season}. Ignorando.`);
+          return null;
+        }
+      }
+      return null;
+    }
     if (!target) return null;
 
     // Extrai o episode_id de target.url com /-(\d+)\/?$/
@@ -1852,14 +1932,14 @@ router.get("/api/series-seasons-available", async (req, res) => {
           const vipOk = await checkVipSeason(tmdbId, season);
           if (vipOk) return true;
         } catch {}
-        // 2. Sonda WatchPlayer (Oficial homologado)
+        // 2. Sonda WatchPlayer (Oficial homologado — valida o .m3u8 real para evitar falso positivo em casca HTML 200)
         try {
-          const wpUrl = `https://v1.watchplay.shop/tvshow/${tmdbId}/${season}/1`;
+          const wpUrl = `https://v2.watchplay.shop/tvshow/${tmdbId}/${season}/1`;
           const controller = new AbortController();
           const t = setTimeout(() => controller.abort(), 2500);
           const wpRes = await fetch(wpUrl, {
             headers: {
-              "Referer": "https://v1.watchplay.shop/",
+              "Referer": "https://v2.watchplay.shop/",
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             },
             signal: controller.signal,
@@ -1867,16 +1947,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
           clearTimeout(t);
           if (wpRes.status === 200) {
             const text = await wpRes.text();
-            const lower = text.toLowerCase();
-            const isBad = (
-              lower.includes("404") ||
-              lower.includes("login-card") ||
-              lower.includes("login-page") ||
-              lower.includes("não encontrado") ||
-              lower.includes("série não encontrada") ||
-              text.length < 300
-            );
-            if (!isBad) return true;
+            if (await verifyWatchPlayerHtmlHasLiveStream(text, 2200)) return true;
           }
         } catch {}
         // 3. Sonda Vizer Live (MixDrop Dublado)

@@ -1,3 +1,11 @@
+## 03/12/2026 — Eliminação de Temporadas Fantasmas por Falso Positivo do WatchPlayer (`encontreiLookup.ts`, `videoScrapers.ts`)
+- **Causa raiz comprovada em *Sweetpea* (`tmdbId: 218347`, T2):**
+  - `/api/series-seasons-available` retornava `seasons: [1, 2]` (`catalogSeasons: [1]`, `probedSeasons: [2]`) porque o WatchPlayer (`v2.watchplay.shop/tvshow/218347/2/1`) devolve a casca HTML `200 OK` (2.6 KB) para qualquer temporada do TMDB, mesmo quando o `playlist.m3u8` embutido retorna `404 Not Found`.
+- **Correções aplicadas:**
+  1. **`server/routes/encontreiLookup.ts`:** criado `verifyWatchPlayerHtmlHasLiveStream(html, timeoutMs)` que extrai a `url:"...m3u8..."` do HTML e valida se o manifesto responde `200 OK` com `#EXTM3U` (ou stream real de vídeo). Aplicado em `checkWatchPlayerMovie()` e no probe de `/api/series-seasons-available` (já apontando direto para `v2.watchplay.shop`).
+  2. **`server/routes/videoScrapers.ts`:** aplicado `verifyWatchPlayerHtmlHasLiveStream()` também no probe de episódios (`/api/available-episodes`) já apontando para `v2.watchplay.shop`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 02/12/2026 — Retomar de Onde Parou ao Clicar no Episódio pela Grade (`DetailsPage.tsx`, `playbackHistory.ts`)
 - **Comportamento:** ao clicar em um episódio diretamente na grade de episódios da tela de detalhes da série, se esse mesmo episódio (mesma temporada e número) estiver no "Continue Assistindo" com progresso salvo (`> 5s` e `< 95%`), o player abre exatamente de onde o usuário parou (preservando também o `serverKey` salvo) em vez de reiniciar do zero.
 - **Alterações aplicadas:**

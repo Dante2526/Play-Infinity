@@ -13,7 +13,7 @@ import { animeDirectStreamCache, vixsrcStreamCache, liveChunkCache, liveVariantR
 import { Readable } from "stream";
 import { getFirestore, doc, setDoc } from "firebase/firestore";
 import { checkVidsrcSeason } from "./vidsrcRoutes";
-import { checkVipSeason, checkVizerSeason, getEncontreiSeasonEpisodes } from "./encontreiLookup";
+import { checkVipSeason, checkVizerSeason, getEncontreiSeasonEpisodes, verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 import { loadNixplayCatalog, resolveNixplaySeriesId } from "../services/nixplayCatalog";
 import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 
@@ -2715,6 +2715,21 @@ const router = Router();
         console.warn("[check-season] Aviso ao checar catálogos locais:", err);
       }
 
+      // Se o catálogo não tem NENHUM episódio para esta temporada, retorna vazio imediatamente
+      // (evita false positives de live checks que ignoram o parâmetro 'season')
+      if (catalogEpisodeNumbers.size === 0) {
+        seasonAvailabilityCache.set(cacheKey, { episodes: [], timestamp: Date.now() });
+        return res.json({
+          success: true,
+          id: tmdbId,
+          season,
+          availableEpisodes: [],
+          totalAvailable: 0,
+          cached: false,
+          verifiedFromCatalog: true,
+        });
+      }
+
       // Se temos todos os episódios solicitados já no catálogo local, podemos retornar direto
       if (catalogEpisodeNumbers.size >= count) {
         const sortedEps = Array.from(catalogEpisodeNumbers).sort((a, b) => a - b);
@@ -2795,9 +2810,9 @@ const router = Router();
           return false;
         };
 
-        const url = `https://v1.watchplay.shop/${prefix}/${encodeURIComponent(tmdbId)}/${season}/${episode}`;
+        const url = `https://v2.watchplay.shop/${prefix}/${encodeURIComponent(tmdbId)}/${season}/${episode}`;
         const commonHeaders = {
-          "Referer": "https://v1.watchplay.shop/",
+          "Referer": "https://v2.watchplay.shop/",
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         };
 
@@ -2833,7 +2848,8 @@ const router = Router();
 
           const html = await upstream.text();
           clearTimeout(timeoutId);
-          const wpAvailable = !isCheckUnavailable(html, upstream.url || url, upstream.status);
+          const wpHtmlOk = !isCheckUnavailable(html, upstream.url || url, upstream.status);
+          const wpAvailable = wpHtmlOk && (await verifyWatchPlayerHtmlHasLiveStream(html, 2200));
           if (wpAvailable) return true;
           return await fallbackCheck();
         } catch {
