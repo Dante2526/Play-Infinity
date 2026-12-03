@@ -672,10 +672,11 @@ export function DetailsPage({
       .map(s => s.season_number);
 
     if (catalogSeasons && catalogSeasons.length > 0) {
-      const combined = Array.from(new Set([...catalogSeasons, ...tmdbList])).sort((a, b) => a - b);
-      return combined.length > 0 ? combined : [1];
+      // Mostra APENAS temporadas verificadas no catálogo (não combina com TMDB)
+      return catalogSeasons.length > 0 ? catalogSeasons : [1];
     }
 
+    // Fallback: se catálogo não respondeu ainda, usa TMDB
     return tmdbList.length > 0 ? tmdbList : [1];
   }, [catalogSeasons, tmdbDetails]);
 

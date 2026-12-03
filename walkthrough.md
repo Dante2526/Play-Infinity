@@ -1,3 +1,11 @@
+## 03/12/2026 — 4 Correções de Reprodução (Auditoria VPS Oracle: WatchPlayer 404 Rápido, Tempestade MyEmbed, Temporadas Frontend & Live `/error.txt`)
+- **Problemas comprovados nos logs de produção (`/root/.pm2/logs/play-infinity-app-*.log`):**
+  1. **WatchPlayer travando `10s` em `.m3u8` `404`:** `/api/watchplayer-stream` (`videoScrapers.ts`) e `/api/playback-health` (`playbackHealth.ts`) agora validam o `.m3u8` embutido em `createMyPlayer` via `verifyWatchPlayerHtmlHasLiveStream()` (já em `v2.watchplay.shop`), emitindo `WATCHPLAY_UNAVAILABLE` / `unavailable` em ~300ms em vez de 10s.
+  2. **Tempestade `65x` em `/api/myembed-stream` + `Ajax.php` furando circuit-breaker:** `skipPlayerflix` agora protege também `https://playerflix.ink/inc/Ajax.php` (timeout reduzido `15s → 5s`) em `videoScrapers.ts`; `checkVipSeason()` e `checkVipMovie()` em `encontreiLookup.ts` ganharam deduplicação *in-flight* (`vipSeasonInFlight` / `vipMovieInFlight`) e TTL negativo de `5 min`.
+  3. **Temporadas fantasmas no Frontend:** consolidado o filtro estrito `catalogSeasons` (sem unir com `tmdbList`) em `src/pages/DetailsPage.tsx` e `src/components/VideoPlayerModal.tsx`.
+  4. **Canais Live redirecionando para `/error.txt`:** `/api/live-stream-proxy` (`videoScrapers.ts`) rejeita imediatamente com `502` e dispara `forceTokenRefresh()` sem aguardar timeout.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e testes unitários (`playback-health`, `watchplayer-live-probe`, `playback-startup`) **100% aprovados**.
+
 ## 03/12/2026 — Eliminação de Temporadas Fantasmas por Falso Positivo do WatchPlayer (`encontreiLookup.ts`, `videoScrapers.ts`)
 - **Causa raiz comprovada em *Sweetpea* (`tmdbId: 218347`, T2):**
   - `/api/series-seasons-available` retornava `seasons: [1, 2]` (`catalogSeasons: [1]`, `probedSeasons: [2]`) porque o WatchPlayer (`v2.watchplay.shop/tvshow/218347/2/1`) devolve a casca HTML `200 OK` (2.6 KB) para qualquer temporada do TMDB, mesmo quando o `playlist.m3u8` embutido retorna `404 Not Found`.

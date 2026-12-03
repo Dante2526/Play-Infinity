@@ -47,11 +47,14 @@ import { getSaimoStore } from "../services/saimoSqliteStore";
 
 const router = Router();
 
-// Cache de temporadas verificadas no VIP Player (TTL 30 min)
+// Cache de temporadas verificadas no VIP Player (TTL 30 min positivo / 5 min negativo) + deduplicação in-flight
 const vipSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vipSeasonInFlight = new Map<string, Promise<boolean>>();
 const vipMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vipMovieInFlight = new Map<string, Promise<boolean>>();
 const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
 const VIP_SEASON_TTL = 30 * 60 * 1000;
+const VIP_NEGATIVE_TTL = 5 * 60 * 1000;
 
 export async function checkVipSeason(
   tmdb: string | number,
@@ -59,29 +62,39 @@ export async function checkVipSeason(
 ): Promise<boolean> {
   const key = `${tmdb}:${season}`;
   const cached = vipSeasonCache.get(key);
-  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : 15000)) {
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
     return cached.ok;
   }
-  try {
-    const port = process.env.PORT || 3000;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, {
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-    if (!res.ok) {
+  const existing = vipSeasonInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<boolean> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
+        return false;
+      }
+      const html = await res.text();
+      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+      vipSeasonCache.set(key, { ok, timestamp: Date.now() });
+      return ok;
+    } catch {
       vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
       return false;
+    } finally {
+      vipSeasonInFlight.delete(key);
     }
-    const html = await res.text();
-    const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-    vipSeasonCache.set(key, { ok, timestamp: Date.now() });
-    return ok;
-  } catch {
-    vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
-    return false;
-  }
+  })();
+
+  vipSeasonInFlight.set(key, job);
+  return job;
 }
 
 export async function checkVipMovie(
@@ -89,29 +102,39 @@ export async function checkVipMovie(
 ): Promise<boolean> {
   const key = String(tmdb);
   const cached = vipMovieCache.get(key);
-  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : 15000)) {
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
     return cached.ok;
   }
-  try {
-    const port = process.env.PORT || 3000;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=movie`, {
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-    if (!res.ok) {
+  const existing = vipMovieInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<boolean> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=movie`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
+        return false;
+      }
+      const html = await res.text();
+      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+      vipMovieCache.set(key, { ok, timestamp: Date.now() });
+      return ok;
+    } catch {
       vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
       return false;
+    } finally {
+      vipMovieInFlight.delete(key);
     }
-    const html = await res.text();
-    const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-    vipMovieCache.set(key, { ok, timestamp: Date.now() });
-    return ok;
-  } catch {
-    vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
-    return false;
-  }
+  })();
+
+  vipMovieInFlight.set(key, job);
+  return job;
 }
 
 /**

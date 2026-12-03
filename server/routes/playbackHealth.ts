@@ -1,5 +1,5 @@
 import { getByseTickets } from '../services/byse/tickets';
-import { getPlaybackCataloguePresence, getByseSources } from './encontreiLookup';
+import { getPlaybackCataloguePresence, getByseSources, verifyWatchPlayerHtmlHasLiveStream } from './encontreiLookup';
 import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
@@ -153,7 +153,7 @@ router.get('/api/playback-health' , async (req, res) => {
       if (parsed.protocol !== 'https:' || parsed.hostname !== 'nixplay.lat' || !/^\/(movie|series)\//.test(parsed.pathname)) throw new Error('Unexpected Nixplay source');
       return probeHealthMedia(origin + '/api/nixplay-proxy?' + new URLSearchParams({ url: mediaUrl }), signal);
     }
-    const watchUrl = type === 'tv' ? `https://v1.watchplay.shop/tvshow/${id}/${episode > 50 ? 1 : season}/${episode}` : `https://v1.watchplay.shop/movie/${id}`;
+    const watchUrl = type === 'tv' ? `https://v2.watchplay.shop/tvshow/${id}/${episode > 50 ? 1 : season}/${episode}` : `https://v2.watchplay.shop/movie/${id}`;
     const url = key === 'srv_vip'
       ? origin + '/api/myembed-stream?' + params + (nixId ? '&series_id=' + nixId : '')
       : origin + '/api/watchplayer-stream?' + new URLSearchParams({ url: watchUrl });
@@ -163,7 +163,13 @@ router.get('/api/playback-health' , async (req, res) => {
     if (!response.ok) return { state: 'unknown', reason: 'upstream_' + response.status };
     if (/type:\s*["'](?:WATCHPLAY_UNAVAILABLE|VIP_UNAVAILABLE)["']/.test(html)) return { state: 'unavailable', reason: 'resolver_unavailable' };
     const source = html.match(/var hlsUrl\s*=\s*["']([^"']+)["']/)?.[1];
-    if (!source) return { state: 'unknown', reason: 'requires_player' };
+    if (!source) {
+      if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
+        const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
+        return liveOk ? { state: 'available', reason: 'hls_verified' } : { state: 'unavailable', reason: 'not_found' };
+      }
+      return { state: 'unknown', reason: 'requires_player' };
+    }
     return probeHealthMedia(localMedia(source, ['/api/anime/hls-proxy', '/api/live-stream-proxy', '/api/vidsrc-proxy', '/api/byse-stream']), signal);
   })]));
   res.setHeader('Cache-Control', 'no-store');

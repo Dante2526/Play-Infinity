@@ -1424,6 +1424,33 @@ const router = Router();
         `);
       }
 
+      // 0.05 Fail-fast: se o WatchPlayer embutiu createMyPlayer({ url: "...m3u8" }) mas o manifesto
+      // retorna 404 na CDN (ex.: temporada recém-lançada no TMDB ainda sem arquivo no WatchPlayer),
+      // emite WATCHPLAY_UNAVAILABLE em ~300ms em vez de travar 10s tentando 5x o 404 no ArtPlayer.
+      if (/createMyPlayer\s*\(/i.test(html) && /url\s*:\s*["']https?:\\?\/\\?\//i.test(html)) {
+        const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
+        if (!liveOk) {
+          console.warn(`[WatchPlayer Proxy] Stream embutido retornou 404/inválido para ${targetUrl}. Emitindo WATCHPLAY_UNAVAILABLE rápido.`);
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          return res.status(200).send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <body style="margin:0;padding:0;background:#000;overflow:hidden;">
+            <script>
+              try {
+                window.parent.postMessage({
+                  type: "WATCHPLAY_UNAVAILABLE",
+                  reason: "m3u8_not_found"
+                }, "*");
+              } catch(e) {}
+            </script>
+          </body>
+          </html>
+        `);
+        }
+      }
+
       // 0.1 Remoção do devtools detector e scripts que redirecionam para tela preta/404
       html = html.replace(/<script[^>]*devtools[^>]*><\/script>/gi, "");
       html = html.replace(/<script[^>]*analytics\.js[^>]*><\/script>/gi, "");
@@ -3098,6 +3125,11 @@ const router = Router();
             return res.status(403).send("Redirecionamento para domínio não autorizado.");
           }
 
+          if (nextUrl.pathname.toLowerCase().endsWith("/error.txt")) {
+            forceTokenRefresh().catch(() => {});
+            return res.status(502).send("Canal temporariamente indisponível (error.txt)");
+          }
+
           currentUrl = nextUrl.toString();
           redirects++;
         } else {
@@ -3107,6 +3139,11 @@ const router = Router();
 
       if (redirects >= MAX_REDIRECTS || !upstreamRes) {
         return res.status(502).send("Muitos redirecionamentos ou falha de proxy");
+      }
+
+      if (currentUrl.toLowerCase().includes("/error.txt")) {
+        forceTokenRefresh().catch(() => {});
+        return res.status(502).send("Canal temporariamente indisponível (error.txt)");
       }
 
       if (!upstreamRes.ok) {
@@ -3432,10 +3469,27 @@ const router = Router();
       }
 
       // 1. TENTATIVA DIRETA DE EXTRAÇÃO (Sem telas de 'Carregando', sem popups e sem anúncios)
+      // Respeita o circuit-breaker de playerflix.ink ANTES de bater em Ajax.php (evita 15s de timeout por chamada)
+      const gEarly = globalThis as any;
+      let skipPlayerflixAjax = typeof gEarly.__playerflixBlockedUntil === "number" && Date.now() < gEarly.__playerflixBlockedUntil;
+      if (!skipPlayerflixAjax) {
+        try {
+          const fs = await import("fs");
+          const path = await import("path");
+          const blocksPath = path.resolve("data/server-blocks.json");
+          if (fs.existsSync(blocksPath)) {
+            const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
+            if (Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"))) {
+              skipPlayerflixAjax = true;
+              gEarly.__playerflixBlockedUntil = Date.now() + 30 * 60 * 1000;
+            }
+          }
+        } catch {}
+      }
       let ajaxHadValidSources = false;
-      try {
+      if (!skipPlayerflixAjax) try {
         const ajaxUrl = `https://playerflix.ink/inc/Ajax.php?type=${type}&id=${resolvedId}&season=${season}&episode=${episode}`;
-        const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(15000),
+        const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(5000),
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": "https://playerflix.ink/",

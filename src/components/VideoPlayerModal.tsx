@@ -1272,8 +1272,10 @@ export function VideoPlayerModal({
     ];
 
     if (catalogSeasons && catalogSeasons.length > 0) {
-      // Une as temporadas verificadas com o catálogo TMDB e as solicitadas para nunca sumir temporadas reais
-      const combined = Array.from(new Set([...catalogSeasons, ...tmdbList, ...requestedSeasons])).sort((a, b) => a - b);
+      // Mostra APENAS temporadas verificadas no catálogo (não combina com TMDB)
+      // Mas mantém as solicitadas pelo usuário (initialSeason/season) caso o catálogo ainda não tenha carregado
+      const verifiedOnly = catalogSeasons.length > 0 ? catalogSeasons : [1];
+      const combined = Array.from(new Set([...verifiedOnly, ...requestedSeasons])).sort((a, b) => a - b);
       return combined.length > 0 ? combined : [1];
     }
 
