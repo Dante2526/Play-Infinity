@@ -456,6 +456,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       
       const TRUSTED_ORIGINS = new Set([
         "https://v1.watchplay.shop",
+        "https://v2.watchplay.shop",
         "https://watchplay.shop",
         "https://playerflix.ink",
         "https://myembed.biz",

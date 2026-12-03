@@ -380,8 +380,8 @@ const speedtestLimiter = rateLimit({
 
     try {
       const pageUrl = isMovie
-        ? `https://v1.watchplay.shop/movie/${tmdbId}`
-        : `https://v1.watchplay.shop/tvshow/${tmdbId}/${season}/${episode}`;
+        ? `https://v2.watchplay.shop/movie/${tmdbId}`
+        : `https://v2.watchplay.shop/tvshow/${tmdbId}/${season}/${episode}`;
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4500);
@@ -390,7 +390,7 @@ const speedtestLimiter = rateLimit({
         signal: controller.signal,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-          "Referer": "https://v1.watchplay.shop/"
+          "Referer": "https://v2.watchplay.shop/"
         }
       });
       clearTimeout(timeout);
@@ -439,7 +439,7 @@ const speedtestLimiter = rateLimit({
 
       let optionId: string | null = null;
       if (contentId) {
-        const optRes = await fetch("https://v1.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
+        const optRes = await fetch("https://v2.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
           method: "POST",
           headers: {
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -484,7 +484,7 @@ const speedtestLimiter = rateLimit({
         return null;
       }
 
-      const playerRes = await fetch("https://v1.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
+      const playerRes = await fetch("https://v2.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",

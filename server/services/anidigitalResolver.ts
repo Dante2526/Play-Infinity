@@ -306,28 +306,40 @@ async function resolveViaSlugProbe(
   const s = Math.max(1, opts.season || 1);
   if (opts.type === "movie") {
     tryPaths.push(`${ANIDIGITAL_BASE}/filme/${slug}`);
-  } else {
-    if (s >= 2) {
-      // No AnimesDigital, temporadas 2+ usam slugs dedicados (-2-dublado, -2a-temporada-dublado)
-      const seasonSlugs = [`${slug}-${s}`, `${slug}-${s}a-temporada`];
-      for (const sSlug of seasonSlugs) {
-        tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${sSlug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
-        if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
-      }
+  } else if (s >= 2) {
+    // Temporadas 2+: sonda apenas slugs dedicados da temporada (nunca o slug base da T1,
+    // para evitar retornar T1:E1 quando o usuário pediu T2:E1).
+    const seasonSlugs = [`${slug}-${s}`, `${slug}-${s}a-temporada`];
+    for (const sSlug of seasonSlugs) {
+      tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${sSlug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
+      if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
     }
+  } else {
     tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${slug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${slug}`);
     if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${slug}`);
   }
 
-  for (const path of tryPaths) {
-    const res = await fetchWithTimeout(path, {
-      headers: { Referer: ANIDIGITAL_BASE },
-      timeoutMs: 12000,
-      redirect: "follow",
-    });
-    if (!res.ok) continue;
-    const html = await res.text();
-    if (!html) continue;
+  // Sonda os candidatos em paralelo (timeout curto de 4s), mantendo a ordem de prioridade dub → leg
+  const fetched = await Promise.all(
+    tryPaths.map(async (path) => {
+      try {
+        const res = await fetchWithTimeout(path, {
+          headers: { Referer: ANIDIGITAL_BASE },
+          timeoutMs: 4000,
+          redirect: "follow",
+        });
+        if (!res.ok) return null;
+        const html = await res.text();
+        return html ? { path: res.url || path, html } : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  for (const hit of fetched) {
+    if (!hit) continue;
+    const { path, html } = hit;
 
     if (opts.type === "movie") {
       const m3u8 = extractM3u8FromEpisodeHtml(html);
@@ -341,7 +353,7 @@ async function resolveViaSlugProbe(
     if (!html.includes("title_anime") && !html.includes("itens_ep")) continue;
 
     // Episodio alvo na propria pagina (series curtas) ou via paginacao
-    const viaSeries = await resolveViaSeriesPage(res.url || path, opts.episode, html);
+    const viaSeries = await resolveViaSeriesPage(path, opts.episode, html);
     if (viaSeries) return viaSeries;
   }
   return null;
@@ -532,8 +544,9 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       }
 
       // ── (3) Fallback: pagina da serie a partir de um resultado da busca ──
-      // (numeracao absoluta) quando a busca nao devolveu o episodio exato.
-      if (!m3u8 && opts.type === "tv" && results.length) {
+      // Só executa para T1 ou quando a busca realmente trouxe resultados da temporada `s`
+      // (evita abrir a página da T1 e tocar T1:E1 quando o usuário pediu T2:E1).
+      if (!m3u8 && opts.type === "tv" && results.length && (s === 1 || seasonResults.length > 0)) {
         const first = results[0];
         const res = await fetchWithTimeout(first.url, { timeoutMs: 12000 });
         if (res.ok) {

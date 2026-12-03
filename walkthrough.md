@@ -1,3 +1,10 @@
+## 03/12/2026 — Rodada 2 de Bugs de Reprodução (`myembed.biz` Circuit-Breaker, Migração Completa `v2.watchplay.shop` & AnimesDigital T2+ Paralelo)
+- **Correções aplicadas:**
+  1. **`server/routes/videoScrapers.ts`:** adicionado circuit-breaker de `30 min` para `myembed.biz` (detectando página redirecionada/blog `Investidor.blog` ou ausência de player → retorna `VIP_UNAVAILABLE` em `0ms` para acelerar o fallback); atualizados resquícios de `v1.watchplay.shop` para `v2.watchplay.shop`.
+  2. **`src/components/NetflixPlayerSkin.tsx`, `server/routes/adminOps.ts`, `server/routes/catalog.ts`, `server/routes/diagnostics.ts`:** adicionado `https://v2.watchplay.shop` em `TRUSTED_ORIGINS` da skin, migrado healthcheck/diagnostics para `v2.watchplay.shop` e corrigido falso positivo `HEAD 301` + chamada morta `playerflix.ink` em `catalog.ts` usando `verifyWatchPlayerHtmlHasLiveStream()`.
+  3. **`server/services/anidigitalResolver.ts`:** `resolveViaSlugProbe` agora sonda slugs em paralelo (`timeout 4s`) e impede `s >= 2` de cair na página base da T1 com `episode = 1` (também blindado no fallback da linha `543`).
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e testes unitários (`anidigital-resolver`, `watchplayer-live-probe`, `vizer`, `admin-health-providers`) **100% aprovados**.
+
 ## 03/12/2026 — Migração do Domínio Primário do Vizer (`www.vizer.diy` → `www.vizer.center`)
 - **Causa raiz:** `https://www.vizer.diy/` passou a responder `HTTP 301 → https://www.vizer.center/`, derrubando o card **Catálogo Vizer** no Painel Admin como `OFFLINE` (domínio de destino fora de `VIZER_DOMAINS`).
 - **Correções aplicadas:**

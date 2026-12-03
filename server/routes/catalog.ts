@@ -6,6 +6,7 @@ import { seasonAvailabilityCache } from "../utils/caches";
 import { db } from "../../server";
 import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit } from "../utils/helpers";
 import { WatchedItem, mostWatchedMemoryCache, INITIAL_MOST_WATCHED, scheduleAsyncSaveMostWatched } from "../services/mostWatched";
+import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 
 interface StreamItem {
   id: string;
@@ -270,59 +271,19 @@ const router = Router();
         });
       }
 
-      // Função de sondagem de um episódio individual
+      // Função de sondagem de um episódio individual (valida o .m3u8 real do WatchPlayer v2; evita falso positivo em HEAD 301)
       const checkEpisode = async (ep: number): Promise<boolean> => {
         try {
-          // 1. Sondagem WatchPlayer (HEAD request rápido)
-          const wpPromise = (async () => {
-            try {
-              const wpRes = await fetch(`https://v1.watchplay.shop/tvshow/${resolvedId}/${season}/${ep}`, {
-                method: "HEAD",
-                headers: {
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                },
-                signal: AbortSignal.timeout(3500),
-              });
-              return wpRes.status === 200 || wpRes.status === 301 || wpRes.status === 302;
-            } catch {
-              return false;
-            }
-          })();
-
-          // 2. Sondagem VIP Player Ajax
-          const vipPromise = (async () => {
-            try {
-              const ajaxUrl = `https://playerflix.ink/inc/Ajax.php?type=tv&id=${resolvedId}&season=${season}&episode=${ep}`;
-              const ajaxRes = await fetch(ajaxUrl, {
-                headers: {
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                  "Referer": "https://playerflix.ink/",
-                  "X-Requested-With": "XMLHttpRequest",
-                },
-                signal: AbortSignal.timeout(3500),
-              });
-              if (!ajaxRes.ok) return false;
-              const j = await ajaxRes.json();
-              if (j && j.status && Array.isArray(j.data?.options)) {
-                const valid = j.data.options.filter((opt: any) => {
-                  const u = (opt.embed || "").toLowerCase();
-                  return (
-                    !u.includes("superflix") &&
-                    !u.includes("sfapi") &&
-                    !u.includes("byse") &&
-                    !u.includes("streamberry")
-                  );
-                });
-                return valid.length > 0;
-              }
-              return false;
-            } catch {
-              return false;
-            }
-          })();
-
-          const [hasWp, hasVip] = await Promise.all([wpPromise, vipPromise]);
-          return hasWp || hasVip;
+          const wpRes = await fetch(`https://v2.watchplay.shop/tvshow/${resolvedId}/${season}/${ep}`, {
+            headers: {
+              "Referer": "https://v2.watchplay.shop/",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          if (wpRes.status !== 200) return false;
+          const html = await wpRes.text();
+          return await verifyWatchPlayerHtmlHasLiveStream(html, 2200);
         } catch {
           return false;
         }

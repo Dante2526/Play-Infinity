@@ -51,8 +51,8 @@ const router = Router();
         return res.status(204).end();
       }
 
-      const referer = (req.query.referer as string) || (rawUrl.includes("vixsrc") || rawUrl.includes("vix-content") ? "https://vixsrc.to/" : "https://v1.watchplay.shop/");
-      let originHeader = "https://v1.watchplay.shop";
+      const referer = (req.query.referer as string) || (rawUrl.includes("vixsrc") || rawUrl.includes("vix-content") ? "https://vixsrc.to/" : "https://v2.watchplay.shop/");
+      let originHeader = "https://v2.watchplay.shop";
       try {
         if (referer.startsWith("http")) originHeader = new URL(referer).origin;
       } catch {}
@@ -149,8 +149,8 @@ const router = Router();
     const episodeNum = parseInt(String(e || "1"), 10) || 1;
 
     const wpTarget = mediaType === "tv"
-      ? `https://v1.watchplay.shop/tvshow/${tmdbId}/${seasonNum}/${episodeNum}`
-      : `https://v1.watchplay.shop/movie/${tmdbId}`;
+      ? `https://v2.watchplay.shop/tvshow/${tmdbId}/${seasonNum}/${episodeNum}`
+      : `https://v2.watchplay.shop/movie/${tmdbId}`;
 
     try {
       const vixData = await resolveVixsrcStream(tmdbId, mediaType, seasonNum, episodeNum);
@@ -516,8 +516,8 @@ const router = Router();
     }
 
     const wpTarget = isMovie
-      ? `https://v1.watchplay.shop/movie/${tmdbId}`
-      : `https://v1.watchplay.shop/tvshow/${tmdbId}/${s}/${e}`;
+      ? `https://v2.watchplay.shop/movie/${tmdbId}`
+      : `https://v2.watchplay.shop/tvshow/${tmdbId}/${s}/${e}`;
 
     try {
       // 1. Provedor Principal Nativo: Stream HLS .m3u8 em Artplayer Próprio ou Blogger
@@ -4219,17 +4219,39 @@ const router = Router();
       }
 
       if (primaryBlocked) {
+        if (typeof g.__myembedBlockedUntil === "number" && nowMs < g.__myembedBlockedUntil) {
+          return sendVipUnavailablePage("no_valid_sources");
+        }
         const fallbackUrl = (type === "tv" || type === "series")
           ? `https://myembed.biz/serie/${resolvedId}/${season}/${episode}`
           : `https://myembed.biz/filme/${resolvedId}`;
 
-        const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(6000), headers: vipHeaders });
-        const fallbackHtml = await fallbackRes.text();
+        let fallbackHtml = "";
+        let fallbackStatus = 0;
+        try {
+          const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(5000), headers: vipHeaders });
+          fallbackStatus = fallbackRes.status;
+          fallbackHtml = await fallbackRes.text();
+        } catch {
+          fallbackStatus = 504;
+        }
 
-        if (looksBlocked(fallbackHtml, fallbackRes.status)) {
+        const fallbackLower = fallbackHtml.toLowerCase();
+        const isRepurposedBlog =
+          fallbackLower.includes("investidor.blog") ||
+          fallbackLower.includes("blog de investimentos") ||
+          (!fallbackLower.includes("<iframe") && !fallbackLower.includes("player") && !fallbackLower.includes("m3u8"));
+
+        if (looksBlocked(fallbackHtml, fallbackStatus) || isRepurposedBlog) {
+          g.__myembedFailStreak = (g.__myembedFailStreak || 0) + 1;
+          if (g.__myembedFailStreak >= 2) {
+            g.__myembedBlockedUntil = Date.now() + 30 * 60 * 1000;
+            console.warn(`[MyEmbed Stream] myembed.biz indisponível/redirecionado (${g.__myembedFailStreak}x) — pausando 30min para acelerar fallback.`);
+          }
           return sendVipUnavailablePage("no_valid_sources");
         }
 
+        g.__myembedFailStreak = 0;
         playerHtml = fallbackHtml;
       }
 
@@ -4629,7 +4651,7 @@ router.get("/api/watchplay-proxy-iframe", async (req, res) => {
     season = 1;
   }
   
-  res.redirect(`https://v1.watchplay.shop/tvshow/${id}/${season}/${episode}?cb=${Date.now()}`);
+  res.redirect(`https://v2.watchplay.shop/tvshow/${id}/${season}/${episode}?cb=${Date.now()}`);
 });
 
 router.get("/api/vip-proxy-iframe", async (req, res) => {

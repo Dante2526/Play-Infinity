@@ -86,7 +86,7 @@ async function mockFetch(url, options = {}) {
   if (href.startsWith('https://bysebuho.com')) {
     return new Response('<html><body>Forbidden</body></html>', { status: 403, headers: { 'content-type': 'text/html' } });
   }
-  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v1\.watchplay\.shop)/.test(href)) {
+  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop)/.test(href)) {
     return pageResponse(href);
   }
   throw new Error('URL não mockada no teste: ' + href);
