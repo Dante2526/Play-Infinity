@@ -817,6 +817,10 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
       var details = data.details || "";
       switch (data.type) {
         case window.Hls.ErrorTypes.NETWORK_ERROR:
+          if (v.currentTime > 0 && !hls._netRecoveredOnce) {
+            hls._netRecoveredOnce = true;
+            try { hls.startLoad(); break; } catch(e) {}
+          }
           reportFatal("AnimesDigital HLS rede: " + details);
           break;
         case window.Hls.ErrorTypes.MEDIA_ERROR:
@@ -826,6 +830,9 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
           reportFatal("AnimesDigital HLS fatal: " + details);
           break;
       }
+    });
+    hls.on(window.Hls.Events.FRAG_LOADED, function() {
+      if (hls) hls._netRecoveredOnce = false;
     });
   } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
     // Safari/iOS: HLS nativo

@@ -538,6 +538,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           if (!data.fatal) return;
           switch (data.type) {
             case window.Hls.ErrorTypes.NETWORK_ERROR:
+              if (v.currentTime > 0 && !hls._netRecoveredOnce) {
+                hls._netRecoveredOnce = true;
+                try { hls.startLoad(); break; } catch(e) {}
+              }
               reportFatal("HLS rede: " + details);
               break;
             case window.Hls.ErrorTypes.MEDIA_ERROR:
@@ -547,6 +551,9 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               reportFatal("HLS fatal: " + details);
               break;
           }
+        });
+        hls.on(window.Hls.Events.FRAG_LOADED, function() {
+          if (hls) hls._netRecoveredOnce = false;
         });
       }
 

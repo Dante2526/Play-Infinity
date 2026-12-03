@@ -1,3 +1,10 @@
+## 03/12/2026 — Correção de 4 Bugs no Fluxo Play → Pausa → Retomar (`mixdrop.ts`, `saimoRoutes.ts`, `anidigitalResolver.ts`, `mp4-mse-engine.js`)
+- **Correções aplicadas:**
+  1. **`server/routes/mixdrop.ts`:** `TOGGLE_PLAY` agora usa `!v.paused`, chama `sendStatus()` após resolver a promise de `play()` (eliminando flash na skin) e só trava `_playBlocked` em `NotAllowedError` (não mais em erros transitórios pós-pausa); `initAVSyncMixdrop()` reseta `lastFrameCallbackTime` durante pausa para evitar micro-seek falso `+0.005s` ao despausar.
+  2. **`server/routes/saimoRoutes.ts` & `server/services/anidigitalResolver.ts`:** adicionado 1 retry suave via `hls.startLoad()` em `NETWORK_ERROR` pós-pausa (`v.currentTime > 0`), resetado em `FRAG_LOADED`, evitando queda imediata de servidor quando a CDN fecha conexão ociosa.
+  3. **`public/mp4-mse-engine.js`:** listener `play` agora zera `stallSince` e chama `tick()` imediatamente para retomada instantânea se o navegador tiver liberado buffer em standby.
+- **Verificação:** `node --check public/mp4-mse-engine.js` (**exit 0**), `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e testes unitários (`anidigital-resolver`, `mp4-mse-faststart`, `mse-fallback-pip-bugfixes`) **100% aprovados**.
+
 ## 03/12/2026 — Correção Crítica de Temporadas 2+ no Vizer/Encontrei Live (`encontreiLookup.ts`)
 - **Causa raiz comprovada nos logs (`[checkVizerSeason] TMDB 45790 S6`) e na API real de `www.vizer.center`:**
   - O JSON de `do=episodesList` do Vizer/Encontrei **não** inclui `e.season` nem `e.season_number` — a temporada vem embutida na URL (`.../big-little-lies-2x1-dublado-91138/`).

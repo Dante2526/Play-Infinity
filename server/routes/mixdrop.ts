@@ -430,6 +430,7 @@ const router = Router();
 
                   if (v.paused || v.ended || v.seeking || v.readyState < 2) {
                     stallTicks = 0;
+                    lastFrameCallbackTime = Date.now();
                     lastCheckedCurrentTime = v.currentTime || 0;
                     return;
                   }
@@ -865,16 +866,34 @@ const router = Router();
                     break;
                   case "TOGGLE_PLAY":
                     if (_playBlocked) { showPlayOverlay(); return; }
-                    if (art) {
-                      if (art.playing) {
-                        art.pause();
+                    if (v) {
+                      if (!v.paused) {
+                        if (art) art.pause();
+                        else v.pause();
                         sendStatus();
                       } else {
-                        art.play().catch(function() {
-                          _playBlocked = true;
-                          showPlayOverlay();
-                        });
-                        sendStatus();
+                        var playPromise = art ? art.play() : v.play();
+                        if (playPromise && typeof playPromise.then === "function") {
+                          playPromise.then(function() {
+                            sendStatus();
+                          }).catch(function(err) {
+                            if (!err || err.name !== "NotAllowedError") {
+                              sendStatus();
+                              return;
+                            }
+                            v.muted = true;
+                            v.play().then(function() {
+                              window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*");
+                              sendStatus();
+                            }).catch(function() {
+                              _playBlocked = true;
+                              showPlayOverlay();
+                              sendStatus();
+                            });
+                          });
+                        } else {
+                          sendStatus();
+                        }
                       }
                     }
                     break;

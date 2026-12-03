@@ -1148,6 +1148,7 @@
       timers.push(setInterval(tick, 350));
       timers.push(setInterval(evictAndWatchdog, 1000));
       on('seeking', onSeeking);
+      on('play', function () { stallSince = 0; tick(); });
     }
 
     function bufferedAhead() {
