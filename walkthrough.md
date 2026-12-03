@@ -1,3 +1,11 @@
+## 03/12/2026 — Migração do Domínio Primário do Vizer (`www.vizer.diy` → `www.vizer.center`)
+- **Causa raiz:** `https://www.vizer.diy/` passou a responder `HTTP 301 → https://www.vizer.center/`, derrubando o card **Catálogo Vizer** no Painel Admin como `OFFLINE` (domínio de destino fora de `VIZER_DOMAINS`).
+- **Correções aplicadas:**
+  1. **`server/services/vizerDomains.ts`:** `https://www.vizer.center` e `https://vizer.center` adicionados como domínios primários em `VIZER_DOMAINS`.
+  2. **`src/data/streamingAllowlist.ts`:** `vizer.center` e `vizer.diy` adicionados à allowlist.
+  3. **`tests/vizer.test.cjs` & `tests/admin-health-providers.test.cjs`:** atualizados para refletir `www.vizer.center` como primário.
+- **Verificação:** `node --test tests/vizer.test.cjs tests/admin-health-providers.test.cjs tests/blacklist-allowlist-guard.test.cjs` (**100% aprovados**) e `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 03/12/2026 — 4 Correções de Reprodução (Auditoria VPS Oracle: WatchPlayer 404 Rápido, Tempestade MyEmbed, Temporadas Frontend & Live `/error.txt`)
 - **Problemas comprovados nos logs de produção (`/root/.pm2/logs/play-infinity-app-*.log`):**
   1. **WatchPlayer travando `10s` em `.m3u8` `404`:** `/api/watchplayer-stream` (`videoScrapers.ts`) e `/api/playback-health` (`playbackHealth.ts`) agora validam o `.m3u8` embutido em `createMyPlayer` via `verifyWatchPlayerHtmlHasLiveStream()` (já em `v2.watchplay.shop`), emitindo `WATCHPLAY_UNAVAILABLE` / `unavailable` em ~300ms em vez de 10s.
