@@ -1,3 +1,10 @@
+## 03/12/2026 — Correção Crítica de Temporadas 2+ no Vizer/Encontrei Live (`encontreiLookup.ts`)
+- **Causa raiz comprovada nos logs (`[checkVizerSeason] TMDB 45790 S6`) e na API real de `www.vizer.center`:**
+  - O JSON de `do=episodesList` do Vizer/Encontrei **não** inclui `e.season` nem `e.season_number` — a temporada vem embutida na URL (`.../big-little-lies-2x1-dublado-91138/`).
+  - O fallback `|| 1` em `checkVizerSeason` e `encontreiEpisodeId` avaliava sempre para `1`, rejeitando **100% das temporadas 2+** no probe do Vizer e no resolver ao vivo do Encontrei.
+- **Correção aplicada:** criada `parseEpisodesListSeason(e)` em `server/routes/encontreiLookup.ts` que lê `e.season`, `e.season_number` e o padrão `NxM` da URL (`/(?:-|\/)(\d+)x\d+(?:-|\/|$)/i`), retornando `null` quando ausente (sem assumir T1).
+- **Verificação:** `node --test tests/vizer-season-parse.test.cjs tests/vizer.test.cjs tests/watchplayer-live-probe.test.cjs` (**100% aprovados**) e `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 03/12/2026 — Rodada 2 de Bugs de Reprodução (`myembed.biz` Circuit-Breaker, Migração Completa `v2.watchplay.shop` & AnimesDigital T2+ Paralelo)
 - **Correções aplicadas:**
   1. **`server/routes/videoScrapers.ts`:** adicionado circuit-breaker de `30 min` para `myembed.biz` (detectando página redirecionada/blog `Investidor.blog` ou ausência de player → retorna `VIP_UNAVAILABLE` em `0ms` para acelerar o fallback); atualizados resquícios de `v1.watchplay.shop` para `v2.watchplay.shop`.

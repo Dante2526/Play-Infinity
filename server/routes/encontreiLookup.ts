@@ -408,6 +408,23 @@ async function vizerFetchJson(
 const vizerSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
 const VIZER_SEASON_TTL = 30 * 60 * 1000;
 
+/**
+ * Extrai a temporada de um episódio retornado por `do=episodesList` (Vizer/Encontrei).
+ * O JSON oficial do Vizer NÃO envia `e.season`/`e.season_number` — a temporada vem na URL
+ * (`.../big-little-lies-2x1-dublado-91138/`). Nunca assume `1` quando ausente, para não
+ * descartar episódios legítimos de temporadas 2+.
+ */
+export function parseEpisodesListSeason(e: any): number | null {
+  const direct = parseInt(e?.season, 10) || parseInt(e?.season_number, 10);
+  if (Number.isInteger(direct) && direct > 0) return direct;
+  const urlMatch = String(e?.url || "").match(/(?:-|\/)(\d+)x\d+(?:-|\/|$)/i);
+  if (urlMatch) {
+    const fromUrl = parseInt(urlMatch[1], 10);
+    if (Number.isInteger(fromUrl) && fromUrl > 0) return fromUrl;
+  }
+  return null;
+}
+
 export async function checkVizerSeason(
   tmdb: string | number,
   season: string | number
@@ -430,17 +447,16 @@ export async function checkVizerSeason(
     `do=episodesList&id=${serieId}&season=${numericSeason}&audio=Dublado`,
     3000
   );
-  // VALIDAÇÃO CRÍTICA: garantir que os episódios retornados pertencem à temporada solicitada
-  // O vizer/encontrei pode ignorar o parâmetro 'season' e retornar T1 sempre
+  // Valida que os episódios retornados pertencem à temporada solicitada (via campo ou padrão NxM na URL).
+  // Se o item não trouxer temporada em nenhum campo nem na URL, confia no filtro ?season= da API.
   let ok = false;
   if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
-    // Verifica se pelo menos um episódio pertence à temporada correta
     ok = data.episodes.some((e: any) => {
-      const epSeason = parseInt(e.season, 10) || parseInt(e.season_number, 10) || 1;
-      return epSeason === numericSeason;
+      const epSeason = parseEpisodesListSeason(e);
+      return epSeason === null || epSeason === numericSeason;
     });
     if (!ok) {
-      console.warn(`[checkVizerSeason] TMDB ${numericTmdb} S${numericSeason}: episódios retornados mas nenhum pertence à temporada ${numericSeason} (provavelmente T1).`);
+      console.warn(`[checkVizerSeason] TMDB ${numericTmdb} S${numericSeason}: episódios retornados mas nenhum pertence à temporada ${numericSeason}.`);
     }
   }
   vizerSeasonCache.set(key, { ok, timestamp: Date.now() });
@@ -1033,29 +1049,25 @@ async function encontreiEpisodeId(
               : [];
     if (!eps.length) return null;
 
-    // Mesma lógica do resolveVizerEpisode: match por e.number, fallback posicional
-    // VALIDAÇÃO CRÍTICA: garantir que o episódio pertence à temporada solicitada
-    // O encontrei.me pode ignorar o parâmetro 'season' e retornar T1 sempre
-    const target = eps.find((e: any) => {
-      const epNum = parseInt(e.number, 10);
-      const epSeason = parseInt(e.season, 10) || parseInt(e.season_number, 10) || 1;
-      return epNum === episode && epSeason === season;
-    }) || (strict ? undefined : eps[episode - 1]);
-    
-    // Fallback adicional: se não achou com validação de temporada, tenta sem (compatibilidade)
-    // mas loga warning
+    // Mesma lógica do resolveVizerEpisode: match por e.number, validando temporada quando informada
+    // no campo ou no padrão NxM da URL (sem assumir T1 quando ausente, o que quebrava T2+).
+    const matchesSeason = (e: any) => {
+      const epSeason = parseEpisodesListSeason(e);
+      return epSeason === null || epSeason === season;
+    };
+    const target = eps.find((e: any) => parseInt(e.number, 10) === episode && matchesSeason(e))
+      || (strict ? undefined : (eps[episode - 1] && matchesSeason(eps[episode - 1]) ? eps[episode - 1] : undefined));
+
     if (!target) {
-      const fallbackTarget = eps.find((e: any) => parseInt(e.number, 10) === episode) || (strict ? undefined : eps[episode - 1]);
-      if (fallbackTarget) {
-        const fallbackSeason = parseInt(fallbackTarget.season, 10) || parseInt(fallbackTarget.season_number, 10) || 1;
-        if (fallbackSeason !== season) {
-          console.warn(`[encontrei-live] Episódio ${episode} encontrado mas pertence à temporada ${fallbackSeason}, não ${season}. Ignorando.`);
-          return null;
+      const mismatch = eps.find((e: any) => parseInt(e.number, 10) === episode);
+      if (mismatch) {
+        const mismatchSeason = parseEpisodesListSeason(mismatch);
+        if (mismatchSeason !== null && mismatchSeason !== season) {
+          console.warn(`[encontrei-live] Episódio ${episode} encontrado mas pertence à temporada ${mismatchSeason}, não ${season}. Ignorando.`);
         }
       }
       return null;
     }
-    if (!target) return null;
 
     // Extrai o episode_id de target.url com /-(\d+)\/?$/
     const m = String(target.url || "").match(/-(\d+)\/?$/);
