@@ -123,6 +123,20 @@ export const getCatalogByIdMap = (): Map<number, CatalogItem> => {
   return cachedCatalogMap!;
 };
 
+let cachedCatalogTitleMap: Map<string, CatalogItem> | null = null;
+export const getCatalogByTitleMap = (): Map<string, CatalogItem> => {
+  if (!cachedCatalogTitleMap) {
+    cachedCatalogTitleMap = new Map<string, CatalogItem>();
+    for (const item of getAllCatalogItems()) {
+      const k = item.title?.trim().toLowerCase();
+      if (k && !cachedCatalogTitleMap.has(k)) {
+        cachedCatalogTitleMap.set(k, item);
+      }
+    }
+  }
+  return cachedCatalogTitleMap;
+};
+
 // Inicialmente vazio para contas novas
 const DEFAULT_FAVORITE_IDS: number[] = [];
 

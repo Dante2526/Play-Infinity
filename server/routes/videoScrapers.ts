@@ -3469,22 +3469,30 @@ const router = Router();
       }
 
       // 1. TENTATIVA DIRETA DE EXTRAÇÃO (Sem telas de 'Carregando', sem popups e sem anúncios)
-      // Respeita o circuit-breaker de playerflix.ink ANTES de bater em Ajax.php (evita 15s de timeout por chamada)
+      // Respeita o circuit-breaker de playerflix.ink ANTES de bater em Ajax.php (com cache em memória de 30s p/ evitar readFileSync por request)
       const gEarly = globalThis as any;
-      let skipPlayerflixAjax = typeof gEarly.__playerflixBlockedUntil === "number" && Date.now() < gEarly.__playerflixBlockedUntil;
+      const nowEarly = Date.now();
+      let skipPlayerflixAjax = typeof gEarly.__playerflixBlockedUntil === "number" && nowEarly < gEarly.__playerflixBlockedUntil;
       if (!skipPlayerflixAjax) {
-        try {
-          const fs = await import("fs");
-          const path = await import("path");
-          const blocksPath = path.resolve("data/server-blocks.json");
-          if (fs.existsSync(blocksPath)) {
-            const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
-            if (Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"))) {
-              skipPlayerflixAjax = true;
-              gEarly.__playerflixBlockedUntil = Date.now() + 30 * 60 * 1000;
+        if (typeof gEarly.__playerflixPersistentCheckedAt === "number" && nowEarly - gEarly.__playerflixPersistentCheckedAt < 30000) {
+          skipPlayerflixAjax = !!gEarly.__playerflixPersistentBlocked;
+        } else {
+          gEarly.__playerflixPersistentCheckedAt = nowEarly;
+          gEarly.__playerflixPersistentBlocked = false;
+          try {
+            const fs = await import("fs");
+            const path = await import("path");
+            const blocksPath = path.resolve("data/server-blocks.json");
+            if (fs.existsSync(blocksPath)) {
+              const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
+              if (Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"))) {
+                gEarly.__playerflixPersistentBlocked = true;
+                skipPlayerflixAjax = true;
+                gEarly.__playerflixBlockedUntil = nowEarly + 30 * 60 * 1000;
+              }
             }
-          }
-        } catch {}
+          } catch {}
+        }
       }
       let ajaxHadValidSources = false;
       if (!skipPlayerflixAjax) try {
@@ -4154,17 +4162,24 @@ const router = Router();
       const g = globalThis as any;
       const nowMs = Date.now();
       
-      // Carregar blocklist persistente (data/server-blocks.json)
+      // Carregar blocklist persistente (reaproveita cache em memória de 30s p/ zero readFileSync por requisição)
       let persistentBlocked = false;
-      try {
-        const fs = await import("fs");
-        const path = await import("path");
-        const blocksPath = path.resolve("data/server-blocks.json");
-        if (fs.existsSync(blocksPath)) {
-          const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
-          persistentBlocked = blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"));
-        }
-      } catch {}
+      if (typeof g.__playerflixPersistentCheckedAt === "number" && nowMs - g.__playerflixPersistentCheckedAt < 30000) {
+        persistentBlocked = !!g.__playerflixPersistentBlocked;
+      } else {
+        g.__playerflixPersistentCheckedAt = nowMs;
+        g.__playerflixPersistentBlocked = false;
+        try {
+          const fs = await import("fs");
+          const path = await import("path");
+          const blocksPath = path.resolve("data/server-blocks.json");
+          if (fs.existsSync(blocksPath)) {
+            const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
+            persistentBlocked = Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"));
+            g.__playerflixPersistentBlocked = persistentBlocked;
+          }
+        } catch {}
+      }
       
       const skipPlayerflix = persistentBlocked || (typeof g.__playerflixBlockedUntil === "number" && nowMs < g.__playerflixBlockedUntil);
       const vipHeaders = {

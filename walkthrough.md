@@ -1,3 +1,10 @@
+## 03/12/2026 — 4 Otimizações de Performance (HomePage, Vite Chunks, Catalog Lookup O(1) & Cache de `server-blocks.json`)
+- **Alterações aplicadas:**
+  1. **`vite.config.ts`:** separados `vendor_motion` (`motion`, `motion/react`) e `vendor_icons` (`lucide-react`) em `manualChunks`, reduzindo o tamanho do `index.js` e preservando cache imutável entre deploys.
+  2. **`src/services/favorites.ts` & `src/pages/HomePage.tsx`:** criado `getCatalogByTitleMap()` (lookup `O(1)` no lugar de `getAllCatalogItems().find()` em `formatHistoryItem()`) e ampliado defer das 8 requisições abaixo da dobra (`fetchReleases`) para `900ms`/`600ms`.
+  3. **`server/routes/videoScrapers.ts`:** cache em memória de `30s` para leitura de `data/server-blocks.json` em `/api/myembed-stream`, eliminando `fs.readFileSync` + `JSON.parse` síncronos no event loop a cada requisição.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e `npx vite build` (**exit 0**).
+
 ## 03/12/2026 — Correção de 4 Bugs no Fluxo Play → Pausa → Retomar (`mixdrop.ts`, `saimoRoutes.ts`, `anidigitalResolver.ts`, `mp4-mse-engine.js`)
 - **Correções aplicadas:**
   1. **`server/routes/mixdrop.ts`:** `TOGGLE_PLAY` agora usa `!v.paused`, chama `sendStatus()` após resolver a promise de `play()` (eliminando flash na skin) e só trava `_playBlocked` em `NotAllowedError` (não mais em erros transitórios pós-pausa); `initAVSyncMixdrop()` reseta `lastFrameCallbackTime` durante pausa para evitar micro-seek falso `+0.005s` ao despausar.

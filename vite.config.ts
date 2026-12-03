@@ -49,7 +49,9 @@ export default defineConfig(() => {
           manualChunks: {
             vendor_react: ['react', 'react-dom'],
             vendor_firebase: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
-            vendor_player: ['hls.js']
+            vendor_player: ['hls.js'],
+            vendor_motion: ['motion', 'motion/react'],
+            vendor_icons: ['lucide-react']
           }
         }
       }

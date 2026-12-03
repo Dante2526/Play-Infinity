@@ -123,6 +123,7 @@ import {
   isItemFavorite,
   getAllCatalogItems,
   getCatalogByIdMap,
+  getCatalogByTitleMap,
   SERIES_EPISODE_SCHEDULE,
   getScheduleForFavorites
 } from "../services/favorites";
@@ -343,7 +344,7 @@ export function HomePage({
       (item.tmdbId ? catalogMap.get(Number(item.tmdbId)) : undefined);
     if (!catalogItem && item.title) {
       const targetTitle = item.title.trim().toLowerCase();
-      catalogItem = getAllCatalogItems().find(c => c.title.trim().toLowerCase() === targetTitle);
+      catalogItem = getCatalogByTitleMap().get(targetTitle);
     }
     const isChair = (url?: string) => !url || url.includes("photo-1489599849927-2ee91cede3ba");
     const resolvedBackdrop = !isChair(item.backdropUrl) ? item.backdropUrl : (!isChair(catalogItem?.backdropUrl) ? catalogItem?.backdropUrl : undefined);
@@ -791,12 +792,12 @@ export function HomePage({
     if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
       const idleId = (window as any).requestIdleCallback(() => {
         if (isMounted) void fetchReleases();
-      }, { timeout: 350 });
+      }, { timeout: 900 });
       cancelDeferred = () => (window as any).cancelIdleCallback(idleId);
     } else {
       const timerId = setTimeout(() => {
         if (isMounted) void fetchReleases();
-      }, 250);
+      }, 600);
       cancelDeferred = () => clearTimeout(timerId);
     }
 
