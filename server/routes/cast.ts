@@ -55,7 +55,7 @@ const router = Router();
 
       // 1. Tentar WatchPlayer
       const movieId = req.query.imdbId ? req.query.imdbId as string : tmdbId;
-      const wpUrl = `https://v1.watchplay.shop/${mediaType === "movie" ? "movie" : "tvshow"}/${mediaType === "movie" ? movieId : tmdbId}${mediaType === "series" ? `/${season}/${episode}` : ""}`;
+      const wpUrl = `https://v2.watchplay.shop/${mediaType === "movie" ? "movie" : "tvshow"}/${mediaType === "movie" ? movieId : tmdbId}${mediaType === "series" ? `/${season}/${episode}` : ""}`;
       const isWpOk = await checkUrl(wpUrl);
       if (isWpOk) {
         return res.json({ success: true, url: wpUrl, source: "watchplayer" });

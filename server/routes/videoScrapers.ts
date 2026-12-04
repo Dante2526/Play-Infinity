@@ -3468,6 +3468,27 @@ const router = Router();
         }
       }
 
+      // Helper para emitir VIP_UNAVAILABLE (usado pelo circuit-breaker myembed e fallback)
+      const sendVipUnavailablePage = (reason: string = "no_valid_sources") => {
+        console.warn(`[MyEmbed Stream] Provedores VIP sem stream para ${resolvedId}. Emitindo VIP_UNAVAILABLE (${reason}).`);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        return res.status(404).send(`<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <script>
+    try { window.parent?.postMessage({ type: "VIP_UNAVAILABLE", reason }, "*"); } catch {}
+  </script>
+</body>
+</html>`);
+      };
+
       // 1. TENTATIVA DIRETA DE EXTRAÇÃO (Sem telas de 'Carregando', sem popups e sem anúncios)
       // Respeita o circuit-breaker de playerflix.ink ANTES de bater em Ajax.php (com cache em memória de 30s p/ evitar readFileSync por request)
       const gEarly = globalThis as any;
@@ -3493,6 +3514,13 @@ const router = Router();
             }
           } catch {}
         }
+      }
+
+      // Circuit-breaker para myembed.biz (Investidor.blog) — verifica ANTES de qualquer request
+      // Se myembed.biz estiver em cooldown (30 min após 2 falhas seguidas), retorna VIP_UNAVAILABLE em 0ms
+      if (typeof gEarly.__myembedBlockedUntil === "number" && nowEarly < gEarly.__myembedBlockedUntil) {
+        console.warn(`[MyEmbed Stream] myembed.biz em cooldown (${Math.ceil((gEarly.__myembedBlockedUntil - nowEarly) / 60000)} min) — retornando VIP_UNAVAILABLE imediato.`);
+        return sendVipUnavailablePage("myembed_cooldown");
       }
       let ajaxHadValidSources = false;
       if (!skipPlayerflixAjax) try {
@@ -4115,40 +4143,6 @@ const router = Router();
           return true;
         }
         return false;
-      };
-
-      const sendVipUnavailablePage = (reason: string = "no_valid_sources") => {
-        console.warn(`[MyEmbed Stream] Provedores VIP sem stream para ${resolvedId}. Emitindo VIP_UNAVAILABLE (${reason}).`);
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-        return res.status(404).send(`<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8">
-  <style>
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
-  </style>
-</head>
-<body>
-  <script>
-    (function() {
-      function report() {
-        try {
-          window.parent.postMessage({
-            type: "VIP_UNAVAILABLE",
-            reason: ${JSON.stringify(reason)},
-            vipExhausted: true,
-            playerFrameUrl: window.location.href
-          }, "*");
-        } catch(e) {}
-      }
-      report();
-      setTimeout(report, 500);
-      setTimeout(report, 1500);
-    })();
-  </script>
-</body>
-</html>`);
       };
 
       // Se o Ajax comprovadamente não retornou nenhuma opção válida/homologada (ex: apenas superflixapi ou lista vazia),

@@ -1,0 +1,19 @@
+  rememberByseEmbedHost(embedUrl.hostname);
+
+  // Host rotation + circuit breaker: tentar hosts disponíveis em ordem de prioridade
+  const availableHosts = getAvailableByseHosts();
+  if (availableHosts.length === 0) {
+    throw new Error("Todos os hosts BYSE estão bloqueados (circuit breaker)");
+  }
+  
+  // Se o host retornado pelo bysebuho.com está bloqueado, substituir por um disponível
+  let N1 = embedUrl.origin;
+  const embedHost = embedUrl.hostname;
+  if (isByseHostBlocked(embedHost) && availableHosts.length > 0) {
+    const preferredHost = availableHosts[0];
+    N1 = `https://${preferredHost}`;
+    if (!isTestEnv) console.warn(`[BYSE] Host ${embedHost} bloqueado, rotacionando para ${preferredHost}`);
+  }
+
+
+  const { token, deviceId, confidence } = await getByseAttest(N1, embedUrl.href);

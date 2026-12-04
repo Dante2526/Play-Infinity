@@ -38,7 +38,7 @@ export const featuredCarousel = [
     posterUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
     logoText: "DEADPOOL\n& WOLVERINE",
-    playerUrl: "https://v1.watchplay.shop/movie/533535",
+    playerUrl: "https://v2.watchplay.shop/movie/533535",
   },
   {
     id: 94997,
@@ -56,7 +56,7 @@ export const featuredCarousel = [
     posterUrl:
       "https://image.tmdb.org/t/p/w500/oKJDm4QCKbp6mR4FnxXrFlPJP8Y.jpg",
     logoText: "A CASA DO\nDRAGÃO",
-    playerUrl: "https://v1.watchplay.shop/series/94997/2/1",
+    playerUrl: "https://v2.watchplay.shop/series/94997/2/1",
   },
   {
     id: 106379,
@@ -74,7 +74,7 @@ export const featuredCarousel = [
     posterUrl:
       "https://image.tmdb.org/t/p/w500/tQRX6GbYooU7kUaarKf5YXDTONy.jpg",
     logoText: "FALLOUT",
-    playerUrl: "https://v1.watchplay.shop/series/106379/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/106379/1/1",
   },
 
 ];
@@ -103,7 +103,7 @@ export const continueWatching = [
       "https://image.tmdb.org/t/p/original/56v2KjBlU4XaOv9rVYEQypROD7P.jpg",
     posterUrl:
       "https://image.tmdb.org/t/p/w500/twfKp60THrcOIep9sjHODOOfO8d.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/66732/4/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/66732/4/1",
   },
   {
     id: 533535,
@@ -117,7 +117,7 @@ export const continueWatching = [
       "https://image.tmdb.org/t/p/original/yDHYTfA3R0jFYba16jBB1ef8oIt.jpg",
     posterUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/533535",
+    playerUrl: "https://v2.watchplay.shop/movie/533535",
   },
 ];
 
@@ -138,7 +138,7 @@ export const top10 = [
     title: "DEADPOOL & WOLVERINE",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/533535",
+    playerUrl: "https://v2.watchplay.shop/movie/533535",
   },
   {
     id: 693134,
@@ -146,7 +146,7 @@ export const top10 = [
     title: "DUNA: PARTE DOIS",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/hH5lhwd8RzvVGbpRixPvIOltZLt.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/693134",
+    playerUrl: "https://v2.watchplay.shop/movie/693134",
   },
   {
     id: 1022789,
@@ -154,7 +154,7 @@ export const top10 = [
     title: "DIVERTIDA MENTE 2",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/lHKNS35r4RTa9GO72vdadMLxoiV.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/1022789",
+    playerUrl: "https://v2.watchplay.shop/movie/1022789",
   },
   {
     id: 94997,
@@ -163,7 +163,7 @@ export const top10 = [
     type: "series" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/oKJDm4QCKbp6mR4FnxXrFlPJP8Y.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/94997/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/94997/1/1",
   },
 ];
 
@@ -173,7 +173,7 @@ export const releases = [
     tmdbId: 1284041,
     title: "A ÚLTIMA CASA",
     imageUrl: "https://image.tmdb.org/t/p/w500/AqOwuZ4X0Ssi3LIsYqXNw52IIvW.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/1284041",
+    playerUrl: "https://v2.watchplay.shop/movie/1284041",
   },
   {
     id: 969681,
@@ -190,7 +190,7 @@ export const releases = [
     title: "DEADPOOL & WOLVERINE",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/533535",
+    playerUrl: "https://v2.watchplay.shop/movie/533535",
   },
   {
     id: 693134,
@@ -198,49 +198,49 @@ export const releases = [
     title: "DUNA: PARTE DOIS",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/8LJJjLjAzAwXS40S5mx79PJ2jSs.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/693134",
+    playerUrl: "https://v2.watchplay.shop/movie/693134",
   },
   {
     id: 1022789,
     tmdbId: 1022789,
     title: "DIVERTIDA MENTE 2",
     imageUrl: "https://image.tmdb.org/t/p/w500/lHKNS35r4RTa9GO72vdadMLxoiV.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/1022789",
+    playerUrl: "https://v2.watchplay.shop/movie/1022789",
   },
   {
     id: 823464,
     tmdbId: 823464,
     title: "GODZILLA E KONG: O NOVO IMPÉRIO",
     imageUrl: "https://image.tmdb.org/t/p/w500/fWSGD2yrzz6hscocnMD8AEXIThk.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/823464",
+    playerUrl: "https://v2.watchplay.shop/movie/823464",
   },
   {
     id: 1011985,
     tmdbId: 1011985,
     title: "KUNG FU PANDA 4",
     imageUrl: "https://image.tmdb.org/t/p/w500/aNK6MA5EApIo0UJE7ZWSYcZBJKy.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/1011985",
+    playerUrl: "https://v2.watchplay.shop/movie/1011985",
   },
   {
     id: 786892,
     tmdbId: 786892,
     title: "FURIOSA: UMA SAGA MAD MAX",
     imageUrl: "https://image.tmdb.org/t/p/w500/7qOSKoOAPgemYhBwbJgBWcCxPWZ.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/786892",
+    playerUrl: "https://v2.watchplay.shop/movie/786892",
   },
   {
     id: 519182,
     tmdbId: 519182,
     title: "MEU MALVADO FAVORITO 4",
     imageUrl: "https://image.tmdb.org/t/p/w500/s8BefU3RIJrfipTpsDtOiatlp8j.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/519182",
+    playerUrl: "https://v2.watchplay.shop/movie/519182",
   },
   {
     id: 558449,
     tmdbId: 558449,
     title: "GLADIADOR 2",
     imageUrl: "https://image.tmdb.org/t/p/w500/342bly9MqveL65TnEFzx8TTUxcL.jpg",
-    playerUrl: "https://v1.watchplay.shop/movie/558449",
+    playerUrl: "https://v2.watchplay.shop/movie/558449",
   }
 ];
 
@@ -251,7 +251,7 @@ export const newest = [
     title: "MONSTRO: A HISTÓRIA DE LIZZIE BORDEN",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/zeUdYvw2DKRsiabu2ptTaUlairp.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/299939/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/299939/1/1",
   },
   {
     id: 125988,
@@ -260,7 +260,7 @@ export const newest = [
     type: "series" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/tVR4q9FazxJuCEpaYxiCijUlvM3.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/125988/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/125988/1/1",
   },
   {
     id: 76479,
@@ -269,7 +269,7 @@ export const newest = [
     type: "series" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/in1R2dDc421JxsoRWaIIAqVI2KE.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/76479/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/76479/1/1",
   },
   {
     id: 100088,
@@ -278,7 +278,7 @@ export const newest = [
     type: "series" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/el1KQzwdIm17I3A6cYPfsVIWhfX.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/100088/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/100088/1/1",
   },
   {
     id: 106379,
@@ -286,7 +286,7 @@ export const newest = [
     title: "FALLOUT",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/tQRX6GbYooU7kUaarKf5YXDTONy.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/106379/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/106379/1/1",
   },
   {
     id: 108545,
@@ -294,7 +294,7 @@ export const newest = [
     title: "O PROBLEMA DOS 3 CORPOS",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/rqMYUtyrRJrZ1zKQvBfLgPh1c0T.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/108545/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/108545/1/1",
   },
   {
     id: 103540,
@@ -302,7 +302,7 @@ export const newest = [
     title: "PERCY JACKSON E OS OLIMPIANOS",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/4sLiVmCiRiX9abW4niJyNZx15bK.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/103540/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/103540/1/1",
   },
   {
     id: 126308,
@@ -310,7 +310,7 @@ export const newest = [
     title: "XÓGUM: A GLORIOSA SAGA DO JAPÃO",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/gaOb9hyCDUcbZiTYcHy7mIFmNo.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/126308/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/126308/1/1",
   },
   {
     id: 194764,
@@ -318,7 +318,7 @@ export const newest = [
     title: "PINGUIM",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/pPUNmQZUh7h6w2423VvtzUeg1LD.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/194764/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/194764/1/1",
   },
   {
     id: 138502,
@@ -326,7 +326,7 @@ export const newest = [
     title: "X-MEN '97",
     type: "series" as const,
     imageUrl: "https://image.tmdb.org/t/p/w500/yvqC5hw3rkW9vputtZ8PlwYhJRp.jpg",
-    playerUrl: "https://v1.watchplay.shop/series/138502/1/1",
+    playerUrl: "https://v2.watchplay.shop/series/138502/1/1",
   }
 ];
 
@@ -340,7 +340,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/8aMqmB5xSblsZc7bLMEhE28yHa2.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/rqbCbjB19amtOtFQbb3K2lgm2zv.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/1429/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/1429/1/1",
   },
   {
     id: 85937,
@@ -351,7 +351,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/7Uj6vqmznWQ3w3hpQ1eIY9mMyMw.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/3GQKYh6Trm8pxd2AypovoYQf4Ay.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/85937/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/85937/1/1",
   },
   {
     id: 209867,
@@ -362,7 +362,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/qykTIEJQF8cunKD0CKOqab15wns.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/rBOnrVlck7BIlGeWVlzYiZeg4l2.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/209867/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/209867/1/1",
   },
   {
     id: 13916,
@@ -373,7 +373,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/chnG4pYo89weaBjXHJWvW68E35B.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/z8IPicmEKXUO4I2UDdMEqw7RqOE.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/13916/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/13916/1/1",
   },
   {
     id: 46298,
@@ -384,7 +384,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/9WxfAQquTun9ATkV6iAeFHMkqxv.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/bFKKyCI89Xq98Gul8cGox8K3sZa.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/46298/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/46298/1/1",
   },
   {
     id: 12971,
@@ -395,7 +395,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/kbkuYkaFsDwL6cyMgnBf77LczEo.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/ydf1CeiBLfdxiyNTpskM0802TKl.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/12971/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/12971/1/1",
   },
   {
     id: 65930,
@@ -406,7 +406,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/cfESQ8y8oNAeLuRbs7NkW7Qjwhy.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/ol0H2DGp4ifBHA4JDlCpwJWxnY2.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/65930/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/65930/1/1",
   },
   {
     id: 31911,
@@ -417,7 +417,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/vIkH7fUQf8Olo8Apq56FQLGDXOo.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/A6tMQAo6t6eRFCPhsrShmxZLqFB.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/31911/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/31911/1/1",
   },
   {
     id: 63926,
@@ -428,7 +428,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/a8BknzvFVK5EZ83rKg1a83iwaj0.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/s0w8JbuNNxL1YgaHeDWih12C3jG.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/63926/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/63926/1/1",
   },
   {
     id: 120089,
@@ -439,7 +439,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/vaIREdPGZOnW9Jrs86mheVVlIQQ.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/lysUnU6V0VfcthDbviuVlIqgHOR.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/120089/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/120089/1/1",
   },
   {
     id: 207468,
@@ -450,7 +450,7 @@ export const animes = [
     isAnime: true,
     imageUrl: "https://image.tmdb.org/t/p/w500/A6JOsCdFFTxtbDnKAfE0iY6jOiE.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/htGeuCcNhlBe8GTx3izKOsd8frw.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/207468/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/207468/1/1",
   },
   {
     id: 31910,
@@ -503,7 +503,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/6gcHdboppvplmBWxvROc96NJnmm.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/2meX1nMdScFOoV4370rqHWKmXhY.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/93405/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/93405/1/1",
     isDorama: true,
     rating: "7.9",
     year: "2021",
@@ -518,7 +518,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/uFNHrunRIlyzRlRS7c9InUVgFDa.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/zhsEnDNCQX5dlI2wbKzV90pV0B9.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/127529/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/127529/1/1",
     isDorama: true,
     rating: "8.5",
     year: "2023",
@@ -533,7 +533,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/s0hxhkL7zet7yAIdnqglbITiB86.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/79DCyZhUcFsiGfyjNlFH1lS1t4c.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/230777/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/230777/1/1",
     isDorama: true,
     rating: "7.0",
     year: "2024",
@@ -548,7 +548,7 @@ export const doramas = [
     provider: "Prime Video",
     imageUrl: "https://image.tmdb.org/t/p/w500/58nXDbMVYpsNQ1POP5ZxbSMaqFb.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/olRPEYjyjzoMAODjOMjF2K1VlzO.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/233742/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/233742/1/1",
     isDorama: true,
     rating: "8.0",
     year: "2025",
@@ -563,7 +563,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/wtp8g9VuTHi3w7aNrarYGyphLcU.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/8l1BN0IIjHmRyW0oDfUfs3F6F4N.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/231280/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/231280/1/1",
     isDorama: true,
     rating: "8.6",
     year: "2025",
@@ -578,7 +578,7 @@ export const doramas = [
     provider: "Disney+",
     imageUrl: "https://image.tmdb.org/t/p/w500/oNm1NVRYDxuIDv61oTbFKR8ZKSn.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/ngP3rIU1KY7ek0r6hSJFnVsrh9g.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/239385/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/239385/1/1",
     isDorama: true,
     rating: "8.4",
     year: "2025",
@@ -593,7 +593,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/qITVjM7ETkIH0l8WoIApSrzDjgu.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/mp2AFsWsuyxCzenJh3DTKw7z4jG.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/291496/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/291496/1/1",
     isDorama: true,
     rating: "8.7",
     year: "2026",
@@ -608,7 +608,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/oXjXhXUzwlRevYcFapt1Q2R9WRF.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/vyG93jhmPL7tBIhRtCLa5mdBKob.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/276161/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/276161/1/1",
     isDorama: true,
     rating: "9.4",
     year: "2026",
@@ -623,7 +623,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/2fWPaP8xplaAv2YxUoXccfsP72S.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/g1LJLlmWP74zv9yXKEXm7g9p10O.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/296206/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/296206/1/1",
     isDorama: true,
     rating: "8.5",
     year: "2026",
@@ -638,7 +638,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/l7Yqgal5v7qa7DTfPpsLTYlehXc.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/zV9WYOfFr4MAnzXXD8PR5J6JnN3.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/285838/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/285838/1/1",
     isDorama: true,
     rating: "8.1",
     year: "2026",
@@ -653,7 +653,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/qxn0dgt6k0yOH3CIFqmGRwSBZYO.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/8PHBAdPyfIwS5W6cfKLhItEb875.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/279323/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/279323/1/1",
     isDorama: true,
     rating: "8.2",
     year: "2026",
@@ -668,7 +668,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/k37EEdNrXAWZzjQtT2NcS2Gm0dv.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/brugu6L6cGP7I0G1EH7id46brj2.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/259710/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/259710/1/1",
     isDorama: true,
     rating: "7.6",
     year: "2025",
@@ -683,7 +683,7 @@ export const doramas = [
     provider: "Netflix",
     imageUrl: "https://image.tmdb.org/t/p/w500/utrGFclbnCqELR7GS34B4NMQkzo.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/7uVNWsjnmkvqpeqWHq5qpLBv3wd.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/271885/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/271885/1/1",
     isDorama: true,
     rating: "8.3",
     year: "2025",
@@ -698,7 +698,7 @@ export const doramas = [
     provider: "Disney+",
     imageUrl: "https://image.tmdb.org/t/p/w500/py1HcJi82NwTAOkNPcNX6kw8DZ4.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/gd6er39HiIfVQIDKhZdMz7FVIw.jpg",
-    playerUrl: "https://v1.watchplay.shop/tvshow/245079/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/245079/1/1",
     isDorama: true,
     rating: "7.8",
     year: "2025",
@@ -717,7 +717,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/7RyHsO4yDXtBv1zUU3mTpHeQ0d5.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/movie/299534",
+    playerUrl: "https://v2.watchplay.shop/movie/299534",
   },
   {
     id: 66732,
@@ -730,7 +730,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/56v2KjBlU4XaOv9rVYEQypROD7P.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/tvshow/66732/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/66732/1/1",
   },
   {
     id: 533535,
@@ -742,7 +742,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/yDHYTfA3R0jFYba16jBB1ef8oIt.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/movie/533535",
+    playerUrl: "https://v2.watchplay.shop/movie/533535",
   },
   {
     id: 93405,
@@ -754,7 +754,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/2meX1nMdScFOoV4370rqHWKmXhY.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/tvshow/93405/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/93405/1/1",
   },
   {
     id: 969681,
@@ -779,7 +779,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/iHSwvRVsRyxpX7FE7GbviaDvgGZ.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/tvshow/119051/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/119051/1/1",
   },
   {
     id: 157336,
@@ -791,7 +791,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/5XNQBqnBwPA9yT0jZ0p3s8bbLh0.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/movie/157336",
+    playerUrl: "https://v2.watchplay.shop/movie/157336",
   },
   {
     id: 100088,
@@ -803,7 +803,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/lY2DhbA7Hy44fAKddr06UrXWWaQ.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/tvshow/100088/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/100088/1/1",
   },
   {
     id: 1022789,
@@ -815,7 +815,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/p5ozvmdgsmbWe0H8Xk7Rc8SCwAB.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/movie/1022789",
+    playerUrl: "https://v2.watchplay.shop/movie/1022789",
   },
   {
     id: 94997,
@@ -827,7 +827,7 @@ export const mostWatched = [
     backdropUrl:
       "https://image.tmdb.org/t/p/original/577eXC8wFQT0eUrJcgznSiFPRmk.jpg",
     quality: "HD" as const,
-    playerUrl: "https://v1.watchplay.shop/tvshow/94997/1/1",
+    playerUrl: "https://v2.watchplay.shop/tvshow/94997/1/1",
   },
 ];
 
@@ -847,7 +847,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "4 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/66732/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/66732/1/1",
     },
     {
       id: 119051,
@@ -862,7 +862,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "1 Temporada",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/tvshow/119051/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/119051/1/1",
     },
     {
       id: 93405,
@@ -877,7 +877,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/93405/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/93405/1/1",
     },
     {
       id: 71446,
@@ -892,7 +892,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "5 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/series/71446/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/71446/1/1",
     },
     {
       id: 94605,
@@ -907,7 +907,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "2 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/94605/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/94605/1/1",
     },
     {
       id: 87739,
@@ -922,7 +922,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "Minissérie",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/series/87739/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/87739/1/1",
     },
     {
       id: 60574,
@@ -937,7 +937,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "6 Temporadas",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/60574/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/60574/1/1",
     },
     {
       id: 70523,
@@ -952,7 +952,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "3 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/70523/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/70523/1/1",
     },
     {
       id: 65495,
@@ -967,7 +967,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "6 Temporadas",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/series/65495/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/65495/1/1",
     },
     {
       id: 108978,
@@ -982,7 +982,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "3 Temporadas",
       match: 95,
-      playerUrl: "https://v1.watchplay.shop/tvshow/108978/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/108978/1/1",
     }
   ],
   "Disney+": [
@@ -999,7 +999,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "12",
       duration: "3 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/82856/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/82856/1/1",
     },
     {
       id: 84958,
@@ -1014,7 +1014,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2 Temporadas",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/tvshow/84958/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/84958/1/1",
     },
     {
       id: 85271,
@@ -1029,7 +1029,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "1 Temporada",
       match: 95,
-      playerUrl: "https://v1.watchplay.shop/series/85271/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/85271/1/1",
     },
     {
       id: 92782,
@@ -1044,7 +1044,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "12",
       duration: "1 Temporada",
       match: 90,
-      playerUrl: "https://v1.watchplay.shop/tvshow/92782/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/92782/1/1",
     },
     {
       id: 88396,
@@ -1059,7 +1059,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "1 Temporada",
       match: 92,
-      playerUrl: "https://v1.watchplay.shop/series/88396/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/88396/1/1",
     },
     {
       id: 969681,
@@ -1091,7 +1091,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2h 08m",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/movie/533535",
+      playerUrl: "https://v2.watchplay.shop/movie/533535",
     },
     {
       id: 1022789,
@@ -1106,7 +1106,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "L",
       duration: "1h 36m",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/movie/1022789",
+      playerUrl: "https://v2.watchplay.shop/movie/1022789",
     }
   ],
   "Max": [
@@ -1123,7 +1123,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/94997/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/94997/1/1",
     },
     {
       id: 100088,
@@ -1138,7 +1138,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "1 Temporada",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/100088/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/100088/1/1",
     },
     {
       id: 1399,
@@ -1153,7 +1153,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "8 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/1399/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/1399/1/1",
     },
     {
       id: 87108,
@@ -1168,7 +1168,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "Minissérie",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/87108/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/87108/1/1",
     },
     {
       id: 1104,
@@ -1183,7 +1183,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "7 Temporadas",
       match: 94,
-      playerUrl: "https://v1.watchplay.shop/tvshow/1104/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/1104/1/1",
     },
     {
       id: 693134,
@@ -1198,7 +1198,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2h 46m",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/movie/693134",
+      playerUrl: "https://v2.watchplay.shop/movie/693134",
     }
   ],
   "Prime Video": [
@@ -1215,7 +1215,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "4 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/76479/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/76479/1/1",
     },
     {
       id: 84773,
@@ -1230,7 +1230,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2 Temporadas",
       match: 91,
-      playerUrl: "https://v1.watchplay.shop/tvshow/84773/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/84773/1/1",
     },
     {
       id: 106379,
@@ -1245,7 +1245,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "1 Temporada",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/106379/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/106379/1/1",
     },
     {
       id: 95557,
@@ -1260,7 +1260,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/tvshow/95557/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/95557/1/1",
     },
     {
       id: 108978,
@@ -1275,7 +1275,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/108978/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/108978/1/1",
     }
   ],
   "Apple TV+": [
@@ -1292,7 +1292,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "2 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/125988/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/125988/1/1",
     },
     {
       id: 93740,
@@ -1307,7 +1307,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "2 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/93740/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/93740/1/1",
     },
     {
       id: 97546,
@@ -1322,7 +1322,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "3 Temporadas",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/97546/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/97546/1/1",
     },
     {
       id: 93741,
@@ -1337,7 +1337,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2 Temporadas",
       match: 94,
-      playerUrl: "https://v1.watchplay.shop/series/93741/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/93741/1/1",
     },
     {
       id: 90282,
@@ -1352,7 +1352,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "3 Temporadas",
       match: 93,
-      playerUrl: "https://v1.watchplay.shop/series/90282/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/90282/1/1",
     }
   ],
   "Globoplay": [
@@ -1369,7 +1369,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "2 Temporadas",
       match: 98,
-      playerUrl: "https://v1.watchplay.shop/tvshow/196421/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/196421/1/1",
     },
     {
       id: 73010,
@@ -1384,7 +1384,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "5 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/series/73010/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/73010/1/1",
     },
     {
       id: 67535,
@@ -1399,7 +1399,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/series/67535/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/67535/1/1",
     },
     {
       id: 194606,
@@ -1414,7 +1414,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2 Temporadas",
       match: 94,
-      playerUrl: "https://v1.watchplay.shop/series/194606/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/194606/1/1",
     },
     {
       id: 112468,
@@ -1429,7 +1429,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "3 Temporadas",
       match: 93,
-      playerUrl: "https://v1.watchplay.shop/series/112468/1/1",
+      playerUrl: "https://v2.watchplay.shop/series/112468/1/1",
     }
   ],
   "Paramount+": [
@@ -1446,7 +1446,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "5 Temporadas",
       match: 99,
-      playerUrl: "https://v1.watchplay.shop/tvshow/73586/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/73586/1/1",
     },
     {
       id: 118956,
@@ -1461,7 +1461,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "2 Temporadas",
       match: 97,
-      playerUrl: "https://v1.watchplay.shop/tvshow/118956/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/118956/1/1",
     },
     {
       id: 117581,
@@ -1476,7 +1476,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "18",
       duration: "3 Temporadas",
       match: 95,
-      playerUrl: "https://v1.watchplay.shop/tvshow/117581/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/117581/1/1",
     },
     {
       id: 52814,
@@ -1491,7 +1491,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "16",
       duration: "2 Temporadas",
       match: 94,
-      playerUrl: "https://v1.watchplay.shop/tvshow/52814/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/52814/1/1",
     },
     {
       id: 103516,
@@ -1506,7 +1506,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       rating: "14",
       duration: "2 Temporadas",
       match: 96,
-      playerUrl: "https://v1.watchplay.shop/tvshow/103516/1/1",
+      playerUrl: "https://v2.watchplay.shop/tvshow/103516/1/1",
     }
   ]
 };
@@ -1526,7 +1526,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 41min",
     match: 85,
-    playerUrl: "https://v1.watchplay.shop/movie/1184918"
+    playerUrl: "https://v2.watchplay.shop/movie/1184918"
   },
   {
     id: 1022789,
@@ -1542,7 +1542,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 40min",
     match: 88,
-    playerUrl: "https://v1.watchplay.shop/movie/1022789"
+    playerUrl: "https://v2.watchplay.shop/movie/1022789"
   },
   {
     id: 519182,
@@ -1558,7 +1558,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 34min",
     match: 82,
-    playerUrl: "https://v1.watchplay.shop/movie/519182"
+    playerUrl: "https://v2.watchplay.shop/movie/519182"
   },
   {
     id: 1241982,
@@ -1574,7 +1574,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 40min",
     match: 84,
-    playerUrl: "https://v1.watchplay.shop/movie/1241982"
+    playerUrl: "https://v2.watchplay.shop/movie/1241982"
   },
   {
     id: 502356,
@@ -1590,7 +1590,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 32min",
     match: 86,
-    playerUrl: "https://v1.watchplay.shop/movie/502356"
+    playerUrl: "https://v2.watchplay.shop/movie/502356"
   },
   {
     id: 893723,
@@ -1606,7 +1606,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 28min",
     match: 80,
-    playerUrl: "https://v1.watchplay.shop/movie/893723"
+    playerUrl: "https://v2.watchplay.shop/movie/893723"
   },
   {
     id: 569094,
@@ -1622,7 +1622,7 @@ export const kidsContent = [
     rating: "L",
     duration: "2h 20min",
     match: 92,
-    playerUrl: "https://v1.watchplay.shop/movie/569094"
+    playerUrl: "https://v2.watchplay.shop/movie/569094"
   },
   {
     id: 1011985,
@@ -1638,7 +1638,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 34min",
     match: 81,
-    playerUrl: "https://v1.watchplay.shop/movie/1011985"
+    playerUrl: "https://v2.watchplay.shop/movie/1011985"
   },
   {
     id: 301528,
@@ -1654,7 +1654,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 40min",
     match: 87,
-    playerUrl: "https://v1.watchplay.shop/movie/301528"
+    playerUrl: "https://v2.watchplay.shop/movie/301528"
   },
   {
     id: 976573,
@@ -1670,7 +1670,7 @@ export const kidsContent = [
     rating: "L",
     duration: "1h 42min",
     match: 83,
-    playerUrl: "https://v1.watchplay.shop/movie/976573"
+    playerUrl: "https://v2.watchplay.shop/movie/976573"
   }
 ];
 
@@ -1688,7 +1688,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1h 51min",
     match: 95,
-    playerUrl: "https://v1.watchplay.shop/movie/376867"
+    playerUrl: "https://v2.watchplay.shop/movie/376867"
   },
   {
     id: 124834,
@@ -1704,7 +1704,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "3 Temporadas",
     match: 97,
-    playerUrl: "https://v1.watchplay.shop/tvshow/124834/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/124834/1/1"
   },
   {
     id: 398818,
@@ -1720,7 +1720,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "2h 12min",
     match: 94,
-    playerUrl: "https://v1.watchplay.shop/movie/398818"
+    playerUrl: "https://v2.watchplay.shop/movie/398818"
   },
   {
     id: 125910,
@@ -1736,7 +1736,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "3 Temporadas",
     match: 95,
-    playerUrl: "https://v1.watchplay.shop/tvshow/125910/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/125910/1/1"
   },
   {
     id: 142,
@@ -1752,7 +1752,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "2h 14min",
     match: 94,
-    playerUrl: "https://v1.watchplay.shop/movie/142"
+    playerUrl: "https://v2.watchplay.shop/movie/142"
   },
   {
     id: 81356,
@@ -1768,7 +1768,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "4 Temporadas",
     match: 96,
-    playerUrl: "https://v1.watchplay.shop/tvshow/81356/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/81356/1/1"
   },
   {
     id: 94605,
@@ -1784,7 +1784,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "2 Temporadas",
     match: 99,
-    playerUrl: "https://v1.watchplay.shop/tvshow/94605/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/94605/1/1"
   },
   {
     id: 100088,
@@ -1800,7 +1800,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "2 Temporadas",
     match: 98,
-    playerUrl: "https://v1.watchplay.shop/tvshow/100088/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/100088/1/1"
   },
   {
     id: 85552,
@@ -1816,7 +1816,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "2 Temporadas",
     match: 94,
-    playerUrl: "https://v1.watchplay.shop/tvshow/85552/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/85552/1/1"
   },
   {
     id: 61664,
@@ -1832,7 +1832,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "2 Temporadas",
     match: 95,
-    playerUrl: "https://v1.watchplay.shop/tvshow/61664/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/61664/1/1"
   },
   {
     id: 72750,
@@ -1848,7 +1848,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "4 Temporadas",
     match: 93,
-    playerUrl: "https://v1.watchplay.shop/tvshow/72750/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/72750/1/1"
   },
   {
     id: 216089,
@@ -1864,7 +1864,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "Minissérie",
     match: 92,
-    playerUrl: "https://v1.watchplay.shop/tvshow/216089/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/216089/1/1"
   },
   {
     id: 258480,
@@ -1879,7 +1879,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "1h 58min",
     match: 93,
-    playerUrl: "https://v1.watchplay.shop/movie/258480"
+    playerUrl: "https://v2.watchplay.shop/movie/258480"
   },
   {
     id: 76669,
@@ -1894,7 +1894,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "8 Temporadas",
     match: 90,
-    playerUrl: "https://v1.watchplay.shop/tvshow/76669/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/76669/1/1"
   },
   {
     id: 930094,
@@ -1909,7 +1909,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1h 58min",
     match: 94,
-    playerUrl: "https://v1.watchplay.shop/movie/930094"
+    playerUrl: "https://v2.watchplay.shop/movie/930094"
   },
   {
     id: 128098,
@@ -1924,7 +1924,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "2 Temporadas",
     match: 93,
-    playerUrl: "https://v1.watchplay.shop/tvshow/128098/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/128098/1/1"
   },
   {
     id: 449176,
@@ -1939,7 +1939,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "12",
     duration: "1h 50min",
     match: 92,
-    playerUrl: "https://v1.watchplay.shop/movie/449176"
+    playerUrl: "https://v2.watchplay.shop/movie/449176"
   },
   {
     id: 158154,
@@ -1954,7 +1954,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "2 Temporadas",
     match: 89,
-    playerUrl: "https://v1.watchplay.shop/tvshow/158154/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/158154/1/1"
   },
   {
     id: 974950,
@@ -1969,7 +1969,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "2h 12min",
     match: 88,
-    playerUrl: "https://v1.watchplay.shop/movie/974950"
+    playerUrl: "https://v2.watchplay.shop/movie/974950"
   },
   {
     id: 111616,
@@ -1984,7 +1984,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1 Temporada",
     match: 87,
-    playerUrl: "https://v1.watchplay.shop/tvshow/111616/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/111616/1/1"
   },
   {
     id: 306819,
@@ -1999,7 +1999,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "1h 59min",
     match: 90,
-    playerUrl: "https://v1.watchplay.shop/movie/306819"
+    playerUrl: "https://v2.watchplay.shop/movie/306819"
   },
   {
     id: 94954,
@@ -2014,7 +2014,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1 Temporada",
     match: 93,
-    playerUrl: "https://v1.watchplay.shop/tvshow/94954/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/94954/1/1"
   },
   {
     id: 504608,
@@ -2029,7 +2029,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "2h 01min",
     match: 91,
-    playerUrl: "https://v1.watchplay.shop/movie/504608"
+    playerUrl: "https://v2.watchplay.shop/movie/504608"
   },
   {
     id: 71915,
@@ -2044,7 +2044,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "2 Temporadas",
     match: 92,
-    playerUrl: "https://v1.watchplay.shop/tvshow/71915/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/71915/1/1"
   },
   {
     id: 424694,
@@ -2059,7 +2059,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "2h 14min",
     match: 94,
-    playerUrl: "https://v1.watchplay.shop/movie/424694"
+    playerUrl: "https://v2.watchplay.shop/movie/424694"
   },
   {
     id: 134967,
@@ -2074,7 +2074,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "1 Temporada",
     match: 85,
-    playerUrl: "https://v1.watchplay.shop/tvshow/134967/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/134967/1/1"
   },
   {
     id: 943822,
@@ -2089,7 +2089,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1h 32min",
     match: 88,
-    playerUrl: "https://v1.watchplay.shop/movie/943822"
+    playerUrl: "https://v2.watchplay.shop/movie/943822"
   },
   {
     id: 205166,
@@ -2104,7 +2104,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "16",
     duration: "1 Temporada",
     match: 84,
-    playerUrl: "https://v1.watchplay.shop/tvshow/205166/1/1"
+    playerUrl: "https://v2.watchplay.shop/tvshow/205166/1/1"
   },
   {
     id: 615665,
@@ -2119,7 +2119,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "12",
     duration: "1h 42min",
     match: 86,
-    playerUrl: "https://v1.watchplay.shop/movie/615665"
+    playerUrl: "https://v2.watchplay.shop/movie/615665"
   },
   {
     id: 468224,
@@ -2134,7 +2134,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "14",
     duration: "1h 55min",
     match: 87,
-    playerUrl: "https://v1.watchplay.shop/movie/468224"
+    playerUrl: "https://v2.watchplay.shop/movie/468224"
   },
   {
     id: 1139829,
@@ -2149,7 +2149,7 @@ export const lgbtContent: CatalogItem[] = [
     rating: "18",
     duration: "1h 44min",
     match: 89,
-    playerUrl: "https://v1.watchplay.shop/movie/1139829"
+    playerUrl: "https://v2.watchplay.shop/movie/1139829"
   }
 ];
 

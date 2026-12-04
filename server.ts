@@ -517,9 +517,9 @@ app.use(saimoLiveRouter);
       const file = req.params.file;
       if (file && (file.endsWith(".js") || file.endsWith(".css") || file.endsWith(".svg") || file.endsWith(".png"))) {
         try {
-          const upstreamRes = await fetch(`https://v1.watchplay.shop/assets/${file}`, {
+          const upstreamRes = await fetch(`https://v2.watchplay.shop/assets/${file}`, {
             headers: {
-              "Referer": "https://v1.watchplay.shop/",
+              "Referer": "https://v2.watchplay.shop/",
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             },
           });

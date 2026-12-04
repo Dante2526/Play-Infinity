@@ -208,7 +208,7 @@ export default function App() {
   }>({
     isOpen: false,
     title: "",
-    url: "https://v1.watchplay.shop/movie/tt22084616",
+    url: "https://v2.watchplay.shop/movie/tt22084616",
   });
 
   // Estado do player de TV ao vivo, elevado para o App.tsx (mesmo padrão do playerModal acima)
@@ -791,7 +791,7 @@ export default function App() {
     setPlayerModal({
       isOpen: true,
       title,
-      url: url || "https://v1.watchplay.shop/movie/tt22084616",
+      url: url || "https://v2.watchplay.shop/movie/tt22084616",
       mediaType,
       tmdbId,
       imdbId,

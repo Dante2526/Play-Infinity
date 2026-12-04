@@ -202,7 +202,7 @@ const speedtestLimiter = rateLimit({
 
   // API 2: Endpoint para receber novos episódios instantaneamente (Webhook Autenticado e Seguro)
   router.get("/api/player-diagnostics", async (req, res) => {
-    const testUrl = (req.query.url as string) || "https://v1.watchplay.shop/tvshow/66732/1/1";
+    const testUrl = (req.query.url as string) || "https://v2.watchplay.shop/tvshow/66732/1/1";
     const validation = validateSafeUrl(testUrl);
     if (!validation.valid) {
       return res.status(403).json({ success: false, url: testUrl, error: validation.error });
