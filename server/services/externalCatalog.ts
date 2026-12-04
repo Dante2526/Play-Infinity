@@ -288,6 +288,37 @@ const PROBE_POSITIVE_TTL_MS = 3 * 60 * 1000;
 const PROBE_NEGATIVE_TTL_MS = 45 * 1000;
 const probeCache = new Map<string, { ok: boolean; expires: number }>();
 
+// Circuit-breaker por fonte HLS: após 2 falhas consecutivas (502/timeout),
+// a fonte é bloqueada por 30 min e pulada na próxima resolução.
+const FONTES_BLOCKED_UNTIL = new Map<string, number>(); // url -> timestamp de desbloqueio
+const FONTES_FAIL_STREAK = new Map<string, number>(); // url -> falhas consecutivas
+const FONTES_BLOCK_COOLDOWN_MS = 30 * 60 * 1000; // 30 min
+const FONTES_BLOCK_THRESHOLD = 2;
+
+function isFonteBlocked(url: string): boolean {
+  const until = FONTES_BLOCKED_UNTIL.get(url);
+  if (!until) return false;
+  if (Date.now() > until) {
+    FONTES_BLOCKED_UNTIL.delete(url);
+    FONTES_FAIL_STREAK.delete(url);
+    return false;
+  }
+  return true;
+}
+
+function registraFonteFalha(url: string): void {
+  const streak = (FONTES_FAIL_STREAK.get(url) || 0) + 1;
+  FONTES_FAIL_STREAK.set(url, streak);
+  if (streak >= FONTES_BLOCK_THRESHOLD) {
+    FONTES_BLOCKED_UNTIL.set(url, Date.now() + FONTES_BLOCK_COOLDOWN_MS);
+  }
+}
+
+function registraFonteSucesso(url: string): void {
+  FONTES_FAIL_STREAK.delete(url);
+  FONTES_BLOCKED_UNTIL.delete(url);
+}
+
 export const RELIABLE_CDN_PATTERNS = [
   "corruptx.org",
   "64.31.23.207",
@@ -617,10 +648,10 @@ export async function resolveExternalChannel(
   for (let i = 0; i < channel.fontes.length; i++) {
     const fonte = channel.fontes[i];
     if (fonte.chave) continue; // DASH ClearKey — incompatível
-    // Se o canal possui fontes com referer, prioriza estritamente as fontes com referer
-    // fallback sem referer liberado
     const url = buildFonteUrl(fonte, bases);
     if (!url) continue;
+    // Circuit-breaker: pula fonte bloqueada por falhas repetidas (502/timeout)
+    if (isFonteBlocked(url)) continue;
     candidates.push({ index: i, url, fonte, ssrfOk: false });
   }
   if (candidates.length === 0) return null;
@@ -651,14 +682,14 @@ export async function resolveExternalChannel(
     const slice = allowed.slice(i, i + batchSize);
     await Promise.all(
       slice.map(async (c) => {
-        probed.set(
-          c.index,
-          await probeExternalFonte(c.url, {
-            referer: c.fonte.referer,
-            agente: c.fonte.agente,
-            timeoutMs: probeTimeoutMs,
-          })
-        );
+        const ok = await probeExternalFonte(c.url, {
+          referer: c.fonte.referer,
+          agente: c.fonte.agente,
+          timeoutMs: probeTimeoutMs,
+        });
+        probed.set(c.index, ok);
+        if (ok) registraFonteSucesso(c.url);
+        else registraFonteFalha(c.url);
       })
     );
     if (!retry && slice.some((c) => probed.get(c.index) === true)) break;

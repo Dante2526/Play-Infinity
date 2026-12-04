@@ -36,6 +36,8 @@ export async function checkVizerHealth(options: { timeoutMs?: number; phaseTimeo
             lastError = 'Vizer redirecionou para um domínio não configurado.';
             if (target.protocol === 'https:' && !target.username && !target.password) {
               detectedNewDomain = target.origin;
+              // Fallback imediato: tenta o novo domínio detectado antes de desistir
+              url = target.href; continue;
             }
             break;
           }
