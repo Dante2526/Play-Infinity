@@ -529,8 +529,8 @@ function initHls(url){
         seekPending=false;
         try{
           // Sincroniza audio com video após fragmento carregado
-          if(video.audioTracks && video.audioTracks.length>0){
-            video.currentTime=video.currentTime+0.001; // micro-nudge
+          if(hls && hls.startLoad){
+            hls.startLoad();
           }
         }catch(e){}
       }
@@ -582,8 +582,21 @@ window.addEventListener('message',function(e){
   if(!cmd||!cmd.type)return;
   try{
     if(cmd.type==='PLAY'||cmd.type==='play'){autoPlay();}
-    else if(cmd.type==='PAUSE'||cmd.type==='pause'){video.pause();}
-    else if(cmd.type==='TOGGLE_PLAY'||cmd.type==='togglePlay'){if(video.paused){autoPlay();}else{video.pause();}}
+    else if(cmd.type==='PAUSE'||cmd.type==='pause'){video.pause();sendStatus();}
+    else if(cmd.type==='TOGGLE_PLAY'||cmd.type==='togglePlay'){
+      if(video.paused){
+        var p=video.play();
+        if(p!==undefined){
+          p.then(sendStatus).catch(function(){
+            video.muted=true;
+            video.play().then(sendStatus).catch(function(){});
+          });
+        }
+      }else{
+        video.pause();
+        sendStatus();
+      }
+    }
     else if(cmd.type==='SEEK'||cmd.type==='seek'||cmd.type==='SEEK_ABSOLUTE'||cmd.type==='SEEK_RELATIVE'){
       var target=typeof cmd.time==='number'?cmd.time:cmd.targetTime;
       if(typeof target!=='number'&&typeof cmd.seconds==='number'){target=(video.currentTime||0)+cmd.seconds;}
@@ -592,6 +605,7 @@ window.addEventListener('message',function(e){
         if(video.readyState>=1){
           video.currentTime=Math.max(0,Math.min(target,(video.duration||99999)));
           if(hls){hls.startLoad();}
+          sendStatus();
         }else{
           initialSeek=Math.max(0,target);
           appliedInitial=false;
