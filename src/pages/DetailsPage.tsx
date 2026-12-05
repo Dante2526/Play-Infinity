@@ -849,6 +849,7 @@ export function DetailsPage({
   // Pré-aquecimento imediato do BYSE em segundo plano (sem esperar TMDB seasonData):
   // usa o episódio salvo em Continuar Assistindo ou T1:E1 logo na entrada, e refina se o 1º não visto mudar.
   useEffect(() => {
+    if (isAnimeItem) return;
     const targetId = item.tmdbId || item.id || itemId;
     if (targetId && Number(targetId) > 0) {
       let targetSeason = selectedSeason;
@@ -887,7 +888,7 @@ export function DetailsPage({
     return () => {
       cancelBysePrewarm();
     };
-  }, [itemId, item.tmdbId, item.id, item.type, item.title, selectedSeason, isSeries, seasonData, currentEpisodes, effectiveTmdbId]);
+  }, [itemId, item.tmdbId, item.id, item.type, item.title, selectedSeason, isSeries, seasonData, currentEpisodes, effectiveTmdbId, isAnimeItem]);
 
   // URL de reprodução: Aponta para WatchPlayer com skin Netflix e autoplay
   const targetPlayerUrl = isSeries
@@ -940,6 +941,7 @@ export function DetailsPage({
   episodeDownloadsRef.current = episodeDownloads;
 
   const handleEpisodePrewarm = React.useCallback((epNum: number) => {
+    if (isAnimeItem) return;
     if (effectiveTmdbId) {
       triggerBysePrewarm({
         id: Number(effectiveTmdbId),
@@ -949,7 +951,7 @@ export function DetailsPage({
         name: item.title,
       });
     }
-  }, [effectiveTmdbId, selectedSeason, item.title]);
+  }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem]);
 
   const handleEpisodePlay = React.useCallback((epNum: number) => {
     const epUrl = isSeries

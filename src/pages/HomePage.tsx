@@ -464,7 +464,7 @@ export function HomePage({
   // Pré-aquece no BYSE o item #1 de "Continuar Assistindo" logo ao abrir a Home
   useEffect(() => {
     const first = continueWatchingList[0];
-    if (!first) return;
+    if (!first || first.isAnime || first.serverKey === 'srv_anidigital') return;
     const targetId = Number(first.tmdbId || first.id);
     if (!Number.isInteger(targetId) || targetId < 1) return;
     const isSeries = (first.mediaType || first.type) === 'series' || first.type === 'tv';

@@ -1,3 +1,11 @@
+## 05/12/2026 — Bloqueio de `bysePrewarm` em Animes na Grade de Episódios e Continue Assistindo (`DetailsPage.tsx`, `HomePage.tsx`)
+- **Causa raiz comprovada em *Tokyo Revengers* (`105009`):**
+  - Ao abrir um anime na `DetailsPage` e passar o mouse sobre a grade de episódios (`e=28, 34, 44, 45...`), `handleEpisodePrewarm` e o `useEffect` inicial disparavam `/api/byse-resolve` (que retorna `502 Bad Gateway` porque animes usam `AnimesDigital`, não BYSE).
+- **Correções aplicadas:**
+  1. **`src/pages/DetailsPage.tsx`:** adicionada guarda `if (isAnimeItem) return;` no prewarm inicial e em `handleEpisodePrewarm`.
+  2. **`src/pages/HomePage.tsx`:** adicionada guarda `first.isAnime || first.serverKey === 'srv_anidigital'` no prewarm de Continue Assistindo.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**).
+
 ## 03/12/2026 — 4 Otimizações de Performance (HomePage, Vite Chunks, Catalog Lookup O(1) & Cache de `server-blocks.json`)
 - **Alterações aplicadas:**
   1. **`vite.config.ts`:** separados `vendor_motion` (`motion`, `motion/react`) e `vendor_icons` (`lucide-react`) em `manualChunks`, reduzindo o tamanho do `index.js` e preservando cache imutável entre deploys.
