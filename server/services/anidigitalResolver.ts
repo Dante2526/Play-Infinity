@@ -196,15 +196,29 @@ export async function searchAnidigital(query: string, limit = 30): Promise<Anidi
  */
 export function extractM3u8FromEpisodeHtml(html: string): string | null {
   const m = html.match(/videohls\.php\?d=([^&"]+)/);
-  if (!m) return null;
-  let raw = m[1];
-  try {
-    raw = decodeURIComponent(raw);
-  } catch {
-    /* URL ja decodificada */
+  if (m) {
+    let raw = m[1];
+    try {
+      raw = decodeURIComponent(raw);
+    } catch {
+      /* URL ja decodificada */
+    }
+    raw = raw.replace(/&amp;/g, "&").trim();
+    if (/^https?:\/\//i.test(raw)) return raw;
   }
-  raw = raw.replace(/&amp;/g, "&").trim();
-  return /^https?:\/\//i.test(raw) ? raw : null;
+  // Formato JWPlayer direto / JSON escapado (ex.: api.anivideo.net/cdn/v1.*)
+  const unescaped = html.replace(/\\\//g, "/");
+  for (const cand of unescaped.matchAll(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/gi)) {
+    const u = cand[0].replace(/&amp;/g, "&").trim();
+    if (isAnidigitalCdnUrl(u) && !isServerBlacklisted(u)) return u;
+  }
+  return null;
+}
+
+/** Extrai URL do novo player iframe `api.anivideo.net/cdn/v1.<token>` de lançamentos recentes. */
+export function extractAnivideoV1IframeUrl(html: string): string | null {
+  const m = html.match(/<iframe[^>]+src=["'](https:\/\/api\.anivideo\.net\/cdn\/v1\.[^"']+)["']/i);
+  return m ? m[1].replace(/&amp;/g, "&").trim() : null;
 }
 
 /** Busca o link da serie (/anime/a/<slug> ou /anime/b/<slug-obf>) dentro da pagina do episodio. */
@@ -214,10 +228,30 @@ export function extractSeriesLinkFromEpisodeHtml(html: string): string | null {
 }
 
 async function fetchEpisodeStreamUrl(episodeUrl: string): Promise<string | null> {
-  const res = await fetchWithTimeout(episodeUrl, { timeoutMs: 12000 });
+  const res = await fetchWithTimeout(episodeUrl, { timeoutMs: 8000 });
   if (!res.ok) return null;
   const html = await res.text();
-  const m3u8 = extractM3u8FromEpisodeHtml(html);
+  let m3u8 = extractM3u8FromEpisodeHtml(html);
+  if (!m3u8) {
+    const v1Iframe = extractAnivideoV1IframeUrl(html);
+    if (v1Iframe) {
+      const v1Res = await fetchWithTimeout(v1Iframe, {
+        timeoutMs: 6000,
+        headers: {
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "pt-BR,pt;q=0.9",
+          Referer: `${ANIDIGITAL_BASE}/`,
+          "Sec-Fetch-Dest": "iframe",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "cross-site",
+        },
+      }).catch(() => null);
+      if (v1Res && v1Res.ok) {
+        const v1Html = await v1Res.text();
+        m3u8 = extractM3u8FromEpisodeHtml(v1Html);
+      }
+    }
+  }
   if (!m3u8 || !isAnidigitalCdnUrl(m3u8) || isServerBlacklisted(m3u8)) return null;
   return m3u8;
 }

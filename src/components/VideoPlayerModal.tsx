@@ -239,9 +239,13 @@ export function VideoPlayerModal({
 }: VideoPlayerModalProps) {
   const isCamMovie = isCam || checkIsCam(title, quality);
   const [showCastModal, setShowCastModal] = useState(false);
+  const [seriesDetails, setSeriesDetails] = useState<TMDBDetails | null>(null);
   const isAnimeMedia = Boolean(
     isAnime ||
-    (title && /anime|naruto|dragon ball|one piece|bleach|attack on titan|jujutsu|demon slayer|death note|boruto|hunter x hunter|solo leveling|re:zero|re zero/i.test(title))
+    (seriesDetails &&
+      seriesDetails.genres?.some((g: any) => g.id === 16 || String(g.name || "").toLowerCase().includes("anima")) &&
+      ((seriesDetails as any).origin_country?.includes("JP") || (seriesDetails as any).original_language === "ja")) ||
+    (title && /anime|tokyo revengers|black clover|chainsaw man|spy x family|my hero academia|boku no hero|dandadan|kaiju|frieren|blue lock|haikyuu|fairy tail|fire force|dr\.? stone|sakamoto|wind breaker|mashle|vinland|overlord|sword art|fullmetal|mob psycho|gachiakuta|naruto|dragon ball|one piece|bleach|attack on titan|jujutsu|demon slayer|death note|boruto|hunter x hunter|solo leveling|re:zero|re zero/i.test(title))
   );
   const [urlInput, setUrlInput] = useState(
     defaultUrl || ""
@@ -1032,7 +1036,6 @@ export function VideoPlayerModal({
   }, [defaultUrl, imdbId, resolvedId, effectiveMovieId, tmdbId, buildBalancedMixdropUrl]);
 
   // Carregamento dinâmico de temporadas e episódios reais via TMDB
-  const [seriesDetails, setSeriesDetails] = useState<TMDBDetails | null>(null);
   const [seasonData, setSeasonData] = useState<Season | null>(null);
   const [, setLoadingSeason] = useState<boolean>(false);
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);

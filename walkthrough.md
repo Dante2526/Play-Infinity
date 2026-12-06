@@ -1,3 +1,9 @@
+## 06/12/2026 — Suporte ao Novo Embed `api.anivideo.net/cdn/v1.*` no AnimesDigital (`S1E59–E60` de Tokyo Revengers e Lançamentos Recentes)
+- **Causa raiz comprovada:** no `encontrei.me`, a T4 dublada vai até `S4E8` (`S1E58`); os episódios `S1E59` e `S1E60` (*Santen Sensou Hen Ep 09 e 10*) estão no **AnimesDigital**, que migrou lançamentos recentes de `videohls.php?d=` para `<iframe src="https://api.anivideo.net/cdn/v1.<token>">` exigindo headers de navegação de iframe (`Sec-Fetch-Dest: iframe`, `Referer: https://animesdigital.org/`) e retornando o `.m3u8` em JSON escapado (`\/`).
+- **Correções aplicadas:**
+  1. **`server/services/anidigitalResolver.ts`:** adicionado `extractAnivideoV1IframeUrl()` + fallback em `fetchEpisodeStreamUrl()` com headers de iframe e extração de `.m3u8` JSON-escapado (`cdn-s01.mywallpaper-4k-image.net/.../10.mp4/index.m3u8` validado ao vivo em `1.38s` com `#EXTM3U 200 OK`).
+  2. **`src/components/VideoPlayerModal.tsx`:** `isAnimeMedia` agora também detecta automaticamente `seriesDetails` do TMDB (`Animation` + `JP`/`ja`) e títulos como *Tokyo Revengers*, garantindo `srv_anidigital` ativo mesmo abrindo via Busca/Continue Assistindo.
+
 ## 06/12/2026 — Correção Definitiva do Card de Pagamento Fantasma Pós-Deploy (`useSubscription.ts`, `PaywallModal.tsx`)
 - **Causa raiz comprovada:** após deploys pesados (novo bundle JS + cache frio do Firestore/Auth), `useSubscription.ts` sofria 3 brechas: (1) `onSnapshot` não ignorava snapshot inicial vazio vindo do cache local (`snapshot.metadata?.fromCache && !snapshot.exists()`), zerando `isPremium=false` e `loading=false`; (2) `onAuthStateChanged(null)` no boot derrubava `isPremium` antes de `auth.authStateReady()` restaurar a sessão; (3) `isAdminEmail(user.email)` não liberava imediatamente antes do Firestore responder e podia ser rebaixado no branch de erro/doc ausente.
 - **Correções aplicadas:**
