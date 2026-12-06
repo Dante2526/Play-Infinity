@@ -397,7 +397,28 @@ function resolveByTmdbId(
     if (type === "tv") {
       const s = Math.max(1, season || 1);
       const ep = Math.max(1, episode || 1);
-      const p = store.episodeIndex.get(`${tmdbId}:${s}:${ep}`) || (s <= 1 ? store.episodeIndex.get(`${tmdbId}:1:${ep}`) : undefined);
+      let p = store.episodeIndex.get(`${tmdbId}:${s}:${ep}`) || (s <= 1 ? store.episodeIndex.get(`${tmdbId}:1:${ep}`) : undefined);
+      // Mapeamento contínuo TMDB (ex.: Tokyo Revengers S1E25..E50 -> T2 E1..13, T3 E1..13):
+      // quando o TMDB numera todas as temporadas dentro da S1, mas o catálogo SQLite do
+      // AnimesDigital divide por temporada/arco, soma os tamanhos reais de cada temporada.
+      if (!p && s === 1 && ep > 1) {
+        const seasons = [...(store.seriesSeasonsIndex.get(tmdbId) || [])]
+          .filter((n) => Number.isInteger(n) && n >= 1)
+          .sort((a, b) => a - b);
+        if (seasons.length > 1) {
+          let offset = 0;
+          for (const sNum of seasons) {
+            const epsInSeason = store.episodeIndex.seasonEpisodes(tmdbId, sNum);
+            const count = epsInSeason.length;
+            if (count > 0 && ep <= offset + count) {
+              const relEp = epsInSeason[ep - offset - 1] ?? (ep - offset);
+              p = store.episodeIndex.get(`${tmdbId}:${sNum}:${relEp}`);
+              break;
+            }
+            offset += count;
+          }
+        }
+      }
       if (!p) return null;
       const choice = p[wantAudio] || p.dub || p.leg;
       if (!choice || !choice.streamUrl || !isAnidigitalCdnUrl(choice.streamUrl)) return null;

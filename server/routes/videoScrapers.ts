@@ -3472,6 +3472,7 @@ const router = Router();
       // Helper para emitir VIP_UNAVAILABLE (usado pelo circuit-breaker myembed e fallback)
       const sendVipUnavailablePage = (reason: string = "no_valid_sources") => {
         console.warn(`[MyEmbed Stream] Provedores VIP sem stream para ${resolvedId}. Emitindo VIP_UNAVAILABLE (${reason}).`);
+        const safeReason = JSON.stringify(String(reason || "no_valid_sources")).replace(/</g, "\\u003c");
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         return res.status(404).send(`<!DOCTYPE html>
@@ -3484,7 +3485,12 @@ const router = Router();
 </head>
 <body>
   <script>
-    try { window.parent?.postMessage({ type: "VIP_UNAVAILABLE", reason }, "*"); } catch {}
+    (function(){
+      var payload = { type: "VIP_UNAVAILABLE", reason: ${safeReason}, exhausted: true, playerFrameUrl: window.location.href };
+      function emit(){ try { window.parent && window.parent.postMessage(payload, "*"); } catch(e) {} }
+      emit();
+      setTimeout(emit, 250);
+    })();
   </script>
 </body>
 </html>`);

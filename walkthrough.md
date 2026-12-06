@@ -1,3 +1,9 @@
+## 05/12/2026 — Correção do CI (`vizer.test.cjs`), Fail-Fast 404 VIP, Saimo `listed` Falso & AnimesDigital Episódios Contínuos
+- **CI (`server/services/vizerDomains.ts`):** removido follow de redirect para domínios não configurados em `checkVizerHealth` (mantendo `detectedNewDomain` para o Sentinela sem contatar domínio externo — corrigiu `tests/vizer.test.cjs` que bloqueava o deploy na **VPS Oracle** desde `v1.5.18`).
+- **VIP 404 Fail-Fast (`server/routes/videoScrapers.ts`):** corrigido `ReferenceError: reason is not defined` em `sendVipUnavailablePage` (agora interpola `reason`, inclui `playerFrameUrl` e reemite em `250ms` para trocar de servidor em `<50ms` em vez de esperar `10.5s`).
+- **Saimo `listed: true` falso (`server/routes/encontreiLookup.ts`):** `getPlaybackCataloguePresence` agora filtra `desativado.invalid` e `isServerBlacklisted(u)` antes de marcar `srv_saimo`/`srv_saimo_mp4`/`srv_saimo_hls` como listados.
+- **AnimesDigital episódios contínuos (`server/services/anidigitalResolver.ts`):** `resolveByTmdbId` agora soma o número real de episódios por temporada no SQLite quando `s=1` e `ep` excede a T1 (ex.: *Tokyo Revengers* `S1E25–E50`).
+
 ## 05/12/2026 — Correção do Alerta Repetitivo "Catálogo do Vizer Inacessível" (`adminSentinel.ts`, `vizerDomains.ts`)
 - **Causa raiz comprovada (local e VPS Oracle `147.15.57.146`):** `www.vizer.center` conecta TCP em `2ms` mas oscila frequentemente com TTFB `>7s`. Como o Sentinela usava timeout curto (`3s`), alertava já na **1ª falha** e apagava `notifiedHistory` ao recuperar, gerava loop de push a cada ~40 min mesmo com o catálogo local (`vizer-catalog.db`) 100% funcional.
 - **Correção aplicada:**

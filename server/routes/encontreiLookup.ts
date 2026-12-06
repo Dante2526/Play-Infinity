@@ -27,6 +27,7 @@ import path from "path";
 import { readHealthPrefix } from '../services/playbackHealth';
 import { checkVidsrcSeason } from "./vidsrcRoutes";
 import { getVizerDomainOrder, rememberVizerDomain } from "../services/vizerDomains";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import {
   isSqliteAvailable,
   findVizerDb,
@@ -2757,17 +2758,16 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
   const saimoStore = getSaimoStore();
   const saimoItem = saimoStore ? (tv ? saimoStore.findEpisode(id, season, episode) : saimoStore.findMovie(id)) : null;
   if (saimoItem) {
-    const hasDub = Array.isArray(saimoItem.servers?.saimo_dub) && saimoItem.servers.saimo_dub.length > 0;
-    const hasLeg = Array.isArray(saimoItem.servers?.saimo_leg) && saimoItem.servers.saimo_leg.length > 0;
+    const isValidSaimoUrl = (u: string) => Boolean(u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
+    const dubUrls = Array.isArray(saimoItem.servers?.saimo_dub) ? saimoItem.servers.saimo_dub.filter(isValidSaimoUrl) : [];
+    const legUrls = Array.isArray(saimoItem.servers?.saimo_leg) ? saimoItem.servers.saimo_leg.filter(isValidSaimoUrl) : [];
+    const hasDub = dubUrls.length > 0;
+    const hasLeg = legUrls.length > 0;
     if (hasDub || hasLeg) {
       // Saimo em duas variantes de servidor: HLS (ABR + multi-áudio, default
       // do /api/saimo-stream) e MP4 (início rápido). Cada variante só fica
-      // "listed" quando o título tem fonte daquele protocolo — o startup
-      // sonda apenas as variantes que existem de verdade.
-      const allSaimoUrls = [
-        ...(saimoItem.servers?.saimo_dub || []),
-        ...(saimoItem.servers?.saimo_leg || []),
-      ].filter((u: string) => u && !u.includes('desativado.invalid'));
+      // "listed" quando o título tem fonte válida (não desativada nem blacklisted).
+      const allSaimoUrls = [...dubUrls, ...legUrls];
       const isHlsUrl = (u: string) => /(\.m3u8|\.txt)(\?|$)/i.test(u) || u.includes('embedplayer2.xyz');
       const hasHls = allSaimoUrls.some(isHlsUrl);
       const hasMp4 = allSaimoUrls.some((u: string) => !isHlsUrl(u));
