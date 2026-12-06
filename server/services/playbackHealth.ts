@@ -26,7 +26,7 @@ export function createPlaybackHealthCache(options: { timeoutMs?: number; concurr
       timer = setTimeout(() => {
         controller.abort();
         resolve({ state: 'unknown', reason: 'timeout' });
-      }, options.timeoutMs ?? 4500);
+      }, options.timeoutMs ?? 7000);
     });
     const pending = Promise.race([
       Promise.resolve().then(() => probe(controller.signal)).catch(() => ({ state: 'unknown' as const, reason: 'network' })),

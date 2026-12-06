@@ -1,3 +1,7 @@
+## 06/12/2026 — Ajuste do Timeout de Sondagem Fria (`playbackStartup.ts`, `playbackHealth.ts`)
+- **Causa raiz comprovada em produção (`Tokyo Revengers S1E60`):** `/api/playback-health` respondeu `srv_anidigital: available` em **`4744ms`**, mas o cliente abortava aos **`4500ms`** (`244ms` antes!) — fazendo a 1ª tentativa falhar enquanto o servidor aquecia o cache, e a 2ª tentativa ("Tentar novamente") tocar na hora.
+- **Correção:** aumentado o teto de sondagem para `7500ms` em `src/services/playbackStartup.ts` e `7000ms` em `server/services/playbackHealth.ts` (servidores rápidos continuam abrindo na hora via `Promise.any`).
+
 ## 06/12/2026 — Data de Lançamento nos Episódios de Séries e Animes (`DetailsPage.tsx`, `NetflixPlayerSkin.tsx`)
 - **Alteração aplicada:** exibida a data de lançamento (`formatEpisodeAirDate(ep.air_date)`) em todos os episódios lançados na grade de `DetailsPage.tsx` (ao lado de `T{s}:E{e}`, mantendo o badge `Em breve • data` para futuros) e no drawer de episódios da `NetflixPlayerSkin.tsx`.
 

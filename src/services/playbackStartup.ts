@@ -117,7 +117,7 @@ export async function preparePlaybackStartup(
   const ctrl = new AbortController();
   const abort = () => ctrl.abort();
   signal.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(abort, 4500);
+  const timer = setTimeout(abort, 7500);
 
   const jobs = probeKeys.map(async key => {
     try {
