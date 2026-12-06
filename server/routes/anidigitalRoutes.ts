@@ -12,6 +12,7 @@ import {
 } from "../services/anidigitalResolver";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 
 export const anidigitalRouter = Router();
 
@@ -97,7 +98,11 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
 
   try {
     const upstream = await fetchWithValidatedRedirects(targetUrl, {
-      headers: { "User-Agent": STREAM_USER_AGENT },
+      headers: {
+        "User-Agent": STREAM_USER_AGENT,
+        Origin: "https://api.anivideo.net",
+        Referer: "https://api.anivideo.net/",
+      },
       signal: controller.signal,
       maxRedirects: 4,
       checkPrivateHost: isPrivateOrLocalHost,
@@ -121,7 +126,15 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
       return res.status(502).send("Manifesto HLS inválido");
     }
 
-    const rewritten = rewriteAnidigitalPlaylist(text, upstream.url || targetUrl);
+    // A CDN cdn-s01.mywallpaper-4k-image.net bloqueia XHR cross-origin de
+    // play-infinity.stream com HTTP 403 (exige Origin/Referer api.anivideo.net).
+    // Roteia variantes via /api/anidigital-stream e segmentos via /api/anidigital-segment.
+    const rewritten = rewriteAnidigitalPlaylist(text, upstream.url || targetUrl, (absUrl) => {
+      const enc = encodeURIComponent(absUrl);
+      const segSig = signProxyUrl(absUrl);
+      const isPlaylist = /\.m3u8(\?|$)/i.test(absUrl);
+      return `${isPlaylist ? "/api/anidigital-stream" : "/api/anidigital-segment"}?u=${enc}&sig=${segSig}`;
+    });
     res.status(200);
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -135,6 +148,93 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     }
     if (!res.headersSent) {
       return res.status(502).send("Manifest fetch error");
+    }
+  }
+});
+
+/**
+ * GET /api/anidigital-segment?u=<segment-CDN>&sig=<hmac>
+ * Proxy de segmentos HLS (.ts/.webp/.m4s) da CDN do AnimesDigital com
+ * Origin/Referer api.anivideo.net, eliminando 403 CORS no navegador.
+ */
+anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Response) => {
+  const targetUrl = String(req.query.u || "");
+  const sig = String(req.query.sig || "");
+
+  if (!targetUrl || !targetUrl.startsWith("http")) {
+    return res.status(400).send("URL inválida");
+  }
+  if (!sig || !verifyProxySignature(targetUrl, sig)) {
+    return res.status(403).send("Assinatura inválida");
+  }
+  if (!isAnidigitalCdnUrl(targetUrl) || isServerBlacklisted(targetUrl)) {
+    return res.status(403).send("Host não permitido");
+  }
+
+  try {
+    const parsedHost = new URL(targetUrl).hostname;
+    if (await isPrivateOrLocalHost(parsedHost)) {
+      return res.status(403).send("Host privado não permitido");
+    }
+  } catch {
+    return res.status(400).send("URL inválida");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  req.once("close", () => controller.abort());
+
+  try {
+    const upstreamHeaders: Record<string, string> = {
+      "User-Agent": STREAM_USER_AGENT,
+      Origin: "https://api.anivideo.net",
+      Referer: "https://api.anivideo.net/",
+    };
+    if (typeof req.headers.range === "string" && req.headers.range) {
+      upstreamHeaders.Range = req.headers.range;
+    }
+
+    const upstream = await fetchWithValidatedRedirects(targetUrl, {
+      headers: upstreamHeaders,
+      signal: controller.signal,
+      maxRedirects: 3,
+      checkPrivateHost: isPrivateOrLocalHost,
+      validateUrl: (u) => {
+        const s = u.toString();
+        return isAnidigitalCdnUrl(s) && !isServerBlacklisted(s);
+      },
+    });
+    clearTimeout(timer);
+
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(502).send(`Segment HTTP ${upstream.status}`);
+    }
+
+    res.status(upstream.status);
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    const ct = upstream.headers.get("content-type");
+    res.setHeader("Content-Type", ct && !ct.includes("image/webp") ? ct : "video/mp2t");
+    const cl = upstream.headers.get("content-length");
+    if (cl) res.setHeader("Content-Length", cl);
+    const cr = upstream.headers.get("content-range");
+    if (cr) res.setHeader("Content-Range", cr);
+
+    if (!upstream.body) return res.end();
+    const nodeStream = Readable.fromWeb(upstream.body as any);
+    nodeStream.on("error", () => {
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
+    });
+    nodeStream.pipe(res);
+  } catch (err: any) {
+    clearTimeout(timer);
+    if (err instanceof RedirectBlockedError) {
+      if (!res.headersSent) return res.status(err.statusCode).send(err.message);
+      return;
+    }
+    if (!res.headersSent) {
+      return res.status(502).send("Segment fetch error");
     }
   }
 });

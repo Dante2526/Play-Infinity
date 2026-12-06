@@ -687,25 +687,29 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
 
 /**
  * Rewrite do manifesto: converte URIs de segmento/playlist RELATIVAS em
- * ABSOLUTAS na CDN. Os segmentos NAO passam pelo proxy — o CDN do
- * animesdigital responde CORS * sem checagem de Referer, entao o hls.js
- * baixa direto (zero banda de video na VPS). Contrastar com o Saimo
- * (saimoRoutes.rewriteHlsPlaylist), que precisa rotear cada segmento pelo
- * /api/saimo-hls-segment porque o CDN FirePlayer exige Referer.
+ * ABSOLUTAS (ou em URLs same-origin assinadas via `rewriteUri` quando a CDN
+ * exige Origin/Referer da api.anivideo.net, evitando 403 CORS no navegador).
  */
-export function rewriteAnidigitalPlaylist(text: string, playlistUrl: string): string {
+export function rewriteAnidigitalPlaylist(
+  text: string,
+  playlistUrl: string,
+  rewriteUri?: (absUrl: string) => string
+): string {
   const basePath = playlistUrl.substring(0, playlistUrl.lastIndexOf("/") + 1);
-  const absolutize = (u: string): string => (u.startsWith("http") ? u : new URL(u, basePath).toString());
+  const resolveTarget = (u: string): string => {
+    const abs = u.startsWith("http") ? u : new URL(u, basePath).toString();
+    return rewriteUri ? rewriteUri(abs) : abs;
+  };
   return text
     .split("\n")
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
       if (trimmed.includes('URI="')) {
-        return trimmed.replace(/URI="([^"]+)"/, (_, uri) => `URI="${absolutize(uri)}"`);
+        return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${resolveTarget(uri)}"`);
       }
       if (trimmed.startsWith("#")) return trimmed;
-      return absolutize(trimmed);
+      return resolveTarget(trimmed);
     })
     .join("\n");
 }

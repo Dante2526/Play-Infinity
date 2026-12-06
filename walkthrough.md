@@ -1,3 +1,9 @@
+## 06/12/2026 — Proxy de Segmentos `/api/anidigital-segment` (Correção do 403 CORS em `cdn-s01.mywallpaper-4k-image.net`)
+- **Causa raiz comprovada:** `cdn-s01.mywallpaper-4k-image.net` bloqueia XHR cross-origin de `https://play-infinity.stream` com `HTTP 403` sem `Access-Control-Allow-Origin`, exigindo `Origin/Referer: https://api.anivideo.net`.
+- **Correção aplicada:**
+  1. **`server/services/anidigitalResolver.ts`:** `rewriteAnidigitalPlaylist` agora aceita callback `rewriteUri` para reescrever variantes e segmentos `.webp`/`.ts`.
+  2. **`server/routes/anidigitalRoutes.ts` & `server.ts`:** criado endpoint assinado `/api/anidigital-segment` (com `Origin/Referer: https://api.anivideo.net`, anti-SSRF, allowlist estrita e `liveStreamLimiter` 600 req/min) e atualizado `/api/anidigital-stream` para rotear segmentos por ele.
+
 ## 06/12/2026 — Suporte ao Novo Embed `api.anivideo.net/cdn/v1.*` no AnimesDigital (`S1E59–E60` de Tokyo Revengers e Lançamentos Recentes)
 - **Causa raiz comprovada:** no `encontrei.me`, a T4 dublada vai até `S4E8` (`S1E58`); os episódios `S1E59` e `S1E60` (*Santen Sensou Hen Ep 09 e 10*) estão no **AnimesDigital**, que migrou lançamentos recentes de `videohls.php?d=` para `<iframe src="https://api.anivideo.net/cdn/v1.<token>">` exigindo headers de navegação de iframe (`Sec-Fetch-Dest: iframe`, `Referer: https://animesdigital.org/`) e retornando o `.m3u8` em JSON escapado (`\/`).
 - **Correções aplicadas:**

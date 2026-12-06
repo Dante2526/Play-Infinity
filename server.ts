@@ -413,6 +413,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/saimo-hls-segment") ||
       req.path.startsWith("/nixplay-proxy") ||
       req.path.startsWith("/anidigital-stream") ||
+      req.path.startsWith("/anidigital-segment") ||
       req.path.startsWith("/md-proxy") ||
       req.path.startsWith("/byse-stream") ||
       req.path.startsWith("/byse-hls.js") ||
