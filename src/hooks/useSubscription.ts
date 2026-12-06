@@ -4,6 +4,7 @@ import { auth, db } from "../services/firebase";
 import { isAiStudioOrDevEnvironment } from "../utils/envUtils";
 import {
   deriveStatus,
+  isAdminEmail,
   parseTrialTimestamp,
   NO_TRIAL,
   TRIAL_DURATION_MS,
@@ -72,13 +73,20 @@ export function useSubscription() {
     let sawSignedInUser = false;
 
     // Timeout de segurança contra travamento de verificação:
-    // Se a conexão com o Firebase Auth / Firestore demorar mais de 4.5s,
-    // destrava o loading com base no cache local para evitar cobrança repentina ou tela travada.
+    // Em deploys pesados (download de novos chunks + cold boot do Auth/Firestore),
+    // 4.5s podia estourar antes da sessão restaurar. 8s evita destravar falso-negativo
+    // e preserva Premium se o cache local confirmar assinatura ativa.
     const safetyTimeout = window.setTimeout(() => {
       if (!disposed) {
+        const cached = readCachedSubscription();
+        if (cached?.isPremium || isAdminEmail(emailRef.current)) {
+          setIsPremium(true);
+          setIsPlus(cached?.isPlus ?? false);
+          setIsVitalicio(cached?.isVitalicio ?? isAdminEmail(emailRef.current));
+        }
         setLoading(false);
       }
-    }, 4500);
+    }, 8000);
 
     const clearExpiryTimer = () => {
       if (expiryTimerRef.current !== null) {
@@ -144,6 +152,18 @@ export function useSubscription() {
       if (user) {
         sawSignedInUser = true;
         emailRef.current = user.email || null;
+        // Bypass administrativo imediato: contas do dono já liberam Premium/Vitalício
+        // antes mesmo do onSnapshot responder — imune a cache frio pós-deploy.
+        if (isAdminEmail(user.email)) {
+          setIsPremium(true);
+          setIsVitalicio(true);
+          writeCachedSubscription({
+            isPremium: true,
+            isPlus: isPlus,
+            isVitalicio: true,
+          });
+          setLoading(false);
+        }
         let activeUnsubscribeSnap: (() => void) | null = null;
 
         const attachUserSubscriptionListener = (targetUser: any, retryAttempt = 0) => {
@@ -154,6 +174,12 @@ export function useSubscription() {
             userRef,
             async (snapshot) => {
               if (disposed || gen !== authGeneration) return;
+              // Pós-deploy pesado o Firestore pode emitir um snapshot inicial vindo
+              // do cache local vazio (fromCache=true, exists=false) antes do servidor
+              // responder. Ignora esse snapshot provisório para nunca piscar o Paywall.
+              if (snapshot.metadata?.fromCache && !snapshot.exists()) {
+                return;
+              }
               if (snapshot.exists()) {
                 const data = snapshot.data();
                 applyStatus(data);
@@ -194,6 +220,12 @@ export function useSubscription() {
                   console.warn("Silenced error:", e);
                 }
                 clearExpiryTimer();
+                if (isAdminEmail(emailRef.current)) {
+                  setIsPremium(true);
+                  setIsVitalicio(true);
+                  setLoading(false);
+                  return;
+                }
                 setIsPremium(isDev);
                 setTrial(NO_TRIAL);
                 setIsPlus(false);
@@ -249,13 +281,13 @@ export function useSubscription() {
                   console.warn("Silenced error:", retryErr);
                 }
                 if (disposed || gen !== authGeneration) return;
-                // Anti-Cobrança Repentina: preserva Premium se houver cache válido durante instabilidade de rede
+                // Anti-Cobrança Repentina: preserva Premium se for admin ou houver cache válido durante instabilidade de rede
                 const cachedSub = readCachedSubscription();
-                if (cachedSub?.isPremium) {
+                if (isAdminEmail(emailRef.current) || cachedSub?.isPremium) {
                   console.warn("[useSubscription] Rede transitória indisponível: preservando status Premium do cache local.");
                   setIsPremium(true);
-                  setIsPlus(cachedSub.isPlus ?? false);
-                  setIsVitalicio(cachedSub.isVitalicio ?? false);
+                  setIsPlus(cachedSub?.isPlus ?? false);
+                  setIsVitalicio(cachedSub?.isVitalicio ?? isAdminEmail(emailRef.current));
                   setLoading(false);
                   return;
                 }
@@ -285,14 +317,26 @@ export function useSubscription() {
         if (sawSignedInUser) {
           clearCachedSubscription();
         }
-        emailRef.current = null;
-        sawSignedInUser = false;
-        clearExpiryTimer();
-        setIsPremium(isDev);
-        setTrial(NO_TRIAL);
-        setIsPlus(false);
-        setIsVitalicio(false);
-        setLoading(false);
+        const finalizeSignedOut = () => {
+          if (disposed || gen !== authGeneration || auth.currentUser) return;
+          emailRef.current = null;
+          sawSignedInUser = false;
+          clearExpiryTimer();
+          setIsPremium(isDev);
+          setTrial(NO_TRIAL);
+          setIsPlus(false);
+          setIsVitalicio(false);
+          setLoading(false);
+        };
+        // No boot pós-deploy, aguarda authStateReady() antes de derrubar o
+        // cache otimista (isPremium=true) para false. Se a sessão persistida
+        // restaurar nesse intervalo, auth.currentUser já estará preenchido e
+        // o Paywall nunca chega a abrir.
+        if (!sawSignedInUser && typeof (auth as any).authStateReady === "function") {
+          (auth as any).authStateReady().then(finalizeSignedOut).catch(finalizeSignedOut);
+        } else {
+          finalizeSignedOut();
+        }
       }
     });
 

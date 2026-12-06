@@ -59,15 +59,19 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
   const cardFeeText = formatBrl(cardFee);
 
   // Anti "cobrança fantasma": só confirma/re-carrega quando o status saiu do
-  // loading (Firestore já respondeu). Se o modal abrir durante o boot da
-  // sessão (loading=true) com isPremium ainda falso, NADA acontece aqui —
-  // evita o alert + reload disparando em falso para clientes em dia.
+  // loading (Firestore já respondeu). Se o modal estava apenas na tela inicial
+  // ('intro', sem checkout/PIX iniciado) e a sessão confirmou Premium/Vitalício,
+  // fecha silenciosamente sem alert() nem reload brusco da página.
   useEffect(() => {
     if (isOpen && !subscriptionLoading && isPremium) {
-      alert("Pagamento reconhecido automaticamente pelo sistema! Seu Premium foi liberado.");
-      window.location.reload();
+      if (step === 'checkout' || pixData) {
+        alert("Pagamento reconhecido automaticamente pelo sistema! Seu Premium foi liberado.");
+        window.location.reload();
+      } else {
+        onClose();
+      }
     }
-  }, [isOpen, isPremium, subscriptionLoading]);
+  }, [isOpen, isPremium, subscriptionLoading, step, pixData, onClose]);
 
   useEffect(() => {
     let cancelled = false;

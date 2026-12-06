@@ -282,3 +282,13 @@ test('guarda de fonte: safeStorage inclui a chave do cache na limpeza de logout'
   assert.ok(src.includes('"playinfinity_cached_subscription"'),
     'clearLocalUserData deve remover playinfinity_cached_subscription (troca de conta não pode herdar premium)');
 });
+
+test('guarda de fonte: useSubscription ignora snapshot frio fromCache vazio e aguarda authStateReady no boot', () => {
+  const src = read('src/hooks/useSubscription.ts');
+  assert.ok(/snapshot\.metadata\?\.fromCache\s*&&\s*!snapshot\.exists\(\)/.test(src),
+    'onSnapshot deve ignorar snapshot vazio vindo do cache local pós-deploy');
+  assert.ok(/authStateReady/.test(src),
+    'boot null do onAuthStateChanged deve aguardar authStateReady() antes de zerar isPremium');
+  assert.ok(/isAdminEmail\(user\.email\)/.test(src),
+    'contas administrativas devem liberar isPremium/isVitalicio imediatamente no onAuthStateChanged');
+});
