@@ -14,14 +14,14 @@ export function rememberVizerDomain(raw: string) {
  * homepage. A failed domain does not imply cached files or media are offline. */
 export async function checkVizerHealth(options: { timeoutMs?: number; phaseTimeoutMs?: number } = {}) {
   const started = Date.now();
-  const deadline = AbortSignal.timeout(options.timeoutMs ?? 10000);
+  const deadline = AbortSignal.timeout(options.timeoutMs ?? 12000);
   let lastStatus = 0;
   let lastError = 'Não foi possível conectar aos domínios configurados do Vizer.';
   let detectedNewDomain: string | undefined = undefined;
   const first = getVizerDomainOrder()[0];
   for (const base of getVizerDomainOrder()) {
     if (deadline.aborted) break;
-    const signal = AbortSignal.any([deadline, AbortSignal.timeout(options.phaseTimeoutMs ?? 3000)]);
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(options.phaseTimeoutMs ?? 6000)]);
     let url = base + '/series/online/';
     try {
       for (let hop = 0; hop < 4; hop++) {

@@ -1,3 +1,9 @@
+## 05/12/2026 — Correção do Alerta Repetitivo "Catálogo do Vizer Inacessível" (`adminSentinel.ts`, `vizerDomains.ts`)
+- **Causa raiz comprovada (local e VPS Oracle `147.15.57.146`):** `www.vizer.center` conecta TCP em `2ms` mas oscila frequentemente com TTFB `>7s`. Como o Sentinela usava timeout curto (`3s`), alertava já na **1ª falha** e apagava `notifiedHistory` ao recuperar, gerava loop de push a cada ~40 min mesmo com o catálogo local (`vizer-catalog.db`) 100% funcional.
+- **Correção aplicada:**
+  1. **`server/services/adminSentinel.ts`:** aumentado timeout da checagem (`phaseTimeoutMs: 6500`, `timeoutMs: 14000`); mudança real de domínio (`isDomainChange`) continua alertando na hora, mas timeout/oscilação agora exige **3 rodadas seguidas (~60 min)** via `channelConsecutiveFails` (persistido no Firestore), usa cooldown próprio de **6h** e não reseta `notifiedHistory` numa oscilação pontual.
+  2. **`server/services/vizerDomains.ts`:** defaults ajustados de `3000ms`/`10000ms` para `6000ms`/`12000ms`.
+
 ## 05/12/2026 — Ajuste do Pular Abertura para 40 segundos (`VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx` e wrappers de player)
 - **Alteração aplicada:** padrão do botão **Pular Abertura** (`Tecla S` / voz / clique) alterado de `35s` para **40s** (com migração automática de `localStorage` antigo `35 → 40`) em `VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx`, `videoScrapers.ts`, `filmeflixResolver.ts`, `saimoRoutes.ts`, `streamtapeRoutes.ts`, `anidigitalResolver.ts` e `mixdrop.ts`.
 
