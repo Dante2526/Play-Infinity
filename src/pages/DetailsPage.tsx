@@ -189,6 +189,11 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
             <span className="text-[11px] font-bold text-orange-400/90 tracking-wide">
               T{selectedSeason}:E{ep.ep}
             </span>
+            {airDateFormatted && !isUpcoming && (
+              <span className="text-[11px] text-neutral-400 font-medium whitespace-nowrap">
+                • {airDateFormatted}
+              </span>
+            )}
             <h4 className={`text-sm font-bold transition-colors truncate max-w-full ${watched ? "text-neutral-300 opacity-80" : isUpcoming ? "text-neutral-300" : "text-white group-hover:text-orange-400"}`}>
               {ep.name}
             </h4>

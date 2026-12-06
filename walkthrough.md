@@ -1,3 +1,6 @@
+## 06/12/2026 — Data de Lançamento nos Episódios de Séries e Animes (`DetailsPage.tsx`, `NetflixPlayerSkin.tsx`)
+- **Alteração aplicada:** exibida a data de lançamento (`formatEpisodeAirDate(ep.air_date)`) em todos os episódios lançados na grade de `DetailsPage.tsx` (ao lado de `T{s}:E{e}`, mantendo o badge `Em breve • data` para futuros) e no drawer de episódios da `NetflixPlayerSkin.tsx`.
+
 ## 06/12/2026 — Integração do Streamberry (3ª Fonte Live + Vidara HD `srv_vidara` + Lulu HD `srv_lulu`)
 - **Arquitetura validada direto na VPS Oracle (`147.15.57.146`):** `streamberry.com.br/api/v1` responde JSON limpo em `0,38s` sem cookie e sem Cloudflare.
 - **Alterações aplicadas:**

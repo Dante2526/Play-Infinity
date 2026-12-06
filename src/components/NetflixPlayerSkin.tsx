@@ -39,7 +39,7 @@ import { savePlaybackProgress } from "../services/playbackHistory";
 import { getTimelinePreviewImages } from "../services/tmdb";
 import { Capacitor } from "@capacitor/core";
 import { parseVtt, findActiveSubtitleText, type VttCue } from "../utils/vttParser";
-import { computeNextEpisode } from "../utils/playerIntegration";
+import { computeNextEpisode, formatEpisodeAirDate } from "../utils/playerIntegration";
 import { PiP } from "../utils/pipPlugin";
 
 export interface NetflixPlayerStatus {
@@ -67,6 +67,7 @@ interface NetflixPlayerSkinProps {
     name?: string;
     overview?: string;
     still_path?: string;
+    air_date?: string;
   }>;
   catalogVerifiedEpisodes?: number[];
   onClose: () => void;
@@ -2971,9 +2972,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                           </span>
                         )}
                         <div className="min-w-0 flex-1">
-                          <span className="font-semibold text-sm block truncate text-neutral-200">
-                            {ep.name ? `${epNum}. ${ep.name}` : `Episódio ${epNum}`}
-                          </span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-semibold text-sm truncate text-neutral-200">
+                              {ep.name ? `${epNum}. ${ep.name}` : `Episódio ${epNum}`}
+                            </span>
+                            {formatEpisodeAirDate(ep.air_date) && (
+                              <span className="text-[10px] text-neutral-400 font-medium whitespace-nowrap shrink-0">
+                                • {formatEpisodeAirDate(ep.air_date)}
+                              </span>
+                            )}
+                          </div>
                           {ep.overview && (
                             <p className="text-[11px] text-neutral-400 line-clamp-1 mt-0.5 font-normal">
                               {ep.overview}
