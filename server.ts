@@ -396,8 +396,6 @@ process.on("uncaughtException", (err) => {
     
     "/vidsrc-stream",
     "/vidsrc-player",
-    "/filmeflix-lookup",
-    "/filmeflix-proxy-iframe",
     "/nixplay"
   ];
 
