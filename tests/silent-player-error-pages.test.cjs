@@ -165,6 +165,7 @@ test('rotas de player convergiram para o helper silencioso compartilhado', () =>
     'server/routes/saimoRoutes.ts',
     'server/routes/anidigitalRoutes.ts',
     'server/routes/filmeflixRoutes.ts',
+    'server/routes/streamberryRoutes.ts',
   ];
   for (const rel of consumers) {
     const content = fs.readFileSync(path.join(REPO, rel), 'utf8');

@@ -6,7 +6,7 @@ import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix } from '../services/playbackHealth';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
 const check = createPlaybackHealthCache();
 const router = Router();
 
@@ -144,6 +144,22 @@ router.get('/api/playback-health' , async (req, res) => {
       }
       const result = await probeHealthMedia(lookup.streamUrl, signal);
       return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/filmeflix-proxy-iframe?${ffParams}` } : {}) };
+    }
+    if (key === 'srv_vidara' || key === 'srv_lulu') {
+      const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
+      if (!cleanName) return { state: 'unknown', reason: 'missing_title' };
+      const sbProvider = key === 'srv_lulu' ? 'lulu' : 'vidara';
+      const sbParams = new URLSearchParams({ provider: sbProvider, id, type, name: cleanName });
+      if (type === 'tv') {
+        sbParams.set('s', String(season));
+        sbParams.set('e', String(episode));
+      }
+      const lookup = await json(origin + '/api/streamberry-lookup?' + sbParams, signal).catch(() => null);
+      if (!lookup || !lookup.available || !lookup.streamUrl) {
+        return { state: 'unavailable', reason: 'not_in_streamberry' };
+      }
+      const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
+      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/streamberry-proxy-iframe?${sbParams}` } : {}) };
     }
     if (key === 'srv_mixdrop' || key === 'srv_streamtape') {
       let resolved;

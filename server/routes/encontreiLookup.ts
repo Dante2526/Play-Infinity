@@ -28,6 +28,7 @@ import { readHealthPrefix } from '../services/playbackHealth';
 import { checkVidsrcSeason } from "./vidsrcRoutes";
 import { getVizerDomainOrder, rememberVizerDomain } from "../services/vizerDomains";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { extractStreamberryCatalogIds, fetchStreamberryPlayers } from "../services/streamberryResolver";
 import {
   isSqliteAvailable,
   findVizerDb,
@@ -2737,7 +2738,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   if (cachedByse) {
     return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || 'Dublado', source: 'encontrei' as const }];
   }
-  return (await Promise.all((['encontrei', 'vizer'] as const).map(async source => {
+  const found = (await Promise.all((['encontrei', 'vizer'] as const).map(async source => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = async () => {
       const entry = source === 'encontrei' ? (tv ? _encontreiEpisodeIndex.get(key) : _encontreiMovieIndex.get(id)) : (tv ? _vizerEpisodeIndex.get(key) : _vizerMovieIndex.get(id));
@@ -2801,6 +2802,43 @@ export async function getByseSources(id: number, season?: number, episode?: numb
     try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 12000); })]); }
     catch { return null; } finally { clearTimeout(timer); }
   }))).filter((x): x is NonNullable<typeof x> => !!x).sort((a,b) => Number(a.audio !== 'Dublado') - Number(b.audio !== 'Dublado'));
+
+  // 3ª fonte live de catálogo (Streamberry, sem cookie, 0.38s da VPS):
+  // acionada apenas quando encontrei + vizer não retornaram BYSE e há título informado.
+  if (found.length === 0 && name && name.trim().length >= 2) {
+    try {
+      const sbCat = await fetchStreamberryPlayers({
+        id,
+        type: tv ? "tv" : "movie",
+        season,
+        episode,
+        name,
+        force: refresh,
+      });
+      const sbIds = extractStreamberryCatalogIds(sbCat.players);
+      if (sbIds) {
+        const liveServers: Record<string, string> = {};
+        const serverAudio: Record<string, string> = {};
+        if (sbIds.byse) { liveServers.byse = sbIds.byse; serverAudio.byse = sbIds.audio; }
+        if (sbIds.mixdrop) { liveServers.mixdrop = sbIds.mixdrop; serverAudio.mixdrop = sbIds.audio; }
+        if (sbIds.streamtape) { liveServers.streamtape = sbIds.streamtape; serverAudio.streamtape = sbIds.audio; }
+        if (Object.keys(liveServers).length) {
+          const prevLive = _liveDiscoveredServers.get(liveKey) || { servers: {}, server_audio: {} };
+          if (_liveDiscoveredServers.size >= 2000) _liveDiscoveredServers.delete(_liveDiscoveredServers.keys().next().value!);
+          _liveDiscoveredServers.set(liveKey, {
+            servers: { ...prevLive.servers, ...liveServers },
+            server_audio: { ...prevLive.server_audio, ...serverAudio },
+          });
+        }
+        if (sbIds.byse) {
+          return [{ fileId: sbIds.byse, audio: sbIds.audio, source: 'encontrei' as const }];
+        }
+      }
+    } catch {
+      /* fallback silencioso */
+    }
+  }
+  return found;
 }
 
 // Snapshot hints only: absent entries are NOT proof that a provider lacks content.

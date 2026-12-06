@@ -109,7 +109,7 @@ export async function preparePlaybackStartup(
 
   // Cold BYSE resolves directly inside its iframe (12s budget) without spawning a duplicate PoW in health probe.
   const probeKeys = candidates
-    .filter(k => ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly'].includes(k) && (k !== 'srv_byse' || hints[k]?.warm))
+    .filter(k => ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'].includes(k) && (k !== 'srv_byse' || hints[k]?.warm))
     .slice(0, 2);
 
   const health: ServerHealthMap = {};
@@ -166,6 +166,12 @@ export async function preparePlaybackStartup(
       try {
         const url = new URL(value.iframeUrl, 'https://local');
         if (url.origin === 'https://local' && url.pathname === '/api/filmeflix-proxy-iframe') urls[key] = url.pathname + url.search;
+      } catch {}
+    }
+    if ((key === 'srv_vidara' || key === 'srv_lulu') && value.iframeUrl) {
+      try {
+        const url = new URL(value.iframeUrl, 'https://local');
+        if (url.origin === 'https://local' && url.pathname === '/api/streamberry-proxy-iframe') urls[key] = url.pathname + url.search;
       } catch {}
     }
   }

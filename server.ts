@@ -396,6 +396,8 @@ process.on("uncaughtException", (err) => {
     
     "/vidsrc-stream",
     "/vidsrc-player",
+    "/streamberry-lookup",
+    "/streamberry-proxy-iframe",
     "/nixplay"
   ];
 
@@ -414,6 +416,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/nixplay-proxy") ||
       req.path.startsWith("/anidigital-stream") ||
       req.path.startsWith("/anidigital-segment") ||
+      req.path.startsWith("/streamberry-hls") ||
       req.path.startsWith("/md-proxy") ||
       req.path.startsWith("/byse-stream") ||
       req.path.startsWith("/byse-hls.js") ||
@@ -466,6 +469,7 @@ import streamtapeRouter from "./server/routes/streamtapeRoutes";
 import { saimoRouter } from "./server/routes/saimoRoutes";
 import { anidigitalRouter } from "./server/routes/anidigitalRoutes";
 import { filmeflixRouter } from "./server/routes/filmeflixRoutes";
+import { streamberryRouter } from "./server/routes/streamberryRoutes";
 
 import { adminOpsRouter } from "./server/routes/adminOps";
 import { requireAdminAuth } from './server/middlewares/requireAdminAuth';
@@ -489,6 +493,7 @@ app.use(streamtapeRouter);
 app.use(saimoRouter);
 app.use(anidigitalRouter);
 app.use(filmeflixRouter);
+app.use(streamberryRouter);
 app.use(serverBlocksRouter);
 app.use("/api/admin", adminOpsRouter);
 app.use(userOpsRouter);

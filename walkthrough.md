@@ -1,3 +1,11 @@
+## 06/12/2026 — Integração do Streamberry (3ª Fonte Live + Vidara HD `srv_vidara` + Lulu HD `srv_lulu`)
+- **Arquitetura validada direto na VPS Oracle (`147.15.57.146`):** `streamberry.com.br/api/v1` responde JSON limpo em `0,38s` sem cookie e sem Cloudflare.
+- **Alterações aplicadas:**
+  1. **`server/services/streamberryResolver.ts` & `server/routes/streamberryRoutes.ts`:** cliente Streamberry (filmes + séries com mapeamento contínuo TMDB, cache 6h/15m, dedupe *in-flight*, prioridade estrita Dublado PT-BR), extrator **Vidara** (`POST /api/stream`), extrator **Lulu** (unpack Dean Edwards + anti-SSRF), proxy HLS assinado `/api/streamberry-hls` e wrapper same-origin `WATCHPLAY_STATUS`.
+  2. **`server/routes/encontreiLookup.ts`:** Streamberry plugado como **3ª fonte live** em `getByseSources` (alimenta `BYSE`, `MixDrop` e `StreamTape` com lançamentos do mesmo dia sem cookie e sem banda extra na VPS).
+  3. **`server.ts`, `server/routes/playbackHealth.ts`, `server/routes/adminOps.ts`, `src/data/streamingAllowlist.ts`, `src/data/additionalVodServers.ts`, `src/components/VideoPlayerModal.tsx`, `src/components/NetflixPlayerSkin.tsx`, `src/services/playbackStartup.ts`, `src/utils/playerIntegration.ts`:** homologados domínios, adicionados **Vidara HD** e **Lulu HD** na `NetflixPlayerSkin`, menu **Áudio / Servidor**, health probes e `ServerBlocksAdmin`.
+- **Verificação:** testes unitários (`streamberry-resolver`, `admin-health-providers`, `silent-player-error-pages`, `admin-new-server-blocks`, `blacklist-allowlist-guard`, `playback-health`, `playback-startup`) + prova real HTTP ponta a ponta em *Cara-de-Barro (1400940)* para **Vidara HD** e **Lulu HD** (HTTP 200/206 + sync byte `0x47` MPEG-TS).
+
 ## 06/12/2026 — Proxy de Segmentos `/api/anidigital-segment` (Correção do 403 CORS em `cdn-s01.mywallpaper-4k-image.net`)
 - **Causa raiz comprovada:** `cdn-s01.mywallpaper-4k-image.net` bloqueia XHR cross-origin de `https://play-infinity.stream` com `HTTP 403` sem `Access-Control-Allow-Origin`, exigindo `Origin/Referer: https://api.anivideo.net`.
 - **Correção aplicada:**

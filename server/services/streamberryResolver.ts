@@ -1,0 +1,775 @@
+/**
+ * ============================================================================
+ * PLAY INFINITY — RESOLVER STREAMBERRY (3ª FONTE LIVE + VIDARA HD + LULU HD)
+ * ============================================================================
+ *
+ * Validado direto da VPS Oracle (06/12/2026):
+ *   1. API pública JSON sem cookie e sem Cloudflare Challenge (0,38s da VPS):
+ *      - Filme: GET https://streamberry.com.br/api/v1/movies/<slug>-<tmdbId> (ou <slug>)
+ *      - Série: GET https://streamberry.com.br/api/v1/series/<slug>-<tmdbId> (ou <slug>)
+ *        (já retorna seasons[].episodes[].players[] em 1 única requisição).
+ *   2. 3ª Fonte Live de Catálogo: extrai fileIds de BYSE, MixDrop e StreamTape
+ *      para lançamentos recentes que ainda não entraram no encontrei/vizer (zero
+ *      banda extra na VPS Oracle).
+ *   3. Vidara HD (srv_vidara): POST https://czzbgnw.com/api/stream { filecode }
+ *      → master.m3u8 1080p Dublado PT-BR (token IP-bound → proxy HLS assinado).
+ *   4. Lulu HD (srv_lulu): GET https://lplaygo.com/e/<id> → unpack Dean Edwards
+ *      → master.m3u8 1080p Dublado PT-BR (exige Referer → proxy HLS assinado).
+ */
+
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { isPrivateOrLocalHost } from "../utils/helpers";
+import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+
+export const STREAMBERRY_BASE = "https://streamberry.com.br";
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const VIDARA_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:czzbgnw\.com|vidara\.(?:to|so|org|net))$/i;
+const LULU_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:lplaygo\.com|luluvdo\.com|lulustream\.com|luluvid\.com)$/i;
+const STREAMBERRY_CDN_HOST_RE =
+  /^(?:[a-z0-9-]+\.)*(?:s1q2105\.com|cdn-tnmr\.org|czzbgnw\.com|lplaygo\.com|vidara\.(?:to|so|org|net)|luluvdo\.com|lulustream\.com)$/i;
+
+export type StreamberryProvider = "vidara" | "lulu";
+
+export interface StreamberryPlayerEntry {
+  serverName: string;
+  embedUrl: string;
+  audio: "dub" | "leg";
+  quality?: string;
+}
+
+export interface StreamberryCatalogIds {
+  byse?: string;
+  mixdrop?: string;
+  streamtape?: string;
+  audio: "Dublado" | "Legendado";
+}
+
+export interface StreamberryStreamResolution {
+  available: boolean;
+  provider: StreamberryProvider;
+  m3u8?: string;
+  referer?: string;
+  origin?: string;
+  title?: string;
+  audio: "dub" | "leg";
+  resolvedAt: number;
+}
+
+const CATALOG_TTL_OK = 6 * 60 * 60 * 1000; // 6h
+const CATALOG_TTL_FAIL = 15 * 60 * 1000; // 15min
+const STREAM_TTL_OK = 2 * 60 * 60 * 1000; // 2h
+const STREAM_TTL_FAIL = 10 * 60 * 1000; // 10min
+const MAX_CACHE_ENTRIES = 600;
+
+interface CachedPlayers {
+  players: StreamberryPlayerEntry[];
+  title?: string;
+  resolvedAt: number;
+}
+
+const playersCache = new Map<string, CachedPlayers>();
+const playersInFlight = new Map<string, Promise<CachedPlayers>>();
+const streamCache = new Map<string, StreamberryStreamResolution>();
+const streamInFlight = new Map<string, Promise<StreamberryStreamResolution>>();
+
+export function clearStreamberryCache(): void {
+  playersCache.clear();
+  playersInFlight.clear();
+  streamCache.clear();
+  streamInFlight.clear();
+}
+
+export function slugifyStreamberryTitle(title: string): string {
+  if (!title || typeof title !== "string") return "";
+  return title
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|Season\s*\d+|\d+ª\s*Temp(?:orada)?|Epis[óo]dio\s*\d+).*$/i, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 90);
+}
+
+export function isVidaraEmbedUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && VIDARA_EMBED_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isLuluEmbedUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && LULU_EMBED_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isStreamberryCdnUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && STREAMBERRY_CDN_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function unpackDeanEdwards(html: string): string {
+  const pm = html.match(/eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/);
+  if (!pm) return "";
+  let p = pm[1].replace(/\\'/g, "'");
+  const a = Number(pm[2]);
+  let c = Number(pm[3]);
+  const k = pm[4].split("|");
+  if (!Number.isFinite(a) || a < 2 || a > 36 || !Number.isFinite(c) || c > 2000) return "";
+  while (c--) {
+    if (k[c]) {
+      p = p.replace(new RegExp(`\\b${c.toString(a)}\\b`, "g"), k[c]);
+    }
+  }
+  return p;
+}
+
+function setBounded<T>(map: Map<string, T>, key: string, value: T) {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
+  map.set(key, value);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
+  const { timeoutMs = 5000, ...rest } = init;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "pt-BR,pt;q=0.9",
+        ...(rest.headers as Record<string, string> | undefined),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizePlayersList(rawPlayers: any[]): StreamberryPlayerEntry[] {
+  if (!Array.isArray(rawPlayers)) return [];
+  const list: StreamberryPlayerEntry[] = [];
+  for (const p of rawPlayers) {
+    if (!p || p.isActive === false) continue;
+    const embedUrl = String(p.embedUrl || p.url || "").trim();
+    if (!embedUrl || !embedUrl.startsWith("https://") || isServerBlacklisted(embedUrl)) continue;
+    const serverName = String(p.serverName || p.name || "").trim();
+    const audioRaw = `${p.audioType || ""} ${serverName}`.toUpperCase();
+    const isLeg = /\bLEGENDADO\b|\bLEG\b|\bSUB\b/.test(audioRaw) && !/\bDUBLADO\b|\bDUB\b|\bNACIONAL\b/.test(audioRaw);
+    list.push({
+      serverName,
+      embedUrl,
+      audio: isLeg ? "leg" : "dub",
+      quality: p.quality ? String(p.quality) : undefined,
+    });
+  }
+  // Prioridade estrita PT-BR (AGENTS.md §1.4): Dublado sempre antes de Legendado
+  list.sort((a, b) => (a.audio === b.audio ? 0 : a.audio === "dub" ? -1 : 1));
+  return list;
+}
+
+function extractEpisodePlayersFromSeries(seriesData: any, season: number, episode: number): StreamberryPlayerEntry[] {
+  const seasons: any[] = Array.isArray(seriesData?.seasons) ? seriesData.seasons : [];
+  if (!seasons.length) return [];
+
+  const getSeasonNum = (s: any, idx: number) => Number(s?.seasonNumber ?? s?.number ?? idx + 1);
+  const getEpNum = (ep: any, idx: number) => Number(ep?.episodeNumber ?? ep?.number ?? idx + 1);
+
+  const exactSeason = seasons.find((s, i) => getSeasonNum(s, i) === season);
+  if (exactSeason && Array.isArray(exactSeason.episodes)) {
+    const exactEp = exactSeason.episodes.find((ep: any, i: number) => getEpNum(ep, i) === episode);
+    if (exactEp) return normalizePlayersList(exactEp.players || []);
+  }
+
+  // Mapeamento contínuo TMDB (s=1 com episódio maior que a T1): soma os tamanhos das temporadas
+  if (season === 1 && episode > 1 && seasons.length > 1) {
+    const ordered = [...seasons].sort((a, b) => getSeasonNum(a, 0) - getSeasonNum(b, 0));
+    let offset = 0;
+    for (const sObj of ordered) {
+      const eps: any[] = Array.isArray(sObj?.episodes) ? sObj.episodes : [];
+      const maxInSeason = eps.reduce((acc, ep, i) => Math.max(acc, getEpNum(ep, i)), 0);
+      if (maxInSeason <= 0) continue;
+      if (episode <= offset + maxInSeason) {
+        const relEp = episode - offset;
+        const hit = eps.find((ep, i) => getEpNum(ep, i) === relEp);
+        if (hit) return normalizePlayersList(hit.players || []);
+        return [];
+      }
+      offset += maxInSeason;
+    }
+  }
+  return [];
+}
+
+/**
+ * Consulta a API pública do Streamberry e retorna a lista de players normalizada
+ * (ordenada com Dublado PT-BR na frente). Resultado é cacheado e deduplicado.
+ */
+export async function fetchStreamberryPlayers(opts: {
+  id?: string | number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name: string;
+  force?: boolean;
+}): Promise<CachedPlayers> {
+  const cleanName = String(opts.name || "")
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|\d+ª\s*Temp).*$/i, "")
+    .trim();
+  const s = Math.max(1, Number(opts.season) || 1);
+  const e = Math.max(1, Number(opts.episode) || 1);
+  const tmdbNum = opts.id && /^\d+$/.test(String(opts.id)) ? String(opts.id) : "";
+  const key =
+    opts.type === "tv"
+      ? `tv:${tmdbNum || slugifyStreamberryTitle(cleanName)}:${s}:${e}`
+      : `movie:${tmdbNum || slugifyStreamberryTitle(cleanName)}`;
+
+  if (!opts.force) {
+    const cached = playersCache.get(key);
+    if (cached) {
+      const ttl = cached.players.length > 0 ? CATALOG_TTL_OK : CATALOG_TTL_FAIL;
+      if (Date.now() - cached.resolvedAt < ttl) return cached;
+    }
+  }
+
+  const existing = playersInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<CachedPlayers> => {
+    const empty: CachedPlayers = { players: [], resolvedAt: Date.now() };
+    const slug = slugifyStreamberryTitle(cleanName);
+    if (!slug) {
+      setBounded(playersCache, key, empty);
+      return empty;
+    }
+
+    const section = opts.type === "movie" ? "movies" : "series";
+    const candidates = [
+      ...(tmdbNum ? [`${STREAMBERRY_BASE}/api/v1/${section}/${slug}-${tmdbNum}`] : []),
+      `${STREAMBERRY_BASE}/api/v1/${section}/${slug}`,
+    ];
+
+    for (const url of candidates) {
+      try {
+        const res = await fetchWithTimeout(url, {
+          headers: { Referer: `${STREAMBERRY_BASE}/`, Accept: "application/json" },
+          timeoutMs: 4500,
+        });
+        if (!res.ok) continue;
+        const data: any = await res.json().catch(() => null);
+        if (!data || data.error) continue;
+        // Se tmdbNum foi informado e o item tem tmdbId diferente, ignora falso match por homônimo
+        if (tmdbNum && data.tmdbId && String(data.tmdbId) !== tmdbNum) continue;
+
+        const players =
+          opts.type === "movie"
+            ? normalizePlayersList(data.players || [])
+            : extractEpisodePlayersFromSeries(data, s, e);
+
+        const hit: CachedPlayers = {
+          players,
+          title: String(data.title || cleanName),
+          resolvedAt: Date.now(),
+        };
+        setBounded(playersCache, key, hit);
+        return hit;
+      } catch {
+        continue;
+      }
+    }
+
+    setBounded(playersCache, key, empty);
+    return empty;
+  })().finally(() => {
+    playersInFlight.delete(key);
+  });
+
+  playersInFlight.set(key, job);
+  return job;
+}
+
+/**
+ * Extrai fileIds de BYSE, MixDrop e StreamTape dos players do Streamberry
+ * (priorizando estritamente Dublado PT-BR) para usar o Streamberry como
+ * 3ª fonte live de catálogo com zero banda extra na VPS Oracle.
+ */
+export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]): StreamberryCatalogIds | null {
+  if (!players.length) return null;
+  const pickForAudio = (audio: "dub" | "leg"): StreamberryCatalogIds | null => {
+    const subset = players.filter((p) => p.audio === audio);
+    let byse: string | undefined;
+    let mixdrop: string | undefined;
+    let streamtape: string | undefined;
+    for (const p of subset) {
+      const u = p.embedUrl;
+      if (!byse && /byse[a-z0-9-]*\.[a-z]+\/e\/([a-zA-Z0-9_-]+)/i.test(u)) {
+        byse = u.match(/\/e\/([a-zA-Z0-9_-]+)/i)?.[1];
+      } else if (!mixdrop && /(?:mixdrop|mxdrop)\.[a-z]+\/e\/([a-zA-Z0-9_-]+)/i.test(u)) {
+        mixdrop = u.match(/\/e\/([a-zA-Z0-9_-]+)/i)?.[1];
+      } else if (!streamtape && /streamtape\.[a-z]+\/e\/([a-zA-Z0-9_-]+)/i.test(u)) {
+        streamtape = u.match(/\/e\/([a-zA-Z0-9_-]+)/i)?.[1];
+      }
+    }
+    if (!byse && !mixdrop && !streamtape) return null;
+    return {
+      ...(byse ? { byse } : {}),
+      ...(mixdrop ? { mixdrop } : {}),
+      ...(streamtape ? { streamtape } : {}),
+      audio: audio === "dub" ? "Dublado" : "Legendado",
+    };
+  };
+  return pickForAudio("dub") || pickForAudio("leg");
+}
+
+/** Extrai master.m3u8 do Vidara via POST /api/stream { filecode }. */
+export async function extractVidaraM3u8(embedUrl: string): Promise<{ m3u8: string; origin: string; referer: string } | null> {
+  if (!isVidaraEmbedUrl(embedUrl) || isServerBlacklisted(embedUrl)) return null;
+  try {
+    const parsed = new URL(embedUrl);
+    if (await isPrivateOrLocalHost(parsed.hostname)) return null;
+    const filecode = parsed.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/)?.[1];
+    if (!filecode) return null;
+
+    const apiUrl = `${parsed.origin}/api/stream`;
+    const res = await fetchWithTimeout(apiUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: parsed.origin,
+        Referer: embedUrl,
+      },
+      body: JSON.stringify({ filecode }),
+      timeoutMs: 5000,
+    });
+    if (!res.ok) return null;
+    const data: any = await res.json().catch(() => null);
+    const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
+    if (!rawUrl || !isStreamberryCdnUrl(rawUrl) || isServerBlacklisted(rawUrl)) return null;
+    const cdnHost = new URL(rawUrl).hostname;
+    if (await isPrivateOrLocalHost(cdnHost)) return null;
+    return { m3u8: rawUrl, origin: parsed.origin, referer: `${parsed.origin}/` };
+  } catch {
+    return null;
+  }
+}
+
+/** Extrai master.m3u8 do Lulu (lplaygo.com) via unpack Dean Edwards com proteção anti-SSRF. */
+export async function extractLuluM3u8(embedUrl: string): Promise<{ m3u8: string; origin: string; referer: string } | null> {
+  if (!isLuluEmbedUrl(embedUrl) || isServerBlacklisted(embedUrl)) return null;
+  try {
+    let currentUrl = embedUrl;
+    let html = "";
+    let finalOrigin = new URL(embedUrl).origin;
+
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isLuluEmbedUrl(currentUrl) || isServerBlacklisted(currentUrl)) return null;
+      const parsed = new URL(currentUrl);
+      if (await isPrivateOrLocalHost(parsed.hostname)) return null;
+      finalOrigin = parsed.origin;
+      const res = await fetchWithTimeout(currentUrl, {
+        timeoutMs: 5000,
+        redirect: "manual",
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) return null;
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      if (!res.ok) return null;
+      html = await res.text();
+      break;
+    }
+
+    if (!html) return null;
+    const unpacked = unpackDeanEdwards(html);
+    const combined = `${html}\n${unpacked}`.replace(/\\\//g, "/");
+    for (const m of combined.matchAll(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/gi)) {
+      const candidate = m[0].replace(/&amp;/g, "&").trim();
+      if (isStreamberryCdnUrl(candidate) && !isServerBlacklisted(candidate)) {
+        const cdnHost = new URL(candidate).hostname;
+        if (await isPrivateOrLocalHost(cdnHost)) continue;
+        return { m3u8: candidate, origin: finalOrigin, referer: `${finalOrigin}/` };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve stream HLS de Vidara HD ou Lulu HD via Streamberry (Dublado PT-BR primeiro). */
+export async function resolveStreamberryProviderStream(opts: {
+  id?: string | number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name: string;
+  provider: StreamberryProvider;
+  force?: boolean;
+}): Promise<StreamberryStreamResolution> {
+  const s = Math.max(1, Number(opts.season) || 1);
+  const e = Math.max(1, Number(opts.episode) || 1);
+  const idPart = opts.id || slugifyStreamberryTitle(opts.name);
+  const key = `${opts.provider}:${opts.type}:${idPart}:${opts.type === "tv" ? `${s}:${e}` : "0"}`;
+
+  if (!opts.force) {
+    const cached = streamCache.get(key);
+    if (cached) {
+      const ttl = cached.available ? STREAM_TTL_OK : STREAM_TTL_FAIL;
+      if (Date.now() - cached.resolvedAt < ttl) return cached;
+    }
+  }
+
+  const existing = streamInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<StreamberryStreamResolution> => {
+    const fail: StreamberryStreamResolution = {
+      available: false,
+      provider: opts.provider,
+      audio: "dub",
+      resolvedAt: Date.now(),
+    };
+
+    const cat = await fetchStreamberryPlayers(opts);
+    if (!cat.players.length) {
+      setBounded(streamCache, key, fail);
+      return fail;
+    }
+
+    const matcher = opts.provider === "vidara" ? isVidaraEmbedUrl : isLuluEmbedUrl;
+    const candidates = cat.players.filter((p) => matcher(p.embedUrl));
+    if (!candidates.length) {
+      setBounded(streamCache, key, fail);
+      return fail;
+    }
+
+    // candidates já está ordenado com Dublado PT-BR antes de Legendado
+    for (const cand of candidates) {
+      const extracted =
+        opts.provider === "vidara"
+          ? await extractVidaraM3u8(cand.embedUrl)
+          : await extractLuluM3u8(cand.embedUrl);
+      if (extracted) {
+        const result: StreamberryStreamResolution = {
+          available: true,
+          provider: opts.provider,
+          m3u8: extracted.m3u8,
+          origin: extracted.origin,
+          referer: extracted.referer,
+          title: cat.title || opts.name,
+          audio: cand.audio,
+          resolvedAt: Date.now(),
+        };
+        setBounded(streamCache, key, result);
+        return result;
+      }
+    }
+
+    setBounded(streamCache, key, fail);
+    return fail;
+  })().finally(() => {
+    streamInFlight.delete(key);
+  });
+
+  streamInFlight.set(key, job);
+  return job;
+}
+
+/** Reescreve todas as URIs (variantes, segmentos e chaves) do manifesto HLS para o proxy same-origin. */
+export function rewriteStreamberryPlaylist(
+  text: string,
+  playlistUrl: string,
+  rewriteUri: (absUrl: string) => string
+): string {
+  const basePath = playlistUrl.substring(0, playlistUrl.lastIndexOf("/") + 1);
+  const resolveTarget = (u: string): string => {
+    const abs = u.startsWith("http") ? u : new URL(u, basePath).toString();
+    return rewriteUri(abs);
+  };
+  return text
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.includes('URI="')) {
+        return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${resolveTarget(uri)}"`);
+      }
+      if (trimmed.startsWith("#")) return trimmed;
+      return resolveTarget(trimmed);
+    })
+    .join("\n");
+}
+
+/** Wrapper HTML same-origin para Vidara HD / Lulu HD (100% compatível com NetflixPlayerSkin). */
+export function buildStreamberryWrapperHtml(
+  proxiedManifestUrl: string,
+  initialTime: number,
+  audio: "dub" | "leg",
+  label: string
+): string {
+  const safeStreamUrl = JSON.stringify(proxiedManifestUrl).replace(/</g, "\\u003c");
+  const safeSeek = Math.max(0, Math.floor(Number(initialTime) || 0));
+  const safeAudio = JSON.stringify(audio);
+  const safeLabel = label.replace(/[<>&"']/g, "");
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>${safeLabel} Player</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
+  #container { width: 100%; height: 100%; position: relative; }
+  video { width: 100%; height: 100%; object-fit: contain; }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" playsinline webkit-playsinline></video>
+</div>
+<script src="/api/byse-hls.js"><\/script>
+<script>
+(function() {
+  var v = document.getElementById("video");
+  ${buildPlayerAudioNormalizerScript("v")}
+  var streamUrl = ${safeStreamUrl};
+  var initialSeek = ${safeSeek};
+  var audioMode = ${safeAudio};
+  var fatalReported = false;
+  var appliedInitial = false;
+  var autoPlayAttempted = false;
+  var userPaused = false;
+  var statusInterval = null;
+  var hls = null;
+
+  function reportFatal(reason) {
+    if (fatalReported) return;
+    fatalReported = true;
+    if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+    try { if (hls) hls.destroy(); } catch(e) {}
+    try {
+      window.parent.postMessage({
+        type: "WATCHPLAY_ERROR",
+        reason: reason || "${safeLabel}: erro fatal na reprodução",
+        playerFrameUrl: window.location.href
+      }, "*");
+    } catch(e) {}
+  }
+
+  function autoPlay() {
+    var p = v.play();
+    if (p !== undefined) {
+      p.catch(function() {
+        v.muted = true;
+        v.play().then(function() {
+          try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+        }).catch(function() {});
+      });
+    }
+  }
+
+  function applySeek() {
+    if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
+      appliedInitial = true;
+      try { v.currentTime = initialSeek; } catch(e) {}
+    }
+  }
+
+  function sendStatus() {
+    if (!v || fatalReported) return;
+    var dur = v.duration || 0;
+    var cur = v.currentTime || 0;
+    var bufferedEnd = 0;
+    if (v.buffered && v.buffered.length > 0) {
+      bufferedEnd = v.buffered.end(v.buffered.length - 1);
+    }
+    try {
+      window.parent.postMessage({
+        type: "WATCHPLAY_STATUS",
+        currentTime: cur,
+        duration: dur,
+        paused: !!v.paused,
+        buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
+        muted: !!v.muted,
+        volume: typeof v.volume === "number" ? v.volume : 1,
+        buffered: bufferedEnd,
+        playbackRate: v.playbackRate || 1,
+        readyState: v.readyState || 0,
+        audioMode: audioMode
+      }, "*");
+    } catch(e) {}
+  }
+
+  statusInterval = setInterval(sendStatus, 300);
+
+  v.addEventListener("loadedmetadata", applySeek);
+  v.addEventListener("canplay", function() {
+    applySeek();
+    if (!autoPlayAttempted && !userPaused && v.paused) {
+      autoPlayAttempted = true;
+      autoPlay();
+    }
+  });
+  v.addEventListener("play", function() {
+    applySeek();
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("pause", function() {
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("ended", function() {
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("error", function() {
+    if (hls) return;
+    reportFatal("${safeLabel}: erro de mídia no elemento de vídeo");
+  });
+
+  window.addEventListener("message", function(event) {
+    if (event.source !== window.parent || !event.data) return;
+    var d = event.data;
+    if (d.type === "PAUSE" && v) { userPaused = true; v.pause(); sendStatus(); }
+    if (d.type === "PLAY" && v) {
+      userPaused = false;
+      v.play().then(sendStatus).catch(function(err) {
+        if (err && err.name === "NotAllowedError") {
+          v.muted = true;
+          v.play().then(function() {
+            try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+            sendStatus();
+          }).catch(function() {});
+        }
+      });
+    }
+    if (d.type === "TOGGLE_PLAY" && v) {
+      if (v.paused) {
+        userPaused = false;
+        v.play().then(sendStatus).catch(function(err) {
+          if (err && err.name === "NotAllowedError") {
+            v.muted = true;
+            v.play().then(function() {
+              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+              sendStatus();
+            }).catch(function() {});
+          }
+        });
+      } else {
+        userPaused = true;
+        v.pause();
+        sendStatus();
+      }
+    }
+    if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+      if (v.readyState >= 1) { v.currentTime = d.targetTime; sendStatus(); }
+      else { initialSeek = d.targetTime; appliedInitial = false; }
+    }
+    if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+      if (v.readyState >= 1) {
+        v.currentTime = d.time;
+        if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+        sendStatus();
+      } else {
+        initialSeek = d.time;
+        appliedInitial = false;
+      }
+    }
+    if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+      v.currentTime = Math.max(0, v.currentTime + d.seconds);
+      if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+      sendStatus();
+    }
+    if (d.type === "SKIP_INTRO" && v) {
+      var secIntro = typeof d.seconds === "number" ? d.seconds : 40;
+      v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+      sendStatus();
+    }
+    if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
+    if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
+    if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
+      v.volume = Math.max(0, Math.min(1, d.volume));
+      if (d.volume > 0) v.muted = false;
+      sendStatus();
+    }
+    if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
+    if (d.type === "SET_PLAYBACK_RATE" && v) {
+      var rate = typeof d.rate === "number" ? d.rate : d.playbackRate;
+      if (typeof rate === "number") { v.playbackRate = rate; sendStatus(); }
+    }
+    if (d.type === "REQUEST_STATUS") { sendStatus(); }
+  });
+
+  if (window.Hls && window.Hls.isSupported()) {
+    hls = new window.Hls({
+      enableWorker: true,
+      startPosition: initialSeek > 0 ? initialSeek : -1,
+      manifestLoadingTimeOut: 10000,
+      levelLoadingTimeOut: 10000,
+      fragLoadingTimeOut: 20000
+    });
+    hls.loadSource(streamUrl);
+    hls.attachMedia(v);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
+      if (!userPaused) { autoPlayAttempted = true; autoPlay(); }
+    });
+    hls.on(window.Hls.Events.ERROR, function(event, data) {
+      if (!data || !data.fatal) return;
+      var details = data.details || "";
+      switch (data.type) {
+        case window.Hls.ErrorTypes.NETWORK_ERROR:
+          if (v.currentTime > 0 && !hls._netRecoveredOnce) {
+            hls._netRecoveredOnce = true;
+            try { hls.startLoad(Math.floor(v.currentTime)); break; } catch(e) {}
+          }
+          reportFatal("${safeLabel} HLS rede: " + details);
+          break;
+        case window.Hls.ErrorTypes.MEDIA_ERROR:
+          try { hls.recoverMediaError(); } catch(e) { reportFatal("${safeLabel} HLS mídia fatal: " + details); }
+          break;
+        default:
+          reportFatal("${safeLabel} HLS fatal: " + details);
+          break;
+      }
+    });
+    hls.on(window.Hls.Events.FRAG_LOADED, function() {
+      if (hls) hls._netRecoveredOnce = false;
+    });
+  } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
+    v.src = streamUrl;
+    v.load();
+    autoPlay();
+  } else {
+    reportFatal("${safeLabel}: HLS não suportado neste navegador");
+  }
+})();
+<\/script>
+</body>
+</html>`;
+}
