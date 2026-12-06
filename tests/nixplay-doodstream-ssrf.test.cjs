@@ -23,7 +23,7 @@ const path = require('node:path'), Module = require('node:module');
 const esbuild = require('esbuild');
 const express = require('express');
 
-let nixplayRouter, doodstreamRouter;
+let nixplayRouter;
 const nativeFetch = global.fetch;
 let capturedUrls = [];
 let app, server, baseUrl;
@@ -36,7 +36,7 @@ before(async () => {
   const privateHostsSrc = 'export async function isPrivateOrLocalHost(h) { return (globalThis.__MOCK_PRIVATE_HOSTS || new Set()).has(String(h).toLowerCase()); }';
   const out = await esbuild.build({
     stdin: {
-      contents: "export { default as nixplayRouter } from './server/routes/nixplayRoutes';\nexport { doodstreamRouter } from './server/routes/doodstreamRoutes';",
+      contents: "export { default as nixplayRouter } from './server/routes/nixplayRoutes';",
       loader: 'ts',
       resolveDir: root
     },
@@ -48,7 +48,7 @@ before(async () => {
     plugins: [{
       name: 'helpers-fixture',
       setup(b) {
-        // Substitui ../utils/helpers por mock (os dois routers só usam isPrivateOrLocalHost)
+        // Substitui ../utils/helpers por mock (o router só usa isPrivateOrLocalHost)
         b.onResolve({ filter: /utils\/helpers$/ }, a => ({
           path: a.path, namespace: 'helpers-fixture'
         }));
@@ -59,17 +59,15 @@ before(async () => {
     }]
   });
 
-  const virtualPath = path.join(root, 'tests/virtual-nixplay-doodstream.cjs');
+  const virtualPath = path.join(root, 'tests/virtual-nixplay-ssrf.cjs');
   const m = new Module(virtualPath, module);
   m.filename = virtualPath;
   m.paths = module.paths;
   m._compile(out.outputFiles[0].text, virtualPath);
   nixplayRouter = m.exports.nixplayRouter;
-  doodstreamRouter = m.exports.doodstreamRouter;
 
   app = express();
   app.use(nixplayRouter);
-  app.use(doodstreamRouter);
   await new Promise((resolve) => { server = app.listen(0, '127.0.0.1', resolve); });
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -223,69 +221,4 @@ test('proxy-test: rota é declarada com o middleware requireAdminAuth no fonte',
     path.resolve(__dirname, '..', 'server/routes/nixplayRoutes.ts'), 'utf8');
   assert.match(src, /router\.get\(\s*["']\/api\/proxy-test["']\s*,\s*requireAdminAuth\s*,/,
     'a declaração da rota deve aplicar requireAdminAuth ANTES do handler');
-});
-
-// ---------------------------------------------------------------------------
-// /api/doodstream-stream — allowlist de hostname + anti-SSRF
-// ---------------------------------------------------------------------------
-
-test('doodstream-stream: bypass antigo (?dood no query de URL interna) não passa mais', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('http://127.0.0.1:3000/api/health?dood'));
-  assert.equal(r.status, 400);
-  assert.equal(capturedUrls.length, 0, 'nenhum fetch deve acontecer (era SSRF full-read antes do fix)');
-});
-
-test('doodstream-stream: metadata da OCI (169.254.169.254) com ?dood é barrado SEM fetch', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('http://169.254.169.254/opc/v1/instance/?dood=1'));
-  assert.ok(r.status >= 400);
-  assert.equal(capturedUrls.length, 0);
-});
-
-test('doodstream-stream: "dood" como subdomínio de terceiro (dood.evil.com) é barrado', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://dood.evil.com/f.mp4'));
-  assert.equal(r.status, 400);
-  assert.equal(capturedUrls.length, 0);
-});
-
-test('doodstream-stream: substring "playmogo.com" na query de outro host não passa', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://evil.com/f.mp4?ref=playmogo.com'));
-  assert.equal(r.status, 400);
-  assert.equal(capturedUrls.length, 0);
-});
-
-test('doodstream-stream: protocolo não-HTTP é barrado SEM fetch', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('file:///etc/passwd?dood'));
-  assert.equal(r.status, 400);
-  assert.equal(capturedUrls.length, 0);
-});
-
-test('doodstream-stream: playmogo.com (embed/pass_md5) é aceito e streama', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://playmogo.com/e/abc123def'));
-  assert.equal(r.status, 200);
-  assert.equal(capturedUrls.length, 1);
-});
-
-test('doodstream-stream: CDN cloudatacdn.com (com subdomínio) é aceito', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://d123.cloudatacdn.com/f/30m2x4jdhq4r/abc.mp4'));
-  assert.equal(r.status, 200);
-  assert.equal(capturedUrls.length, 1);
-});
-
-test('doodstream-stream: domínio rotativo dood.* (dood.wf) é aceito', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://dood.wf/30m2x4jdhq4r/abc.mp4'));
-  assert.equal(r.status, 200);
-  assert.equal(capturedUrls.length, 1);
-});
-
-test('doodstream-stream: subdomínio de domínio rotativo (mx41.dood.lol) é aceito', async () => {
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://mx41.dood.lol/d/30m2x4jdhq4r/abc.mp4'));
-  assert.equal(r.status, 200);
-  assert.equal(capturedUrls.length, 1);
-});
-
-test('doodstream-stream: host allowlisted resolvendo para IP privado (rebinding) é barrado SEM fetch', async () => {
-  globalThis.__MOCK_PRIVATE_HOSTS = new Set(['playmogo.com']);
-  const r = await get('/api/doodstream-stream?url=' + encodeURIComponent('https://playmogo.com/e/abc123def'));
-  assert.equal(r.status, 403);
-  assert.equal(capturedUrls.length, 0);
 });

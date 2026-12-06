@@ -195,6 +195,19 @@ export const SERVER_BLACKLIST: BlacklistedServerEntry[] = [
     ],
     reason: "Removido por solicitação do usuário. Instável.",
     blockedAt: "2026-10"
+  },
+  {
+    id: "doodstream",
+    name: "DoodStream / Playmogo",
+    keys: ["srv_doodstream", "doodstream"],
+    patterns: [
+      /doodstream/i,
+      /playmogo\.com/i,
+      "/api/doodstream",
+      "doodstream"
+    ],
+    reason: "Removido por solicitação do usuário (Cloudflare Challenge 403 em todos os espelhos e 0% de acervo exclusivo).",
+    blockedAt: "2026-12"
   }
 ];
 

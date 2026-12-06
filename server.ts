@@ -418,9 +418,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/byse-hls.js") ||
       req.path.startsWith("/vidsrc-proxy") ||
       req.path.startsWith("/streamtape-stream") ||
-      req.path.startsWith("/streamtape-proxy-iframe") ||
-      req.path.startsWith("/doodstream-stream") ||
-      req.path.startsWith("/doodstream-proxy-iframe")
+      req.path.startsWith("/streamtape-proxy-iframe")
     ) {
       return liveStreamLimiter(req, res, next);
     }
@@ -464,7 +462,6 @@ import vidsrcRouter from "./server/routes/vidsrcRoutes";
 import serverBlocksRouter from "./server/routes/serverBlocks";
 import byseRouter from "./server/routes/byseRoutes";
 import streamtapeRouter from "./server/routes/streamtapeRoutes";
-import { doodstreamRouter } from "./server/routes/doodstreamRoutes";
 import { saimoRouter } from "./server/routes/saimoRoutes";
 import { anidigitalRouter } from "./server/routes/anidigitalRoutes";
 
@@ -486,7 +483,6 @@ app.use(nixplayRouter);
 app.use(vidsrcRouter);
 app.use(byseRouter);
 app.use(streamtapeRouter);
-app.use(doodstreamRouter);
 
 app.use(saimoRouter);
 app.use(anidigitalRouter);

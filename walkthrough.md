@@ -1,3 +1,11 @@
+## 05/12/2026 — Remoção Completa do DoodStream (`doodstreamRoutes.ts`, `server.ts`, `streamingAllowlist.ts`, `serverBlacklist.ts`, `VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx`)
+- **Motivo:** todos os 6 espelhos do DoodStream redirecionam `301 → playmogo.com` (`HTTP 403 Cloudflare Challenge`), e `0%` dos títulos no `vizer-catalog.db` eram exclusivos do DoodStream.
+- **Alterações aplicadas:**
+  1. Removido `server/routes/doodstreamRoutes.ts` e seu mount/rate-limiter em `server.ts`.
+  2. Removidos os 11 domínios DoodStream/playmogo de `src/data/streamingAllowlist.ts` e adicionado bloqueio permanente em `src/data/serverBlacklist.ts`.
+  3. Removido estado morto `doodstreamFileIds`/`doodstreamFileId` em `VideoPlayerModal.tsx` e `srv_doodstream` em `NetflixPlayerSkin.tsx`; atualizados testes `nixplay-doodstream-ssrf` e `silent-player-error-pages`.
+- **Verificação:** `.\node_modules\.bin\tsc.cmd --noEmit` (**exit 0**) e testes unitários (`blacklist-allowlist-guard`, `nixplay-doodstream-ssrf`, `silent-player-error-pages`) **100% aprovados**.
+
 ## 05/12/2026 — Bloqueio de `bysePrewarm` em Animes na Grade de Episódios e Continue Assistindo (`DetailsPage.tsx`, `HomePage.tsx`)
 - **Causa raiz comprovada em *Tokyo Revengers* (`105009`):**
   - Ao abrir um anime na `DetailsPage` e passar o mouse sobre a grade de episódios (`e=28, 34, 44, 45...`), `handleEpisodePrewarm` e o `useEffect` inicial disparavam `/api/byse-resolve` (que retorna `502 Bad Gateway` porque animes usam `AnimesDigital`, não BYSE).

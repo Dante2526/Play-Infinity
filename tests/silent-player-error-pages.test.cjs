@@ -163,7 +163,6 @@ test('rotas de player convergiram para o helper silencioso compartilhado', () =>
     'server/routes/mixdrop.ts',
     'server/routes/byseRoutes.ts',
     'server/routes/saimoRoutes.ts',
-    'server/routes/doodstreamRoutes.ts',
     'server/routes/anidigitalRoutes.ts',
   ];
   for (const rel of consumers) {

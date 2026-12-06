@@ -285,9 +285,6 @@ export function VideoPlayerModal({
   const [streamtapeFileIds, setStreamtapeFileIds] = useState<Record<string, string | null>>({});
   const streamtapeFileIdsRef = useRef(streamtapeFileIds);
   streamtapeFileIdsRef.current = streamtapeFileIds;
-  const [doodstreamFileIds, setDoodstreamFileIds] = useState<Record<string, string | null>>({});
-  const doodstreamFileIdsRef = useRef(doodstreamFileIds);
-  doodstreamFileIdsRef.current = doodstreamFileIds;
   const mixdropLookupInflightRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const mixdropFileId = useMemo(() => {
     const lookupId = effectiveMovieId || tmdbId;
@@ -317,13 +314,6 @@ export function VideoPlayerModal({
     return key in streamtapeFileIds ? streamtapeFileIds[key] : null;
   }, [streamtapeFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
 
-  const doodstreamFileId = useMemo(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!lookupId) return null;
-    const key = mediaType === "series" && !resolvedAsMovie ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-    return key in doodstreamFileIds ? doodstreamFileIds[key] : null;
-  }, [doodstreamFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
-
   // Resolve (e cacheia no mapa) o fileId do MixDrop de um episódio específico.
   // Quando o card chegou marcado como série mas é um filme (resolvedAsMovie),
   // consulta o catálogo como filme usando o id correto (effectiveMovieId).
@@ -347,7 +337,6 @@ export function VideoPlayerModal({
           const vizerResult = res?.mixdrop_vizer ?? null;
           const encontreiResult = res?.mixdrop_encontrei ?? null;
           const stapeResult = res?.streamtape ?? null;
-          const doodResult = res?.doodstream ?? null;
           const srcLabel = (res?.source || "catálogo local").toUpperCase();
 
           if (result) {
@@ -364,7 +353,6 @@ export function VideoPlayerModal({
           setMixdropVizerFileIds(prev => ({ ...prev, [key]: vizerResult }));
           setMixdropEncontreiFileIds(prev => ({ ...prev, [key]: encontreiResult }));
           setStreamtapeFileIds(prev => ({ ...prev, [key]: stapeResult }));
-          setDoodstreamFileIds(prev => ({ ...prev, [key]: doodResult }));
           return result;
         } catch {
           return null;
@@ -1778,7 +1766,7 @@ export function VideoPlayerModal({
     list = list.filter(s => !isServerBlacklisted(s.key));
 
     return list;
-  }, [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, doodstreamFileId, tmdbId, resolvedId, season, episode, nixplayAvailable, nixplaySeriesId, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
+  }, [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, nixplayAvailable, nixplaySeriesId, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
   const healthContentId = String(effectiveMovieId || tmdbId || resolvedId || '');
   const healthIdentity = `${isSeries ? 'tv' : 'movie'}:${healthContentId}:${isSeries ? `${season}:${episode}` : ''}`;
   const healthIdentityRef = useRef(healthIdentity);
