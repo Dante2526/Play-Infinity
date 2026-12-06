@@ -1984,9 +1984,10 @@ const router = Router();
 
             // 3. Funções de controle de vídeo e telemetria para o NetflixPlayerSkin
             var introSkippedForCurrentVideo = false;
-            var skipDurationSeconds = 35;
+            var skipDurationSeconds = 40;
             try {
-              skipDurationSeconds = parseInt(localStorage.getItem("playinfinity_skip_duration") || "35", 10);
+              var savedSkip = parseInt(localStorage.getItem("playinfinity_skip_duration") || "40", 10);
+              skipDurationSeconds = !savedSkip || savedSkip === 35 ? 40 : savedSkip;
             } catch(e) {}
 
             function getVideoElement() {
@@ -2043,7 +2044,7 @@ const router = Router();
             }
 
             function doSkipIntro(seconds) {
-              var sec = Number(seconds) !== undefined && !isNaN(Number(seconds)) ? Number(seconds) : (skipDurationSeconds || 75);
+              var sec = Number(seconds) !== undefined && !isNaN(Number(seconds)) ? Number(seconds) : (skipDurationSeconds || 40);
               var video = getVideoElement();
               if (video) {
                 var current = video.currentTime || 0;

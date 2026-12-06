@@ -631,7 +631,7 @@ export function buildFilmeFlixWrapperHtml(
       sendStatus();
     }
     if (d.type === "SKIP_INTRO" && v) {
-      var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
+      var secIntro = typeof d.seconds === "number" ? d.seconds : 40;
       v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
       sendStatus();
     }

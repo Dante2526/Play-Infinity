@@ -1,3 +1,6 @@
+## 05/12/2026 — Ajuste do Pular Abertura para 40 segundos (`VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx` e wrappers de player)
+- **Alteração aplicada:** padrão do botão **Pular Abertura** (`Tecla S` / voz / clique) alterado de `35s` para **40s** (com migração automática de `localStorage` antigo `35 → 40`) em `VideoPlayerModal.tsx`, `NetflixPlayerSkin.tsx`, `videoScrapers.ts`, `filmeflixResolver.ts`, `saimoRoutes.ts`, `streamtapeRoutes.ts`, `anidigitalResolver.ts` e `mixdrop.ts`.
+
 ## 05/12/2026 — Integração + Revisão Técnica do Servidor Homologado VidMoly HD via FilmeFlix (`srv_vidmoly`, Zero Banda na VPS & 100% Skin Netflix)
 - **Arquitetura validada direto na VPS Oracle (`147.15.57.146`):**
   - `filmeflix.boats` (`HTTP 200`, sem Cloudflare Challenge) → `POST /wp-admin/admin-ajax.php` (`doo_player_ajax`, priorizando opções `Dublado PT-BR`) → `vidmoly.org` → `master.m3u8` em `*.vmpx.online` (`1600x900` HD, não é IP-bound, `CORS: *`, token de 12h, sem `Referer`).
