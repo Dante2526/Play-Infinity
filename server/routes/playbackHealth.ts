@@ -6,7 +6,7 @@ import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix } from '../services/playbackHealth';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly']);
 const check = createPlaybackHealthCache();
 const router = Router();
 
@@ -129,6 +129,21 @@ router.get('/api/playback-health' , async (req, res) => {
       }
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
       return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
+    }
+    if (key === 'srv_vidmoly') {
+      const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
+      if (!cleanName) return { state: 'unknown', reason: 'missing_title' };
+      const ffParams = new URLSearchParams({ id, type, name: cleanName });
+      if (type === 'tv') {
+        ffParams.set('s', String(season));
+        ffParams.set('e', String(episode));
+      }
+      const lookup = await json(origin + '/api/filmeflix-lookup?' + ffParams, signal).catch(() => null);
+      if (!lookup || !lookup.available || !lookup.streamUrl) {
+        return { state: 'unavailable', reason: 'not_in_filmeflix' };
+      }
+      const result = await probeHealthMedia(lookup.streamUrl, signal);
+      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/filmeflix-proxy-iframe?${ffParams}` } : {}) };
     }
     if (key === 'srv_mixdrop' || key === 'srv_streamtape') {
       let resolved;

@@ -408,6 +408,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server" },
     { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server" },
+    { name: "VidMoly (FilmeFlix)", url: "https://filmeflix.boats", type: "html", category: "server" },
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
 

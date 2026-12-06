@@ -86,7 +86,7 @@ async function mockFetch(url, options = {}) {
   if (href.startsWith('https://bysebuho.com')) {
     return new Response('<html><body>Forbidden</body></html>', { status: 403, headers: { 'content-type': 'text/html' } });
   }
-  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop)/.test(href)) {
+  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop|filmeflix\.boats)/.test(href)) {
     return pageResponse(href);
   }
   throw new Error('URL não mockada no teste: ' + href);
@@ -167,6 +167,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Byse': 'server',
     'VIP Player': 'server',
     'Watchplayer': 'server',
+    'VidMoly (FilmeFlix)': 'server',
     'TMDB API': 'api',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());

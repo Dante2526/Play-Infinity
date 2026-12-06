@@ -50,7 +50,7 @@ const isSaimoServerKey = (key: string | null | undefined): boolean =>
 const isAnidigitalServerKey = (key: string | null | undefined): boolean => key === 'srv_anidigital';
 const isSkinSupportedServerKey = (key: string | null | undefined): boolean =>
   key === 'srv_watchplay' || key === 'srv_vip' || key === 'srv_mixdrop' ||
-  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidsrc' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidsrc' || key === 'srv_vidmoly' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
 
 interface VideoPlayerModalProps {
   isOpen: boolean;
@@ -1752,6 +1752,36 @@ export function VideoPlayerModal({
       });
     }
 
+    // ── VidMoly HD (FilmeFlix): HLS direto da CDN (CORS *, zero banda na VPS) ──
+    const vidmolyTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
+    if (vidmolyTitle.length >= 2 && !isAnimeMedia) {
+      list.push({
+        key: 'srv_vidmoly',
+        label: 'VidMoly HD',
+        name: 'VidMoly',
+        badge: 'VidMoly HD • Áudio Dublado PT-BR • Sem Anúncios',
+        buildUrl: (id: string, s?: number, e?: number) => {
+          const epS = s ?? season ?? 1;
+          const epE = e ?? episode ?? 1;
+          const params = new URLSearchParams({
+            id: String(effectiveMovieId || tmdbId || id),
+            type: isSeries ? 'tv' : 'movie',
+            name: vidmolyTitle,
+            cb: String(Date.now()),
+          });
+          if (isSeries) {
+            params.set('s', String(epS));
+            params.set('e', String(epE));
+          }
+          if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 2) {
+            params.set('t', String(Math.floor(lastKnownTimeRef.current)));
+          }
+          return `/api/filmeflix-proxy-iframe?${params}`;
+        },
+        isMatch: (u: string) => u.includes('/api/filmeflix-proxy-iframe'),
+      });
+    }
+
     if (!nixplayAvailable) {
       list = list.filter(s => s.key !== "srv_nixplay");
     }
@@ -1883,7 +1913,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
     // Para o MixDrop liberamos a skin imediatamente; para outros servidores aguardamos evento do stream real
-    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidsrc" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
+    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidsrc" || serverKey === "srv_vidmoly" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
     healthPlaybackStartedRef.current = false;
     playbackConfirmedRef.current = false;
     metadataStartedRef.current = false;
@@ -3008,6 +3038,7 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/saimo-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-stream") ||
+      cleanUrl.startsWith("/api/filmeflix-proxy-iframe") ||
       cleanUrl.startsWith("/api/vidsrc-player") ||
       cleanUrl.startsWith("/api/vidsrc-stream") ||
       cleanUrl.includes("watchplay.shop") ||

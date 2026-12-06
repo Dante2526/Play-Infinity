@@ -1,0 +1,699 @@
+/**
+ * ============================================================================
+ * PLAY INFINITY — RESOLVER FILMEFLIX / VIDMOLY HD (HLS DIRETO ZERO-BANDA)
+ * ============================================================================
+ *
+ * Fluxo validado direto da VPS Oracle (05/12/2026):
+ *   1. Página do conteúdo em filmeflix.boats (fast-path por slug ou busca /?s=):
+ *      - Filme:   /filmes/<slug>/
+ *      - Série:   /episodios/<slug>-<season>x<episode>/
+ *   2. Opções DooPlay (<li class='dooplay_player_option' data-type data-post data-nume>)
+ *      priorizando estritamente áudio Dublado PT-BR / Nacional (AGENTS.md §1.4).
+ *   3. POST /wp-admin/admin-ajax.php (action=doo_player_ajax) → embed_url vidmoly.org
+ *   4. GET vidmoly.org/embed-*.html → master.m3u8 em *.vmpx.online (1600x900 HD,
+ *      CORS *, não é IP-bound, token válido por 12h, aceita sem Referer).
+ *
+ * O navegador do cliente carrega manifesto e segmentos .ts direto da CDN
+ * vmpx.online com <meta name="referrer" content="no-referrer"> — ZERO banda
+ * de vídeo na VPS Oracle, 100% na NetflixPlayerSkin e sem anúncios.
+ */
+
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { isPrivateOrLocalHost } from "../utils/helpers";
+import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+
+export const FILMEFLIX_BASE = "https://filmeflix.boats";
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const VIDMOLY_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*vidmoly\.(?:org|to|me|net|com)$/i;
+const VIDMOLY_CDN_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:vmpx\.online|vidmoly\.(?:org|to|me|net|com))$/i;
+
+export interface FilmeFlixOption {
+  type: string;
+  post: string;
+  nume: string;
+  label: string;
+  audio: "dub" | "leg";
+  vidmolyHint?: boolean;
+}
+
+export interface FilmeFlixResolution {
+  available: boolean;
+  m3u8?: string;
+  title?: string;
+  audio: "dub" | "leg";
+  pageUrl?: string;
+  resolvedAt: number;
+}
+
+const RESOLVE_TTL_OK = 6 * 60 * 60 * 1000; // 6h (token VidMoly dura 12h)
+const RESOLVE_TTL_FAIL = 15 * 60 * 1000; // 15min
+const MAX_CACHE_ENTRIES = 600;
+
+const resolutionCache = new Map<string, FilmeFlixResolution>();
+const inFlight = new Map<string, Promise<FilmeFlixResolution>>();
+
+export function clearFilmeFlixCache(): void {
+  resolutionCache.clear();
+  inFlight.clear();
+}
+
+export function normalizeFilmeFlixTitle(t?: string): string {
+  if (!t || typeof t !== "string") return "";
+  return t
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|Season\s*\d+|\d+ª\s*Temp(?:orada)?|Epis[óo]dio\s*\d+).*$/i, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " e ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function slugifyFilmeFlixTitle(title: string): string {
+  return normalizeFilmeFlixTitle(title)
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 90);
+}
+
+export function isVidmolyEmbedUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    return VIDMOLY_EMBED_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isVidmolyCdnUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    return VIDMOLY_CDN_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extrai opções DooPlay do HTML da página e ordena com prioridade estrita
+ * para Dublado PT-BR / Nacional (AGENTS.md §1.4).
+ */
+export function parseDooplayOptions(html: string): FilmeFlixOption[] {
+  if (!html) return [];
+  const options: FilmeFlixOption[] = [];
+  const liRegex = /<li[^>]*class=['"][^'"]*dooplay_player_option[^'"]*['"][^>]*>[\s\S]*?<\/li>/gi;
+  for (const m of html.matchAll(liRegex)) {
+    const block = m[0];
+    const type = block.match(/data-type=['"]([^'"]+)['"]/i)?.[1];
+    const post = block.match(/data-post=['"](\d+)['"]/i)?.[1];
+    const nume = block.match(/data-nume=['"]([^'"]+)['"]/i)?.[1];
+    if (!type || !post || !nume || nume.toLowerCase() === "trailer") continue;
+    const titleText = (block.match(/class=['"][^'"]*title[^'"]*['"][^>]*>([^<]+)</i)?.[1] || "").trim();
+    const serverText = (block.match(/class=['"][^'"]*server[^'"]*['"][^>]*>([^<]+)</i)?.[1] || "").trim();
+    const plainBlock = block.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const combinedMeta = `${titleText} ${serverText} ${plainBlock}`.trim();
+    const hasForeignFlag = /flags\/(?:us|en|uk|jp|es|fr)\.[a-z]+/i.test(block);
+    const hasBrFlag = /flags\/(?:br|pt)\.[a-z]+/i.test(block);
+    const hasDubWord = /\bdublado\b|\bdub\b|\bnacional\b|\bpt-?br\b|\bportugu[eê]s\b/i.test(combinedMeta) || hasBrFlag;
+    const hasLegWord = /\blegendado\b|\bleg\b|\bsub(?:titled|s)?\b/i.test(combinedMeta) || (hasForeignFlag && !hasBrFlag);
+    const isDub = hasDubWord || !hasLegWord;
+    const vidmolyHint = /\bvidmoly\b/i.test(combinedMeta);
+    options.push({
+      type,
+      post,
+      nume,
+      label: titleText || serverText || plainBlock,
+      audio: isDub ? "dub" : "leg",
+      vidmolyHint,
+    });
+  }
+  // Prioridade estrita PT-BR: Dublado sempre antes de Legendado; dentro do mesmo áudio, prioriza dica explícita de VidMoly
+  options.sort((a, b) => {
+    if (a.audio !== b.audio) return a.audio === "dub" ? -1 : 1;
+    if (Boolean(a.vidmolyHint) !== Boolean(b.vidmolyHint)) return a.vidmolyHint ? -1 : 1;
+    return Number(a.nume) - Number(b.nume);
+  });
+  return options;
+}
+
+/** Extrai o link master.m3u8 em texto claro (incluindo barras escapadas JSON) do HTML de embed do VidMoly. */
+export function extractVidmolyM3u8(html: string): string | null {
+  if (!html) return null;
+  const unescaped = html.replace(/\\\//g, "/");
+  const matches = [...unescaped.matchAll(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/gi)].map((m) =>
+    m[0].replace(/&amp;/g, "&").trim()
+  );
+  for (const candidate of matches) {
+    if (isVidmolyCdnUrl(candidate) && !isServerBlacklisted(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
+  const { timeoutMs = 5000, ...rest } = init;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "pt-BR,pt;q=0.9",
+        ...(rest.headers as Record<string, string> | undefined),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPageIfOptions(pageUrl: string): Promise<{ url: string; html: string; options: FilmeFlixOption[] } | null> {
+  try {
+    const res = await fetchWithTimeout(pageUrl, {
+      headers: { Referer: `${FILMEFLIX_BASE}/` },
+      timeoutMs: 4500,
+      redirect: "follow",
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const options = parseDooplayOptions(html);
+    if (!options.length) return null;
+    return { url: res.url || pageUrl, html, options };
+  } catch {
+    return null;
+  }
+}
+
+async function searchFilmeFlixSlug(
+  query: string,
+  type: "movie" | "tv",
+  year?: string | number
+): Promise<string | null> {
+  const normQuery = normalizeFilmeFlixTitle(query);
+  if (!normQuery) return null;
+  const cleanYear = year ? String(year).replace(/[^0-9]/g, "").slice(0, 4) : "";
+  try {
+    const res = await fetchWithTimeout(`${FILMEFLIX_BASE}/?s=${encodeURIComponent(query.trim())}`, {
+      headers: { Referer: `${FILMEFLIX_BASE}/` },
+      timeoutMs: 4500,
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const sectionPrefix = type === "movie" ? "filmes" : "series";
+    // Extrai cada bloco result-item / article da busca (evita links da barra lateral de recomendados)
+    const itemRegex = /<(?:div|article)[^>]*class=['"][^'"]*result-item[^'"]*['"][^>]*>[\s\S]{0,2200}?(?=<(?:div|article)[^>]*class=['"][^'"]*result-item|$)/gi;
+    const hrefRegex = new RegExp(`href=['"]https:\\/\\/filmeflix\\.boats\\/${sectionPrefix}\\/([a-z0-9-]+)\\/?['"]`, "i");
+    const candidates: Array<{ slug: string; normTitle: string; yearMatch: boolean }> = [];
+    const seen = new Set<string>();
+    for (const m of html.matchAll(itemRegex)) {
+      const chunk = m[0];
+      const hrefMatch = chunk.match(hrefRegex);
+      if (!hrefMatch) continue;
+      const slug = hrefMatch[1];
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      const detailsTitle =
+        chunk.match(/class=['"][^'"]*title[^'"]*['"][\s\S]{0,200}?<a[^>]*>([^<]+)<\/a>/i)?.[1] ||
+        chunk.match(/(?:alt|title)=['"]([^'"]+)['"]/i)?.[1] ||
+        slug.replace(/-/g, " ");
+      const yearMatch = cleanYear ? chunk.includes(cleanYear) : false;
+      candidates.push({ slug, normTitle: normalizeFilmeFlixTitle(detailsTitle), yearMatch });
+    }
+    // Fallback se o tema renderizar links sem wrapper result-item
+    if (!candidates.length) {
+      const linkRegex = new RegExp(
+        `href=['"]https:\\/\\/filmeflix\\.boats\\/${sectionPrefix}\\/([a-z0-9-]+)\\/?['"]`,
+        "gi"
+      );
+      for (const m of html.matchAll(linkRegex)) {
+        const slug = m[1];
+        if (seen.has(slug)) continue;
+        seen.add(slug);
+        candidates.push({ slug, normTitle: slug.replace(/-/g, " "), yearMatch: false });
+      }
+    }
+    const exactWithYear = cleanYear && candidates.find((c) => c.normTitle === normQuery && c.yearMatch);
+    if (exactWithYear) return exactWithYear.slug;
+    const exact = candidates.find((c) => c.normTitle === normQuery);
+    if (exact) return exact.slug;
+    const prefixMatch = candidates.find(
+      (c) => c.normTitle.startsWith(normQuery) || normQuery.startsWith(c.normTitle)
+    );
+    return prefixMatch ? prefixMatch.slug : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchVidmolyHtmlSafe(initialUrl: string): Promise<string | null> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop < 3; hop++) {
+    if (!isVidmolyEmbedUrl(currentUrl) || isServerBlacklisted(currentUrl)) return null;
+    const host = new URL(currentUrl).hostname;
+    if (await isPrivateOrLocalHost(host)) return null;
+    const res = await fetchWithTimeout(currentUrl, {
+      headers: { Referer: `${FILMEFLIX_BASE}/` },
+      timeoutMs: 5000,
+      redirect: "manual",
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return null;
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    if (!res.ok) return null;
+    return await res.text();
+  }
+  return null;
+}
+
+async function resolveOptionToVidmolyM3u8(
+  option: FilmeFlixOption,
+  pageUrl: string
+): Promise<string | null> {
+  try {
+    const ajaxRes = await fetchWithTimeout(`${FILMEFLIX_BASE}/wp-admin/admin-ajax.php`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        Referer: pageUrl,
+        Origin: FILMEFLIX_BASE,
+      },
+      body: new URLSearchParams({
+        action: "doo_player_ajax",
+        post: option.post,
+        nume: option.nume,
+        type: option.type,
+      }).toString(),
+      timeoutMs: 4500,
+    });
+    if (!ajaxRes.ok) return null;
+    const data = (await ajaxRes.json().catch(() => null)) as { embed_url?: string } | null;
+    const embedUrl = String(data?.embed_url || "").trim();
+    if (!embedUrl || isServerBlacklisted(embedUrl) || !isVidmolyEmbedUrl(embedUrl)) {
+      return null;
+    }
+
+    const vmHtml = await fetchVidmolyHtmlSafe(embedUrl);
+    if (!vmHtml) return null;
+    const m3u8 = extractVidmolyM3u8(vmHtml);
+    if (!m3u8) return null;
+
+    const cdnHost = new URL(m3u8).hostname;
+    if (await isPrivateOrLocalHost(cdnHost)) return null;
+    return m3u8;
+  } catch {
+    return null;
+  }
+}
+
+function setBoundedCache(key: string, value: FilmeFlixResolution) {
+  if (resolutionCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = resolutionCache.keys().next().value;
+    if (firstKey !== undefined) resolutionCache.delete(firstKey);
+  }
+  resolutionCache.set(key, value);
+}
+
+export async function resolveFilmeFlixStream(opts: {
+  id?: string | number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name: string;
+  year?: string | number;
+  force?: boolean;
+}): Promise<FilmeFlixResolution> {
+  const cleanName = String(opts.name || "")
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|\d+ª\s*Temp).*$/i, "")
+    .trim();
+  const s = Math.max(1, Number(opts.season) || 1);
+  const e = Math.max(1, Number(opts.episode) || 1);
+  const key =
+    opts.type === "tv"
+      ? `tv:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${s}:${e}`
+      : `movie:${opts.id || normalizeFilmeFlixTitle(cleanName)}`;
+
+  if (!opts.force) {
+    const cached = resolutionCache.get(key);
+    if (cached) {
+      const ttl = cached.available ? RESOLVE_TTL_OK : RESOLVE_TTL_FAIL;
+      if (Date.now() - cached.resolvedAt < ttl) return cached;
+    }
+  }
+
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<FilmeFlixResolution> => {
+    const fallbackFail: FilmeFlixResolution = {
+      available: false,
+      audio: "dub",
+      resolvedAt: Date.now(),
+    };
+    if (!cleanName) {
+      setBoundedCache(key, fallbackFail);
+      return fallbackFail;
+    }
+
+    const slug = slugifyFilmeFlixTitle(cleanName);
+    const slugWithoutAmp = /&/.test(cleanName)
+      ? slugifyFilmeFlixTitle(cleanName.replace(/&/g, " "))
+      : "";
+    const slugVariants = [...new Set([slugWithoutAmp, slug].filter(Boolean))];
+    const directCandidates: string[] = [];
+    for (const sv of slugVariants) {
+      if (opts.type === "movie") {
+        directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}/`);
+        if (opts.year) directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}-${opts.year}/`);
+      } else {
+        directCandidates.push(`${FILMEFLIX_BASE}/episodios/${sv}-${s}x${e}/`);
+      }
+    }
+
+    let pageHit: { url: string; html: string; options: FilmeFlixOption[] } | null = null;
+    for (const candidateUrl of directCandidates) {
+      pageHit = await fetchPageIfOptions(candidateUrl);
+      if (pageHit) break;
+    }
+
+    // Fallback via busca textual quando o slug difere do título TMDB
+    if (!pageHit) {
+      const foundSlug = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
+      if (foundSlug && !slugVariants.includes(foundSlug)) {
+        const foundUrl =
+          opts.type === "movie"
+            ? `${FILMEFLIX_BASE}/filmes/${foundSlug}/`
+            : `${FILMEFLIX_BASE}/episodios/${foundSlug}-${s}x${e}/`;
+        pageHit = await fetchPageIfOptions(foundUrl);
+      }
+    }
+
+    if (!pageHit) {
+      setBoundedCache(key, fallbackFail);
+      return fallbackFail;
+    }
+
+    // Sonda em paralelo por camada de áudio: primeiro todas as opções Dublado PT-BR;
+    // só tenta Legendado se nenhuma opção Dublado resolver VidMoly (AGENTS.md §1.4),
+    // mantendo a latência fria ~1.1s (< deadline de 4.5s do playbackHealth).
+    const dubBatch = pageHit.options.filter((o) => o.audio === "dub").slice(0, 4);
+    const legBatch = pageHit.options.filter((o) => o.audio === "leg").slice(0, 3);
+    for (const batch of [dubBatch, legBatch]) {
+      if (!batch.length) continue;
+      const resolvedBatch = await Promise.all(
+        batch.map(async (option) => ({
+          option,
+          m3u8: await resolveOptionToVidmolyM3u8(option, pageHit!.url),
+        }))
+      );
+      const winner = resolvedBatch.find((r) => Boolean(r.m3u8));
+      if (winner && winner.m3u8) {
+        const result: FilmeFlixResolution = {
+          available: true,
+          m3u8: winner.m3u8,
+          title: cleanName,
+          audio: winner.option.audio,
+          pageUrl: pageHit.url,
+          resolvedAt: Date.now(),
+        };
+        setBoundedCache(key, result);
+        return result;
+      }
+    }
+
+    setBoundedCache(key, fallbackFail);
+    return fallbackFail;
+  })().finally(() => {
+    inFlight.delete(key);
+  });
+
+  inFlight.set(key, job);
+  return job;
+}
+
+/**
+ * Wrapper HTML same-origin para VidMoly HLS (100% compatível com NetflixPlayerSkin).
+ * O <meta name="referrer" content="no-referrer"> garante carregamento direto dos
+ * segmentos .ts na CDN vmpx.online com CORS *, consumindo ZERO banda da VPS Oracle.
+ */
+export function buildFilmeFlixWrapperHtml(
+  m3u8Url: string,
+  initialTime: number,
+  audio: "dub" | "leg"
+): string {
+  const safeStreamUrl = JSON.stringify(m3u8Url).replace(/</g, "\\u003c");
+  const safeSeek = Math.max(0, Math.floor(Number(initialTime) || 0));
+  const safeAudio = JSON.stringify(audio);
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>VidMoly HD Player</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
+  #container { width: 100%; height: 100%; position: relative; }
+  video { width: 100%; height: 100%; object-fit: contain; }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" playsinline webkit-playsinline crossorigin="anonymous"></video>
+</div>
+<script src="/api/byse-hls.js"><\/script>
+<script>
+(function() {
+  var v = document.getElementById("video");
+  ${buildPlayerAudioNormalizerScript("v")}
+  var streamUrl = ${safeStreamUrl};
+  var initialSeek = ${safeSeek};
+  var audioMode = ${safeAudio};
+  var fatalReported = false;
+  var appliedInitial = false;
+  var autoPlayAttempted = false;
+  var userPaused = false;
+  var statusInterval = null;
+  var hls = null;
+
+  function reportFatal(reason) {
+    if (fatalReported) return;
+    fatalReported = true;
+    if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+    try { if (hls) hls.destroy(); } catch(e) {}
+    try {
+      window.parent.postMessage({
+        type: "WATCHPLAY_ERROR",
+        reason: reason || "VidMoly: erro fatal na reprodução",
+        playerFrameUrl: window.location.href
+      }, "*");
+    } catch(e) {}
+  }
+
+  function autoPlay() {
+    var p = v.play();
+    if (p !== undefined) {
+      p.catch(function() {
+        v.muted = true;
+        v.play().then(function() {
+          try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+        }).catch(function() {});
+      });
+    }
+  }
+
+  function applySeek() {
+    if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
+      appliedInitial = true;
+      try { v.currentTime = initialSeek; } catch(e) {}
+    }
+  }
+
+  function sendStatus() {
+    if (!v || fatalReported) return;
+    var dur = v.duration || 0;
+    var cur = v.currentTime || 0;
+    var bufferedEnd = 0;
+    if (v.buffered && v.buffered.length > 0) {
+      bufferedEnd = v.buffered.end(v.buffered.length - 1);
+    }
+    try {
+      window.parent.postMessage({
+        type: "WATCHPLAY_STATUS",
+        currentTime: cur,
+        duration: dur,
+        paused: !!v.paused,
+        buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
+        muted: !!v.muted,
+        volume: typeof v.volume === "number" ? v.volume : 1,
+        buffered: bufferedEnd,
+        playbackRate: v.playbackRate || 1,
+        readyState: v.readyState || 0,
+        audioMode: audioMode
+      }, "*");
+    } catch(e) {}
+  }
+
+  statusInterval = setInterval(sendStatus, 300);
+
+  v.addEventListener("loadedmetadata", applySeek);
+  v.addEventListener("canplay", function() {
+    applySeek();
+    if (!autoPlayAttempted && !userPaused && v.paused) {
+      autoPlayAttempted = true;
+      autoPlay();
+    }
+  });
+  v.addEventListener("play", function() {
+    applySeek();
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("pause", function() {
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("ended", function() {
+    try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
+  });
+  v.addEventListener("error", function() {
+    if (hls) return;
+    reportFatal("VidMoly: erro de mídia no elemento de vídeo");
+  });
+
+  window.addEventListener("message", function(event) {
+    if (event.source !== window.parent || !event.data) return;
+    var d = event.data;
+    if (d.type === "PAUSE" && v) { userPaused = true; v.pause(); sendStatus(); }
+    if (d.type === "PLAY" && v) {
+      userPaused = false;
+      v.play().then(sendStatus).catch(function(err) {
+        if (err && err.name === "NotAllowedError") {
+          v.muted = true;
+          v.play().then(function() {
+            try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+            sendStatus();
+          }).catch(function() {});
+        }
+      });
+    }
+    if (d.type === "TOGGLE_PLAY" && v) {
+      if (v.paused) {
+        userPaused = false;
+        v.play().then(sendStatus).catch(function(err) {
+          if (err && err.name === "NotAllowedError") {
+            v.muted = true;
+            v.play().then(function() {
+              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+              sendStatus();
+            }).catch(function() {});
+          }
+        });
+      } else {
+        userPaused = true;
+        v.pause();
+        sendStatus();
+      }
+    }
+    if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+      if (v.readyState >= 1) { v.currentTime = d.targetTime; sendStatus(); }
+      else { initialSeek = d.targetTime; appliedInitial = false; }
+    }
+    if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+      if (v.readyState >= 1) {
+        v.currentTime = d.time;
+        if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+        sendStatus();
+      } else {
+        initialSeek = d.time;
+        appliedInitial = false;
+      }
+    }
+    if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+      v.currentTime = Math.max(0, v.currentTime + d.seconds);
+      if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+      sendStatus();
+    }
+    if (d.type === "SKIP_INTRO" && v) {
+      var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
+      v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+      sendStatus();
+    }
+    if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
+    if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
+    if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
+      v.volume = Math.max(0, Math.min(1, d.volume));
+      if (d.volume > 0) v.muted = false;
+      sendStatus();
+    }
+    if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
+    if (d.type === "SET_PLAYBACK_RATE" && v) {
+      var rate = typeof d.rate === "number" ? d.rate : d.playbackRate;
+      if (typeof rate === "number") { v.playbackRate = rate; sendStatus(); }
+    }
+    if (d.type === "REQUEST_STATUS") { sendStatus(); }
+  });
+
+  if (window.Hls && window.Hls.isSupported()) {
+    hls = new window.Hls({
+      enableWorker: true,
+      startPosition: initialSeek > 0 ? initialSeek : -1,
+      manifestLoadingTimeOut: 10000,
+      levelLoadingTimeOut: 10000,
+      fragLoadingTimeOut: 20000
+    });
+    hls.loadSource(streamUrl);
+    hls.attachMedia(v);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
+      if (!userPaused) { autoPlayAttempted = true; autoPlay(); }
+    });
+    hls.on(window.Hls.Events.ERROR, function(event, data) {
+      if (!data || !data.fatal) return;
+      var details = data.details || "";
+      switch (data.type) {
+        case window.Hls.ErrorTypes.NETWORK_ERROR:
+          if (v.currentTime > 0 && !hls._netRecoveredOnce) {
+            hls._netRecoveredOnce = true;
+            try { hls.startLoad(Math.floor(v.currentTime)); break; } catch(e) {}
+          }
+          reportFatal("VidMoly HLS rede: " + details);
+          break;
+        case window.Hls.ErrorTypes.MEDIA_ERROR:
+          try { hls.recoverMediaError(); } catch(e) { reportFatal("VidMoly HLS mídia fatal: " + details); }
+          break;
+        default:
+          reportFatal("VidMoly HLS fatal: " + details);
+          break;
+      }
+    });
+    hls.on(window.Hls.Events.FRAG_LOADED, function() {
+      if (hls) hls._netRecoveredOnce = false;
+    });
+  } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
+    v.src = streamUrl;
+    v.load();
+    autoPlay();
+  } else {
+    reportFatal("VidMoly: HLS não suportado neste navegador");
+  }
+})();
+<\/script>
+</body>
+</html>`;
+}
