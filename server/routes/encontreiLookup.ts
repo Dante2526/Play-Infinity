@@ -1060,6 +1060,61 @@ async function encontreiEpisodeId(
       || (strict ? undefined : (eps[episode - 1] && matchesSeason(eps[episode - 1]) ? eps[episode - 1] : undefined));
 
     if (!target) {
+      // Mapeamento contínuo TMDB (ex.: Tokyo Revengers S1E25..E58 -> T2 E1..13, T3 E1..13, T4 E1..8):
+      // quando o TMDB agrupa todas as temporadas dentro de S1 mas o encontrei.me divide
+      // em temporadas reais (S1, S2, S3, S4...), caminha pelas temporadas seguintes somando
+      // o maior número de episódio de cada temporada até achar o par (sNum, relEp) exato.
+      if (season === 1) {
+        const s1Valid = eps.filter(matchesSeason);
+        const maxEpInS1 = s1Valid.reduce((acc, e) => Math.max(acc, parseInt(e.number, 10) || 0), 0);
+        if (maxEpInS1 > 0 && episode > maxEpInS1) {
+          let offset = maxEpInS1;
+          for (let sNum = 2; sNum <= 8; sNum++) {
+            if (Date.now() < _encCookieDownUntil) break;
+            const nextUrl = `${ENC_BASE}/index.php?app=videobox&module=video&controller=view`
+              + `&do=episodesList&id=${serieId}&season=${sNum}&audio=Dublado`;
+            const nextRes = await fetchWithTimeout(nextUrl, {
+              headers: {
+                "User-Agent": ENC_UA,
+                "Cookie": cookie,
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+              },
+              redirect: "manual",
+            }).catch(() => null);
+            if (!nextRes) break;
+            if (nextRes.status >= 300 && nextRes.status < 400) {
+              _encCookieDownUntil = Date.now() + ENC_BREAKER_MS;
+              break;
+            }
+            if (!nextRes.ok) break;
+            const nextJson: any = await nextRes.json().catch(() => null);
+            const nextEps: any[] = Array.isArray(nextJson?.episodes) ? nextJson.episodes
+              : Array.isArray(nextJson) ? nextJson
+              : Array.isArray(nextJson?.[sNum]) ? nextJson[sNum]
+              : [];
+            const validNext = nextEps.filter((e: any) => {
+              const epSeason = parseEpisodesListSeason(e);
+              return epSeason === null || epSeason === sNum;
+            });
+            const maxInSeason = validNext.reduce((acc, e) => Math.max(acc, parseInt(e.number, 10) || 0), 0);
+            if (maxInSeason <= 0) break;
+            if (episode <= offset + maxInSeason) {
+              const relEp = episode - offset;
+              const relTarget = validNext.find((e: any) => parseInt(e.number, 10) === relEp);
+              if (relTarget) {
+                console.log(`[encontrei-live] Mapeamento contínuo TMDB: serie=${serieId} S1E${episode} -> S${sNum}E${relEp}`);
+                const mRel = String(relTarget.url || "").match(/-(\d+)\/?$/);
+                if (mRel) return parseInt(mRel[1], 10);
+                if (relTarget.id) return parseInt(relTarget.id, 10);
+                if (relTarget.episode_id) return parseInt(relTarget.episode_id, 10);
+              }
+              return null;
+            }
+            offset += maxInSeason;
+          }
+        }
+      }
       const mismatch = eps.find((e: any) => parseInt(e.number, 10) === episode);
       if (mismatch) {
         const mismatchSeason = parseEpisodesListSeason(mismatch);

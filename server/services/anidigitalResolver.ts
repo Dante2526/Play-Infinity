@@ -253,7 +253,7 @@ async function resolveViaSeriesPage(
   // Abas de episodios na pagina (itens_ep): href + "Episódio N"
   const parseItems = (pageHtml: string) =>
     [...pageHtml.matchAll(
-      /href="(https:\/\/animesdigital\.org\/video\/a\/[0-9a-z]+\/?)"[\s\S]{0,600}?title_anime">([^<]+)</g
+      /href="(https:\/\/animesdigital\.org\/video\/a\/[0-9a-z]+\/?)"(?:(?!<\/a>)[\s\S]){0,1400}?title_anime">([^<]+)</g
     )].map((m) => ({ url: m[1], title: m[2] }));
 
   const episodesOnPage = parseItems(html);
@@ -290,6 +290,21 @@ async function resolveViaSeriesPage(
 }
 
 /**
+ * Mapa de arcos contínuos para animes cuja numeração no TMDB fica toda dentro
+ * da Temporada 1 (ex.: Tokyo Revengers S1E1..E60), mas o AnimesDigital divide
+ * em páginas separadas por arco (cada arco reiniciando no Episódio 01).
+ * Sempre tenta `<slug>-dublado` primeiro e cai para `<slug>` (legendado).
+ */
+const CONTINUOUS_ANIME_ARCS: Record<string, Array<{ start: number; end: number; slug: string }>> = {
+  "tokyo-revengers": [
+    { start: 1, end: 24, slug: "tokyo-revengers" },
+    { start: 25, end: 37, slug: "tokyo-revengers-seiya-kessen-hen" },
+    { start: 38, end: 50, slug: "tokyo-revengers-tenjiku-hen" },
+    { start: 51, end: 74, slug: "tokyo-revengers-santen-sensou-hen" },
+  ],
+};
+
+/**
  * Probe direto por slug — contorna o indice de busca DEFAStado do site
  * (titulos recentes nao retornam resultado no /func/listanime; o endpoint
  * responde o JSON de erro no_verify_nonce em vez de lista vazia).
@@ -299,38 +314,57 @@ async function resolveViaSeriesPage(
 async function resolveViaSlugProbe(
   slug: string,
   opts: { type: "movie" | "tv"; season?: number; episode: number; audio: "dub" | "leg" }
-): Promise<{ m3u8: string; title: string } | null> {
+): Promise<{ m3u8: string; title: string; audio: "dub" | "leg" } | null> {
   if (!slug) return null;
 
-  const tryPaths: string[] = [];
+  const tryPaths: Array<{ url: string; audio: "dub" | "leg" }> = [];
   const s = Math.max(1, opts.season || 1);
+  let targetEpisode = opts.episode;
+  let effectiveSlug = slug;
+
+  if (opts.type === "tv" && s === 1 && CONTINUOUS_ANIME_ARCS[slug]) {
+    const arc = CONTINUOUS_ANIME_ARCS[slug].find((a) => opts.episode >= a.start && opts.episode <= a.end);
+    if (arc) {
+      effectiveSlug = arc.slug;
+      targetEpisode = opts.episode - arc.start + 1;
+    }
+  }
+
   if (opts.type === "movie") {
-    tryPaths.push(`${ANIDIGITAL_BASE}/filme/${slug}`);
+    tryPaths.push({ url: `${ANIDIGITAL_BASE}/filme/${effectiveSlug}`, audio: opts.audio });
   } else if (s >= 2) {
     // Temporadas 2+: sonda apenas slugs dedicados da temporada (nunca o slug base da T1,
     // para evitar retornar T1:E1 quando o usuário pediu T2:E1).
-    const seasonSlugs = [`${slug}-${s}`, `${slug}-${s}a-temporada`];
+    const seasonSlugs = [`${effectiveSlug}-${s}`, `${effectiveSlug}-${s}a-temporada`];
     for (const sSlug of seasonSlugs) {
-      tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${sSlug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
-      if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${sSlug}`);
+      if (opts.audio === "dub") {
+        tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${sSlug}-dublado`, audio: "dub" });
+        tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${sSlug}`, audio: "leg" });
+      } else {
+        tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${sSlug}`, audio: "leg" });
+      }
     }
   } else {
-    tryPaths.push(opts.audio === "dub" ? `${ANIDIGITAL_BASE}/anime/a/${slug}-dublado` : `${ANIDIGITAL_BASE}/anime/a/${slug}`);
-    if (opts.audio === "dub") tryPaths.push(`${ANIDIGITAL_BASE}/anime/a/${slug}`);
+    if (opts.audio === "dub") {
+      tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${effectiveSlug}-dublado`, audio: "dub" });
+      tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${effectiveSlug}`, audio: "leg" });
+    } else {
+      tryPaths.push({ url: `${ANIDIGITAL_BASE}/anime/a/${effectiveSlug}`, audio: "leg" });
+    }
   }
 
   // Sonda os candidatos em paralelo (timeout curto de 4s), mantendo a ordem de prioridade dub → leg
   const fetched = await Promise.all(
-    tryPaths.map(async (path) => {
+    tryPaths.map(async (entry) => {
       try {
-        const res = await fetchWithTimeout(path, {
+        const res = await fetchWithTimeout(entry.url, {
           headers: { Referer: ANIDIGITAL_BASE },
           timeoutMs: 4000,
           redirect: "follow",
         });
         if (!res.ok) return null;
         const html = await res.text();
-        return html ? { path: res.url || path, html } : null;
+        return html ? { path: res.url || entry.url, html, audio: entry.audio } : null;
       } catch {
         return null;
       }
@@ -339,12 +373,12 @@ async function resolveViaSlugProbe(
 
   for (const hit of fetched) {
     if (!hit) continue;
-    const { path, html } = hit;
+    const { path, html, audio } = hit;
 
     if (opts.type === "movie") {
       const m3u8 = extractM3u8FromEpisodeHtml(html);
       if (m3u8 && isAnidigitalCdnUrl(m3u8) && !isServerBlacklisted(m3u8)) {
-        return { m3u8, title: slug };
+        return { m3u8, title: effectiveSlug, audio };
       }
       continue;
     }
@@ -353,8 +387,8 @@ async function resolveViaSlugProbe(
     if (!html.includes("title_anime") && !html.includes("itens_ep")) continue;
 
     // Episodio alvo na propria pagina (series curtas) ou via paginacao
-    const viaSeries = await resolveViaSeriesPage(path, opts.episode, html);
-    if (viaSeries) return viaSeries;
+    const viaSeries = await resolveViaSeriesPage(path, targetEpisode, html);
+    if (viaSeries) return { ...viaSeries, audio };
   }
   return null;
 }
@@ -503,9 +537,9 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
         const resolution: AnidigitalResolution = {
           m3u8: viaSlug.m3u8,
           title: viaSlug.title,
-          audio: wantAudio,
-          dub: wantAudio === "dub" ? true : dub,
-          leg: wantAudio === "leg" ? true : leg,
+          audio: viaSlug.audio,
+          dub: viaSlug.audio === "dub" ? true : dub,
+          leg: viaSlug.audio === "leg" ? true : leg,
           resolvedAt: Date.now(),
         };
         resolutionCache.set(key, resolution);
