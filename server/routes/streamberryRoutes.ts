@@ -16,6 +16,7 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
   buildStreamberryWrapperHtml,
+  isSafeStreamberryMediaUrl,
   isStreamberryCdnUrl,
   resolveStreamberryProviderStream,
   rewriteStreamberryPlaylist,
@@ -118,7 +119,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
   if (!sig || !verifyProxySignature(`${targetUrl}|${referer}`, sig)) {
     return res.status(403).send("Assinatura inválida");
   }
-  if (!isStreamberryCdnUrl(targetUrl) || isServerBlacklisted(targetUrl)) {
+  if (!isSafeStreamberryMediaUrl(targetUrl)) {
     return res.status(403).send("Host não permitido");
   }
   if (referer && !isStreamberryCdnUrl(referer)) {
@@ -170,10 +171,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       signal: controller.signal,
       maxRedirects: 4,
       checkPrivateHost: isPrivateOrLocalHost,
-      validateUrl: (u) => {
-        const s = u.toString();
-        return isStreamberryCdnUrl(s) && !isServerBlacklisted(s);
-      },
+      validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
     });
     if (timer) clearTimeout(timer);
 

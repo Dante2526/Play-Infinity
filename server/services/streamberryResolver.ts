@@ -29,7 +29,7 @@ const USER_AGENT =
 const VIDARA_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:czzbgnw\.com|vidara\.(?:to|so|org|net))$/i;
 const LULU_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:lplaygo\.com|luluvdo\.com|lulustream\.com|luluvid\.com)$/i;
 const STREAMBERRY_CDN_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:s1q2105\.com|cdn-tnmr\.org|czzbgnw\.com|lplaygo\.com|vidara\.(?:to|so|org|net)|luluvdo\.com|lulustream\.com)$/i;
+  /^(?:[a-z0-9-]+\.)*(?:s1q2105\.com|97bf1\.com|cdn-tnmr\.org|tnmr\.org|czzbgnw\.com|lplaygo\.com|vidara\.(?:to|so|org|net)|luluvdo\.com|lulustream\.com)$/i;
 
 export type StreamberryProvider = "vidara" | "lulu";
 
@@ -109,6 +109,20 @@ export function isLuluEmbedUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     return parsed.protocol === "https:" && LULU_EMBED_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/** Valida se uma URL de mídia extraída de um embed homologado (Vidara/Lulu) é segura (HTTPS, pública, não-blacklisted). */
+export function isSafeStreamberryMediaUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes(".") || isServerBlacklisted(url)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -368,7 +382,7 @@ export async function extractVidaraM3u8(embedUrl: string): Promise<{ m3u8: strin
     if (!res.ok) return null;
     const data: any = await res.json().catch(() => null);
     const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
-    if (!rawUrl || !isStreamberryCdnUrl(rawUrl) || isServerBlacklisted(rawUrl)) return null;
+    if (!rawUrl || !isSafeStreamberryMediaUrl(rawUrl)) return null;
     const cdnHost = new URL(rawUrl).hostname;
     if (await isPrivateOrLocalHost(cdnHost)) return null;
     return { m3u8: rawUrl, origin: parsed.origin, referer: `${parsed.origin}/` };
@@ -410,7 +424,7 @@ export async function extractLuluM3u8(embedUrl: string): Promise<{ m3u8: string;
     const combined = `${html}\n${unpacked}`.replace(/\\\//g, "/");
     for (const m of combined.matchAll(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/gi)) {
       const candidate = m[0].replace(/&amp;/g, "&").trim();
-      if (isStreamberryCdnUrl(candidate) && !isServerBlacklisted(candidate)) {
+      if (isSafeStreamberryMediaUrl(candidate)) {
         const cdnHost = new URL(candidate).hostname;
         if (await isPrivateOrLocalHost(cdnHost)) continue;
         return { m3u8: candidate, origin: finalOrigin, referer: `${finalOrigin}/` };

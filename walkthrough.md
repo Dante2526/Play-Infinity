@@ -1,3 +1,9 @@
+## 07/12/2026 — Suporte a CDNs Rotativas no Vidara HD / Lulu HD + Fix `AnimesDigital` (`streamberryResolver.ts`, `streamberryRoutes.ts`, `anidigitalResolver.ts`)
+- **Causa raiz comprovada em *Obsessão (1339713)*:** o Streamberry retornou **Vidara DUB** em `s1-s501740.97bf1.com` e **Lulu DUB** em `9crtn2vez61il.tnmr.org` — ambos domínios de edge CDN rotativos que eram bloqueados pela regex fixa `STREAMBERRY_CDN_HOST_RE`.
+- **Correção aplicada:** criada `isSafeStreamberryMediaUrl` em `server/services/streamberryResolver.ts` e aplicada em `server/routes/streamberryRoutes.ts` (aceita qualquer edge CDN `https://` público e não-blacklisted retornado pelos embeds homologados `czzbgnw.com`/`lplaygo.com`, mantendo `isPrivateOrLocalHost` anti-SSRF, validação estrita de `referer` e assinatura HMAC no `/api/streamberry-hls`).
+- **AnimesDigital (`95ccbd5`):** corrigido *double-seek* em `?t=` e adicionada guarda `userPaused` no wrapper HLS de `server/services/anidigitalResolver.ts`.
+- **Verificação:** `tests/streamberry-resolver.test.cjs` (`5/5`), `tests/anidigital-resolver.test.cjs` (`16/16`) e prova ao vivo em *Obsessão (1339713)*: **Vidara HD** (`200 #EXTM3U`) e **Lulu HD** (`200 #EXTM3U`), ambos Dublado PT-BR.
+
 ## 06/12/2026 — Auditoria de Reprodução nos Commits Locais (`streamberryRoutes.ts`, `byse/core.ts`, `NetflixPlayerSkin.tsx`)
 - **3 bugs preventivos encontrados e corrigidos antes do push:**
   1. **`server/routes/streamberryRoutes.ts`:** trocado `req.once("close")` (que pode abortar cedo em `GET` no Node 20/24) por `res.once("close")` checando `!res.writableEnded`, adicionado `nodeStream.destroy()` ao cancelar e timeout de inatividade de `12s` por chunk (evita travamento/vazamento no proxy HLS de `Vidara HD` e `Lulu HD`).
