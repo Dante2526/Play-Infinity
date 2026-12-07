@@ -37,3 +37,24 @@ test('pickOpenSubtitlesV3Urls prioriza pob (PT-BR) antes de por e bloqueia hosts
     'https://subs5.strem.io/en/download/file/2',
   ]);
 });
+
+test('pickOpenSubtitlesV3Urls prefere WEB-DL 23.976fps sobre HDTV 25fps', () => {
+  const urls = helpers.pickOpenSubtitlesV3Urls([
+    { lang: 'pob', url: 'https://subs5.strem.io/en/download/file/hdtv25', subtitleFileName: 'Show.S01E01.HDTV.srt', fpsMilli: 25000 },
+    { lang: 'pob', url: 'https://subs5.strem.io/en/download/file/webdl23', subtitleFileName: 'Show.S01E01.1080p.WEB-DL.srt', fpsMilli: 23976 },
+  ]);
+  assert.equal(urls[0], 'https://subs5.strem.io/en/download/file/webdl23');
+});
+
+test('vttParser busca binária e computeSnapOffsetToSpeech alinham fala em 1 toque', async () => {
+  const vtt = await import('../src/utils/vttParser.ts');
+  const cues = vtt.parseVtt(
+    'WEBVTT\n\n00:00:12.000 --> 00:00:15.000\nSegunda fala\n\n00:00:05.000 --> 00:00:08.000\nPrimeira fala\n'
+  );
+  // Ordenado por start mesmo se o VTT veio fora de ordem
+  assert.equal(cues[0].text, 'Primeira fala');
+  assert.equal(vtt.findActiveSubtitleText(cues, 6.2, 0), 'Primeira fala');
+  assert.equal(vtt.findActiveSubtitleText(cues, 10.5, 1.8), 'Segunda fala');
+  // Ator falou "Segunda fala" em 10.2s, mas cue começava em 12.0s => snap = +1.8s
+  assert.equal(vtt.computeSnapOffsetToSpeech(cues, 10.2, 0, 12), 1.8);
+});

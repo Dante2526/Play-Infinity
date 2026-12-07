@@ -869,8 +869,10 @@ export function VideoPlayerModal({
   // NOVO: total de episódios do Nixplay (pra override do TMDB quando Nixplay tem mais)
   const [nixplayTotalEpisodes, setNixplayTotalEpisodes] = useState<number | null>(null);
 
-  // Legenda PT-BR: URL do arquivo VTT gerado pelo backend e status para feedback da UI
+  // Legenda PT-BR: URL do arquivo VTT gerado pelo backend, versões alternativas e status para feedback da UI
   const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
+  const [subtitleAlternatives, setSubtitleAlternatives] = useState<Array<{ url: string; label: string }>>([]);
+  const [activeSubtitleIdx, setActiveSubtitleIdx] = useState(0);
   const [subtitleStatus, setSubtitleStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [subtitleRetrySeq, setSubtitleRetrySeq] = useState(0);
   const subtitleRefreshRef = useRef(false);
@@ -880,11 +882,21 @@ export function VideoPlayerModal({
     setSubtitleRetrySeq((n) => n + 1);
   }, []);
 
+  const handleSelectSubtitleAlternative = useCallback((idx: number) => {
+    const picked = subtitleAlternatives[idx];
+    if (!picked) return;
+    setActiveSubtitleIdx(idx);
+    setSubtitleUrl(picked.url);
+    setSubtitleStatus('ready');
+  }, [subtitleAlternatives]);
+
   // Busca legenda PT-BR do backend sempre que o modal abre, o episódio muda ou há retry manual
   useEffect(() => {
     const targetTmdbId = effectiveMovieId || tmdbId || (resolvedId && /^\d+$/.test(String(resolvedId)) ? Number(resolvedId) : null);
     if (!isOpen || !targetTmdbId) {
       setSubtitleUrl(null);
+      setSubtitleAlternatives([]);
+      setActiveSubtitleIdx(0);
       setSubtitleStatus('idle');
       return;
     }
@@ -905,6 +917,8 @@ export function VideoPlayerModal({
     });
 
     setSubtitleUrl(null);
+    setSubtitleAlternatives([]);
+    setActiveSubtitleIdx(0);
     setSubtitleStatus('loading');
 
     fetch(`${apiBase}/api/subtitles?${params}`, { signal: controller.signal })
@@ -912,17 +926,29 @@ export function VideoPlayerModal({
       .then((data) => {
         if (cancelled) return;
         if (data?.url && typeof data.url === 'string') {
-          const fullUrl = data.url.startsWith('/') ? `${apiBase}${data.url}` : data.url;
-          setSubtitleUrl(fullUrl);
+          const resolveUrl = (u: string) => (u.startsWith('/') ? `${apiBase}${u}` : u);
+          const fullUrl = resolveUrl(data.url);
+          const alts: Array<{ url: string; label: string }> = Array.isArray(data.alternatives) && data.alternatives.length > 0
+            ? data.alternatives
+                .filter((a: any) => a && typeof a.url === 'string')
+                .map((a: any, i: number) => ({ url: resolveUrl(a.url), label: String(a.label || `Versão ${i + 1}`) }))
+            : [{ url: fullUrl, label: 'Versão 1' }];
+          setSubtitleAlternatives(alts);
+          setActiveSubtitleIdx(0);
+          setSubtitleUrl(alts[0]?.url || fullUrl);
           setSubtitleStatus('ready');
         } else {
           setSubtitleUrl(null);
+          setSubtitleAlternatives([]);
+          setActiveSubtitleIdx(0);
           setSubtitleStatus('unavailable');
         }
       })
       .catch((err) => {
         if (cancelled || err?.name === 'AbortError') return;
         setSubtitleUrl(null);
+        setSubtitleAlternatives([]);
+        setActiveSubtitleIdx(0);
         setSubtitleStatus('unavailable');
       });
 
@@ -3921,6 +3947,9 @@ export function VideoPlayerModal({
                 isMiniPlayer={isMiniPlayer}
                 passThroughClicks={isExternalPlayer || !playerSkinReady || !iframeVisible}
                 subtitleUrl={subtitleUrl}
+                subtitleAlternatives={subtitleAlternatives}
+                activeSubtitleIndex={activeSubtitleIdx}
+                onSelectSubtitleAlternative={handleSelectSubtitleAlternative}
                 subtitleStatus={subtitleStatus}
                 onRetrySubtitle={handleRetrySubtitle}
                 nextMovieInfo={nextMovieInfo}

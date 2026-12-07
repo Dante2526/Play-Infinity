@@ -190,8 +190,16 @@ export function rankSubtitleCatResults(
     lead = lead.replace(/\s+(?:us|uk|au|br)$/i, "").trim();
 
     if (!lead) continue;
+    const releaseBonus = (() => {
+      let b = 0;
+      if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(raw)) b += 30;
+      else if (/\b(?:bluray|bdrip|brrip)\b/i.test(raw)) b += 15;
+      if (/\b(?:cam|ts|hdcam|telesync|hdtv)\b/i.test(raw)) b -= 40;
+      if (/(?:^|[\s._-])(?:hi|sdh)(?:$|[\s._-])/i.test(raw)) b -= 15;
+      return b;
+    })();
     if (lead === normTarget) {
-      scored.push({ item, score: 1000 });
+      scored.push({ item, score: 1000 + releaseBonus });
       continue;
     }
 
@@ -199,14 +207,14 @@ export function rankSubtitleCatResults(
       const extraWords = lead.slice(normTarget.length + 1).split(/\s+/).filter(Boolean);
       const maxAllowedExtra = targetWords.length <= 2 ? 1 : 2;
       if (extraWords.length <= maxAllowedExtra) {
-        scored.push({ item, score: 800 - extraWords.length * 50 });
+        scored.push({ item, score: 800 - extraWords.length * 50 + releaseBonus });
       }
       continue;
     }
 
     // Permite variação mínima com "the " no início apenas para títulos multi-palavra
     if (targetWords.length >= 2 && lead === `the ${normTarget}`) {
-      scored.push({ item, score: 850 });
+      scored.push({ item, score: 850 + releaseBonus });
     }
   }
 
@@ -259,17 +267,19 @@ export interface OpenSubtitlesV3Entry {
   lang?: string;
   subtitleFileName?: string;
   movieReleaseName?: string;
+  releaseFormat?: string;
+  fpsMilli?: number;
 }
 
 const ALLOWED_OPENSUBTITLES_V3_HOST_RE = /(?:^|\.)(?:strem\.io|opensubtitles\.org)$/i;
 
 /**
- * Seleciona e ordena URLs de legenda PT-BR / PT do OpenSubtitles v3 (Stremio):
- * prioriza `pob` (Português do Brasil) antes de `por`/`pt`, e valida host confiável.
+ * Pontua e ordena URLs de legenda PT-BR / PT do OpenSubtitles v3 (Stremio):
+ * prioriza `pob` (PT-BR) antes de `por`/`pt`, prefere releases `WEB-DL`/`WEBRip`
+ * a `23.976fps` (mesmo padrão dos streams VOD) e penaliza `25fps`/`HDTV`/`CAM`/`HI`.
  */
 export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]): string[] {
-  const pob: string[] = [];
-  const por: string[] = [];
+  const scored: Array<{ url: string; score: number }> = [];
   const seen = new Set<string>();
 
   for (const entry of entries) {
@@ -291,9 +301,18 @@ export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]
     if (!isPob && !isPor) continue;
 
     seen.add(rawUrl);
-    if (isPob) pob.push(rawUrl);
-    else por.push(rawUrl);
+    const meta = `${entry.subtitleFileName || ""} ${entry.movieReleaseName || ""} ${entry.releaseFormat || ""}`;
+    let score = isPob ? 1000 : 500;
+    if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(meta)) score += 120;
+    else if (/\b(?:bluray|bdrip|brrip)\b/i.test(meta)) score += 50;
+    if (/\b(?:cam|ts|hdcam|telesync)\b/i.test(meta)) score -= 180;
+    else if (/\bhdtv\b/i.test(meta)) score -= 60;
+    if (/(?:^|[\s._-])(?:hi|sdh)(?:$|[\s._-])/i.test(meta)) score -= 35;
+    if (entry.fpsMilli === 23976) score += 60;
+    else if (entry.fpsMilli === 25000) score -= 110;
+
+    scored.push({ url: rawUrl, score });
   }
 
-  return [...pob, ...por];
+  return scored.sort((a, b) => b.score - a.score).map((s) => s.url);
 }

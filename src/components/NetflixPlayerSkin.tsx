@@ -38,7 +38,7 @@ import type { PlayerVoiceAction } from "../utils/voiceCommandParser";
 import { savePlaybackProgress } from "../services/playbackHistory";
 import { getTimelinePreviewImages } from "../services/tmdb";
 import { Capacitor } from "@capacitor/core";
-import { parseVtt, findActiveSubtitleText, type VttCue } from "../utils/vttParser";
+import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, type VttCue } from "../utils/vttParser";
 import { computeNextEpisode, formatEpisodeAirDate } from "../utils/playerIntegration";
 import { PiP } from "../utils/pipPlugin";
 
@@ -111,6 +111,9 @@ interface NetflixPlayerSkinProps {
   passThroughClicks?: boolean;
   isAnime?: boolean;
   subtitleUrl?: string | null;
+  subtitleAlternatives?: Array<{ url: string; label: string }>;
+  activeSubtitleIndex?: number;
+  onSelectSubtitleAlternative?: (index: number) => void;
   subtitleStatus?: 'idle' | 'loading' | 'ready' | 'unavailable';
   onRetrySubtitle?: () => void;
   nextMovieInfo?: NextMovieInfo | null;
@@ -189,6 +192,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   passThroughClicks = false,
   isAnime = false,
   subtitleUrl = null,
+  subtitleAlternatives = [],
+  activeSubtitleIndex = 0,
+  onSelectSubtitleAlternative,
   subtitleStatus = 'idle',
   onRetrySubtitle,
   activeServerKey = "srv_watchplay",
@@ -327,7 +333,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_nixplay" ? "nixplay" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidmoly" ? "vidmoly" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_vidsrc" ? "vidsrc" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
     const [selectedSubtitle, setSelectedSubtitle] = useState<string>(isAnime ? "on" : "off");
 
-  // Estado dos cues VTT, carregamento e cue ativa
+  // Estado dos cues VTT, carregamento, relógio interpolado 60fps e offset persistente por título
   const [vttCues, setVttCues] = useState<VttCue[]>([]);
   const [vttFetching, setVttFetching] = useState<boolean>(false);
   const [vttLoadFailed, setVttLoadFailed] = useState<boolean>(false);
@@ -336,9 +342,77 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const hasActiveSubtitlesRef = useRef<boolean>(false);
   hasActiveSubtitlesRef.current = selectedSubtitle === "on" && vttCues.length > 0;
 
-  // Carrega e parseia o arquivo VTT quando subtitleUrl muda (zera offset ao trocar episódio)
+  const subtitleOffsetStorageKey = useMemo(() => {
+    const idPart = tmdbId || mediaId;
+    if (!idPart) return null;
+    return isSeries
+      ? `playinfinity_sub_offset_tv_${idPart}_s${season || 1}_e${episode || 1}`
+      : `playinfinity_sub_offset_movie_${idPart}`;
+  }, [tmdbId, mediaId, isSeries, season, episode]);
+
+  const subtitleSeasonOffsetKey = useMemo(() => {
+    const idPart = tmdbId || mediaId;
+    if (!idPart || !isSeries) return null;
+    return `playinfinity_sub_offset_tv_${idPart}_s${season || 1}`;
+  }, [tmdbId, mediaId, isSeries, season]);
+
+  const updateSubtitleOffset = useCallback((nextVal: number | ((prev: number) => number)) => {
+    setSubtitleOffset((prev) => {
+      const computed = typeof nextVal === "function" ? nextVal(prev) : nextVal;
+      const rounded = Math.round(computed * 100) / 100;
+      try {
+        if (subtitleOffsetStorageKey) {
+          if (rounded === 0) localStorage.removeItem(subtitleOffsetStorageKey);
+          else localStorage.setItem(subtitleOffsetStorageKey, String(rounded));
+        }
+        if (subtitleSeasonOffsetKey && rounded !== 0) {
+          localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
+        }
+      } catch {}
+      return rounded;
+    });
+  }, [subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
+
+  // Relógio interpolado de alta precisão (~16ms) para eliminar o jitter de 300ms do postMessage
+  const subtitleClockRef = useRef({
+    time: 0,
+    perfMs: 0,
+    paused: true,
+    buffering: false,
+    rate: 1,
+  });
   useEffect(() => {
-    setSubtitleOffset(0);
+    subtitleClockRef.current = {
+      time: playerStatus.currentTime || 0,
+      perfMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+      paused: Boolean(playerStatus.paused),
+      buffering: Boolean(playerStatus.buffering),
+      rate: Number(playerStatus.playbackRate) || 1,
+    };
+  }, [playerStatus.currentTime, playerStatus.paused, playerStatus.buffering, playerStatus.playbackRate]);
+
+  const getInterpolatedSubtitleTime = useCallback(() => {
+    const c = subtitleClockRef.current;
+    if (c.paused || c.buffering) return c.time;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    // Limita a extrapolação a 0.65s caso o iframe pare de emitir heartbeats por stall
+    const elapsedSec = Math.min(0.65, Math.max(0, (now - c.perfMs) / 1000));
+    return c.time + elapsedSec * c.rate;
+  }, []);
+
+  // Carrega e parseia o arquivo VTT quando subtitleUrl muda (restaura offset salvo do episódio/temporada)
+  useEffect(() => {
+    let restoredOffset = 0;
+    try {
+      const rawEp = subtitleOffsetStorageKey ? localStorage.getItem(subtitleOffsetStorageKey) : null;
+      const rawSeason = !rawEp && subtitleSeasonOffsetKey ? localStorage.getItem(subtitleSeasonOffsetKey) : null;
+      const parsedVal = Number(rawEp ?? rawSeason);
+      if (Number.isFinite(parsedVal) && Math.abs(parsedVal) <= 120) {
+        restoredOffset = Math.round(parsedVal * 100) / 100;
+      }
+    } catch {}
+    setSubtitleOffset(restoredOffset);
+
     if (!subtitleUrl) {
       setVttCues([]);
       setActiveCue(null);
@@ -368,13 +442,43 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setVttFetching(false);
       });
     return () => controller.abort();
-  }, [subtitleUrl]);
+  }, [subtitleUrl, subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
 
-  // Atualiza cue ativa com base no currentTime + subtitleOffset
+  // Motor de sincronização 60fps: atualiza activeCue somente quando o texto muda (zero re-render extra)
   useEffect(() => {
-    if (!vttCues.length || selectedSubtitle !== "on") { setActiveCue(null); return; }
-    setActiveCue(findActiveSubtitleText(vttCues, playerStatus.currentTime, subtitleOffset));
-  }, [playerStatus.currentTime, vttCues, selectedSubtitle, subtitleOffset]);
+    if (!vttCues.length || selectedSubtitle !== "on") {
+      setActiveCue(null);
+      return;
+    }
+    let rafId = 0;
+    let lastText: string | null = null;
+
+    const tick = () => {
+      const exactTime = getInterpolatedSubtitleTime();
+      const nextText = findActiveSubtitleText(vttCues, exactTime, subtitleOffset);
+      if (nextText !== lastText) {
+        lastText = nextText;
+        setActiveCue(nextText);
+      }
+      if (!subtitleClockRef.current.paused && !subtitleClockRef.current.buffering) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    tick();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [vttCues, selectedSubtitle, subtitleOffset, playerStatus.currentTime, playerStatus.paused, playerStatus.buffering, getInterpolatedSubtitleTime]);
+
+  const handleSnapSubtitleToSpeech = useCallback(() => {
+    if (!vttCues.length) return;
+    const exactTime = getInterpolatedSubtitleTime();
+    const snapped = computeSnapOffsetToSpeech(vttCues, exactTime, subtitleOffset, 12);
+    if (snapped !== null) {
+      updateSubtitleOffset(snapped);
+    }
+  }, [vttCues, getInterpolatedSubtitleTime, subtitleOffset, updateSubtitleOffset]);
 
   useEffect(() => {
     if (iframeRef && iframeRef.current && iframeRef.current.contentWindow) {
@@ -3157,40 +3261,84 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
                   {/* Controles de Sincronia de Legenda */}
                   {selectedSubtitle === "on" && subtitleUrl && !vttLoadFailed && (
-                    <div className="mt-4 pt-3 border-t border-white/10">
-                      <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="mt-4 pt-3 border-t border-white/10 space-y-2.5">
+                      {subtitleAlternatives.length > 1 && onSelectSubtitleAlternative && (
+                        <div>
+                          <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide mb-1.5">
+                            Versão da Legenda ({activeSubtitleIndex + 1}/{subtitleAlternatives.length})
+                          </p>
+                          <div className="flex gap-1.5">
+                            {subtitleAlternatives.map((alt, idx) => (
+                              <button
+                                key={alt.url}
+                                onClick={() => onSelectSubtitleAlternative(idx)}
+                                className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                  idx === activeSubtitleIndex
+                                    ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                                    : "bg-white/5 hover:bg-white/10 border-white/10 text-neutral-300"
+                                }`}
+                              >
+                                {alt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2">
                         <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide">
-                          Sincronizar Legenda ({(subtitleOffset > 0 ? "+" : "") + subtitleOffset.toFixed(1)}s)
+                          Sincronizar ({(subtitleOffset > 0 ? "+" : "") + subtitleOffset.toFixed(1)}s)
                         </p>
                         {subtitleOffset !== 0 && (
                           <button
-                            onClick={() => setSubtitleOffset(0)}
+                            onClick={() => updateSubtitleOffset(0)}
                             className="text-[10px] text-orange-400 hover:text-orange-300 font-semibold cursor-pointer px-1.5 py-0.5"
                           >
                             Zerar
                           </button>
                         )}
                       </div>
-                      <div className="flex gap-2">
+
+                      <button
+                        onClick={handleSnapSubtitleToSpeech}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold transition-colors cursor-pointer"
+                        title="Alinha automaticamente a fala mais próxima ao instante atual do vídeo"
+                      >
+                        Sincronizar na fala agora
+                      </button>
+
+                      <div className="grid grid-cols-4 gap-1.5">
                         <button
-                          onClick={() => setSubtitleOffset(prev => prev - 0.5)}
-                          className="flex-1 min-h-[44px] py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-medium text-neutral-300 transition-colors flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                          title="Atrasar Legenda (-0.5s)"
+                          onClick={() => updateSubtitleOffset(prev => prev - 1)}
+                          className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                          title="Atrasar Legenda (-1s)"
                         >
-                          <span className="text-sm font-bold">-0.5s</span>
-                          <span className="text-[9px] text-neutral-500">Atrasar</span>
+                          -1s
                         </button>
                         <button
-                          onClick={() => setSubtitleOffset(prev => prev + 0.5)}
-                          className="flex-1 min-h-[44px] py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-medium text-neutral-300 transition-colors flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                          title="Adiantar Legenda (+0.5s)"
+                          onClick={() => updateSubtitleOffset(prev => prev - 0.2)}
+                          className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                          title="Atrasar Legenda (-0.2s)"
                         >
-                          <span className="text-sm font-bold">+0.5s</span>
-                          <span className="text-[9px] text-neutral-500">Adiantar</span>
+                          -0.2s
+                        </button>
+                        <button
+                          onClick={() => updateSubtitleOffset(prev => prev + 0.2)}
+                          className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                          title="Adiantar Legenda (+0.2s)"
+                        >
+                          +0.2s
+                        </button>
+                        <button
+                          onClick={() => updateSubtitleOffset(prev => prev + 1)}
+                          className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                          title="Adiantar Legenda (+1s)"
+                        >
+                          +1s
                         </button>
                       </div>
-                      <div className="text-[9px] text-neutral-500 mt-2 text-center leading-tight">
-                        Se a voz vem antes da legenda, clique em Adiantar.
+                      <div className="text-[9px] text-neutral-500 text-center leading-tight">
+                        Toque em "Sincronizar na fala" quando ouvir a frase começar, ou ajuste fino (±0.2s).
                       </div>
                     </div>
                   )}

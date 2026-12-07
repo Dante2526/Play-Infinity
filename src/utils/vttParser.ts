@@ -74,11 +74,13 @@ export function parseVtt(vttText: string): VttCue[] {
     if (!rawText) continue;
     cues.push({ start, end, text: rawText });
   }
+  cues.sort((a, b) => a.start - b.start || a.end - b.end);
   return cues;
 }
 
 /**
  * Retorna o texto das falas ativas no instante `currentTime + offsetSeconds`.
+ * Usa busca binária O(log n) para rodar a 60fps sem overhead em celulares.
  * Offset positivo adianta a legenda (exibe mais cedo quando a voz vem antes);
  * offset negativo atrasa a legenda. Cues simultâneos são combinados.
  */
@@ -89,13 +91,65 @@ export function findActiveSubtitleText(
 ): string | null {
   if (!cues.length || !Number.isFinite(currentTime)) return null;
   const lookupTime = currentTime + (Number.isFinite(offsetSeconds) ? offsetSeconds : 0);
+
+  // Busca binária pelo último cue com start <= lookupTime
+  let lo = 0;
+  let hi = cues.length - 1;
+  let lastStartIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid].start <= lookupTime) {
+      lastStartIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lastStartIdx === -1) return null;
+
+  // Recua enquanto cues anteriores ainda puderem estar ativos (sobreposição típica <= 15 cues)
+  let firstIdx = lastStartIdx;
+  const minScanIdx = Math.max(0, lastStartIdx - 20);
+  for (let i = lastStartIdx - 1; i >= minScanIdx; i--) {
+    if (cues[i].end >= lookupTime) firstIdx = i;
+  }
+
   const seen = new Set<string>();
   const activeLines: string[] = [];
-  for (const cue of cues) {
+  for (let i = firstIdx; i <= lastStartIdx; i++) {
+    const cue = cues[i];
     if (lookupTime >= cue.start && lookupTime <= cue.end && !seen.has(cue.text)) {
       seen.add(cue.text);
       activeLines.push(cue.text);
     }
   }
   return activeLines.length > 0 ? activeLines.join("\n") : null;
+}
+
+/**
+ * Calcula o offset exato para alinhar a fala mais próxima (dentro de ±windowSeconds)
+ * ao instante atual da reprodução ("Sincronizar na Fala" em 1 toque).
+ */
+export function computeSnapOffsetToSpeech(
+  cues: readonly VttCue[],
+  currentTime: number,
+  currentOffset = 0,
+  windowSeconds = 12,
+): number | null {
+  if (!cues.length || !Number.isFinite(currentTime)) return null;
+  const lookup = currentTime + (Number.isFinite(currentOffset) ? currentOffset : 0);
+  let bestCue: VttCue | null = null;
+  let bestDist = Infinity;
+
+  for (const cue of cues) {
+    const dist = Math.abs(cue.start - lookup);
+    if (dist <= windowSeconds && dist < bestDist) {
+      bestDist = dist;
+      bestCue = cue;
+    }
+  }
+  if (!bestCue) return null;
+  // Novo offset faz `currentTime + newOffset === bestCue.start`
+  const rawOffset = bestCue.start - currentTime;
+  return Math.round(rawOffset * 10) / 10;
 }

@@ -1,3 +1,10 @@
+## 06/12/2026 — Motor de Sincronização de Legendas 60fps + Seleção WEB-DL 23.976fps (`subtitleHelpers.ts`, `subtitlesRoutes.ts`, `vttParser.ts`, `NetflixPlayerSkin.tsx`, `VideoPlayerModal.tsx`)
+- **Alterações aplicadas:**
+  1. **Seleção inteligente + até 3 versões alternativas (`subtitleHelpers.ts`, `subtitlesRoutes.ts`):** `pickOpenSubtitlesV3Urls` e `rankSubtitleCatResults` agora priorizam `WEB-DL`/`WEBRip` a `23.976fps` (penalizando `25fps`/`HDTV`/`CAM`/`HI`) e salvam até **3 versões** no cache, retornando `alternatives` para troca em 1 clique no player.
+  2. **Busca binária `O(log n)` + Snap na Fala (`vttParser.ts`):** `parseVtt` ordena cues por `start`, `findActiveSubtitleText` usa busca binária para rodar a 60fps sem overhead e `computeSnapOffsetToSpeech` alinha a fala mais próxima (±12s) ao instante exato do toque.
+  3. **Relógio interpolado 60fps + persistência + controles Mobile-First (`NetflixPlayerSkin.tsx`, `VideoPlayerModal.tsx`):** interpolação via `requestAnimationFrame` (`~16ms` vs `300ms` do `postMessage`, travada em pausa/buffer/stall > `0.65s`), persistência do offset por episódio/temporada no `localStorage`, seletor de versões (`Versão 1/2/3`), botão **"Sincronizar na fala agora"** e ajuste fino (`-1s`, `-0.2s`, `+0.2s`, `+1s`, todos `>= 44px`).
+- **Verificação:** `40/40` testes passando (`tests/subtitle-helpers.test.cjs` + `tests/subtitles-xss-validation.test.cjs`) e zero erros de TypeScript nos 5 arquivos alterados.
+
 ## 06/12/2026 — Correção de Legendas em Títulos com Ano + Fonte OpenSubtitles v3 (`subtitleHelpers.ts`, `subtitlesRoutes.ts`)
 - **Causa raiz comprovada em *Blade Runner 2099 (171802 S1E1)*:** `rankSubtitleCatResults` usava `(?:19|20)\d{2}` na regex de tags de release, cortando `"Blade Runner 2099"` para `"blade runner"` e rejeitando **100%** das legendas de obras com ano no título (*Blade Runner 2099*, *2049*, *1917*, *1899*, *1923*, *2001*). Além disso, o backend dependia exclusivamente do SubtitleCat.
 - **Correções aplicadas:**
