@@ -1,3 +1,10 @@
+## 06/12/2026 — Auditoria de Reprodução nos Commits Locais (`streamberryRoutes.ts`, `byse/core.ts`, `NetflixPlayerSkin.tsx`)
+- **3 bugs preventivos encontrados e corrigidos antes do push:**
+  1. **`server/routes/streamberryRoutes.ts`:** trocado `req.once("close")` (que pode abortar cedo em `GET` no Node 20/24) por `res.once("close")` checando `!res.writableEnded`, adicionado `nodeStream.destroy()` ao cancelar e timeout de inatividade de `12s` por chunk (evita travamento/vazamento no proxy HLS de `Vidara HD` e `Lulu HD`).
+  2. **`server/services/byse/core.ts`:** limitado o retry de `pause` pré-reprodução (`!hasStartedPlayback`) a no máximo **2 tentativas** (`startupPauseRetries < 2`, zerado em `playing`), evitando qualquer loop de `requestPlay()` se o navegador bloquear autoplay.
+  3. **`src/components/NetflixPlayerSkin.tsx`:** zerar `subtitleOffset` automaticamente ao trocar manualmente de versão da legenda (`Versão 1/2/3`), evitando herdar offset antigo na versão nova.
+- **Verificação:** `87/87` testes de reprodução passando + zero erros de TypeScript nos arquivos alterados.
+
 ## 06/12/2026 — Motor de Sincronização de Legendas 60fps + Seleção WEB-DL 23.976fps (`subtitleHelpers.ts`, `subtitlesRoutes.ts`, `vttParser.ts`, `NetflixPlayerSkin.tsx`, `VideoPlayerModal.tsx`)
 - **Alterações aplicadas:**
   1. **Seleção inteligente + até 3 versões alternativas (`subtitleHelpers.ts`, `subtitlesRoutes.ts`):** `pickOpenSubtitlesV3Urls` e `rankSubtitleCatResults` agora priorizam `WEB-DL`/`WEBRip` a `23.976fps` (penalizando `25fps`/`HDTV`/`CAM`/`HI`) e salvam até **3 versões** no cache, retornando `alternatives` para troca em 1 clique no player.

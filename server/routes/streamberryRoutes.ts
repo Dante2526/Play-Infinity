@@ -135,8 +135,18 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-  req.once("close", () => controller.abort());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (ms: number) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), ms);
+  };
+  arm(15000);
+  res.once("close", () => {
+    if (!res.writableEnded) {
+      if (timer) clearTimeout(timer);
+      controller.abort();
+    }
+  });
 
   try {
     const headers: Record<string, string> = {
@@ -165,7 +175,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
         return isStreamberryCdnUrl(s) && !isServerBlacklisted(s);
       },
     });
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
 
     if (!upstream.ok && upstream.status !== 206) {
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
@@ -206,13 +216,24 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
 
     if (!upstream.body) return res.end();
     const nodeStream = Readable.fromWeb(upstream.body as any);
+    arm(12000);
+    nodeStream.on("data", () => arm(12000));
+    const cleanupStream = () => {
+      if (timer) clearTimeout(timer);
+      nodeStream.destroy();
+    };
+    res.once("close", cleanupStream);
+    nodeStream.once("end", () => {
+      if (timer) clearTimeout(timer);
+    });
     nodeStream.on("error", () => {
+      if (timer) clearTimeout(timer);
       if (!res.headersSent) res.status(502).end();
-      else res.end();
+      else res.destroy();
     });
     nodeStream.pipe(res);
   } catch (err: any) {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
     if (err instanceof RedirectBlockedError) {
       if (!res.headersSent) return res.status(err.statusCode).send(err.message);
       return;

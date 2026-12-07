@@ -3271,7 +3271,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                             {subtitleAlternatives.map((alt, idx) => (
                               <button
                                 key={alt.url}
-                                onClick={() => onSelectSubtitleAlternative(idx)}
+                                onClick={() => {
+                                  updateSubtitleOffset(0);
+                                  onSelectSubtitleAlternative(idx);
+                                }}
                                 className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
                                   idx === activeSubtitleIndex
                                     ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
