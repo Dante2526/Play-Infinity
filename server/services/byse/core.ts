@@ -1040,7 +1040,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     var appliedInitial = false;
 
-    var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, lastPlayCmdAt = 0;
+    var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, hasStartedPlayback = false, lastPlayCmdAt = 0;
 
     function requestPlay() {
 
@@ -1068,7 +1068,10 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
         appliedInitial = true;
 
-        try { v.currentTime = initialSeek; } catch (e) {}
+        var dur = Number(v.duration) || 0;
+        var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+        if (typeof hls !== "undefined" && hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
+        try { v.currentTime = safeTarget; } catch (e) {}
 
       }
 
@@ -1151,7 +1154,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     v.addEventListener("pause", function() {
 
-      if (!renewing && !v.ended && !desiredPaused && lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200) { setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || initialSeek || 0; desiredPaused = true; }
+      if (!renewing && !v.ended && !desiredPaused && (!hasStartedPlayback || (lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200))) { setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || initialSeek || 0; desiredPaused = true; }
 
       try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch (e) {}
 
@@ -1159,6 +1162,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     v.addEventListener("seeked", function() { if (!renewing && v.paused) pausedPosition = v.currentTime; });
 
+    v.addEventListener("playing", function() { hasStartedPlayback = true; });
     v.addEventListener("ended", function() {
 
       try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch (e) {}

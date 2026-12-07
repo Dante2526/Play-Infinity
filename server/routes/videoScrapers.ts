@@ -3486,7 +3486,7 @@ const router = Router();
 <body>
   <script>
     (function(){
-      var payload = { type: "VIP_UNAVAILABLE", reason: ${safeReason}, exhausted: true, playerFrameUrl: window.location.href };
+      var payload = { type: "VIP_UNAVAILABLE", reason: ${safeReason}, exhausted: true, vipExhausted: true, playerFrameUrl: window.location.href };
       function emit(){ try { window.parent && window.parent.postMessage(payload, "*"); } catch(e) {} }
       emit();
       setTimeout(emit, 250);

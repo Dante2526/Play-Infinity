@@ -565,7 +565,7 @@ export function buildStreamberryWrapperHtml(
   var audioMode = ${safeAudio};
   var fatalReported = false;
   var appliedInitial = false;
-  var autoPlayAttempted = false;
+  var autoPlayInFlight = false;
   var userPaused = false;
   var statusInterval = null;
   var hls = null;
@@ -585,21 +585,32 @@ export function buildStreamberryWrapperHtml(
   }
 
   function autoPlay() {
+    if (autoPlayInFlight || userPaused || !v) return;
+    autoPlayInFlight = true;
     var p = v.play();
     if (p !== undefined) {
-      p.catch(function() {
+      p.then(function() {
+        autoPlayInFlight = false;
+      }).catch(function(err) {
+        autoPlayInFlight = false;
+        if (err && err.name === "AbortError") return;
         v.muted = true;
         v.play().then(function() {
           try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
         }).catch(function() {});
       });
+    } else {
+      autoPlayInFlight = false;
     }
   }
 
   function applySeek() {
     if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
       appliedInitial = true;
-      try { v.currentTime = initialSeek; } catch(e) {}
+      var dur = Number(v.duration) || 0;
+      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+      if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
+      try { v.currentTime = safeTarget; } catch(e) {}
     }
   }
 
@@ -633,8 +644,7 @@ export function buildStreamberryWrapperHtml(
   v.addEventListener("loadedmetadata", applySeek);
   v.addEventListener("canplay", function() {
     applySeek();
-    if (!autoPlayAttempted && !userPaused && v.paused) {
-      autoPlayAttempted = true;
+    if (!userPaused && v.paused) {
       autoPlay();
     }
   });
@@ -737,7 +747,7 @@ export function buildStreamberryWrapperHtml(
     hls.loadSource(streamUrl);
     hls.attachMedia(v);
     hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
-      if (!userPaused) { autoPlayAttempted = true; autoPlay(); }
+      if (!userPaused) { autoPlay(); }
     });
     hls.on(window.Hls.Events.ERROR, function(event, data) {
       if (!data || !data.fatal) return;

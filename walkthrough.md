@@ -1,3 +1,13 @@
+## 06/12/2026 — Correção do "Continue Assistindo" (`?t=`) e Fail-Fast do VIP 404 (`VideoPlayerModal.tsx`, `videoScrapers.ts`, `filmeflixResolver.ts`, `streamberryResolver.ts`, `byse/core.ts`)
+- **Causas raiz comprovadas no console de *Blade Runner 2099 (171802 S1E1)* via Continue Assistindo:**
+  1. **Continue Assistindo (`?t=<seg>`):** em `VideoPlayerModal.tsx`, quando a URL já carregava `?t=`, o modal pulava o `postMessage({ type: "PLAY" })` em `loadedmetadata` e podia sobrescrever `lastKnownTimeRef` com `0.x` antes do seek inicial; nos wrappers HLS (`VidMoly`, `Vidara/Lulu`, `BYSE`), `applySeek()` fazia double-seek em cima do `hls.startPosition` (abortando o `v.play()` inicial) e `autoPlayAttempted`/`desiredPaused` impedia `canplay` de retomar a reprodução, travando com `"Metadados já carregados — aguardando +6s"`.
+  2. **VIP 404 (10,5s desperdiçados):** `sendVipUnavailablePage` em `server/routes/videoScrapers.ts` emitia `exhausted: true` sem `vipExhausted: true`, fazendo `VideoPlayerModal` descartar o erro na janela de transição (`231ms` e `478ms`) e aguardar `10.5s`.
+- **Correções aplicadas:**
+  1. **`src/components/VideoPlayerModal.tsx`:** preservado `resumeTargetBeforeUpdate` antes de atualizar `lastKnownTimeRef`, adicionado guard de EOF (`target >= duration - 5 → 0`) e enviado `PLAY` em `loadedmetadata` sempre que `isPaused !== false` (mesmo com `?t=` na URL).
+  2. **`server/services/filmeflixResolver.ts`, `server/services/streamberryResolver.ts`, `server/services/byse/core.ts`:** `applySeek()` agora respeita `hls.startPosition` (evitando double-seek dentro de 3s) e aplica clamp de EOF; `canplay` volta a chamar `autoPlay()` se o vídeo continuar pausado sem pausa manual (`userPaused`/`hasStartedPlayback`).
+  3. **`server/routes/videoScrapers.ts`:** adicionado `vipExhausted: true` em `sendVipUnavailablePage` para fallback instantâneo no 404 VIP.
+- **Verificação:** `tests/silent-player-error-pages.test.cjs`, `tests/streamberry-resolver.test.cjs`, `tests/playback-startup.test.cjs` (**26/26 OK**) + validação sintática dos wrappers JS (`streamberry`, `filmeflix`, `byse`).
+
 ## 06/12/2026 — Ajuste do Timeout de Sondagem Fria (`playbackStartup.ts`, `playbackHealth.ts`)
 - **Causa raiz comprovada em produção (`Tokyo Revengers S1E60`):** `/api/playback-health` respondeu `srv_anidigital: available` em **`4744ms`**, mas o cliente abortava aos **`4500ms`** (`244ms` antes!) — fazendo a 1ª tentativa falhar enquanto o servidor aquecia o cache, e a 2ª tentativa ("Tentar novamente") tocar na hora.
 - **Correção:** aumentado o teto de sondagem para `7500ms` em `src/services/playbackStartup.ts` e `7000ms` em `server/services/playbackHealth.ts` (servidores rápidos continuam abrindo na hora via `Promise.any`).

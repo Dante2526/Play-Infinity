@@ -2484,17 +2484,19 @@ export function VideoPlayerModal({
           pausedAtRef.current = null;
         }
 
+        const resumeTargetBeforeUpdate = lastKnownTimeRef.current;
         if (incomingTime > lastKnownTimeRef.current && incomingTime - lastKnownTimeRef.current < 1.5 && isPaused === false && (data.readyState === undefined || data.readyState >= 2)) {
           healthPlaybackStartedRef.current = true;
         }
         // 4. Atualiza a memória de tempo (deve ser DEPOIS do diff)
-        if (incomingTime > 0) {
+        // Evita sobrescrever a posição salva do "Continue Assistindo" com 0.x antes do primeiro seek
+        if (incomingTime > 0 && (hasSeekedInitialTimeRef.current || resumeTargetBeforeUpdate <= 2 || incomingTime >= resumeTargetBeforeUpdate - 5)) {
           lastKnownTimeRef.current = incomingTime;
         }
 
         if (data.duration > 0 && !metadataStartedRef.current) {
           metadataStartedRef.current = true;
-          const target = lastKnownTimeRef.current;
+          const target = data.duration > 10 && resumeTargetBeforeUpdate >= data.duration - 5 ? 0 : resumeTargetBeforeUpdate;
           const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrl || "");
           if (target > 2 && !hasSeekedInitialTimeRef.current) {
             hasSeekedInitialTimeRef.current = true;
@@ -2504,10 +2506,13 @@ export function VideoPlayerModal({
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             }
+          } else if (resumeTargetBeforeUpdate > 2 && target === 0) {
+            hasSeekedInitialTimeRef.current = true;
+            lastKnownTimeRef.current = 0;
           }
           if (isOfflineMediaRef.current) {
             window.postMessage({ type: "PLAY" }, "*");
-          } else if (!urlAlreadyCarriesTime) {
+          } else if (isPaused !== false) {
             iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
           }
         }
