@@ -165,11 +165,28 @@ export function rankSubtitleCatResults(
     }
 
     const normSegment = normalizeForMatch(titleSegment);
-    const tagMatch = normSegment.match(releaseTagRegex);
-    let lead = (tagMatch && tagMatch.index !== undefined
-      ? normSegment.slice(0, tagMatch.index)
-      : normSegment
-    ).trim();
+    if (!normSegment) continue;
+
+    // Se o segmento já coincide exatamente com o título alvo (ex: "Blade Runner 2099", "1917", "1899"),
+    // pontua imediatamente antes de remover tags de ano/release que fariam parte do próprio nome.
+    if (normSegment === normTarget) {
+      scored.push({ item, score: 1000 });
+      continue;
+    }
+
+    let lead: string;
+    if (normSegment.startsWith(`${normTarget} `)) {
+      const remainder = normSegment.slice(normTarget.length + 1);
+      const remTag = remainder.match(releaseTagRegex);
+      const cleanRem = (remTag && remTag.index !== undefined ? remainder.slice(0, remTag.index) : remainder).trim();
+      lead = cleanRem ? `${normTarget} ${cleanRem}` : normTarget;
+    } else {
+      const tagMatch = normSegment.match(releaseTagRegex);
+      lead = (tagMatch && tagMatch.index !== undefined
+        ? normSegment.slice(0, tagMatch.index)
+        : normSegment
+      ).trim();
+    }
     lead = lead.replace(/\s+(?:us|uk|au|br)$/i, "").trim();
 
     if (!lead) continue;
@@ -235,4 +252,48 @@ export function pickSubtitleCatDownloadLinks(anchors: readonly SubtitleCatAnchor
   }
 
   return [...ptBr, ...ptGeneric];
+}
+
+export interface OpenSubtitlesV3Entry {
+  url?: string;
+  lang?: string;
+  subtitleFileName?: string;
+  movieReleaseName?: string;
+}
+
+const ALLOWED_OPENSUBTITLES_V3_HOST_RE = /(?:^|\.)(?:strem\.io|opensubtitles\.org)$/i;
+
+/**
+ * Seleciona e ordena URLs de legenda PT-BR / PT do OpenSubtitles v3 (Stremio):
+ * prioriza `pob` (Português do Brasil) antes de `por`/`pt`, e valida host confiável.
+ */
+export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]): string[] {
+  const pob: string[] = [];
+  const por: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const rawUrl = typeof entry?.url === "string" ? entry.url.trim() : "";
+    if (!rawUrl || seen.has(rawUrl)) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "https:" || !ALLOWED_OPENSUBTITLES_V3_HOST_RE.test(parsed.hostname)) {
+      continue;
+    }
+
+    const lang = String(entry.lang || "").trim().toLowerCase();
+    const isPob = lang === "pob" || lang === "pt-br" || lang === "pt_br" || lang === "pb";
+    const isPor = !isPob && (lang === "por" || lang === "pt" || lang === "pt-pt");
+    if (!isPob && !isPor) continue;
+
+    seen.add(rawUrl);
+    if (isPob) pob.push(rawUrl);
+    else por.push(rawUrl);
+  }
+
+  return [...pob, ...por];
 }

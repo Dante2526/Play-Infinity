@@ -1,3 +1,10 @@
+## 06/12/2026 — Correção de Legendas em Títulos com Ano + Fonte OpenSubtitles v3 (`subtitleHelpers.ts`, `subtitlesRoutes.ts`)
+- **Causa raiz comprovada em *Blade Runner 2099 (171802 S1E1)*:** `rankSubtitleCatResults` usava `(?:19|20)\d{2}` na regex de tags de release, cortando `"Blade Runner 2099"` para `"blade runner"` e rejeitando **100%** das legendas de obras com ano no título (*Blade Runner 2099*, *2049*, *1917*, *1899*, *1923*, *2001*). Além disso, o backend dependia exclusivamente do SubtitleCat.
+- **Correções aplicadas:**
+  1. **`server/utils/subtitleHelpers.ts`:** `rankSubtitleCatResults` agora preserva o título exato antes de remover tags de release do sufixo; adicionado `pickOpenSubtitlesV3Urls` (prioridade `pob` PT-BR antes de `por`, com allowlist anti-SSRF `*.strem.io`/`opensubtitles.org`).
+  2. **`server/routes/subtitlesRoutes.ts`:** adicionada busca primária no **OpenSubtitles v3** via `imdb_id` (`append_to_response=external_ids` na mesma chamada TMDB, ~250ms sem API key) com fallback automático para o **SubtitleCat** corrigido.
+- **Verificação:** `38/38` testes passando (`tests/subtitle-helpers.test.cjs` + `tests/subtitles-xss-validation.test.cjs`) + prova ao vivo: *Blade Runner 2099 S01E01* (**750 cues PT-BR**) e *Cara-de-Barro* (**1.395 cues PT-BR** via OpenSubtitles v3).
+
 ## 06/12/2026 — Correção dos 4 Bugs do Continue Assistindo (`playbackHistory.ts`, `HomePage.tsx`, `ContinueWatchingRow.tsx`, `NetflixPlayerSkin.tsx`, `VideoPlayerModal.tsx`)
 - **Correções aplicadas:**
   1. **Remoção definitiva de itens "zumbis" ([playbackHistory.ts](file:///c:/Users/nayla/.antigravity/Play-Infinity/src/services/playbackHistory.ts)):** `normalizeHistoryMediaType` agora trata `'tv'` como `'series'`; `removePlaybackItem` aceita `{ tmdbId, imdbId, title }`, remove cópias irmãs e registros legados com tipo divergente (`movie` vs `series` quando o título coincide) e grava tombstones para `id` e `tmdbId`.
