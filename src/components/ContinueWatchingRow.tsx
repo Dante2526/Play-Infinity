@@ -17,6 +17,7 @@ interface ContinueWatchingItem {
   episodeNumber?: number;
   quality?: string;
   isCam?: boolean;
+  isAnime?: boolean;
   serverKey?: string;
   tmdbId?: number;
   imdbId?: string;
@@ -40,7 +41,7 @@ interface ContinueWatchingRowProps {
     imageUrl?: string,
     backdropUrl?: string,
     posterUrl?: string,
-    isFromHistoryRow?: boolean,
+    isAnime?: boolean,
     serverKey?: string
   ) => void;
   onItemClick?: (id: number | string) => void;
@@ -184,7 +185,7 @@ function ContinueWatchingRowInner({
         item.imageUrl,
         item.backdropUrl,
         item.posterUrl,
-        false,
+        Boolean(item.isAnime),
         item.serverKey
       );
     } else if (onPlay) {
@@ -293,16 +294,18 @@ function ContinueWatchingRowInner({
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent pointer-events-none" />
 
-            {/* Botão X para remover do Continue Assistindo */}
+            {/* Botão X para remover do Continue Assistindo (hitbox >= 44x44px mobile-first) */}
             <button
               type="button"
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => onRemoveItem(e, item)}
-              onTouchEnd={(e) => onRemoveItem(e, item)}
               title="Remover do Continue Assistindo"
               aria-label="Remover do Continue Assistindo"
-              className="absolute top-2.5 right-2.5 z-30 w-8 h-8 rounded-full bg-black/80 hover:bg-red-600 active:bg-red-600 text-white flex items-center justify-center backdrop-blur-md border border-white/20 hover:border-red-500/50 transition-all duration-200 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:scale-110 active:scale-95 shadow-xl cursor-pointer"
+              className="absolute top-1 right-1 z-30 w-11 h-11 flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200 cursor-pointer group/remove"
             >
-              <X className="w-4 h-4 text-white" />
+              <span className="w-8 h-8 rounded-full bg-black/80 group-hover/remove:bg-red-600 group-active/remove:bg-red-600 text-white flex items-center justify-center backdrop-blur-md border border-white/20 group-hover/remove:border-red-500/50 transition-all duration-200 group-hover/remove:scale-110 group-active/remove:scale-95 shadow-xl">
+                <X className="w-4 h-4 text-white" />
+              </span>
             </button>
 
             {/* Play Overlay */}

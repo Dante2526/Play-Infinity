@@ -689,7 +689,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       lastSavedTimeRef.current = playerStatus.currentTime;
       lastSavedServerKeyRef.current = activeServerKey;
       savePlaybackProgress({
-        id: mediaId,
+        id: tmdbId || mediaId,
         tmdbId,
         imdbId,
         title,
@@ -702,10 +702,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         backdropUrl,
         posterUrl,
         quality,
+        isAnime,
         serverKey: activeServerKey,
       });
     }
-  }, [playerStatus.currentTime, playerStatus.duration, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, activeServerKey]);
+  }, [playerStatus.currentTime, playerStatus.duration, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey]);
 
   // Expor comando de telemetria sob demanda no console principal F12
   useEffect(() => {

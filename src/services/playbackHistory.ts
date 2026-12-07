@@ -119,6 +119,7 @@ export interface PlaybackHistoryItem {
   playerUrl?: string;
   quality?: string;
   isCam?: boolean;
+  isAnime?: boolean;
   serverKey?: string;
   updatedAt: number;
 }
@@ -134,7 +135,8 @@ let cachedHistoryRaw: string | null | undefined = undefined;
 let cachedHistoryStore: Record<string, PlaybackHistoryItem> = {};
 
 function normalizeHistoryMediaType(type?: string): 'movie' | 'series' {
-  return type === 'series' ? 'series' : 'movie';
+  const normalized = typeof type === 'string' ? type.trim().toLowerCase() : '';
+  return normalized === 'series' || normalized === 'tv' ? 'series' : 'movie';
 }
 
 function getDeletedStore(): Record<string, number> {
@@ -290,7 +292,7 @@ function syncStoreToCloud(store: Record<string, PlaybackHistoryItem>) {
           await setDoc(userRef, { 
             historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
             historicoRemovido: deletedStore
-          }, { merge: true });
+          }, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
         } catch (setErr) {
           console.warn("[Firestore Sync] Falha ao criar documento inicial de histórico:", setErr);
         }
@@ -311,25 +313,25 @@ async function syncStoreToCloudImmediate(store: Record<string, PlaybackHistoryIt
   if (!user) return;
 
   const deletedStore = deletedMap || getDeletedStore();
+  const payload = {
+    historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
+    historicoRemovido: deletedStore
+  };
   try {
     const userRef = doc(db, "usuarios", user.uid);
-    await updateDoc(userRef, { 
-      historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
-      historicoRemovido: deletedStore
-    });
+    await updateDoc(userRef, payload);
   } catch (e: any) {
     if (e.code === 'not-found') {
       try {
         const userRef = doc(db, "usuarios", user.uid);
-        await setDoc(userRef, { 
-          historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
-          historicoRemovido: deletedStore
-        }, { merge: true });
+        await setDoc(userRef, payload, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
       } catch {}
     } else {
       console.warn("[Firestore Sync Immediate] Falha:", e);
     }
   }
+  // Também limpa a coleção legada "users" se existir, evitando ressurreição em fetchHistoryFromCloud
+  updateDoc(doc(db, "users", user.uid), payload).catch(() => {});
 }
 
 /** Descarta o debounce e envia o histórico pendente para o Firebase imediatamente. */
@@ -353,7 +355,7 @@ function flushPendingHistorySync(): void {
         return setDoc(doc(db, "usuarios", user.uid), { 
           historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
           historicoRemovido: deletedStore 
-        }, { merge: true })
+        }, { mergeFields: ["historicoReproducao", "historicoRemovido"] })
           .catch(() => {});
       }
       console.warn("[Firestore Sync] Falha no flush do histórico:", e);
@@ -416,6 +418,7 @@ export async function fetchHistoryFromCloud(): Promise<void> {
         const allKeys = new Set([...Object.keys(local), ...Object.keys(remoteMap)]);
 
         let purgedGhostFromCloud = false;
+        let filteredRemoteByTombstone = false;
         for (const key of allKeys) {
           const a = local[key];
           const b = remoteMap[key];
@@ -431,18 +434,28 @@ export async function fetchHistoryFromCloud(): Promise<void> {
 
           // Se o item foi removido pelo usuário (em qualquer dispositivo) e não foi reassistido depois, ignora!
           const itemType = normalizeHistoryMediaType(item.type || item.mediaType);
-          const deletedAt = Math.max(
+          const deletedCandidates = [
             mergedDeleted[makeDeletedKey(item.id, itemType)] || 0,
-            mergedDeleted[String(item.id)] || 0
-          );
+            mergedDeleted[String(item.id)] || 0,
+            mergedDeleted[makeDeletedKey(item.id, itemType === 'series' ? 'movie' : 'series')] || 0,
+          ];
+          if (item.tmdbId !== undefined && item.tmdbId !== null) {
+            deletedCandidates.push(
+              mergedDeleted[makeDeletedKey(item.tmdbId, itemType)] || 0,
+              mergedDeleted[String(item.tmdbId)] || 0,
+              mergedDeleted[makeDeletedKey(item.tmdbId, itemType === 'series' ? 'movie' : 'series')] || 0
+            );
+          }
+          const deletedAt = Math.max(...deletedCandidates);
           if (deletedAt > 0 && deletedAt >= (item.updatedAt || 0)) {
+            if (b) filteredRemoteByTombstone = true;
             continue;
           }
 
           merged[key] = item;
         }
 
-        if (purgedGhostFromCloud) {
+        if (purgedGhostFromCloud || filteredRemoteByTombstone) {
           saveDeletedStore(mergedDeleted);
           syncStoreToCloudImmediate(merged, mergedDeleted);
         }
@@ -558,16 +571,18 @@ export function savePlaybackProgress(item: {
   playerUrl?: string;
   quality?: string;
   isCam?: boolean;
+  isAnime?: boolean;
   serverKey?: string;
 }): void {
-  if (!item.id || !item.duration || item.duration <= 0 || item.currentTime < 2) {
+  const canonicalId = item.tmdbId || item.id;
+  if (!canonicalId || !item.duration || item.duration <= 0 || item.currentTime < 2) {
     return;
   }
 
   const effectiveType = normalizeHistoryMediaType(item.type || item.mediaType);
   const store = { ...getStore() };
-  const key = makeHistoryKey(item.id, effectiveType, item.season, item.episode);
-  const legacyKey = String(item.id);
+  const key = makeHistoryKey(canonicalId, effectiveType, item.season, item.episode);
+  const legacyKey = String(canonicalId);
   const legacyEntry = store[legacyKey];
   const legacyMatchesType =
     legacyEntry && normalizeHistoryMediaType(legacyEntry.type || legacyEntry.mediaType) === effectiveType;
@@ -593,19 +608,36 @@ export function savePlaybackProgress(item: {
         saveStore(store);
       }
     } else {
-      maybeRemoveFinishedSeries(item, key);
+      maybeRemoveFinishedSeries({ ...item, id: canonicalId }, key);
     }
     return;
   }
 
-  unmarkAsDeletedLocally(item.id, effectiveType);
+  unmarkAsDeletedLocally(canonicalId, effectiveType);
+  if (String(item.id) !== String(canonicalId)) {
+    unmarkAsDeletedLocally(item.id, effectiveType);
+  }
   const existing = store[key] || (legacyMatchesType ? legacyEntry : undefined);
   if (legacyMatchesType && legacyKey !== key) {
     delete store[legacyKey];
   }
+  // Remove cópias irmãs (ex.: salvas antes com imdbId "tt..." ou id interno diferente do tmdbId)
+  for (const existingKey of Object.keys(store)) {
+    if (existingKey === key) continue;
+    const entry = store[existingKey];
+    if (!entry) continue;
+    const entryType = normalizeHistoryMediaType(entry.type || entry.mediaType);
+    if (entryType !== effectiveType) continue;
+    const sameCanonical =
+      (item.tmdbId && (String(entry.tmdbId) === String(item.tmdbId) || String(entry.id) === String(item.tmdbId))) ||
+      (item.imdbId && entry.imdbId === item.imdbId);
+    if (sameCanonical) {
+      delete store[existingKey];
+    }
+  }
   const cleanTitle = effectiveType === 'series' ? (stripSeriesEpisodeSuffix(item.title) || item.title) : item.title;
   const resolvedCovers = resolveMediaCovers({
-    id: item.id,
+    id: canonicalId,
     tmdbId: item.tmdbId ?? existing?.tmdbId,
     title: cleanTitle,
     imageUrl: item.imageUrl || existing?.imageUrl,
@@ -614,7 +646,7 @@ export function savePlaybackProgress(item: {
   });
 
   store[key] = {
-    id: item.id,
+    id: canonicalId,
     tmdbId: item.tmdbId ?? existing?.tmdbId,
     imdbId: item.imdbId ?? existing?.imdbId,
     title: cleanTitle,
@@ -628,11 +660,12 @@ export function savePlaybackProgress(item: {
     imageUrl: resolvedCovers.imageUrl || existing?.imageUrl,
     backdropUrl: resolvedCovers.backdropUrl || existing?.backdropUrl,
     posterUrl: resolvedCovers.posterUrl || existing?.posterUrl,
-    playerUrl: (effectiveType === 'series' && (item.tmdbId || item.id) && item.season && item.episode)
-      ? `https://v1.watchplay.shop/tvshow/${item.tmdbId || item.id}/${item.season}/${item.episode}`
+    playerUrl: (effectiveType === 'series' && (item.tmdbId || canonicalId) && item.season && item.episode)
+      ? `https://v1.watchplay.shop/tvshow/${item.tmdbId || canonicalId}/${item.season}/${item.episode}`
       : (item.playerUrl || existing?.playerUrl),
     quality: item.quality || existing?.quality,
     isCam: item.isCam ?? existing?.isCam,
+    isAnime: item.isAnime ?? existing?.isAnime,
     serverKey: item.serverKey || existing?.serverKey,
     updatedAt: Date.now(),
   };
@@ -733,20 +766,52 @@ export function getItemPlayback(id: string | number, type: 'movie' | 'series', s
 /**
  * Remove um item do histórico de forma permanente, registrando tombstone e sincronizando com Firestore imediatamente
  */
-export function removePlaybackItem(id: string | number, type?: 'movie' | 'series', _season?: number, _episode?: number): void {
-  if (!id) return;
-  const targetIdStr = String(id);
+export function removePlaybackItem(
+  id: string | number,
+  type?: 'movie' | 'series',
+  _season?: number,
+  _episode?: number,
+  extra?: { tmdbId?: string | number; imdbId?: string; title?: string }
+): void {
+  if (!id && !extra?.tmdbId) return;
+  const targetIdStr = id ? String(id) : String(extra?.tmdbId);
+  const extraTmdbStr = extra?.tmdbId !== undefined && extra?.tmdbId !== null ? String(extra.tmdbId) : null;
+  const extraImdb = extra?.imdbId ? String(extra.imdbId).trim() : null;
+  const extraNormTitle = extra?.title ? normalizeTitle(stripSeriesEpisodeSuffix(extra.title) || extra.title) : "";
   const normalizedType = type ? normalizeHistoryMediaType(type) : undefined;
-  const targetKey = normalizedType ? makeHistoryKey(id, normalizedType) : null;
-  const updatedDeleted = markAsDeletedLocally(targetIdStr, normalizedType);
+  const targetKey = normalizedType ? makeHistoryKey(targetIdStr, normalizedType) : null;
+
+  let updatedDeleted = markAsDeletedLocally(targetIdStr, normalizedType);
+  if (extraTmdbStr && extraTmdbStr !== targetIdStr) {
+    updatedDeleted = markAsDeletedLocally(extraTmdbStr, normalizedType);
+  }
+
   const store = { ...getStore() };
 
   for (const key of Object.keys(store)) {
     const entry = store[key];
     const entryType = entry ? normalizeHistoryMediaType(entry.type || entry.mediaType) : undefined;
-    const idMatches = key === targetIdStr || key === targetKey || entry?.id?.toString() === targetIdStr;
+    const entryIdStr = entry?.id !== undefined && entry?.id !== null ? String(entry.id) : "";
+    const entryTmdbStr = entry?.tmdbId !== undefined && entry?.tmdbId !== null ? String(entry.tmdbId) : "";
+    const entryNormTitle = entry?.title ? normalizeTitle(stripSeriesEpisodeSuffix(entry.title) || entry.title) : "";
+
+    const idMatches =
+      key === targetIdStr ||
+      key === targetKey ||
+      entryIdStr === targetIdStr ||
+      (extraTmdbStr !== null && (entryIdStr === extraTmdbStr || entryTmdbStr === extraTmdbStr || key === makeHistoryKey(extraTmdbStr, entryType || 'movie'))) ||
+      (entryTmdbStr !== "" && entryTmdbStr === targetIdStr) ||
+      (extraImdb !== null && entry?.imdbId === extraImdb);
     if (!idMatches) continue;
-    if (normalizedType && entryType && entryType !== normalizedType) continue;
+
+    // Permite remover registros legados que foram salvos com tipo divergente ("movie" vs "series")
+    // desde que o título normalizado coincida (ou nenhum título foi informado para diferenciar colisão de ID TMDB)
+    const sameType = !normalizedType || !entryType || entryType === normalizedType;
+    const sameTitleLegacy = Boolean(extraNormTitle && entryNormTitle && extraNormTitle === entryNormTitle);
+    if (!sameType && !sameTitleLegacy) continue;
+
+    if (entryIdStr) updatedDeleted = markAsDeletedLocally(entryIdStr, entryType);
+    if (entryTmdbStr) updatedDeleted = markAsDeletedLocally(entryTmdbStr, entryType);
     delete store[key];
   }
 

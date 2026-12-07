@@ -416,6 +416,7 @@ export function HomePage({
       episodeNumber: item.episode,
       quality: item.quality || catalogItem?.quality,
       isCam: item.isCam || catalogItem?.quality === 'CAM',
+      isAnime: Boolean(item.isAnime || (catalogItem as any)?.isAnime || (catalogItem as any)?.category === 'animes'),
       serverKey: item.serverKey
     };
   };
@@ -439,11 +440,16 @@ export function HomePage({
       e.preventDefault();
     }
     const targetType = (item.mediaType || item.type) === 'series' ? 'series' : 'movie';
-    removePlaybackItem(item.id, targetType, item.season, item.episodeNumber);
+    removePlaybackItem(item.id, targetType, item.season, item.episodeNumber, {
+      tmdbId: item.tmdbId,
+      imdbId: item.imdbId,
+      title: item.title,
+    });
     setContinueWatchingList(prev =>
       prev.filter(i => {
         const iType = (i.mediaType || i.type) === 'series' ? 'series' : 'movie';
-        return !(String(i.id) === String(item.id) && iType === targetType);
+        const sameId = String(i.id) === String(item.id) || (item.tmdbId && (String(i.tmdbId) === String(item.tmdbId) || String(i.id) === String(item.tmdbId)));
+        return !(sameId && iType === targetType);
       })
     );
   }, []);

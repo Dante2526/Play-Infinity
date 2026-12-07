@@ -3913,6 +3913,7 @@ export function VideoPlayerModal({
                 posterUrl={posterUrl}
                 quality={quality}
                 isCam={isCamMovie}
+                isAnime={isAnimeMedia}
                 aspectRatio={aspectRatio}
                 onToggleAspectRatio={handleToggleAspectRatio}
                 onTogglePiP={handleToggleMiniPlayer}
