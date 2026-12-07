@@ -747,6 +747,8 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   var audioMode = ${JSON.stringify(audio)};
   var fatalReported = false;
   var appliedInitial = false;
+  var autoPlayInFlight = false;
+  var userPaused = false;
   var statusInterval = null;
   var hls = null;
 
@@ -758,27 +760,39 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     try {
       window.parent.postMessage({
         type: "WATCHPLAY_ERROR",
-        reason: reason || "AnimesDigital: erro fatal na reprodução"
+        reason: reason || "AnimesDigital: erro fatal na reprodução",
+        playerFrameUrl: (window.location && window.location.href) || ""
       }, "*");
     } catch(e) {}
   }
 
   function autoPlay() {
+    if (autoPlayInFlight || userPaused || !v) return;
+    autoPlayInFlight = true;
     var p = v.play();
     if (p !== undefined) {
-      p.catch(function() {
+      p.then(function() {
+        autoPlayInFlight = false;
+      }).catch(function(err) {
+        autoPlayInFlight = false;
+        if (err && err.name === "AbortError") return;
         v.muted = true;
         v.play().then(function() {
           try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
         }).catch(function() {});
       });
+    } else {
+      autoPlayInFlight = false;
     }
   }
 
   function applySeek() {
     if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
       appliedInitial = true;
-      try { v.currentTime = initialSeek; } catch(e) {}
+      var dur = Number(v.duration) || 0;
+      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+      if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
+      try { v.currentTime = safeTarget; } catch(e) {}
     }
   }
 
@@ -811,7 +825,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   v.addEventListener("loadedmetadata", applySeek);
   v.addEventListener("canplay", function() {
     applySeek();
-    if (v.paused) autoPlay();
+    if (!userPaused && v.paused) autoPlay();
   });
   v.addEventListener("play", function() {
     applySeek();
@@ -832,8 +846,9 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   window.addEventListener("message", function(event) {
     if (event.source !== window.parent || !event.data) return;
     var d = event.data;
-    if (d.type === "PAUSE" && v) { v.pause(); sendStatus(); }
+    if (d.type === "PAUSE" && v) { userPaused = true; v.pause(); sendStatus(); }
     if (d.type === "PLAY" && v) {
+      userPaused = false;
       v.play().then(sendStatus).catch(function(err) {
         if (err && err.name === "NotAllowedError") {
           v.muted = true;
@@ -846,6 +861,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     }
     if (d.type === "TOGGLE_PLAY" && v) {
       if (v.paused) {
+        userPaused = false;
         v.play().then(sendStatus).catch(function(err) {
           if (err && err.name === "NotAllowedError") {
             v.muted = true;
@@ -856,6 +872,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
           }
         });
       } else {
+        userPaused = true;
         v.pause();
         sendStatus();
       }
