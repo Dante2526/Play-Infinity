@@ -2148,7 +2148,7 @@ export function VideoPlayerModal({
     const isWatchplay = selectedServerKey === 'srv_watchplay' || activeIframeUrl.includes('watchplay');
     const isMixdrop = selectedServerKey === 'srv_mixdrop' || activeIframeUrl.includes('md-stream') || activeIframeUrl.includes('mixdrop') || activeIframeUrl.includes('mxdrop');
     // Allow bounded source selection, token renewal and one alternate file (and 1.3MB–3.1MB faststart moov headers on 1h episodes).
-    const providerTimeout = selectedServerKey === "srv_byse" ? 11500 : selectedServerKey === "srv_streamtape" ? 11000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
+    const providerTimeout = selectedServerKey === "srv_byse" ? 14500 : selectedServerKey === "srv_streamtape" ? 11000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
     const plan=startupPlanRef.current;
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;

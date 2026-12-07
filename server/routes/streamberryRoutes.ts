@@ -206,7 +206,10 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     res.status(upstream.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=300");
-    res.setHeader("Content-Type", ct && !ct.includes("text/html") ? ct : "video/mp2t");
+    // Alguns CDNs (ex.: Vidara) mascaram segmentos MPEG-TS como text/css ou image/*;
+    // normalizar para video/mp2t garante reprodução nativa em Safari/iOS/Smart TVs com nosniff.
+    const isMediaContentType = /^(?:video\/|audio\/|application\/octet-stream)/i.test(ct);
+    res.setHeader("Content-Type", isMediaContentType ? ct : "video/mp2t");
     const cl = upstream.headers.get("content-length");
     if (cl) res.setHeader("Content-Length", cl);
     const cr = upstream.headers.get("content-range");

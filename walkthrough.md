@@ -1,3 +1,11 @@
+## 07/12/2026 — Correção dos 4 Bugs de Reprodução da Auditoria de Produção (`streamberryRoutes.ts`, `streamberryResolver.ts`, `videoScrapers.ts`, `saimoRoutes.ts`, `VideoPlayerModal.tsx`)
+- **Correções aplicadas:**
+  1. **`server/routes/streamberryRoutes.ts`:** normalizado `Content-Type` de segmentos não-manifesto mascarados (`text/css`, `image/*`) para `video/mp2t`, garantindo compatibilidade nativa com Safari/iOS/Smart TVs sob `nosniff`.
+  2. **`server/services/streamberryResolver.ts`:** busca de `slug-tmdbId` e `slug` em paralelo via `Promise.all` (corta latência fria em títulos sem `-tmdbId` de ~4,7s para ~0,4s) e TTL de falha reduzido (`STREAM_TTL_FAIL: 45s`, `CATALOG_TTL_FAIL: 2min`).
+  3. **`server/routes/videoScrapers.ts`:** adicionado `playerFrameUrl: window.location.href` (e `vipExhausted: true` no VIP) em todas as 11 emissões rápidas de `WATCHPLAY_UNAVAILABLE` / `VIP_UNAVAILABLE`, eliminando travamento de `10,5s` na janela de transição de 3s.
+  4. **`server/routes/saimoRoutes.ts` & `src/components/VideoPlayerModal.tsx`:** proteção contra *double-seek* + clamp de EOF no `applySeek()` do Saimo, e `providerTimeout` do `srv_byse` ampliado de `11,5s → 14,5s` para resolução fria.
+- **Verificação:** `26/26` testes aprovados (`streamberry-resolver`, `silent-player-error-pages`, `playback-startup`) + zero erros de TypeScript nos 5 arquivos alterados.
+
 ## 07/12/2026 — Suporte a CDNs Rotativas no Vidara HD / Lulu HD + Fix `AnimesDigital` (`streamberryResolver.ts`, `streamberryRoutes.ts`, `anidigitalResolver.ts`)
 - **Causa raiz comprovada em *Obsessão (1339713)*:** o Streamberry retornou **Vidara DUB** em `s1-s501740.97bf1.com` e **Lulu DUB** em `9crtn2vez61il.tnmr.org` — ambos domínios de edge CDN rotativos que eram bloqueados pela regex fixa `STREAMBERRY_CDN_HOST_RE`.
 - **Correção aplicada:** criada `isSafeStreamberryMediaUrl` em `server/services/streamberryResolver.ts` e aplicada em `server/routes/streamberryRoutes.ts` (aceita qualquer edge CDN `https://` público e não-blacklisted retornado pelos embeds homologados `czzbgnw.com`/`lplaygo.com`, mantendo `isPrivateOrLocalHost` anti-SSRF, validação estrita de `referer` e assinatura HMAC no `/api/streamberry-hls`).

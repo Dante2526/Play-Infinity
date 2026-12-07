@@ -1270,7 +1270,8 @@ const router = Router();
               try {
                 window.parent.postMessage({ 
                   type: "WATCHPLAY_UNAVAILABLE", 
-                  reason: "content_not_found"
+                  reason: "content_not_found",
+                  playerFrameUrl: window.location.href
                 }, "*");
               } catch(e) {}
             </script>
@@ -1303,7 +1304,8 @@ const router = Router();
               try {
                 window.parent.postMessage({ 
                   type: "WATCHPLAY_UNAVAILABLE", 
-                  reason: "english_language"
+                  reason: "english_language",
+                  playerFrameUrl: window.location.href
                 }, "*");
               } catch(e) {}
             </script>
@@ -1384,7 +1386,8 @@ const router = Router();
                   try {
                     window.parent.postMessage({ 
                       type: "WATCHPLAY_UNAVAILABLE", 
-                      reason: "choice_unavailable"
+                      reason: "choice_unavailable",
+                      playerFrameUrl: window.location.href
                     }, "*");
                   } catch(e) {}
                 </script>
@@ -1415,7 +1418,8 @@ const router = Router();
               try {
                 window.parent.postMessage({ 
                   type: "WATCHPLAY_UNAVAILABLE", 
-                  reason: "superflix_banned" 
+                  reason: "superflix_banned",
+                  playerFrameUrl: window.location.href
                 }, "*");
               } catch(e) {}
             </script>
@@ -1441,7 +1445,8 @@ const router = Router();
               try {
                 window.parent.postMessage({
                   type: "WATCHPLAY_UNAVAILABLE",
-                  reason: "m3u8_not_found"
+                  reason: "m3u8_not_found",
+                  playerFrameUrl: window.location.href
                 }, "*");
               } catch(e) {}
             </script>
@@ -3753,7 +3758,7 @@ const router = Router();
                         // 3 falhas fatais sem o vídeo começar → stream indisponível de fato
                         hls.destroy();
                         try {
-                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_cors_blocked" }, "*");
+                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_cors_blocked", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                         } catch(e) {}
                       }
                       break;
@@ -3764,7 +3769,7 @@ const router = Router();
                     default:
                       hls.destroy();
                       try {
-                        window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_fatal" }, "*");
+                        window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_fatal", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                       } catch(e) {}
                       break;
                   }
@@ -3775,7 +3780,7 @@ const router = Router();
               video.src = url;
               video.addEventListener("error", function() {
                 try {
-                  window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_video_error" }, "*");
+                  window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_video_error", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                 } catch(e) {}
               });
             }
@@ -4327,7 +4332,7 @@ const router = Router();
               clearInterval(vipStreamWatchdog);
               console.warn('[Play Infinity VIP] Marca fantasma embedmovies detectada. Emitindo VIP_UNAVAILABLE.');
               try {
-                window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "embedmovies_detected" }, "*");
+                window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "embedmovies_detected", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
               } catch(e) {}
               return;
             }
@@ -4338,7 +4343,7 @@ const router = Router();
                 clearInterval(vipStreamWatchdog);
                 console.warn('[Play Infinity VIP] Stream não iniciou reprodução real (lentidão severa). Emitindo VIP_UNAVAILABLE.');
                 try {
-                  window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "no_stream_playing" }, "*");
+                  window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "no_stream_playing", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                 } catch(e) {}
               } else {
                 clearInterval(vipStreamWatchdog);
@@ -4353,7 +4358,7 @@ const router = Router();
             if (v.error || v.networkState === 3) {
               console.warn('[Play Infinity VIP] Erro fatal nativo detectado (networkState 3 ou v.error). Emitindo VIP_UNAVAILABLE.');
               clearInterval(fastFailInterval);
-              try { window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "video_playback_error" }, "*"); } catch(e) {}
+              try { window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "video_playback_error", vipExhausted: true, playerFrameUrl: window.location.href }, "*"); } catch(e) {}
             }
           }, 1000);
 

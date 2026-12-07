@@ -59,9 +59,9 @@ export interface StreamberryStreamResolution {
 }
 
 const CATALOG_TTL_OK = 6 * 60 * 60 * 1000; // 6h
-const CATALOG_TTL_FAIL = 15 * 60 * 1000; // 15min
+const CATALOG_TTL_FAIL = 2 * 60 * 1000; // 2min (evita travar título por oscilação transitória)
 const STREAM_TTL_OK = 2 * 60 * 60 * 1000; // 2h
-const STREAM_TTL_FAIL = 10 * 60 * 1000; // 10min
+const STREAM_TTL_FAIL = 45 * 1000; // 45s (recuperação rápida após timeout pontual)
 const MAX_CACHE_ENTRIES = 600;
 
 interface CachedPlayers {
@@ -287,33 +287,39 @@ export async function fetchStreamberryPlayers(opts: {
       `${STREAMBERRY_BASE}/api/v1/${section}/${slug}`,
     ];
 
-    for (const url of candidates) {
-      try {
-        const res = await fetchWithTimeout(url, {
-          headers: { Referer: `${STREAMBERRY_BASE}/`, Accept: "application/json" },
-          timeoutMs: 4500,
-        });
-        if (!res.ok) continue;
-        const data: any = await res.json().catch(() => null);
-        if (!data || data.error) continue;
-        // Se tmdbNum foi informado e o item tem tmdbId diferente, ignora falso match por homônimo
-        if (tmdbNum && data.tmdbId && String(data.tmdbId) !== tmdbNum) continue;
+    // Consulta slug-tmdbId e slug em paralelo (corta latência fria de ~4,5s para ~0,4s em títulos sem -tmdbId)
+    const results = await Promise.all(
+      candidates.map(async (url) => {
+        try {
+          const res = await fetchWithTimeout(url, {
+            headers: { Referer: `${STREAMBERRY_BASE}/`, Accept: "application/json" },
+            timeoutMs: 4500,
+          });
+          if (!res.ok) return null;
+          const data: any = await res.json().catch(() => null);
+          if (!data || data.error) return null;
+          if (tmdbNum && data.tmdbId && String(data.tmdbId) !== tmdbNum) return null;
+          return data;
+        } catch {
+          return null;
+        }
+      })
+    );
 
-        const players =
-          opts.type === "movie"
-            ? normalizePlayersList(data.players || [])
-            : extractEpisodePlayersFromSeries(data, s, e);
+    const winner = results.find(Boolean);
+    if (winner) {
+      const players =
+        opts.type === "movie"
+          ? normalizePlayersList(winner.players || [])
+          : extractEpisodePlayersFromSeries(winner, s, e);
 
-        const hit: CachedPlayers = {
-          players,
-          title: String(data.title || cleanName),
-          resolvedAt: Date.now(),
-        };
-        setBounded(playersCache, key, hit);
-        return hit;
-      } catch {
-        continue;
-      }
+      const hit: CachedPlayers = {
+        players,
+        title: String(winner.title || cleanName),
+        resolvedAt: Date.now(),
+      };
+      setBounded(playersCache, key, hit);
+      return hit;
     }
 
     setBounded(playersCache, key, empty);

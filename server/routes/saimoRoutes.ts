@@ -561,7 +561,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var applySeek = function() {
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
-          try { v.currentTime = initialSeek; } catch(e) {}
+          var dur = Number(v.duration) || 0;
+          var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+          if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
+          try { v.currentTime = safeTarget; } catch(e) {}
         }
       };
       v.addEventListener("loadedmetadata", applySeek);
