@@ -1278,7 +1278,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
         hls.loadSource(streamUrl);
 
-        hls.attachMedia(v);
+        hls.attachMedia(v); hls.on(window.Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
 
         hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
           applySeek();
@@ -1311,7 +1311,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
               } else {
 
-                try { hls.startLoad(); } catch (e) {}
+                hls._netFails = (hls._netFails || 0) + 1; if (hls._netFails > 3) { reportFatal("Byse: CDN sem resposta ou link expirado (" + (data.details || "rede") + ")"); } else { setTimeout(function() { try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch (e) {} }, Math.min(4000, 700 * hls._netFails)); }
 
               }
 
@@ -1319,7 +1319,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
             case window.Hls.ErrorTypes.MEDIA_ERROR:
 
-              try { hls.recoverMediaError(); } catch (e) {}
+              hls._mediaFails = (hls._mediaFails || 0) + 1; if (hls._mediaFails > 3) { reportFatal("Byse: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); } else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch (e) {} }
 
               break;
 

@@ -1,3 +1,10 @@
+## 09/12/2026 — BYSE: PoW 2,9x mais rápido + multi-thread e retries limitados no HLS (`byse/pow.ts`, `byse/core.ts`)
+- **Diagnóstico medido em produção (VPS Oracle, 2 vCPU AMD EPYC):** 4 resoluções frias de `/api/byse-resolve` → média **8,5s**, **2 de 4 falharam (502) em ~11,5s** por estourar o teto de PoW de 10s ("PoW não convergiu"). Rede somava só ~3s; ~7s era PoW com buffers alocados a cada tentativa em 1 thread.
+- **Correções aplicadas:**
+  1. **`server/services/byse/pow.ts`:** hash reescrito sem alocações por tentativa (**28k → 81k h/s, 2,88x**, bit-a-bit idêntico ao original) e busca dividida em lanes intercaladas (`start=k, step=N`) entre até 2 threads quando há núcleos livres (jobs concorrentes dividem o orçamento de 2–4 threads). Probabilidade de estourar 10s cai de ~24% para ~1,5% (1 thread) / ~0% (2 threads).
+  2. **`server/services/byse/core.ts` (wrapper HLS):** `NETWORK_ERROR` fatal fazia `hls.startLoad()` infinito (token CDN expirado no meio do filme = buffering eterno) e `MEDIA_ERROR` fazia `recoverMediaError()` infinito. Agora: até 3 tentativas com backoff retomando do ponto atual, `swapAudioCodec()` na 2ª falha de mídia e, esgotadas, `reportFatal` aciona a renovação limitada do token / fallback de servidor (contadores zerados a cada `FRAG_LOADED`).
+- **Verificação:** `tests/byse-pow.test.cjs` (novo: soluções validadas contra o algoritmo original) + 28 testes BYSE existentes (**30/30**), zero erros de TypeScript e prova ao vivo no servidor real do BYSE: cold resolve **10,6s → 3,2s** e **4,0s → 2,9s** com `captcha/verify` e `playback` aceitos.
+
 ## 07/12/2026 — Correção dos 4 Bugs de Reprodução da Auditoria de Produção (`streamberryRoutes.ts`, `streamberryResolver.ts`, `videoScrapers.ts`, `saimoRoutes.ts`, `VideoPlayerModal.tsx`)
 - **Correções aplicadas:**
   1. **`server/routes/streamberryRoutes.ts`:** normalizado `Content-Type` de segmentos não-manifesto mascarados (`text/css`, `image/*`) para `video/mp2t`, garantindo compatibilidade nativa com Safari/iOS/Smart TVs sob `nosniff`.
