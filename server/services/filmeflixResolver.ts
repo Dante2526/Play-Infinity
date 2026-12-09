@@ -161,11 +161,14 @@ export function extractVidmolyM3u8(html: string): string | null {
 
 async function fetchWithTimeout(
   url: string,
-  init: RequestInit & { timeoutMs?: number } = {}
+  init: RequestInit & { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<Response> {
-  const { timeoutMs = 5000, ...rest } = init;
+  const { timeoutMs = 5000, signal, ...rest } = init;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // Se já há signal externo, aborta quando ele abortar
+  const abortHandler = () => controller.abort();
+  signal?.addEventListener("abort", abortHandler);
   try {
     return await fetch(url, {
       ...rest,
@@ -178,15 +181,17 @@ async function fetchWithTimeout(
     });
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abortHandler);
   }
 }
 
-async function fetchPageIfOptions(pageUrl: string): Promise<{ url: string; html: string; options: FilmeFlixOption[] } | null> {
+async function fetchPageIfOptions(pageUrl: string, signal?: AbortSignal): Promise<{ url: string; html: string; options: FilmeFlixOption[] } | null> {
   try {
     const res = await fetchWithTimeout(pageUrl, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
       timeoutMs: 4500,
       redirect: "follow",
+      signal,
     });
     if (!res.ok) return null;
     const html = await res.text();
@@ -259,7 +264,7 @@ async function searchFilmeFlixSlug(
   }
 }
 
-async function fetchVidmolyHtmlSafe(initialUrl: string): Promise<string | null> {
+async function fetchVidmolyHtmlSafe(initialUrl: string, signal?: AbortSignal): Promise<string | null> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop < 3; hop++) {
     if (!isVidmolyEmbedUrl(currentUrl) || isServerBlacklisted(currentUrl)) return null;
@@ -269,6 +274,7 @@ async function fetchVidmolyHtmlSafe(initialUrl: string): Promise<string | null> 
       headers: { Referer: `${FILMEFLIX_BASE}/` },
       timeoutMs: 5000,
       redirect: "manual",
+      signal,
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
@@ -284,7 +290,8 @@ async function fetchVidmolyHtmlSafe(initialUrl: string): Promise<string | null> 
 
 async function resolveOptionToVidmolyM3u8(
   option: FilmeFlixOption,
-  pageUrl: string
+  pageUrl: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   try {
     const ajaxRes = await fetchWithTimeout(`${FILMEFLIX_BASE}/wp-admin/admin-ajax.php`, {
@@ -310,7 +317,7 @@ async function resolveOptionToVidmolyM3u8(
       return null;
     }
 
-    const vmHtml = await fetchVidmolyHtmlSafe(embedUrl);
+    const vmHtml = await fetchVidmolyHtmlSafe(embedUrl, signal);
     if (!vmHtml) return null;
     const m3u8 = extractVidmolyM3u8(vmHtml);
     if (!m3u8) return null;
@@ -339,16 +346,18 @@ export async function resolveFilmeFlixStream(opts: {
   name: string;
   year?: string | number;
   force?: boolean;
+  audio?: "dub" | "leg";
 }): Promise<FilmeFlixResolution> {
   const cleanName = String(opts.name || "")
     .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|\d+ª\s*Temp).*$/i, "")
     .trim();
   const s = Math.max(1, Number(opts.season) || 1);
   const e = Math.max(1, Number(opts.episode) || 1);
+  const audio = opts.audio || "dub"; // "dub" | "leg"
   const key =
     opts.type === "tv"
-      ? `tv:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${s}:${e}`
-      : `movie:${opts.id || normalizeFilmeFlixTitle(cleanName)}`;
+      ? `tv:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${s}:${e}:${audio}`
+      : `movie:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${audio}`;
 
   if (!opts.force) {
     const cached = resolutionCache.get(key);
@@ -361,91 +370,112 @@ export async function resolveFilmeFlixStream(opts: {
   const existing = inFlight.get(key);
   if (existing) return existing;
 
-  const job = (async (): Promise<FilmeFlixResolution> => {
-    const fallbackFail: FilmeFlixResolution = {
-      available: false,
-      audio: "dub",
-      resolvedAt: Date.now(),
-    };
-    if (!cleanName) {
-      setBoundedCache(key, fallbackFail);
-      return fallbackFail;
-    }
-
-    const slug = slugifyFilmeFlixTitle(cleanName);
-    const slugWithoutAmp = /&/.test(cleanName)
-      ? slugifyFilmeFlixTitle(cleanName.replace(/&/g, " "))
-      : "";
-    const slugVariants = [...new Set([slugWithoutAmp, slug].filter(Boolean))];
-    const directCandidates: string[] = [];
-    for (const sv of slugVariants) {
-      if (opts.type === "movie") {
-        directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}/`);
-        if (opts.year) directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}-${opts.year}/`);
-      } else {
-        directCandidates.push(`${FILMEFLIX_BASE}/episodios/${sv}-${s}x${e}/`);
-      }
-    }
-
-    let pageHit: { url: string; html: string; options: FilmeFlixOption[] } | null = null;
-    for (const candidateUrl of directCandidates) {
-      pageHit = await fetchPageIfOptions(candidateUrl);
-      if (pageHit) break;
-    }
-
-    // Fallback via busca textual quando o slug difere do título TMDB
-    if (!pageHit) {
-      const foundSlug = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
-      if (foundSlug && !slugVariants.includes(foundSlug)) {
-        const foundUrl =
-          opts.type === "movie"
-            ? `${FILMEFLIX_BASE}/filmes/${foundSlug}/`
-            : `${FILMEFLIX_BASE}/episodios/${foundSlug}-${s}x${e}/`;
-        pageHit = await fetchPageIfOptions(foundUrl);
-      }
-    }
-
-    if (!pageHit) {
-      setBoundedCache(key, fallbackFail);
-      return fallbackFail;
-    }
-
-    // Sonda em paralelo por camada de áudio: primeiro todas as opções Dublado PT-BR;
-    // só tenta Legendado se nenhuma opção Dublado resolver VidMoly (AGENTS.md §1.4),
-    // mantendo a latência fria ~1.1s (< deadline de 4.5s do playbackHealth).
-    const dubBatch = pageHit.options.filter((o) => o.audio === "dub").slice(0, 4);
-    const legBatch = pageHit.options.filter((o) => o.audio === "leg").slice(0, 3);
-    for (const batch of [dubBatch, legBatch]) {
-      if (!batch.length) continue;
-      const resolvedBatch = await Promise.all(
-        batch.map(async (option) => ({
-          option,
-          m3u8: await resolveOptionToVidmolyM3u8(option, pageHit!.url),
-        }))
-      );
-      const winner = resolvedBatch.find((r) => Boolean(r.m3u8));
-      if (winner && winner.m3u8) {
-        const result: FilmeFlixResolution = {
-          available: true,
-          m3u8: winner.m3u8,
-          title: cleanName,
-          audio: winner.option.audio,
-          pageUrl: pageHit.url,
-          resolvedAt: Date.now(),
-        };
-        setBoundedCache(key, result);
-        return result;
-      }
-    }
-
-    setBoundedCache(key, fallbackFail);
-    return fallbackFail;
-  })().finally(() => {
-    inFlight.delete(key);
+  const abortController = new AbortController();
+  const signal = abortController.signal;
+  // Placeholder imediato no inFlight para evitar race condition entre chamadas concorrentes
+  // (ex: Promise.all com mesmos parâmetros). O placeholder é substituído pela promise real.
+  let resolveJob: (value: FilmeFlixResolution) => void;
+  let rejectJob: (reason: Error) => void;
+  const jobPromise = new Promise<FilmeFlixResolution>((resolve, reject) => {
+    resolveJob = resolve;
+    rejectJob = reject;
   });
+  inFlight.set(key, jobPromise);
 
-  inFlight.set(key, job);
-  return job;
+  // Inicia trabalho assíncrono APÓS registrar no inFlight
+  (async () => {
+    try {
+      const fallbackFail: FilmeFlixResolution = {
+        available: false,
+        audio: "dub",
+        resolvedAt: Date.now(),
+      };
+      if (!cleanName) {
+        setBoundedCache(key, fallbackFail);
+        resolveJob(fallbackFail);
+        return;
+      }
+
+      const slug = slugifyFilmeFlixTitle(cleanName);
+      const slugWithoutAmp = /&/.test(cleanName)
+        ? slugifyFilmeFlixTitle(cleanName.replace(/&/g, " "))
+        : "";
+      const slugVariants = [...new Set([slugWithoutAmp, slug].filter(Boolean))];
+      const directCandidates: string[] = [];
+      for (const sv of slugVariants) {
+        if (opts.type === "movie") {
+          directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}/`);
+          if (opts.year) directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}-${opts.year}/`);
+        } else {
+          directCandidates.push(`${FILMEFLIX_BASE}/episodios/${sv}-${s}x${e}/`);
+        }
+      }
+
+      let pageHit: { url: string; html: string; options: FilmeFlixOption[] } | null = null;
+      for (const candidateUrl of directCandidates) {
+        pageHit = await fetchPageIfOptions(candidateUrl, abortController.signal);
+        if (pageHit) break;
+      }
+
+      // Fallback via busca textual quando o slug difere do título TMDB
+      if (!pageHit) {
+        const foundSlug = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
+        if (foundSlug && !slugVariants.includes(foundSlug)) {
+          const foundUrl =
+            opts.type === "movie"
+              ? `${FILMEFLIX_BASE}/filmes/${foundSlug}/`
+              : `${FILMEFLIX_BASE}/episodios/${foundSlug}-${s}x${e}/`;
+          pageHit = await fetchPageIfOptions(foundUrl, abortController.signal);
+        }
+      }
+
+      if (!pageHit) {
+        setBoundedCache(key, fallbackFail);
+        resolveJob(fallbackFail);
+        return;
+      }
+
+      // Sonda em paralelo por camada de áudio: primeiro todas as opções Dublado PT-BR;
+      // só tenta Legendado se nenhuma opção Dublado resolver VidMoly (AGENTS.md §1.4),
+      // mantendo a latência fria ~1.1s (< deadline de 4.5s do playbackHealth).
+      const dubBatch = pageHit.options.filter((o) => o.audio === "dub").slice(0, 4);
+      const legBatch = pageHit.options.filter((o) => o.audio === "leg").slice(0, 3);
+      for (const batch of [dubBatch, legBatch]) {
+        if (!batch.length) continue;
+        const resolvedBatch = await Promise.all(
+          batch.map(async (option) => ({
+            option,
+            m3u8: await resolveOptionToVidmolyM3u8(option, pageHit!.url, signal),
+          }))
+        );
+        const winner = resolvedBatch.find((r) => Boolean(r.m3u8));
+        if (winner && winner.m3u8) {
+          const result: FilmeFlixResolution = {
+            available: true,
+            m3u8: winner.m3u8,
+            title: cleanName,
+            audio: winner.option.audio,
+            pageUrl: pageHit.url,
+            resolvedAt: Date.now(),
+          };
+          setBoundedCache(key, result);
+          resolveJob(result);
+          return;
+        }
+      }
+
+      setBoundedCache(key, fallbackFail);
+      resolveJob(fallbackFail);
+    } catch (err) {
+      // Aborta requisições pendentes se o job falhar
+      abortController.abort();
+      rejectJob(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      inFlight.delete(key);
+    }
+  })();
+
+  return jobPromise;
 }
 
 /**
@@ -535,6 +565,16 @@ export function buildFilmeFlixWrapperHtml(
       var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
       if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
       try { v.currentTime = safeTarget; } catch(e) {}
+    }
+    // Timeout de segurança: se readyState não chegar a 1 em 8s, força seek
+    if (!appliedInitial && initialSeek > 0 && !v._seekTimeoutSet) {
+      v._seekTimeoutSet = true;
+      setTimeout(function() {
+        if (!appliedInitial && v && v.readyState >= 1) {
+          appliedInitial = true;
+          try { v.currentTime = initialSeek; } catch(e) {}
+        }
+      }, 8000);
     }
   }
 
@@ -678,14 +718,27 @@ export function buildFilmeFlixWrapperHtml(
       var details = data.details || "";
       switch (data.type) {
         case window.Hls.ErrorTypes.NETWORK_ERROR:
-          if (v.currentTime > 0 && !hls._netRecoveredOnce) {
-            hls._netRecoveredOnce = true;
-            try { hls.startLoad(Math.floor(v.currentTime)); break; } catch(e) {}
+          // Exponential backoff: max 3 retries, 1s, 2s, 4s
+          var netRetry = hls._netRetryCount || 0;
+          if (v.currentTime > 0 && netRetry < 3) {
+            hls._netRetryCount = netRetry + 1;
+            var delay = Math.min(1000 * Math.pow(2, netRetry), 8000);
+            setTimeout(function() {
+              try { hls.startLoad(Math.floor(v.currentTime)); } catch(e) {}
+            }, delay);
+            break;
           }
           reportFatal("VidMoly HLS rede: " + details);
           break;
         case window.Hls.ErrorTypes.MEDIA_ERROR:
-          try { hls.recoverMediaError(); } catch(e) { reportFatal("VidMoly HLS mídia fatal: " + details); }
+          // Media error recovery with max 2 retries
+          var mediaRetry = hls._mediaRetryCount || 0;
+          if (mediaRetry < 2) {
+            hls._mediaRetryCount = mediaRetry + 1;
+            try { hls.recoverMediaError(); } catch(e) {}
+            break;
+          }
+          reportFatal("VidMoly HLS mídia fatal: " + details);
           break;
         default:
           reportFatal("VidMoly HLS fatal: " + details);
@@ -693,7 +746,7 @@ export function buildFilmeFlixWrapperHtml(
       }
     });
     hls.on(window.Hls.Events.FRAG_LOADED, function() {
-      if (hls) hls._netRecoveredOnce = false;
+      if (hls) { hls._netRetryCount = 0; hls._mediaRetryCount = 0; }
     });
   } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
     v.src = streamUrl;

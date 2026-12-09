@@ -16,6 +16,7 @@ interface WatchedItem {
   playerUrl?: string;
   views: number;
   lastWatched: string;
+  byseFileId?: string;
 }
 
 const INITIAL_MOST_WATCHED: WatchedItem[] = [
@@ -228,3 +229,11 @@ function scheduleAsyncSaveMostWatched(): void {
 
 export type { WatchedItem };
 export { INITIAL_MOST_WATCHED, mostWatchedMemoryCache, scheduleAsyncSaveMostWatched };
+
+/**
+ * Retorna os itens mais assistidos (limitados).
+ * Usado para pré-aquecer BYSE com "Continue Assistindo".
+ */
+export function getMostWatched(limit = 50): WatchedItem[] {
+  return mostWatchedMemoryCache.slice(0, limit);
+}

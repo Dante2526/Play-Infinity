@@ -6,6 +6,7 @@ import { resolveByseStream, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { getByseSources } from './encontreiLookup';
+import { getBlockedServerKeysForTmdb } from './serverBlocks';
 export function createByseRouter(deps = { resolve: resolveByseStream, sources: getByseSources, tickets: getByseTickets, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }) {
   const router = Router();
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
@@ -24,6 +25,11 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       return {fileId:media.fileId,m3u8:media.url,expiresAt:Date.now()+30000,source:'prepared'};
     }
     const exclude = String(query.exclude || '').split(',').filter(Boolean);
+    // Adiciona servidores bloqueados pelo admin para este tmdbId
+    if (id) {
+      const blocked = await getBlockedServerKeysForTmdb(id);
+      for (const key of blocked) exclude.push(key);
+    }
     const name = String(query.name || '').slice(0,160);
     let sources = id ? await deps.sources(id, season, episode, name) : [{ fileId: String(query.fileId || ''), audio: 'Dublado', source: 'direct' as const }];
     const tried = new Set<string>();

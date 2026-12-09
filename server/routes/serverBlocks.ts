@@ -102,6 +102,15 @@ function ensureLoaded(): void {
   }
 }
 
+/**
+ * Retorna Set de serverKeys bloqueados para um tmdbId.
+ * Usado pelo BYSE para filtrar fontes.
+ */
+export function getBlockedServerKeysForTmdb(tmdbId: number): Set<string> {
+  ensureLoaded();
+  return _blocksByTmdb.get(tmdbId) || new Set();
+}
+
 /** Salva o array atual de blocks no disco (write-through) */
 function persistBlocks(): void {
   try {

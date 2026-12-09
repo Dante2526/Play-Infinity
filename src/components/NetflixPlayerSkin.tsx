@@ -1325,9 +1325,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     };
   }, [sendCommand, isTrustedMessageOrigin]);
 
-  // Ao trocar de episódio/temporada, reinicia o aviso de som bloqueado
+  // Ao trocar de episódio/temporada, reinicia o aviso de som bloqueado E reseta muted
   useEffect(() => {
     setAutoplayMutedBanner(false);
+    setPlayerStatus((p) => ({ ...p, muted: false }));
   }, [episode, season]);
 
   // Gesto do usuário (clique) habilita o som que o navegador bloqueou no autoplay

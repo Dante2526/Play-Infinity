@@ -541,9 +541,10 @@ const byseResolveCache = new Map<string, ByseResolved>();
 
 const byseResolveInflight = new Map<string, Promise<ByseResolved>>();
 
-const BYSE_CACHE_TTL = Math.floor(2.5 * 60 * 60 * 1000); // 2h30min (tokens CDN duram ~3h)
-
-const BYSE_SHARED_CACHE_FILE = path.join(process.cwd(), "data", "byse-resolve-cache.json");
+const BYSE_CACHE_TTL = Math.floor(2.5 * 60 * 60 * 1000); // 2h30min (tokens CDN duram ~3h)
+const BYSE_RENEW_BEFORE_MS = 5 * 60 * 1000; // renovar 5min antes de expirar
+
+const BYSE_SHARED_CACHE_FILE = path.join(process.cwd(), "data", "byse-resolve-cache.json");
 
 let sharedCacheMtimeMs = 0;
 
@@ -597,37 +598,92 @@ function syncFromSharedByseCache(): void {
 
 
 
-function persistSharedByseCache(): void {
-  if (isTestEnv) return;
-  try {
-
-    const now = Date.now();
-
-    const serializable: Record<string, ByseResolved> = {};
-
-    for (const [k, v] of byseResolveCache.entries()) {
-
-      if (v.expiresAt > now) serializable[k] = v;
-
-    }
-
-    fs.mkdirSync(path.dirname(BYSE_SHARED_CACHE_FILE), { recursive: true });
-
-    const tmpFile = `${BYSE_SHARED_CACHE_FILE}.${process.pid}.tmp`;
-
-    fs.writeFileSync(tmpFile, JSON.stringify(serializable));
-
-    fs.renameSync(tmpFile, BYSE_SHARED_CACHE_FILE);
-
-    sharedCacheMtimeMs = fs.statSync(BYSE_SHARED_CACHE_FILE).mtimeMs;
-
-  } catch {
-
-    /* ignora erro de IO */
-
-  }
-
-}
+function persistSharedByseCache(): void {
+  if (isTestEnv) return;
+  try {
+
+    const now = Date.now();
+
+    const serializable: Record<string, ByseResolved> = {};
+
+    for (const [k, v] of byseResolveCache.entries()) {
+
+      if (v.expiresAt > now) serializable[k] = v;
+
+    }
+
+    fs.mkdirSync(path.dirname(BYSE_SHARED_CACHE_FILE), { recursive: true });
+
+    const tmpFile = `${BYSE_SHARED_CACHE_FILE}.${process.pid}.tmp`;
+
+    fs.writeFileSync(tmpFile, JSON.stringify(serializable));
+
+    fs.renameSync(tmpFile, BYSE_SHARED_CACHE_FILE);
+
+    sharedCacheMtimeMs = fs.statSync(BYSE_SHARED_CACHE_FILE).mtimeMs;
+
+  } catch {
+
+    /* ignora erro de IO */
+
+  }
+
+}
+
+/**
+ * Renova tokens BYSE em background para entradas que expiram em < BYSE_RENEW_BEFORE_MS.
+ * Não bloqueia — dispara resoluções assíncronas e ignora erros.
+ */
+export function renewExpiringByseTokens(): void {
+  if (isTestEnv) return;
+  const now = Date.now();
+  const threshold = now + BYSE_RENEW_BEFORE_MS;
+  for (const [fileId, cached] of byseResolveCache.entries()) {
+    if (cached.expiresAt <= threshold && cached.expiresAt > now) {
+      // Dispara renovação assíncrona sem aguardar
+      resolveByseStreamUncached(fileId)
+        .then((r) => {
+          byseResolveCache.set(fileId, r);
+          persistSharedByseCache();
+        })
+        .catch(() => { /* ignora falha silenciosa */ });
+    }
+  }
+}
+
+/**
+ * Pré-aquece múltiplos fileIds BYSE em paralelo (limitado a 3 concorrentes).
+ * Usado para próximos episódios e "Continue Assistindo".
+ */
+export async function prewarmByseStreams(fileIds: string[]): Promise<void> {
+  if (isTestEnv || !fileIds.length) return;
+  const unique = [...new Set(fileIds.filter(Boolean))];
+  const queue = [...unique];
+  const running = new Set<Promise<void>>();
+  const MAX_CONCURRENT = 3;
+
+  const runOne = async (id: string) => {
+    try {
+      const cached = byseResolveCache.get(id);
+      const now = Date.now();
+      // Só pré-aquece se não tem cache válido ou expira em < 30min
+      if (!cached || cached.expiresAt <= now + 30 * 60 * 1000) {
+        await resolveByseStream(id);
+      }
+    } catch {
+      /* ignora falha individual */
+    }
+  };
+
+  while (queue.length || running.size) {
+    while (queue.length && running.size < MAX_CONCURRENT) {
+      const id = queue.shift()!;
+      const p = runOne(id).finally(() => running.delete(p));
+      running.add(p);
+    }
+    if (running.size) await Promise.race(running);
+  }
+}
 
 
 

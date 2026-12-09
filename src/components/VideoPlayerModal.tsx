@@ -2009,6 +2009,9 @@ export function VideoPlayerModal({
     if (selectionEpoch !== serverSelectionEpochRef.current) return;
     if (automatic && startupPlanRef.current?.urls[serverKey]) {
       newUrl = withResumeTimeParam(startupPlanRef.current.urls[serverKey], lastKnownTimeRef.current);
+    } else if (automatic && lastKnownTimeRef.current > 0) {
+      // Preserva posição ao trocar servidor automaticamente (fallback)
+      newUrl = withResumeTimeParam(newUrl, lastKnownTimeRef.current);
     }
     setUrlInput(newUrl);
     setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
@@ -2425,28 +2428,18 @@ export function VideoPlayerModal({
       event.data?.playerFrameUrl, iframeRef.current?.src)) {
       return false;
     }
-    // 2. Valida origem da mensagem
+    // 2. Valida origem da mensagem - estrita: apenas origem do iframe atual ou app
     if (!event.origin) return false;
+    const currentIframeOrigin = iframeRef.current?.src
+      ? new URL(iframeRef.current.src, window.location.origin).origin
+      : null;
     const allowedOrigins = [
       window.location.origin,
-      "https://v1.watchplay.shop",
-      "https://v2.watchplay.shop",
-      "https://watchplay.shop",
-      "https://api.NO_LONGER_USED.stream",
-      "https://NO_LONGER_USED.stream",
-      "https://mxdrop.top",
-      "https://mixdrop.co",
-      "https://mixdrop.to",
-    ];
+      currentIframeOrigin,
+    ].filter(Boolean) as string[];
     if (allowedOrigins.includes(event.origin)) return true;
     if (event.origin === "null" && iframeRef.current?.contentWindow && event.source === iframeRef.current.contentWindow) {
       return true;
-    }
-    if (iframeRef.current?.src) {
-      try {
-        const parsed = new URL(iframeRef.current.src, window.location.origin);
-        if (parsed.origin === event.origin) return true;
-      } catch (e) { console.warn("Silenced error:", e); }
     }
     return false;
   };
@@ -2477,6 +2470,11 @@ export function VideoPlayerModal({
         // do vídeo anterior que ainda estavam na fila com posição adiantada (> 4s)
         const isRecentTransition = Date.now() - transitionEpochRef.current < 1500;
         if (isRecentTransition && incomingTime > 4) {
+          return;
+        }
+
+        // Ignora mensagens de iframes antigos (epoch mismatch)
+        if (event.data.epoch !== undefined && event.data.epoch !== serverSelectionEpochRef.current) {
           return;
         }
 
