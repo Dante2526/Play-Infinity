@@ -1,0 +1,279 @@
+canal: CNN Brasil
+categoria: Notícias
+logo: https://img.faz-o-eli.online/cnnbrasil.png
+fonte: https://d25usgadhphvwi.cloudfront.net/hls/stv-plus1920x1080/playlist.m3u8
+qualidade: HD · 1280x720
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: CNN Brasil Money
+categoria: Notícias
+logo: https://mondrian.claro.com.br/channels/inverse/cnn-brasil-money.png
+fonte: https://amg01391-amg01391c57-amgplt0026.playout.now3.amagi.tv/playlist/amg01391-amg01391c57-amgplt0026/playlist.m3u8
+qualidade: Qualidade não informada
+
+canal: GE TV
+categoria: Esportes
+logo: https://mondrian.claro.com.br/channels/inverse/ge-tv.png
+fonte: https://dfr80qz435crc.cloudfront.net/EFGH/Amagi/Globo/GE_Fast_BR/GE_Fast.m3u8
+qualidade: FHD · 1920x1080
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: SBT
+categoria: TV Aberta
+logo: https://mondrian.claro.com.br/channels/inverse/sbt.png
+fonte: https://6836041ea1117.streamlock.net/cverde/cverde/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: TV Brasil
+categoria: TV Aberta
+logo: https://mondrian.claro.com.br/channels/inverse/tv-brasil.png
+fonte: https://tvbrasil-stream.ebc.com.br/index.m3u8
+qualidade: SD · 576x324
+referer: https://meufut.top/tv-brasil
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: IMPD
+categoria: Variedades
+logo: https://d5pgibznjcs0s.cloudfront.net/46d92cf6-4807-45c6-9bfd-b38f80288c86/en/images/logo_full.png
+fonte: https://igrejamundial.nuvemplay.live/hls/stream.m3u8
+qualidade: HD · 1280x720
+
+canal: RedeTV!
+categoria: TV Aberta
+logo: https://www.tvlogo.org/brazil/rede-tv-br.png
+fonte: https://tv01.zas.media:1936/redetvparana/redetvparana/chunklist_w1074634538.m3u8
+qualidade: FHD · 1920x1080
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: TV Cultura
+categoria: TV Aberta
+logo: https://img.faz-o-eli.online/cultura.png
+fonte: https://5b33b873179a2.streamlock.net:1443/live/livestream/playlist.m3u8
+qualidade: FHD · 1920x1080
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: TV Gazeta
+categoria: TV Aberta
+logo: https://mondrian.claro.com.br/channels/inverse/tv-gazeta.png
+fonte: https://video08.logicahost.com.br/tvc21/tvc21/chunklist_w930922724.m3u8
+qualidade: HD
+
+canal: Canção Nova
+categoria: TV Aberta
+logo: https://img.faz-o-eli.online/cancaonova.png
+fonte: https://5c65286fc6ace.streamlock.net/cancaonova/CancaoNova.stream_720p/playlist.m3u8
+qualidade: HD
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: Rede Vida
+categoria: TV Aberta
+logo: https://img.faz-o-eli.online/redevida.png
+fonte: https://d12e4o88jd8gex.cloudfront.net/out/v1/cea3de0b76ac4e82ab8ee0fd3f17ce12/index_1.m3u8
+qualidade: HD · 1280x720
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: PlayTV
+categoria: TV Aberta
+logo: https://i.imgur.com/Ikrj3lk.png
+fonte: https://isaocorp.cloudecast.com/playtv/index.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Rede Brasil
+categoria: TV Aberta
+logo: https://i.imgur.com/TXJKwzZ.png
+fonte: https://video09.logicahost.com.br/redebrasiloficial/redebrasiloficial/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Rede Gospel
+categoria: Variedades
+logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/brazil/rede-gospel-br.png
+fonte: https://redegospel-aovivo.nuvemplay.live/hls/stream.m3u8
+qualidade: FHD · 1920x1080
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: Trace Brazuca
+categoria: Variedades
+logo: https://mondrian.claro.com.br/channels/inverse/trace-brazuca.png
+fonte: https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg01131-tracetv-tracebrazuca-samsungbr/playlist.m3u8
+qualidade: Qualidade não informada
+
+canal: TV Novo Tempo
+categoria: Variedades
+logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/brazil/novo-tempo-br.png
+fonte: https://streamtv.novotempo.com/CDN-TV-PT/smil:tvnovotempo.smil/playlist.m3u8
+qualidade: HD · 1280x720
+referer: https://playerembedcanais.site/
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: Blits TV
+categoria: Variedades
+logo: https://i.imgur.com/FO4QTRf.jpeg
+fonte: https://stmv1.transmissaodigital.com/blitstv/blitstv/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Com Brasil
+categoria: Variedades
+logo: https://i.imgur.com/GrjGwKM.png
+fonte: https://dfr80qz435crc.cloudfront.net/EFGH/Amagi/NewCo/New_Brasil_BR/New_Brasil.m3u8
+qualidade: FHD · 1920x1080
+referer: https://meufut.top/com-brasil
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: TVideoNews
+categoria: Notícias
+logo: https://i.imgur.com/vstHOYx.png
+fonte: https://video01.logicahost.com.br/tvideonews/tvideonews/chunklist_w1659802033.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Canal Educacao
+categoria: TV Aberta
+logo: https://i.imgur.com/OOB7nrS.png
+fonte: https://canaleducacao-stream.ebc.com.br/index.m3u8
+qualidade: HD · 1280x720
+
+canal: Canal Gov
+categoria: TV Aberta
+logo: https://i.imgur.com/rHPY0Yv.png
+fonte: https://canalgov-stream.ebc.com.br/index.m3u8
+qualidade: HD · 1280x720
+
+canal: Canal UOL
+categoria: Notícias
+logo: https://conteudo.imguol.com.br/c/play/logo_canaluol_2024.svg
+fonte: https://video24.mais.uol.com.br/live/6146.m3u8
+qualidade: FHD · 1920x1080
+
+canal: MasterChef
+categoria: 24 Horas
+logo: https://images.pluto.tv/channels/6077045b6031bd00078de127/colorLogoPNG_1785430539950.png
+fonte: https://amg00627-amg00627c9-runtime-latam-2613.playouts.now.amagi.tv/ts-us-w2-n1/playlist/amg00627-banijayfast-masterchefbrazil-runtimelatam/cb543d167c6c618784cb3760cef342a0f94b1fde1d6988693eb5518975d1073edce2a59caa08ff16388f1ede7f0a66413a3e951fda77118fd87eb141453c5728cfffe729a2c05616b7db083429b56a062a866a68ac39437ed0e21f48a238b6720a5aa82a66443d80b846ac7352db80148b61299bce8c37683f03409a5e5afba358b38ab50a5ad969a1af1c56953145f59647c0dd4ebdd4d20883448e7fa7099c93a68ace42d381c77efc02b036510f7a2fc98528cbfbb5d7b0eb01b321c2493c7c77d4e1f5dc5c3d9c4e4f2e8095a98c448fdd4a1447fb0d04b4158c47c411876eb800a4e034d1c52c03f0204bcef7f8a228e0d5a19ff73a71c90e6a7e5bbc011eaac66e1174c86298122a2d9cf28173eea645c7e673d5e62e7559b158362bb90a43b810f4f8fc9ba8aec6bf9d083f4209079454a19b22e828d24798cf062d5377e3ccf048e989c3573c6e4ec9d5108453538ed28587d019288a4e2f1ab930970b5e2cfb3d622ab176b9826a38c0662b952531fe6f308269f5ac63a0f48cab556df596ec6acb42c3f94adeff09ac2d1b5c01b8fd651f66446fdfe36342612c930bb49d9aaf274933edf1ccecc91c6d546e59015acbc7e377d4df957953468f03683006657dfc33df67db0f5e136e984ea1cb2740c5577163b6dd703733419fcba38e94d9cc50c716fec6fe2b20285665a9496b036ad4b3cd14bd0f42707e52971c262499024949fe9ad9effad13a9b7c05109ca8a6054b0f3f8d3f8d662d6d5d57dc5c82626e/145/1920x1080_6046040/index.m3u8
+qualidade: HD
+
+canal: MyTime Movie Network
+categoria: Filmes e Séries
+logo: https://i.imgur.com/aiGQtzI.png
+fonte: https://appletree-mytime-samsungbrazil.amagi.tv/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: NickOnline
+categoria: Infantil
+logo: https://x1colegal.com/logo.png
+fonte: https://x1colegal.com/hls/0/stream.m3u8
+qualidade: HD · 1280x720
+
+canal: NickToons Brasil
+categoria: Infantil
+logo: https://upload.wikimedia.org/wikipedia/commons/thumb/9/97/Nicktoons_logo_%282023%29.svg/330px-Nicktoons_logo_%282023%29.svg.png
+fonte: https://stmv2.srvif.com/nicktoons/nicktoons/playlist.m3u8
+qualidade: SD · 854x480
+
+canal: Nickelodeon
+categoria: Infantil
+logo: https://img.faz-o-eli.online/nickelodeon.png
+fonte: https://stmv2.srvif.com/gafeab/gafeab/playlist.m3u8
+qualidade: SD · 854x480
+
+canal: Otaku Sign TV
+categoria: Infantil
+logo: https://i.imgur.com/eHw2M6p.png
+fonte: https://stmv1.srvif.com/anime/anime/playlist.m3u8
+qualidade: SD · 1024x576
+
+canal: NBX TV Kids
+categoria: Infantil
+logo: https://i.imgur.com/SRX6EPY.png
+fonte: https://stmv4.voxtvhd.com.br/bnxkids/bnxkids/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: SBC Kids
+categoria: Infantil
+logo: https://i.imgur.com/SRX6EPY.png
+fonte: https://video01.brascast.com/rede1220/rede1220/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Rede Crianças
+categoria: Infantil
+logo: https://i.imgur.com/SRX6EPY.png
+fonte: https://video08.logicahost.com.br/kanucatv/kanucatv/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Kuriakos Kids
+categoria: Infantil
+logo: https://i.imgur.com/SRX6EPY.png
+fonte: https://w2.manasat.com/kkids/smil:kkids.smil/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Gospel Cartoon
+categoria: Infantil
+logo: https://i.imgur.com/yxjPno5.png
+fonte: https://stmv1.srvif.com/gospelcartoon/gospelcartoon/playlist.m3u8
+qualidade: SD · 640x360
+
+canal: Jetsons TV
+categoria: Infantil
+logo: https://i.imgur.com/PZcTfqV.png
+fonte: https://stmv1.srvif.com/jetsontv/jetsontv/playlist.m3u8
+qualidade: SD · 640x480
+
+canal: TV A Crítica
+categoria: TV Aberta
+logo: https://i.imgur.com/j51rBro.png
+fonte: https://video01.brascast.com/bdctv/bdctv/playlist.m3u8
+qualidade: HD · 1280x720
+referer: https://meufut.top/tv-a-critica
+agente: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+
+canal: Runtime Ação
+categoria: Filmes e Séries
+logo: https://i.imgur.com/3rM8nL2.png
+fonte: https://run-rt-ra.otteravision.com/run/rt_ra/rt_ra_720.m3u8
+qualidade: HD · 1280x720
+
+canal: Top TV
+categoria: Músicas
+logo: https://i.imgur.com/aKbHjFO.png
+fonte: https://isaocorp.cloudecast.com/toptv/index.m3u8
+qualidade: FHD · 1920x1080
+
+canal: MovieSphere Brazil
+categoria: Filmes e Séries
+logo: https://i.imgur.com/c6uFj7A.png
+fonte: https://amg00353-amg00353c29-plex-us-3205.playouts.now.amagi.tv/ts-us-e2-n2/playlist/amg00353-lionsgatetvfast-moviespherebrazil-plexus/playlist.m3u8
+qualidade: FHD · 1920x1080
+
+canal: Trace Urban
+categoria: Músicas
+logo: https://i.imgur.com/DLIbUMx.png
+fonte: https://amg01076-lightningintern-traceurban-xiaomi-m78n3.amagi.tv/playlist/amg01076-lightningintern-traceurban-xiaomi/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Classique Faroeste
+categoria: Filmes e Séries
+logo: https://i.imgur.com/c6uFj7A.png
+fonte: https://amogonetworx-grjngo-1-eu.plex.wurl.tv/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Loading TV
+categoria: Infantil
+logo: https://i.imgur.com/R0aflu1.png
+fonte: https://stmv1.srvif.com/loadingtv/loadingtv/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Retro Music
+categoria: Músicas
+logo: https://i.imgur.com/pyOjdZs.png
+fonte: https://newstream.mediawork.cz/retrotv/smil:retrotv_new.smil/playlist.m3u8
+qualidade: HD · 1280x720
+
+canal: Now Rock
+categoria: Músicas
+logo: https://i.imgur.com/GuM4GnX.png
+fonte: https://lightning-now90s-rakuten.amagi.tv/playlist.m3u8
+qualidade: HD · 1280x720
