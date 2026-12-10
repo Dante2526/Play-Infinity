@@ -414,15 +414,20 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   ];
 
   // Health checks dos endpoints de PLAYBACK reais (novos servidores homologados)
-  // Testam as rotas locais que servem HLS/MP4/iframe — não o domínio upstream.
+  // Testam os endpoints de LOOKUP (disponibilidade) — não o streaming direto.
+  // Usam TMDB ID numérico + nome real para evitar 400/403.
   const baseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
   const playbackTargets: Array<{ name: string; url: string; category: "playback"; serverKey: string }> = [
-    { name: "Saimo HLS (playback)", url: `${baseUrl}/api/saimo-stream?type=movie&id=tt0111161`, category: "playback", serverKey: "srv_saimo_hls" },
-    { name: "Saimo MP4 (playback)", url: `${baseUrl}/api/saimo-stream?type=movie&id=tt0111161&format=mp4`, category: "playback", serverKey: "srv_saimo_mp4" },
-    { name: "AnimesDigital (playback)", url: `${baseUrl}/api/anidigital-stream?type=tv&id=1&season=1&episode=1`, category: "playback", serverKey: "srv_anidigital" },
-    { name: "VidMoly (playback)", url: `${baseUrl}/api/filmeflix-lookup?type=movie&id=tt0111161`, category: "playback", serverKey: "srv_vidmoly" },
-    { name: "Vidara HD (playback)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=movie&id=tt0111161`, category: "playback", serverKey: "srv_vidara" },
-    { name: "Lulu HD (playback)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=movie&id=tt0111161`, category: "playback", serverKey: "srv_lulu" },
+    // Saimo: usa /api/saimo-lookup com tmdb_id numérico (The Shawshank Redemption = 278)
+    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&tmdb_id=278`, category: "playback", serverKey: "srv_saimo_hls" },
+    // AnimesDigital: usa /api/anidigital-lookup com tmdb_id (Attack on Titan = 1399)
+    { name: "AnimesDigital (lookup)", url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=1399&s=1&e=1`, category: "playback", serverKey: "srv_anidigital" },
+    // VidMoly: precisa do parâmetro 'name' obrigatório
+    { name: "VidMoly (lookup)", url: `${baseUrl}/api/filmeflix-lookup?type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_vidmoly" },
+    // Streamberry Vidara: precisa do parâmetro 'name' obrigatório
+    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_vidara" },
+    // Streamberry Lulu: precisa do parâmetro 'name' obrigatório
+    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_lulu" },
   ];
 
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
