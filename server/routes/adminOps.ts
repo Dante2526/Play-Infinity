@@ -413,10 +413,63 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
 
+  // Health checks dos endpoints de PLAYBACK reais (novos servidores homologados)
+  // Testam as rotas locais que servem HLS/MP4/iframe — não o domínio upstream.
+  const baseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
+  const playbackTargets: Array<{ name: string; url: string; category: "playback"; serverKey: string }> = [
+    { name: "Saimo HLS (playback)", url: `${baseUrl}/api/saimo-stream?type=movie&id=tt0111161`, category: "playback", serverKey: "srv_saimo_hls" },
+    { name: "Saimo MP4 (playback)", url: `${baseUrl}/api/saimo-stream?type=movie&id=tt0111161&format=mp4`, category: "playback", serverKey: "srv_saimo_mp4" },
+    { name: "AnimesDigital (playback)", url: `${baseUrl}/api/anidigital-stream?type=tv&id=1&season=1&episode=1`, category: "playback", serverKey: "srv_anidigital" },
+    { name: "VidMoly (playback)", url: `${baseUrl}/api/filmeflix-lookup?type=movie&id=tt0111161`, category: "playback", serverKey: "srv_vidmoly" },
+    { name: "Vidara HD (playback)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=movie&id=tt0111161`, category: "playback", serverKey: "srv_vidara" },
+    { name: "Lulu HD (playback)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=movie&id=tt0111161`, category: "playback", serverKey: "srv_lulu" },
+  ];
+
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
   // sessão, detecção de migração de domínio e catálogo SQLite, respectivamente);
   // os demais alvos (servidores de vídeo individuais + TMDB) seguem com fetch
   // simples + medição de velocidade de download.
+  // Health checks dos endpoints de playback (novos servidores)
+  const playbackResults = await Promise.all(
+    playbackTargets.map(async (target) => {
+      try {
+        const start = Date.now();
+        const response = await fetch(target.url, {
+          redirect: "follow",
+          signal: AbortSignal.timeout(10000),
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          }
+        });
+        const latency = Date.now() - start;
+        const speedKbps = await measureDownloadSpeed(response);
+        const online = response.status >= 200 && response.status < 400;
+        return {
+          name: target.name,
+          url: target.url,
+          category: target.category,
+          serverKey: target.serverKey,
+          status: online ? ("ONLINE" as const) : ("OFFLINE" as const),
+          latencyMs: latency,
+          statusCode: response.status,
+          ...(speedKbps ? { speedKbps } : {}),
+          ...(online ? {} : { error: `HTTP ${response.status}` }),
+        };
+      } catch (error: any) {
+        return {
+          name: target.name,
+          url: target.url,
+          category: target.category,
+          serverKey: target.serverKey,
+          status: "OFFLINE" as const,
+          latencyMs: null,
+          statusCode: error.response?.status || 0,
+          error: error.message
+        };
+      }
+    })
+  );
+
   const [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults] = await Promise.all([
     checkEncontrei(),
     checkVizer(),
@@ -462,7 +515,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     })
   ]);
 
-  const results = [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults];
+  const results = [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults, ...playbackResults];
   res.json({ success: true, timestamp: Date.now(), results });
 });
 

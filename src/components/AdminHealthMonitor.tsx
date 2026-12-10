@@ -37,9 +37,14 @@ const CATEGORY_META: Record<string, { title: string; icon: React.ReactNode; hint
     hint: "Fontes de conteúdo (Vizer, Encontrei, Saimo, AnimesDigital) e seus catálogos locais.",
   },
   server: {
-    title: "Servidores de Vídeo",
+    title: "Servidores de Vídeo (Upstream)",
     icon: <Server className="w-4 h-4" />,
     hint: "Provedores individuais de hospedagem de vídeo (MixDrop, Streamtape, Byse, players embed).",
+  },
+  playback: {
+    title: "Endpoints de Playback (Homologados)",
+    icon: <Cloud className="w-4 h-4" />,
+    hint: "Rotas locais que servem HLS/MP4/iframe para os 6 servidores homologados (Saimo, Anidigital, VidMoly, Vidara, Lulu).",
   },
   api: {
     title: "APIs e Infraestrutura",
@@ -222,7 +227,7 @@ export function AdminHealthMonitor() {
     );
   };
 
-  const categories = ["catalog", "server", "api"] as const;
+  const categories = ["catalog", "server", "playback", "api"] as const;
   const offlineCount = results.filter(r => r.status === "OFFLINE").length;
 
   return (
