@@ -39,6 +39,11 @@ router.get('/api/playback-candidates',async(req,res)=>{
 });
 
 router.get('/api/playback-health' , async (req, res) => {
+  // Health check simples para monitoramento externo (UptimeRobot, Pingdom, etc.)
+  if (req.query.ping === '1') {
+    return res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  }
+
   const id = String(req.query.id || '');
   const type = String(req.query.type || '');
   const season = Number(req.query.s || 1), episode = Number(req.query.e || 1);
