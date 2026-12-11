@@ -31,14 +31,8 @@ test('Favorites blindagem: ID 1101412 e filmes nunca buscam episódios de TV no 
 
 test('TMDB Service: lookupDetails utiliza silent: true para não poluir console com 404 durante cross-type lookup', () => {
   const tmdbCode = fs.readFileSync(path.join(__dirname, '../src/services/tmdb.ts'), 'utf8');
-  assert.match(
-    tmdbCode,
-    /fetchTmdbRaw<TMDBDetails>\(`\$\{BASE_URL\}\/\$\{type\}\/\$\{id\}\?language=pt-BR`,\s*\{\s*silent:\s*true\s*\}\)/,
-    'lookupDetails inicial DEVE usar { silent: true }'
-  );
-  assert.match(
-    tmdbCode,
-    /fetchTmdbRaw<TMDBDetails>\(`\$\{BASE_URL\}\/\$\{other\}\/\$\{id\}\?language=pt-BR`,\s*\{\s*silent:\s*true\s*\}\)/,
-    'lookupDetails alternativo DEVE usar { silent: true }'
-  );
+  // Verifica que AMBAS as chamadas fetchTmdbRaw dentro de lookupDetails usam { silent: true }
+  // O código tem: fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${type}/${id}?${detailsQuery}`, { silent: true })
+  const silentMatches = tmdbCode.match(/fetchTmdbRaw<[^>]*>\([^)]*\{\s*silent:\s*true\s*\}\)/g) || [];
+  assert.ok(silentMatches.length >= 2, `Esperava >= 2 chamadas com { silent: true } em lookupDetails, encontrou ${silentMatches.length}`);
 });

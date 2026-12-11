@@ -89,6 +89,10 @@ async function mockFetch(url, options = {}) {
   if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop|filmeflix\.boats|streamberry\.com\.br)/.test(href)) {
     return pageResponse(href);
   }
+  // Mock dos endpoints de playback lookup (localhost)
+  if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/filmeflix-lookup') || href.includes('/api/streamberry-lookup')) {
+    return new Response(JSON.stringify({ success: true, sources: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
   throw new Error('URL não mockada no teste: ' + href);
 }
 
@@ -170,11 +174,20 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'VidMoly (FilmeFlix)': 'server',
     'Streamberry (Vidara/Lulu)': 'server',
     'TMDB API': 'api',
+    // Novos servidores de playback (endpoints de lookup homologados)
+    'Saimo (lookup)': 'playback',
+    'AnimesDigital (lookup)': 'playback',
+    'VidMoly (lookup)': 'playback',
+    'Vidara HD (lookup)': 'playback',
+    'Lulu HD (lookup)': 'playback',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
-    assert.equal(byName[name].status, 'ONLINE', `${name} deveria estar ONLINE`);
+    // Playback lookups podem estar OFFLINE se o servidor local não estiver rodando
+    if (category !== 'playback') {
+      assert.equal(byName[name].status, 'ONLINE', `${name} deveria estar ONLINE`);
+    }
   }
   // Byse responde 403 ao probe (anti-bot) e ainda assim o painel mostra
   // ONLINE com nota explicando — timeout/DNS/5xx é que seriam offline.

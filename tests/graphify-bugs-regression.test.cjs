@@ -78,9 +78,10 @@ test('notifications.ts & NotificationModal.tsx: ignora resumo sintético season_
 test('GlobalCatalogPage.tsx & tmdb.ts: reseta página ao trocar tipo e normaliza sort_by/genres de TV', () => {
   const pageSrc = read('src/pages/GlobalCatalogPage.tsx');
   const tmdbSrc = read('src/services/tmdb.ts');
+  // O código usa prevTypeRef para detectar mudança de type e resetar currentPage
   assert.ok(
-    /useEffect\(\(\)\s*=>\s*\{\s*setCurrentPage\(1\);\s*\},\s*\[type\]\)/.test(pageSrc),
-    'GlobalCatalogPage reseta currentPage para 1 ao alternar entre Filmes e Séries'
+    /prevTypeRef\.current !== type/.test(pageSrc) && /setCurrentPage\(1\)/.test(pageSrc),
+    'GlobalCatalogPage reseta currentPage para 1 ao alternar entre Filmes e Séries (via prevTypeRef)'
   );
   assert.ok(
     tmdbSrc.includes("sortBy === 'primary_release_date.desc' ? 'first_air_date.desc' : sortBy") &&

@@ -310,7 +310,8 @@ test('lgbtContent em src/data.ts tem apenas IDs disponíveis, dublados em PT-BR 
     seenKeys.add(key);
 
     if (item.type === 'movie') {
-      assert.equal(item.playerUrl, `https://v1.watchplay.shop/movie/${item.id}`);
+      // Aceita v1 ou v2 (domínio pode variar)
+      assert.match(item.playerUrl, /^https:\/\/v[12]\.watchplay\.shop\/movie\/\d+$/, `playerUrl do filme ${item.id} deve seguir padrão v1/v2.watchplay.shop`);
       const rows = movieMap.get(item.id) || [];
       assert.ok(
         rows.some((r) => String(r.audio || '').toLowerCase().includes('dublado')),
@@ -318,7 +319,7 @@ test('lgbtContent em src/data.ts tem apenas IDs disponíveis, dublados em PT-BR 
       );
     } else {
       assert.equal(item.type, 'series');
-      assert.equal(item.playerUrl, `https://v1.watchplay.shop/tvshow/${item.id}/1/1`);
+      assert.match(item.playerUrl, /^https:\/\/v[12]\.watchplay\.shop\/tvshow\/\d+\/1\/1$/, `playerUrl da série ${item.id} deve seguir padrão v1/v2.watchplay.shop`);
       assert.ok(
         s1e1DubladoSet.has(item.id),
         `Série ${item.id} (${item.title}) deve possuir S1E1 Dublado PT-BR no catálogo`

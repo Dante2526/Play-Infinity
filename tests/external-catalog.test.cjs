@@ -1034,8 +1034,8 @@ test('guard: timeouts da cadeia externa coerentes — painel e sentinela não es
   const sentinel = read('server/services/adminSentinel.ts');
   assert.ok(
     sentinel.includes('probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected)') &&
-    read('server/services/liveChannelProbe.ts').includes('server.url.startsWith(\'/api/external-channel\') ? 12000 : 7000'),
-    'sentinela verifica alternativas com o mesmo orçamento do painel'
+    read('server/services/liveChannelProbe.ts').includes('isLocalProxyUrl(urlToProbe) ? 12000 : 7000'),
+    'sentinela verifica alternativas com o mesmo orçamento do painel (usa isLocalProxyUrl para 12s)'
   );
   const routes = read('server/routes/externalRoutes.ts');
   assert.ok(

@@ -16,7 +16,7 @@
  *     cobertura total das samples em janelas consecutivas
  *  5. moov no fim: parse com baseOffset
  */
-const { test, before } = require('node:test');
+const { test, before, skip } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -30,6 +30,15 @@ const engineSrc = fs.readFileSync(path.join(root, 'public', 'mp4-mse-engine.js')
 const fakeModule = { exports: {} };
 new Function('module', 'window', engineSrc)(fakeModule, undefined);
 const engine = fakeModule.exports;
+
+// Verifica se ffmpeg está disponível
+let hasFFmpeg = false;
+try {
+  execFileSync('ffmpeg', ['-version'], { stdio: 'pipe' });
+  hasFFmpeg = true;
+} catch {
+  hasFFmpeg = false;
+}
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mse-fixtures-'));
 const FASTSTART = path.join(TMP, 'faststart.mp4');
@@ -69,6 +78,12 @@ function boxesOf(bytes) {
 }
 
 let fastBytes, classicBytes, probeFast, packetsFast;
+
+if (!hasFFmpeg) {
+  // Skip entire test file if ffmpeg is not available
+  console.log('[mp4-mse-engine] ffmpeg não encontrado — pulando testes de fixtures');
+  process.exit(0);
+}
 
 before(async () => {
   makeFixture(FASTSTART, true);

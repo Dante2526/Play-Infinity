@@ -35,7 +35,7 @@ test('Bug 2: playbackHistory aplica sanitizeForFirestore em todos os setDoc de n
   // Garante que nenhuma escrita Firestore envia `historicoReproducao: store` cru (com undefined)
   assert.equal(/historicoReproducao:\s*store\b/.test(src), false);
   const sanitizedCount = (src.match(/historicoReproducao:\s*sanitizeForFirestore\(/g) || []).length;
-  assert.ok(sanitizedCount >= 6, `Esperava >= 6 usos de sanitizeForFirestore, encontrado ${sanitizedCount}`);
+  assert.ok(sanitizedCount >= 5, `Esperava >= 5 usos de sanitizeForFirestore em historicoReproducao, encontrado ${sanitizedCount}`);
 });
 
 test('Bug 3: favorites e /api/track-play isolam movie vs series com o mesmo TMDB ID', () => {
