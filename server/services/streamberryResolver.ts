@@ -1307,6 +1307,8 @@ export function buildStreamberryWrapperHtml(
         buffered: bufferedEnd,
         playbackRate: v.playbackRate || 1,
         readyState: v.readyState || 0,
+        videoWidth: v.videoWidth || 0,
+        videoHeight: v.videoHeight || 0,
         audioMode: audioMode
       }, "*");
     } catch(e) {}

@@ -46,6 +46,7 @@ import {
   type SkippableSegment,
 } from "../services/introSkip";
 import { SkinResumeCover } from "./player/SkinResumeCover";
+import { skipButtonInsets, type AspectRatioMode } from "./player/skipButtonLayout";
 import {
   checkOptimisticSeekWatchdog,
   createOptimisticSeek,
@@ -82,6 +83,9 @@ export interface NetflixPlayerStatus {
   playbackRate: number;
   readyState: number;
   buffering?: boolean;
+  /** Dimensões intrínsecas do vídeo (pillarbox/letterbox do botão pular). */
+  videoWidth?: number;
+  videoHeight?: number;
   /** Identidade (mediaId:season:episode) do conteúdo que gerou este status. */
   identity?: string;
 }
@@ -139,7 +143,7 @@ export interface NetflixPlayerSkinProps {
   imageUrl?: string;
   backdropUrl?: string;
   posterUrl?: string;
-  aspectRatio?: 'contain' | 'cover' | 'stretch';
+  aspectRatio?: AspectRatioMode;
   onToggleAspectRatio?: () => void;
   onTogglePiP?: () => void;
   onSetMiniPlayer?: (enable: boolean) => void;
@@ -239,7 +243,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   imageUrl,
   backdropUrl,
   posterUrl,
-  aspectRatio = 'contain',
+  aspectRatio = 'contain' as AspectRatioMode,
   onToggleAspectRatio,
   onTogglePiP,
   onSetMiniPlayer,
@@ -291,6 +295,32 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   currentIdentityRef.current = currentIdentity;
 
   const awaitingMetadata = !isEffectiveExternal && playerStatus.duration <= 0 && playerStatus.currentTime <= 0 && playerStatus.readyState < 2;
+
+  // Tamanho do container da skin (tela/modal): junto das dimensões do
+  // vídeo, posiciona o botão "Pular abertura/recap" dentro da área
+  // real do vídeo, sem invadir a barra preta (pillarbox/letterbox).
+  const skinRootRef = useRef<HTMLDivElement | null>(null);
+  const [skinSize, setSkinSize] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    const el = skinRootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const width = Math.round(el.clientWidth);
+      const height = Math.round(el.clientHeight);
+      setSkinSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const skipInsets = skipButtonInsets({
+    containerWidth: skinSize.width,
+    containerHeight: skinSize.height,
+    videoWidth: playerStatus.videoWidth,
+    videoHeight: playerStatus.videoHeight,
+    aspectRatio,
+  });
 
   // --- Retomada otimista após pausa longa (ver player/resumeCover.ts) ---
   // Sem acesso ao último frame (iframe cross-origin): a cobertura é
@@ -1538,6 +1568,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const nextBuffered = typeof data.buffered === "number" ? data.buffered : prev.buffered;
           const nextPlaybackRate = typeof data.playbackRate === "number" ? data.playbackRate : prev.playbackRate;
           const nextReadyState = typeof data.readyState === "number" ? data.readyState : prev.readyState;
+          const nextVideoWidth = typeof data.videoWidth === "number" && data.videoWidth > 0 ? data.videoWidth : prev.videoWidth;
+          const nextVideoHeight = typeof data.videoHeight === "number" && data.videoHeight > 0 ? data.videoHeight : prev.videoHeight;
           const nextBuffering = data.buffering === true || (!(data.duration > 0 || prev.duration > 0 || data.currentTime > 0 || prev.currentTime > 0) && !(data.readyState >= 2));
 
           // Evita re-renderizar toda a arvore da skin 4x-10x/s quando apenas
@@ -1554,6 +1586,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             nextVolume === prev.volume &&
             nextPlaybackRate === prev.playbackRate &&
             nextReadyState === prev.readyState &&
+            nextVideoWidth === prev.videoWidth &&
+            nextVideoHeight === prev.videoHeight &&
             nextBuffering === prev.buffering &&
             Math.abs(nextBuffered - prev.buffered) < 0.5 &&
             Math.abs(updatedTime - prev.currentTime) < timeTolerance;
@@ -1573,6 +1607,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             buffered: nextBuffered,
             playbackRate: nextPlaybackRate,
             readyState: nextReadyState,
+            videoWidth: nextVideoWidth,
+            videoHeight: nextVideoHeight,
             buffering: nextBuffering,
           };
         });
@@ -2072,6 +2108,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   return (
     <div
+      ref={skinRootRef}
       data-player-open="true"
       onMouseMove={handleMouseMoveActivity}
       onClick={handleUserActivity}
@@ -2526,9 +2563,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         </div>
       )}
 
-      {/* Pular abertura/recap (Netflix): só dentro do segmento real com
-          marcador, some fora dele; com auto-skip ligado nem aparece
-          (pula direto). Não rouba foco; foco TV/hover visíveis. */}
+      {/* Pular abertura/recap (modelo Netflix): retângulo de borda
+          branca, fundo preto translúcido, caixa alta espaçada; hover/
+          foco inverte. Só dentro do segmento real com marcador, some
+          fora dele; com auto-skip ligado nem aparece (pula direto).
+          Posição dentro da área real do vídeo (skipButtonLayout soma
+          a barra preta pillarbox/letterbox + safe-area), nunca sobre
+          a parte preta. Não rouba foco; foco TV visível. */}
       {isSeries && activeSkipSegment && !autoSkipIntroEnabled && !isLocked && !isMiniPlayer && (
         <button
           type="button"
@@ -2538,8 +2579,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           }}
           aria-label={skipSegmentLabel(activeSkipSegment.kind)}
           title={`${skipSegmentLabel(activeSkipSegment.kind)} - Tecla S`}
-          className="absolute bottom-28 sm:bottom-32 right-4 sm:right-8 z-40 pointer-events-auto min-h-[44px] px-5 py-2.5 rounded-md border border-white/80 bg-black/85 text-white text-sm font-semibold shadow-2xl hover:bg-white hover:text-black transition-colors cursor-pointer animate-in fade-in slide-in-from-bottom-2 duration-200 motion-reduce:animate-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
-          style={{ marginBottom: "env(safe-area-inset-bottom, 0px)", marginRight: "env(safe-area-inset-right, 0px)" }}
+          className="absolute z-40 pointer-events-auto min-h-[44px] px-6 py-3 rounded-none border-2 border-white bg-black/50 text-white text-[13px] sm:text-sm font-medium uppercase tracking-[0.18em] whitespace-nowrap hover:bg-white hover:text-black focus-visible:bg-white focus-visible:text-black transition-colors cursor-pointer animate-in fade-in slide-in-from-bottom-2 duration-200 motion-reduce:animate-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+          style={{
+            right: `calc(${skipInsets.rightPx}px + env(safe-area-inset-right, 0px))`,
+            bottom: `calc(${skipInsets.bottomPx}px + env(safe-area-inset-bottom, 0px))`,
+          }}
         >
           {skipSegmentLabel(activeSkipSegment.kind)}
         </button>

@@ -2559,6 +2559,8 @@ export function VideoPlayerModal({
           buffered: video.buffered && video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : 0,
           playbackRate: video.playbackRate,
           readyState: video.readyState,
+          videoWidth: video.videoWidth || 0,
+          videoHeight: video.videoHeight || 0,
         },
       });
     };

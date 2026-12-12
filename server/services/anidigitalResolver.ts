@@ -1384,7 +1384,9 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
         volume: typeof v.volume === "number" ? v.volume : 1,
         buffered: bufferedEnd,
         playbackRate: v.playbackRate || 1,
-        readyState: v.readyState || 0
+        readyState: v.readyState || 0,
+        videoWidth: v.videoWidth || 0,
+        videoHeight: v.videoHeight || 0,
       }, "*");
     } catch(e) {}
   }

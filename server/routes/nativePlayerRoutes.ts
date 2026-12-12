@@ -47,7 +47,9 @@ router.get("/api/native-player", async (req, res) => {
           muted: video.muted,
           volume: video.volume,
           buffered: video.buffered && video.buffered.length > 0 ? (video.buffered.end(video.buffered.length - 1) / Math.max(video.duration || 1, 1)) * 100 : 0,
-          readyState: video.readyState
+          readyState: video.readyState,
+          videoWidth: video.videoWidth || 0,
+          videoHeight: video.videoHeight || 0,
         }
       }, '*');
     }

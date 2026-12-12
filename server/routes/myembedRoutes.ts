@@ -418,7 +418,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             volume: typeof v.volume === "number" ? v.volume : 1,
             buffered: bufferedEnd,
             playbackRate: v.playbackRate || 1,
-            readyState: v.readyState || 0
+            readyState: v.readyState || 0,
+            videoWidth: v.videoWidth || 0,
+            videoHeight: v.videoHeight || 0,
           }, "*");
         } catch(e) {}
       }
@@ -925,7 +927,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 volume: typeof v.volume === 'number' ? v.volume : 1,
                 buffered: buf,
                 playbackRate: v.playbackRate || 1,
-                readyState: v.readyState || 0
+                readyState: v.readyState || 0,
+                videoWidth: v.videoWidth || 0,
+                videoHeight: v.videoHeight || 0,
               }, '*');
             } catch(e) {}
           }

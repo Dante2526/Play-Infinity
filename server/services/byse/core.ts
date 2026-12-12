@@ -1331,7 +1331,9 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
           playbackRate: v.playbackRate || 1,
 
-          readyState: v.readyState || 0
+          readyState: v.readyState || 0,
+          videoWidth: v.videoWidth || 0,
+          videoHeight: v.videoHeight || 0,
 
         }, "*");
 

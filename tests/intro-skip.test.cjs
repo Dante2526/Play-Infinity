@@ -12,6 +12,7 @@ const root = path.resolve(__dirname, '..');
 let markers;
 let skip;
 let prefs;
+let layout;
 
 before(async () => {
   const load = async (entry) => {
@@ -39,6 +40,7 @@ before(async () => {
   markers = await load('src/services/creditsMarker');
   skip = await load('src/services/introSkip');
   prefs = await load('src/utils/playerPrefs');
+  layout = await load('src/components/player/skipButtonLayout');
 });
 
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -446,6 +448,45 @@ test('merge: TheIntroDB/consenso tem prioridade; provedor é reserva', () => {
   assert.deepEqual(skip.mergeSkipSegments([], provider), [provider]);
 });
 
+// ── Posição do botão: dentro do vídeo, fora da barra preta ───────────────
+
+test('layout: pillarbox/letterbox somam a barra; cover/stretch e 16:9 exato não', () => {
+  const { skipButtonInsets } = layout;
+  // Celular ultrawide (2048x945) + vídeo 16:9: barra lateral ~184px.
+  const ultrawide = skipButtonInsets({ containerWidth: 2048, containerHeight: 945, videoWidth: 1920, videoHeight: 1080 });
+  assert.equal(ultrawide.rightPx, Math.round((2048 - 945 * (16 / 9)) / 2) + 32);
+  assert.ok(ultrawide.rightPx > 180, 'botão sai da barra preta lateral');
+  assert.equal(ultrawide.bottomPx, 128);
+  // 4:3 na mesma tela: barra maior, botão mais pra esquerda ainda.
+  const classic = skipButtonInsets({ containerWidth: 2048, containerHeight: 945, videoWidth: 1440, videoHeight: 1080 });
+  assert.ok(classic.rightPx > ultrawide.rightPx);
+  // TV 16:9 + vídeo 16:9: sem barra, margem padrão.
+  assert.deepEqual(
+    skipButtonInsets({ containerWidth: 1920, containerHeight: 1080, videoWidth: 1920, videoHeight: 1080 }),
+    { rightPx: 32, bottomPx: 128 },
+  );
+  // Letterbox: filme 21:9 em tela 16:9 sobe acima da barra inferior.
+  const letter = skipButtonInsets({ containerWidth: 1920, containerHeight: 1080, videoWidth: 2560, videoHeight: 1080 });
+  assert.equal(letter.rightPx, 32);
+  assert.ok(letter.bottomPx > 128, 'acima da barra preta inferior');
+  // Cover/stretch preenchem a tela: sem barra pra compensar.
+  assert.deepEqual(
+    skipButtonInsets({ containerWidth: 2048, containerHeight: 945, videoWidth: 1440, videoHeight: 1080, aspectRatio: 'cover' }),
+    { rightPx: 32, bottomPx: 128 },
+  );
+  // Sem dimensões do vídeo: assume 16:9 (tira da barra em ultrawide).
+  assert.equal(
+    skipButtonInsets({ containerWidth: 2048, containerHeight: 945 }).rightPx,
+    ultrawide.rightPx,
+  );
+  // Container desconhecido/mobile estreito: margens históricas.
+  assert.deepEqual(skipButtonInsets({ containerWidth: 0, containerHeight: 0 }), { rightPx: 16, bottomPx: 112 });
+  assert.deepEqual(
+    skipButtonInsets({ containerWidth: 390, containerHeight: 844, videoWidth: 1920, videoHeight: 1080 }),
+    { rightPx: 16, bottomPx: Math.round((844 - 390 / (16 / 9)) / 2) + 16 },
+  );
+});
+
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────
 
 test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle no menu', () => {
@@ -456,6 +497,16 @@ test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle
   assert.match(skin, /observeIntroSkip\(introSkipTrackerRef\.current/, 'tracker anti-seek na skin');
   assert.match(skin, /activeSkipSegment && !autoSkipIntroEnabled/, 'botão flutuante só no segmento, sem auto');
   assert.match(skin, /skipSegmentLabel\(activeSkipSegment\.kind\)/, 'rótulo Pular abertura/recap');
+  // Visual Netflix + posição dentro do vídeo (fora da barra preta).
+  assert.match(skin, /skipButtonInsets\(\{/, 'insets calculados pela barra preta real');
+  assert.match(skin, /videoWidth: playerStatus\.videoWidth/, 'dimensões do vídeo no cálculo');
+  assert.match(skin, /right: `calc\(\$\{skipInsets\.rightPx\}px \+ env\(safe-area-inset-right/, 'right = barra + safe-area');
+  assert.match(skin, /bottom: `calc\(\$\{skipInsets\.bottomPx\}px \+ env\(safe-area-inset-bottom/, 'bottom = barra + safe-area');
+  assert.match(skin, /rounded-none border-2 border-white bg-black\/50/, 'retângulo Netflix: borda branca, fundo translúcido');
+  assert.match(skin, /uppercase tracking-\[0\.18em\]/, 'caixa alta espaçada');
+  assert.match(skin, /hover:bg-white hover:text-black focus-visible:bg-white focus-visible:text-black/, 'hover/foco inverte');
+  assert.match(skin, /min-h-\[44px\]/, 'alvo de toque >= 44px');
+  assert.doesNotMatch(skin, /bottom-28 sm:bottom-32 right-4 sm:right-8/, 'sem âncora fixa na borda da tela');
   assert.match(skin, /motion-reduce:animate-none/, 'reduced-motion respeitado');
   assert.match(skin, /sendCommand\(\{ type: "SEEK_ABSOLUTE", time: targetEndSec \}\)/, 'seek pro end exato');
   assert.match(skin, /resolveSkipIntroAction\(/, 'manual decide segmento exato vs genérico');
