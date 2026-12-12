@@ -888,6 +888,7 @@ export function DetailsPage({
         episode: targetEp,
         name: item.title,
         debounceMs: 50,
+        priority: 'low',
       });
     }
     return () => {
@@ -954,6 +955,7 @@ export function DetailsPage({
         season: selectedSeason,
         episode: epNum,
         name: item.title,
+        priority: 'low',
       });
     }
   }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem]);

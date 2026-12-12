@@ -9,6 +9,9 @@ export function createByseSourcePool(options: {
 }) {
   const fresh = new Set<string>();
   const pool = createMediaSourcePool({
+    // Cold Byse resolution pays a CPU-heavy PoW: serialize cold candidates
+    // instead of racing them (MixDrop/StreamTape keep parallel measurement).
+    expensiveColdResolution: true,
     timeoutMs: options.timeoutMs ?? 35000,
     ttlMs: options.ttlMs ?? 10 * 60 * 1000,
     resolve: (id, refresh) => {

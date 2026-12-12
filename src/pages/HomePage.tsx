@@ -139,7 +139,7 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
-import { triggerBysePrewarm } from "../services/bysePrewarm";
+import { triggerBysePrewarm, selectHomeBysePrewarmCandidates, shouldSkipHomeBysePrewarm } from "../services/bysePrewarm";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -481,8 +481,97 @@ export function HomePage({
       episode: isSeries ? (Number(first.episodeNumber) || 1) : undefined,
       name: String(first.title || ''),
       debounceMs: 600,
+      priority: 'low',
     });
   }, [continueWatchingList]);
+
+  // Pré-aquece no BYSE o top da Home (hero + primeiros de "10 Mais Assistidos",
+  // máx. 3): especulativo, em idle, 1 por vez e prioridade 'background' — nunca
+  // compete com hover/detalhes (low) nem com próximo episódio/player (high);
+  // se algo mais importante estiver aquecendo, o candidato espera e tenta de
+  // novo poucas vezes. SmartTV fraco / economia de dados ficam de fora, e a
+  // memória de aquecido (2h) evita repetir título já quente.
+  const homePrewarmCandidates = React.useMemo(
+    () => selectHomeBysePrewarmCandidates({
+      heroItems,
+      rowItems: mostWatchedItems,
+      historyItems: continueWatchingList,
+      limit: 3,
+    }),
+    [heroItems, mostWatchedItems, continueWatchingList]
+  );
+  const homePrewarmSignature = homePrewarmCandidates.map((c) => c.key).join('|');
+  useEffect(() => {
+    if (!homePrewarmCandidates.length || isOverlayActive) return;
+    if (typeof navigator !== 'undefined' && shouldSkipHomeBysePrewarm({
+      userAgent: navigator.userAgent,
+      saveData: Boolean((navigator as any).connection?.saveData),
+    })) return;
+
+    let cancelled = false;
+    let idleId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let wakeWait: (() => void) | null = null;
+
+    // Espera ocioso (requestIdleCallback com fallback) sem travar a fila:
+    // o timeout garante andamento mesmo em página sempre ocupada.
+    const waitIdle = (timeoutMs: number) => new Promise<void>((resolve) => {
+      wakeWait = resolve;
+      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
+        idleId = (window as any).requestIdleCallback(() => { idleId = null; resolve(); }, { timeout: timeoutMs });
+      } else {
+        timerId = setTimeout(() => { timerId = null; resolve(); }, Math.min(timeoutMs, 1500));
+      }
+    });
+    const waitDelay = (ms: number) => new Promise<void>((resolve) => {
+      wakeWait = resolve;
+      timerId = setTimeout(() => { timerId = null; resolve(); }, ms);
+    });
+
+    void (async () => {
+      // Idle inicial generoso: hero/LCP e o Continuar Assistindo vêm antes.
+      await waitIdle(5000);
+      let pauses = 0;
+      for (const candidate of homePrewarmCandidates) {
+        while (!cancelled) {
+          if (typeof document !== 'undefined' && document.hidden) {
+            if (++pauses > 3) return;
+            await waitDelay(5000);
+            continue;
+          }
+          const result = await triggerBysePrewarm({
+            id: candidate.id,
+            type: candidate.type,
+            season: candidate.season,
+            episode: candidate.episode,
+            name: candidate.name,
+            debounceMs: 0,
+            priority: 'background',
+          });
+          // 'discarded' = hover/detalhes/player aquecendo algo mais
+          // importante: espera e tenta o mesmo candidato de novo (limitado).
+          if (result !== 'discarded') break;
+          if (++pauses > 3) return;
+          await waitDelay(5000);
+          await waitIdle(3000);
+        }
+        if (cancelled) return;
+        await waitIdle(3000);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof window !== 'undefined' && typeof (window as any).cancelIdleCallback === 'function') {
+        (window as any).cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) clearTimeout(timerId);
+      wakeWait?.();
+    };
+    // homePrewarmCandidates é derivado da assinatura; depender do array
+    // reiniciaria a fila a cada troca de identidade sem mudar os títulos.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [homePrewarmSignature, isOverlayActive]);
 
   // Busca automática do destaque e dos lançamentos recentes via TMDB
   useEffect(() => {

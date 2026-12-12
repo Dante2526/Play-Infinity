@@ -81,6 +81,10 @@ export interface NetflixPlayerSkinProps {
     name?: string;
     badge?: string;
   }>;
+  /** Verificação de conteúdo dos servidores em andamento: seletor mostra
+   * skeleton, sem lista completa nem fallback fixo. Ausente (standalone
+   * sem modal) mantém o comportamento histórico. */
+  serversLoading?: boolean;
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   onBrightnessChange?: (brightness: number) => void;
   isCam?: boolean;
@@ -176,6 +180,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   activeServerKey = "srv_watchplay",
   onServerChange,
   serversList,
+  serversLoading = false,
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
@@ -354,7 +359,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [playerStatus.duration, isEffectiveExternal, iframeRef]);
 
   const displayAudioServers = useMemo(() => {
-    if (serversList && serversList.length > 0) {
+    // Verificando conteúdo: nada de lista (nem fallback fixo) — o modal
+    // de áudio mostra skeleton até a verificação concluir.
+    if (serversLoading) {
+      return [];
+    }
+    // serversList definida (mesmo vazia, filtrada pela verificação) é a
+    // verdade do modal — fallback fixo só no uso standalone, sem a prop.
+    if (serversList) {
       return serversList;
     }
     // srv_streamtape não aparece aqui: é um servidor de fallback interno,
@@ -372,7 +384,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       { key: "srv_lulu", label: "Lulu HD" },
       { key: "srv_vidsrc", label: "Seriesflix HD" },
     ];
-  }, [serversList]);
+  }, [serversList, serversLoading]);
 
   // Rastreamento se a abertura já foi pulada neste episódio
   const [hasSkippedThisEpisode, setHasSkippedThisEpisode] = useState<boolean>(false);
@@ -1918,6 +1930,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         showAudioSubtitleModal={showAudioSubtitleModal}
         setShowAudioSubtitleModal={setShowAudioSubtitleModal}
         displayAudioServers={displayAudioServers}
+        serversLoading={serversLoading}
         activeServerKey={activeServerKey}
         onServerChange={onServerChange}
         selectedServerBtnRef={selectedServerBtnRef}

@@ -1,7 +1,7 @@
 import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 export const __NIXPLAY_TOTAL_EPISODES_VERSION__ = "2.1.0";
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import {
   X, Play, AlertCircle, RefreshCw, ExternalLink,
@@ -18,7 +18,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterVisibleServers, nextAvailableEpisodeNumber, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, nextAvailableEpisodeNumber, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -29,6 +29,7 @@ import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
+import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
 } from "../services/watchedEpisodes";
@@ -182,6 +183,17 @@ export function VideoPlayerModal({
   mixdropRoutingRef.current.ensure(mixdropRoutingIdentity);
   const healthRef = useRef<{ identity: string; servers: ServerHealthMap }>({ identity: '', servers: {} });
   const [serverHealth, setServerHealth] = useState<{ identity: string; servers: ServerHealthMap }>({ identity: '', servers: {} });
+  // Hints de catálogo do startup em state (o startupPlanRef não dispara
+  // render): alimentam o seletor "só servidores com conteúdo". Guardados
+  // com a identity e só usados quando ela é a atual — troca de episódio
+  // não vaza evidência do anterior.
+  const [startupHints, setStartupHints] = useState<{ identity: string; hints: Record<string, CatalogueHint> }>({ identity: '', hints: {} });
+  // Identity cuja verificação de conteúdo (prepareStartup) já concluiu.
+  // Enquanto a identity atual não está verificada, o seletor de servidores
+  // mostra skeleton — nunca a lista completa nem por instantes (pedido do
+  // dono). Conclusão sem evidência também marca: libera a lista histórica,
+  // sem skeleton eterno. Cancelamento/troca de episódio não marca a antiga.
+  const [startupVerifiedIdentity, setStartupVerifiedIdentity] = useState<string>('');
   // Controle de visibilidade do iframe: oculta o iframe nativo (com botões feios/gigantes) até o vídeo começar a rodar
   const [iframeVisible, setIframeVisible] = useState<boolean>(false);
   // Frame atual declarou morte (WATCHPLAY_ERROR interno): safety timers de
@@ -297,6 +309,122 @@ export function VideoPlayerModal({
   const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const cardDimensionsRef = useRef<{ width: number; height: number }>({ width: 380, height: 260 });
   const miniContainerRef = useRef<HTMLDivElement>(null);
+
+  // Animação de abrir/expandir (FLIP, só transform/opacity — ver
+  // utils/playerExpandAnimation). O palco é animado, nunca o iframe.
+  const stageRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const expandAnimationRef = useRef<Animation | null>(null);
+  const entranceAnimationRef = useRef<Animation | null>(null);
+  const [isExpandAnimating, setIsExpandAnimating] = useState<boolean>(false);
+  // Layout assentado anterior (rect sem transform) pra inversão do FLIP.
+  const prevStageLayoutRef = useRef<{ expanded: boolean; fullscreen: boolean; mini: boolean; pip: boolean; rect: FlipRect } | null>(null);
+
+  const cancelExpandAnimation = useCallback(() => {
+    if (expandAnimationRef.current) {
+      expandAnimationRef.current.cancel();
+      expandAnimationRef.current = null;
+    }
+    setIsExpandAnimating(false);
+  }, []);
+
+  // Fullscreen nativo do navegador já anima a transição: FLIP manual por
+  // cima seria dupla animação. Capacitor/SmartTV/sem FS usam widescreen
+  // interno — aí o FLIP é quem suaviza.
+  const willUseNativeFullscreen = useCallback((): boolean => {
+    if (Capacitor.isNativePlatform() || isSmartTvDevice) return false;
+    if (typeof document === "undefined") return false;
+    if ((document as any).fullscreenEnabled === false) return false;
+    const elem = document.documentElement as any;
+    return Boolean(elem.requestFullscreen || elem.webkitRequestFullscreen || elem.mozRequestFullScreen || elem.msRequestFullscreen);
+  }, [isSmartTvDevice]);
+
+  // Expandir/recolher: layout final já aplicado neste layout effect;
+  // inverte com transform a partir do rect anterior e anima até a
+  // identidade. Mini player e PiP nativo têm transições próprias.
+  useLayoutEffect(() => {
+    if (!isOpen || !stageRef.current) return;
+    const stage = stageRef.current;
+    const prev = prevStageLayoutRef.current;
+    const expanding = isExpanded && prev !== null && !prev.expanded;
+    const collapsing = !isExpanded && prev !== null && prev.expanded;
+    const nativeInvolved =
+      (expanding && willUseNativeFullscreen()) ||
+      (collapsing && Boolean(prev?.fullscreen || isFullscreen || document.fullscreenElement));
+    // Alternar de novo no meio: cancela a anterior (sem transform
+    // residual) antes de medir o layout final.
+    if (prev && (expanding || collapsing)) {
+      entranceAnimationRef.current?.cancel();
+      entranceAnimationRef.current = null;
+      expandAnimationRef.current?.cancel();
+      expandAnimationRef.current = null;
+    }
+    // Rect do layout final, ainda sem transform da nova animação.
+    const finalRect = stage.getBoundingClientRect();
+    if (
+      prev && (expanding || collapsing) &&
+      !prev.mini && !isMiniPlayer && !prev.pip && !isNativePiP &&
+      !nativeInvolved
+    ) {
+      const animation = animateFlipFrom(stage, prev.rect);
+      if (animation) {
+        expandAnimationRef.current = animation;
+        setIsExpandAnimating(true);
+        const settle = () => {
+          if (expandAnimationRef.current === animation) {
+            expandAnimationRef.current = null;
+            setIsExpandAnimating(false);
+          }
+        };
+        animation.addEventListener("finish", settle, { once: true });
+        animation.addEventListener("cancel", settle, { once: true });
+      }
+    } else if (prev && (prev.mini !== isMiniPlayer || prev.pip !== isNativePiP)) {
+      cancelExpandAnimation();
+    }
+    prevStageLayoutRef.current = {
+      expanded: isExpanded,
+      fullscreen: isFullscreen,
+      mini: isMiniPlayer,
+      pip: isNativePiP,
+      rect: { left: finalRect.left, top: finalRect.top, width: finalRect.width, height: finalRect.height },
+    };
+  }, [isOpen, isExpanded, isFullscreen, isMiniPlayer, isNativePiP, willUseNativeFullscreen, cancelExpandAnimation]);
+
+  // Abertura: entrada scale/opacity no card (sem slide/layout).
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      entranceAnimationRef.current?.cancel();
+      entranceAnimationRef.current = null;
+      cancelExpandAnimation();
+      prevStageLayoutRef.current = null;
+      return;
+    }
+    if (cardRef.current && !isExpanded && !isMiniPlayer && !isNativePiP) {
+      entranceAnimationRef.current = animatePlayerEntrance(cardRef.current);
+    }
+    // Só na abertura; isExpanded/mini/PiP aqui são os do primeiro render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  // Resize/rotação (ex.: orientation lock do Capacitor concluindo no
+  // meio) invalida os rects do FLIP: cancela e assenta no layout final.
+  useEffect(() => {
+    if (!isOpen) return;
+    const cancel = () => cancelExpandAnimation();
+    window.addEventListener("resize", cancel);
+    window.addEventListener("orientationchange", cancel);
+    return () => {
+      window.removeEventListener("resize", cancel);
+      window.removeEventListener("orientationchange", cancel);
+    };
+  }, [isOpen, cancelExpandAnimation]);
+
+  // Desmontagem: nenhuma animação sobrevive ao componente.
+  useEffect(() => () => {
+    expandAnimationRef.current?.cancel();
+    entranceAnimationRef.current?.cancel();
+  }, []);
 
   const [showStageControls, setShowStageControls] = useState<boolean>(false);
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -884,18 +1012,35 @@ export function VideoPlayerModal({
     const id=String(effectiveMovieId||tmdbId||resolvedId),type=isSeries?'tv':'movie';
     const identity=`${type}:${id}:${type==='tv'?`${targetSeason}:${targetEpisode}`:''}`;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
-    const result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,nixId:nixplaySeriesId?String(nixplaySeriesId):undefined,refresh},controller.signal,health=>{
-      if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return;
-      healthRef.current={identity,servers:health};setServerHealth({identity,servers:health});
-      const plan=startupPlanRef.current;
-      if(plan?.identity===identity){const url=health.srv_byse?.iframeUrl;if(url?.startsWith('/api/byse-proxy-iframe?'))plan.urls.srv_byse=url;}
-    });
+    let result;
+    try {
+      result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,nixId:nixplaySeriesId?String(nixplaySeriesId):undefined,refresh},controller.signal,health=>{
+        if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return;
+        healthRef.current={identity,servers:health};setServerHealth({identity,servers:health});
+        const plan=startupPlanRef.current;
+        if(plan?.identity===identity){const url=health.srv_byse?.iframeUrl;if(url?.startsWith('/api/byse-proxy-iframe?'))plan.urls.srv_byse=url;}
+      });
+    } catch (err) {
+      // Erro de candidates/probe (não cancelamento): verificação concluiu
+      // sem evidência — libera a lista histórica, sem skeleton eterno.
+      // Cancelamento/troca de episódio não marca a identity antiga.
+      if(epoch===serverSelectionEpochRef.current&&!controller.signal.aborted)setStartupVerifiedIdentity(identity);
+      throw err;
+    }
     if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return null;
+    // Publica os hints pro seletor (merge: a expansão tardia sonda só as
+    // chaves restantes e não pode apagar a evidência da primeira passada).
+    setStartupHints(prev=>prev.identity===identity?{identity,hints:{...prev.hints,...result.hints}}:{identity,hints:result.hints});
     if(!result.selected){
       const remaining=(keys||serversRef.current.map(s=>s.key)).filter(key=>!result.candidates.includes(key));
+      // Expansão tardia: ainda verificando — skeleton continua até a
+      // passada refresh concluir (ela marca a identity no fim). Se já
+      // estava verificada, o refresh não volta pro skeleton.
       if(!refresh&&remaining.length){startupExpandedRef.current=true;return prepareStartup(targetSeason,targetEpisode,epoch,undefined,remaining,true);}
+      setStartupVerifiedIdentity(identity);
       setActiveIframeUrl(null);setIsLoading(false);setError('Nenhuma fonte respondeu disponível para este conteúdo. Tente novamente.');return null;
     }
+    setStartupVerifiedIdentity(identity);
     startupPlanRef.current={identity,candidates:result.candidates,urls:result.urls,hints:result.hints};
     // Se BYSE está listado mas frio (warm=false) e abrimos outro servidor rápido sem esperar 10.5s,
     // aquece o BYSE silenciosamente em background para troca instantânea ou reabertura.
@@ -906,6 +1051,7 @@ export function VideoPlayerModal({
         season: type === 'tv' ? targetSeason : undefined,
         episode: type === 'tv' ? targetEpisode : undefined,
         name: cleanName,
+        priority: 'high',
       });
     }
     return result.selected;
@@ -933,6 +1079,7 @@ export function VideoPlayerModal({
         season,
         episode: nextEp,
         name: cleanName,
+        priority: 'high',
       });
     }, 8000);
     return () => clearTimeout(timer);
@@ -1266,6 +1413,9 @@ export function VideoPlayerModal({
         );
         if (isOfflineUrl && defaultUrl) {
           console.log("[VideoPlayerModal] URL offline detectada (blob/capacitor). Renderizando <video> direto.");
+          // Sem prepareStartup no offline: marca verificado pra o seletor
+          // não ficar em skeleton eterno (lista histórica liberada).
+          setStartupVerifiedIdentity(`${isSeries ? 'tv' : 'movie'}:${String(effectiveMovieId || tmdbId || resolvedId)}:${isSeries ? `${targetSeason}:${targetEpisode}` : ''}`);
           setSelectedServerKey("srv_mixdrop");
           setUrlInput(defaultUrl);
           handleExtract(defaultUrl);
@@ -2003,6 +2153,9 @@ export function VideoPlayerModal({
   };
 
   const handleCloseModal = () => {
+    cancelExpandAnimation();
+    entranceAnimationRef.current?.cancel();
+    entranceAnimationRef.current = null;
     const hasFS = !!(
       document.fullscreenElement ||
       (document as any).webkitFullscreenElement ||
@@ -2243,9 +2396,9 @@ export function VideoPlayerModal({
           : isMiniPlayer
             ? `fixed z-50 pointer-events-auto select-none ${!miniPosition ? "bottom-4 right-4" : ""
             } ${isDragging ? "transition-none" : "transition-[left,top] duration-150"} animate-in slide-in-from-bottom-5`
-            : `fixed inset-0 z-50 flex items-center justify-center animate-in fade-in duration-200 ${isExpanded
+            : `fixed inset-0 z-50 flex items-center justify-center ${isExpanded
               ? "p-0 m-0 bg-black w-full h-full overflow-hidden"
-              : `p-2 sm:p-4 md:p-6 bg-black/95 ${!isSmartTV ? "backdrop-blur-xl" : ""}`
+              : `p-2 sm:p-4 md:p-6 bg-black/95 ${!isSmartTV && !isExpandAnimating ? "backdrop-blur-xl" : ""}`
             }`
       }
     >
@@ -2260,7 +2413,8 @@ export function VideoPlayerModal({
       )}
 
       <div
-        className={`relative bg-[#111111] overflow-hidden flex flex-col transition-all duration-300 ${isNativePiP
+        ref={cardRef}
+        className={`relative bg-[#111111] overflow-hidden flex flex-col ${isNativePiP
             ? "w-full h-full max-w-none max-h-none border-0 rounded-none bg-black p-0 m-0"
             : isMiniPlayer
               ? "w-[300px] xs:w-[340px] sm:w-[380px] rounded-2xl border border-neutral-700 shadow-2xl shadow-black/90"
@@ -2314,6 +2468,7 @@ export function VideoPlayerModal({
 
         {/* Player Video Stage: Mantém tela cheia contínua sem interrupções entre episódios */}
         <div
+          ref={stageRef}
           id="player-stage-container"
           onMouseMove={handleStageMouseMove}
           onMouseLeave={handleStageMouseLeave}
@@ -2519,7 +2674,8 @@ export function VideoPlayerModal({
                 availableSeasons={availableSeasons}
                 activeServerKey={selectedServerKey}
                 onServerChange={handleServerSwitch}
-                serversList={filterVisibleServers(servers, selectedServerKey).map(server => ({ ...server, label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
+                serversLoading={startupVerifiedIdentity !== healthIdentity}
+                serversList={startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
                 onSeasonChange={handleSeasonChange}
                 episodesList={filteredSeasonEpisodes.length > 0 ? filteredSeasonEpisodes : seasonData?.episodes}
                 catalogVerifiedEpisodes={seasonData?.catalogVerifiedEpisodes}

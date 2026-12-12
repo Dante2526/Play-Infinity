@@ -12,7 +12,7 @@ const check = createPlaybackHealthCache();
 const router = Router();
 
 let activeDiscovery=0;
-const discovery=new Map<string,{expires:number,promise:Promise<any>}>();
+const discovery=new Map<string,{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}>();
 router.get('/api/playback-candidates',async(req,res)=>{
   const id=Number(req.query.id),type=String(req.query.type),s=Number(req.query.s),e=Number(req.query.e);
   if(!Number.isInteger(id)||id<1||!['movie','tv'].includes(type)||(type==='tv'&&(!Number.isInteger(s)||s<1||s>999||!Number.isInteger(e)||e<1||e>9999)))return res.status(400).json({error:'Invalid content'});
@@ -22,18 +22,40 @@ router.get('/api/playback-candidates',async(req,res)=>{
   const preferredByse=req.query.preferred==='srv_byse'&&!hints.srv_byse?.listed;
   const hasCatalogueHoster=['srv_byse','srv_mixdrop','srv_streamtape'].some(k=>hints[k]?.listed);
   if(name&&(forceRefresh||!hasCatalogueHoster||preferredByse)){
-    const cached=discovery.get(key);let task=!forceRefresh&&cached&&cached.expires>Date.now()?cached.promise:undefined;
-    if(!task&&discovery.size<500&&activeDiscovery<4){
+    // Discovery (live catalogue scrape) populates the presence cache read by
+    // getPlaybackCataloguePresence, so it never has to block this response
+    // when a hoster is already listed: answer with current hints now and let
+    // discovery finish in background for the next opening. Only when NO
+    // catalogue hoster is listed yet do we wait — bounded to 4s, inside the
+    // client's 5s hints budget — so a title that exists is not hidden from
+    // this opening; discovery keeps running past the wait either way and the
+    // next call reads it from cache. Inflight discoveries are deduplicated
+    // per title (including forceRefresh, which only bypasses a settled
+    // cached result), so repeated openings never burst parallel scrapes.
+    for(const [k,v] of discovery)if(!v.inflight&&v.expires<Date.now())discovery.delete(k);
+    let entry=discovery.get(key);
+    if(entry&&!entry.inflight&&forceRefresh)entry=undefined;
+    if(!entry&&discovery.size<500&&activeDiscovery<4){
       activeDiscovery++;
-      task=getByseSources(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name,forceRefresh).catch(()=>[]).finally(()=>{activeDiscovery--});
-      discovery.set(key,{expires:Date.now()+30000,promise:task});
+      const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
+      created.promise=getByseSources(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name,forceRefresh)
+        .catch(()=>[]).then(sources=>{created.sources=sources;return sources;})
+        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+30000;});
+      discovery.set(key,created);entry=created;
     }
-    let timer:ReturnType<typeof setTimeout>|undefined;
-    try{const sources=await Promise.race([task||Promise.resolve([]),new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),7000)})]);
-      hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined);
-      if(sources.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,fileIds:sources.map((v:any)=>v.fileId)};
-    }finally{clearTimeout(timer);}
-    for(const [k,v] of discovery)if(v.expires<Date.now())discovery.delete(k);
+    const mergeSources=(sources:any[])=>{
+      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,fileIds:sources.map((v:any)=>v.fileId)};
+    };
+    if(!hasCatalogueHoster&&entry){
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{const sources=await Promise.race([entry.promise,new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),4000)})]);
+        hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined);
+        mergeSources(sources);
+      }finally{clearTimeout(timer);}
+    }else if(entry?.sources){
+      // Settled discovery from a previous opening: merge without waiting.
+      mergeSources(entry.sources);
+    }
   }
   res.setHeader('Cache-Control','no-store');
   res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>[key,{listed:value.listed,audioPriority:value.audioPriority,warm:key!=='srv_byse'||value.fileIds.some(hasWarmByseStream)}]))});

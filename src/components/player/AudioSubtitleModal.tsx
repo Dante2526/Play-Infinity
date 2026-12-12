@@ -18,6 +18,7 @@ interface AudioSubtitleModalProps {
   showAudioSubtitleModal: boolean;
   setShowAudioSubtitleModal: React.Dispatch<React.SetStateAction<boolean>>;
   displayAudioServers: NonNullable<NetflixPlayerSkinProps['serversList']>;
+  serversLoading?: boolean;
   activeServerKey: string;
   onServerChange: NetflixPlayerSkinProps['onServerChange'];
   selectedServerBtnRef: React.RefObject<HTMLButtonElement | null>;
@@ -41,6 +42,7 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
   showAudioSubtitleModal,
   setShowAudioSubtitleModal,
   displayAudioServers,
+  serversLoading = false,
   activeServerKey,
   onServerChange,
   selectedServerBtnRef,
@@ -104,7 +106,21 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
               Áudio / Servidor
             </h4>
             <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-              {displayAudioServers.map((srv) => {
+              {serversLoading ? (
+                <>
+                  {[0, 1, 2, 3].map((i) => (
+                    <div
+                      key={i}
+                      aria-hidden="true"
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 animate-pulse flex flex-col justify-center gap-1.5"
+                    >
+                      <div className="h-3 w-2/3 bg-white/10 rounded-md" />
+                      <div className="h-2 w-1/2 bg-white/10 rounded-md" />
+                    </div>
+                  ))}
+                  <p className="text-[11px] text-neutral-400 px-0.5 pt-0.5">Verificando servidores…</p>
+                </>
+              ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
                 return (
                   <button

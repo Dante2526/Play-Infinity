@@ -269,6 +269,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
       episode: isSeries ? (Number(item?.episodeNumber) || 1) : undefined,
       name: String(item?.title || ""),
       debounceMs: 450,
+      priority: "low",
     });
   };
   return (

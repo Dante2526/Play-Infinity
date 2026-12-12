@@ -324,7 +324,7 @@ function createClientFingerprint() {
 
 
 
-async function byseJsonFetch(url: string, opts: { method?: string; body?: string; headers?: Record<string, string> } = {}) {
+async function byseJsonFetch(url: string, opts: { method?: string; body?: string; headers?: Record<string, string>; timeoutMs?: number } = {}) {
 
   const res = await fetch(url, {
 
@@ -348,7 +348,7 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
     },
 
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(Math.max(1, Math.min(15000, opts.timeoutMs ?? 15000))),
 
   });
 
@@ -367,15 +367,15 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
 
 const attestPending = new Map<string, ReturnType<typeof createByseAttest>>();
-async function getByseAttest(N1: string, embedUrl: string) {
+async function getByseAttest(N1: string, embedUrl: string, timeoutMs?: number) {
   let pending = attestPending.get(N1);
   if (!pending) {
-    pending = createByseAttest(N1, embedUrl).finally(() => { attestPending.delete(N1); });
+    pending = createByseAttest(N1, embedUrl, timeoutMs).finally(() => { attestPending.delete(N1); });
     attestPending.set(N1, pending);
   }
   return await pending;
 }
-async function createByseAttest(N1: string, embedUrl: string) {
+async function createByseAttest(N1: string, embedUrl: string, timeoutMs?: number) {
   const sess = getByseSession();
   if (sess.attest && sess.attest.origin === N1 && sess.attest.expiresAt > Date.now()) {
 
@@ -385,7 +385,7 @@ async function createByseAttest(N1: string, embedUrl: string) {
 
   const base = { Origin: N1, Referer: embedUrl, Cookie: `byse_viewer_id=${sess.viewerId}` };
 
-  const ch = await byseJsonFetch(`${N1}/api/videos/access/challenge`, { method: "POST", body: "{}", headers: base });
+  const ch = await byseJsonFetch(`${N1}/api/videos/access/challenge`, { method: "POST", body: "{}", headers: base, timeoutMs });
 
   if (!ch.json || typeof ch.json !== "object" || !("nonce" in ch.json) || !("challenge_id" in ch.json)) {
 
@@ -421,8 +421,7 @@ async function createByseAttest(N1: string, embedUrl: string) {
 
     }),
 
-    headers: base,
-
+    headers: base, timeoutMs,
   });
 
   if (!att.json || typeof att.json !== "object" || !("token" in att.json) || !("device_id" in att.json)) {
@@ -564,17 +563,29 @@ export function byseFailureStatus(err: unknown): number | null {
 }
 
 const BYSE_CACHE_TTL = Math.floor(2.5 * 60 * 60 * 1000); // 2h30min (tokens CDN duram ~3h)
-const BYSE_RENEW_BEFORE_MS = 5 * 60 * 1000; // renovar 5min antes de expirar
+export const BYSE_RENEW_BEFORE_MS = 15 * 60 * 1000; // renovar 15min antes de expirar
+
+/**
+ * Cluster PM2: só a instância primária roda trabalho de background BYSE
+ * (renovação/prewarm), mesmo padrão do adminSentinel. Fora do PM2
+ * (NODE_APP_INSTANCE ausente) o processo único é a primária. A secundária
+ * recebe os tokens pelo cache compartilhado em disco.
+ */
+export function isBysePrimaryInstance(env: Record<string, string | undefined> = process.env): boolean {
+  const instance = env.NODE_APP_INSTANCE;
+  return instance === undefined || instance === "0";
+}
 
 const BYSE_SHARED_CACHE_FILE = path.join(process.cwd(), "data", "byse-resolve-cache.json");
 
-let sharedCacheMtimeMs = 0;
+let sharedCacheMtimeMs = 0;
+let sharedCacheSize = -1;
 
 
 
 const isTestEnv = (process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"))) && !process.env.TEST_SHARED_CACHE;
 
-function syncFromSharedByseCache(): void {
+function syncFromSharedByseCache(force = false): void {
   if (isTestEnv) return;
   try {
 
@@ -582,9 +593,10 @@ function syncFromSharedByseCache(): void {
 
     const stat = fs.statSync(BYSE_SHARED_CACHE_FILE);
 
-    if (stat.mtimeMs <= sharedCacheMtimeMs) return;
+    if (!force && stat.mtimeMs <= sharedCacheMtimeMs && stat.size === sharedCacheSize) return;
 
-    sharedCacheMtimeMs = stat.mtimeMs;
+    sharedCacheMtimeMs = stat.mtimeMs;
+    sharedCacheSize = stat.size;
 
     const raw = JSON.parse(fs.readFileSync(BYSE_SHARED_CACHE_FILE, "utf8"));
 
@@ -620,6 +632,15 @@ function syncFromSharedByseCache(): void {
 
 
 
+/**
+ * Sync forçado do cache compartilhado (boot e antes de renovar/prewarm):
+ * relê o arquivo mesmo se o mtime não avançou (escritas no mesmo ms entre
+ * processos do cluster), para não duplicar PoW de token já renovado.
+ */
+export function syncByseSharedCache(): void {
+  syncFromSharedByseCache(true);
+}
+
 function persistSharedByseCache(): void {
   if (isTestEnv) return;
   try {
@@ -642,7 +663,9 @@ function persistSharedByseCache(): void {
 
     fs.renameSync(tmpFile, BYSE_SHARED_CACHE_FILE);
 
-    sharedCacheMtimeMs = fs.statSync(BYSE_SHARED_CACHE_FILE).mtimeMs;
+    const persistedStat = fs.statSync(BYSE_SHARED_CACHE_FILE);
+    sharedCacheMtimeMs = persistedStat.mtimeMs;
+    sharedCacheSize = persistedStat.size;
 
   } catch {
 
@@ -653,30 +676,42 @@ function persistSharedByseCache(): void {
 }
 
 /**
- * Renova tokens BYSE em background para entradas que expiram em < BYSE_RENEW_BEFORE_MS.
- * Não bloqueia — dispara resoluções assíncronas e ignora erros.
+ * Renova tokens BYSE em background para entradas que expiram em
+ * < BYSE_RENEW_BEFORE_MS (15min). Não bloqueia — dispara resoluções
+ * assíncronas e ignora erros; falha mantém o token ainda válido em cache.
+ * Cluster: só a instância primária renova, e o sync forçado antes da
+ * varredura faz ela enxergar (e não duplicar) o que a secundária resolveu.
+ * Retorna quantas renovações foram disparadas.
  */
-export function renewExpiringByseTokens(): void {
-  if (isTestEnv) return;
+export function renewExpiringByseTokens(): number {
+  if (isTestEnv) return 0;
+  if (!isBysePrimaryInstance()) return 0;
+  syncFromSharedByseCache(true);
   const now = Date.now();
   const threshold = now + BYSE_RENEW_BEFORE_MS;
+  let started = 0;
   for (const [fileId, cached] of byseResolveCache.entries()) {
+    // Recheca o expiresAt já sincronizado: token renovado pelo outro
+    // processo sai da janela e não gera PoW duplicado.
     if (cached.expiresAt <= threshold && cached.expiresAt > now && !byseResolveInflight.has(fileId)) {
       // Dispara renovacao assincrona sem aguardar, registrada no inflight:
       // um refresh explicito durante ela encadeia resolucao nova em vez de
       // receber o job de background, e nao nascem dois PoW pro mesmo arquivo.
-      // Falha mantem o token ainda valido em cache.
+      started++;
       void startByseResolution(fileId, false, true).catch(() => { /* ignora falha silenciosa */ });
     }
   }
+  return started;
 }
 
 /**
  * Pré-aquece múltiplos fileIds BYSE em paralelo (limitado a 3 concorrentes).
- * Usado para próximos episódios e "Continue Assistindo".
+ * Pula quem já tem cache válido por mais de 30min (incluindo o que o outro
+ * processo do cluster aqueceu — sync forçado antes da varredura).
  */
 export async function prewarmByseStreams(fileIds: string[]): Promise<void> {
   if (isTestEnv || !fileIds.length) return;
+  syncFromSharedByseCache(true);
   const unique = [...new Set(fileIds.filter(Boolean))];
   const queue = [...unique];
   const running = new Set<Promise<void>>();
@@ -704,183 +739,244 @@ export async function prewarmByseStreams(fileIds: string[]): Promise<void> {
     if (running.size) await Promise.race(running);
   }
 }
-
-
-
-async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> {
-
-  const det = await byseJsonFetch(
-
-    `https://bysebuho.com/api/videos/${encodeURIComponent(fileId)}/embed/details`,
-
-    { headers: { Referer: `https://bysebuho.com/e/${encodeURIComponent(fileId)}` } }
-
-  );
-
-  if (!det.json || typeof det.json !== "object" || !("embed_frame_url" in det.json)) {
-
-    throw new Error(`embed/details falhou (${det.status}): [upstream]`);
-
-  }
-
-  const embedFrameUrl = String((det.json as any).embed_frame_url);
-
-  if (!embedFrameUrl || !/^https:\/\//.test(embedFrameUrl)) {
-
-    throw new Error("embed_frame_url inválido");
-
-  }
-
-  const embedUrl = new URL(embedFrameUrl);
-
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RETRY ÚNICO TRANSITÓRIO DA CADEIA FRIA
+// Uma única segunda tentativa por resolução, só em falha transitória
+// (429/5xx/timeout de rede — nunca 401/403/404), com backoff curto e
+// orçamento total abaixo do deadline de 45s da rota (byseRoutes): cada
+// chamada tem timeout min(15s, restante) e o PoW mantém teto de 10s
+// reservando tempo pras etapas pós-PoW. Retry pós-PoW (verify/playback/
+// validação HLS) reusa pow_token+solução e clearance já obtidos — PoW
+// nunca é refeito; se o PoW estourou o teto, não há retry dele.
+// ─────────────────────────────────────────────────────────────────────────────
+export const BYSE_RESOLVE_BUDGET_MS = 35000;
+const BYSE_STAGE_TIMEOUT_MS = 15000;
+const BYSE_POW_TIMEOUT_MS = 10000;
+
+export interface ByseRetryContext {
+  deadlineAt: number;
+  retryUsed: boolean;
+}
+
+/** Backoff curto antes do retry único (300–500ms). */
+export function byseRetryBackoffMs(): number {
+  return 300 + Math.floor(Math.random() * 200);
+}
+
+/** Falha transitória que merece o retry único: 429/5xx ou rede/timeout. */
+export function isByseTransientFailure(err: unknown): boolean {
+  const status = byseFailureStatus(err);
+  if (status !== null) return status === 429 || (status >= 500 && status <= 599);
+  const e = err as { name?: unknown; code?: unknown; cause?: { code?: unknown }; message?: unknown } | null;
+  const name = String(e?.name || "");
+  if (name === "TimeoutError" || name === "AbortError") return true;
+  const code = String(e?.cause?.code || e?.code || "");
+  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_)/.test(code)) return true;
+  // undici: TypeError "fetch failed" (cause nem sempre exposto)
+  return err instanceof TypeError && /fetch failed|network/i.test(String(e?.message || ""));
+}
+
+function byseStageTimeoutMs(ctx: ByseRetryContext, cap = BYSE_STAGE_TIMEOUT_MS): number {
+  return Math.max(1, Math.min(cap, ctx.deadlineAt - Date.now()));
+}
+
+/**
+ * Executa uma etapa da cadeia fria com o retry único compartilhado da
+ * resolução: a primeira falha transitória (com orçamento sobrando) ganha
+ * uma segunda tentativa após backoff curto; qualquer outra falha sobe.
+ */
+export async function runByseStageWithSingleTransientRetry<T>(
+  ctx: ByseRetryContext,
+  stage: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await stage();
+  } catch (err) {
+    if (ctx.retryUsed || !isByseTransientFailure(err)) throw err;
+    const delay = byseRetryBackoffMs();
+    // Sem tempo pra tentativa + etapas seguintes mínimas, não retenta:
+    // estourar o deadline da rota é pior que falhar rápido pro fallback.
+    if (Date.now() + delay + 1500 >= ctx.deadlineAt) throw err;
+    ctx.retryUsed = true;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return stage();
+  }
+}
+
+async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> {
+  const ctx: ByseRetryContext = { deadlineAt: Date.now() + BYSE_RESOLVE_BUDGET_MS, retryUsed: false };
+
+  const det = await runByseStageWithSingleTransientRetry(ctx, async () => {
+    const r = await byseJsonFetch(
+      `https://bysebuho.com/api/videos/${encodeURIComponent(fileId)}/embed/details`,
+      { headers: { Referer: `https://bysebuho.com/e/${encodeURIComponent(fileId)}` }, timeoutMs: byseStageTimeoutMs(ctx) },
+    );
+    if (!r.json || typeof r.json !== "object" || !("embed_frame_url" in r.json)) {
+      throw new Error(`embed/details falhou (${r.status}): [upstream]`);
+    }
+    return r;
+  });
+
+  const embedFrameUrl = String((det.json as any).embed_frame_url);
+  if (!embedFrameUrl || !/^https:\/\//.test(embedFrameUrl)) {
+    throw new Error("embed_frame_url inválido");
+  }
+
+  const embedUrl = new URL(embedFrameUrl);
   if (!isAllowedByseEmbedUrl(embedUrl)) {
     if (!isTestEnv) console.warn("[byse] Origem embed_frame_url rejeitada:", embedUrl.hostname);
     throw new Error('Origem BYSE inválida');
   }
-  rememberByseEmbedHost(embedUrl.hostname);
-
-  const N1 = embedUrl.origin;
-
-
-
-  const { token, deviceId, confidence } = await getByseAttest(N1, embedUrl.href).catch(err => {
-    recordByseHostFailure(N1);
-    throw err;
-  });
-
-  const sess = getByseSession();
-
-  const fingerprint = { token, viewer_id: sess.viewerId, device_id: deviceId, confidence };
-
-  const cookie = `byse_viewer_id=${sess.viewerId}; byse_device_id=${deviceId}`;
-
-
-
-  const cap = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha`, {
-
-    method: "POST",
-
-    body: JSON.stringify({ fingerprint }),
-
-    headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
-
-  });
-
-  if (!cap.json || typeof cap.json !== "object" || !("pow_nonce" in cap.json) || typeof (cap.json as any).pow_difficulty !== "number") {
-    recordByseHostFailure(N1);
-    throw new Error(`captcha falhou (${cap.status}): [upstream]`);
-  }
-
-  const cj = cap.json as { pow_nonce: string; pow_difficulty: number; pow_token: string };
-
-  const solution = await solveBysePowAsync(cj.pow_nonce, cj.pow_difficulty);
+  rememberByseEmbedHost(embedUrl.hostname);
+  const N1 = embedUrl.origin;
 
-  if (solution === null) {
-    recordByseHostFailure(N1);
-    throw new Error("PoW não convergiu em 10s");
-  }
-
-
-
-  const ver = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha/verify`, {
-
-    method: "POST",
-
-    body: JSON.stringify({ pow_token: cj.pow_token, solution, fingerprint }),
-
-    headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
-
-  });
-
-  if (!ver.json || typeof ver.json !== "object" || (ver.json as any).status !== "ok" || !(ver.json as any).token) {
-    recordByseHostFailure(N1);
-    throw new Error(`captcha/verify falhou (${ver.status}): [upstream]`);
-  }
-
-  const vj = ver.json as { token: string };
-
-
-
-  const pb = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/playback`, {
-
-    method: "POST",
-
-    body: JSON.stringify({ fingerprint }),
-
-    headers: {
-
-      Origin: N1,
-
-      Referer: embedUrl.href,
-
-      Cookie: cookie,
-
-      "X-Captcha-Token": vj.token,
-
-      "X-Embed-Parent": `https://bysebuho.com/e/${encodeURIComponent(fileId)}`,
-
-    },
-
-  });
-
-  if (!pb.json || typeof pb.json !== "object" || !((pb.json as any).playback)) {
-    recordByseHostFailure(N1);
-    throw new Error(`playback falhou (${pb.status}): [upstream]`);
-  }
-
-  const info = decryptBysePlayback((pb.json as any).playback);
-
-  const sources = Array.isArray(info?.sources) ? info.sources : [];
-  const quality = (source: any) => Number(String(source.h || source.height || source.quality || source.label || '').match(/\d+/)?.[0] || 0);
-  sources.sort((a: any, b: any) => quality(b) - quality(a));
-  let m3u8 = '';
-  const rejectedHosts: string[] = [];
-  for (const source of sources) {
-    let candidate = String(source?.url || '');
-    if (!allowedByseMediaUrl(candidate)) {
-      try { rejectedHosts.push(new URL(candidate).hostname); } catch {}
-      continue;
+  try {
+    const { token, deviceId, confidence } = await runByseStageWithSingleTransientRetry(ctx, () =>
+      getByseAttest(N1, embedUrl.href, byseStageTimeoutMs(ctx)),
+    );
+
+    const sess = getByseSession();
+    const fingerprint = { token, viewer_id: sess.viewerId, device_id: deviceId, confidence };
+    const cookie = `byse_viewer_id=${sess.viewerId}; byse_device_id=${deviceId}`;
+
+    const cap = await runByseStageWithSingleTransientRetry(ctx, async () => {
+      const r = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha`, {
+        method: "POST",
+        body: JSON.stringify({ fingerprint }),
+        headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
+        timeoutMs: byseStageTimeoutMs(ctx),
+      });
+      if (!r.json || typeof r.json !== "object" || !("pow_nonce" in r.json) || typeof (r.json as any).pow_difficulty !== "number") {
+        throw new Error(`captcha falhou (${r.status}): [upstream]`);
+      }
+      return r;
+    });
+
+    const cj = cap.json as { pow_nonce: string; pow_difficulty: number; pow_token: string };
+
+    // PoW: teto de 10s, sem retry — se não convergiu, refeito só queimaria
+    // CPU e o orçamento. Reserva ~3s pras etapas pós-PoW.
+    const powBudgetMs = Math.min(BYSE_POW_TIMEOUT_MS, ctx.deadlineAt - Date.now() - 3000);
+    const solution = powBudgetMs >= 1000 ? await solveBysePowAsync(cj.pow_nonce, cj.pow_difficulty, powBudgetMs) : null;
+    if (solution === null) {
+      throw new Error("PoW não convergiu em 10s");
     }
-    try {
-      const signal = AbortSignal.timeout(5000);
-      for (let hop = 0; hop < 4; hop++) {
-        if (!allowedByseMediaUrl(candidate)) throw new Error('host');
-        const response = await fetch(candidate, { signal, redirect: 'manual', headers: { 'User-Agent': BYSE_USER_AGENT } });
-        if ([301,302,303,307,308].includes(response.status)) {
-          const location = response.headers.get('location');
-          await response.body?.cancel();
-          if (!location) break;
-          candidate = new URL(location, candidate).href;
+
+    // Verify/playback reusam solução e clearance: retry transitório aqui
+    // não refaz PoW nem attest.
+    const ver = await runByseStageWithSingleTransientRetry(ctx, async () => {
+      const r = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha/verify`, {
+        method: "POST",
+        body: JSON.stringify({ pow_token: cj.pow_token, solution, fingerprint }),
+        headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
+        timeoutMs: byseStageTimeoutMs(ctx),
+      });
+      if (!r.json || typeof r.json !== "object" || (r.json as any).status !== "ok" || !(r.json as any).token) {
+        throw new Error(`captcha/verify falhou (${r.status}): [upstream]`);
+      }
+      return r;
+    });
+
+    const vj = ver.json as { token: string };
+
+    const pb = await runByseStageWithSingleTransientRetry(ctx, async () => {
+      const r = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/playback`, {
+        method: "POST",
+        body: JSON.stringify({ fingerprint }),
+        headers: {
+          Origin: N1,
+          Referer: embedUrl.href,
+          Cookie: cookie,
+          "X-Captcha-Token": vj.token,
+          "X-Embed-Parent": `https://bysebuho.com/e/${encodeURIComponent(fileId)}`,
+        },
+        timeoutMs: byseStageTimeoutMs(ctx),
+      });
+      if (!r.json || typeof r.json !== "object" || !((r.json as any).playback)) {
+        throw new Error(`playback falhou (${r.status}): [upstream]`);
+      }
+      return r;
+    });
+
+    const info = decryptBysePlayback((pb.json as any).playback);
+    const sources = Array.isArray(info?.sources) ? info.sources : [];
+    const quality = (source: any) => Number(String(source.h || source.height || source.quality || source.label || '').match(/\d+/)?.[0] || 0);
+    sources.sort((a: any, b: any) => quality(b) - quality(a));
+
+    const rejectedHosts: string[] = [];
+    const validateSources = async (): Promise<{ m3u8: string; transient: boolean }> => {
+      let transient = false;
+      for (const source of sources) {
+        let candidate = String(source?.url || '');
+        if (!allowedByseMediaUrl(candidate)) {
+          try { rejectedHosts.push(new URL(candidate).hostname); } catch {}
           continue;
         }
-        if (!response.ok) { await response.body?.cancel(); break; }
-        const reader = response.body?.getReader();
-        if (!reader) break;
-        let text = '', size = 0;
-        const decoder = new TextDecoder();
         try {
-          while (size < 65536) {
-            const part = await reader.read(); if (part.done) break;
-            const chunk = part.value.subarray(0,65536-size); size += chunk.length;
-            text += decoder.decode(chunk,{stream:true});
-            if (text.includes('#EXTM3U')) break;
+          const signal = AbortSignal.timeout(byseStageTimeoutMs(ctx, 5000));
+          for (let hop = 0; hop < 4; hop++) {
+            if (!allowedByseMediaUrl(candidate)) throw new Error('host');
+            const response = await fetch(candidate, { signal, redirect: 'manual', headers: { 'User-Agent': BYSE_USER_AGENT } });
+            if ([301,302,303,307,308].includes(response.status)) {
+              const location = response.headers.get('location');
+              await response.body?.cancel();
+              if (!location) break;
+              candidate = new URL(location, candidate).href;
+              continue;
+            }
+            if (!response.ok) {
+              if (response.status === 429 || response.status >= 500) transient = true;
+              await response.body?.cancel();
+              break;
+            }
+            const reader = response.body?.getReader();
+            if (!reader) break;
+            let text = '', size = 0;
+            const decoder = new TextDecoder();
+            try {
+              while (size < 65536) {
+                const part = await reader.read(); if (part.done) break;
+                const chunk = part.value.subarray(0,65536-size); size += chunk.length;
+                text += decoder.decode(chunk,{stream:true});
+                if (text.includes('#EXTM3U')) break;
+              }
+            } finally { await reader.cancel().catch(()=>{}); }
+            if (text.trimStart().startsWith('#EXTM3U')) return { m3u8: candidate, transient };
+            break;
           }
-        } finally { await reader.cancel().catch(()=>{}); }
-        if (text.trimStart().startsWith('#EXTM3U')) m3u8 = candidate;
-        break;
+        } catch (err) {
+          if (isByseTransientFailure(err)) transient = true;
+        }
       }
-    } catch {}
-    if (m3u8) break;
-  }
-  if (!m3u8) {
-    if (!isTestEnv && rejectedHosts.length) console.warn("[byse] Fontes HLS rejeitadas pela allowlist:", [...new Set(rejectedHosts)].join(", "));
-    recordByseHostFailure(N1);
-    throw new Error('Nenhuma fonte HLS BYSE disponível');
-  }
+      return { m3u8: '', transient };
+    };
 
-  recordByseHostSuccess(N1);
-  return { fileId, m3u8: String(m3u8), resolvedAt: Date.now(), expiresAt: Date.now() + BYSE_CACHE_TTL };
-
+    let validation = await validateSources();
+    if (!validation.m3u8 && validation.transient && !ctx.retryUsed) {
+      const delay = byseRetryBackoffMs();
+      if (Date.now() + delay + 1000 < ctx.deadlineAt) {
+        ctx.retryUsed = true;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        validation = await validateSources();
+      }
+    }
+    const m3u8 = validation.m3u8;
+    if (!m3u8) {
+      if (!isTestEnv && rejectedHosts.length) console.warn("[byse] Fontes HLS rejeitadas pela allowlist:", [...new Set(rejectedHosts)].join(", "));
+      throw new Error('Nenhuma fonte HLS BYSE disponível');
+    }
+
+    recordByseHostSuccess(N1);
+    return { fileId, m3u8: String(m3u8), resolvedAt: Date.now(), expiresAt: Date.now() + BYSE_CACHE_TTL };
+  } catch (err) {
+    // Só a falha final conta pro circuit breaker do host: um 429/5xx que o
+    // retry recuperou não pode bloquear o host por 15min.
+    recordByseHostFailure(N1);
+    throw err;
+  }
 }
 
 
@@ -923,7 +1019,7 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
 
     let cached = byseResolveCache.get(cleanId);
 
-    if (!cached || cached.expiresAt <= Date.now()) {
+    if (!cached || cached.expiresAt <= Date.now() + BYSE_RENEW_BEFORE_MS) {
 
       syncFromSharedByseCache();
 

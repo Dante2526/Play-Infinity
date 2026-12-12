@@ -52,7 +52,7 @@ test('episode advancement remains available independently of the removed Vizer p
     require,
     console,
   });
-  const { normalizeVisibleServerKey, filterVisibleServers } = mod.exports;
+  const { normalizeVisibleServerKey, filterVisibleServers, filterServersWithContent } = mod.exports;
 
   const sampleServers = [
     { key: 'srv_mixdrop', internalOnly: false },
@@ -80,6 +80,52 @@ test('episode advancement remains available independently of the removed Vizer p
     assertStrict.deepEqual(withStreamtapeActive, ['srv_mixdrop', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape']);
   });
 
+  nodeTest('filterServersWithContent: seletor só com quem tem o conteúdo (caso Rauls)', () => {
+    const servers = [
+      { key: 'srv_byse' }, { key: 'srv_mixdrop' }, { key: 'srv_streamtape', internalOnly: true },
+      { key: 'srv_saimo_hls' }, { key: 'srv_vidmoly' }, { key: 'srv_vidara' }, { key: 'srv_lulu' },
+    ];
+    const hints = {
+      srv_byse: { listed: true }, srv_mixdrop: { listed: true }, srv_streamtape: { listed: true },
+    };
+    // StreamTape internalOnly aparece com evidência; sem hint, os demais somem.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', hints, {}).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
+    );
+    // Reserva sondada available aparece mesmo sem hint de catálogo.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', hints, { srv_vidmoly: { state: 'available' } }).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidmoly'],
+    );
+    // Unavailable confirmado sai mesmo listado; ativo sempre fica.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', hints, { srv_mixdrop: { state: 'unavailable' } }).map((s) => s.key),
+      ['srv_byse', 'srv_streamtape'],
+    );
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_vidara', hints, { srv_vidara: { state: 'unavailable' } }).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidara'],
+    );
+    // Desconhecido sem hint sai quando há evidência de outros.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', hints, { srv_saimo_hls: { state: 'unknown' } }).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
+    );
+    // internalOnly sem evidência continua oculto.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', { srv_byse: { listed: true } }, {}).map((s) => s.key),
+      ['srv_byse'],
+    );
+    // Sem evidência nenhuma (falha de rede): comportamento histórico.
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_byse', {}, {}).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'],
+    );
+    // Evidência mas filtro vazio (ativo fora da lista): nunca seletor vazio.
+    assertStrict.ok(filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {}).length > 0);
+  });
+
   nodeTest('VideoPlayerModal e NetflixPlayerSkin mantêm StreamTape após MixDrop e seletor visível', () => {
     const modalSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
     const skinSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/NetflixPlayerSkin.tsx'), 'utf8');
@@ -95,8 +141,42 @@ test('episode advancement remains available independently of the removed Vizer p
     const movieStreamtapeIdx = serversSrc.indexOf('key: "srv_streamtape"', seriesStreamtapeIdx + 1);
     assertStrict.ok(movieMixdropIdx !== -1 && movieStreamtapeIdx !== -1 && movieMixdropIdx < movieStreamtapeIdx);
 
-    assertStrict.match(modalSrc, /filterVisibleServers\(servers,\s*selectedServerKey\)/);
+    assertStrict.match(modalSrc, /filterServersWithContent\(servers, selectedServerKey, startupHints\.identity === healthIdentity \? startupHints\.hints : \{\}, serverHealth\.identity === healthIdentity \? serverHealth\.servers : \{\}\)/);
+    // Hints do startup publicados em state com identity (merge na expansão),
+    // pra evidência de um episódio não vazar pro próximo.
+    assertStrict.match(modalSrc, /setStartupHints\(prev=>prev\.identity===identity\?\{identity,hints:\{\.\.\.prev\.hints,\.\.\.result\.hints\}\}:\{identity,hints:result\.hints\}\)/);
     assertStrict.match(modalSrc, /normalizeVisibleServerKey\(selectedServerKey,\s*serversRef\.current\)/);
     assertStrict.match(skinSrc, /selectedServerBtnRef\.current\?\.scrollIntoView/);
+  });
+
+  nodeTest('seletor segura skeleton até verificação concluir, sem lista completa nem fallback', () => {
+    const modalSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
+    const skinSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/NetflixPlayerSkin.tsx'), 'utf8');
+    const audioSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/player/AudioSubtitleModal.tsx'), 'utf8');
+
+    // Modal: loading enquanto identity atual não verificada; lista vazia
+    // nesse estado (nenhum botão de servidor exposto).
+    assertStrict.match(modalSrc, /serversLoading=\{startupVerifiedIdentity !== healthIdentity\}/);
+    assertStrict.match(modalSrc, /serversList=\{startupVerifiedIdentity !== healthIdentity \? \[\] : filterServersWithContent\(/);
+    // Marca verificado: sucesso, sem selecionado terminal e erro não-cancelado.
+    assertStrict.ok((modalSrc.match(/setStartupVerifiedIdentity\(identity\)/g) || []).length >= 3);
+    assertStrict.match(modalSrc, /if\(epoch===serverSelectionEpochRef\.current&&!controller\.signal\.aborted\)setStartupVerifiedIdentity\(identity\);/);
+    // Expansão tardia não marca antes de concluir (recursão refresh marca no fim).
+    assertStrict.match(modalSrc, /if\(!refresh&&remaining\.length\)\{startupExpandedRef\.current=true;return prepareStartup\(targetSeason,targetEpisode,epoch,undefined,remaining,true\);\}[\s\S]{0,120}setStartupVerifiedIdentity\(identity\);/);
+
+    // Skin: carregando => displayAudioServers vazio, sem fallback fixo;
+    // serversList definida (mesmo vazia) vence o fallback standalone.
+    assertStrict.match(skinSrc, /serversLoading\?: boolean;/);
+    assertStrict.match(skinSrc, /if \(serversLoading\) \{\s*return \[\];\s*\}\s*\/\/ serversList definida[\s\S]{0,200}if \(serversList\) \{\s*return serversList;\s*\}/);
+    assertStrict.match(skinSrc, /serversLoading=\{serversLoading\}/);
+
+    // Modal de áudio: skeleton animate-pulse sem botões de servidor;
+    // legendas continuam renderizando fora do ramo de loading.
+    assertStrict.match(audioSrc, /serversLoading \? \(/);
+    assertStrict.match(audioSrc, /animate-pulse/);
+    assertStrict.match(audioSrc, /Verificando servidores…/);
+    const skeletonBlock = audioSrc.slice(audioSrc.indexOf('serversLoading ? ('), audioSrc.indexOf('displayAudioServers.map'));
+    assertStrict.ok(!skeletonBlock.includes('<button'), 'skeleton não pode ter botão de servidor clicável');
+    assertStrict.ok(audioSrc.indexOf('Legendas') > audioSrc.indexOf('displayAudioServers.map'));
   });
 }

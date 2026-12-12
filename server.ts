@@ -51,8 +51,8 @@ import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
 import { startSaimoLiveTokenWatcher } from "./server/services/saimoLiveTokenWatcher";
 import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
-import { renewExpiringByseTokens, prewarmByseStreams } from "./server/services/byse/core";
-import { getMostWatched } from "./server/services/mostWatched";
+import { renewExpiringByseTokens, syncByseSharedCache } from "./server/services/byse/core";
+import { startByseTopWatchedPrewarm } from "./server/services/byse/prewarmTopWatched";
 
 export const app = express();
 app.use(subtitlesRouter);
@@ -652,27 +652,18 @@ app.use(saimoLiveRouter);
         // Push de retenção (saudação) para ex-assinantes inadimplentes.
         startDunningWatcher();
 
-        // BYSE: renovação de tokens em background (a cada 2 min)
+        // BYSE: sync do cache compartilhado no boot (cluster PM2: o outro
+        // processo pode ter tokens quentes/renovados em disco).
+        syncByseSharedCache();
+
+        // BYSE: renovação proativa de tokens (limiar de 15min no core;
+        // check imediato no boot + a cada 2 min, só instância primária)
+        renewExpiringByseTokens();
         setInterval(() => renewExpiringByseTokens(), 2 * 60 * 1000).unref();
 
-        // BYSE: pré-aquecer "Continue Assistindo" + próximos episódios (a cada 5 min)
-        setInterval(async () => {
-          try {
-            const mostWatched = await getMostWatched(50);
-            const fileIds: string[] = [];
-            for (const item of mostWatched) {
-              if (item.byseFileId) fileIds.push(item.byseFileId);
-              // Próximo episódio (heurística simples: season/episode + 1)
-              if (item.type === "series" && item.byseFileId) {
-                // O fileId BYSE geralmente segue padrão; tentamos inferir próximo
-                // Como não temos mapeamento direto, pulamos por enquanto
-              }
-            }
-            if (fileIds.length) await prewarmByseStreams(fileIds);
-          } catch {
-            /* ignora */
-          }
-        }, 5 * 60 * 1000).unref();
+        // BYSE: prewarm dos top mais assistidos (fileIds resolvidos via
+        // getByseSources; a cada 10 min, só instância primária)
+        startByseTopWatchedPrewarm();
       }
     }
   }

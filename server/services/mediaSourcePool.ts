@@ -11,6 +11,11 @@ export function createMediaSourcePool(options: {
   timeoutMs?: number;
   ttlMs?: number;
   now?: () => number;
+  /** Resolving a cold fileId is expensive (Byse PoW): never resolve cold
+   * candidates in parallel. Providers without that cost (MixDrop,
+   * StreamTape) leave this off and keep the full parallel measurement —
+   * racing copies and picking the fastest verified one is correct there. */
+  expensiveColdResolution?: boolean;
 }) {
   const now = options.now || Date.now;
   const stats = new Map<string, Stats>();
@@ -85,23 +90,81 @@ export function createMediaSourcePool(options: {
         const previous = unique.get(source.fileId);
         if (!previous || audioPriority(source.audio) < audioPriority(previous.audio)) unique.set(source.fileId, source);
       }
+      const score = (id: string) => {
+        const value = entry(id);
+        return value.latencyMs + value.active * 1500 + value.failures * 2000 + (value.cooldown > now() ? 10000 : 0);
+      };
+      // Measurement order (per audio-priority tier, PT-BR first as before).
+      // Default (MixDrop/StreamTape): every candidate in the tier is
+      // measured in parallel, warm or cold, and the best score wins —
+      // resolving there is cheap, so racing copies is the right call.
+      // Only with expensiveColdResolution (Byse) does the warm/cold split
+      // below apply: resolving a cold fileId means a CPU-heavy PoW, so cold
+      // candidates are NEVER resolved in parallel. Candidates already warm (fresh
+      // measurement cache, or a measurement already in flight that we can
+      // join for free) are measured/probed in parallel — that path is cheap
+      // (cache hit or playlist probe of an already-resolved URL) and keeps
+      // the latency/load comparison among warm sources. Cold candidates are
+      // resolved strictly one at a time, best prior score first, stopping at
+      // the first valid one; they are only touched when no warm candidate
+      // works, or when the best warm source is loaded/failing (active
+      // requests or recent failures) and a cold candidate's prior score is
+      // better — otherwise a healthy idle warm source would pay a PoW just
+      // to re-confirm itself (its latency stat includes the original PoW
+      // resolve time, so latency alone must not trigger exploration), and a
+      // loaded warm source would monopolize every viewer. Trade-off: a
+      // cold source no longer competes on measured latency against warm
+      // ones (nor against other cold ones beyond prior score); the first
+      // valid cold source wins its tier and becomes warm for the next call,
+      // where the full comparison applies again. The 6-probe admission cap
+      // inside measure() is unchanged.
+      const isWarm = (id: string) => {
+        if (pending.has(id)) return true;
+        const cached = cache.get(id);
+        return !!cached && now() - cached.checkedAt < (cached.valid ? (options.ttlMs ?? 30000) : 5000);
+      };
       for (const priority of [0, 1, 2]) {
         const candidates = [...unique.values()].filter(source => audioPriority(source.audio) === priority);
         if (!candidates.length) continue;
-        const results = await Promise.all(candidates.map(async source => ({ source, measurement: await measure(source.fileId) })));
+        if (!options.expensiveColdResolution) {
+          const results = await Promise.all(candidates.map(async source => ({ source, measurement: await measure(source.fileId) })));
+          const working = results.filter(result => result.measurement.valid && result.measurement.directUrl);
+          if (!working.length) continue;
+          // Rotate close scores to distribute simultaneous starts rather than
+          // routing every viewer to the first catalogue in an array.
+          const offset = sequence++ % working.length;
+          const rotated = [...working.slice(offset), ...working.slice(0, offset)];
+          rotated.sort((a, b) => score(a.source.fileId) - score(b.source.fileId));
+          const selected = rotated[0];
+          return { ...selected.source, directUrl: selected.measurement.directUrl! };
+        }
+        const warm = candidates.filter(source => isWarm(source.fileId));
+        const cold = candidates.filter(source => !isWarm(source.fileId))
+          .sort((a, b) => score(a.fileId) - score(b.fileId));
+        const results = await Promise.all(warm.map(async source => ({ source, measurement: await measure(source.fileId) })));
         const working = results.filter(result => result.measurement.valid && result.measurement.directUrl);
-        if (!working.length) continue;
-        const score = (id: string) => {
-          const value = entry(id);
-          return value.latencyMs + value.active * 1500 + value.failures * 2000 + (value.cooldown > now() ? 10000 : 0);
-        };
-        // Rotate close scores to distribute cold simultaneous starts rather than
+        // Rotate close scores to distribute simultaneous starts rather than
         // routing every viewer to the first catalogue in an array.
-        const offset = sequence++ % working.length;
+        const offset = working.length ? sequence++ % working.length : 0;
         const rotated = [...working.slice(offset), ...working.slice(0, offset)];
         rotated.sort((a, b) => score(a.source.fileId) - score(b.source.fileId));
-        const selected = rotated[0];
-        return { ...selected.source, directUrl: selected.measurement.directUrl! };
+        const bestWarm = rotated[0];
+        const warmStats = bestWarm ? entry(bestWarm.source.fileId) : null;
+        const exploreCold = cold.length > 0 && (!bestWarm ||
+          ((warmStats!.active > 0 || warmStats!.failures > 0) && score(cold[0].fileId) < score(bestWarm.source.fileId)));
+        if (bestWarm && !exploreCold) {
+          return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
+        }
+        // Serial cold resolution: one PoW at a time, stop at first valid.
+        for (const source of cold) {
+          const measurement = await measure(source.fileId);
+          if (!measurement.valid || !measurement.directUrl) continue;
+          if (bestWarm && score(bestWarm.source.fileId) <= score(source.fileId)) {
+            return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
+          }
+          return { ...source, directUrl: measurement.directUrl };
+        }
+        if (bestWarm) return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
       }
       return null;
     },

@@ -78,6 +78,44 @@ export function filterVisibleServers<T extends SelectableServerItem>(
   return servers.filter((server) => !server.internalOnly || server.key === activeKey);
 }
 
+export interface ServerContentHint {
+  listed?: boolean;
+}
+
+export interface ServerContentHealth {
+  state?: string;
+}
+
+/**
+ * Seletor de servidores mostrando SÓ quem tem o conteúdo do título/episódio
+ * atual: o ativo sempre aparece; os demais precisam de evidência — hint de
+ * catálogo `listed=true` ou probe `available`. `unavailable` confirmado sai
+ * (mesmo listado: não reproduz agora), desconhecido sem hint sai, e
+ * `internalOnly` (StreamTape) APARECE quando há evidência de conteúdo —
+ * internalOnly só esconde sem evidência.
+ *
+ * Guarda anti-lista-vazia: sem nenhuma evidência (hints e health vazios,
+ * ex.: falha de rede nos candidates) mantém o comportamento histórico de
+ * filterVisibleServers, pra não esconder tudo por falta de informação.
+ * Com evidência, se o filtro esvaziar (ativo fora da lista), volta ao
+ * comportamento histórico em vez de seletor vazio. Ordem preservada.
+ */
+export function filterServersWithContent<T extends SelectableServerItem>(
+  servers: readonly T[],
+  activeKey?: string | null,
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+): T[] {
+  const hasEvidence = Object.keys(hints).length > 0 || Object.keys(health).length > 0;
+  if (!hasEvidence) return filterVisibleServers(servers, activeKey);
+  const filtered = servers.filter((server) => {
+    if (server.key === activeKey) return true;
+    if (health[server.key]?.state === 'unavailable') return false;
+    return hints[server.key]?.listed === true || health[server.key]?.state === 'available';
+  });
+  return filtered.length > 0 ? filtered : filterVisibleServers(servers, activeKey);
+}
+
 export interface EpisodeItem {
   episode_number: number;
   name?: string;
