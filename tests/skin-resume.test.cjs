@@ -26,11 +26,16 @@ async function compileModule(entry) {
     compiled._compile(output.outputFiles[0].text, filename);
     return compiled.exports;
   } catch {
-    // Sem node_modules: bun empacota (mesmo fallback do intro-skip).
-    const tmp = path.join(os.tmpdir(), `playinfinity-${entry.replace(/\W/g, '-')}.cjs`);
-    execFileSync('bun', ['build', path.join(root, entry), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
-    delete require.cache[tmp];
-    return require(tmp);
+    try {
+      // Sem node_modules: bun empacota (mesmo fallback do intro-skip).
+      const tmp = path.join(os.tmpdir(), `playinfinity-${entry.replace(/\W/g, '-')}.cjs`);
+      execFileSync('bun', ['build', path.join(root, entry), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
+      delete require.cache[tmp];
+      return require(tmp);
+    } catch {
+      // CI sem bun: Node importa o .ts direto (type stripping).
+      return import(path.join(root, entry));
+    }
   }
 }
 

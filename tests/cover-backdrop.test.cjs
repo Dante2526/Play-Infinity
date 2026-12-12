@@ -23,10 +23,15 @@ before(async () => {
     new Function('module', 'exports', out.outputFiles[0].text)(mod, mod.exports);
     cover = mod.exports;
   } catch {
-    const tmp = path.join(os.tmpdir(), 'playinfinity-coverBackdrop.cjs');
-    execFileSync('bun', ['build', path.join(root, `${entry}.ts`), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
-    delete require.cache[tmp];
-    cover = require(tmp);
+    try {
+      const tmp = path.join(os.tmpdir(), 'playinfinity-coverBackdrop.cjs');
+      execFileSync('bun', ['build', path.join(root, `${entry}.ts`), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
+      delete require.cache[tmp];
+      cover = require(tmp);
+    } catch {
+      // CI sem bun: Node importa o .ts direto (type stripping).
+      cover = await import(path.join(root, `${entry}.ts`));
+    }
   }
 });
 
