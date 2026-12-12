@@ -266,7 +266,11 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     document.body.classList.add('is-smart-tv');
 
     if (direction === 'back') {
-      window.history.back();
+      // Mesmo contrato do useSmartTV: evento cancelável, sem history.back
+      // duplicado com o fechamento do player/modal.
+      const ev = new CustomEvent('playinfinity:tv_back', { cancelable: true, detail: { handled: false } });
+      window.dispatchEvent(ev);
+      if (!ev.defaultPrevented && !(ev.detail as any)?.handled) window.history.back();
       return;
     }
 

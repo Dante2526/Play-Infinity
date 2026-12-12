@@ -75,7 +75,7 @@ test('condicionais e handlers dos blocos preservados nos componentes', () => {
   assert.match(components.SkinCenterControls, /handleSeekRelative\(-10\)/);
   assert.match(components.SkinCenterControls, /handleSeekRelative\(10\)/);
   assert.match(components.SpeedMenu, /\{showSpeedMenu && \(/);
-  assert.match(components.EpisodeDrawer, /\{showEpisodeDrawer && \(/);
+  assert.match(components.EpisodeDrawer, /if \(!showEpisodeDrawer\) return null;/);
   assert.match(components.EpisodeDrawer, /activeDrawerEpisodeRef/);
   assert.match(components.AudioSubtitleModal, /\{showAudioSubtitleModal && \(/);
   assert.match(components.AudioSubtitleModal, /handleSnapSubtitleToSpeech/);

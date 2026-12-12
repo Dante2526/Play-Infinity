@@ -17,12 +17,12 @@ interface SpeedMenuProps {
   handlePlaybackRate: (rate: number) => void;
 }
 
-export const SpeedMenu: React.FC<SpeedMenuProps> = ({
+export const SpeedMenu = React.memo(function SpeedMenu({
   showSpeedMenu,
   setShowSpeedMenu,
   playerStatus,
   handlePlaybackRate,
-}) => {
+}: SpeedMenuProps) {
   return (
     <>
   {/* ========================================================
@@ -34,11 +34,14 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
         e.stopPropagation();
         setShowSpeedMenu(false);
       }}
-      className="absolute inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200 pointer-events-auto"
+      className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-top:max(1rem,env(safe-area-inset-top))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Velocidade de reprodução"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm sm:max-w-md bg-[#161616]/95 border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-5 animate-in zoom-in-95 duration-200"
+        className="w-full max-w-sm sm:max-w-md bg-[#161616] border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-5 animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
       >
         {/* Cabeçalho */}
         <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
@@ -53,7 +56,8 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
           </div>
           <button
             onClick={() => setShowSpeedMenu(false)}
-            className="p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer"
+            aria-label="Fechar velocidade de reprodução"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
             title="Fechar"
           >
             <X className="w-5 h-5" />
@@ -62,14 +66,17 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
 
         {/* Seletor de Velocidade Estilo Régua Netflix */}
         <div className="space-y-4">
-          <div className="grid grid-cols-5 gap-2">
-            {[0.5, 0.75, 1, 1.25, 1.5].map((rate) => {
+          <div role="radiogroup" aria-label="Velocidade" className="grid grid-cols-5 gap-2">
+            {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((rate) => {
               const isSelected = playerStatus.playbackRate === rate;
               return (
                 <button
                   key={rate}
+                  role="radio"
+                  aria-checked={isSelected}
+                  aria-label={`Velocidade ${rate}x${rate === 1 ? " (padrão)" : ""}`}
                   onClick={() => handlePlaybackRate(rate)}
-                  className={`flex flex-col items-center justify-center py-3 px-1 rounded-xl transition-all cursor-pointer border ${
+                  className={`flex flex-col items-center justify-center min-h-[44px] py-3 px-1 rounded-xl transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${
                     isSelected
                       ? "bg-white text-black border-white font-bold shadow-lg shadow-white/20 scale-[1.03]"
                       : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
@@ -87,7 +94,7 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
           </div>
 
           {/* Status e Descrição */}
-          <div className="px-3.5 py-2.5 rounded-xl bg-neutral-900/90 border border-neutral-800 flex items-center justify-between text-xs">
+          <div aria-live="polite" className="px-3.5 py-2.5 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-between text-xs">
             <span className="text-neutral-400 font-medium">Velocidade Selecionada:</span>
             <span className="font-bold text-white flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
@@ -99,7 +106,7 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
         {/* Botão de Fechar / Aplicar */}
         <button
           onClick={() => setShowSpeedMenu(false)}
-          className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+          className="w-full min-h-[44px] py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
         >
           Concluir
         </button>
@@ -108,4 +115,4 @@ export const SpeedMenu: React.FC<SpeedMenuProps> = ({
   )}
     </>
   );
-};
+});

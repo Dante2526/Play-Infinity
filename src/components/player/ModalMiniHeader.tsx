@@ -1,4 +1,5 @@
 import type React from "react";
+import { memo } from "react";
 import { Play, Pause, Maximize2, X } from "lucide-react";
 
 // Header arrastável do mini-player flutuante do VideoPlayerModal.
@@ -18,7 +19,7 @@ interface ModalMiniHeaderProps {
   handleCloseModal: () => void;
 }
 
-export function ModalMiniHeader({
+export const ModalMiniHeader = memo(function ModalMiniHeader({
   isMiniPlayer,
   isNativePiP,
   isDragging,
@@ -56,8 +57,9 @@ export function ModalMiniHeader({
               onClick={() => {
                 window.dispatchEvent(new CustomEvent("pipControlAction", { detail: { action: "toggle" } }));
               }}
-              className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               title={isMiniPlaybackPaused ? "Reproduzir" : "Pausar"}
+              aria-label={isMiniPlaybackPaused ? "Reproduzir" : "Pausar"}
             >
               {isMiniPlaybackPaused ? (
                 <Play className="w-3.5 h-3.5 fill-current" />
@@ -68,16 +70,18 @@ export function ModalMiniHeader({
             <button
               onPointerDown={(e) => e.stopPropagation()}
               onClick={handleToggleMiniPlayer}
-              className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               title="Restaurar em Tela Cheia"
+              aria-label="Restaurar em tela cheia"
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
             <button
               onPointerDown={(e) => e.stopPropagation()}
               onClick={handleCloseModal}
-              className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               title="Fechar Vídeo"
+              aria-label="Fechar vídeo"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -86,4 +90,4 @@ export function ModalMiniHeader({
       )}
     </>
   );
-}
+});

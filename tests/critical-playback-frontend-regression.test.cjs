@@ -108,16 +108,15 @@ test('watchdog do modal consulta health OU confirmed, nunca só um deles', () =>
 test('S/N/F têm um único dono (skin) e ambos os handlers ignoram modificadores', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   const skin = read('src/components/NetflixPlayerSkin.tsx');
-  // Handler do modal: só P, com guarda de modificadores.
-  const modalKb = modal.slice(modal.indexOf('Atalhos de teclado para navegar'));
-  const modalHandler = modalKb.slice(0, modalKb.indexOf('window.addEventListener("keydown"'));
-  assert.match(modalHandler, /e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey/);
-  assert.match(modalHandler, /e\.key === "p"/);
-  assert.ok(!/e\.key === "[snf]"/i.test(modalHandler), 'modal não pode tratar S/N/F de novo');
-  // Skin: dona de S/N/F, também com guarda de modificadores.
-  assert.match(skin, /e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey/);
+  const shortcuts = read('src/utils/playerKeyboardShortcuts.ts');
+  // Modal não trata atalho nenhum (nem S/N/F, nem P): dono único é a skin.
+  assert.ok(!/e\.key === "[snfp]"/i.test(modal), 'modal não pode tratar S/N/F/P');
+  assert.doesNotMatch(modal, /window\.addEventListener\("keydown"/, 'modal sem listener de teclado próprio');
+  // Skin delega ao resolvedor puro, que ignora modificadores.
+  assert.match(skin, /resolvePlayerShortcut\(e,/);
+  assert.match(shortcuts, /if \(e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey\) return null;/);
   for (const key of ['f', 's', 'n']) {
-    assert.match(skin, new RegExp(`case "${key}":`), `skin trata ${key.toUpperCase()}`);
+    assert.match(shortcuts, new RegExp(`case "${key}":`), `resolvedor trata ${key.toUpperCase()}`);
   }
 });
 

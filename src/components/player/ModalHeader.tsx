@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Tv, Film, X } from "lucide-react";
 
 // Header padrão do VideoPlayerModal (não expandido, nem mini-player).
@@ -15,7 +16,7 @@ interface ModalHeaderProps {
   handleCloseModal: () => void;
 }
 
-export function ModalHeader({
+export const ModalHeader = memo(function ModalHeader({
   isExpanded,
   isMiniPlayer,
   isNativePiP,
@@ -29,7 +30,7 @@ export function ModalHeader({
     <>
       {/* Modal Header Padrão (apenas quando não expandido em tela cheia e nem mini player) */}
       {!isExpanded && !isMiniPlayer && !isNativePiP && (
-        <div className="flex items-center justify-between px-3 sm:px-5 py-2.5 sm:py-3 border-b border-neutral-800/80 bg-[#161616] gap-2">
+        <div className="flex items-center justify-between px-3 sm:px-5 py-2.5 sm:py-3 [padding-left:max(0.75rem,env(safe-area-inset-left))] [padding-right:max(0.75rem,env(safe-area-inset-right))] border-b border-neutral-800/80 bg-[#161616] gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-full bg-orange-600/20 text-orange-500 border border-orange-500/30 flex items-center justify-center shrink-0">
               {isSeries ? <Tv className="w-4 h-4" /> : <Film className="w-4 h-4" />}
@@ -50,7 +51,8 @@ export function ModalHeader({
             {/* Botão Fechar Modal */}
             <button
               onClick={handleCloseModal}
-              className="p-1.5 sm:p-2 text-neutral-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
+              aria-label="Fechar reprodutor"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 sm:p-2 text-neutral-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               title="Fechar (Esc)"
             >
               <X className="w-5 h-5" />
@@ -60,4 +62,4 @@ export function ModalHeader({
       )}
     </>
   );
-}
+});

@@ -8,6 +8,8 @@ import {
 } from "lucide-react";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 import type { useSubtitleCues } from "../../hooks/useSubtitleCues";
+import { SubtitleAppearanceControls } from "./SubtitleAppearanceControls";
+import type { SubtitleAppearance } from "../../utils/subtitleAppearance";
 
 // Modal de áudio (servidores) e legendas, com sincronia.
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -36,9 +38,13 @@ interface AudioSubtitleModalProps {
   subtitleOffset: number;
   updateSubtitleOffset: ReturnType<typeof useSubtitleCues>['updateSubtitleOffset'];
   handleSnapSubtitleToSpeech: ReturnType<typeof useSubtitleCues>['handleSnapSubtitleToSpeech'];
+  /** Opcionais: aparência da legenda controlada. Sem eles, o controle
+   *  persiste sozinho e avisa a skin via evento (useSubtitleAppearance). */
+  subtitleAppearance?: SubtitleAppearance;
+  onSubtitleAppearanceChange?: (prefs: SubtitleAppearance) => void;
 }
 
-export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
+export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   showAudioSubtitleModal,
   setShowAudioSubtitleModal,
   displayAudioServers,
@@ -60,7 +66,9 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
   subtitleOffset,
   updateSubtitleOffset,
   handleSnapSubtitleToSpeech,
-}) => {
+  subtitleAppearance,
+  onSubtitleAppearanceChange,
+}: AudioSubtitleModalProps) {
   return (
     <>
   {/* ========================================================
@@ -72,11 +80,14 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
         e.stopPropagation();
         setShowAudioSubtitleModal(false);
       }}
-      className="absolute inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200 pointer-events-auto"
+      className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Áudio, servidor e legendas"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm sm:max-w-lg bg-[#161616]/95 border border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-2xl text-white space-y-3 sm:space-y-4 animate-in zoom-in-95 duration-200 pointer-events-auto max-h-[90%] overflow-y-auto"
+        className="w-full max-w-sm sm:max-w-lg bg-[#161616] border border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-2xl text-white space-y-3 sm:space-y-4 animate-in zoom-in-95 duration-200 pointer-events-auto max-h-[90%] overflow-y-auto motion-reduce:animate-none"
       >
         {/* Cabeçalho */}
         <div className="flex items-center justify-between border-b border-neutral-800 pb-2 sm:pb-3">
@@ -91,7 +102,8 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
           </div>
           <button
             onClick={() => setShowAudioSubtitleModal(false)}
-            className="p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer"
+            aria-label="Fechar áudio e legendas"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
             title="Fechar"
           >
             <X className="w-5 h-5" />
@@ -105,29 +117,32 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
               <Volume2 className="w-3.5 h-3.5 text-neutral-400" />
               Áudio / Servidor
             </h4>
-            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+            <div role="radiogroup" aria-label="Servidores de áudio" aria-busy={serversLoading} className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
               {serversLoading ? (
                 <>
                   {[0, 1, 2, 3].map((i) => (
                     <div
                       key={i}
                       aria-hidden="true"
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 animate-pulse flex flex-col justify-center gap-1.5"
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 animate-pulse motion-reduce:animate-none flex flex-col justify-center gap-1.5"
                     >
                       <div className="h-3 w-2/3 bg-white/10 rounded-md" />
                       <div className="h-2 w-1/2 bg-white/10 rounded-md" />
                     </div>
                   ))}
-                  <p className="text-[11px] text-neutral-400 px-0.5 pt-0.5">Verificando servidores…</p>
+                  <p role="status" aria-live="polite" className="text-[11px] text-neutral-400 px-0.5 pt-0.5">Verificando servidores…</p>
                 </>
               ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
                 return (
                   <button
                     key={srv.key}
+                    role="radio"
+                    aria-checked={isSelected}
+                    aria-label={`Servidor ${srv.label || srv.name || srv.key}${srv.badge ? `, ${srv.badge}` : ""}${isSelected ? ", selecionado" : ""}`}
                     ref={isSelected ? selectedServerBtnRef : null}
                     onClick={() => onServerChange?.(srv.key)}
-                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border ${
+                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${
                       isSelected
                         ? "bg-white text-black font-bold border-white shadow-lg shadow-white/20"
                         : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
@@ -156,17 +171,19 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
                 Legendas
               </h4>
               {(subtitleStatus === 'loading' || vttFetching) ? (
-                <span className="text-[10px] text-neutral-400 font-medium">Buscando...</span>
+                <span role="status" aria-live="polite" className="text-[10px] text-neutral-400 font-medium">Buscando...</span>
               ) : vttCues.length > 0 && !vttLoadFailed ? (
-                <span className="text-[10px] text-emerald-400 font-semibold">PT-BR pronta</span>
+                <span role="status" aria-live="polite" className="text-[10px] text-emerald-400 font-semibold">PT-BR pronta</span>
               ) : (subtitleStatus === 'unavailable' || vttLoadFailed) ? (
-                <span className="text-[10px] text-amber-400/90 font-medium">Indisponível</span>
+                <span role="status" aria-live="polite" className="text-[10px] text-amber-400/90 font-medium">Indisponível</span>
               ) : null}
             </div>
             <div className="space-y-1.5">
               <button
+                aria-pressed={selectedSubtitle === "on"}
+                aria-label="Legenda ativada"
                 onClick={() => chooseSubtitle("on")}
-                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
+                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border relative ${
                   selectedSubtitle === "on"
                     ? "bg-gradient-to-r from-emerald-500/10 to-emerald-500/5 text-emerald-400 font-bold border-emerald-500/50 shadow-lg shadow-emerald-500/10"
                     : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
@@ -177,8 +194,10 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
               </button>
 
               <button
+                aria-pressed={selectedSubtitle === "off"}
+                aria-label="Legenda desativada"
                 onClick={() => chooseSubtitle("off")}
-                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
+                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border relative ${
                   selectedSubtitle === "off"
                     ? "bg-gradient-to-r from-rose-500/10 to-rose-500/5 text-rose-400 font-bold border-rose-500/50 shadow-lg shadow-rose-500/10"
                     : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
@@ -188,13 +207,22 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
                 {selectedSubtitle === "off" && <Check className="w-4 h-4 shrink-0 text-rose-400" />}
               </button>
 
+              {selectedSubtitle === "on" && (
+                <div className="mt-3 pt-3 border-t border-white/10">
+                  <SubtitleAppearanceControls
+                    value={subtitleAppearance}
+                    onChange={onSubtitleAppearanceChange}
+                  />
+                </div>
+              )}
+
               {selectedSubtitle === "on" && (!subtitleUrl || vttLoadFailed) && subtitleStatus !== 'loading' && !vttFetching && (
                 <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300 space-y-2">
                   <p className="leading-snug">Legenda PT-BR não encontrada para este título.</p>
                   {onRetrySubtitle && (
                     <button
                       onClick={onRetrySubtitle}
-                      className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold transition-colors cursor-pointer"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                     >
                       Tentar buscar novamente
                     </button>
@@ -214,11 +242,13 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
                         {subtitleAlternatives.map((alt, idx) => (
                           <button
                             key={alt.url}
+                            aria-pressed={idx === activeSubtitleIndex}
+                            aria-label={`Versão da legenda ${alt.label}`}
                             onClick={() => {
                               updateSubtitleOffset(0);
                               onSelectSubtitleAlternative(idx);
                             }}
-                            className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
                               idx === activeSubtitleIndex
                                 ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
                                 : "bg-white/5 hover:bg-white/10 border-white/10 text-neutral-300"
@@ -238,7 +268,8 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
                     {subtitleOffset !== 0 && (
                       <button
                         onClick={() => updateSubtitleOffset(0)}
-                        className="text-[10px] text-orange-400 hover:text-orange-300 font-semibold cursor-pointer px-1.5 py-0.5"
+                        aria-label="Zerar sincronia da legenda"
+                        className="min-h-[44px] min-w-[44px] text-[10px] text-orange-400 hover:text-orange-300 font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black px-1.5 py-0.5"
                       >
                         Zerar
                       </button>
@@ -247,7 +278,7 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
 
                   <button
                     onClick={handleSnapSubtitleToSpeech}
-                    className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold transition-colors cursor-pointer"
+                    className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                     title="Alinha automaticamente a fala mais próxima ao instante atual do vídeo"
                   >
                     Sincronizar na fala agora
@@ -255,29 +286,33 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
 
                   <div className="grid grid-cols-4 gap-1.5">
                     <button
+                      aria-label="Atrasar legenda em 1 segundo"
                       onClick={() => updateSubtitleOffset(prev => prev - 1)}
-                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                       title="Atrasar Legenda (-1s)"
                     >
                       -1s
                     </button>
                     <button
+                      aria-label="Atrasar legenda em 0,2 segundo"
                       onClick={() => updateSubtitleOffset(prev => prev - 0.2)}
-                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                       title="Atrasar Legenda (-0.2s)"
                     >
                       -0.2s
                     </button>
                     <button
+                      aria-label="Adiantar legenda em 0,2 segundo"
                       onClick={() => updateSubtitleOffset(prev => prev + 0.2)}
-                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                       title="Adiantar Legenda (+0.2s)"
                     >
                       +0.2s
                     </button>
                     <button
+                      aria-label="Adiantar legenda em 1 segundo"
                       onClick={() => updateSubtitleOffset(prev => prev + 1)}
-                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                       title="Adiantar Legenda (+1s)"
                     >
                       +1s
@@ -295,7 +330,7 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
         {/* Botão de Fechar / Concluir */}
         <button
           onClick={() => setShowAudioSubtitleModal(false)}
-          className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+          className="w-full min-h-[44px] py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
         >
           Concluir
         </button>
@@ -304,4 +339,4 @@ export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
   )}
     </>
   );
-};
+});

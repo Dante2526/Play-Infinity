@@ -25,7 +25,7 @@ interface SkinVoiceOverlaysProps {
   onDismissNativeFullscreenPrompt: NetflixPlayerSkinProps['onDismissNativeFullscreenPrompt'];
 }
 
-export const SkinVoiceOverlays: React.FC<SkinVoiceOverlaysProps> = ({
+export const SkinVoiceOverlays = React.memo(function SkinVoiceOverlays({
   voiceAwake,
   voiceFeedback,
   isFullscreen,
@@ -34,24 +34,25 @@ export const SkinVoiceOverlays: React.FC<SkinVoiceOverlaysProps> = ({
   isMiniPlayer,
   onRequestNativeFullscreen,
   onDismissNativeFullscreenPrompt,
-}) => {
+}: SkinVoiceOverlaysProps) {
   return (
     <>
   {/* Aura Neon de Cinema no Perímetro do Player APENAS quando o Assistente desperta para a voz humana */}
   {(voiceAwake || (voiceFeedback.visible && voiceFeedback.type === 'listening')) && (
-    <div className="absolute inset-0 pointer-events-none z-40 transition-opacity duration-300 ring-2 ring-inset ring-orange-500/60 shadow-[inset_0_0_50px_rgba(249,115,22,0.28)] rounded-none sm:rounded-2xl animate-pulse" />
+    <div aria-hidden="true" className="absolute inset-0 pointer-events-none z-40 transition-opacity duration-300 ring-2 ring-inset ring-orange-500/60 shadow-[inset_0_0_50px_rgba(249,115,22,0.28)] rounded-none sm:rounded-2xl animate-pulse motion-reduce:animate-none" />
   )}
 
   {/* Aviso clicável quando o navegador bloqueia requestFullscreen automático em comando de voz */}
   {isFullscreen && needsNativeFullscreenPrompt && !isLocked && !isMiniPlayer && onRequestNativeFullscreen && (
-    <div className="absolute bottom-24 sm:bottom-28 left-1/2 -translate-x-1/2 z-50 pointer-events-auto flex items-center gap-1.5 max-w-[calc(100vw-2rem)] rounded-full bg-neutral-950/92 backdrop-blur-xl border border-orange-500/50 shadow-[0_10px_35px_rgba(0,0,0,0.9),0_0_20px_rgba(249,115,22,0.3)] p-1 pl-3 animate-in fade-in zoom-in-95">
+    <div className="absolute bottom-[max(6rem,calc(env(safe-area-inset-bottom)+5rem))] sm:bottom-28 left-1/2 -translate-x-1/2 z-50 pointer-events-auto flex items-center gap-1.5 max-w-[calc(100vw-2rem)] rounded-full bg-neutral-950 border border-orange-500/50 shadow-[0_10px_35px_rgba(0,0,0,0.9),0_0_20px_rgba(249,115,22,0.3)] p-1 pl-3 animate-in fade-in zoom-in-95 motion-reduce:animate-none">
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
           onRequestNativeFullscreen();
         }}
-        className="flex items-center gap-2 text-xs sm:text-sm font-bold text-white hover:text-orange-300 transition-colors cursor-pointer min-h-[44px] pr-1 min-w-0"
+        aria-label="Ativar tela cheia real"
+        className="flex items-center gap-2 text-xs sm:text-sm font-bold text-white hover:text-orange-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black min-h-[44px] pr-1 min-w-0"
       >
         <Maximize2 className="w-4 h-4 text-orange-400 shrink-0" />
         <span className="truncate">Clique aqui ou aperte F para Tela Cheia real</span>
@@ -64,7 +65,7 @@ export const SkinVoiceOverlays: React.FC<SkinVoiceOverlaysProps> = ({
             onDismissNativeFullscreenPrompt();
           }}
           aria-label="Fechar aviso de tela cheia"
-          className="w-11 h-11 rounded-full flex items-center justify-center text-white/60 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+          className="w-11 h-11 rounded-full flex items-center justify-center text-white/60 hover:text-white hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
@@ -74,7 +75,8 @@ export const SkinVoiceOverlays: React.FC<SkinVoiceOverlaysProps> = ({
 
   {/* Feedback Visual Futurista do Assistente de Voz Infinity */}
   {voiceFeedback.visible && (
-    <div className="absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none flex items-center gap-3 px-5 py-2.5 rounded-2xl bg-neutral-950/90 backdrop-blur-2xl border border-white/20 text-white shadow-[0_12px_40px_rgba(0,0,0,0.9),0_0_25px_rgba(249,115,22,0.35)] transition-all duration-300 animate-in fade-in zoom-in-95">
+    <div role="status" aria-live="polite" aria-label={`Assistente Infinity: ${voiceFeedback.text}`}
+    className="absolute top-[max(4rem,calc(env(safe-area-inset-top)+3rem))] sm:top-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none flex items-center gap-3 px-5 py-2.5 rounded-2xl bg-neutral-950 border border-white/20 text-white shadow-[0_12px_40px_rgba(0,0,0,0.9),0_0_25px_rgba(249,115,22,0.35)] transition-all duration-300 animate-in fade-in zoom-in-95 motion-reduce:animate-none">
       {voiceFeedback.type === "listening" ? (
         /* Equalizador Animado de Ondas Sonoras (Soundwave Visualizer) */
         <div className="flex items-center gap-1 h-5 px-1">
@@ -109,4 +111,4 @@ export const SkinVoiceOverlays: React.FC<SkinVoiceOverlaysProps> = ({
   )}
     </>
   );
-};
+});

@@ -25,7 +25,7 @@ interface SkinCenterControlsProps {
   handleTogglePlay: () => void;
 }
 
-export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
+export const SkinCenterControls = React.memo(function SkinCenterControls({
   controlsVisible,
   isSeekingTransition,
   showMediaLoading,
@@ -35,7 +35,7 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
   playerStatus,
   handleSeekRelative,
   handleTogglePlay,
-}) => {
+}: SkinCenterControlsProps) {
   return (
     <>
   {/* ========================================================
@@ -44,8 +44,9 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
       ======================================================== */}
   {/* Spinner Central de Seek quando controles estão ocultos */}
   {!controlsVisible && (isSeekingTransition || showMediaLoading) && !isLocked && (
-    <div className="absolute inset-0 flex items-center justify-center z-25 pointer-events-none transition-opacity duration-200">
-      <div className="p-3.5 sm:p-4 rounded-full bg-black/60 backdrop-blur-md shadow-2xl border border-white/10">
+    <div role="status" aria-label="Carregando"
+      className="absolute inset-0 flex items-center justify-center z-25 pointer-events-none transition-opacity duration-200">
+      <div className="p-3.5 sm:p-4 rounded-full bg-black/80 shadow-2xl border border-white/10">
         <Loader2 className="w-8 h-8 sm:w-10 sm:h-10 text-[#E50914] animate-spin drop-shadow-md" />
       </div>
     </div>
@@ -66,10 +67,11 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
             e.stopPropagation();
             handleSeekRelative(-10);
           }}
-          className={`relative p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer group ${
+          className={`relative min-h-[44px] min-w-[44px] p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black group ${
             controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
           }`}
           title="Voltar 10s"
+          aria-label="Voltar 10 segundos"
         >
           <RotateCcw className="w-8 h-8 sm:w-11 sm:h-11 md:w-13 md:h-13 stroke-[1.6]" />
           <span className="absolute inset-0 flex items-center justify-center text-[9px] sm:text-[11px] md:text-xs font-black pt-0.5 sm:pt-1 pointer-events-none">
@@ -86,10 +88,12 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
         }}
         data-tv-primary="true"
         data-tv-focusable="true"
-        className={`p-2 sm:p-4 text-white hover:scale-110 active:scale-95 transition-all cursor-pointer bg-transparent border-0 outline-none focus:outline-none focus:ring-0 shadow-none ${
+        className={`p-2 sm:p-4 text-white hover:scale-110 active:scale-95 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black bg-transparent border-0 shadow-none rounded-full min-h-[44px] min-w-[44px] ${
           controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
         }`}
         title={playerStatus.paused ? "Reproduzir" : "Pausar"}
+        aria-label={playerStatus.paused ? "Reproduzir" : "Pausar"}
+        aria-pressed={!playerStatus.paused}
       >
         {isSeekingTransition || showMediaLoading ? (
           <Loader2 className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} text-[#E50914] animate-spin drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
@@ -107,10 +111,11 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
             e.stopPropagation();
             handleSeekRelative(10);
           }}
-          className={`relative p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer group ${
+          className={`relative min-h-[44px] min-w-[44px] p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black group ${
             controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
           }`}
           title="Avançar 10s"
+          aria-label="Avançar 10 segundos"
         >
           <RotateCw className="w-8 h-8 sm:w-11 sm:h-11 md:w-13 md:h-13 stroke-[1.6]" />
           <span className="absolute inset-0 flex items-center justify-center text-[9px] sm:text-[11px] md:text-xs font-black pt-0.5 sm:pt-1 pointer-events-none">
@@ -122,4 +127,4 @@ export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
   )}
     </>
   );
-};
+});

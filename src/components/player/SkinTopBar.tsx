@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 import type { usePlayerVoiceAssistant } from "../../hooks/usePlayerVoiceAssistant";
+import { QualityBadge } from "./QualityBadge";
 
 // Barra superior da skin (cadeado, título, PiP, voz, tela cheia, fechar).
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -40,9 +41,12 @@ interface SkinTopBarProps {
   onToggleFullscreen: NetflixPlayerSkinProps['onToggleFullscreen'];
   onClose: NetflixPlayerSkinProps['onClose'];
   handleLockScreen: () => void;
+  /** Opcionais: badge de qualidade/CAM ao lado do título. */
+  quality?: string | null;
+  isCam?: boolean;
 }
 
-export const SkinTopBar: React.FC<SkinTopBarProps> = ({
+export const SkinTopBar = React.memo(function SkinTopBar({
   controlsVisible,
   isLocked,
   isMiniPlayer,
@@ -64,7 +68,9 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
   onToggleFullscreen,
   onClose,
   handleLockScreen,
-}) => {
+  quality,
+  isCam,
+}: SkinTopBarProps) {
   return (
     <>
   {/* ========================================================
@@ -73,7 +79,7 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
       ======================================================== */}
   {!isMiniPlayer && (
     <div
-      className={`absolute top-0 left-0 right-0 z-20 px-3 sm:px-6 pt-2.5 sm:pt-4 flex items-center justify-between gap-2 sm:gap-4 transition-all duration-300 ${
+      className={`absolute top-0 left-0 right-0 z-20 px-3 sm:px-6 pt-[max(0.625rem,env(safe-area-inset-top))] sm:pt-[max(1rem,env(safe-area-inset-top))] [padding-left:max(0.75rem,env(safe-area-inset-left))] [padding-right:max(0.75rem,env(safe-area-inset-right))] flex items-center justify-between gap-2 sm:gap-4 transition-all duration-300 ${
         controlsVisible && !isLocked ? "opacity-100 translate-y-0 pointer-events-auto" : "opacity-0 -translate-y-4 pointer-events-none"
       }`}
     >
@@ -83,16 +89,16 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
         onClick={handleLockScreen}
         title="Bloquear controles da tela"
         aria-label="Bloquear controles da tela"
-        className="group w-8 h-8 sm:w-10 sm:h-10 flex items-center justify-center text-white/90 hover:text-white transition-colors cursor-pointer shrink-0"
+        className="group min-w-[44px] min-h-[44px] flex items-center justify-center text-white/90 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black shrink-0"
       >
         {isLocking ? (
-          <Lock className="w-4 h-4 sm:w-5 sm:h-5 stroke-[1.7] text-orange-500 scale-110 transition-transform animate-pulse shrink-0" />
+          <Lock className="w-4 h-4 sm:w-5 sm:h-5 stroke-[1.7] text-orange-500 scale-110 transition-transform animate-pulse motion-reduce:animate-none shrink-0" />
         ) : (
           <Unlock className="w-4 h-4 sm:w-5 sm:h-5 stroke-[1.7] text-white/80 group-hover:text-white transition-transform group-hover:scale-110 shrink-0" />
         )}
       </button>
     ) : (
-      <div className="w-8 sm:w-10 pointer-events-none"></div>
+      <div className="w-11 pointer-events-none" aria-hidden="true"></div>
     )}
 
     {/* Centro: Título formatado S1:E1 "Pilot" com Centralização Absoluta Perfeita */}
@@ -100,6 +106,7 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
       <span className="text-white text-xs sm:text-sm md:text-base font-semibold tracking-wide drop-shadow truncate block text-center">
         {topTitleText}
       </span>
+      <QualityBadge quality={quality} isCam={isCam} className="hidden xs:inline-flex" />
       {isEffectiveExternal && (
         <span className="hidden xs:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm shrink-0">
           Controles Nativos
@@ -116,13 +123,14 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
             e.stopPropagation();
             onToggleAspectRatio();
           }}
-          className={`p-1.5 sm:p-2 transition-all cursor-pointer rounded-full hover:bg-white/10 flex items-center gap-1 ${
+          className={`min-h-[44px] min-w-[44px] justify-center p-1.5 sm:p-2 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full hover:bg-white/10 flex items-center gap-1 ${
             aspectRatio === "cover"
               ? "text-orange-400 bg-orange-500/20"
               : aspectRatio === "stretch"
               ? "text-amber-400 bg-amber-500/20"
               : "text-white/90 hover:text-white"
           }`}
+          aria-label={`Proporção da tela: ${aspectRatio === "cover" ? "Preencher (Zoom)" : aspectRatio === "stretch" ? "Esticar" : "Ajustar (Padrão)"}. Toque para trocar`}
           title={`Proporção: ${
             aspectRatio === "cover" ? "Preencher (Zoom)" : aspectRatio === "stretch" ? "Esticar" : "Ajustar (Padrão)"
           }`}
@@ -140,10 +148,12 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
           e.stopPropagation();
           handleTogglePiP();
         }}
-        className={`p-1.5 sm:p-2 transition-colors cursor-pointer rounded-full hover:bg-white/10 ${
+        className={`min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 sm:p-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full hover:bg-white/10 ${
           isMiniPlayer ? "text-orange-400 bg-orange-500/20" : "text-white/90 hover:text-white"
         }`}
         title={isMiniPlayer ? "Restaurar Player Normal" : "Mini-Player Flutuante (Picture-in-Picture)"}
+        aria-label={isMiniPlayer ? "Restaurar player normal" : "Mini-player flutuante (picture-in-picture)"}
+        aria-pressed={isMiniPlayer}
       >
         <PictureInPicture2 className="w-4 h-4 sm:w-5 sm:h-5 stroke-[1.8]" />
       </button>
@@ -164,11 +174,12 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
             e.stopPropagation();
             toggleContinuousMode();
           }}
-          className={`p-1.5 sm:p-2 transition-all duration-300 cursor-pointer rounded-full relative flex items-center justify-center min-h-[44px] min-w-[44px] ${
+          className={`p-1.5 sm:p-2 transition-all duration-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full relative flex items-center justify-center min-h-[44px] min-w-[44px] ${
             voiceAwake
-              ? "text-amber-300 border border-orange-500/70 backdrop-blur-md bg-gradient-to-r from-orange-600/40 via-amber-600/35 to-orange-600/40 shadow-[0_0_20px_rgba(249,115,22,0.65)] scale-105"
+              ? "text-amber-300 border border-orange-500/70 bg-gradient-to-r from-orange-600/40 via-amber-600/35 to-orange-600/40 shadow-[0_0_20px_rgba(249,115,22,0.65)] scale-105"
               : "text-white/90 hover:text-white hover:bg-white/10"
           }`}
+          aria-pressed={voiceAwake || voiceContinuous}
           aria-label={
             voiceAwake
               ? "Ouvindo comando de voz. Clique para desativar"
@@ -186,8 +197,8 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
         >
           {voiceAwake ? (
             <div className="relative flex items-center justify-center">
-              <AudioWaveform className="w-5 h-5 sm:w-6 sm:h-6 text-orange-400 stroke-[2.2] animate-pulse" />
-              <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+              <AudioWaveform className="w-5 h-5 sm:w-6 sm:h-6 text-orange-400 stroke-[2.2] animate-pulse motion-reduce:animate-none" />
+              <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-emerald-400 animate-ping motion-reduce:animate-none" />
               <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-emerald-400" />
             </div>
           ) : voiceContinuous ? (
@@ -210,7 +221,7 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
             e.stopPropagation();
             onRequestNativeFullscreen();
           }}
-          className="p-1.5 sm:p-2 text-orange-400 hover:text-orange-300 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 transition-colors cursor-pointer rounded-full min-h-[44px] min-w-[44px] flex items-center justify-center"
+          className="p-1.5 sm:p-2 text-orange-400 hover:text-orange-300 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full min-h-[44px] min-w-[44px] flex items-center justify-center"
           title="Ativar Tela Cheia Real do Navegador (F)"
           aria-label="Ativar Tela Cheia Real do Navegador"
         >
@@ -223,8 +234,9 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
           e.stopPropagation();
           onToggleFullscreen();
         }}
-        className="p-1.5 sm:p-2 text-white/90 hover:text-white transition-colors cursor-pointer rounded-full hover:bg-white/10 min-h-[44px] min-w-[44px] flex items-center justify-center"
+        className="p-1.5 sm:p-2 text-white/90 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full hover:bg-white/10 min-h-[44px] min-w-[44px] flex items-center justify-center"
         title={isFullscreen ? "Sair da Tela Cheia / Widescreen (F)" : "Tela Cheia / Modo Widescreen (F)"}
+        aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"}
       >
         {isFullscreen ? (
           <Minimize2 className="w-5 h-5 sm:w-6 sm:h-6 stroke-[1.8]" />
@@ -238,7 +250,8 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
           e.stopPropagation();
           onClose();
         }}
-        className="p-1.5 sm:p-2 text-white/90 hover:text-white transition-colors cursor-pointer rounded-full hover:bg-white/10"
+        aria-label="Fechar reprodutor"
+        className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 sm:p-2 text-white/90 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full hover:bg-white/10"
         title="Fechar (Esc)"
       >
         <X className="w-5 h-5 sm:w-6 sm:h-6 stroke-[1.8]" />
@@ -248,4 +261,4 @@ export const SkinTopBar: React.FC<SkinTopBarProps> = ({
   )}
     </>
   );
-};
+});

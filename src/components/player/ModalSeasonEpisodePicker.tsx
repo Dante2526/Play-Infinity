@@ -1,4 +1,5 @@
 import type React from "react";
+import { memo } from "react";
 import {
   Layers, Check, Loader2, AlertCircle, ChevronLeft, ChevronRight,
 } from "lucide-react";
@@ -36,7 +37,7 @@ interface ModalSeasonEpisodePickerProps {
   activeEpisodeBtnRef: React.RefObject<HTMLButtonElement | null>;
 }
 
-export function ModalSeasonEpisodePicker({
+export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
   isExpanded,
   isMiniPlayer,
   isNativePiP,
@@ -67,7 +68,7 @@ export function ModalSeasonEpisodePicker({
               <span>Temporada:</span>
             </div>
 
-            <div onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1 bg-black/40 p-1 pb-2 rounded-xl border border-white/5 overflow-x-auto season-scrollbar max-w-full scroll-smooth">
+            <div role="group" aria-label="Temporadas" onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1 bg-black/40 p-1 pb-2 rounded-xl border border-white/5 overflow-x-auto season-scrollbar max-w-full scroll-smooth">
               {availableSeasons.map((s) => {
                 const tmdbEpCount = seriesDetails?.seasons?.find(sn => sn.season_number === s)?.episode_count || 0;
                 const sCount = (s === season && totalSeasonEpisodes > 0)
@@ -79,12 +80,14 @@ export function ModalSeasonEpisodePicker({
                   <button
                     key={s}
                     onClick={() => handleSeasonChange(s)}
-                    className={`relative px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0 ${isCurrent
+                    className={`relative min-h-[44px] min-w-[44px] px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black flex items-center gap-1 shrink-0 ${isCurrent
                         ? "bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold"
                         : seasonDone
                           ? "bg-emerald-950/40 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-900/50"
                           : "text-neutral-400 hover:text-white hover:bg-white/5"
                       }`}
+                    aria-label={seasonDone ? `Temporada ${s}, assistida` : `Temporada ${s}`}
+                    aria-current={isCurrent ? "true" : undefined}
                     title={seasonDone ? `Temporada ${s} (Assistida)` : `Temporada ${s}`}
                   >
                     <span>T{s}</span>
@@ -103,7 +106,8 @@ export function ModalSeasonEpisodePicker({
               return (
                 <button
                   onClick={() => markSeasonWatched(resolvedId, season, totalSeasonEpisodes, !isCurrentSeasonDone)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all border cursor-pointer shrink-0 ${isCurrentSeasonDone
+                  aria-pressed={isCurrentSeasonDone}
+                  className={`min-h-[44px] px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all border cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black shrink-0 ${isCurrentSeasonDone
                       ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
                       : "bg-white/5 text-neutral-300 border-white/10 hover:text-white hover:bg-white/10 hover:border-white/20"
                     }`}
@@ -131,12 +135,12 @@ export function ModalSeasonEpisodePicker({
 
           {/* Bloco de Episódios */}
           {isCheckingEpisodes ? (
-            <div className="flex items-center gap-2 text-sm text-neutral-400 py-1.5 px-3 bg-white/5 rounded-xl border border-white/5">
+            <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm text-neutral-400 py-1.5 px-3 bg-white/5 rounded-xl border border-white/5">
               <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
               <span>Verificando episódios...</span>
             </div>
           ) : episodeNumbers.length === 0 ? (
-            <div className="flex items-center gap-2 text-sm text-red-400 py-1.5 px-3 bg-red-950/30 rounded-xl border border-red-500/20">
+            <div role="alert" className="flex items-center gap-2 text-sm text-red-400 py-1.5 px-3 bg-red-950/30 rounded-xl border border-red-500/20">
               <AlertCircle className="w-4 h-4" />
               <span>Temporada não disponível no momento.</span>
             </div>
@@ -144,14 +148,15 @@ export function ModalSeasonEpisodePicker({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 onClick={() => handleEpisodeChange(episode - 1)}
+                aria-label="Episódio anterior"
                 disabled={episode <= 1}
-                className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer active:scale-95"
+                className="min-h-[44px] min-w-[44px] justify-center px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black active:scale-95"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Anterior</span>
               </button>
 
-              <div onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1.5 overflow-x-auto season-scrollbar py-1 pb-2 px-0.5 max-w-[240px] sm:max-w-[400px] md:max-w-[500px] scroll-smooth">
+              <div role="group" aria-label="Episódios" onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1.5 overflow-x-auto season-scrollbar py-1 pb-2 px-0.5 max-w-[240px] sm:max-w-[400px] md:max-w-[500px] scroll-smooth">
                 {episodeNumbers.map((ep) => {
                   const watched = isEpisodeWatched(resolvedId, season, ep);
                   const isCurrent = episode === ep;
@@ -160,8 +165,10 @@ export function ModalSeasonEpisodePicker({
                       key={ep}
                       ref={isCurrent ? activeEpisodeBtnRef : null}
                       onClick={() => handleEpisodeChange(ep)}
+                      aria-label={watched ? `Episódio ${ep}, assistido` : `Episódio ${ep}`}
+                      aria-current={isCurrent ? "true" : undefined}
                       title={watched ? `Episódio ${ep} (Assistido)` : `Episódio ${ep}`}
-                      className={`relative w-8 h-8 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center shrink-0 ${isCurrent
+                      className={`relative min-w-[44px] min-h-[44px] rounded-xl text-xs font-bold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black flex items-center justify-center shrink-0 ${isCurrent
                           ? "bg-gradient-to-tr from-orange-600 to-amber-500 text-white shadow-lg shadow-orange-600/30 scale-105 border border-orange-400/40"
                           : watched
                             ? "bg-emerald-950/40 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-900/60 hover:border-emerald-400/60"
@@ -183,9 +190,10 @@ export function ModalSeasonEpisodePicker({
               </div>
 
               <button
+                aria-label="Próximo episódio"
                 onClick={() => handleEpisodeChange(nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1)}
                 disabled={episode >= totalSeasonEpisodes && !availableSeasons.some(s => s > season)}
-                className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer active:scale-95"
+                className="min-h-[44px] min-w-[44px] justify-center px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black active:scale-95"
               >
                 <span className="hidden sm:inline">Próximo</span>
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -194,7 +202,8 @@ export function ModalSeasonEpisodePicker({
               {/* Botão de Toggle Manual do Episódio Atual */}
               <button
                 onClick={() => toggleEpisodeWatched(resolvedId, season, episode)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer backdrop-blur-sm active:scale-95 ${isEpisodeWatched(resolvedId, season, episode)
+                aria-pressed={isEpisodeWatched(resolvedId, season, episode)}
+                className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black active:scale-95 ${isEpisodeWatched(resolvedId, season, episode)
                     ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
                     : "bg-white/5 text-neutral-300 border-white/10 hover:text-white hover:bg-white/10 hover:border-white/20"
                   }`}
@@ -214,4 +223,4 @@ export function ModalSeasonEpisodePicker({
       )}
     </>
   );
-}
+});

@@ -1,0 +1,155 @@
+// Preferências persistentes do player VOD (Frente C): velocidade, volume,
+// brilho, legenda e autoplay do próximo episódio. Puro/testável: storage
+// entra por parâmetro (default localStorage) e todo valor é normalizado —
+// dado corrompido/antigo nunca quebra a abertura do modal.
+
+export const PLAYER_PREFS_STORAGE_KEY = "playinfinity_player_prefs_v1";
+
+/** Velocidades oferecidas; inclui 1.75x/2x (antes o menu parava em 1.5x). */
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+export const MAX_PLAYBACK_RATE = 2;
+export const AUTOPLAY_COUNTDOWN_SECONDS = 10;
+/** Stall contínuo acima disto vira aviso de conexão lenta. */
+export const SLOW_CONNECTION_STALL_MS = 8000;
+
+export interface PlayerPrefs {
+  playbackRate: number;
+  volume: number; // 0..1
+  brightness: number; // 0.2..1.2 (faixa do slider da skin)
+  subtitleEnabled: boolean;
+  subtitleLanguage: string | null;
+  autoplayNext: boolean;
+}
+
+export const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
+  playbackRate: 1,
+  volume: 1,
+  brightness: 1,
+  subtitleEnabled: true,
+  subtitleLanguage: null,
+  autoplayNext: true,
+};
+
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+/** Snap pra velocidade oferecida mais próxima, teto 2x. Inválido => 1. */
+export function normalizePlaybackRate(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  const clamped = clamp(n, PLAYBACK_RATES[0], MAX_PLAYBACK_RATE);
+  return PLAYBACK_RATES.reduce((best, rate) =>
+    Math.abs(rate - clamped) < Math.abs(best - clamped) ? rate : best, 1 as number);
+}
+
+export function normalizePlayerPrefs(raw: unknown): PlayerPrefs {
+  const p = (raw && typeof raw === "object" ? raw : {}) as Partial<PlayerPrefs>;
+  const volume = Number(p.volume);
+  const brightness = Number(p.brightness);
+  return {
+    playbackRate: normalizePlaybackRate(p.playbackRate),
+    volume: Number.isFinite(volume) ? clamp(volume, 0, 1) : DEFAULT_PLAYER_PREFS.volume,
+    brightness: Number.isFinite(brightness) ? clamp(brightness, 0.2, 1.2) : DEFAULT_PLAYER_PREFS.brightness,
+    subtitleEnabled: typeof p.subtitleEnabled === "boolean" ? p.subtitleEnabled : DEFAULT_PLAYER_PREFS.subtitleEnabled,
+    subtitleLanguage: typeof p.subtitleLanguage === "string" && p.subtitleLanguage ? p.subtitleLanguage : null,
+    autoplayNext: typeof p.autoplayNext === "boolean" ? p.autoplayNext : DEFAULT_PLAYER_PREFS.autoplayNext,
+  };
+}
+
+export function loadPlayerPrefs(storage: StorageLike | null = defaultStorage()): PlayerPrefs {
+  try {
+    const raw = storage?.getItem(PLAYER_PREFS_STORAGE_KEY);
+    return normalizePlayerPrefs(raw ? JSON.parse(raw) : null);
+  } catch {
+    return { ...DEFAULT_PLAYER_PREFS };
+  }
+}
+
+export function savePlayerPrefs(prefs: PlayerPrefs, storage: StorageLike | null = defaultStorage()): PlayerPrefs {
+  const normalized = normalizePlayerPrefs(prefs);
+  try {
+    storage?.setItem(PLAYER_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch { /* quota/TV sem storage: preferência só não persiste */ }
+  return normalized;
+}
+
+export function updatePlayerPrefs(
+  patch: Partial<PlayerPrefs>,
+  storage: StorageLike | null = defaultStorage(),
+): PlayerPrefs {
+  return savePlayerPrefs({ ...loadPlayerPrefs(storage), ...patch }, storage);
+}
+
+/**
+ * Reconexão (volta do online / retry): servidor ATUAL primeiro, depois o
+ * preferido salvo, só então o primeiro da lista. Nunca pula direto pro
+ * servers[0] descartando onde o usuário estava.
+ */
+export function resolveReconnectServerKey(input: {
+  serverKeys: string[];
+  currentKey?: string | null;
+  preferredKey?: string | null;
+}): string | null {
+  const { serverKeys, currentKey, preferredKey } = input;
+  if (currentKey && serverKeys.includes(currentKey)) return currentKey;
+  if (preferredKey && serverKeys.includes(preferredKey)) return preferredKey;
+  return serverKeys[0] ?? null;
+}
+
+/** Estágio textual do loading conforme o tempo de espera. */
+export function loadingStageLabel(elapsedMs: number, opts: { verifyingServers?: boolean } = {}): string {
+  if (opts.verifyingServers && elapsedMs < 4000) return "Verificando servidores com o conteúdo…";
+  if (elapsedMs < 2500) return "Conectando ao servidor…";
+  if (elapsedMs < 6000) return "Carregando o vídeo…";
+  if (elapsedMs < 12000) return "Quase lá — preparando a reprodução…";
+  return "A conexão está demorando mais que o normal…";
+}
+
+export function isSlowConnectionStall(stallMs: number): boolean {
+  return stallMs >= SLOW_CONNECTION_STALL_MS;
+}
+
+export interface IntroMarker { start: number; end: number }
+
+/**
+ * Pular abertura contextual: com marcador válido e posição dentro dele,
+ * salta até o fim do marcador. Sem marcador (caso atual dos provedores),
+ * mantém o salto fixo configurado — comportamento seguro existente.
+ */
+export function introSkipSeconds(input: {
+  marker?: IntroMarker | null;
+  currentTime: number;
+  fallbackSeconds: number;
+}): { seconds: number; contextual: boolean } {
+  const { marker, currentTime, fallbackSeconds } = input;
+  if (
+    marker && Number.isFinite(marker.start) && Number.isFinite(marker.end) &&
+    marker.end > marker.start && currentTime >= marker.start && currentTime < marker.end
+  ) {
+    return { seconds: Math.max(1, Math.round(marker.end - currentTime)), contextual: true };
+  }
+  return { seconds: fallbackSeconds, contextual: false };
+}
+
+/** Alvo do autoplay: próximo episódio disponível ou 1º da próxima temporada. */
+export function nextEpisodeTarget(input: {
+  season: number;
+  episode: number;
+  episodeNumbers: number[];
+  availableSeasons: number[];
+}): { season: number; episode: number; isNextSeason: boolean } | null {
+  const nextEp = input.episodeNumbers.filter((n) => n > input.episode).sort((a, b) => a - b)[0];
+  if (nextEp) return { season: input.season, episode: nextEp, isNextSeason: false };
+  const nextSeason = input.availableSeasons.filter((s) => s > input.season).sort((a, b) => a - b)[0];
+  if (nextSeason) return { season: nextSeason, episode: 1, isNextSeason: true };
+  return null;
+}

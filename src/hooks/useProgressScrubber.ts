@@ -2,7 +2,12 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import type React from "react";
 import { getTimelinePreviewImages } from "../services/tmdb";
 
-// Scrubber da timeline da skin: estado de arraste/hover, previews TMDB,
+// Scrubber da timeline da skin: estado de arraste/hover, previews TMDB
+// LAZY (só busca no primeiro hover/toque na timeline, sem pré-carregar
+// imagens: a maioria nunca faz scrub e não deve pagar rede/GPU por isso).
+// Honestidade: os stills do TMDB são ilustrativos — podem ser de outro
+// episódio/backdrop da série, NÃO o frame exato do segundo apontado.
+// Quem renderiza deve rotular (ScrubPreviewCard isIllustrative).
 // seek absoluto ao soltar (com transição e resume) e listeners globais
 // enquanto arrasta. Extraído de NetflixPlayerSkin.tsx (Fase 2 da
 // refatoração, sem mudança de comportamento).
@@ -61,9 +66,20 @@ export function useProgressScrubber({
   const [hoverPosPercent, setHoverPosPercent] = useState<number>(0);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const [timelinePreviews, setTimelinePreviews] = useState<string[]>([]);
-
-  // Carrega lista de miniaturas de cenas reais (TMDB) para prévia na barra de progresso
+  // Demanda de preview: só vira true no primeiro hover/toque na timeline.
+  const [previewsRequested, setPreviewsRequested] = useState<boolean>(false);
+  const requestTimelinePreviews = useCallback(() => {
+    setPreviewsRequested((prev) => (prev ? prev : true));
+  }, []);
+  // Troca de título/episódio zera demanda e previews do anterior.
   useEffect(() => {
+    setPreviewsRequested(false);
+    setTimelinePreviews([]);
+  }, [tmdbId, mediaId, isSeries, season, episode]);
+
+  // Busca miniaturas ilustrativas (TMDB) só sob demanda de scrub/hover.
+  useEffect(() => {
+    if (!previewsRequested) return;
     let isMounted = true;
     const fetchPreviews = async () => {
       const targetId = tmdbId || (mediaId && !String(mediaId).startsWith('tt') ? Number(mediaId) : null);
@@ -79,12 +95,9 @@ export function useProgressScrubber({
           isSeries ? episode : undefined
         );
         if (isMounted && imgs.length > 0) {
+          // Sem preload em massa: o <img> do card carrega só a imagem
+          // exibida (loading=lazy); as demais só se o hover passar por elas.
           setTimelinePreviews(imgs);
-          // Pré-carrega as 12 primeiras imagens na memória para troca sem delay
-          imgs.slice(0, 12).forEach((url) => {
-            const preImg = new Image();
-            preImg.src = url;
-          });
         }
       } catch (err) {
         console.warn("[NetflixPlayerSkin] Erro ao carregar miniaturas de timeline:", err);
@@ -93,7 +106,7 @@ export function useProgressScrubber({
 
     fetchPreviews();
     return () => { isMounted = false; };
-  }, [tmdbId, mediaId, isSeries, season, episode]);
+  }, [previewsRequested, tmdbId, mediaId, isSeries, season, episode]);
 
   // Controle da Barra de Progresso (Scrubber) com Fidelidade de Toque e Suporte a Rotação
   const getTimeFromEvent = useCallback((clientX: number, clientY: number): number => {
@@ -113,6 +126,7 @@ export function useProgressScrubber({
 
   const handleProgressBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!progressBarRef.current || duration <= 0) return;
+    requestTimelinePreviews();
     const time = getTimeFromEvent(e.clientX, e.clientY);
     const posPercent = (time / duration) * 100;
     setHoverPosPercent(posPercent);
@@ -127,6 +141,7 @@ export function useProgressScrubber({
   const handleProgressBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (isLocked || duration <= 0) return;
+    requestTimelinePreviews();
     wasPlayingBeforeScrubRef.current = !paused;
     const time = getTimeFromEvent(e.clientX, e.clientY);
     const posPercent = (time / duration) * 100;
@@ -140,6 +155,7 @@ export function useProgressScrubber({
   const handleProgressBarTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (isLocked || duration <= 0) return;
+    requestTimelinePreviews();
     const touch = e.touches[0];
     if (!touch) return;
     wasPlayingBeforeScrubRef.current = !paused;
@@ -250,6 +266,9 @@ export function useProgressScrubber({
     hoverPosPercent,
     progressBarRef,
     timelinePreviews,
+    // Stills TMDB não são o frame do segundo: rotular como ilustrativo.
+    timelinePreviewsAreIllustrative: true as const,
+    requestTimelinePreviews,
     handleProgressBarMouseMove,
     handleProgressBarMouseDown,
     handleProgressBarTouchStart,

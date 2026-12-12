@@ -257,13 +257,24 @@ test('promotes widescreen -> native browser fullscreen on F, doubleClick or prom
   const modalSrc = fs.readFileSync(path.join(root, 'src/components/VideoPlayerModal.tsx'), 'utf8');
   const skinSrc = fs.readFileSync(path.join(root, 'src/components/NetflixPlayerSkin.tsx'), 'utf8');
 
-  // Impede disparo duplicado da tecla F/S/N entre VideoPlayerModal e NetflixPlayerSkin
-  assert.match(modalSrc, /const handleKeyDown = \(e: KeyboardEvent\) => \{\s*if \(e\.defaultPrevented\) return;/);
+  // Dono único do teclado: a skin, via resolvePlayerShortcut. O modal
+  // NÃO tem handler/listener de keydown — tratar F/S/N nos dois lugares
+  // disparava a ação (toggle de fullscreen) duas vezes.
+  assert.doesNotMatch(modalSrc, /const handleKeyDown = \(e: KeyboardEvent\)/);
+  assert.doesNotMatch(modalSrc, /addEventListener\(["']keydown["']/);
+  const shortcutsSrc = fs.readFileSync(path.join(root, 'src/utils/playerKeyboardShortcuts.ts'), 'utf8');
+  assert.match(shortcutsSrc, /case "f":\s*return \{ type: "toggle-fullscreen" \};/);
+  // Exatamente um listener de keydown na skin, resolvendo pela função pura
+  assert.equal((skinSrc.match(/window\.addEventListener\("keydown", handleKeyDown\)/g) || []).length, 1);
+  assert.match(skinSrc, /const action = resolvePlayerShortcut\(e, \{/);
+  // F promove uma única vez: com prompt pendente pede fullscreen nativo,
+  // senão alterna — nunca os dois.
+  assert.match(skinSrc, /case "toggle-fullscreen":\s*if \(needsNativeFullscreenPrompt && onRequestNativeFullscreen\) onRequestNativeFullscreen\(\);\s*else onToggleFullscreen\(\);\s*break;/);
   // Propaga fallback de tela cheia nativa bloqueada sem gesto do usuário
   assert.match(modalSrc, /setNativeFsPending\(!nativeActive\)/);
   assert.match(modalSrc, /needsNativeFullscreenPrompt=\{nativeFsPending && isExpanded && !isFullscreen/);
-  // Skin promove para tela cheia real do navegador em F, doubleClick ou clique no aviso
-  assert.match(skinSrc, /if \(needsNativeFullscreenPrompt && onRequestNativeFullscreen\)/);
+  // doubleClick também promove para tela cheia real do navegador
+  assert.match(skinSrc, /needsNativeFullscreenPrompt && onRequestNativeFullscreen\s*\? onRequestNativeFullscreen\s*: onToggleFullscreen/);
   const voiceOverlaysSrc = fs.readFileSync(path.join(root, 'src/components/player/SkinVoiceOverlays.tsx'), 'utf8');
   assert.match(voiceOverlaysSrc, /Clique aqui ou aperte F para Tela Cheia real/);
 });

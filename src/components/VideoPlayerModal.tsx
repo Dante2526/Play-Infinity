@@ -29,6 +29,7 @@ import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
+import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, loadingStageLabel, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
 import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
@@ -165,6 +166,30 @@ export function VideoPlayerModal({
   const [blockedAdsCount, setBlockedAdsCount] = useState<number>(0);
   const [antiAdShield, setAntiAdShield] = useState<boolean>(true);
   const [autoNextNotice, setAutoNextNotice] = useState<{ nextEp: number } | null>(null);
+  // === Frente C: prefs persistentes + offline/loading/autoplay ===
+  const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(() => loadPlayerPrefs());
+  const playerPrefsRef = useRef(playerPrefs);
+  const updatePrefs = useCallback((patch: Partial<PlayerPrefs>) => {
+    const next = updatePlayerPrefs(patch);
+    playerPrefsRef.current = next;
+    setPlayerPrefs(next);
+    return next;
+  }, []);
+  const [isOffline, setIsOffline] = useState<boolean>(() => typeof navigator !== "undefined" && !navigator.onLine);
+  const [reconnectedNotice, setReconnectedNotice] = useState(false);
+  const [slowConnection, setSlowConnection] = useState(false);
+  const slowConnectionRef = useRef(false);
+  const setSlow = useCallback((v: boolean) => { if (slowConnectionRef.current !== v) { slowConnectionRef.current = v; setSlowConnection(v); } }, []);
+  const [loadingElapsedMs, setLoadingElapsedMs] = useState(0);
+  const [autoplayCountdown, setAutoplayCountdown] = useState<{ season: number; episode: number; isNextSeason: boolean; secondsLeft: number } | null>(null);
+  const [showEndScreen, setShowEndScreen] = useState(false);
+  const autoplayCountdownRef = useRef<typeof autoplayCountdown>(null);
+  autoplayCountdownRef.current = autoplayCountdown;
+  const prefsAppliedForRef = useRef<string>("");
+  const prefsAppliedAtRef = useRef(0);
+  const lastAdvanceRef = useRef<{ time: number; at: number; playing: boolean }>({ time: 0, at: Date.now(), playing: false });
+  const introMarkerRef = useRef<IntroMarker | null>(null);
+  const episodeNavRef = useRef<{ episodeNumbers: number[]; availableSeasons: number[] }>({ episodeNumbers: [], availableSeasons: [] });
   // Lista de server_keys bloqueados para o tmdbId atual (vindos do painel admin)
   const [blockedServerKeys, setBlockedServerKeys] = useState<Set<string>>(new Set());
   // Controle do overlay anti-flash: permanece preto até a skin estética estar pronta
@@ -941,6 +966,7 @@ export function VideoPlayerModal({
   // Ref para leitura da lista de servidores sem forçar re-execução de effects
   const serversRef = useRef(servers);
   serversRef.current = servers;
+  episodeNavRef.current = { episodeNumbers, availableSeasons };
 
   const prepareStartup = async (targetSeason:number,targetEpisode:number,epoch:number,preferred?:string,keys?:string[],refresh=false,userPreferred=false):Promise<string|null|undefined> => {
     startupControllerRef.current?.abort();const controller=new AbortController();startupControllerRef.current=controller;
@@ -1619,6 +1645,25 @@ export function VideoPlayerModal({
         if (typeof data.duration === "number" && data.duration > 0) {
           lastKnownDurationRef.current = data.duration;
         }
+        // Frente C: avanço real do relógio alimenta o aviso de conexão
+        // lenta; rate/volume só persistem DEPOIS de aplicar as prefs salvas
+        // (status inicial 1x/100% não apaga a preferência do usuário).
+        if (incomingTime > lastAdvanceRef.current.time + 0.25) {
+          lastAdvanceRef.current = { time: incomingTime, at: Date.now(), playing: isPaused === false };
+          setSlow(false);
+        } else if (isPaused !== undefined) {
+          lastAdvanceRef.current.playing = isPaused === false;
+          if (isPaused === true) { lastAdvanceRef.current.at = Date.now(); setSlow(false); }
+        }
+        if (prefsAppliedForRef.current === `${season}:${episode}:${selectedServerKey}` && Date.now() - prefsAppliedAtRef.current > 3000) {
+          const patch: Partial<PlayerPrefs> = {};
+          if (typeof data.playbackRate === "number" && Math.abs(normalizePlaybackRate(data.playbackRate) - playerPrefsRef.current.playbackRate) > 0.01) patch.playbackRate = data.playbackRate;
+          if (typeof data.volume === "number" && data.muted !== true && Math.abs(data.volume - playerPrefsRef.current.volume) > 0.01) patch.volume = data.volume;
+          if (Object.keys(patch).length) updatePrefs(patch);
+        }
+        if (autoplayCountdownRef.current && lastKnownDurationRef.current > 0 && lastKnownDurationRef.current - incomingTime > 30) {
+          setAutoplayCountdown(null); // usuário voltou: countdown não faz mais sentido
+        }
         const resumeTargetBeforeUpdate = lastKnownTimeRef.current;
         // Status esparso, 2x e resume longo também provam reprodução; os
         // guards de transição/epoch acima já descartaram status stale.
@@ -1676,6 +1721,18 @@ export function VideoPlayerModal({
             }
 
             playbackConfirmedRef.current = true;
+            // Frente C: restaura velocidade/volume salvos uma vez por
+            // episódio+servidor. Volume 100% não é enviado (não desmuta
+            // autoplay mudo); rate 1x idem.
+            const prefsKey = `${season}:${episode}:${selectedServerKey}`;
+            if (prefsAppliedForRef.current !== prefsKey) {
+              prefsAppliedForRef.current = prefsKey;
+              prefsAppliedAtRef.current = Date.now();
+              const prefs = playerPrefsRef.current;
+              const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
+              if (prefs.playbackRate !== 1) target?.postMessage({ type: "SET_PLAYBACK_RATE", rate: prefs.playbackRate }, "*");
+              if (prefs.volume < 1) target?.postMessage({ type: "SET_VOLUME", volume: prefs.volume }, "*");
+            }
             setPlayerSkinReady(true);
             setIsLoading(false);
             setIframeVisible(true);
@@ -1723,10 +1780,18 @@ export function VideoPlayerModal({
         (event.data.type === "PLAYER_EVENT" && event.data.data?.event === "ended");
 
       if (isEnded) {
-        // Ao encerrar o vídeo, apenas marca o episódio atual como assistido e mantém a tela aguardando o clique do usuário
         if (isSeries && resolvedId) {
           markEpisodeWatched(resolvedId, season, episode, true);
-          console.log(`[Player Video Ended] Episódio ${episode} finalizado. Marcado como assistido. Aguardando ação do usuário.`);
+        }
+        // Frente C: próximo episódio com countdown cancelável (respeita a
+        // preferência); sem autoplay/sem próximo ou filme => tela de fim.
+        const target = isSeries ? nextEpisodeTarget({ season, episode, ...episodeNavRef.current }) : null;
+        if (target && playerPrefsRef.current.autoplayNext) {
+          setAutoplayCountdown({ ...target, secondsLeft: AUTOPLAY_COUNTDOWN_SECONDS });
+          setShowEndScreen(false);
+        } else {
+          setAutoplayCountdown(null);
+          setShowEndScreen(true);
         }
       } else if (event.data.type === "WATCHPLAY_DIAGNOSTIC") {
         // Diagnóstico interno do iframe (ex.: mse_timeout/mse_codec/
@@ -1735,6 +1800,8 @@ export function VideoPlayerModal({
         console.info(`[VideoPlayerModal] Diagnóstico do player (${event.data.provider || selectedServerKey}): ${event.data.reason || "desconhecido"}`);
       } else if (event.data.type === "WATCHPLAY_INTRO_ACTIVE") {
         setIsIntroActive(!!event.data.active);
+        const m = event.data.introMarker;
+        introMarkerRef.current = m && typeof m.start === "number" && typeof m.end === "number" ? m : null;
       } else if (event.data.type === "WATCHPLAY_INTRO_SKIPPED") {
         const sec = event.data.seconds || skipDurationSeconds;
         setSkipNotice(`Abertura pulada (+${sec}s)`);
@@ -1911,7 +1978,7 @@ export function VideoPlayerModal({
           }
           case "SET_PLAYBACK_RATE": {
             if (typeof cmd.rate === "number" && cmd.rate > 0) {
-              video.playbackRate = cmd.rate;
+              video.playbackRate = normalizePlaybackRate(cmd.rate);
               sendLocalStatus();
             }
             break;
@@ -1973,25 +2040,61 @@ export function VideoPlayerModal({
     };
   }, [isOfflineMediaUrl, activeIframeUrl]);
 
-  // Recuperação automática em caso de queda e retorno de conexão com a internet
+  // Frente C: banner offline + reconexão no servidor ATUAL (depois o
+  // preferido salvo), preservando a posição via handleServerSwitch
+  // automático (resume por ?t=/seek). Sem erro/stall, voltar online não
+  // reinicia um vídeo que seguiu do buffer.
   useEffect(() => {
+    if (!isOpen) return;
+    const handleOffline = () => setIsOffline(true);
     const handleOnline = () => {
-      if (error) {
-        console.log("[VideoPlayerModal] Conexão restaurada. Tentando reconectar servidor automaticamente...");
-        fallbackAttemptsRef.current.clear();
-    startupExpandedRef.current=false;
-        setError(null);
-        setIsLoading(true);
-        const srv = servers[0];
-        if (srv) {
-          handleServerSwitch(srv.key);
-        }
+      setIsOffline(false);
+      if (!error && !slowConnection) {
+        setReconnectedNotice(true);
+        setTimeout(() => setReconnectedNotice(false), 3000);
+        return;
       }
+      let preferred: string | null = null;
+      try { preferred = normalizeVisibleServerKey(localStorage.getItem(`preferred_server_${tmdbId}`), servers); } catch {}
+      const key = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferred });
+      if (!key) return;
+      console.log(`[VideoPlayerModal] Conexão restaurada. Reconectando em ${key} na posição ${Math.floor(lastKnownTimeRef.current)}s...`);
+      fallbackAttemptsRef.current.clear();
+      startupExpandedRef.current = false;
+      setSlow(false);
+      setError(null);
+      setIsLoading(true);
+      void handleServerSwitch(key, true);
     };
-
+    window.addEventListener("offline", handleOffline);
     window.addEventListener("online", handleOnline);
-    return () => window.removeEventListener("online", handleOnline);
-  }, [error, servers, handleServerSwitch]);
+    return () => {
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [isOpen, error, slowConnection, servers, selectedServerKey, tmdbId, handleServerSwitch]);
+
+  // Frente C: estágios de loading + detecção de stall prolongado.
+  useEffect(() => {
+    if (!isOpen) return;
+    const loadingSince = Date.now();
+    const tick = setInterval(() => {
+      if (isLoading || !iframeVisible) setLoadingElapsedMs(Date.now() - loadingSince);
+      const adv = lastAdvanceRef.current;
+      if (!isOffline && playbackConfirmedRef.current && adv.playing && isSlowConnectionStall(Date.now() - adv.at)) {
+        setSlow(true);
+      }
+    }, 500);
+    return () => clearInterval(tick);
+  }, [isOpen, isLoading, iframeVisible, isOffline, season, episode, selectedServerKey]);
+
+  // Trocar de episódio/temporada ou fechar limpa countdown/tela de fim.
+  useEffect(() => {
+    setAutoplayCountdown(null);
+    setShowEndScreen(false);
+    setSlow(false);
+    lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
+  }, [season, episode, isOpen]);
 
   // Navegação episódio/temporada + skip intro (hook extraído na Fase 4)
   const { handleSkipIntro, handleUndoSkip, handleChangeSkipDuration, handleEpisodeChange, handleSeasonChange } =
@@ -2009,6 +2112,39 @@ export function VideoPlayerModal({
       prepareStartup, lookupMixdropFileId, buildBalancedMixdropUrl, buildMixdropFallbackUrl,
       resolveStreamIframeUrl,
     });
+  // Frente C: countdown do autoplay (cancelável nos botões do card).
+  useEffect(() => {
+    if (!autoplayCountdown) return;
+    if (autoplayCountdown.secondsLeft <= 0) {
+      const target = autoplayCountdown;
+      setAutoplayCountdown(null);
+      if (target.isNextSeason) void handleSeasonChange(target.season);
+      else void handleEpisodeChange(target.episode);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setAutoplayCountdown((prev) => prev ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev);
+    }, 1000);
+    return () => clearTimeout(timer);
+    // handleEpisode/SeasonChange são estáveis o bastante p/ este efeito;
+    // incluí-los reiniciaria o countdown a cada render do modal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoplayCountdown]);
+
+
+  // Frente C: restaura a legenda preferida (por rótulo) uma vez por
+  // episódio, quando as alternativas chegam. Sem match, fica a padrão.
+  const subtitleRestoredForRef = useRef<string>("");
+  useEffect(() => {
+    const key = `${season}:${episode}:${subtitleAlternatives.length}`;
+    if (!isOpen || !subtitleAlternatives.length || subtitleRestoredForRef.current === key) return;
+    subtitleRestoredForRef.current = key;
+    const lang = playerPrefsRef.current.subtitleLanguage;
+    if (!playerPrefsRef.current.subtitleEnabled || !lang) return;
+    const idx = subtitleAlternatives.findIndex((alt) => alt.label === lang);
+    if (idx >= 0 && idx !== activeSubtitleIdx) handleSelectSubtitleAlternative(idx);
+  }, [isOpen, season, episode, subtitleAlternatives, activeSubtitleIdx, handleSelectSubtitleAlternative]);
+
 
   // Auto-corrige quando um episódio além do limite da temporada (ex: S1E11 em temporada de 10 eps)
   // foi solicitado antes dos metadados da temporada carregarem ou veio salvo do Continue Assistindo
@@ -2300,33 +2436,9 @@ export function VideoPlayerModal({
     setIsRotated((prev) => !prev);
   };
 
-  // Atalhos de teclado para navegar pelos episódios sem sair da tela cheia
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      // Nunca sequestra atalhos do navegador/sistema (Ctrl+F, Cmd+S, Alt+...)
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      // Não intercepta se estiver digitando em campo de texto
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-
-      // S/N/F pertencem exclusivamente à NetflixPlayerSkin, que está sempre
-      // montada com o modal aberto (inclusive offline/externo). Tratar aqui
-      // também fazia S pular a abertura 2x, F alternar fullscreen 2x e N
-      // disparar duas trocas de episódio. Aqui fica só o P (anterior), que a
-      // skin não trata.
-      if (e.key === "p" || e.key === "P") {
-        if (isSeries && episode > 1) {
-          e.preventDefault();
-          handleEpisodeChange(episode - 1);
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isSeries, episode, season, resolvedId, skipDurationSeconds]);
+  // Atalhos de teclado (S/N/F/P inclusive) têm dono único: a
+  // NetflixPlayerSkin, via resolvePlayerShortcut. Tratar aqui também
+  // disparava a ação duas vezes.
 
   if (!isOpen) return null;
 
@@ -2463,6 +2575,56 @@ export function VideoPlayerModal({
               handleUndoSkip={handleUndoSkip}
             />
 
+            {/* Frente C: banners offline/lenta, estágio de loading,
+                countdown de autoplay e tela de fim (no modal, sem tocar
+                na skin nem no contrato modal↔skin). */}
+            {(isOffline || reconnectedNotice || slowConnection) && !isMiniPlayer && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[70] pointer-events-none px-3.5 py-2 rounded-full bg-black/85 border border-white/15 text-white text-xs font-semibold shadow-xl flex items-center gap-2">
+                <span className={`w-2 h-2 rounded-full ${isOffline ? "bg-red-500" : slowConnection ? "bg-amber-400" : "bg-emerald-400"}`} />
+                {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Conexão lenta — o vídeo está carregando…" : "Conexão restaurada"}
+              </div>
+            )}
+            {!error && (isLoading || !iframeVisible) && (
+              <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[60] pointer-events-none text-center">
+                <p className="text-xs font-medium text-neutral-300">{loadingStageLabel(loadingElapsedMs, { verifyingServers: startupVerifiedIdentity !== healthIdentity })}</p>
+                {isOffline && <p className="text-[11px] text-red-300 mt-1">Você está offline.</p>}
+              </div>
+            )}
+            {autoplayCountdown && (
+              <div className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 backdrop-blur-xl border border-white/15 rounded-2xl p-4 shadow-2xl text-white">
+                <p className="text-[11px] font-black uppercase tracking-wider text-neutral-300">Próximo episódio em {autoplayCountdown.secondsLeft}s</p>
+                <p className="text-sm font-bold mt-1">Temporada {autoplayCountdown.season} • Episódio {autoplayCountdown.episode}</p>
+                <div className="h-1 bg-white/10 rounded-full mt-3 overflow-hidden"><div className="h-full bg-orange-500 transition-all duration-1000" style={{ width: `${(autoplayCountdown.secondsLeft / AUTOPLAY_COUNTDOWN_SECONDS) * 100}%` }} /></div>
+                <div className="flex gap-2 mt-3">
+                  <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
+                  <button onClick={() => setAutoplayCountdown(null)} className="flex-1 py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
+                </div>
+                <button onClick={() => { updatePrefs({ autoplayNext: false }); setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
+              </div>
+            )}
+            {showEndScreen && !autoplayCountdown && (
+              <div className="absolute inset-0 z-[70] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-center p-6">
+                <p className="text-white font-bold text-base">{isSeries ? `Fim do Episódio ${episode}` : "Fim do filme"}</p>
+                <p className="text-xs text-neutral-400 max-w-sm">{title}</p>
+                <div className="flex gap-2 flex-wrap justify-center mt-1">
+                  <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
+                  {isSeries && nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons }) && (
+                    <button onClick={() => { const t = nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
+                  )}
+                  {!isSeries && nextMovieInfo && (
+                    <button onClick={() => { setShowEndScreen(false); handlePlayNextMovie(nextMovieInfo); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo filme</button>
+                  )}
+                  <button onClick={handleCloseModal} className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Voltar ao catálogo</button>
+                </div>
+                {isSeries && (
+                  <label className="flex items-center gap-2 text-[11px] text-neutral-300 cursor-pointer mt-1">
+                    <input type="checkbox" checked={playerPrefs.autoplayNext} onChange={(e) => updatePrefs({ autoplayNext: e.target.checked })} className="accent-orange-500" />
+                    Reproduzir o próximo episódio automaticamente
+                  </label>
+                )}
+              </div>
+            )}
+
             {/* NetflixPlayerSkin movido para o final (z-40) */}
 
             {/* Overlay Anti-Flash e Carregamento Contínuo: cobre a transição inteira até a mídia estar realmente pronta */}
@@ -2589,9 +2751,13 @@ export function VideoPlayerModal({
                       setError(null);
                       setIsLoading(true);
                       const retryHealth = serverHealth.identity === healthIdentity ? serverHealth.servers : {};
-                      const srv = servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
+                      let preferredRetry: string | null = null;
+                      try { preferredRetry = normalizeVisibleServerKey(localStorage.getItem(`preferred_server_${tmdbId}`), servers); } catch {}
+                      const reconnectKey = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferredRetry });
+                      const srv = (reconnectKey && playbackHealthState(retryHealth, reconnectKey) !== 'unavailable' ? servers.find((s) => s.key === reconnectKey) : undefined)
+                        || servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
                       if (srv) {
-                        handleServerSwitch(srv.key);
+                        handleServerSwitch(srv.key, true);
                       } else {
                         handleExtract(urlInput);
                       }
@@ -2637,7 +2803,8 @@ export function VideoPlayerModal({
                 onClose={handleCloseModal}
                 onCastRequest={handleCastRequest}
                 onEpisodeChange={handleEpisodeChange}
-                onSkipIntro={() => handleSkipIntro()}
+                onSkipIntro={() => { const skip = introSkipSeconds({ marker: introMarkerRef.current, currentTime: lastKnownTimeRef.current, fallbackSeconds: skipDurationSeconds }); handleSkipIntro(skip.contextual ? skip.seconds : undefined); }}
+                onBrightnessChange={(brightness) => updatePrefs({ brightness })}
                 skipDurationSeconds={skipDurationSeconds}
                 isIntroActive={isIntroActive}
                 isFullscreen={isExpanded}
@@ -2668,7 +2835,7 @@ export function VideoPlayerModal({
                 subtitleUrl={subtitleUrl}
                 subtitleAlternatives={subtitleAlternatives}
                 activeSubtitleIndex={activeSubtitleIdx}
-                onSelectSubtitleAlternative={handleSelectSubtitleAlternative}
+                onSelectSubtitleAlternative={(idx) => { updatePrefs({ subtitleEnabled: true, subtitleLanguage: subtitleAlternatives[idx]?.label ?? null }); handleSelectSubtitleAlternative(idx); }}
                 subtitleStatus={subtitleStatus}
                 onRetrySubtitle={handleRetrySubtitle}
                 nextMovieInfo={nextMovieInfo}

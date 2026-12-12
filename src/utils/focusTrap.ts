@@ -1,0 +1,225 @@
+// Focus-trap reutilizável para modais + regra única de "elemento focável
+// de verdade" (usada também pela navegação SmartTV).
+//
+// O bug clássico: controles do player somem com opacity-0 no CONTAINER, mas
+// os botões filhos continuam focáveis — a navegação espacial pousava em
+// botão invisível. Por isso a visibilidade é checada na cadeia de ancestrais
+// inteira (display/visibility/opacity/aria-hidden/inert/data-tv-hidden),
+// não só no próprio elemento.
+
+export interface StyleSnapshot {
+  display?: string;
+  visibility?: string;
+  opacity?: string;
+}
+
+export interface AttrSnapshot {
+  ariaHidden?: boolean;
+  inert?: boolean;
+  hidden?: boolean;
+  /** data-tv-hidden="true" ou data-no-tv-focus="true" em algum ancestral. */
+  tvHidden?: boolean;
+}
+
+/**
+ * Regra pura: dada a cadeia de estilos/atributos do elemento até a raiz,
+ * ele está oculto para fins de foco? Opacity só conta quando é ~0
+ * (transição de fade no meio do caminho continua focável).
+ */
+export function isHiddenByChain(
+  styles: ReadonlyArray<StyleSnapshot>,
+  attrs: ReadonlyArray<AttrSnapshot> = [],
+): boolean {
+  for (const s of styles) {
+    if (s.display === "none") return true;
+    if (s.visibility === "hidden" || s.visibility === "collapse") return true;
+    if (s.opacity !== undefined && s.opacity !== "") {
+      const opacity = Number.parseFloat(s.opacity);
+      if (!Number.isNaN(opacity) && opacity <= 0.01) return true;
+    }
+  }
+  for (const a of attrs) {
+    if (a.ariaHidden || a.inert || a.hidden || a.tvHidden) return true;
+  }
+  return false;
+}
+
+/** Próximo índice dentro do trap para Tab/Shift+Tab (com wrap). Puro. */
+export function resolveTrapIndex(
+  currentIndex: number,
+  count: number,
+  shiftKey: boolean,
+): number {
+  if (count <= 0) return -1;
+  if (currentIndex < 0) return shiftKey ? count - 1 : 0;
+  return (currentIndex + (shiftKey ? -1 : 1) + count) % count;
+}
+
+export const FOCUSABLE_SELECTOR =
+  'button, a[href], input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"]), [role="button"], [data-tv-focusable="true"]';
+
+/** Elemento visível de verdade (ele + ancestrais) e habilitado. */
+export function isFocusableVisible(el: HTMLElement): boolean {
+  if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") return false;
+  if (el.getAttribute("tabindex") === "-1") return false;
+
+  // Atalho nativo quando existe (Chrome/Tizen recentes): já considera
+  // ancestrais para display/visibility/opacity.
+  const checkVisibility = (el as unknown as {
+    checkVisibility?: (opts: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
+  }).checkVisibility;
+  if (typeof checkVisibility === "function") {
+    try {
+      if (!checkVisibility.call(el, { checkOpacity: true, checkVisibilityCSS: true })) return false;
+    } catch {
+      // cai para a checagem manual abaixo
+    }
+  }
+
+  const styles: StyleSnapshot[] = [];
+  const attrs: AttrSnapshot[] = [];
+  let node: HTMLElement | null = el;
+  while (node && node !== document.body) {
+    const style = window.getComputedStyle(node);
+    styles.push({ display: style.display, visibility: style.visibility, opacity: style.opacity });
+    attrs.push({
+      ariaHidden: node.getAttribute("aria-hidden") === "true",
+      inert: node.hasAttribute("inert"),
+      hidden: node.hasAttribute("hidden"),
+      tvHidden:
+        node.getAttribute("data-tv-hidden") === "true" ||
+        node.getAttribute("data-no-tv-focus") === "true",
+    });
+    node = node.parentElement;
+  }
+  if (isHiddenByChain(styles, attrs)) return false;
+
+  const rect = el.getBoundingClientRect();
+  return rect.width >= 8 && rect.height >= 8;
+}
+
+/** Focáveis visíveis dentro de um container (ou do documento). */
+export function getFocusableElements(
+  container: ParentNode = document,
+  options: { minSize?: number } = {},
+): HTMLElement[] {
+  const minSize = options.minSize ?? 8;
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.closest(".virtual-remote-container")) return false;
+    if (!isFocusableVisible(el)) return false;
+    if (minSize > 8) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < minSize || rect.height < minSize) return false;
+    }
+    return true;
+  });
+}
+
+export interface FocusTrapOptions {
+  /** Elemento (ou seletor dentro do container) que recebe o foco inicial. */
+  initialFocus?: HTMLElement | string;
+  /** Chamado no Escape dentro do trap (fechar o modal). */
+  onEscape?: () => void;
+  /** Restaurar o foco anterior ao desativar (padrão: true). */
+  restoreFocus?: boolean;
+}
+
+export interface FocusTrap {
+  activate(): void;
+  deactivate(): void;
+  /** Handler para ligar no onKeyDown do modal ou em listener capture. */
+  handleKeyDown(e: KeyboardEvent): boolean;
+}
+
+/**
+ * Cria um trap para um modal: foco inicial dentro, Tab/Shift+Tab circulando,
+ * Escape opcional e restauração do foco ao fechar.
+ * Uso típico: const trap = createFocusTrap(ref.current, { onEscape: onClose });
+ * useEffect(() => { trap.activate(); return () => trap.deactivate(); }, []);
+ * + onKeyDown={trap.handleKeyDown} no container do modal.
+ */
+export function createFocusTrap(container: HTMLElement, options: FocusTrapOptions = {}): FocusTrap {
+  let previouslyFocused: HTMLElement | null = null;
+  let active = false;
+
+  const focusInitial = () => {
+    let target: HTMLElement | null = null;
+    if (typeof options.initialFocus === "string") {
+      target = container.querySelector<HTMLElement>(options.initialFocus);
+    } else if (options.initialFocus) {
+      target = options.initialFocus;
+    }
+    if (!target || !isFocusableVisible(target)) {
+      target =
+        container.querySelector<HTMLElement>('[data-tv-primary="true"]') ??
+        getFocusableElements(container)[0] ??
+        null;
+    }
+    if (target) {
+      target.focus({ preventScroll: true });
+    } else {
+      // Sem focáveis: foca o próprio container para o Escape/Tab funcionarem.
+      if (!container.hasAttribute("tabindex")) container.setAttribute("tabindex", "-1");
+      container.focus({ preventScroll: true });
+    }
+  };
+
+  return {
+    activate() {
+      if (active) return;
+      active = true;
+      previouslyFocused = document.activeElement as HTMLElement | null;
+      focusInitial();
+    },
+    deactivate() {
+      if (!active) return;
+      active = false;
+      if (options.restoreFocus !== false && previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
+      previouslyFocused = null;
+    },
+    handleKeyDown(e: KeyboardEvent): boolean {
+      if (!active) return false;
+      if (e.key === "Escape" && options.onEscape) {
+        e.preventDefault();
+        e.stopPropagation();
+        options.onEscape();
+        return true;
+      }
+      if (e.key !== "Tab") return false;
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return true;
+      }
+      const currentIndex = focusables.indexOf(document.activeElement as HTMLElement);
+      const next = focusables[resolveTrapIndex(currentIndex, focusables.length, e.shiftKey)];
+      e.preventDefault();
+      e.stopPropagation();
+      next.focus({ preventScroll: true });
+      return true;
+    },
+  };
+}
+
+/**
+ * Container do modal aberto mais interno (para restringir a navegação
+ * espacial/Tab a ele). Reconhece role=dialog aria-modal e data-focus-trap.
+ */
+export function findActiveTrapContainer(root: ParentNode = document): HTMLElement | null {
+  const candidates = root.querySelectorAll<HTMLElement>(
+    '[data-focus-trap="true"], [role="dialog"][aria-modal="true"]',
+  );
+  // O último no DOM tende a ser o modal mais interno/recente.
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const el = candidates[i];
+    if (el.getAttribute("aria-hidden") === "true") continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") continue;
+    const opacity = Number.parseFloat(style.opacity);
+    if (!Number.isNaN(opacity) && opacity <= 0.01) continue;
+    return el;
+  }
+  return null;
+}

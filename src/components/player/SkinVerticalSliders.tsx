@@ -39,7 +39,7 @@ interface SkinVerticalSlidersProps {
   sendCommand: (command: Record<string, any>) => void;
 }
 
-export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
+export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
   isFullscreen,
   isEffectiveExternal,
   isTouchDevice,
@@ -62,7 +62,7 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
   playerStatus,
   setPlayerStatus,
   sendCommand,
-}) => {
+}: SkinVerticalSlidersProps) {
   return (
     <>
   {/* ========================================================
@@ -80,14 +80,20 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
           updateBrightnessFromPoint(e.touches[0].clientX, e.touches[0].clientY);
         }
       }}
-      className={`flex absolute left-3 sm:left-6 md:left-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer w-12 sm:w-14 select-none ${
+      role="slider"
+      aria-label="Brilho"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}
+      aria-valuetext={`${Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}%`}
+      className={`flex absolute left-[max(0.75rem,env(safe-area-inset-left))] sm:left-6 md:left-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${
         controlsVisible && !isLocked ? "opacity-100 translate-x-0 pointer-events-auto" : "opacity-0 -translate-x-4 pointer-events-none"
       }`}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Indicador Numérico de Porcentagem */}
       <div
-        className={`w-10 sm:w-11 h-5 sm:h-6 flex items-center justify-center rounded-full bg-black/85 border text-white font-mono font-bold text-[10px] sm:text-xs backdrop-blur-md shadow-xl transition-colors duration-150 select-none tabular-nums shrink-0 ${
+        className={`w-10 sm:w-11 h-5 sm:h-6 flex items-center justify-center rounded-full bg-black/85 border text-white font-mono font-bold text-[10px] sm:text-xs shadow-xl transition-colors duration-150 select-none tabular-nums shrink-0 ${
           isDraggingBrightness ? "opacity-100 border-white/60 bg-black/95 text-white" : "opacity-85 border-white/25 text-white/90"
         }`}
       >
@@ -99,7 +105,7 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
       {/* Barra Vertical de Brilho da Netflix em Branco Sólido */}
       <div
         ref={brightnessTrackRef}
-        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/60 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end backdrop-blur-md group/slider shadow-2xl shrink-0"
+        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
         title={`Brilho: ${Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}%`}
       >
         <div
@@ -129,14 +135,20 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
           updateVolumeFromPoint(e.touches[0].clientX, e.touches[0].clientY);
         }
       }}
-      className={`flex absolute right-3 sm:right-6 md:right-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer w-12 sm:w-14 select-none ${
+      role="slider"
+      aria-label="Volume"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={playerStatus.muted ? 0 : Math.round(playerStatus.volume * 100)}
+      aria-valuetext={playerStatus.muted ? "Mudo" : `${Math.round(playerStatus.volume * 100)}%`}
+      className={`flex absolute right-[max(0.75rem,env(safe-area-inset-right))] sm:right-6 md:right-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${
         controlsVisible && !isLocked ? "opacity-100 translate-x-0 pointer-events-auto" : "opacity-0 translate-x-4 pointer-events-none"
       }`}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Indicador Numérico de Porcentagem */}
       <div
-        className={`w-10 sm:w-11 h-5 sm:h-6 flex items-center justify-center rounded-full bg-black/85 border text-white font-mono font-bold text-[10px] sm:text-xs backdrop-blur-md shadow-xl transition-colors duration-150 select-none tabular-nums shrink-0 ${
+        className={`w-10 sm:w-11 h-5 sm:h-6 flex items-center justify-center rounded-full bg-black/85 border text-white font-mono font-bold text-[10px] sm:text-xs shadow-xl transition-colors duration-150 select-none tabular-nums shrink-0 ${
           isDraggingVolume ? "opacity-100 border-white/60 bg-black/95 text-white" : "opacity-85 border-white/25 text-white/90"
         }`}
       >
@@ -152,7 +164,9 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
           sendCommand({ type: "SET_MUTED", muted: newMuted });
           setPlayerStatus((p) => ({ ...p, muted: newMuted }));
         }}
-        className="text-white hover:scale-110 active:scale-95 transition-transform cursor-pointer p-0.5"
+        aria-label={playerStatus.muted ? "Desmutar áudio" : "Mutar áudio"}
+        aria-pressed={playerStatus.muted}
+        className="min-h-[44px] min-w-[44px] flex items-center justify-center text-white hover:scale-110 active:scale-95 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black p-0.5"
         title={playerStatus.muted ? "Desmutar áudio" : "Mutar áudio"}
       >
         {playerStatus.muted || playerStatus.volume === 0 ? (
@@ -167,7 +181,7 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
       {/* Barra Vertical de Som da Netflix em Branco Sólido */}
       <div
         ref={volumeTrackRef}
-        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/60 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end backdrop-blur-md group/slider shadow-2xl shrink-0"
+        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
         title={`Volume: ${playerStatus.muted ? 0 : Math.round(playerStatus.volume * 100)}%`}
       >
         <div
@@ -183,4 +197,4 @@ export const SkinVerticalSliders: React.FC<SkinVerticalSlidersProps> = ({
   )}
     </>
   );
-};
+});

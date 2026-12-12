@@ -18,14 +18,14 @@ interface SkinLockOverlayProps {
   unlockPromptTimerRef: React.MutableRefObject<NodeJS.Timeout | null>;
 }
 
-export const SkinLockOverlay: React.FC<SkinLockOverlayProps> = ({
+export const SkinLockOverlay = React.memo(function SkinLockOverlay({
   isLocked,
   showUnlockPrompt,
   setShowUnlockPrompt,
   setIsLocked,
   setControlsVisible,
   unlockPromptTimerRef,
-}) => {
+}: SkinLockOverlayProps) {
   return (
     <>
   {/* ========================================================
@@ -41,7 +41,7 @@ export const SkinLockOverlay: React.FC<SkinLockOverlayProps> = ({
           setShowUnlockPrompt(false);
         }, 3500);
       }}
-      className="absolute inset-0 z-40 flex items-end justify-center pb-16 cursor-pointer pointer-events-auto"
+      className="absolute inset-0 z-40 flex items-end justify-center pb-[max(4rem,env(safe-area-inset-bottom))] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black pointer-events-auto"
     >
       {showUnlockPrompt && (
         <button
@@ -51,9 +51,10 @@ export const SkinLockOverlay: React.FC<SkinLockOverlayProps> = ({
             setShowUnlockPrompt(false);
             setControlsVisible(true);
           }}
-          className="flex items-center gap-2.5 px-6 py-3.5 rounded-full bg-black/90 border border-white/30 text-white font-bold text-sm shadow-2xl backdrop-blur-md hover:bg-neutral-900 transition-all active:scale-95 cursor-pointer animate-in fade-in zoom-in duration-200 group"
+          aria-label="Desbloquear controles da tela"
+          className="flex items-center gap-2.5 min-h-[44px] px-6 py-3.5 rounded-full bg-black/95 border border-white/30 text-white font-bold text-sm shadow-2xl hover:bg-neutral-900 transition-all active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black animate-in fade-in zoom-in duration-200 group motion-reduce:animate-none"
         >
-          <Lock className="w-5 h-5 text-orange-500 group-hover:hidden transition-all animate-pulse" />
+          <Lock className="w-5 h-5 text-orange-500 group-hover:hidden transition-all animate-pulse motion-reduce:animate-none" />
           <Unlock className="w-5 h-5 text-emerald-400 hidden group-hover:inline transition-all" />
           <span>Tela Bloqueada. Toque para Desbloquear</span>
         </button>
@@ -62,4 +63,4 @@ export const SkinLockOverlay: React.FC<SkinLockOverlayProps> = ({
   )}
     </>
   );
-};
+});

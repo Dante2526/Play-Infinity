@@ -26,8 +26,9 @@ test('NetflixPlayerSkin supports Smart TV remote control keys (Enter, MediaPlayP
   const skinFile = path.join(process.cwd(), 'src', 'components', 'NetflixPlayerSkin.tsx');
   const content = fs.readFileSync(skinFile, 'utf8');
 
-  assert.ok(content.includes('case "enter":'), 'Must handle enter key for remote OK');
-  assert.ok(content.includes('case "mediaplaypause":'), 'Must handle media play pause remote button');
+  assert.ok(content.includes('e.key === "Enter"'), 'Must handle enter key for remote OK');
+  const shortcuts = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'playerKeyboardShortcuts.ts'), 'utf8');
+  assert.ok(shortcuts.includes('case "mediaplaypause":'), 'Must handle media play pause remote button');
   const centerControls = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'player', 'SkinCenterControls.tsx'), 'utf8');
   assert.ok(centerControls.includes('data-tv-primary="true"'), 'Must have data-tv-primary on play button');
 });

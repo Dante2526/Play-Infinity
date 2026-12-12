@@ -7,6 +7,7 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 const skin = read('src/components/NetflixPlayerSkin.tsx');
 const subtitleCues = read('src/hooks/useSubtitleCues.ts');
 const gestures = read('src/hooks/usePlayerGestures.ts');
+const gestureCore = read('src/utils/playerGestures.ts');
 const scrubber = read('src/hooks/useProgressScrubber.ts');
 
 // --- Fase 2 (skin): hooks ligados, sem duplicação na skin -------------------
@@ -51,18 +52,32 @@ test('useSubtitleCues preserva seleção manual, fetch com timeout, offset e sna
 });
 
 test('usePlayerGestures preserva zonas, limiar, limites e HUD', () => {
-  assert.match(gestures, /touchModeRef\.current = isBrightnessZone \? "brightness" : "volume"/);
-  assert.match(gestures, /if \(Math\.abs\(delta\) < 4\) return/);
-  assert.match(gestures, /Math\.max\(0\.2, Math\.min\(1\.2, rawB\)\)/);
-  assert.match(gestures, /onVolumeChange\(newV\)/);
-  assert.match(gestures, /\}, 1200\);/);
+  // Núcleo puro (playerGestures.ts): zonas esquerda=brilho, direita=volume.
+  assert.match(gestureCore, /return x < width \/ 2 \? "brightness" : "volume";/);
+  assert.match(gestureCore, /return y < height \/ 2 \? "brightness" : "volume";/);
+  // Limiar de ativação do arrasto vertical.
+  assert.match(gestureCore, /export const DRAG_ACTIVATION_PX = 12;/);
+  assert.match(gestureCore, /main >= DRAG_ACTIVATION_PX && main >= cross/);
+  // Limites de brilho 0.2–1.2 e volume 0–1, com clamp e reancoragem.
+  assert.match(gestureCore, /export const BRIGHTNESS_MIN = 0\.2;/);
+  assert.match(gestureCore, /export const BRIGHTNESS_MAX = 1\.2;/);
+  assert.match(gestureCore, /const value = clamp\(raw, BRIGHTNESS_MIN, BRIGHTNESS_MAX\);/);
+  assert.match(gestureCore, /const value = clamp\(raw, VOLUME_MIN, VOLUME_MAX\);/);
+  // Hook liga o núcleo: modo pela zona, valor calculado, HUD com fade 1200ms.
+  assert.match(gestures, /mode: resolveGestureMode\(/);
+  assert.match(gestures, /computeGestureValue\(g\.mode, initial, delta, span\)/);
+  assert.match(gestures, /onVolumeChange\(value\)/);
+  assert.match(gestures, /setTimeout\(\(\) => setTouchHud\(null\), 1200\)/);
   // Volume continua saindo pela skin (sendCommand + status otimista)
   assert.match(skin, /sendCommand\(\{ type: "SET_VOLUME", volume: newV \}\)/);
+  // Gestos ligados na superfície, não só desestruturados.
+  assert.match(skin, /gestureHandlers/);
 });
 
 test('useProgressScrubber preserva previews, seek absoluto com resume e transição', () => {
   assert.match(scrubber, /getTimelinePreviewImages\(/);
-  assert.match(scrubber, /imgs\.slice\(0, 12\)/);
+  assert.doesNotMatch(scrubber, /imgs\.slice\(0, 12\)/); // preview lazy: sem preload das 12 imagens
+  assert.match(scrubber, /previewsRequested/);
   assert.equal(
     (scrubber.match(/SEEK_ABSOLUTE", time, resumePlay: shouldResume/g) || []).length,
     2,

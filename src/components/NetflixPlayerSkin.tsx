@@ -30,6 +30,11 @@ import { SpeedMenu } from "./player/SpeedMenu";
 import { EpisodeDrawer } from "./player/EpisodeDrawer";
 import { AudioSubtitleModal } from "./player/AudioSubtitleModal";
 import { NextEpisodePrompt } from "./player/NextEpisodePrompt";
+import { ScrubPreviewCard } from "./player/ScrubPreviewCard";
+import { useSubtitleAppearance } from "../hooks/useSubtitleAppearance";
+import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
+import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
+import { loadPlayerPrefs, normalizePlaybackRate } from "../utils/playerPrefs";
 
 export interface NetflixPlayerStatus {
   currentTime: number;
@@ -114,6 +119,7 @@ export interface NetflixPlayerSkinProps {
   nextMovieInfo?: NextMovieInfo | null;
   onPlayNextMovie?: (movie: NextMovieInfo) => void;
   onPlaybackPausedChange?: (paused: boolean) => void;
+  initialBrightness?: number;
 }
 
 export interface NextMovieInfo {
@@ -184,6 +190,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
+  initialBrightness,
 }) => {
   const isEffectiveExternal = Boolean(isExternalPlayer || passThroughClicks);
 
@@ -234,8 +241,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   };
 
   // Controle de brilho da tela (Slider vertical à esquerda)
-  const [brightness, setBrightness] = useState<number>(1.0);
+  const [brightness, setBrightness] = useState<number>(() => initialBrightness ?? loadPlayerPrefs().brightness);
   const [isDraggingBrightness, setIsDraggingBrightness] = useState<boolean>(false);
+  const subtitleAppearance = useSubtitleAppearance();
+  const [showShortcutsHelp, setShowShortcutsHelp] = useState<boolean>(false);
   const brightnessBarRef = useRef<HTMLDivElement>(null);
   const brightnessTrackRef = useRef<HTMLDivElement>(null); // ref da barra interna (trilho real)
 
@@ -507,7 +516,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Gestos Touch Mobile Verticais (Esquerda = Brilho, Direita = Volume):
   // handlers e HUD em usePlayerGestures; sendCommand é definido mais abaixo
   // na skin e a closure só executa em eventos, já inicializado.
-  const { touchHud, handleScreenTouchStart, handleScreenTouchMove, handleScreenTouchEnd } =
+  const { touchHud, seekHud, gestureHandlers } =
     usePlayerGestures({
       isLocked,
       isRotated,
@@ -518,6 +527,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       onVolumeChange: (newV) => {
         sendCommand({ type: "SET_VOLUME", volume: newV });
         setPlayerStatus((p) => ({ ...p, volume: newV, muted: newV === 0 }));
+      },
+      onSeekRelative: (seconds) => handleSeekRelative(seconds),
+      onSingleTap: () => {
+        if (controlsVisibleRef.current) setControlsVisible(false);
+        else handleUserActivity();
       },
     });
 
@@ -1377,106 +1391,67 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     applyRatio: applyVolumeRatio,
   });
 
-  // Atalhos de teclado
+  // Atalhos de teclado: dono único (S/N/F inclusive); SmartTV intercepta
+  // setas em capture quando a navegação espacial é dona, então não há
+  // ação dupla. Resolve puro em playerKeyboardShortcuts.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Dona única dos atalhos S/N/F (o modal não trata mais essas teclas).
-      // Nunca sequestra atalhos do navegador/sistema (Ctrl+F, Cmd+S, Alt+...).
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (
-        document.activeElement &&
-        (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")
-      ) {
-        return;
-      }
-
-      const keyLower = (e.key || "").toLowerCase();
-
-      switch (keyLower) {
-        case " ":
-        case "k":
-        case "mediaplaypause":
+      if (e.key === "Enter") {
+        if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
           e.preventDefault();
           handleTogglePlay();
+        }
+        return;
+      }
+      if (e.key === "Escape" && showShortcutsHelp) {
+        e.preventDefault();
+        setShowShortcutsHelp(false);
+        return;
+      }
+      const action = resolvePlayerShortcut(e, {
+        isEditableTarget: !!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName),
+        isSeries,
+      });
+      if (!action) return;
+      e.preventDefault();
+      switch (action.type) {
+        case "toggle-play": handleTogglePlay(); break;
+        case "play": if (playerStatus.paused) handleTogglePlay(); break;
+        case "pause": if (!playerStatus.paused) handleTogglePlay(); break;
+        case "seek-relative": handleSeekRelative(action.seconds); break;
+        case "seek-percent":
+          if (durationRef.current > 0) handleSeekRelative((durationRef.current * action.percent) / 100 - currentTimeRef.current);
           break;
-        case "mediaplay":
-        case "play":
-          e.preventDefault();
-          if (playerStatus.paused) handleTogglePlay();
+        case "volume-delta": {
+          const v = Math.max(0, Math.min(1, Math.round((playerStatus.volume + action.delta) * 100) / 100));
+          sendCommand({ type: "SET_VOLUME", volume: v });
+          if (v > 0 && playerStatus.muted) sendCommand({ type: "SET_MUTED", muted: false });
+          setPlayerStatus((prev) => ({ ...prev, volume: v, muted: v === 0 }));
+          handleUserActivity();
           break;
-        case "mediapause":
-        case "pause":
-          e.preventDefault();
-          if (!playerStatus.paused) handleTogglePlay();
-          break;
-        case "enter":
-          // Tecla OK/Enter de controle remoto de TV: se não houver botão/input focado, aciona Play/Pause
-          if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
-            e.preventDefault();
-            handleTogglePlay();
-          }
-          break;
-        case "mediafastforward":
-          e.preventDefault();
-          handleSeekRelative(10);
-          break;
-        case "mediarewind":
-          e.preventDefault();
-          handleSeekRelative(-10);
-          break;
-        case "arrowleft":
-          e.preventDefault();
-          handleSeekRelative(-10);
-          break;
-        case "arrowright":
-          e.preventDefault();
-          handleSeekRelative(10);
-          break;
-        case "f":
-          e.preventDefault();
-          if (needsNativeFullscreenPrompt && onRequestNativeFullscreen) {
-            onRequestNativeFullscreen();
-          } else {
-            onToggleFullscreen();
-          }
-          break;
-        case "s":
-          // Sem gate de série: o handler antigo do modal aceitava S também
-          // em filme; manter o atalho em todos os modos.
-          e.preventDefault();
-          setHasSkippedThisEpisode(true);
-          handleSkipIntroAction();
-          break;
-        case "n":
-          if (isSeries) {
-            e.preventDefault();
-            handlePlayNextRef.current?.();
-          }
-          break;
-        case "m":
-          e.preventDefault();
+        }
+        case "toggle-mute":
           sendCommand({ type: "SET_MUTED", muted: !playerStatus.muted });
-          setPlayerStatus((p) => ({ ...p, muted: !p.muted }));
+          setPlayerStatus((prev) => ({ ...prev, muted: !prev.muted }));
+          break;
+        case "toggle-fullscreen":
+          if (needsNativeFullscreenPrompt && onRequestNativeFullscreen) onRequestNativeFullscreen();
+          else onToggleFullscreen();
+          break;
+        case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
+        case "toggle-help": setShowShortcutsHelp((v) => !v); break;
+        case "next-episode": handlePlayNextRef.current?.(); break;
+        case "previous-episode": if (episode > 1) onEpisodeChange?.(episode - 1); break;
+        case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
+        case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
+        case "frame-step":
+          if (playerStatus.paused) handleSeekRelative(action.frames / 30);
           break;
       }
     };
-
     window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [
-    handleTogglePlay,
-    playerStatus.muted,
-    sendCommand,
-    onToggleFullscreen,
-    needsNativeFullscreenPrompt,
-    onRequestNativeFullscreen,
-    isSeries,
-    handleSkipIntroAction,
-    onEpisodeChange,
-    episode,
-  ]);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  });
 
   // Cálculos da timeline
   const hasValidDuration = playerStatus.duration > 0 && !isNaN(playerStatus.duration) && playerStatus.duration !== Infinity;
@@ -1501,29 +1476,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     });
   }, [isSeries, episodesList, episode, season, availableSeasons, totalEpisodes, catalogVerifiedEpisodes]);
 
-  // Galeria local instantânea de cenas dos episódios da temporada (já em memória via episodesList)
-  const seasonEpisodeStills = useMemo(() => {
-    if (!isSeries || !episodesList || episodesList.length === 0) return [];
-    return episodesList
-      .filter((e) => e && e.still_path)
-      .map((e) => `https://image.tmdb.org/t/p/w300${e.still_path}`);
-  }, [isSeries, episodesList]);
 
   // Miniatura da cena correspondente ao ponto da timeline (hover ou touch)
   const previewThumbnail = useMemo(() => {
-    const activeGallery = timelinePreviews.length > 0 ? timelinePreviews : seasonEpisodeStills;
-    if (activeGallery.length > 0 && hoverPosPercent !== null && hoverPosPercent !== undefined) {
+    // Só stills da timeline (ilustrativos, rotulados no card); nunca still
+    // de outro episódio/backdrop como se fosse a cena do segundo.
+    if (timelinePreviews.length > 0 && hoverPosPercent !== null && hoverPosPercent !== undefined) {
       const idx = Math.min(
-        activeGallery.length - 1,
-        Math.max(0, Math.floor((hoverPosPercent / 100) * activeGallery.length))
+        timelinePreviews.length - 1,
+        Math.max(0, Math.floor((hoverPosPercent / 100) * timelinePreviews.length))
       );
-      return activeGallery[idx];
+      return timelinePreviews[idx];
     }
-    if (isSeries && nextEpisode?.still_path) {
-      return `https://image.tmdb.org/t/p/w300${nextEpisode.still_path}`;
-    }
-    return backdropUrl || imageUrl || null;
-  }, [timelinePreviews, seasonEpisodeStills, hoverPosPercent, isSeries, nextEpisode, backdropUrl, imageUrl]);
+    return null;
+  }, [timelinePreviews, hoverPosPercent]);
 
   // Posição horizontal do card com clamp nas laterais para nunca vazar da tela
   const clampedPosPercent = useMemo(() => {
@@ -1608,6 +1574,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   return (
     <div
+      data-player-open="true"
       onMouseMove={handleMouseMoveActivity}
       onClick={handleUserActivity}
       className={`absolute inset-0 z-30 select-none overflow-hidden transition-all duration-300 pointer-events-none ${
@@ -1631,6 +1598,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
       {/* Clique simples no fundo para Play/Pause e Gestos Touch Mobile */}
       <div
+        {...(isEffectiveExternal ? {} : gestureHandlers)}
         className={`absolute inset-0 z-0 touch-none ${
           isEffectiveExternal ? "pointer-events-none" : "cursor-default pointer-events-auto"
         }`}
@@ -1645,7 +1613,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
       {/* HUD Flutuante de Gestos Touch (Brilho & Volume) */}
       {touchHud && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 pointer-events-none bg-black/85 backdrop-blur-md border border-white/20 px-6 py-4 rounded-3xl flex flex-col items-center gap-2.5 text-white shadow-2xl animate-in zoom-in-95 fade-in duration-150">
+        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 pointer-events-none bg-black/85 border border-white/20 px-6 py-4 rounded-3xl flex flex-col items-center gap-2.5 text-white shadow-2xl animate-in zoom-in-95 fade-in duration-150">
           {touchHud.type === "brightness" ? (
             <Sun className="w-8 h-8 text-amber-400 stroke-[2] animate-pulse" />
           ) : (
@@ -1666,11 +1634,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         </div>
       )}
 
+      {seekHud && (
+        <div key={seekHud.nonce} role="status" aria-live="polite" className={`absolute top-1/2 -translate-y-1/2 z-50 pointer-events-none ${seekHud.side === "left" ? "left-[12%]" : "right-[12%]"}`}>
+          <div className="bg-black/70 rounded-full px-5 py-4 text-white font-black text-lg motion-reduce:animate-none animate-in fade-in zoom-in-95 duration-150">
+            {seekHud.totalSeconds > 0 ? `+${seekHud.totalSeconds}s` : `${seekHud.totalSeconds}s`}
+          </div>
+        </div>
+      )}
+
       {/* Aviso de Som Bloqueado pelo Navegador (autoplay mudo) — clique ativa o som */}
       {autoplayMutedBanner && (
         <button
           onClick={handleEnableSound}
-          className="absolute bottom-24 sm:bottom-28 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-black/90 border border-amber-400/50 text-white text-[11px] sm:text-xs font-bold shadow-2xl backdrop-blur-md hover:bg-neutral-900 hover:border-amber-400 transition-all active:scale-95 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-300 pointer-events-auto max-w-[92%]"
+          className="absolute bottom-24 sm:bottom-28 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-black/90 border border-amber-400/50 text-white text-[11px] sm:text-xs font-bold shadow-2xl hover:bg-neutral-900 hover:border-amber-400 transition-all active:scale-95 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-300 pointer-events-auto max-w-[92%]"
           title="Ativar som"
         >
           <VolumeX className="w-4 h-4 text-amber-400 shrink-0" />
@@ -1704,20 +1680,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             maxWidth: "80%",
           }}
         >
-          <span
-            style={{
-              display: "inline-block",
-              background: "transparent",
-              color: "#fff",
-              fontSize: "clamp(18px, 3vw, 32px)",
-              fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
-              fontWeight: 700,
-              padding: "0",
-              lineHeight: 1.25,
-              textShadow: "0px 0px 7px rgba(0,0,0,1), 0px 0px 5px rgba(0,0,0,1), -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000",
-              whiteSpace: "pre-line",
-            }}
-          >
+          <span style={subtitleAppearanceStyle(subtitleAppearance)}>
             {activeCue}
           </span>
         </div>
@@ -1753,6 +1716,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         onToggleFullscreen={onToggleFullscreen}
         onClose={onClose}
         handleLockScreen={handleLockScreen}
+        quality={quality}
+        isCam={isCam}
       />
 
       <SkinVoiceOverlays
@@ -1831,6 +1796,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
             <div
               ref={progressBarRef}
+              role="slider"
+              tabIndex={controlsVisible && !isLocked ? 0 : -1}
+              aria-label="Progresso do vídeo"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(duration)}
+              aria-valuenow={Math.round(displayCurrentTime)}
+              aria-valuetext={`${formatTime(displayCurrentTime)} de ${formatTime(duration)}`}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); handleSeekRelative(-10); }
+                else if (e.key === "ArrowRight") { e.preventDefault(); e.stopPropagation(); handleSeekRelative(10); }
+                else if (e.key === "Home") { e.preventDefault(); handleSeekRelative(-displayCurrentTime); }
+                else if (e.key === "End") { e.preventDefault(); handleSeekRelative(Math.max(0, duration - displayCurrentTime - 1)); }
+              }}
               onMouseMove={handleProgressBarMouseMove}
               onMouseLeave={() => setHoverTime(null)}
               onMouseDown={handleProgressBarMouseDown}
@@ -1843,39 +1821,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                   className="absolute -top-28 sm:-top-36 -translate-x-1/2 z-50 pointer-events-none flex flex-col items-center animate-in fade-in zoom-in-95 duration-150 origin-bottom"
                   style={{ left: `${clampedPosPercent}%` }}
                 >
-                  <div className="w-32 sm:w-44 bg-neutral-950/95 backdrop-blur-2xl border border-white/20 rounded-xl overflow-hidden shadow-[0_15px_40px_rgba(0,0,0,0.95)] ring-1 ring-orange-500/30">
-                    {/* Miniatura 16:9 */}
-                    <div className="relative w-full aspect-video bg-neutral-900 overflow-hidden">
-                      {previewThumbnail ? (
-                        <img
-                          src={previewThumbnail}
-                          alt="Prévia da cena"
-                          className="w-full h-full object-cover"
-                          loading="eager"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center bg-neutral-800 text-neutral-500">
-                          <Film className="w-6 h-6 opacity-40 text-orange-400" />
-                        </div>
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" />
-                      {/* Badge de Cena / Episódio */}
-                      <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/80 backdrop-blur-sm border border-white/10 text-[8px] font-black text-orange-400 uppercase tracking-wider">
-                        {isSeries ? (episode ? `E${episode}` : "Episódio") : "Cena"}
-                      </div>
-                    </div>
-
-                    {/* Rodapé com Timestamp em Destaque */}
-                    <div className="py-1 px-2 bg-neutral-950 flex items-center justify-between border-t border-white/10">
-                      <span className="text-[11px] sm:text-xs font-extrabold text-white tabular-nums tracking-wide">
-                        {formatTime(hoverTime ?? scrubTime)}
-                      </span>
-                      <span className="text-[8px] sm:text-[9px] font-bold text-neutral-400 uppercase tracking-wider">
-                        Prévia
-                      </span>
-                    </div>
-                  </div>
-
+                  <ScrubPreviewCard thumbnailUrl={previewThumbnail} timeLabel={formatTime(hoverTime ?? scrubTime)} isIllustrative />
                   {/* Triângulo Indicador da Agulha */}
                   <div className="w-2 h-2 bg-neutral-950 border-r border-b border-white/20 rotate-45 -mt-1 shadow-md" />
                 </div>
@@ -1917,11 +1863,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           {!isEffectiveExternal && (
             <button
               onClick={() => setShowSpeedMenu(true)}
-              className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
-              title="Velocidade de reprodução"
+              className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
+              title="Velocidade de reprodução" aria-label="Velocidade de reprodução"
             >
               <Gauge className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] shrink-0" />
-              <span className="font-normal text-[10px] xs:text-[11px] sm:text-xs whitespace-nowrap">
+              <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
                 Velocidade ({playerStatus.playbackRate}x)
               </span>
             </button>
@@ -1936,11 +1882,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                 e.stopPropagation();
                 handleSkipIntroAction();
               }}
-              className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
+              className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
               title={`Pular Abertura (+${skipDurationSeconds || 40}s) - Tecla S`}
             >
               <FastForward className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] group-hover:text-orange-400 transition-colors shrink-0" />
-              <span className="font-normal text-[10px] xs:text-[11px] sm:text-xs whitespace-nowrap">
+              <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
                 Pular Abertura
               </span>
             </button>
@@ -1950,22 +1896,22 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           {isFullscreen && isSeries && (
             <button
               onClick={() => setShowEpisodeDrawer((prev) => !prev)}
-              className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
-              title="Lista de episódios"
+              className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
+              title="Lista de episódios" aria-label="Lista de episódios"
             >
               <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] shrink-0" />
-              <span className="font-normal text-[10px] xs:text-[11px] sm:text-xs whitespace-nowrap">Episódios</span>
+              <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">Episódios</span>
             </button>
           )}
 
           {/* 5. Áudio + Servidor (Sempre visível: cartão e tela cheia) */}
           <button
             onClick={() => setShowAudioSubtitleModal(true)}
-            className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
-            title="Áudio + Servidor"
+            className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
+            title="Áudio + Servidor" aria-label="Áudio + Servidor"
           >
             <MessageSquareText className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] shrink-0" />
-            <span className="font-normal text-[10px] xs:text-[11px] sm:text-xs whitespace-nowrap">
+            <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
               Áudio + Servidor
             </span>
           </button>
@@ -1974,11 +1920,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           {isFullscreen && isSeries && Boolean(nextEpisode) && (
             <button
               onClick={handlePlayNext}
-              className="flex items-center gap-1 sm:gap-1.5 py-1 px-1 sm:px-1.5 text-white/90 hover:text-white transition-colors cursor-pointer group"
+              className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
               title={nextEpisode?.isNextSeason ? `Próxima Temporada (T${nextEpisode.seasonNumber}:E1)` : "Próximo Episódio (Tecla N)"}
             >
               <SkipForward className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] shrink-0" />
-              <span className="font-normal text-[10px] xs:text-[11px] sm:text-xs whitespace-nowrap">
+              <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
                 {nextEpisode?.isNextSeason ? "Próx. Temp." : "Próx. Ep."}
               </span>
             </button>
@@ -2005,6 +1951,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         totalEpisodes={totalEpisodes}
         onEpisodeChange={onEpisodeChange}
         activeDrawerEpisodeRef={activeDrawerEpisodeRef}
+        watchedSeriesId={tmdbId ?? mediaId}
       />
 
       <AudioSubtitleModal
@@ -2030,6 +1977,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         updateSubtitleOffset={updateSubtitleOffset}
         handleSnapSubtitleToSpeech={handleSnapSubtitleToSpeech}
       />
+
+      {showShortcutsHelp && (
+        <div role="dialog" aria-modal="true" aria-label="Atalhos de teclado" className="absolute inset-0 z-[70] bg-black/85 flex items-center justify-center p-6 pointer-events-auto" onClick={() => setShowShortcutsHelp(false)}>
+          <div className="bg-neutral-950 border border-white/15 rounded-2xl p-6 max-w-md w-full max-h-[85%] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <h2 className="text-white font-bold text-base mb-4">Atalhos de teclado</h2>
+            <ul className="space-y-2">
+              {PLAYER_SHORTCUTS_HELP.map((h) => (
+                <li key={h.keys} className="flex justify-between gap-4 text-sm"><span className="text-orange-400 font-bold whitespace-nowrap">{h.keys}</span><span className="text-neutral-300 text-right">{h.label}</span></li>
+              ))}
+            </ul>
+            <button autoFocus onClick={() => setShowShortcutsHelp(false)} className="mt-5 min-h-[44px] w-full rounded-lg bg-orange-500 text-white font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300">Fechar</button>
+          </div>
+        </div>
+      )}
 
       <NextEpisodePrompt
         showNextEpisodePrompt={showNextEpisodePrompt}
