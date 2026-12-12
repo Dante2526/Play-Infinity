@@ -77,6 +77,7 @@ export interface SentinelStatusData {
     downSince: number;
     prunedAt: number;
     afterDays: number;
+    manual?: boolean;
   }>;
   pruneConfig?: { enabled: boolean; afterDays: number };
   lastCheckTime: number;
@@ -157,6 +158,12 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
   const [statusCodeFilter, setStatusCodeFilter] = useState<string>("all");
   const [actionMsg, setActionMsg] = useState<string>("");
   const [acting, setActing] = useState(false);
+  // Confirmação inline da remoção em massa (sem diálogo nativo do navegador)
+  const [pendingPrune, setPendingPrune] = useState<{
+    scope: { source?: string };
+    label: string;
+    count: number;
+  } | null>(null);
 
   // ===== Byte arrastável: posição, gesto de arrasto e memorização =====
   const asideRef = useRef<HTMLElement | null>(null);
@@ -336,7 +343,11 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
   // Ações do painel: dispensar (grupo/ids), poda e restaurar podado.
   // Dispensa vale para o episódio atual: não ressuscita enquanto o canal
   // continuar fora; se voltar e cair de novo, alerta normalmente.
-  const postSentinelAction = async (path: string, body: Record<string, any>, okMsg: string) => {
+  const postSentinelAction = async (
+    path: string,
+    body: Record<string, any>,
+    okMsg: string | ((data: any) => string)
+  ) => {
     if (acting) return;
     setActing(true);
     try {
@@ -347,13 +358,40 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
       });
       const data = await res.json().catch(() => null);
       if (data?.status) setStatus(data.status);
-      setActionMsg(res.ok && data?.success !== false ? okMsg : "Ação não concluída. Tente de novo.");
+      setActionMsg(
+        res.ok && data?.success !== false
+          ? typeof okMsg === "function"
+            ? okMsg(data)
+            : okMsg
+          : data?.error || "Ação não concluída. Tente de novo."
+      );
     } catch (err) {
       console.warn("[AdminMascotWidget] Erro em ação do Sentinela:", err);
       setActionMsg("Ação não concluída. Tente de novo.");
     } finally {
       setActing(false);
     }
+  };
+
+  // Remover canais mortos AGORA (distinto de dispensar, que só some o
+  // alerta): oculta da lista do cliente, reversível na restauração abaixo.
+  const handlePruneNow = (scope: { source?: string }, label: string, count: number) => {
+    if (acting || count <= 0) return;
+    setPendingPrune({ scope, label, count });
+  };
+
+  const confirmPruneNow = () => {
+    if (!pendingPrune || acting) return;
+    const { scope } = pendingPrune;
+    setPendingPrune(null);
+    postSentinelAction(
+      "/api/admin/sentinel/prune-now",
+      scope,
+      (data) =>
+        data?.pruned > 0
+          ? `${data.pruned} canal(is) morto(s) removido(s) da lista do cliente. Restauração disponível abaixo.`
+          : "Nenhum canal confirmado para remover agora."
+    );
   };
 
   const toggleGroup = (key: string) =>
@@ -661,6 +699,17 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
             {/* Alertas agrupados por fonte/base (letra A) + filtros/dispensa (E) */}
             {alerts.length > 0 ? (
               <div className="space-y-2">
+                {channelsDown > 0 && (
+                  <button
+                    type="button"
+                    disabled={acting}
+                    onClick={() => handlePruneNow({}, "de todas as fontes", channelsDown)}
+                    className="w-full py-2 px-3 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" />
+                    Remover canais fora agora ({channelsDown})
+                  </button>
+                )}
                 {channelAlerts.length > 0 && (
                   <div className="flex gap-2">
                     <select
@@ -781,6 +830,24 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                                 Abrir TV Ao Vivo <ChevronRight className="w-3.5 h-3.5 text-orange-400" />
                               </button>
                             </div>
+                            <button
+                              type="button"
+                              disabled={acting}
+                              onClick={() =>
+                                handlePruneNow(
+                                  { source: group.key },
+                                  `da fonte ${group.label}`,
+                                  group.count
+                                )
+                              }
+                              className="w-full py-1.5 px-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-bold text-[11px] flex items-center justify-center gap-1.5"
+                            >
+                              <EyeOff className="w-3.5 h-3.5" /> Remover canais fora agora ({group.count})
+                            </button>
+                            <p className="text-[10px] text-white/45 leading-snug">
+                              Dispensar só some o alerta. Remover oculta o canal da lista do
+                              cliente (reversível na restauração).
+                            </p>
                           </div>
                         )}
                       </div>
@@ -936,10 +1003,15 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               </div>
               {prunedChannels.length > 0 && (
                 <div className="space-y-1">
-                  {prunedChannels.slice(0, 5).map((pruned) => (
+                  <p className="text-[11px] text-white/60">
+                    {prunedChannels.length} canal(is) removido(s)/podado(s) — restauração
+                    volta a exibir na lista do cliente:
+                  </p>
+                  <div className="max-h-40 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
+                  {prunedChannels.map((pruned) => (
                     <div key={pruned.channelId} className="flex items-center gap-2 text-[11px]">
                       <span className="flex-1 min-w-0 truncate text-white/70">
-                        Podado: {pruned.channelName} ({pruned.sourceLabel})
+                        {pruned.manual ? "Removido" : "Podado"}: {pruned.channelName} ({pruned.sourceLabel})
                       </span>
                       <button
                         type="button"
@@ -957,6 +1029,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                       </button>
                     </div>
                   ))}
+                  </div>
                 </div>
               )}
               {alerts.length === 0 && suspects.length > 0 && (
@@ -968,6 +1041,33 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                 <p className="text-[10px] text-amber-300/80">
                   Estado compartilhado desatualizado — a instância primária pode estar parada.
                 </p>
+              )}
+              {pendingPrune && (
+                <div className="rounded-2xl border border-red-500/40 bg-red-500/10 p-3 space-y-2">
+                  <p className="text-[11px] text-white leading-snug">
+                    Remover {pendingPrune.count} canal(is) fora do ar {pendingPrune.label} agora?
+                    Eles somem da lista do cliente imediatamente (não é só dispensar o alerta).
+                    A remoção é reversível: dá para restaurar cada canal na lista de removidos do Byte.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={acting}
+                      onClick={confirmPruneNow}
+                      className="flex-1 py-1.5 px-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-bold text-[11px] flex items-center justify-center gap-1.5"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" /> Confirmar remoção
+                    </button>
+                    <button
+                      type="button"
+                      disabled={acting}
+                      onClick={() => setPendingPrune(null)}
+                      className="flex-1 py-1.5 px-2 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white font-semibold text-[11px]"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
               )}
               {actionMsg && <p className="text-[10px] text-white/60 leading-snug">{actionMsg}</p>}
             </div>

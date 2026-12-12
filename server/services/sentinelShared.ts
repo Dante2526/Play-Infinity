@@ -147,6 +147,58 @@ export function isAlertExpired(alert: SentinelAlertLike, now: number, ttlMs: num
  * (contagem de bugs, domínio novo do Vizer, provedor). statusCode de canal
  * NÃO entra: 404 -> 502 no mesmo episódio não é notícia nova.
  */
+/**
+ * Remoção imediata de canais mortos ("remover agora", pedido do dono):
+ * seleciona SÓ alertas de canal com queda CONFIRMADA (dupla bateria —
+ * presença em confirmedDownSince). Suspeito/inconclusivo (403/timeout,
+ * que nem vira alerta) e alerta sem confirmação registrada nunca entram.
+ * Escopo opcional por fonte/grupo e/ou channelIds; sem escopo, todos os
+ * confirmados visíveis. Canal já removido/podado é pulado (idempotente).
+ */
+export interface PruneNowTarget {
+  alert: SentinelAlertLike;
+  channelId: string;
+  downSince: number;
+}
+
+export function selectPruneNowTargets(
+  alerts: SentinelAlertLike[],
+  confirmedDownSince: Map<string, number> | Record<string, number> | null | undefined,
+  opts: { source?: string; channelIds?: string[]; alreadyPrunedIds?: Iterable<string> } = {}
+): PruneNowTarget[] {
+  const confirmed = (alertId: string): number | undefined => {
+    if (!confirmedDownSince) return undefined;
+    const value =
+      confirmedDownSince instanceof Map
+        ? confirmedDownSince.get(alertId)
+        : confirmedDownSince[alertId];
+    return typeof value === "number" && value > 0 ? value : undefined;
+  };
+  const wantedIds =
+    Array.isArray(opts.channelIds) && opts.channelIds.length > 0
+      ? new Set(opts.channelIds)
+      : null;
+  const alreadyPruned = new Set(opts.alreadyPrunedIds || []);
+  const seen = new Set<string>();
+  const targets: PruneNowTarget[] = [];
+  for (const alert of alerts) {
+    if (alert.category !== "tv" || !alert.id.startsWith("channel:")) continue;
+    const downSince = confirmed(alert.id);
+    if (downSince === undefined) continue; // sem dupla bateria: não remove
+    const meta = alert.metadata || {};
+    const channelId =
+      typeof meta.channelId === "string" && meta.channelId
+        ? meta.channelId
+        : alert.id.substring("channel:".length);
+    if (!channelId || seen.has(channelId) || alreadyPruned.has(channelId)) continue;
+    if (opts.source && (meta.source || "outra") !== opts.source) continue;
+    if (wantedIds && !wantedIds.has(channelId)) continue;
+    seen.add(channelId);
+    targets.push({ alert, channelId, downSince });
+  }
+  return targets;
+}
+
 export function alertStateSignature(alert: SentinelAlertLike): string {
   const meta = alert.metadata || {};
   const parts = [alert.category, alert.level];

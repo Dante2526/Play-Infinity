@@ -10,7 +10,7 @@ import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "../services/ca
 import { getSaimoCatalogStatus } from "../services/saimoSqliteStore";
 import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalSqliteLoadError, findAnidigitalDb } from "../services/anidigitalSqliteStore";
 import { checkVizerHealth } from "../services/vizerDomains";
-import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
+import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
 
 export const adminOpsRouter = Router();
@@ -1415,6 +1415,46 @@ adminOpsRouter.post("/sentinel/prune-config", async (req: Request, res: Response
       afterDays: typeof afterDays === "number" ? afterDays : undefined,
     });
     res.json({ success: true, config: result.config, status: result.status });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/**
+ * POST /api/admin/sentinel/prune-now
+ * Remove AGORA os canais mortos confirmados (dupla bateria): oculta da
+ * lista do cliente via blockedChannelIds + registro reversível, sem
+ * esperar a poda por prazo e sem ser só dispensa de alerta.
+ * Suspeito/inconclusivo nunca entra. Idempotente.
+ * Body: { source?: string, channelIds?: string[] } (sem escopo = todos)
+ */
+adminOpsRouter.post("/sentinel/prune-now", async (req: Request, res: Response) => {
+  try {
+    const { source, channelIds } = req.body || {};
+    if (source !== undefined && typeof source !== "string") {
+      return res.status(400).json({ success: false, error: "source inválido." });
+    }
+    if (
+      channelIds !== undefined &&
+      (!Array.isArray(channelIds) || channelIds.length > 1000 || channelIds.some((id: any) => typeof id !== "string"))
+    ) {
+      return res.status(400).json({ success: false, error: "channelIds inválido." });
+    }
+    const adminEmail = (req as any).adminUser?.email;
+    const result = await pruneConfirmedChannelsNow({
+      source: typeof source === "string" && source ? source : undefined,
+      channelIds: Array.isArray(channelIds) && channelIds.length > 0 ? channelIds : undefined,
+      by: typeof adminEmail === "string" ? adminEmail : undefined,
+    });
+    if (result.failed) {
+      return res.status(503).json({
+        success: false,
+        pruned: 0,
+        error: "Não foi possível ocultar os canais (Firestore indisponível). Tente de novo.",
+        status: result.status,
+      });
+    }
+    res.json({ success: true, pruned: result.pruned, channelIds: result.channelIds, status: result.status });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
   }

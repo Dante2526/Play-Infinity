@@ -127,7 +127,7 @@ before(async () => {
           [/^ssh2$/, 'export class Client{constructor(){}}'],
           // Exports novos do Byte (estado compartilhado, dismiss, poda):
           // stub acompanha a superfície que adminOps importa.
-          [/adminSentinel$/, 'export const getSentinelStatus=()=>({});export const runSentinelCheck=async()=>({});export const getSentinelStatusShared=async()=>({});export const requestSentinelCheck=async()=>({status:{},checkNow:{}});export const dismissSentinelAlerts=async()=>({dismissed:0});export const setSentinelPruneConfig=async()=>({});export const restorePrunedChannel=async()=>({restored:false});export const registerAdminPushToken=()=>{};export const sendPushToAdmins=async()=>({});'],
+          [/adminSentinel$/, 'export const getSentinelStatus=()=>({});export const runSentinelCheck=async()=>({});export const getSentinelStatusShared=async()=>({});export const requestSentinelCheck=async()=>({status:{},checkNow:{}});export const dismissSentinelAlerts=async()=>({dismissed:0});export const setSentinelPruneConfig=async()=>({});export const restorePrunedChannel=async()=>({restored:false});export const pruneConfirmedChannelsNow=async()=>({pruned:0});export const registerAdminPushToken=()=>{};export const sendPushToAdmins=async()=>({});'],
           [/dunningWatcher$/, 'export const isDelinquentUser=async()=>false;'],
           [/encontreiResolver$/, 'export const getEncontreiResolverStatus=()=>({ok:true});'],
           [/catalogueSources$/, 'export const getVizerCatalogStatus=()=>({movies:11,episodes:22,series:33});export const getEncontreiCatalogStatus=()=>({movies:44,episodes:55,series:66});'],

@@ -12,6 +12,7 @@ import {
   isDismissalActive,
   isAlertExpired,
   alertStateSignature,
+  selectPruneNowTargets,
   type AlertDismissal,
   type ChannelAlertGroup,
   type SentinelBadge,
@@ -43,6 +44,10 @@ import { getPublicLiveChannels } from './externalCatalog';
  *     varredura acontece até o admin ligar): canal confirmado fora há
  *     N dias é ocultado via blockedChannelIds (mecanismo existente,
  *     reversível), com registro em prunedRegistry.
+ *  G. Remover canais mortos AGORA (ação manual do dono): oculta na hora
+ *     os canais com queda confirmada (dupla bateria), sem esperar a poda
+ *     nem só dispensar o alerta — mesmo blockedChannelIds/prunedRegistry,
+ *     reversível pela restauração. Suspeito/inconclusivo nunca entra.
  */
 
 export interface SentinelAlert {
@@ -79,6 +84,9 @@ export interface PrunedChannelRecord {
   downSince: number;
   prunedAt: number;
   afterDays: number;
+  /** true = remoção manual imediata ("remover agora"), não poda por prazo. */
+  manual?: boolean;
+  by?: string;
 }
 
 export interface PruneConfig {
@@ -510,8 +518,21 @@ function buildStatus(
   const now = Date.now();
   enrichChannelAlertMetadata(alerts);
   const fresh = alerts.filter((a) => !isAlertExpired(a, now, ALERT_TTL_MS));
-  const visible = fresh.filter((a) => !isDismissalActive(dismissalMap.get(a.id), a, now));
-  const dismissedDown = fresh.length - visible.length;
+  // Canal já removido/podado não alerta: na secundária o snapshot da
+  // primária pode ainda trazer o alerta (remoção feita na outra
+  // instância) — o registro de podados filtra na leitura, badge cai na
+  // hora nas duas instâncias.
+  const prunedIds = new Set(pruned.map((p) => p.channelId));
+  const notPruned = fresh.filter(
+    (a) =>
+      !(
+        a.category === "tv" &&
+        a.id.startsWith("channel:") &&
+        prunedIds.has(a.metadata?.channelId || a.id.substring("channel:".length))
+      )
+  );
+  const visible = notPruned.filter((a) => !isDismissalActive(dismissalMap.get(a.id), a, now));
+  const dismissedDown = notPruned.length - visible.length;
   const sorted = [...visible].sort((a, b) => {
     if (a.level === "error" && b.level !== "error") return -1;
     if (a.level !== "error" && b.level === "error") return 1;
@@ -526,7 +547,9 @@ function buildStatus(
     activeAlerts: sorted,
     alertGroups: groupChannelAlerts(sorted),
     badge,
-    suspects: suspectList.filter((s) => now - s.lastSeenAt <= ALERT_TTL_MS),
+    suspects: suspectList.filter(
+      (s) => now - s.lastSeenAt <= ALERT_TTL_MS && !prunedIds.has(s.channelId)
+    ),
     prunedChannels: [...pruned].sort((a, b) => b.prunedAt - a.prunedAt),
     pruneConfig: { ...config },
     lastCheckTime: checkTime,
@@ -1171,6 +1194,9 @@ export async function restorePrunedChannel(
   const ok = await updateBlockedChannelIds([], [channelId]);
   if (ok) {
     prunedRegistry.delete(channelId);
+    // Episódio não volta junto: canal restaurado só alerta de novo após
+    // dupla bateria confirmando a queda (streak zerado na remoção).
+    clearChannelEpisode(`channel:${channelId}`);
     if (isPrimaryInstance()) {
       await persistCycleState();
     } else {
@@ -1183,6 +1209,103 @@ export async function restorePrunedChannel(
     console.log(`[AdminSentinel] Canal podado restaurado pelo admin: ${record?.channelName || channelId}.`);
   }
   return { restored: ok, status: await getSentinelStatusShared() };
+}
+
+/**
+ * Remover canais mortos AGORA (letra G, ação manual do dono): oculta na
+ * hora os canais com alerta de queda CONFIRMADA (dupla bateria —
+ * confirmedDownSince), via blockedChannelIds + prunedRegistry (mesmo
+ * mecanismo reversível da poda; restauração existente volta a exibir).
+ * Diferente de dispensar (só some o alerta, canal continua na lista do
+ * cliente) e da poda automática (espera N dias). Escopo opcional por
+ * fonte/grupo e/ou channelIds; sem escopo, todos os confirmados visíveis.
+ * Suspeito/inconclusivo (403/timeout) nunca é removido. Idempotente:
+ * canal já removido não conta de novo. Nas duas instâncias: a secundária
+ * lê alertas/confirmações do doc do ciclo, grava blockedChannelIds e
+ * mescla o registro; o status compartilhado filtra podados na leitura e
+ * a primária adota o registro no restore da próxima bateria (que também
+ * encerra o episódio e não sonda canal oculto — sync do catálogo não
+ * ressuscita quem está em blockedChannelIds).
+ */
+export async function pruneConfirmedChannelsNow(opts: {
+  source?: string;
+  channelIds?: string[];
+  by?: string;
+}): Promise<{
+  pruned: number;
+  channelIds: string[];
+  failed: boolean;
+  status: SentinelStatus;
+}> {
+  const now = Date.now();
+  const primary = isPrimaryInstance();
+  // Adota registro/confirmações gravados pela outra instância antes de
+  // decidir e de persistir (persist da primária não apaga remoção feita
+  // na secundária).
+  await restoreCycleState();
+  const status = await getSentinelStatusShared();
+  // Confirmações: memória local na primária; doc do ciclo na secundária
+  // (a memória dela não tem os episódios da primária).
+  let confirmed: Map<string, number> | Record<string, number> = confirmedDownSince;
+  let alreadyPruned: Iterable<string> = prunedRegistry.keys();
+  if (!primary) {
+    const data = await readCycleDoc();
+    confirmed =
+      data?.confirmedDownSince && typeof data.confirmedDownSince === "object"
+        ? data.confirmedDownSince
+        : {};
+    const registryIds =
+      data?.prunedRegistry && typeof data.prunedRegistry === "object"
+        ? Object.keys(data.prunedRegistry)
+        : [];
+    alreadyPruned = [...registryIds, ...prunedRegistry.keys()];
+  }
+  const targets = selectPruneNowTargets(status.activeAlerts, confirmed, {
+    source: opts.source,
+    channelIds: opts.channelIds,
+    alreadyPrunedIds: alreadyPruned,
+  });
+  if (targets.length === 0) {
+    return { pruned: 0, channelIds: [], failed: false, status };
+  }
+  const channelIds = targets.map((t) => t.channelId);
+  const ok = await updateBlockedChannelIds(channelIds, []);
+  if (!ok) {
+    console.warn("[AdminSentinel] Remoção imediata adiada: não foi possível ocultar canais (Firestore indisponível).");
+    return { pruned: 0, channelIds: [], failed: true, status: await getSentinelStatusShared() };
+  }
+  const records: PrunedChannelRecord[] = targets.map((t) => ({
+    channelId: t.channelId,
+    channelName: t.alert.metadata?.channelName || t.channelId,
+    source: t.alert.metadata?.source || "outra",
+    sourceLabel: t.alert.metadata?.sourceLabel || "Outra fonte",
+    downSince: t.downSince,
+    prunedAt: now,
+    afterDays: 0,
+    manual: true,
+    ...(opts.by ? { by: opts.by } : {}),
+  }));
+  for (const record of records) prunedRegistry.set(record.channelId, record);
+  // Encerra o episódio local (alerta some já; bateria não sonda oculto).
+  for (const t of targets) clearChannelEpisode(t.alert.id);
+  if (primary) {
+    await persistCycleState();
+  } else {
+    const local = serializeMap(prunedRegistry);
+    await updateSharedField("prunedRegistry", (current) => ({
+      ...(current || {}),
+      ...local,
+    }));
+  }
+  console.log(
+    `[AdminSentinel] Remoção imediata: ${records.length} canal(is) morto(s) confirmado(s) ocultado(s)${opts.source ? ` da fonte ${opts.source}` : ""} (reversível na restauração).`
+  );
+  return {
+    pruned: records.length,
+    channelIds,
+    failed: false,
+    status: await getSentinelStatusShared(),
+  };
 }
 
 // =========================================================================
