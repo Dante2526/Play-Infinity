@@ -10,7 +10,7 @@ import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "../services/ca
 import { getSaimoCatalogStatus } from "../services/saimoSqliteStore";
 import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalSqliteLoadError, findAnidigitalDb } from "../services/anidigitalSqliteStore";
 import { checkVizerHealth } from "../services/vizerDomains";
-import { getSentinelStatus, runSentinelCheck, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
+import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
 
 export const adminOpsRouter = Router();
@@ -436,7 +436,13 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // sessão, detecção de migração de domínio e catálogo SQLite, respectivamente);
   // os demais alvos (servidores de vídeo individuais + TMDB) seguem com fetch
   // simples + medição de velocidade de download.
-  // Health checks dos endpoints de playback (novos servidores)
+  // Health checks dos endpoints de playback (novos servidores).
+  // HTTP 200 NÃO basta: os lookups respondem 200 com {available:false}
+  // quando não acham o título/fonte — isso é OFFLINE no monitor, não
+  // ONLINE. ONLINE exige available=true E evidência de mídia no corpo:
+  // streamUrl quando o endpoint o expõe (probe interno loopback) ou
+  // dub/leg (Saimo). available=true sem streamUrl exposto (base pública
+  // não-loopback oculta a URL) continua ONLINE, com nota.
   const playbackResults = await Promise.all(
     playbackTargets.map(async (target) => {
       try {
@@ -449,8 +455,18 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           }
         });
         const latency = Date.now() - start;
-        const speedKbps = await measureDownloadSpeed(response);
-        const online = response.status >= 200 && response.status < 400;
+        const { text: body, speedKbps } = await readBodyWithSpeed(response);
+        let lookup: any = null;
+        try { lookup = JSON.parse(body); } catch { /* corpo não-JSON */ }
+        const httpOk = response.status >= 200 && response.status < 400;
+        const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
+        const mediaFieldPresent = lookup && ("streamUrl" in lookup || "dub" in lookup || "leg" in lookup);
+        const online = httpOk && lookup?.available === true && (!mediaFieldPresent || hasMedia);
+        const error = !httpOk
+          ? `HTTP ${response.status}`
+          : lookup?.available !== true
+            ? "lookup respondeu available=false (sem fonte pro título de teste)"
+            : "lookup available=true mas sem mídia (streamUrl/dub/leg ausentes)";
         return {
           name: target.name,
           url: target.url,
@@ -460,7 +476,8 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           latencyMs: latency,
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
-          ...(online ? {} : { error: `HTTP ${response.status}` }),
+          ...(online && !hasMedia ? { note: "available=true; streamUrl não exposto neste probe (base não-loopback), mídia não verificada." } : {}),
+          ...(online ? {} : { error }),
         };
       } catch (error: any) {
         return {
@@ -1314,9 +1331,11 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
  * GET /api/admin/sentinel/status
  * Retorna o estado atual do Guardião (Byte), alertas ativos e contadores.
  */
-adminOpsRouter.get("/sentinel/status", (_req: Request, res: Response) => {
+adminOpsRouter.get("/sentinel/status", async (_req: Request, res: Response) => {
   try {
-    const status = getSentinelStatus();
+    // Leitura pura do estado compartilhado: na secundária, snapshot da
+    // primária (badge idêntico nas duas instâncias); nunca dispara bateria.
+    const status = await getSentinelStatusShared();
     res.json({ success: true, status });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
@@ -1334,10 +1353,77 @@ adminOpsRouter.get("/sentinel/status", (_req: Request, res: Response) => {
 adminOpsRouter.post("/sentinel/check-now", async (req: Request, res: Response) => {
   try {
     const forcePush = req.body?.forcePush === true;
-    // manual=true: painel fresco sem interferir no ciclo; push só com
-    // forcePush explícito (uso programático via API, nunca pela UI).
-    const status = await runSentinelCheck(forcePush, !forcePush, true);
-    res.json({ success: true, status });
+    // Manual: painel fresco sem interferir no ciclo e respeitando a dupla
+    // verificação na exibição; push só com forcePush explícito (uso
+    // programático via API, nunca pela UI). Na instância secundária a
+    // verificação é solicitada à primária (estado compartilhado, letra D)
+    // e a resposta diz honestamente se ficou pendente.
+    const { status, checkNow } = await requestSentinelCheck(forcePush);
+    res.json({ success: true, status, checkNow });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/**
+ * POST /api/admin/sentinel/dismiss
+ * Dispensa alertas em massa por grupo/fonte ou ids (letra E). Semântica:
+ * vale para o episódio atual da queda — não ressuscita enquanto o canal
+ * continuar fora; se voltar e cair de novo, alerta normalmente. `days`
+ * opcional limita a dispensa a X dias.
+ * Body: { groupKey?: string, alertIds?: string[], days?: number }
+ */
+adminOpsRouter.post("/sentinel/dismiss", async (req: Request, res: Response) => {
+  try {
+    const { groupKey, alertIds, days } = req.body || {};
+    if (!groupKey && !(Array.isArray(alertIds) && alertIds.length > 0)) {
+      return res.status(400).json({ success: false, error: "Informe groupKey ou alertIds." });
+    }
+    const adminEmail = (req as any).adminUser?.email;
+    const result = await dismissSentinelAlerts({
+      groupKey: typeof groupKey === "string" ? groupKey : undefined,
+      alertIds: Array.isArray(alertIds) ? alertIds.filter((id: any) => typeof id === "string") : undefined,
+      days: typeof days === "number" ? days : undefined,
+      by: typeof adminEmail === "string" ? adminEmail : undefined,
+    });
+    res.json({ success: true, dismissed: result.dismissed, status: result.status });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/**
+ * POST /api/admin/sentinel/prune-config
+ * Configura a poda automática (letra F). Desligada por padrão; ligar NÃO
+ * varre agora — vale a partir da próxima bateria.
+ * Body: { enabled?: boolean, afterDays?: number }
+ */
+adminOpsRouter.post("/sentinel/prune-config", async (req: Request, res: Response) => {
+  try {
+    const { enabled, afterDays } = req.body || {};
+    const result = await setSentinelPruneConfig({
+      enabled: typeof enabled === "boolean" ? enabled : undefined,
+      afterDays: typeof afterDays === "number" ? afterDays : undefined,
+    });
+    res.json({ success: true, config: result.config, status: result.status });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/**
+ * POST /api/admin/sentinel/pruned/restore
+ * Restaura canal podado (remove de blockedChannelIds — reversível).
+ * Body: { channelId: string }
+ */
+adminOpsRouter.post("/sentinel/pruned/restore", async (req: Request, res: Response) => {
+  try {
+    const channelId = req.body?.channelId;
+    if (!channelId || typeof channelId !== "string") {
+      return res.status(400).json({ success: false, error: "channelId é obrigatório." });
+    }
+    const result = await restorePrunedChannel(channelId);
+    res.json({ success: result.restored, restored: result.restored, status: result.status });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
   }

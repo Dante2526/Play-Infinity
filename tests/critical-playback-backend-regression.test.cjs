@@ -1,11 +1,7 @@
 /**
  * Regressão dos bugs críticos de reprodução (backend):
- *  1. Nixplay tocava episódio errado da S2 em diante (globalEp = episode)
- *     e season=0 (especiais) virava S1.
  *  2. Saimo: type=tv sem s/e (ou type desconhecido) caía em findMovie(id)
  *     e tocava outro título (IDs TMDB de filme/série compartilham espaço).
- *  3. Vidsrc cacheava página de erro como playlist e resolvia URI relativa
- *     contra a origem, não contra a pasta da playlist.
  *  4. Live: EXT-X-KEY/EXT-X-MAP reescritos como manifesto → 502 na chave
  *     AES/init segment, canal criptografado/fMP4 nunca abria.
  *
@@ -74,76 +70,8 @@ function loadPureFunctions(relPath, names) {
   return new Function(`${chunks.join('\n')}\nreturn { ${names.join(', ')} };`)();
 }
 
-const nixplay = loadPureFunctions('server/routes/nixplayRoutes.ts', [
-  'normalizeNixplaySeasons',
-  'resolveNixplayEpisode',
-]);
 const saimo = loadPureFunctions('server/routes/saimoRoutes.ts', ['validateSaimoPlaybackParams']);
-const vidsrc = loadPureFunctions('server/routes/vidsrcRoutes.ts', ['isValidM3u8Text', 'rewriteM3u8']);
 const live = loadPureFunctions('server/utils/liveHlsPlaylist.ts', ['classifyLiveHlsUriTag']);
-
-// ---------------------------------------------------------------- Nixplay
-function makeSeasons(counts) {
-  const data = {};
-  for (const [season, count] of Object.entries(counts)) {
-    data[season] = Array.from({ length: count }, (_, i) => ({
-      id: `s${season}e${i + 1}`,
-      episode_num: i + 1,
-      season: Number(season),
-    }));
-  }
-  return data;
-}
-
-test('nixplay: S2E1 é o 1º episódio da S2, não o 1º global (S1E1)', () => {
-  const data = makeSeasons({ 1: 26, 2: 12, 3: 20 });
-  const r = nixplay.resolveNixplayEpisode(data, 2, 1);
-  assert.equal(r.episode.id, 's2e1');
-  assert.equal(r.globalEp, 27);
-  assert.equal(nixplay.resolveNixplayEpisode(data, 2, 12).episode.id, 's2e12');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 3, 1).episode.id, 's3e1');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 1, 1).episode.id, 's1e1');
-});
-
-test('nixplay: season=0 são os especiais e não deslocam as temporadas regulares', () => {
-  const data = makeSeasons({ 0: 2, 1: 26, 2: 12 });
-  assert.equal(nixplay.resolveNixplayEpisode(data, 0, 2).episode.id, 's0e2');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 0, 3), null);
-  assert.equal(nixplay.resolveNixplayEpisode(data, 1, 1).episode.id, 's1e1');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 2, 1).episode.id, 's2e1');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 2, 1).globalEp, 27);
-});
-
-test('nixplay: numeração contínua de anime preservada (S1E62 e S2E63 globais)', () => {
-  // Splits tipo HxH: Nixplay 26+12+20+17+61+12, TMDB contínuo
-  const data = makeSeasons({ 1: 26, 2: 12, 3: 20, 4: 17, 5: 61, 6: 12 });
-  const s1e62 = nixplay.resolveNixplayEpisode(data, 1, 62);
-  assert.equal(s1e62.globalEp, 62);
-  assert.equal(s1e62.episode.id, 's4e4'); // 26+12+20=58, 62-58=4
-  const s2e63 = nixplay.resolveNixplayEpisode(data, 2, 63);
-  assert.equal(s2e63.globalEp, 63);
-  assert.equal(s2e63.episode.id, 's4e5');
-});
-
-test('nixplay: ordena episódios dentro da temporada por episode_num', () => {
-  const data = makeSeasons({ 1: 3, 2: 4 });
-  data[2].reverse(); // upstream fora de ordem
-  assert.equal(nixplay.resolveNixplayEpisode(data, 2, 1).episode.id, 's2e1');
-  assert.equal(nixplay.resolveNixplayEpisode(data, 2, 4).episode.id, 's2e4');
-});
-
-test('nixplay: formato array com campo season e entradas inválidas', () => {
-  const arr = [
-    { id: 'a', season: 1, episode_num: 1 },
-    { id: 'b', season: 1, episode_num: 2 },
-    { id: 'c', season: 2, episode_num: 1 },
-  ];
-  assert.equal(nixplay.resolveNixplayEpisode(arr, 2, 1).episode.id, 'c');
-  assert.equal(nixplay.resolveNixplayEpisode(arr, -1, 1), null);
-  assert.equal(nixplay.resolveNixplayEpisode(arr, 1, 0), null);
-  assert.equal(nixplay.resolveNixplayEpisode(arr, 9, 999), null);
-  assert.equal(nixplay.resolveNixplayEpisode({}, 1, 1), null);
-});
 
 // ------------------------------------------------------------------ Saimo
 test('saimo: filme continua funcionando (com e sem type)', () => {
@@ -187,52 +115,6 @@ test('saimo: os três endpoints validam antes de qualquer findMovie', () => {
   const src = fs.readFileSync(path.join(ROOT, 'server/routes/saimoRoutes.ts'), 'utf8');
   const validations = src.match(/validateSaimoPlaybackParams\(req\.query\.type/g) || [];
   assert.equal(validations.length, 3); // lookup, proxy-iframe, stream
-});
-
-// ----------------------------------------------------------------- Vidsrc
-test('vidsrc: isValidM3u8Text rejeita página de erro e aceita playlist', () => {
-  assert.equal(vidsrc.isValidM3u8Text('#EXTM3U\n#EXT-X-VERSION:3\n'), true);
-  assert.equal(vidsrc.isValidM3u8Text('\uFEFF  #EXTM3U\n'), true);
-  assert.equal(vidsrc.isValidM3u8Text('<html><body>403 Forbidden</body></html>'), false);
-  assert.equal(vidsrc.isValidM3u8Text('{"error":"too many requests"}'), false);
-  assert.equal(vidsrc.isValidM3u8Text(''), false);
-  assert.equal(vidsrc.isValidM3u8Text('#EXT-X-VERSION:3\n'), false);
-});
-
-function decodeProxy(line) {
-  const m = line.match(/\/api\/vidsrc-proxy\?url=([^"\s]+)/);
-  assert.ok(m, `linha sem proxy: ${line}`);
-  return Buffer.from(decodeURIComponent(m[1]), 'base64').toString('utf8');
-}
-
-test('vidsrc: rewrite resolve relativo, ../, /absoluto e //cdn contra a playlist', () => {
-  const playlist = [
-    '#EXTM3U',
-    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
-    '#EXT-X-MEDIA:TYPE=AUDIO,URI="audio/pt.m3u8"',
-    '#EXT-X-STREAM-INF:BANDWIDTH=100',
-    '720p/index.m3u8',
-    '../seg1.ts',
-    '/root.m3u8',
-    '//other.example/x.m3u8',
-    'https://cdn.example/abs.m3u8?token=keep',
-  ].join('\n');
-  const out = vidsrc.rewriteM3u8(playlist, 'https://cdn.example/hls/abc/master.m3u8', 'tok123').split('\n');
-  assert.equal(decodeProxy(out[1]), 'https://cdn.example/hls/abc/key.bin?token=tok123');
-  assert.equal(decodeProxy(out[2]), 'https://cdn.example/hls/abc/audio/pt.m3u8?token=tok123');
-  assert.equal(decodeProxy(out[4]), 'https://cdn.example/hls/abc/720p/index.m3u8?token=tok123');
-  assert.equal(decodeProxy(out[5]), 'https://cdn.example/hls/seg1.ts?token=tok123');
-  assert.equal(decodeProxy(out[6]), 'https://cdn.example/root.m3u8?token=tok123');
-  assert.equal(decodeProxy(out[7]), 'https://other.example/x.m3u8?token=tok123');
-  assert.equal(decodeProxy(out[8]), 'https://cdn.example/abs.m3u8?token=keep');
-});
-
-test('vidsrc: validação do master acontece antes de gravar no cache', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'server/routes/vidsrcRoutes.ts'), 'utf8');
-  const validateAt = src.indexOf('isValidM3u8Text(masterM3u8)');
-  const cacheAt = src.indexOf('streamCache.set(cacheKey');
-  assert.ok(validateAt > 0 && cacheAt > validateAt, 'cache só depois de validar #EXTM3U');
-  assert.ok(src.indexOf('if (!r5!.ok)') > 0 && src.indexOf('if (!r5!.ok)') < cacheAt, 'status HTTP do master checado antes do cache');
 });
 
 // ------------------------------------------------------------------- Live

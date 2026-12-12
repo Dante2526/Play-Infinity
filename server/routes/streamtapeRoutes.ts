@@ -40,15 +40,32 @@ function readIdentity(req: Request) {
       (episode !== undefined && (!Number.isInteger(episode) || episode < 1 || episode > 9999))) throw new Error('invalid_identity');
   return { id, season, episode, name: String(req.query.name || '').slice(0, 160) };
 }
-async function selectIdentitySource(identity: NonNullable<ReturnType<typeof readIdentity>>, exclude: string[] = []) {
+const identityKey = (identity: NonNullable<ReturnType<typeof readIdentity>>) =>
+  `${identity.id}:${identity.season ?? '-'}:${identity.episode ?? '-'}`;
+
+async function selectIdentitySource(
+  identity: NonNullable<ReturnType<typeof readIdentity>>,
+  exclude: string[] = [],
+  mode: 'prepare' | 'consume' | 'plain' = 'plain',
+) {
+  // Ticket preparado: o health chama /api/streamtape-resolve (prepare) e o
+  // iframe consome a mesma seleção verificada sem resolver/probar de novo.
+  if (mode === 'consume' && !exclude.length) {
+    const ticket = sourcePool.takePrepared(identityKey(identity));
+    if (ticket) return ticket;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const pick = (sources: Awaited<ReturnType<typeof getStreamtapeSources>>) =>
+    mode === 'prepare' && !exclude.length
+      ? sourcePool.prepare(identityKey(identity), sources, exclude)
+      : sourcePool.select(sources, exclude);
   const work = (async () => {
     const sources = await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name);
-    const selected = await sourcePool.select(sources, exclude);
+    const selected = await pick(sources);
     if (selected) return selected;
     // A removed/replaced file may still be present in a local snapshot. Refresh
     // both exact catalogue lookups once before leaving this provider.
-    return sourcePool.select(await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name, true), exclude);
+    return pick(await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name, true));
   })();
   try { return await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 18000); })]); }
   finally { clearTimeout(timer); }
@@ -73,7 +90,7 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
     if (identity) {
       const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 4);
       if (exclude.some(value => !/^[a-zA-Z0-9_-]{1,100}$/.test(value))) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
-      const selected = await selectIdentitySource(identity, exclude);
+      const selected = await selectIdentitySource(identity, exclude, 'prepare');
       if (!selected) return res.status(502).json({ success: false, error: 'Nenhuma fonte StreamTape verificada para este conteúdo.', diagnostic: { stage: 'sources', code: 'no_verified_source' } });
       fileId = selected.fileId; directUrl = selected.directUrl; source = selected.source;
     } else {
@@ -130,7 +147,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
     if (identity) {
       // Do not trust a stale client fileId from the previous episode: candidates
       // must come from the exact current movie/season/episode in both catalogues.
-      const selected = await selectIdentitySource(identity);
+      const selected = await selectIdentitySource(identity, [], 'consume');
       if (selected) { fileId = selected.fileId; directUrl = selected.directUrl; }
     } else if (fileId) {
       directUrl = await resolveStreamTapeToken(fileId);

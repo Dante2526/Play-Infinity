@@ -145,6 +145,15 @@ export interface ProbeResult {
   online: boolean;
   statusCode: number;
   error?: string;
+  /**
+   * true quando o sinal NÃO prova morte do canal (403/429/timeout/stale):
+   * anti-bot, geo ou rate-limit podem recusar a VPS e tocar no navegador
+   * do usuário. O Sentinela trata como inconclusivo — não conta falha,
+   * não gera alerta, não zera streak.
+   */
+  inconclusive?: boolean;
+  /** Motivo curto do inconclusivo: forbidden|rate-limited|timeout|stale. */
+  reason?: string;
   /** Quando true, o problema não é do canal individual, mas do provedor
    *  Xtream inteiro (ex: up.kiwi caiu). O Sentinela usa isso pra gerar 1
    *  alerta de sistema ao invés de N alertas de "canal fora do ar". */
@@ -225,8 +234,22 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
       };
     }
 
+    // 403/429/504 não provam morte: WAF/geo/rate-limit/gateway lento podem
+    // recusar a VPS e o canal tocar no navegador do usuário. Inconclusivo.
+    if (response.status === 403 || response.status === 429 || response.status === 504) {
+      await response.body?.cancel();
+      return {
+        online: false,
+        inconclusive: true,
+        reason: response.status === 403 ? "forbidden" : response.status === 429 ? "rate-limited" : "timeout",
+        statusCode: response.status,
+        error: `HTTP ${response.status} (inconclusivo)`,
+      };
+    }
+
     const isOk = response.status === 200;
     let isHls = false;
+    let stale = false;
     if (isOk && targetUrl.startsWith("/api/bolodechocolate")) {
       try {
         const data = await response.json();
@@ -239,26 +262,66 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
             const mpdText = new TextDecoder().decode(await readHealthPrefix(mpdRes, 4096));
             isHls = mpdText.includes("<MPD");
           } else {
+            if (mpdRes.status === 403 || mpdRes.status === 429) stale = true; // inconclusivo, ver abaixo
             await mpdRes.body?.cancel();
           }
         }
-      } catch {}
+      } catch (mpdErr: any) {
+        if (mpdErr?.name === "TimeoutError" || mpdErr?.name === "AbortError") stale = true;
+      }
+      if (stale && !isHls) {
+        return {
+          online: false,
+          inconclusive: true,
+          reason: "forbidden",
+          statusCode: response.status,
+          error: "MPD recusou a sondagem (inconclusivo)",
+        };
+      }
     } else if (isOk) {
       const text = new TextDecoder().decode(await readHealthPrefix(response, 4096));
       isHls = text.includes("#EXTM3U");
+      if (isHls) {
+        // Playlist encerrada (ENDLIST) ou com PROGRAM-DATE-TIME muito velho
+        // é sinal STALE: pode ser cache/janela antiga, não prova que o canal
+        // morreu nem que está vivo. Inconclusivo — nunca "online" nem alerta.
+        if (/#EXT-X-ENDLIST/.test(text)) {
+          stale = true;
+        } else {
+          const pdtMatches = [...text.matchAll(/#EXT-X-PROGRAM-DATE-TIME:([^\r\n]+)/g)];
+          const lastPdt = pdtMatches.length > 0 ? Date.parse(pdtMatches[pdtMatches.length - 1][1].trim()) : NaN;
+          // Janela live saudável tem poucos minutos; 30 min é folga generosa
+          // para o início da janela (o prefixo lido é o começo da playlist).
+          if (Number.isFinite(lastPdt) && Date.now() - lastPdt > 30 * 60 * 1000) stale = true;
+        }
+      }
     } else {
       await response.body?.cancel();
     }
 
+    if (isOk && isHls && stale) {
+      return {
+        online: false,
+        inconclusive: true,
+        reason: "stale",
+        statusCode: response.status,
+        error: "Playlist stale/encerrada (inconclusivo)",
+      };
+    }
+
     return {
       online: isOk && isHls,
-      statusCode: response.status
+      statusCode: response.status,
+      ...(isOk && !isHls ? { error: "HTTP 200 sem #EXTM3U" } : {}),
     };
   } catch (e: any) {
+    const isTimeout = e.name === "TimeoutError" || e.name === "AbortError";
     return {
       online: false,
+      // Timeout é inconclusivo: fonte lenta para a VPS pode tocar no cliente.
+      ...(isTimeout ? { inconclusive: true, reason: "timeout" } : {}),
       statusCode: 0,
-      error: e.name === "TimeoutError" ? "Timeout" : e.message
+      error: isTimeout ? "Timeout" : e.message
     };
   }
 }
@@ -296,14 +359,22 @@ router.get("/api/admin/probe-channel", async (req, res) => {
     // re-busca a playlist upstream (timeout 8s lá dentro). O default 7s
     // estourava no meio e o teste de conexão do painel acusava "fora do ar"
     // mesmo com o canal funcionando. Canais diretos/amagi seguem rápidos.
+    // Orçamento ≥ cadeia inteira do proxy: resolver externo (deadline 8s) +
+    // /api/live-stream-proxy (upstream 8s) não cabem em 12s quando os dois
+    // usam o teto; 18s cobre a cadeia sem acusar morte no meio do caminho.
     const result = await probeLiveStreamUrl(
       targetUrl,
-      targetUrl.startsWith("/api/external-channel") ? 12000 : 7000
+      targetUrl.startsWith("/api/external-channel") || targetUrl.startsWith("/api/saimo-source")
+        ? 18000
+        : targetUrl.startsWith("/api/bolodechocolate")
+          ? 20000
+          : 8000
     );
     res.json({
       success: true,
       online: result.online,
       statusCode: result.statusCode,
+      ...(result.inconclusive ? { inconclusive: true, reason: result.reason } : {}),
       ...(result.error ? { error: result.error } : {})
     });
   } catch (e: any) {

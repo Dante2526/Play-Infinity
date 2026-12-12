@@ -3,6 +3,12 @@ import { ARTPLAYER_VOLUME_FIX_SNIPPET } from "../utils/playerAudioBoost";
 import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
+import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
+
+// Deadline TOTAL da abertura sanitizada: página inicial + variantes de
+// prefixo + tela de opções + verificações de manifesto cabem em 6s (antes
+// os timeouts individuais somavam ~27s no pior caso).
+const WATCH_PLAYER_DEADLINE_MS = 6000;
 
 // Extraído de videoScrapers.ts (Fase 4 da refatoração, sem mudança de
 // comportamento): handler movido verbatim — paths, headers, status,
@@ -16,6 +22,8 @@ const router = Router();
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       
+      const deadlineAt = Date.now() + WATCH_PLAYER_DEADLINE_MS;
+      const remainingMs = () => Math.max(0, deadlineAt - Date.now());
       const targetUrl = req.query.url as string;
       const validation = validateSafeUrl(targetUrl);
       if (!validation.valid) {
@@ -29,7 +37,7 @@ const router = Router();
         signTarget.searchParams.set("action_secure_sign", "1");
         if (rawUrl) signTarget.searchParams.set("raw_url", rawUrl);
 
-        const signRes = await fetch(signTarget.toString(), { signal: AbortSignal.timeout(15000),
+        const signRes = await fetch(signTarget.toString(), { signal: AbortSignal.timeout(Math.max(500, remainingMs())),
           headers: {
             "Referer": targetUrl,
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -63,6 +71,43 @@ const router = Router();
       const parsedTarget = new URL(targetUrl);
       let effectiveTargetUrl = targetUrl;
 
+      // Busca da página upstream com cache curto (60s ok / 15s negativo) +
+      // dedup de inflight: probe de saúde e abertura compartilham o fetch.
+      // O fetch compartilhado NÃO é abortado quando um cliente fecha (outros
+      // podem estar esperando o mesmo resultado); quem limita é o orçamento.
+      const fetchPage = (pageUrl: string, budgetMs: number): Promise<WatchPlayerPage> =>
+        fetchWatchPlayerPageCached(pageUrl, budgetMs, async (url, timeoutMs) => {
+          const pageDeadlineAt = Date.now() + timeoutMs;
+          const headers = {
+            "Referer": new URL(url).origin + "/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          };
+          let currentUrl = url;
+          let pageRes = await fetch(currentUrl, {
+            headers,
+            redirect: "manual",
+            signal: AbortSignal.timeout(Math.max(300, pageDeadlineAt - Date.now())),
+          });
+          if (pageRes.status >= 300 && pageRes.status < 400) {
+            const loc = pageRes.headers.get("location") || "";
+            if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
+              return { status: pageRes.status, finalUrl: currentUrl, html: "", blockedRedirect: true };
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            pageRes = await fetch(currentUrl, {
+              headers,
+              redirect: "manual",
+              signal: AbortSignal.timeout(Math.max(300, pageDeadlineAt - Date.now())),
+            });
+          }
+          return {
+            status: pageRes.status,
+            finalUrl: currentUrl,
+            html: pageRes.status === 200 ? await pageRes.text() : "",
+            blockedRedirect: false,
+          };
+        });
+
       // Otimização: Identifica ID da série e aplica prefixo funcional previamente cacheado
       const seriesKeyMatch = parsedTarget.pathname.match(/\/(tvshow|series|serie)\/([^/]+)/);
       const seriesId = seriesKeyMatch ? seriesKeyMatch[2] : null;
@@ -76,52 +121,17 @@ const router = Router();
         }
       }
 
-      const initialController = new AbortController();
-      const initialTimeout = setTimeout(() => initialController.abort(), 4500);
-      req.on("close", () => initialController.abort());
-
       let html = "";
       let isUnavailable = false;
-      let upstreamRes: Response | null = null;
+      let upstreamRes: { status: number; url: string } | null = null;
 
       try {
-        let resAttempt = await fetch(effectiveTargetUrl, {
-          headers: {
-            "Referer": parsedTarget.origin + "/",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          },
-          redirect: "manual",
-          signal: initialController.signal,
-        });
-
-        // Trata redirecionamentos manuais (evitando telas de login ou erro)
-        if (resAttempt.status >= 300 && resAttempt.status < 400) {
-          const loc = resAttempt.headers.get("location") || "";
-          if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
-            isUnavailable = true;
-          } else {
-            try {
-              const redirectedUrl = new URL(loc, effectiveTargetUrl).toString();
-              effectiveTargetUrl = redirectedUrl;
-              resAttempt = await fetch(effectiveTargetUrl, {
-                headers: {
-                  "Referer": parsedTarget.origin + "/",
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                },
-                redirect: "manual",
-                signal: initialController.signal,
-              });
-            } catch (e) {
-              isUnavailable = true;
-            }
-          }
-        }
-
-        upstreamRes = resAttempt;
-
-        if (upstreamRes.status === 200) {
-          html = await upstreamRes.text();
-          if (isWatchPlayerUnavailable(html, effectiveTargetUrl, upstreamRes.status)) {
+        const page = await fetchPage(effectiveTargetUrl, Math.min(4500, remainingMs()));
+        effectiveTargetUrl = page.finalUrl;
+        upstreamRes = { status: page.status, url: page.finalUrl };
+        if (page.status === 200 && !page.blockedRedirect) {
+          html = page.html;
+          if (isWatchPlayerUnavailable(html, effectiveTargetUrl, page.status)) {
             isUnavailable = true;
           }
         } else {
@@ -129,8 +139,6 @@ const router = Router();
         }
       } catch (err) {
         isUnavailable = true;
-      } finally {
-        clearTimeout(initialTimeout);
       }
 
       // Se a rota inicial falhou, testa todas as variantes concorrentemente em paralelo (sem esperar uma por uma)
@@ -147,55 +155,20 @@ const router = Router();
           alternateVariants.push(effectiveTargetUrl.replace("/serie/", "/tvshow/"));
         }
 
-        if (alternateVariants.length > 0) {
-          const probeVariant = async (altUrl: string): Promise<{ url: string; res: Response; html: string }> => {
-            const probeCtrl = new AbortController();
-            const probeTimer = setTimeout(() => probeCtrl.abort(), 4000);
-            req.on("close", () => probeCtrl.abort());
-
-            try {
-              let currentUrl = altUrl;
-              let altRes = await fetch(currentUrl, {
-                headers: {
-                  "Referer": new URL(altUrl).origin + "/",
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                },
-                redirect: "manual",
-                signal: probeCtrl.signal,
-              });
-
-              if (altRes.status >= 300 && altRes.status < 400) {
-                const loc = altRes.headers.get("location") || "";
-                if (!loc.includes("/login") && !loc.includes("/admin") && !loc.includes("/painel")) {
-                  currentUrl = new URL(loc, currentUrl).toString();
-                  altRes = await fetch(currentUrl, {
-                    headers: {
-                      "Referer": new URL(altUrl).origin + "/",
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    },
-                    redirect: "manual",
-                    signal: probeCtrl.signal,
-                  });
-                }
-              }
-
-              if (altRes.status === 200) {
-                const altText = await altRes.text();
-                if (!isWatchPlayerUnavailable(altText, currentUrl, altRes.status)) {
-                  return { url: currentUrl, res: altRes, html: altText };
-                }
-              }
-              throw new Error("Unavailable");
-            } finally {
-              clearTimeout(probeTimer);
+        if (alternateVariants.length > 0 && remainingMs() > 300) {
+          const probeVariant = async (altUrl: string): Promise<{ url: string; status: number; html: string }> => {
+            const page = await fetchPage(altUrl, Math.min(4000, remainingMs()));
+            if (page.status === 200 && !page.blockedRedirect && !isWatchPlayerUnavailable(page.html, page.finalUrl, page.status)) {
+              return { url: page.finalUrl, status: page.status, html: page.html };
             }
+            throw new Error("Unavailable");
           };
 
           try {
             // Executa todas as variantes em paralelo: a primeira que responder com sucesso vence imediatamente!
             const winner = await Promise.any(alternateVariants.map(probeVariant));
             effectiveTargetUrl = winner.url;
-            upstreamRes = winner.res;
+            upstreamRes = { status: winner.status, url: winner.url };
             html = winner.html;
             isUnavailable = false;
 
@@ -213,7 +186,7 @@ const router = Router();
       }
 
       if (isUnavailable) {
-        console.warn(`[WatchPlayer Stream Status ${upstreamRes.status}]: Episódio não encontrado ou tela de login no WatchPlayer (${effectiveTargetUrl}). Acionando fallback.`);
+        console.warn(`[WatchPlayer Stream Status ${upstreamRes?.status ?? "sem resposta"}]: Episódio não encontrado ou tela de login no WatchPlayer (${effectiveTargetUrl}). Acionando fallback.`);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(404).send(`
           <!DOCTYPE html>
@@ -240,7 +213,7 @@ const router = Router();
       }
 
       // 0.05 Filtro de Idioma: Detecta se o WatchPlayer retornou a versão Legendada / Inglês
-      // Se for Legendado, aciona o fallback silencioso do frontend para buscar a versão Dublada nos outros servidores (VIP/NixPlay/MixDrop).
+      // Se for Legendado, aciona o fallback silencioso do frontend para buscar a versão Dublada nos outros servidores (VIP/MixDrop).
       const isLegendado = html.includes('MyPlayerAudio="Legendado"') || 
                           html.includes("MyPlayerAudio='Legendado'") ||
                           html.includes('MyPlayerAudio="Inglês"') ||
@@ -306,20 +279,10 @@ const router = Router();
           console.log(`[WatchPlayer Stream] Auto-resolvendo tela de opções para o player direto: ${choiceUrl}`);
           effectiveTargetUrl = choiceUrl;
           try {
-            const choiceRes = await fetch(effectiveTargetUrl, { signal: AbortSignal.timeout(15000),
-              headers: {
-                "Referer": parsedTarget.origin + "/",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              },
-              redirect: "manual",
-            });
-            if (choiceRes.status === 200) {
-              const choiceHtml = await choiceRes.text();
-              if (!isWatchPlayerUnavailable(choiceHtml, effectiveTargetUrl, choiceRes.status)) {
-                html = choiceHtml;
-              } else {
-                isUnavailable = true;
-              }
+            const choicePage = await fetchPage(effectiveTargetUrl, remainingMs());
+            if (choicePage.status === 200 && !choicePage.blockedRedirect && !isWatchPlayerUnavailable(choicePage.html, choicePage.finalUrl, choicePage.status)) {
+              html = choicePage.html;
+              effectiveTargetUrl = choicePage.finalUrl;
             } else {
               isUnavailable = true;
             }
@@ -358,7 +321,7 @@ const router = Router();
       }
 
       // 0. Bloqueio definitivo do Superflix via heurística robusta (regex multi-domínio, meta refresh, scripts e redirects)
-      const isFallbackMode = isSuperflixDetected(html, effectiveTargetUrl) || (upstreamRes.url ? isSuperflixDetected("", upstreamRes.url) : false);
+      const isFallbackMode = isSuperflixDetected(html, effectiveTargetUrl) || (upstreamRes?.url ? isSuperflixDetected("", upstreamRes.url) : false);
 
       if (isFallbackMode) {
         console.warn(`[Superflix Banido]: WatchPlayer tentou redirecionar para Superflix (${effectiveTargetUrl}). Bloqueando e acionando fallback.`);
@@ -391,7 +354,7 @@ const router = Router();
       // retorna 404 na CDN (ex.: temporada recém-lançada no TMDB ainda sem arquivo no WatchPlayer),
       // emite WATCHPLAY_UNAVAILABLE em ~300ms em vez de travar 10s tentando 5x o 404 no ArtPlayer.
       if (/createMyPlayer\s*\(/i.test(html) && /url\s*:\s*["']https?:\\?\/\\?\//i.test(html)) {
-        const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
+        const liveOk = remainingMs() < 300 ? true : await verifyWatchPlayerHtmlHasLiveStream(html, Math.min(2000, remainingMs()));
         if (!liveOk) {
           console.warn(`[WatchPlayer Proxy] Stream embutido retornou 404/inválido para ${targetUrl}. Emitindo WATCHPLAY_UNAVAILABLE rápido.`);
           res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -1609,13 +1572,13 @@ const router = Router();
 
       // Verificação proativa de integridade da mídia no CDN (se retornar 404, aciona fallback para VIP Player imediatamente)
       const m3u8Match = html.match(/url:\s*["']([^"']+\.m3u8[^"']*)["']/i);
-      if (m3u8Match) {
+      if (m3u8Match && remainingMs() > 300) {
         let testUrl = m3u8Match[1].replace(/\\/g, "");
         try {
           const cdnCheck = await fetch(testUrl, {
             method: "HEAD",
             headers: { "Referer": effectiveTargetUrl, "User-Agent": "Mozilla/5.0" },
-            signal: AbortSignal.timeout(1800)
+            signal: AbortSignal.timeout(Math.max(300, Math.min(1800, remainingMs())))
           });
           if (cdnCheck.status === 404) {
             console.warn(`[WatchPlayer Stream]: CDN retornou 404 para o manifesto m3u8 (${testUrl}). Acionando indisponibilidade para fallback imediato.`);

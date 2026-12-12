@@ -27,15 +27,12 @@ interface UseSeasonEpisodesOptions {
   setEpisodeAvailabilityInfo: Dispatch<SetStateAction<EpisodeAvailabilityInfo | null>>;
   setIsCheckingEpisodes: Dispatch<SetStateAction<boolean>>;
   setSeason: Dispatch<SetStateAction<number>>;
-  nixplayAvailable: boolean;
-  nixplayTotalEpisodes: number | null;
 }
 
 export function useSeasonEpisodes({
   isOpen, isSeries, resolvedAsMovie, tmdbId, resolvedId, season, episode, initialSeason,
   seriesDetails, catalogSeasons, seasonData, setSeasonData, setLoadingSeason,
   episodeAvailabilityInfo, setEpisodeAvailabilityInfo, setIsCheckingEpisodes, setSeason,
-  nixplayAvailable, nixplayTotalEpisodes,
 }: UseSeasonEpisodesOptions) {
   const availableSeasons = useMemo(() => {
     const tmdbList = (seriesDetails?.seasons || [])
@@ -209,23 +206,6 @@ export function useSeasonEpisodes({
   // Array numérico de episódios para o seletor (apenas episódios disponíveis no servidor)
   const episodeNumbers = useMemo(() => {
     if (seasonData?.catalogEpisodes) return seasonData.episodes?.map(e => e.episode_number) || [];
-    // NOVO: PRIORIDADE MÁXIMA — se Nixplay tem mais episódios que qualquer outra fonte,
-    // mostra todos do Nixplay. Isso precisa vir ANTES do filteredSeasonEpisodes porque
-    // a verificação do catálogo (verifiedFromCatalog) só conhece eps do TMDB (62),
-    // mas o Nixplay tem 148. Sem esse check primeiro, a verificação sobrescreve pra 62.
-    if (nixplayAvailable && nixplayTotalEpisodes && nixplayTotalEpisodes > 0) {
-      const allSources = [
-        filteredSeasonEpisodes.length,
-        episodeAvailabilityInfo?.episodes?.length || 0,
-        seasonData?.episodes?.length || 0,
-        totalSeasonEpisodes,
-      ];
-      const maxOther = Math.max(...allSources);
-      if (nixplayTotalEpisodes > maxOther) {
-        return Array.from({ length: nixplayTotalEpisodes }, (_, i) => i + 1);
-      }
-    }
-
     if (filteredSeasonEpisodes.length > 0) {
       return filteredSeasonEpisodes.map(e => e.episode_number);
     }
@@ -236,6 +216,6 @@ export function useSeasonEpisodes({
       return seasonData.episodes.map(e => e.episode_number);
     }
     return Array.from({ length: totalSeasonEpisodes }, (_, i) => i + 1);
-  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, totalSeasonEpisodes, nixplayAvailable, nixplayTotalEpisodes]);
+  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, totalSeasonEpisodes]);
   return { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers };
 }

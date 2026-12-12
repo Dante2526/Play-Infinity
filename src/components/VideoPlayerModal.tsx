@@ -1,6 +1,6 @@
 import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
-export const __NIXPLAY_TOTAL_EPISODES_VERSION__ = "2.1.0";
+import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import {
@@ -157,10 +157,6 @@ export function VideoPlayerModal({
   const startupControllerRef=useRef<AbortController|null>(null);
   const startupPlanRef=useRef<{identity:string;candidates:string[];urls:Record<string,string>;hints?:Record<string,CatalogueHint>}|null>(null);
   const [selectedServerKey, setSelectedServerKey] = useState<string>(initialServerKey || "srv_byse");
-
-  // Wrap de URLs MP4 nativos (como Nixplay) via bridge page para garantir postMessage
-  const toNativeBridgeUrl = (mp4Url: string) =>
-    `/api/native-player?url=${encodeURIComponent(mp4Url)}`;
 
   const isExternalPlayer = useMemo(
     () => isExternalIframePlayer(activeIframeUrl, urlInput),
@@ -638,71 +634,11 @@ export function VideoPlayerModal({
 
   const { nextMovieInfo, handlePlayNextMovie } = useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayMovie, quality, selectedServerKey });
 
-  const [nixplayAvailable, setNixplayAvailable] = useState<boolean>(false);
-  // NOVO: guarda o series_id do Nixplay retornado pelo /api/nixplay-check
-  // Necessário porque para algumas séries (ex: HxH), series_id != tmdb_id
-  // O buildUrl do srv_nixplay usa esse ID em vez do tmdbId pra montar a URL
-  const [nixplaySeriesId, setNixplaySeriesId] = useState<string | null>(null);
-  // NOVO: total de episódios do Nixplay (pra override do TMDB quando Nixplay tem mais)
-  const [nixplayTotalEpisodes, setNixplayTotalEpisodes] = useState<number | null>(null);
-
+  // O fallback de ID do VIP é resolvido no backend pelo nome (catálogo em
+  // disco), sem credencial no cliente.
   // Busca de legenda PT-BR (hook extraído na Fase 2)
   const { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative } =
     useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode });
-
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const numId = resolvedAsMovie && effectiveMovieId
-      ? effectiveMovieId
-      : (tmdbId ? Number(tmdbId) : (resolvedId && !isNaN(Number(resolvedId)) ? Number(resolvedId) : null));
-    if (!numId) return;
-
-    // Check Nixplay availability
-    // NOVO: passa o nome da série no check pra resolver series_id quando tmdb_id != series_id
-    const checkName = isSeries && title ? `&name=${encodeURIComponent(title)}` : '';
-    const checkUrl = `/api/nixplay-check?tmdb_id=${numId}&type=${isSeries ? 'series' : 'movie'}${checkName}`;
-
-    let cancelled = false;
-    let retryTimer: any = null;
-
-    const runCheck = (isRetry: boolean) => {
-      fetch(checkUrl)
-        .then(res => res.json())
-        .then(data => {
-          if (cancelled) return;
-          if (data && typeof data.available === 'boolean') {
-            setNixplayAvailable(data.available);
-            // NOVO: salva o seriesId retornado (pra usar na URL do Nixplay)
-            if (data.seriesId) {
-              setNixplaySeriesId(data.seriesId);
-            }
-            // NOVO: salva o total de episódios do Nixplay (pra override do TMDB)
-            if (data.totalEpisodes && data.totalEpisodes > 0) {
-              setNixplayTotalEpisodes(data.totalEpisodes);
-            }
-          }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          // Falha transitória (rede/restart do servidor): 1 retry após 2s
-          // antes de esconder o Nixplay do seletor — evita o servidor sumir
-          // por um blip do nixplay.lat ou de um deploy reiniciando a VPS.
-          if (!isRetry) {
-            retryTimer = setTimeout(() => runCheck(true), 2000);
-          } else {
-            setNixplayAvailable(false);
-          }
-        });
-    };
-
-    runCheck(false);
-
-    return () => {
-      cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
-    };
-  }, [isOpen, isSeries, tmdbId, resolvedId, title, effectiveMovieId, resolvedAsMovie]);
 
   // Busca blocks dinâmicos (admin panel) pra esse tmdbId
   // Atualiza em até 2min (cache client-side) — admin faz mudança no painel,
@@ -804,7 +740,7 @@ export function VideoPlayerModal({
           if (!isMounted) return;
 
           // Filme adotado → desliga a máquina de temporadas e guarda o id correto
-          // para os resolvers de filme (watchplay/nixplay/mixdrop).
+          // para os resolvers de filme (watchplay/mixdrop).
           if (identity.corrected && identity.type === 'movie') {
             setResolvedAsMovie(true);
             setSeriesDetails(null);
@@ -976,7 +912,6 @@ export function VideoPlayerModal({
       isOpen, isSeries, resolvedAsMovie, tmdbId, resolvedId, season, episode, initialSeason,
       seriesDetails, catalogSeasons, seasonData, setSeasonData, setLoadingSeason,
       episodeAvailabilityInfo, setEpisodeAvailabilityInfo, setIsCheckingEpisodes, setSeason,
-      nixplayAvailable, nixplayTotalEpisodes,
     });
 
   // Auto-scroll do botão do episódio ativo
@@ -991,14 +926,14 @@ export function VideoPlayerModal({
   }, [episode]);
 
   // Servidores oficiais homologados (construção pura em services/playerServers.ts, Fase 4):
-  // MixDrop/WatchPlayer/VIP/Nixplay como fallbacks, BYSE primeiro.
+  // MixDrop/WatchPlayer/VIP como fallbacks, BYSE primeiro.
   const servers: PlayerServerItem[] = useMemo((): PlayerServerItem[] => buildPlayerServers({
     isSeries, isAnimeMedia, season, episode, title, tmdbId, imdbId, defaultUrl, effectiveMovieId,
-    mixdropFileId, streamtapeFileId, nixplayAvailable, nixplaySeriesId, blockedServerKeys,
+    mixdropFileId, streamtapeFileId, blockedServerKeys,
     mixdropFileIdsRef, streamtapeFileIdsRef, lastKnownTimeRef,
     connection: (typeof navigator !== 'undefined' && (navigator as any).connection) || null,
-    toNativeBridgeUrl, buildBalancedMixdropUrl, buildMixdropFallbackUrl,
-  }), [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, nixplayAvailable, nixplaySeriesId, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
+    buildBalancedMixdropUrl, buildMixdropFallbackUrl,
+  }), [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
   const healthContentId = String(effectiveMovieId || tmdbId || resolvedId || '');
   const healthIdentity = `${isSeries ? 'tv' : 'movie'}:${healthContentId}:${isSeries ? `${season}:${episode}` : ''}`;
   const healthIdentityRef = useRef(healthIdentity);
@@ -1014,7 +949,7 @@ export function VideoPlayerModal({
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     let result;
     try {
-      result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,nixId:nixplaySeriesId?String(nixplaySeriesId):undefined,refresh},controller.signal,health=>{
+      result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,refresh},controller.signal,health=>{
         if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return;
         healthRef.current={identity,servers:health};setServerHealth({identity,servers:health});
         const plan=startupPlanRef.current;
@@ -1057,33 +992,48 @@ export function VideoPlayerModal({
     return result.selected;
   };
 
-  // Pré-aquecimento silencioso do PRÓXIMO episódio no BYSE enquanto o usuário assiste uma série:
-  // ao avançar (ex.: E7 -> E8), o BYSE já chega warm=true (<1s) sem nunca travar na tela preta.
+  // Pré-aquecimento silencioso do PRÓXIMO episódio enquanto o usuário assiste uma série:
+  // ao avançar (ex.: E7 -> E8), a fonte já chega quente sem travar na tela preta.
+  // Servidor atual MixDrop/StreamTape/recente aquece NESSE provedor; os
+  // demais seguem aquecendo o BYSE como antes.
   const prewarmedNextEpKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!isOpen || !isSeries || isAnimeMedia || error || !activeIframeUrl) return;
+    const provider = prewarmProviderForServerKey(selectedServerKey);
+    if (!isOpen || !isSeries || error || !activeIframeUrl) return;
+    if (isAnimeMedia && provider !== 'anidigital') return;
     const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
     if (!Number.isInteger(targetId) || targetId < 1) return;
     if (totalSeasonEpisodes <= 0 || episode >= totalSeasonEpisodes) return;
     // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente)
     const nextEp = nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1;
-    const nextKey = `${targetId}:${season}:${nextEp}`;
+    const nextKey = `${provider || 'byse'}:${targetId}:${season}:${nextEp}`;
     if (prewarmedNextEpKeyRef.current === nextKey) return;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     const timer = setTimeout(() => {
       if (error || !isOpen) return;
       prewarmedNextEpKeyRef.current = nextKey;
-      triggerBysePrewarm({
-        id: targetId,
-        type: 'tv',
-        season,
-        episode: nextEp,
-        name: cleanName,
-        priority: 'high',
-      });
+      if (provider) {
+        triggerNextEpisodePrewarm({
+          provider,
+          id: targetId,
+          season,
+          episode: nextEp,
+          name: cleanName,
+          priority: 'high',
+        });
+      } else {
+        triggerBysePrewarm({
+          id: targetId,
+          type: 'tv',
+          season,
+          episode: nextEp,
+          name: cleanName,
+          priority: 'high',
+        });
+      }
     }, 8000);
     return () => clearTimeout(timer);
-  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, title]);
+  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, title, selectedServerKey]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
@@ -1135,7 +1085,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
     // Para o MixDrop liberamos a skin imediatamente; para outros servidores aguardamos evento do stream real
-    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidsrc" || serverKey === "srv_vidmoly" || serverKey === "srv_vidara" || serverKey === "srv_lulu" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
+    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidmoly" || serverKey === "srv_vidara" || serverKey === "srv_lulu" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
     healthPlaybackStartedRef.current = false;
     playbackConfirmedRef.current = false;
     metadataStartedRef.current = false;
@@ -1558,7 +1508,10 @@ export function VideoPlayerModal({
     // sem esse guard, o includes("mxdrop.") abaixo batia no query string e re-encodava
     if (url.startsWith("/api/")) return url;
     if (url.includes("watchplay.shop")) {
-      return `/api/watchplayer-stream?url=${encodeURIComponent(url)}`;
+      // Normaliza v1 -> v2: abertura sempre na mesma origem que o probe de
+      // saúde sonda (URLs salvas/catálogo ainda trazem v1).
+      const normalized = url.replace("://v1.watchplay.shop", "://v2.watchplay.shop");
+      return `/api/watchplayer-stream?url=${encodeURIComponent(normalized)}`;
     }
     if (url.includes("myembed.biz") || url.includes("playerflix.ink")) {
       const parsed = parseMediaFromUrl(url);
@@ -2106,8 +2059,6 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/anidigital-stream") ||
       cleanUrl.startsWith("/api/filmeflix-proxy-iframe") ||
       cleanUrl.startsWith("/api/streamberry-proxy-iframe") ||
-      cleanUrl.startsWith("/api/vidsrc-player") ||
-      cleanUrl.startsWith("/api/vidsrc-stream") ||
       cleanUrl.includes("watchplay.shop") ||
       cleanUrl.includes("myembed.biz") ||
       cleanUrl.includes("playerflix.ink") ||
@@ -2115,7 +2066,6 @@ export function VideoPlayerModal({
       cleanUrl.includes("mxdrop.") ||
       cleanUrl.includes("streamtape") ||
       cleanUrl.startsWith("/api/native-player") ||
-      cleanUrl.includes("nixplay.lat") ||
       cleanUrl.endsWith(".mp4")
     ) {
       setActiveIframeUrl(resolveStreamIframeUrl(cleanUrl));

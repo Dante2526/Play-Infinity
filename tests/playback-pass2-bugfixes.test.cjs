@@ -13,22 +13,16 @@ test('Bug 1 (Pass 2): handleExtract aceita /api/anidigital-proxy-iframe e blocke
   const serverKeys = read('src/utils/playerServerKeys.ts');
   assert.match(modal, /cleanUrl\.startsWith\("\/api\/anidigital-proxy-iframe"\)/);
   assert.match(modal, /cleanUrl\.startsWith\("\/api\/anidigital-stream"\)/);
-  assert.match(serverKeys, /key === 'srv_vidsrc'/);
+  assert.doesNotMatch(serverKeys, /srv_vidsrc/); // Seriesflix blacklistado/removido
   assert.match(serverKeys, /export function isBlockedByAdmin/);
-  assert.match(modal, /serverKey === "srv_vidsrc"/);
+  assert.doesNotMatch(modal, /srv_vidsrc/);
   assert.match(modal, /effectiveMovieId \? Number\(effectiveMovieId\)/);
 });
 
-test('Bug 2 (Pass 2): Seriesflix (vidsrcRoutes) usa hls.js local, buffered em segundos, fallback mudo correto e ?t=', () => {
-  const vidsrc = read('server/routes/vidsrcRoutes.ts');
-  assert.match(vidsrc, /<script src="\/api\/byse-hls\.js"><\/script>/);
-  assert.match(vidsrc, /buildPlayerAudioNormalizerScript\("video"\)/);
-  assert.match(vidsrc, /buffered:bufferedEnd/);
-  assert.doesNotMatch(vidsrc, /buffered:video\.buffered&&video\.buffered\.length>0\?\(video\.buffered\.end\(video\.buffered\.length-1\)\/Math\.max/);
-  assert.match(vidsrc, /video\.play\(\)[\s\S]{0,180}video\.muted=true[\s\S]{0,160}WATCHPLAY_AUTOPLAY_MUTED/);
-  assert.match(vidsrc, /if \(e\.source !== window\.parent\) return;/);
-  assert.match(vidsrc, /cmd\.type==='REQUEST_STATUS'/);
-  assert.match(vidsrc, /startPosition:initialSeek>0\?initialSeek:-1/);
+test('Bug 2 (Pass 2): Seriesflix/vidsrc removido (blacklist) — sem rotas nem entrada na lista', () => {
+  assert.ok(!fs.existsSync(path.join(REPO, 'server/routes/vidsrcRoutes.ts')));
+  assert.doesNotMatch(read('src/services/playerServers.ts'), /srv_vidsrc/);
+  assert.doesNotMatch(read('server.ts'), /vidsrc/);
 });
 
 test('Bug 3 (Pass 2): MixDrop passa initialTime ao MSE e mseNative (MixDrop + StreamTape) tem guarda anti-duplo startPlayback', () => {
@@ -42,20 +36,13 @@ test('Bug 3 (Pass 2): MixDrop passa initialTime ao MSE e mseNative (MixDrop + St
   assert.match(streamtape, /var started = false;\s*var startPlayback = function \(\) \{\s*if \(started\) return;\s*started = true;/);
 });
 
-test('Bug 4 (Pass 2): Saimo e VidSrc possuem idle timeout por chunk e X-Accel-Buffering: no', () => {
+test('Bug 4 (Pass 2): Saimo possui idle timeout por chunk e X-Accel-Buffering: no', () => {
   const saimo = read('server/routes/saimoRoutes.ts');
   const bufferingMatches = saimo.match(/X-Accel-Buffering",\s*"no"/g) || [];
   assert.ok(bufferingMatches.length >= 2, 'Saimo HLS segment e MP4 stream devem desativar proxy buffering no Nginx');
   assert.match(saimo, /nodeStream\.on\("data",\s*armIdle\)/);
   assert.match(saimo, /armTimer\(12000\);\s*const buf = Buffer\.from\(await upstream\.arrayBuffer\(\)\);\s*clearTimeout\(timer\);/);
 
-  const vidsrc = read('server/routes/vidsrcRoutes.ts');
-  assert.match(vidsrc, /X-Accel-Buffering",\s*"no"/);
-  // Idle batch2: loop reader.read() com timer só esperando o upstream
-  // (não pune backpressure de cliente lento, ao contrário do pipe+data).
-  assert.match(vidsrc, /reader\.read\(\),/);
-  assert.match(vidsrc, /idleTimer = setTimeout/);
-  assert.match(vidsrc, /clearTimeout\(idleTimer\)/);
 });
 
 test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef, desmuta em SET_VOLUME e auto-rola gaveta de episódios', () => {

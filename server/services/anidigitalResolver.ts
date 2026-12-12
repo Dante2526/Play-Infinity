@@ -36,6 +36,16 @@ import {
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
+import { createSharedFileCache } from "./sharedFileCache";
+import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
+
+/** Contexto de deadline/abort propagado por todas as fases da resolução. */
+interface ResolveCtx {
+  signal?: AbortSignal;
+  deadlineAt: number;
+}
+const remainingMs = (ctx: ResolveCtx, cap: number) =>
+  Math.max(1, Math.min(cap, ctx.deadlineAt - Date.now()));
 
 export const ANIDIGITAL_BASE = "https://animesdigital.org";
 
@@ -288,17 +298,86 @@ export function anidigitalNegativeCacheTtlMs(kind: AnidigitalFailureKind | undef
 
 export { classifyHttpFailureStatus as classifyAnidigitalFailureStatus };
 
-const resolutionCache = new Map<string, AnidigitalResolution>();
+// Resolução compartilhada entre workers PM2 (arquivo atômico).
+const resolutionShared = createSharedFileCache<AnidigitalResolution>({
+  name: "anidigital-resolve-cache.json",
+  maxEntries: 1000,
+  validate: (value): value is AnidigitalResolution => {
+    const v = value as AnidigitalResolution | null;
+    return !!v && typeof v === "object" && typeof v.resolvedAt === "number";
+  },
+});
+const resolutionCache = {
+  get: (key: string) => resolutionShared.get(key),
+  set: (key: string, value: AnidigitalResolution) =>
+    resolutionShared.set(key, value, value.resolvedAt + RESOLVE_TTL_OK),
+  delete: (key: string) => resolutionShared.delete(key),
+  clear: () => resolutionShared.clear(),
+  keys: () => resolutionShared.keys(),
+};
+// URLs provadas mortas (manifesto/segmento 401/403/404/410): bloqueiam o
+// hit do catálogo SQLite e a resolução cacheada por 10min, nos dois
+// workers. Re-resolução live que devolve a mesma URL limpa a marca (o
+// site acabou de entregá-la de novo).
+const deadUrlShared = createSharedFileCache<number>({
+  name: "anidigital-dead-urls.json",
+  maxEntries: 1000,
+  validate: (value): value is number => typeof value === "number",
+});
+const ANIDIGITAL_DEAD_TTL_MS = 10 * 60 * 1000;
+export function isAnidigitalUrlDead(url: string): boolean {
+  const until = deadUrlShared.get(url);
+  return typeof until === "number" && until > Date.now();
+}
+const anidigitalBreaker = createProviderCircuitBreaker();
 const inFlight = new Map<string, Promise<AnidigitalResolution>>();
 
 let tokenCache: { token: string; at: number } | null = null;
 let tokenInFlight: Promise<string> | null = null;
 
-/** Limpa caches em memória (resoluções + token de busca). */
+/** Limpa caches (resoluções + token de busca + marcas de URL morta). */
 export function clearAnidigitalCache(): void {
   resolutionCache.clear();
+  deadUrlShared.clear();
   inFlight.clear();
   tokenCache = null;
+  anidigitalBreaker.reset();
+}
+
+/**
+ * Token/URL provado morto no proxy (manifesto/segmento 401/403/404/410):
+ * derruba as resoluções cacheadas com esse m3u8 (ou mesma pasta) e marca
+ * a URL como morta pra o hit do catálogo SQLite não ressuscitá-la.
+ * Retorna quantas resoluções caíram.
+ */
+export function invalidateAnidigitalByMediaUrl(mediaUrl: string, status?: number): number {
+  if (status !== undefined && ![401, 403, 404, 410].includes(status)) return 0;
+  const target = String(mediaUrl || "").trim();
+  if (!target) return 0;
+  let targetUrl: URL | null = null;
+  try { targetUrl = new URL(target); } catch { return 0; }
+  deadUrlShared.set(target, Date.now() + ANIDIGITAL_DEAD_TTL_MS, Date.now() + ANIDIGITAL_DEAD_TTL_MS);
+  let removed = 0;
+  for (const key of [...resolutionCache.keys()]) {
+    const cached = resolutionCache.get(key);
+    if (!cached?.m3u8) continue;
+    let match = cached.m3u8 === target;
+    if (!match) {
+      try {
+        const cachedUrl = new URL(cached.m3u8);
+        const dir = cachedUrl.pathname.slice(0, cachedUrl.pathname.lastIndexOf("/") + 1);
+        match = cachedUrl.origin === targetUrl.origin && dir.length > 1 &&
+          targetUrl.pathname.startsWith(dir);
+      } catch { match = false; }
+    }
+    if (match) {
+      // A pasta morta também marca o m3u8 cacheado (segmento ≠ manifesto).
+      deadUrlShared.set(cached.m3u8, Date.now() + ANIDIGITAL_DEAD_TTL_MS, Date.now() + ANIDIGITAL_DEAD_TTL_MS);
+      resolutionCache.delete(key);
+      removed++;
+    }
+  }
+  return removed;
 }
 
 /** Invalida o token de busca cacheado (ex.: 401/403 = token morto). */
@@ -356,7 +435,7 @@ function fetchWithTimeout(url: string, init: RequestInit & { timeoutMs?: number 
 }
 
 /** Raspagem do token de busca (data-secury) de uma pagina de listagem. */
-export async function getAnidigitalSearchToken(force = false): Promise<string> {
+export async function getAnidigitalSearchToken(force = false, deadlineAt?: number): Promise<string> {
   if (!force && tokenCache && Date.now() - tokenCache.at < TOKEN_TTL) {
     return tokenCache.token;
   }
@@ -367,7 +446,8 @@ export async function getAnidigitalSearchToken(force = false): Promise<string> {
     if (tokenInFlight) return tokenInFlight;
   }
   const job = (async (): Promise<string> => {
-    const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/animes-legendados-online001`, { timeoutMs: 10000 });
+    const budget = deadlineAt ? Math.max(2000, Math.min(10000, deadlineAt - Date.now())) : 10000;
+    const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/animes-legendados-online001`, { timeoutMs: budget });
     if (!res.ok) {
       try { await res.body?.cancel?.(); } catch {}
       throw new Error(`Anidigital: listagem HTTP ${res.status}`);
@@ -388,10 +468,10 @@ export async function getAnidigitalSearchToken(force = false): Promise<string> {
  * Busca de episodios/titulos no endpoint /func/listanime.
  * Cada resultado é um HTML de card; extraimos href + titulo.
  */
-export async function searchAnidigital(query: string, limit = 30): Promise<AnidigitalSearchResult[]> {
+export async function searchAnidigital(query: string, limit = 30, ctx?: ResolveCtx): Promise<AnidigitalSearchResult[]> {
   // Token morto (401/403): invalida, raspa token novo e tenta UMA vez.
   for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await getAnidigitalSearchToken(attempt > 0);
+    const token = await getAnidigitalSearchToken(attempt > 0, ctx?.deadlineAt);
     const body = new URLSearchParams({
       token,
       pagina: "1",
@@ -409,7 +489,8 @@ export async function searchAnidigital(query: string, limit = 30): Promise<Anidi
         Origin: ANIDIGITAL_BASE,
       },
       body: body.toString(),
-      timeoutMs: 12000,
+      timeoutMs: ctx ? remainingMs(ctx, 12000) : 12000,
+      signal: ctx?.signal,
     });
     if (!res.ok) {
       try { await res.body?.cancel?.(); } catch {}
@@ -480,11 +561,15 @@ export function extractSeriesLinkFromEpisodeHtml(html: string): string | null {
 }
 
 async function fetchEpisodeStreamUrl(
-  episodeUrl: string
+  episodeUrl: string,
+  ctx?: ResolveCtx
 ): Promise<{ m3u8: string | null; failureKind: AnidigitalFailureKind }> {
   let res: Response;
   try {
-    res = await fetchWithTimeout(episodeUrl, { timeoutMs: 8000 });
+    res = await fetchWithTimeout(episodeUrl, {
+      timeoutMs: ctx ? remainingMs(ctx, 8000) : 8000,
+      signal: ctx?.signal,
+    });
   } catch {
     return { m3u8: null, failureKind: "transient" };
   }
@@ -503,7 +588,8 @@ async function fetchEpisodeStreamUrl(
     const v1Iframe = extractAnivideoV1IframeUrl(html);
     if (v1Iframe) {
       const v1Res = await fetchWithTimeout(v1Iframe, {
-        timeoutMs: 6000,
+        timeoutMs: ctx ? remainingMs(ctx, 6000) : 6000,
+        signal: ctx?.signal,
         headers: {
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "pt-BR,pt;q=0.9",
@@ -539,7 +625,8 @@ async function resolveViaSeriesPage(
   seriesLink: string,
   targetEpisode: number,
   page1Html?: string,
-  expectedTitle?: string
+  expectedTitle?: string,
+  ctx?: ResolveCtx
 ): Promise<{ hit: { m3u8: string; title: string } | null; failureKind: AnidigitalFailureKind }> {
   let sawTransient = false;
   const html =
@@ -549,8 +636,9 @@ async function resolveViaSeriesPage(
           try {
             const res = await fetchWithTimeout(seriesLink, {
               headers: { Referer: ANIDIGITAL_BASE },
-              timeoutMs: 12000,
+              timeoutMs: ctx ? remainingMs(ctx, 12000) : 12000,
               redirect: "follow",
+              signal: ctx?.signal,
             });
             if (!res.ok) {
               sawTransient = classifyHttpFailureStatus(res.status) === "transient";
@@ -589,35 +677,53 @@ async function resolveViaSeriesPage(
     pagesToTry.add(Math.min(lastPage, estimated + 1));
   }
 
-  for (const page of pagesToTry) {
-    const pageHtml =
-      page === 1 ? html : await (async () => {
-        try {
-          const r = await fetchWithTimeout(`${base}/page/${page}/`, { headers: { Referer: base }, timeoutMs: 12000 });
-          if (!r.ok) {
-            if (classifyHttpFailureStatus(r.status) === "transient") sawTransient = true;
-            try { await r.body?.cancel?.(); } catch {}
-            return "";
-          }
-          return await r.text();
-        } catch {
-          sawTransient = true;
-          return "";
-        }
-      })();
-    if (!pageHtml) continue;
-    const hit = parseItems(pageHtml).find((m) => {
+  const findHit = (pageHtml: string) =>
+    parseItems(pageHtml).find((m) => {
       const ep = m.title.match(/epis[oó]dio\s*(\d+)/i);
       if (!ep || Number(ep[1]) !== targetEpisode) return false;
       // Item de outra série na página (conteúdo errado): ignora.
       if (expectedTitle && !anidigitalTitlesCompatible(expectedTitle, m.title)) return false;
       return true;
     });
-    if (hit) {
-      const ep = await fetchEpisodeStreamUrl(hit.url);
-      if (ep.m3u8) return { hit: { m3u8: ep.m3u8, title: hit.title }, failureKind: "definitive" };
-      if (ep.failureKind === "transient") sawTransient = true;
-    }
+  const tryPage = async (pageHtml: string) => {
+    if (!pageHtml) return null;
+    const hit = findHit(pageHtml);
+    if (!hit) return null;
+    const ep = await fetchEpisodeStreamUrl(hit.url, ctx);
+    if (ep.m3u8) return { m3u8: ep.m3u8, title: hit.title };
+    if (ep.failureKind === "transient") sawTransient = true;
+    return null;
+  };
+
+  // Página 1 primeiro (episódio recente não paga as outras páginas); as
+  // demais candidatas vão em paralelo (cap 5) dividindo o deadline, com
+  // avaliação na ordem de prioridade original.
+  const page1Hit = await tryPage(html);
+  if (page1Hit) return { hit: page1Hit, failureKind: "definitive" };
+  const pageList = [...pagesToTry].filter((page) => page !== 1).slice(0, 4);
+  const pageHtmls = await Promise.all(
+    pageList.map(async (page) => {
+      try {
+        const r = await fetchWithTimeout(`${base}/page/${page}/`, {
+          headers: { Referer: base },
+          timeoutMs: ctx ? remainingMs(ctx, 12000) : 12000,
+          signal: ctx?.signal,
+        });
+        if (!r.ok) {
+          if (classifyHttpFailureStatus(r.status) === "transient") sawTransient = true;
+          try { await r.body?.cancel?.(); } catch {}
+          return "";
+        }
+        return await r.text();
+      } catch {
+        sawTransient = true;
+        return "";
+      }
+    })
+  );
+  for (const pageHtml of pageHtmls) {
+    const hit = await tryPage(pageHtml);
+    if (hit) return { hit, failureKind: "definitive" };
   }
   // Episódio ausente nas páginas sondadas = definitivo; erro de rede/5xx
   // em qualquer sonda = transitório.
@@ -655,7 +761,8 @@ async function resolveViaSlugProbe(
     audio: "dub" | "leg";
     name?: string;
     year?: string | number;
-  }
+  },
+  ctx?: ResolveCtx
 ): Promise<{
   hit: { m3u8: string; title: string; audio: "dub" | "leg" } | null;
   failureKind: AnidigitalFailureKind;
@@ -704,8 +811,9 @@ async function resolveViaSlugProbe(
       try {
         const res = await fetchWithTimeout(entry.url, {
           headers: { Referer: ANIDIGITAL_BASE },
-          timeoutMs: 4000,
+          timeoutMs: ctx ? remainingMs(ctx, 4000) : 4000,
           redirect: "follow",
+          signal: ctx?.signal,
         });
         if (!res.ok) {
           try { await res.body?.cancel?.(); } catch {}
@@ -724,7 +832,7 @@ async function resolveViaSlugProbe(
 
   let sawTransient = fetched.some((f) => f.failureKind === "transient");
 
-  for (const attempt of fetched) {
+  for (const attempt of fetched.slice(0, 4)) {
     const hit = attempt.page;
     if (!hit) continue;
     const { path, html, audio } = hit;
@@ -758,7 +866,7 @@ async function resolveViaSlugProbe(
     if (!html.includes("title_anime") && !html.includes("itens_ep")) continue;
 
     // Episodio alvo na propria pagina (series curtas) ou via paginacao
-    const viaSeries = await resolveViaSeriesPage(path, targetEpisode, html, opts.name);
+    const viaSeries = await resolveViaSeriesPage(path, targetEpisode, html, opts.name, ctx);
     if (viaSeries.hit) return { hit: { ...viaSeries.hit, audio }, failureKind: "definitive" };
     if (viaSeries.failureKind === "transient") sawTransient = true;
   }
@@ -777,6 +885,8 @@ export interface AnidigitalResolveOptions {
    *  (data/anidigital-catalog.db) PRIMEIRO (lookup instantâneo por tmdb_id).
    *  Se não achar, cai pro live search em /func/listanime. */
   tmdbId?: number;
+  /** Deadline TOTAL da resolução live. Padrão 12s. */
+  deadlineMs?: number;
 }
 
 /**
@@ -831,7 +941,7 @@ function resolveByTmdbId(
       const choice = p[wantAudio] || p.dub || p.leg;
       // Hit do catálogo só é servido com URL válida (https/CDN/.m3u8/
       // blacklist) e título compatível com o pedido (quando há nome).
-      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl)) return null;
+      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl) || isAnidigitalUrlDead(choice.streamUrl)) return null;
       if (expectedTitle && p.title && !anidigitalTitlesCompatible(expectedTitle, p.title)) return null;
       return {
         hit: {
@@ -852,7 +962,7 @@ function resolveByTmdbId(
       const choice = p[wantAudio] || p.dub || p.leg;
       // Hit do catálogo só é servido com URL válida (https/CDN/.m3u8/
       // blacklist) e título compatível com o pedido (quando há nome).
-      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl)) return null;
+      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl) || isAnidigitalUrlDead(choice.streamUrl)) return null;
       if (expectedTitle && p.title && !anidigitalTitlesCompatible(expectedTitle, p.title)) return null;
       return {
         hit: {
@@ -895,7 +1005,12 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
   }
 
   const live = await resolveAnidigitalLive(opts);
-  if (!live.m3u8 && staleCatalogHit) return staleCatalogHit;
+  if (live.m3u8) {
+    // Live acabou de entregar esta URL: limpa marca de morta anterior.
+    if (isAnidigitalUrlDead(live.m3u8)) deadUrlShared.delete(live.m3u8);
+    return live;
+  }
+  if (staleCatalogHit?.m3u8 && !isAnidigitalUrlDead(staleCatalogHit.m3u8)) return staleCatalogHit;
   return live;
 }
 
@@ -928,9 +1043,16 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
 
   const job = (async (): Promise<AnidigitalResolution> => {
     const wantAudio: "dub" | "leg" = opts.audio === "dub" ? "dub" : "leg";
+    // Deadline TOTAL: slug probe + busca + páginas + episódio dividem o
+    // mesmo orçamento, com abort propagado pra cada fetch.
+    const controller = new AbortController();
+    const deadlineAt = Date.now() + Math.max(1, opts.deadlineMs ?? 12000);
+    const timer = setTimeout(() => controller.abort(), Math.max(1, deadlineAt - Date.now()));
+    const ctx: ResolveCtx = { signal: controller.signal, deadlineAt };
 
     const query = (opts.name || "").trim();
     if (!query) {
+      clearTimeout(timer);
       return {
         audio: wantAudio,
         dub: false,
@@ -945,6 +1067,15 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
     let sawTransient = false;
 
     try {
+      // Freio por provedor: falha transitória repetida falha rápido.
+      if (!anidigitalBreaker.allow("anidigital", { force: opts.force })) {
+        const resolution: AnidigitalResolution = {
+          audio: wantAudio, dub: false, leg: false,
+          resolvedAt: Date.now(), failureKind: "transient",
+        };
+        resolutionCache.set(key, resolution);
+        return resolution;
+      }
       // ── (1) Probe direto por slug (1 request, sem token) ──
       // O indice de busca do site é defasado (titulos recentes nao retornam
       // resultado — o endpoint responde no_verify_nonce em vez de vazio), e
@@ -958,9 +1089,10 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
         audio: wantAudio,
         name: query,
         year: opts.year,
-      });
+      }, ctx);
       if (viaSlug.failureKind === "transient") sawTransient = true;
       if (viaSlug.hit) {
+        anidigitalBreaker.recordSuccess("anidigital");
         const resolution: AnidigitalResolution = {
           m3u8: viaSlug.hit.m3u8,
           title: viaSlug.hit.title,
@@ -978,9 +1110,9 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       const s = Math.max(1, opts.season || 1);
       const seasonQuery = opts.type === "tv" && s >= 2 ? `${query} ${s}` : "";
       const seasonTagRe = new RegExp(`(?:^|\\s)${s}(?:ª|a)?(?:\\s|$)`, "i");
-      const rawSeasonResults = seasonQuery ? await searchAnidigital(seasonQuery, 30) : [];
+      const rawSeasonResults = seasonQuery ? await searchAnidigital(seasonQuery, 30, ctx) : [];
       const seasonResults = rawSeasonResults.filter((r) => seasonTagRe.test(stripEpisodeSuffix(r.title)));
-      const results = seasonResults.length ? seasonResults : await searchAnidigital(query, 30);
+      const results = seasonResults.length ? seasonResults : await searchAnidigital(query, 30, ctx);
       dub = results.some((r) => r.audio === "dub");
       leg = results.some((r) => r.audio === "leg");
 
@@ -1023,7 +1155,7 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       let title: string | undefined;
 
       if (target) {
-        const ep = await fetchEpisodeStreamUrl(target.url);
+        const ep = await fetchEpisodeStreamUrl(target.url, ctx);
         m3u8 = ep.m3u8;
         if (ep.failureKind === "transient") sawTransient = true;
         title = target.title;
@@ -1036,7 +1168,10 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       if (!m3u8 && opts.type === "tv" && sameSeries.length && (s === 1 || seasonResults.length > 0)) {
         const first = sameSeries[0];
         try {
-          const res = await fetchWithTimeout(first.url, { timeoutMs: 12000 });
+          const res = await fetchWithTimeout(first.url, {
+            timeoutMs: remainingMs(ctx, 12000),
+            signal: ctx.signal,
+          });
           if (!res.ok) {
             if (classifyHttpFailureStatus(res.status) === "transient") sawTransient = true;
             try { await res.body?.cancel?.(); } catch {}
@@ -1048,7 +1183,8 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
                 seriesLink,
                 Math.max(1, opts.episode || 1),
                 undefined,
-                query
+                query,
+                ctx
               );
               if (viaSeries.hit) {
                 m3u8 = viaSeries.hit.m3u8;
@@ -1074,10 +1210,14 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
         // qualquer erro de rede/5xx/401/403 no caminho = transitório (≤60s).
         ...(m3u8 ? {} : { failureKind: sawTransient ? ("transient" as const) : ("definitive" as const) }),
       };
+      if (m3u8) anidigitalBreaker.recordSuccess("anidigital");
+      else if (sawTransient || controller.signal.aborted) anidigitalBreaker.recordTransientFailure("anidigital");
+      else anidigitalBreaker.recordDefinitive("anidigital");
       if (!m3u8) resolutionCache.delete(key);
       resolutionCache.set(key, resolution);
       return resolution;
     } catch {
+      anidigitalBreaker.recordTransientFailure("anidigital");
       // Falha de rede/site/token: cache negativo transitório (≤60s),
       // invalidando qualquer hit positivo anterior.
       const resolution: AnidigitalResolution = {
@@ -1090,6 +1230,8 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       resolutionCache.delete(key);
       resolutionCache.set(key, resolution);
       return resolution;
+    } finally {
+      clearTimeout(timer);
     }
   })();
 

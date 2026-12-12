@@ -800,8 +800,8 @@ export function DetailsPage({
       let eps = seasonData.episodes;
       // Só oculta episódios quando a resposta é DEFINITIVA (vinda do catálogo local).
       // Respostas de sondagem de rede (verifiedFromCatalog === false) não devem
-      // remover episódios declarados pelo TMDB — uma falha de probe (ex: IDs do
-      // Nixplay/HxH) não significa que o episódio não existe.
+      // remover episódios declarados pelo TMDB — uma falha de probe (ex: IDs
+      // de fonte divergentes/HxH) não significa que o episódio não existe.
       const eav = episodeAvailabilityInfo;
       if (eav && eav.verifiedFromCatalog && Array.isArray(eav.episodes)) {
         eps = eps.filter(

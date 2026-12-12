@@ -1,6 +1,5 @@
 import { Router } from "express";
 import { seasonAvailabilityCache, seasonAvailabilityCacheTtlMs, watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
-import { checkVidsrcSeason } from "./vidsrcRoutes";
 import { checkVipSeason, checkVizerSeason, getEncontreiSeasonEpisodes, verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 
 // Extraído de videoScrapers.ts (Fase 3 da refatoração, sem mudança de
@@ -119,28 +118,8 @@ const router = Router();
       const cachedPrefixObj = watchPlayerWorkingPrefixCache.get(tmdbId);
       const prefix = (cachedPrefixObj && (Date.now() - cachedPrefixObj.timestamp < PREFIX_CACHE_TTL)) ? cachedPrefixObj.prefix : "tvshow";
       const checkEpisode = async (episode: number): Promise<boolean> => {
-        const checkNixplay = async (): Promise<boolean> => {
-          try {
-            const ss = String(season).padStart(3, "0");
-            const ee = String(episode).padStart(3, "0");
-            const streamId = `${tmdbId}${ss}${ee}`;
-            const nixUrl = `https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/${streamId}.mp4`;
-            const nController = new AbortController();
-            const nTimeout = setTimeout(() => nController.abort(), 3500);
-            const nixRes = await fetch(nixUrl, {
-              headers: { Range: "bytes=0-100" },
-              signal: nController.signal
-            });
-            clearTimeout(nTimeout);
-            return nixRes.status === 206 && nixRes.headers.get("content-type") === "video/mp4";
-          } catch {
-            return false;
-          }
-        };
-
+        // Só provedores homologados contam para a grade de episódios.
         const fallbackCheck = async (): Promise<boolean> => {
-          const nix = await checkNixplay();
-          if (nix) return true;
           if (catalogEpisodeNumbers.size > 0 && !catalogEpisodeNumbers.has(episode)) {
             return false;
           }
@@ -151,10 +130,6 @@ const router = Router();
           try {
             const vipOk = await checkVipSeason(numericId, season);
             if (vipOk) return true;
-          } catch {}
-          try {
-            const vsOk = await checkVidsrcSeason(numericId, season);
-            if (vsOk) return true;
           } catch {}
           return false;
         };

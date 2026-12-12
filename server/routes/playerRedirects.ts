@@ -34,11 +34,15 @@ router.get("/api/watchplay-proxy-iframe", async (req, res) => {
     season = 1;
   }
 
-  res.redirect(`https://v2.watchplay.shop/tvshow/${id}/${season}/${episode}?cb=${Date.now()}`);
+  // Rota legada (clientes antigos/deep links): redireciona para a abertura
+  // sanitizada same-origin, a mesma que o player atual usa e o probe sonda
+  // — nunca mais para o iframe externo cru.
+  const target = `https://v2.watchplay.shop/tvshow/${id}/${season}/${episode}`;
+  res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(target)}`);
   });
 
 router.get("/api/vip-proxy-iframe", async (req, res) => {
-  let { id, s, e, nixId, name } = req.query;
+  let { id, s, e, name } = req.query;
   let season = parseInt(s as string) || 1;
   let episode = parseInt(e as string) || 1;
 
@@ -47,9 +51,8 @@ router.get("/api/vip-proxy-iframe", async (req, res) => {
     season = 1;
   }
 
-  const seriesIdParam = nixId ? `&series_id=${encodeURIComponent(nixId as string)}` : "";
   const nameParam = name ? `&name=${encodeURIComponent(name as string)}` : "";
-  res.redirect(`/api/myembed-stream?id=${id}&type=tv&s=${season}&e=${episode}${seriesIdParam}${nameParam}&cb=${Date.now()}`);
+  res.redirect(`/api/myembed-stream?id=${id}&type=tv&s=${season}&e=${episode}${nameParam}&cb=${Date.now()}`);
   });
 
   export default router;

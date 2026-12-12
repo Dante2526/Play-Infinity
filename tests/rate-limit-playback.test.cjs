@@ -21,7 +21,7 @@ const { Worker, isMainThread, parentPort } = require('node:worker_threads');
 if (!isMainThread) {
   const app = express();
   app.set('trust proxy', 1);
-  const scrapingPrefixes = ['/watchplayer-stream','/myembed-stream','/byse-resolve','/md-stream','/stream-proxy','/vidsrc-stream','/nixplay'];
+  const scrapingPrefixes = ['/watchplayer-stream','/myembed-stream','/byse-resolve','/md-stream','/stream-proxy'];
   const mkScraper = () => rateLimit({ windowMs: 60000, max: 30, message: { success:false, error:'Limite de scraping excedido.' }, standardHeaders: true, legacyHeaders: false, skip: process.env.SKIP_LOCALHOST === '1' ? (req) => req.ip === '127.0.0.1' : undefined });
   const scraperLimiter = mkScraper();
   const apiLimiter = rateLimit({ windowMs: 60000, max: 150, message: { success:false, error:'Limite de API excedido.' }, standardHeaders: true, legacyHeaders: false });

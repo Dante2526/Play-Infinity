@@ -27,6 +27,8 @@ import {
   type HttpFailureKind,
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { createSharedFileCache } from "./sharedFileCache";
+import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
 
 export const FILMEFLIX_BASE = "https://filmeflix.boats";
 
@@ -73,12 +75,52 @@ export function filmeFlixNegativeCacheTtlMs(kind: FilmeFlixFailureKind | undefin
 export { classifyHttpFailureStatus as classifyFilmeFlixFailureStatus };
 const MAX_CACHE_ENTRIES = 600;
 
-const resolutionCache = new Map<string, FilmeFlixResolution>();
+// Resolução compartilhada entre workers PM2 (arquivo atômico): health num
+// worker e iframe no outro reusam; invalidação propaga via tombstone.
+const resolutionShared = createSharedFileCache<FilmeFlixResolution>({
+  name: "filmeflix-resolve-cache.json",
+  maxEntries: MAX_CACHE_ENTRIES,
+  validate: (value): value is FilmeFlixResolution => {
+    const v = value as FilmeFlixResolution | null;
+    return !!v && typeof v === "object" && typeof v.available === "boolean" &&
+      typeof v.resolvedAt === "number";
+  },
+});
+const resolutionCache = {
+  get: (key: string) => resolutionShared.get(key),
+  set: (key: string, value: FilmeFlixResolution) =>
+    resolutionShared.set(key, value, value.resolvedAt + RESOLVE_TTL_OK),
+  delete: (key: string) => resolutionShared.delete(key),
+  clear: () => resolutionShared.clear(),
+  get size() { return resolutionShared.size; },
+  keys: () => resolutionShared.keys(),
+};
 const inFlight = new Map<string, Promise<FilmeFlixResolution>>();
+const filmeFlixBreaker = createProviderCircuitBreaker();
 
 export function clearFilmeFlixCache(): void {
   resolutionCache.clear();
   inFlight.clear();
+  filmeFlixBreaker.reset();
+}
+
+/**
+ * Token VidMoly provado morto (HLS NETWORK_ERROR fatal no wrapper, ou
+ * manifesto 401/403/404/410): derruba SÓ as resoluções cacheadas com esse
+ * m3u8 exato — a próxima abertura re-resolve em vez de reusar o token
+ * morto até o TTL de 6h. Retorna quantas entradas caíram.
+ */
+export function invalidateFilmeFlixByM3u8(m3u8: string): number {
+  const target = String(m3u8 || "").trim();
+  if (!target) return 0;
+  let removed = 0;
+  for (const key of [...resolutionCache.keys()]) {
+    if (resolutionCache.get(key)?.m3u8 === target) {
+      resolutionCache.delete(key);
+      removed++;
+    }
+  }
+  return removed;
 }
 
 export function normalizeFilmeFlixTitle(t?: string): string {
@@ -392,12 +434,13 @@ interface FilmeFlixPageHit {
 
 async function fetchPageIfOptions(
   pageUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 4500
 ): Promise<{ page: FilmeFlixPageHit | null; failureKind: FilmeFlixFailureKind }> {
   try {
     const res = await fetchWithTimeout(pageUrl, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
-      timeoutMs: 4500,
+      timeoutMs: Math.max(1, Math.min(4500, timeoutMs)),
       redirect: "follow",
       signal,
     });
@@ -420,7 +463,9 @@ async function fetchPageIfOptions(
 async function searchFilmeFlixSlug(
   query: string,
   type: "movie" | "tv",
-  year?: string | number
+  year?: string | number,
+  signal?: AbortSignal,
+  timeoutMs = 4500
 ): Promise<{ slug: string | null; failureKind: FilmeFlixFailureKind }> {
   const normQuery = normalizeFilmeFlixTitle(query);
   if (!normQuery) return { slug: null, failureKind: "definitive" };
@@ -428,7 +473,8 @@ async function searchFilmeFlixSlug(
   try {
     const res = await fetchWithTimeout(`${FILMEFLIX_BASE}/?s=${encodeURIComponent(query.trim())}`, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
-      timeoutMs: 4500,
+      timeoutMs: Math.max(1, Math.min(4500, timeoutMs)),
+      signal,
     });
     if (!res.ok) {
       try { await res.body?.cancel?.(); } catch {}
@@ -482,15 +528,23 @@ async function searchFilmeFlixSlug(
   }
 }
 
-async function fetchVidmolyHtmlSafe(initialUrl: string, signal?: AbortSignal): Promise<string | null> {
+async function fetchVidmolyHtmlSafe(
+  initialUrl: string,
+  signal?: AbortSignal,
+  deadlineAt = Date.now() + 5000
+): Promise<string | null> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop < 3; hop++) {
+    if (signal?.aborted) return null;
     if (!isVidmolyEmbedUrl(currentUrl) || isServerBlacklisted(currentUrl)) return null;
     const host = new URL(currentUrl).hostname;
     if (await isPrivateOrLocalHost(host)) return null;
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) return null;
     const res = await fetchWithTimeout(currentUrl, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
-      timeoutMs: 5000,
+      // Hops dividem o mesmo orçamento: nada de 5s por hop.
+      timeoutMs: Math.max(1, Math.min(5000, remaining)),
       redirect: "manual",
       signal,
     });
@@ -513,9 +567,12 @@ async function fetchVidmolyHtmlSafe(initialUrl: string, signal?: AbortSignal): P
 async function resolveOptionToVidmolyM3u8(
   option: FilmeFlixOption,
   pageUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt = Date.now() + 9500
 ): Promise<string | null> {
   try {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0 || signal?.aborted) return null;
     const ajaxRes = await fetchWithTimeout(`${FILMEFLIX_BASE}/wp-admin/admin-ajax.php`, {
       method: "POST",
       headers: {
@@ -530,7 +587,8 @@ async function resolveOptionToVidmolyM3u8(
         nume: option.nume,
         type: option.type,
       }).toString(),
-      timeoutMs: 4500,
+      timeoutMs: Math.max(1, Math.min(4500, remaining)),
+      signal,
     });
     if (!ajaxRes.ok) {
       try { await ajaxRes.body?.cancel?.(); } catch {}
@@ -542,7 +600,7 @@ async function resolveOptionToVidmolyM3u8(
       return null;
     }
 
-    const vmHtml = await fetchVidmolyHtmlSafe(embedUrl, signal);
+    const vmHtml = await fetchVidmolyHtmlSafe(embedUrl, signal, deadlineAt);
     if (!vmHtml) return null;
     const m3u8 = extractVidmolyM3u8(vmHtml);
     if (!m3u8) return null;
@@ -553,6 +611,48 @@ async function resolveOptionToVidmolyM3u8(
   } catch {
     return null;
   }
+}
+
+interface FilmeFlixKeyOpts {
+  id?: string | number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name: string;
+  year?: string | number;
+}
+
+/** Chave do cache de resolução (única fonte: resolver e peek não divergem). */
+function filmeFlixCacheKey(opts: FilmeFlixKeyOpts, audio: "dub" | "leg"): string {
+  const cleanName = String(opts.name || "")
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|\d+ª\s*Temp).*$/i, "")
+    .trim();
+  const s = Math.max(1, Number(opts.season) || 1);
+  const e = Math.max(1, Number(opts.episode) || 1);
+  const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
+  // Chave inclui tmdbId (quando houver), título normalizado e ano: remakes
+  // homônimos de anos diferentes nunca compartilham resolução.
+  const identity = `${opts.id || ""}:${normalizeFilmeFlixTitle(cleanName)}:${cleanYear}`;
+  return opts.type === "tv" ? `tv:${identity}:${s}:${e}:${audio}` : `movie:${identity}:${audio}`;
+}
+
+/**
+ * Peek somente-leitura do cache de resolução (compartilhado entre workers):
+ * devolve a melhor resolução FRESCA e disponível já cacheada (dublado
+ * PT-BR primeiro), ou null. Nunca faz fetch, nunca grava/invalida e
+ * negativo cacheado não vira evidência — quem chama (hints de 1ª
+ * abertura) só lista o servidor quando há stream já resolvido.
+ */
+export function peekFilmeFlixResolution(opts: FilmeFlixKeyOpts): FilmeFlixResolution | null {
+  if (!String(opts.name || "").trim()) return null;
+  let best: FilmeFlixResolution | null = null;
+  for (const audio of ["dub", "leg"] as const) {
+    const cached = resolutionCache.get(filmeFlixCacheKey(opts, audio));
+    if (!cached?.available || !cached.m3u8) continue;
+    if (Date.now() - cached.resolvedAt >= RESOLVE_TTL_OK) continue;
+    if (!best || (best.audio !== "dub" && cached.audio === "dub")) best = cached;
+  }
+  return best;
 }
 
 function setBoundedCache(key: string, value: FilmeFlixResolution) {
@@ -572,6 +672,8 @@ export async function resolveFilmeFlixStream(opts: {
   year?: string | number;
   force?: boolean;
   audio?: "dub" | "leg";
+  /** Deadline TOTAL da resolução fria (página+busca+opções). Padrão 10s. */
+  deadlineMs?: number;
 }): Promise<FilmeFlixResolution> {
   const cleanName = String(opts.name || "")
     .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|\d+ª\s*Temp).*$/i, "")
@@ -580,11 +682,7 @@ export async function resolveFilmeFlixStream(opts: {
   const e = Math.max(1, Number(opts.episode) || 1);
   const audio = opts.audio || "dub"; // "dub" | "leg"
   const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
-  // Chave inclui tmdbId (quando houver), título normalizado e ano: remakes
-  // homônimos de anos diferentes nunca compartilham resolução.
-  const identity = `${opts.id || ""}:${normalizeFilmeFlixTitle(cleanName)}:${cleanYear}`;
-  const key =
-    opts.type === "tv" ? `tv:${identity}:${s}:${e}:${audio}` : `movie:${identity}:${audio}`;
+  const key = filmeFlixCacheKey(opts, audio);
 
   if (!opts.force) {
     const cached = resolutionCache.get(key);
@@ -608,6 +706,12 @@ export async function resolveFilmeFlixStream(opts: {
 
   const abortController = new AbortController();
   const signal = abortController.signal;
+  // Deadline TOTAL: todas as fases (candidatos, busca, opções) dividem o
+  // mesmo orçamento e o abort propaga pra cada fetch — nada de somar
+  // timeouts de fase em série até dezenas de segundos.
+  const deadlineAt = Date.now() + Math.max(1, opts.deadlineMs ?? 10000);
+  const deadlineTimer = setTimeout(() => abortController.abort(), Math.max(1, deadlineAt - Date.now()));
+  const remainingMs = () => Math.max(0, deadlineAt - Date.now());
   // Placeholder imediato no inFlight para evitar race condition entre chamadas concorrentes
   // (ex: Promise.all com mesmos parâmetros). O placeholder é substituído pela promise real.
   let resolveJob!: (value: FilmeFlixResolution) => void;
@@ -632,6 +736,14 @@ export async function resolveFilmeFlixStream(opts: {
     try {
       if (!cleanName) {
         const fail = failWith("definitive");
+        setBoundedCache(key, fail);
+        resolveJob(fail);
+        return;
+      }
+      // Freio por provedor: falhas transitórias repetidas abrem o breaker
+      // e a resolução falha rápido (force do usuário fura).
+      if (!filmeFlixBreaker.allow("filmeflix", { force: opts.force })) {
+        const fail = failWith("transient");
         setBoundedCache(key, fail);
         resolveJob(fail);
         return;
@@ -678,30 +790,59 @@ export async function resolveFilmeFlixStream(opts: {
         return check.ok ? page : null;
       };
 
-      for (const candidate of directCandidates) {
-        const attempt = await fetchPageIfOptions(candidate.url, abortController.signal);
-        noteFailure(attempt.failureKind);
-        pageHit = acceptPage(attempt.page, candidate.expectedSlug);
-        if (pageHit) break;
-      }
+      // Candidatos diretos em paralelo (cap 4): a primeira página aceita
+      // vence e aborta as demais — sem somar 4,5s por candidato em série.
+      const cappedCandidates = directCandidates.slice(0, 4);
+      pageHit = await new Promise<FilmeFlixPageHit | null>((resolve) => {
+        if (!cappedCandidates.length) return resolve(null);
+        let settled = 0;
+        let done = false;
+        const controllers = cappedCandidates.map(() => new AbortController());
+        const onJobAbort = () => controllers.forEach((c) => c.abort());
+        if (signal.aborted) onJobAbort();
+        else signal.addEventListener("abort", onJobAbort, { once: true });
+        const finish = (hit: FilmeFlixPageHit | null) => {
+          if (done) return;
+          done = true;
+          signal.removeEventListener("abort", onJobAbort);
+          controllers.forEach((c) => c.abort());
+          resolve(hit);
+        };
+        cappedCandidates.forEach((candidate, index) => {
+          fetchPageIfOptions(candidate.url, controllers[index].signal, remainingMs())
+            .then((attempt) => {
+              noteFailure(attempt.failureKind);
+              const accepted = acceptPage(attempt.page, candidate.expectedSlug);
+              if (accepted) return finish(accepted);
+              if (++settled >= cappedCandidates.length) finish(null);
+            })
+            .catch(() => {
+              noteFailure("transient");
+              if (++settled >= cappedCandidates.length) finish(null);
+            });
+        });
+      });
 
       // Fallback via busca textual quando o slug difere do título TMDB
-      if (!pageHit) {
-        const found = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
+      if (!pageHit && remainingMs() > 0) {
+        const found = await searchFilmeFlixSlug(cleanName, opts.type, opts.year, signal, remainingMs());
         noteFailure(found.failureKind);
-        if (found.slug && !slugVariants.includes(found.slug)) {
+        if (found.slug && !slugVariants.includes(found.slug) && remainingMs() > 0) {
           const foundUrl =
             opts.type === "movie"
               ? `${FILMEFLIX_BASE}/filmes/${found.slug}/`
               : `${FILMEFLIX_BASE}/episodios/${found.slug}-${s}x${e}/`;
-          const attempt = await fetchPageIfOptions(foundUrl, abortController.signal);
+          const attempt = await fetchPageIfOptions(foundUrl, signal, remainingMs());
           noteFailure(attempt.failureKind);
           pageHit = acceptPage(attempt.page, found.slug);
         }
       }
 
       if (!pageHit) {
-        const fail = failWith(sawTransient ? "transient" : "definitive");
+        const kind = sawTransient || remainingMs() <= 0 ? "transient" : "definitive";
+        if (kind === "transient") filmeFlixBreaker.recordTransientFailure("filmeflix");
+        else filmeFlixBreaker.recordDefinitive("filmeflix");
+        const fail = failWith(kind);
         // Invalida qualquer hit positivo anterior (ex.: token morto 401/403).
         resolutionCache.delete(key);
         setBoundedCache(key, fail);
@@ -718,15 +859,27 @@ export async function resolveFilmeFlixStream(opts: {
         pageHit.options.filter((o) => o.audio === "leg").slice(0, 3),
       ];
       for (const batch of batches) {
-        if (!batch.length) continue;
-        const resolvedBatch = await Promise.all(
-          batch.map(async (option) => ({
-            option,
-            m3u8: await resolveOptionToVidmolyM3u8(option, pageHit!.url, signal),
-          }))
-        );
-        const winner = resolvedBatch.find((r) => Boolean(r.m3u8));
+        if (!batch.length || remainingMs() <= 0) continue;
+        // Promise.any por camada: a primeira opção que resolve vence e
+        // aborta as irmãs (antes Promise.all esperava a mais lenta da
+        // camada). Dentro da mesma camada de áudio, ordem não importa.
+        const controllers = batch.map(() => new AbortController());
+        const onJobAbort = () => controllers.forEach((c) => c.abort());
+        if (signal.aborted) onJobAbort();
+        else signal.addEventListener("abort", onJobAbort, { once: true });
+        const winner = await Promise.any(
+          batch.map(async (option, index) => {
+            const m3u8 = await resolveOptionToVidmolyM3u8(
+              option, pageHit!.url, controllers[index].signal, deadlineAt
+            );
+            if (!m3u8) throw new Error("opção sem m3u8");
+            return { option, m3u8 };
+          })
+        ).catch(() => null);
+        signal.removeEventListener("abort", onJobAbort);
+        controllers.forEach((c) => c.abort());
         if (winner && winner.m3u8) {
+          filmeFlixBreaker.recordSuccess("filmeflix");
           const result: FilmeFlixResolution = {
             available: true,
             m3u8: winner.m3u8,
@@ -744,6 +897,7 @@ export async function resolveFilmeFlixStream(opts: {
 
       // Página certa, mas nenhuma opção resolveu (embed/token rotativo,
       // 401/403/404 no ajax/embed): transitório, retry em ≤60s.
+      filmeFlixBreaker.recordTransientFailure("filmeflix");
       const fail = failWith("transient");
       resolutionCache.delete(key);
       setBoundedCache(key, fail);
@@ -753,6 +907,7 @@ export async function resolveFilmeFlixStream(opts: {
       abortController.abort();
       rejectJob(err instanceof Error ? err : new Error(String(err)));
     } finally {
+      clearTimeout(deadlineTimer);
       if (inFlight.get(key) === jobPromise) inFlight.delete(key);
     }
   })();
@@ -805,6 +960,17 @@ export function buildFilmeFlixWrapperHtml(
   var userPaused = false;
   var statusInterval = null;
   var hls = null;
+
+  // Token morto (rede fatal no manifesto/segmentos): avisa o servidor pra
+  // derrubar SÓ esta resolução do cache — a próxima abertura re-resolve em
+  // vez de reusar o m3u8 morto até o TTL. Beacon best-effort, sem bloquear.
+  function invalidateDeadToken() {
+    try {
+      var url = "/api/filmeflix-invalidate?u=" + encodeURIComponent(streamUrl);
+      if (navigator.sendBeacon) navigator.sendBeacon(url);
+      else fetch(url, { keepalive: true }).catch(function() {});
+    } catch(e) {}
+  }
 
   function reportFatal(reason) {
     if (fatalReported) return;
@@ -1010,6 +1176,7 @@ export function buildFilmeFlixWrapperHtml(
             }, delay);
             break;
           }
+          invalidateDeadToken();
           reportFatal("VidMoly HLS rede: " + details);
           break;
         case window.Hls.ErrorTypes.MEDIA_ERROR:

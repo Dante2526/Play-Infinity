@@ -167,7 +167,7 @@ export async function getAvailableSeasonsForSeries(
  * (verifiedFromCatalog === true) ou de sondagens de rede não-conclusivas.
  * Quando não-conclusiva, o front deve manter todos os episódios declarados
  * pelo TMDB — uma falha de probe não significa que um episódio não existe
- * (ex: HxH 2011, onde os IDs do Nixplay não seguem a numeração do TMDB).
+ * (ex: HxH 2011, onde IDs de fonte podem não seguir a numeração do TMDB).
  */
 export async function getAvailableEpisodes(
   tmdbId: number | string,

@@ -161,10 +161,14 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.match(content, /channelConsecutiveFails\.delete\(alertId\)/, "Contador deve zerar quando o canal volta");
   });
 
-  test("13. Trava anti-flood: agrupamento em 1 único resumo quando > 3 canais caem", () => {
+  test("13. Push-resumo: confirmações escalonadas (>= 2) viram 1 resumo agrupado por fonte", () => {
     const content = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
-    assert.match(content, /channelAlerts.length > 3/, "Deve detectar queda em massa");
+    assert.match(content, /channelAlerts.length >= 2/, "2+ confirmações na mesma rodada agrupam");
     assert.match(content, /mass_outage/, "Deve criar notificação resumo");
+    assert.match(content, /groupChannelAlerts\(channelAlerts\)/, "Resumo é agrupado por fonte/base");
+    // Re-notificação só em mudança de estado (assinatura), sem cooldown de re-push
+    assert.match(content, /notifiedState/, "Assinatura do estado notificado é persistida");
+    assert.strictEqual(/PUSH_COOLDOWN_MS/.test(content), false, "Re-push por cooldown foi removido");
   });
 
   test("14. Bateria de verificação a cada 20 minutos (aumentado de 15)", () => {
@@ -212,7 +216,9 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     );
 
     // A checagem manual é silenciosa: não conta rodada nem dispara push
-    assert.match(ops, /runSentinelCheck\(forcePush,\s*!forcePush,\s*true\)/, "check-now deve rodar em modo manual sem push");
+    assert.match(ops, /requestSentinelCheck\(forcePush\)/, "check-now deve passar pela solicitação entre instâncias (manual, sem push salvo forcePush)");
+    const sentinelSrc = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(sentinelSrc, /runSentinelCheck\(forcePush, !forcePush, true\)/, "Na primária, check manual roda sem push salvo forcePush");
     const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
     assert.match(sentinel, /manual[^]{0,600}não conta para o ciclo de 20 min/s, "Bateria manual não deve contar para o ciclo");
   });
@@ -231,7 +237,7 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.match(content, /persistCycleState\(\)\.catch/, "Fim da bateria deve persistir o ciclo em fire-and-forget");
     // Mescla conservadora entre instâncias/restarts: maior streak e anti-spam mais recente
     assert.match(content, /channelFails/, "Streaks de falha devem ser persistidos");
-    assert.match(content, /notifiedAt/, "Histórico anti-spam deve ser persistido");
+    assert.match(content, /notifiedState/, "Assinaturas de push devem ser persistidas");
     assert.match(content, /lastBatteryAt/, "Hora da última bateria deve ser persistida");
   });
 
@@ -279,5 +285,182 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
       false,
       "registerAdminFcmToken não deve gravar token do Painel Admin no documento usuarios da conta de assistir"
     );
+  });
+
+  // -----------------------------------------------------------------------
+  // Letras A–F: agrupamento, probe justo, anti-fantasma, instância,
+  // dispensa e poda.
+  // -----------------------------------------------------------------------
+  function loadTsModule(relPath, extraGlobals = {}) {
+    let ts;
+    try {
+      ts = require("typescript");
+    } catch {
+      return null; // sem node_modules local: unidade roda no CI
+    }
+    const vm = require("node:vm");
+    const source = fs.readFileSync(path.join(__dirname, "..", relPath), "utf-8");
+    const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+    const exports = {};
+    // URL/setTimeout são globais do Node que o contexto VM não herda
+    // (channelSourceInfo usa new URL; sem isso caía no catch 'outra').
+    vm.runInNewContext(js, { exports, console, URL, setTimeout, clearTimeout, ...extraGlobals });
+    return exports;
+  }
+
+  test("18. (A) Agrupamento por fonte/base e badge canais/grupos", () => {
+    const shared = loadTsModule("server/services/sentinelShared.ts");
+    if (!shared) return;
+    const mk = (id, source, label, code, detectedAt) => ({
+      id: `channel:${id}`, category: "tv", level: "error", title: id, message: "",
+      detectedAt, metadata: { channelId: id, source, sourceLabel: label, statusCode: code, lastSeenAt: detectedAt + 1000 },
+    });
+    const alerts = [
+      mk("a", "saimo-externo", "Saimo (catálogo externo)", 502, 100),
+      mk("b", "saimo-externo", "Saimo (catálogo externo)", 502, 50),
+      mk("c", "saimo", "Saimo (fonte dinâmica)", 404, 200),
+      { id: "bug:pending_reports", category: "bug", level: "warning", title: "bug", message: "", detectedAt: 300, metadata: { count: 2 } },
+    ];
+    const groups = shared.groupChannelAlerts(alerts);
+    assert.strictEqual(groups.length, 2);
+    assert.strictEqual(groups[0].key, "saimo-externo");
+    assert.strictEqual(groups[0].count, 2);
+    assert.strictEqual(groups[0].statusCodes["502"], 2);
+    assert.strictEqual(groups[0].oldestDetectedAt, 50);
+    const badge = shared.sentinelBadge(alerts, 1);
+    assert.deepStrictEqual(
+      { channelsDown: badge.channelsDown, channelGroups: badge.channelGroups, otherAlerts: badge.otherAlerts, dismissedDown: badge.dismissedDown },
+      { channelsDown: 3, channelGroups: 2, otherAlerts: 1, dismissedDown: 1 }
+    );
+    const widget = fs.readFileSync(path.join(__dirname, "..", "src", "components", "AdminMascotWidget.tsx"), "utf-8");
+    assert.match(widget, /canais fora/, "Badge/balão mostra canais fora");
+    assert.match(widget, /Filtrar por fonte/, "Painel filtra por fonte");
+    assert.match(widget, /Filtrar por status/, "Painel filtra por statusCode");
+    assert.match(widget, /Dispensar grupo/, "Painel dispensa em massa por grupo");
+  });
+
+  test("19. (B) Probe justo: hairpin local com timeout, 403/timeout inconclusivos, orçamento do proxy", async () => {
+    const probeMod = loadTsModule("server/services/liveChannelProbe.ts", {
+      process: { env: { PORT: "3000" } },
+      AbortSignal,
+      fetch: async (url, opts) => {
+        assert.match(String(url), /^http:\/\/127\.0\.0\.1:3000\/api\/external-channel/, "Resolve via 127.0.0.1, sem hairpin público");
+        assert.ok(opts.signal, "Fetch de resolução tem timeout (AbortSignal)");
+        return { ok: true, status: 200, json: async () => ({ success: true, url: "/api/live-stream-proxy?url=x&sig=y" }) };
+      },
+    });
+    if (!probeMod) return;
+    assert.ok(probeMod.PROBE_BUDGETS_MS.resolveLocalProxy >= 8000, "Timeout de resolução cobre deadline do resolver (8s)");
+    assert.ok(probeMod.PROBE_BUDGETS_MS.viaLiveStreamProxy >= 8000, "Timeout via proxy cobre upstream do live-stream-proxy (8s)");
+
+    const budgets = [];
+    const ok = await probeMod.probeChannelServers(
+      [{ url: "/api/external-channel?name=X" }],
+      async (url, timeout) => { budgets.push(timeout); return { online: true, statusCode: 200 }; }
+    );
+    assert.strictEqual(ok.online, true);
+    assert.ok(budgets[0] >= 8000, "Re-sondagem usa orçamento >= proxy");
+
+    // Mix morto conclusivo + inconclusivo = inconclusivo (não é prova de morte)
+    const mixed = await probeMod.probeChannelServers(
+      [{ url: "https://a.example.com/x.m3u8" }, { url: "https://b.example.com/y.m3u8" }],
+      async (url) => url.includes("a.example")
+        ? { online: false, statusCode: 404 }
+        : { online: false, inconclusive: true, reason: "forbidden", statusCode: 403 }
+    );
+    assert.strictEqual(mixed.online, false);
+    assert.strictEqual(mixed.inconclusive, true);
+
+    // Todos mortos conclusivos = morto
+    const dead = await probeMod.probeChannelServers(
+      [{ url: "https://a.example.com/x.m3u8" }],
+      async () => ({ online: false, statusCode: 502 })
+    );
+    assert.strictEqual(dead.inconclusive, undefined);
+    assert.strictEqual(dead.statusCode, 502);
+
+    // Fonte/base do canal para agrupamento
+    assert.strictEqual(probeMod.channelSourceInfo([{ url: "/api/saimo-source?channel=x" }]).key, "saimo");
+    assert.strictEqual(probeMod.channelSourceInfo([{ url: "/api/external-channel?name=X" }]).key, "saimo-externo");
+    assert.strictEqual(probeMod.channelSourceInfo([{ url: "https://cdn.exemplo.com/x.m3u8" }]).key, "host:cdn.exemplo.com");
+    assert.strictEqual(probeMod.hasResolverNegativeCache([{ url: "/api/external-channel?name=X" }]), true);
+
+    // Classificação no probeLiveStreamUrl: 403/429/504/timeout/stale inconclusivos
+    const iptv = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "iptv.ts"), "utf-8");
+    assert.match(iptv, /response\.status === 403 \|\| response\.status === 429 \|\| response\.status === 504/);
+    assert.match(iptv, /EXT-X-ENDLIST/, "Playlist encerrada é stale/inconclusiva");
+    assert.match(iptv, /reason: "stale"/);
+    assert.match(iptv, /inconclusive: true, reason: "timeout"/);
+
+    // Retry fora do cache negativo (52s > 45s) e janela do breaker no Sentinela
+    const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(sentinel, /RECHECK_AFTER_NEGATIVE_CACHE_MS = 52_000/);
+    assert.match(sentinel, /SOURCE_BREAKER_WINDOW_MS = 32 \* 60 \* 1000/);
+    assert.match(sentinel, /breaker-fonte/);
+  });
+
+  test("20. (C) Anti-fantasma: TTL, detectedAt preservado, watchdog do isProbing", () => {
+    const shared = loadTsModule("server/services/sentinelShared.ts");
+    if (shared) {
+      const alert = { id: "channel:x", category: "tv", level: "error", title: "", message: "", detectedAt: 0, metadata: { lastSeenAt: 1000 } };
+      assert.strictEqual(shared.isAlertExpired(alert, 1000 + 2 * 60 * 60 * 1000 + 1, 2 * 60 * 60 * 1000), true);
+      assert.strictEqual(shared.isAlertExpired(alert, 2000, 2 * 60 * 60 * 1000), false);
+    }
+    const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(sentinel, /detectedAt: existing \? existing\.detectedAt : alert\.detectedAt/, "detectedAt original preservado no upsert");
+    assert.match(sentinel, /PROBING_MAX_MS = 15 \* 60 \* 1000/, "isProbing tem teto");
+    assert.match(sentinel, /INCONCLUSIVE_EXPIRE_STREAK = 3/, "Inconclusivo repetido expira o episódio");
+    assert.match(sentinel, /Sem servidor titular/, "Canal sem titular encerra episódio (sem fantasma)");
+  });
+
+  test("21. (D) Instância: snapshot compartilhado e check manual com dupla verificação", () => {
+    const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(sentinel, /export async function getSentinelStatusShared/);
+    assert.match(sentinel, /export async function requestSentinelCheck/);
+    assert.match(sentinel, /snapshot:/, "Primária grava snapshot do painel");
+    assert.match(sentinel, /checkRequest/, "Secundária solicita verificação à primária");
+    assert.match(sentinel, /if \(!isPrimaryInstance\(\)\) return;/, "Secundária não sobrescreve o snapshot");
+    const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
+    assert.match(ops, /getSentinelStatusShared\(\)/, "Status serve o estado compartilhado");
+  });
+
+  test("22. (E) Dispensa por episódio: não ressuscita, volta+queda alerta de novo, prazo opcional", () => {
+    const shared = loadTsModule("server/services/sentinelShared.ts");
+    if (shared) {
+      const alert = { id: "channel:x", category: "tv", level: "error", title: "", message: "", detectedAt: 1000, metadata: {} };
+      const dismissal = { dismissedAt: 2000, episodeDetectedAt: 1000 };
+      assert.strictEqual(shared.isDismissalActive(dismissal, alert, 3000), true, "Mesmo episódio: continua dispensado");
+      assert.strictEqual(
+        shared.isDismissalActive(dismissal, { ...alert, detectedAt: 5000 }, 6000),
+        false,
+        "Episódio novo (voltou e caiu): dispensa não vale"
+      );
+      assert.strictEqual(
+        shared.isDismissalActive({ ...dismissal, until: 2500 }, alert, 3000),
+        false,
+        "Prazo de dispensa vencido: alerta reaparece"
+      );
+      // Assinatura: statusCode de canal não muda o estado; contagem de bugs muda
+      const a1 = { ...alert, metadata: { statusCode: 404 } };
+      const a2 = { ...alert, metadata: { statusCode: 502 } };
+      assert.strictEqual(shared.alertStateSignature(a1), shared.alertStateSignature(a2));
+      const bug1 = { id: "bug:pending_reports", category: "bug", level: "warning", title: "", message: "", detectedAt: 0, metadata: { count: 1 } };
+      const bug2 = { ...bug1, metadata: { count: 3 } };
+      assert.notStrictEqual(shared.alertStateSignature(bug1), shared.alertStateSignature(bug2));
+    }
+    const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
+    assert.match(ops, /\/sentinel\/dismiss/, "Rota de dispensa em massa existe");
+  });
+
+  test("23. (F) Poda configurável desligada por padrão, reversível via blockedChannelIds", () => {
+    const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(sentinel, /SENTINEL_PRUNE_AFTER_DAYS/, "Prazo configurável por env/painel");
+    assert.match(sentinel, /if \(!pruneConfig\.enabled \|\| pruneConfig\.afterDays <= 0\) return;/, "Sem varredura enquanto desligada");
+    assert.match(sentinel, /blockedChannelIds/, "Oculta pelo mecanismo existente de ocultos");
+    assert.match(sentinel, /prunedRegistry/, "Registro de podados para restaurar");
+    assert.match(sentinel, /export async function restorePrunedChannel/, "Restauração pelo admin");
+    const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
+    assert.match(ops, /\/sentinel\/prune-config/);
+    assert.match(ops, /\/sentinel\/pruned\/restore/);
   });
 });

@@ -306,7 +306,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [showEpisodeDrawer, episode, season]);
 
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
-  const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_nixplay" ? "nixplay" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidmoly" ? "vidmoly" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_vidsrc" ? "vidsrc" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
+  const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidmoly" ? "vidmoly" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
   // Legendas: seleção, cues VTT, offset e snap em useSubtitleCues
   const {
     selectedSubtitle,
@@ -382,7 +382,6 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       { key: "srv_vidmoly", label: "VidMoly HD" },
       { key: "srv_vidara", label: "Vidara HD" },
       { key: "srv_lulu", label: "Lulu HD" },
-      { key: "srv_vidsrc", label: "Seriesflix HD" },
     ];
   }, [serversList, serversLoading]);
 
@@ -592,22 +591,22 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Expor comando de telemetria sob demanda no console principal F12
   useEffect(() => {
-    (window as any).nixplayStats = () => {
+    (window as any).playerStats = () => {
       if (iframeRef.current?.contentWindow) {
-        iframeRef.current.contentWindow.postMessage({ type: "REQUEST_NIXPLAY_STATS" }, "*");
+        iframeRef.current.contentWindow.postMessage({ type: "REQUEST_PLAYER_STATS" }, "*");
       } else {
-        console.warn("[NixPlay Telemetria] Iframe do player não está acessível no momento.");
+        console.warn("[Player Telemetria] Iframe do player não está acessível no momento.");
       }
     };
     return () => {
-      delete (window as any).nixplayStats;
+      delete (window as any).playerStats;
     };
   }, [iframeRef]);
 
   const currentTimeRef = useRef(playerStatus.currentTime);
   currentTimeRef.current = playerStatus.currentTime;
 
-  // Envia comandos universais para o iframe (compatível com WatchPlayer, EmbedSU, VidSrc e players HTML5)
+  // Envia comandos universais para o iframe (compatível com WatchPlayer, EmbedSU e players HTML5)
   const sendCommand = useCallback(
     (command: Record<string, any>) => {
       if (iframeRef.current?.contentWindow) {
@@ -916,12 +915,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         return;
       }
 
-      // Telemetria do NixPlay recebida no F12
-      if (msgType === "NIXPLAY_TELEMETRY_EVENT") {
+      // Telemetria do player recebida no F12
+      if (msgType === "PLAYER_TELEMETRY_EVENT") {
         if (!iframeRef.current?.contentWindow || e.source !== iframeRef.current.contentWindow) return;
         if (e.data.event === "stall") {
           console.group(
-            `%c[NixPlay Telemetria] ⚠️ ENGASGO/TRAVAMENTO DETECTADO (${e.data.reason})`,
+            `%c[Player Telemetria] ⚠️ ENGASGO/TRAVAMENTO DETECTADO (${e.data.reason})`,
             "background:#e50914;color:#fff;font-weight:bold;padding:2px 6px;border-radius:3px;"
           );
           console.log(`⏱️ Posição: ${e.data.currentTime}s | Duração travado: ${e.data.duration}s`);
@@ -972,7 +971,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           }
         } else if (e.data.event === "recovered") {
           console.log(
-            `%c[NixPlay Telemetria] ✅ Recuperado após ${e.data.stallDuration}s de travamento (Buffer agora: ${e.data.bufferAhead}s)`,
+            `%c[Player Telemetria] ✅ Recuperado após ${e.data.stallDuration}s de travamento (Buffer agora: ${e.data.bufferAhead}s)`,
             "color:#4ade80;font-weight:bold;"
           );
         }

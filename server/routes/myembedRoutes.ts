@@ -4,12 +4,45 @@ import path from "path";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { signProxyUrl } from "../utils/helpers";
-import { loadNixplayCatalog, resolveNixplaySeriesId } from "../services/nixplayCatalog";
+import {
+  isManualPlayerflixBlock,
+  resolveVipGetVideo,
+  vipAjaxBreaker,
+  vipMyembedHtmlBreaker,
+  vipPlayerflixHtmlBreaker,
+} from "../services/vipCircuitBreaker";
 
 // Extraído de videoScrapers.ts (Fase 3 da refatoração, sem mudança de
 // comportamento): handler movido verbatim, incluindo arquivo de blocks
 // em disco e acessos ao Firestore.
 const router = Router();
+
+// Bloqueio MANUAL do admin para o playerflix (data/server-blocks.json),
+// lido com cache de 30s. O circuit-breaker automático NÃO escreve mais
+// nesse arquivo nem é lido dele: vive em memória com expiração/half-open
+// (vipCircuitBreaker.ts), um por caminho (Ajax / HTML playerflix / HTML
+// myembed) — falha do fallback HTML nunca bloqueia o Ajax.
+let manualBlockCheckedAt = 0;
+let manualBlockCached = false;
+function isPlayerflixManuallyBlocked(): boolean {
+  const now = Date.now();
+  if (now - manualBlockCheckedAt < 30000) return manualBlockCached;
+  manualBlockCheckedAt = now;
+  manualBlockCached = false;
+  try {
+    const blocksPath = path.resolve("data/server-blocks.json");
+    if (fs.existsSync(blocksPath)) {
+      manualBlockCached = isManualPlayerflixBlock(JSON.parse(fs.readFileSync(blocksPath, "utf-8")));
+    }
+  } catch {}
+  return manualBlockCached;
+}
+
+// Deadline total da extração direta (Ajax + getVideo das opções): antes
+// eram 5s de Ajax + até 15s POR opção, em sequência e sem teto.
+const VIP_EXTRACTION_DEADLINE_MS = 12000;
+// Deadline total da rota inteira (extração + fallbacks HTML).
+const VIP_ROUTE_DEADLINE_MS = 18000;
 
   // Healthcheck
   router.get("/api/myembed-stream", async (req, res) => {
@@ -79,42 +112,24 @@ const router = Router();
       };
 
       // 1. TENTATIVA DIRETA DE EXTRAÇÃO (Sem telas de 'Carregando', sem popups e sem anúncios)
-      // Respeita o circuit-breaker de playerflix.ink ANTES de bater em Ajax.php (com cache em memória de 30s p/ evitar readFileSync por request)
-      const gEarly = globalThis as any;
-      const nowEarly = Date.now();
-      let skipPlayerflixAjax = typeof gEarly.__playerflixBlockedUntil === "number" && nowEarly < gEarly.__playerflixBlockedUntil;
-      if (!skipPlayerflixAjax) {
-        if (typeof gEarly.__playerflixPersistentCheckedAt === "number" && nowEarly - gEarly.__playerflixPersistentCheckedAt < 30000) {
-          skipPlayerflixAjax = !!gEarly.__playerflixPersistentBlocked;
-        } else {
-          gEarly.__playerflixPersistentCheckedAt = nowEarly;
-          gEarly.__playerflixPersistentBlocked = false;
-          try {
-            const fs = await import("fs");
-            const path = await import("path");
-            const blocksPath = path.resolve("data/server-blocks.json");
-            if (fs.existsSync(blocksPath)) {
-              const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
-              if (Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"))) {
-                gEarly.__playerflixPersistentBlocked = true;
-                skipPlayerflixAjax = true;
-                gEarly.__playerflixBlockedUntil = nowEarly + 30 * 60 * 1000;
-              }
-            }
-          } catch {}
-        }
-      }
-
-      // Circuit-breaker para myembed.biz (Investidor.blog) — verifica ANTES de qualquer request
-      // Se myembed.biz estiver em cooldown (30 min após 2 falhas seguidas), retorna VIP_UNAVAILABLE em 0ms
-      if (typeof gEarly.__myembedBlockedUntil === "number" && nowEarly < gEarly.__myembedBlockedUntil) {
-        console.warn(`[MyEmbed Stream] myembed.biz em cooldown (${Math.ceil((gEarly.__myembedBlockedUntil - nowEarly) / 60000)} min) — retornando VIP_UNAVAILABLE imediato.`);
-        return sendVipUnavailablePage("myembed_cooldown");
-      }
+      // Breakers independentes por caminho, em memória com expiração/half-open
+      // (vipCircuitBreaker.ts): falha do fallback HTML nunca bloqueia o Ajax,
+      // e nada é gravado em data/server-blocks.json — lá só vale o bloqueio
+      // MANUAL do admin, que continua respeitado aqui.
+      const routeDeadlineAt = Date.now() + VIP_ROUTE_DEADLINE_MS;
+      const extractionDeadlineAt = Date.now() + VIP_EXTRACTION_DEADLINE_MS;
+      const remainingMs = (deadlineAt: number) => Math.max(0, deadlineAt - Date.now());
+      const playerflixManuallyBlocked = isPlayerflixManuallyBlocked();
+      const ajaxGate = playerflixManuallyBlocked ? "open" : vipAjaxBreaker.tryAcquire();
+      const skipPlayerflixAjax = ajaxGate === "open";
+      // "no-valid-sources" é definitivo para ESTE conteúdo (Ajax respondeu e só
+      // tinha fonte blacklisted/vazia): fail-fast sem HTML. Erro de rede/5xx ou
+      // breaker aberto NÃO é definitivo: cai para o fallback HTML.
+      let ajaxOutcome: "not-tried" | "no-valid-sources" | "valid-sources" | "error" = "not-tried";
       let ajaxHadValidSources = false;
       if (!skipPlayerflixAjax) try {
         const ajaxUrl = `https://playerflix.ink/inc/Ajax.php?type=${type}&id=${resolvedId}&season=${season}&episode=${episode}`;
-        const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(5000),
+        const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(5000, remainingMs(extractionDeadlineAt)))),
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": "https://playerflix.ink/",
@@ -122,8 +137,15 @@ const router = Router();
           },
         });
 
-        if (ajaxRes.ok) {
+        if (!ajaxRes.ok) {
+          vipAjaxBreaker.recordFailure();
+          ajaxOutcome = "error";
+        } else {
           const ajaxData = await ajaxRes.json();
+          // Ajax respondeu JSON: provedor de pé, mesmo sem fonte válida p/ este
+          // título (isso é ausência de conteúdo, não falha do provedor).
+          vipAjaxBreaker.recordSuccess();
+          ajaxOutcome = "no-valid-sources";
           if (ajaxData && ajaxData.status && Array.isArray(ajaxData.data?.options)) {
             // Regra Estrita: descarta servidores na lista negra (Superflix, sfapi, byse, streamberry, embedmovies)
             // e prioriza opções com dublagem brasileira (Dublado PT-BR)
@@ -150,31 +172,13 @@ const router = Router();
 
             if (validOptions.length > 0) {
               ajaxHadValidSources = true;
-            } else if ((type === "tv" || type === "series") && !req.query.__nixretry) {
-              // O Ajax com o tmdb_id só devolveu fontes da lista negra (ou lista vazia).
-              // Tenta de novo com o series_id do Nixplay: para algumas séries ele é o
-              // ID correto pro Ajax (ex: HxH onde series_id 46298 != tmdb 45952).
-              // O frontend já nos envia `series_id` (resolvido no nixplay-check);
-              // sem ele, o backend tenta resolver pelo nome (bounded ~1.2s p/ não travar o VIP).
-              const providedSeriesId = req.query.series_id ? String(req.query.series_id) : null;
-              let nixRetryId = providedSeriesId;
-              if (!nixRetryId && req.query.name) {
-                const loadPromise = loadNixplayCatalog().catch(() => {});
-                await Promise.race([loadPromise, new Promise((r) => setTimeout(r, 1200))]);
-                nixRetryId = resolveNixplaySeriesId(resolvedId, String(req.query.name));
-              }
-              if (nixRetryId && String(nixRetryId) !== resolvedId && String(nixRetryId) !== id) {
-                console.warn(`[MyEmbed Stream] Ajax ${resolvedId} só retornou fontes blacklisted. Retentando com series_id do Nixplay: ${nixRetryId}`);
-                const retryUrl =
-                  `/api/myembed-stream?id=${encodeURIComponent(String(nixRetryId))}` +
-                  `&type=${encodeURIComponent(type)}` +
-                  `&s=${encodeURIComponent(season)}&e=${encodeURIComponent(episode)}&__nixretry=1`;
-                return res.redirect(307, retryUrl);
-              }
+              ajaxOutcome = "valid-sources";
             }
-
             for (const vipOption of validOptions) {
               if (!vipOption || !vipOption.embed) continue;
+              // Deadline total da extração: opções seguintes só entram se
+              // ainda houver orçamento (antes: até 15s por opção, sem teto).
+              if (remainingMs(extractionDeadlineAt) <= 300) break;
               try {
                 const embedUrl = new URL(vipOption.embed);
                 const hash = embedUrl.pathname.split("/").filter(Boolean).pop();
@@ -182,25 +186,34 @@ const router = Router();
 
                 if (!hash || !host) continue;
 
-                const getVidRes = await fetch(`https://${host}/player/index.php?data=${hash}&do=getVideo`, { signal: AbortSignal.timeout(15000),
-                  method: "POST",
-                  headers: {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer": vipOption.embed,
-                    "Origin": `https://${host}`,
-                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                    "X-Requested-With": "XMLHttpRequest",
-                  },
-                  body: `hash=${hash}&r=${encodeURIComponent("https://playerflix.ink/")}`,
-                });
-
-                if (!getVidRes.ok) continue;
-                const vidText = await getVidRes.text();
-                if (!vidText.startsWith("{")) continue;
-
-                const vidData = JSON.parse(vidText);
-                const m3u8Source = vidData.securedLink || vidData.videoSource;
-                if (!m3u8Source || typeof m3u8Source !== "string" || !m3u8Source.startsWith("http")) continue;
+                // Cache curto (5 min) + dedup de inflight por host+hash:
+                // probe, abertura e retry da mesma opção compartilham uma
+                // única resolução upstream.
+                const m3u8Source = await resolveVipGetVideo(
+                  host,
+                  hash,
+                  Math.max(300, Math.min(8000, remainingMs(extractionDeadlineAt))),
+                  async (h, hh, timeoutMs) => {
+                    const getVidRes = await fetch(`https://${h}/player/index.php?data=${hh}&do=getVideo`, { signal: AbortSignal.timeout(timeoutMs),
+                      method: "POST",
+                      headers: {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Referer": vipOption.embed,
+                        "Origin": `https://${h}`,
+                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                        "X-Requested-With": "XMLHttpRequest",
+                      },
+                      body: `hash=${hh}&r=${encodeURIComponent("https://playerflix.ink/")}`,
+                    });
+                    if (!getVidRes.ok) return null;
+                    const vidText = await getVidRes.text();
+                    if (!vidText.startsWith("{")) return null;
+                    const vidData = JSON.parse(vidText);
+                    const source = vidData.securedLink || vidData.videoSource;
+                    return typeof source === "string" && source.startsWith("http") ? source : null;
+                  }
+                );
+                if (!m3u8Source) continue;
 
                 const proxiedStreamUrl = `/api/live-stream-proxy?url=${encodeURIComponent(m3u8Source)}&referer=${encodeURIComponent(`https://${host}/`)}&sig=${signProxyUrl(m3u8Source)}`;
 
@@ -696,6 +709,10 @@ const router = Router();
         }
       } catch (directExtractErr) {
         console.warn("[VIP Direct Stream Extraction Error]:", directExtractErr);
+        if (ajaxOutcome === "not-tried") {
+          vipAjaxBreaker.recordFailure();
+          ajaxOutcome = "error";
+        }
       }
 
       // 2. FALLBACK SEGURO VIA PROXY DE HTML COM AUTO-DESTRUIÇÃO DE LOADER E ANTI-POPUP
@@ -734,90 +751,47 @@ const router = Router();
         return false;
       };
 
-      // Se o Ajax comprovadamente não retornou nenhuma opção válida/homologada (ex: apenas superflixapi ou lista vazia),
-      // emite imediatamente VIP_UNAVAILABLE para disparar o fallback para MixDrop/outro player homologado.
-      if (!ajaxHadValidSources) {
+      // Ajax respondeu e só tinha fonte blacklisted/vazia: definitivo para
+      // este conteúdo — VIP_UNAVAILABLE imediato p/ o fallback de servidor.
+      // Erro de rede/5xx do Ajax ou breaker dele aberto NÃO entra aqui: o
+      // fallback HTML abaixo ainda pode salvar a abertura.
+      if (ajaxOutcome === "no-valid-sources" && !ajaxHadValidSources) {
         return sendVipUnavailablePage("no_valid_sources");
       }
 
-      // Circuit-breaker agressivo para playerflix.ink: 1 falha = pausa 30min + blocklist persistente.
-      // playerflix.ink está 100% bloqueado (Cloudflare/anti-bot) em produção.
-      const g = globalThis as any;
-      const nowMs = Date.now();
-      
-      // Carregar blocklist persistente (reaproveita cache em memória de 30s p/ zero readFileSync por requisição)
-      let persistentBlocked = false;
-      if (typeof g.__playerflixPersistentCheckedAt === "number" && nowMs - g.__playerflixPersistentCheckedAt < 30000) {
-        persistentBlocked = !!g.__playerflixPersistentBlocked;
-      } else {
-        g.__playerflixPersistentCheckedAt = nowMs;
-        g.__playerflixPersistentBlocked = false;
-        try {
-          const fs = await import("fs");
-          const path = await import("path");
-          const blocksPath = path.resolve("data/server-blocks.json");
-          if (fs.existsSync(blocksPath)) {
-            const blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
-            persistentBlocked = Array.isArray(blocks) && blocks.some((b: any) => b.serverKey === "playerflix.ink" || b.id?.includes("playerflix"));
-            g.__playerflixPersistentBlocked = persistentBlocked;
-          }
-        } catch {}
-      }
-      
-      const skipPlayerflix = persistentBlocked || (typeof g.__playerflixBlockedUntil === "number" && nowMs < g.__playerflixBlockedUntil);
       const vipHeaders = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": "https://myembed.biz/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
       };
 
+      // Fallback HTML playerflix: breaker PRÓPRIO (expiração + half-open,
+      // só memória). Falha aqui nunca bloqueia o Ajax nem grava em
+      // data/server-blocks.json; bloqueio manual do admin continua valendo.
       let playerHtml = "";
-      let primaryBlocked = skipPlayerflix;
+      const playerflixHtmlGate = playerflixManuallyBlocked ? "open" : vipPlayerflixHtmlBreaker.tryAcquire();
+      let primaryBlocked = playerflixHtmlGate === "open";
 
-      if (!skipPlayerflix) {
+      if (!primaryBlocked) {
         try {
-          const myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(6000), headers: vipHeaders });
+          const myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(6000, remainingMs(routeDeadlineAt)))), headers: vipHeaders });
           playerHtml = await myembedRes.text();
           primaryBlocked = looksBlocked(playerHtml, myembedRes.status);
         } catch {
           primaryBlocked = true;
         }
         if (primaryBlocked) {
-          g.__playerflixFailStreak = (g.__playerflixFailStreak || 0) + 1;
-          // Threshold reduzido de 3 para 1 (já está 100% bloqueado)
-          if (g.__playerflixFailStreak >= 1) {
-            g.__playerflixBlockedUntil = Date.now() + 30 * 60 * 1000; // 30 min (era 10)
-            // Adicionar à blocklist persistente
-            try {
-              const fs = await import("fs");
-              const path = await import("path");
-              const blocksPath = path.resolve("data/server-blocks.json");
-              let blocks: any[] = [];
-              if (fs.existsSync(blocksPath)) {
-                blocks = JSON.parse(fs.readFileSync(blocksPath, "utf-8"));
-              }
-              if (!blocks.some((b: any) => b.serverKey === "playerflix.ink")) {
-                blocks.push({
-                  id: `playerflix_ink_${Date.now()}`,
-                  serverKey: "playerflix.ink",
-                  reason: "100% bloqueado por Cloudflare/anti-bot em produção",
-                  blockedAt: new Date().toISOString(),
-                  blockedBy: "auto-circuit-breaker"
-                });
-                fs.writeFileSync(blocksPath, JSON.stringify(blocks, null, 2));
-              }
-            } catch {}
-            console.warn(`[MyEmbed Stream] playerflix.ink bloqueado (${g.__playerflixFailStreak}x) — pausando 30min e indo direto para myembed.biz. Blocklist persistente atualizada.`);
-          } else {
-            console.warn(`[MyEmbed Stream] playerflix.ink bloqueado ou sem stream. Tentando myembed.biz...`);
-          }
+          vipPlayerflixHtmlBreaker.recordFailure();
+          console.warn("[MyEmbed Stream] HTML playerflix bloqueado/sem stream — breaker próprio registrado, Ajax intacto. Tentando myembed.biz...");
         } else {
-          g.__playerflixFailStreak = 0;
+          vipPlayerflixHtmlBreaker.recordSuccess();
         }
       }
 
       if (primaryBlocked) {
-        if (typeof g.__myembedBlockedUntil === "number" && nowMs < g.__myembedBlockedUntil) {
+        // Fallback HTML myembed: breaker próprio também — aberto, falha
+        // rápido SEM afetar Ajax/playerflix nas próximas aberturas.
+        if (vipMyembedHtmlBreaker.tryAcquire() === "open") {
           return sendVipUnavailablePage("no_valid_sources");
         }
         const fallbackUrl = (type === "tv" || type === "series")
@@ -827,7 +801,7 @@ const router = Router();
         let fallbackHtml = "";
         let fallbackStatus = 0;
         try {
-          const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(5000), headers: vipHeaders });
+          const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(5000, remainingMs(routeDeadlineAt)))), headers: vipHeaders });
           fallbackStatus = fallbackRes.status;
           fallbackHtml = await fallbackRes.text();
         } catch {
@@ -841,15 +815,11 @@ const router = Router();
           (!fallbackLower.includes("<iframe") && !fallbackLower.includes("player") && !fallbackLower.includes("m3u8"));
 
         if (looksBlocked(fallbackHtml, fallbackStatus) || isRepurposedBlog) {
-          g.__myembedFailStreak = (g.__myembedFailStreak || 0) + 1;
-          if (g.__myembedFailStreak >= 2) {
-            g.__myembedBlockedUntil = Date.now() + 30 * 60 * 1000;
-            console.warn(`[MyEmbed Stream] myembed.biz indisponível/redirecionado (${g.__myembedFailStreak}x) — pausando 30min para acelerar fallback.`);
-          }
+          vipMyembedHtmlBreaker.recordFailure();
           return sendVipUnavailablePage("no_valid_sources");
         }
 
-        g.__myembedFailStreak = 0;
+        vipMyembedHtmlBreaker.recordSuccess();
         playerHtml = fallbackHtml;
       }
 

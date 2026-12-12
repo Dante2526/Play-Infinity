@@ -23,7 +23,6 @@
  */
 import { Router } from "express";
 import { readHealthPrefix } from '../services/playbackHealth';
-import { checkVidsrcSeason } from "./vidsrcRoutes";
 import { SqliteEpisodeIndex } from "../services/vizerSqliteStore";
 import {
   loadCatalogs,
@@ -170,7 +169,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
     //
     // 2. probedSeasons: seasons que NÃO estão no catálogo mas são candidates
     //    (ex: T6 do Ghosts que o TMDB anuncia mas o catálogo ainda não tem).
-    //    Essas exigem sondagem network (Nixplay + WatchPlayer) — lento, faz
+    //    Essas exigem sondagem network (WatchPlayer e demais homologados) — lento, faz
     //    sentido cachear. Mas o cache só guarda RESULTADO DE PROBE, não o
     //    resultado de catálogo. Então mesmo se o cache ficar velho, ele só
     //    afeta seasons que não estão no catálogo — nunca esconde catalogSeasons.
@@ -239,27 +238,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
           const vizerOk = await checkVizerSeason(tmdbId, season);
           if (vizerOk) return true;
         } catch {}
-        // 4. Sonda Nixplay HD
-        try {
-          const ss = String(season).padStart(3, "0");
-          const streamId = `${tmdbId}${ss}001`;
-          const nixUrl = `https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/${streamId}.mp4`;
-          const controller = new AbortController();
-          const t = setTimeout(() => controller.abort(), 2000);
-          const nixRes = await fetch(nixUrl, {
-            headers: { Range: "bytes=0-100" },
-            signal: controller.signal,
-          });
-          clearTimeout(t);
-          if (nixRes.status === 206 && nixRes.headers.get("content-type") === "video/mp4") {
-            return true;
-          }
-        } catch {}
-        // 5. Sonda Seriesflix HD (vidsrc)
-        try {
-          const vsOk = await checkVidsrcSeason(tmdbId, season);
-          if (vsOk) return true;
-        } catch {}
+        // Só provedores homologados são sondados.
         return false;
       };
 

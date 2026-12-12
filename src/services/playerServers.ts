@@ -8,8 +8,8 @@ import { isServerBlacklisted } from "../data/serverBlacklist";
 // vivos (fileIds, tempo conhecido) exatamente como antes.
 // Ordem/prioridade PT-BR e blacklist preservadas: BYSE primeiro,
 // AnimesDigital (só anime) logo após, Saimo HLS/MP4 conforme a rede,
-// MixDrop/WatchPlayer/VIP/Nixplay/StreamTape (interno), Seriesflix,
-// VidMoly e Streamberry (só não-anime); Nixplay some se indisponível,
+// MixDrop/WatchPlayer/VIP/StreamTape (interno),
+// VidMoly e Streamberry (só não-anime);
 // blocks do admin e lista negra permanente filtram no fim.
 
 export interface PlayerServerItem {
@@ -40,14 +40,11 @@ export interface BuildPlayerServersOptions {
   effectiveMovieId: number | null;
   mixdropFileId: string | null;
   streamtapeFileId: string | null;
-  nixplayAvailable: boolean;
-  nixplaySeriesId: string | null;
   blockedServerKeys: Set<string>;
   mixdropFileIdsRef: { current: Record<string, string | null> };
   streamtapeFileIdsRef: { current: Record<string, string | null> };
   lastKnownTimeRef: { current: number };
   connection?: PlayerServersConnection | null;
-  toNativeBridgeUrl: (mp4Url: string) => string;
   buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
   buildMixdropFallbackUrl: () => string;
 }
@@ -64,14 +61,11 @@ export function buildPlayerServers({
   effectiveMovieId,
   mixdropFileId,
   streamtapeFileId,
-  nixplayAvailable,
-  nixplaySeriesId,
   blockedServerKeys,
   mixdropFileIdsRef,
   streamtapeFileIdsRef,
   lastKnownTimeRef,
   connection,
-  toNativeBridgeUrl,
   buildBalancedMixdropUrl,
   buildMixdropFallbackUrl,
 }: BuildPlayerServersOptions): PlayerServerItem[] {
@@ -105,8 +99,16 @@ export function buildPlayerServers({
         key: "srv_watchplay",
         label: "WatchPlayer",
         badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-        buildUrl: (id: string, s?: number, e?: number) =>
-          `/api/watchplay-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}`,
+        // Abertura pela rota sanitizada same-origin — exatamente o que o
+        // probe de saúde sonda (v2 + /api/watchplayer-stream): filtro PT-BR,
+        // fail-fast e skin Netflix. Antes a série abria o iframe externo cru
+        // (sem filtro/skin) via redirect. Só o HTML passa pela VPS; assets e
+        // vídeo vão direto da CDN ao cliente (zero-banda de vídeo).
+        buildUrl: (id: string, s?: number, e?: number) => {
+          const ep = e || 1;
+          const season = ep > 50 ? 1 : (s || 1);
+          return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
+        },
         isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
         name: "WatchPlayer"
       },
@@ -115,33 +117,15 @@ export function buildPlayerServers({
         label: "VIP Player",
         badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
         buildUrl: (id: string, s?: number, e?: number) => {
-          // Passa o series_id do Nixplay pro backend: quando o Ajax com tmdb_id só
-          // devolve fontes blacklisted, ele retenta com esse series_id (ou resolve
-          // pelo nome via resolveNixplaySeriesId). Evita VIP_UNAVAILABLE indevido.
-          const nixId = nixplaySeriesId ? encodeURIComponent(String(nixplaySeriesId)) : "";
+          // VIP resolve por tmdb_id e, quando o Ajax só devolve fontes
+          // blacklisted, o backend retenta resolvendo pelo nome (catálogo
+          // em disco).
           const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
           const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-          return `/api/vip-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}${nixId ? `&nixId=${nixId}` : ""}${nameParam}`;
+          return `/api/vip-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}${nameParam}`;
         },
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
         name: "VIP Player"
-      },
-      {
-        key: "srv_nixplay",
-        label: "Nixplay",
-        badge: "Nixplay Premium • Áudio Dublado PT-BR • Skin Netflix",
-        buildUrl: (id: string, s?: number, e?: number) => {
-          let tmdb = tmdbId || id;
-          if (String(tmdb).startsWith('tt')) {
-            tmdb = !String(id).startsWith('tt') ? id : tmdb;
-          }
-          // NOVO: usa endpoint /api/nixplay-episode-id que resolve o ID correto
-          // fazendo o flatten das temporadas do Nixplay (que podem diferir do TMDB)
-          const nixId = nixplaySeriesId || tmdb;
-          return toNativeBridgeUrl(`https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/${nixId}${String(s || 1).padStart(3, '0')}${String(e || 1).padStart(3, '0')}.mp4`);
-        },
-        isMatch: (u: string) => u.includes("nixplay.lat"),
-        name: "Nixplay"
       },
       {
         key: "srv_streamtape",
@@ -193,7 +177,10 @@ export function buildPlayerServers({
         key: "srv_watchplay",
         label: "WatchPlayer",
         badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-        buildUrl: (id: string) => `https://v1.watchplay.shop/movie/${imdbId || effectiveMovieId || id}?cb=${Date.now()}`,
+        // v2 sanitizado same-origin, consistente com o probe (antes: v1
+        // direto, divergente do que era sondado).
+        buildUrl: (id: string) =>
+          `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/movie/${imdbId || effectiveMovieId || id}`)}`,
         isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
         name: "WatchPlayer"
       },
@@ -205,20 +192,6 @@ export function buildPlayerServers({
           `/api/myembed-stream?id=${imdbId || effectiveMovieId || id}&type=movie&cb=${Date.now()}`,
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
         name: "VIP Player"
-      },
-      {
-        key: "srv_nixplay",
-        label: "Nixplay",
-        badge: "Nixplay Premium • Áudio Dublado PT-BR • Skin Netflix",
-        buildUrl: (id: string) => {
-          let tmdb = effectiveMovieId || tmdbId || id;
-          if (String(tmdb).startsWith('tt')) {
-            tmdb = !String(id).startsWith('tt') ? id : tmdb;
-          }
-          return toNativeBridgeUrl(`https://nixplay.lat/movie/testelogado-vods/GwXanZ3Dj/${tmdb}.mp4`);
-        },
-        isMatch: (u: string) => u.includes("nixplay.lat"),
-        name: "Nixplay"
       },
       {
         key: "srv_streamtape",
@@ -239,24 +212,6 @@ export function buildPlayerServers({
       }
     ];
   }
-
-  // Adiciona Seriesflix HD (vidsrc.sh decrypt + proxy) — usa hls.js + Netflix skin 100%
-  if (isSeries && tmdbId) {
-    list.push({
-      key: "srv_vidsrc",
-      label: "Seriesflix HD (Dublado)",
-      badge: "Seriesflix HD • Stream decifrado • Skin Netflix 100%",
-      buildUrl: (id: string, s?: number, e?: number) => {
-        const epS = s ?? season ?? 1;
-        const epE = e ?? episode ?? 1;
-        const tParam = (epS === season && epE === episode && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-        return `/api/vidsrc-player?tmdb=${tmdbId}&season=${epS}&episode=${epE}${tParam}`;
-      },
-      isMatch: (u: string) => u.includes("/api/vidsrc-player") || u.includes("/api/vidsrc-stream") || u.includes("/api/vidsrc-proxy"),
-      name: "Seriesflix HD (Dublado)"
-    });
-  }
-
 
   // ── Saimo TV VOD: duas variantes de servidor ──
   // (a) HLS é o padrão do backend: os manifestos FirePlayer do Saimo têm
@@ -426,10 +381,6 @@ export function buildPlayerServers({
         isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=lulu'),
       }
     );
-  }
-
-  if (!nixplayAvailable) {
-    list = list.filter(s => s.key !== "srv_nixplay");
   }
 
   // Aplica blocks dinâmicos vindos do painel admin (Firestore/painel via /api/server-blocks)

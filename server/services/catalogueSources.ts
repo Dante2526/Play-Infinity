@@ -6,7 +6,10 @@
 // encontreiLookup re-exporta as funções públicas para preservar imports
 // existentes.
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
-import { extractStreamberryCatalogIds, fetchStreamberryPlayers } from "./streamberryResolver";
+import { extractStreamberryCatalogIds, fetchStreamberryPlayers, isLuluEmbedUrl, isVidaraEmbedUrl, peekStreamberryPlayers, peekStreamberryStream, type StreamberryPlayerEntry } from "./streamberryResolver";
+import { peekFilmeFlixResolution } from "./filmeflixResolver";
+import { peekVipMovieCheck, peekVipSeasonCheck, peekWatchPlayerMovieCheck } from "./playbackChecks";
+import { getAnidigitalStore } from "./anidigitalSqliteStore";
 import {
   loadCatalogs,
   getEncontreiMovieIndex,
@@ -88,6 +91,89 @@ export const getMixdropSources = (id: number, season?: number, episode?: number,
 
 /** Cache persistente em memória para fileIds descobertos via playerData em runtime (sobrevive ao reload de 30m dos catálogos .db/.json) */
 const _liveDiscoveredServers = new Map<string, { servers: Record<string, string>; server_audio: Record<string, string> }>();
+
+/**
+ * Presença registrada sem rede nova: evidência de conteúdo que o backend já
+ * obteve em outro caminho (discovery Streamberry já consultada no
+ * getByseSources, lookup/health-probe já executado na rota de playback) e
+ * que antes era descartada — Vidara/Lulu da discovery, VidMoly/Watch/VIP
+ * confirmados por probe. getPlaybackCataloguePresence só LÊ este cache
+ * (candidates nunca dispara fetch por causa dele); quem já pagou a consulta
+ * registra aqui pra próxima abertura/seletor enxergarem o servidor.
+ *
+ * Peeks somente-leitura (integração): filmeflixResolver, streamberryResolver
+ * e playbackChecks expõem peek* que só leem os caches já pagos (resolução
+ * compartilhada entre workers / catálogo / checks VIP-Watch) — nunca fetch.
+ * getPlaybackCataloguePresence(id, s, e, name) usa os peeks quando o título
+ * é informado (chaves FilmeFlix/Streamberry incluem o nome), então
+ * VidMoly/Vidara/Lulu/Watch/VIP já listam na 1ª abertura se algum caminho
+ * anterior resolveu/verificou o título. Negativo/expirado = sem hint
+ * (ausência de hint nunca é prova de ausência de conteúdo).
+ */
+const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
+interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number }
+const _recordedPresence = new Map<string, Map<string, RecordedPresence>>();
+const presenceLiveKey = (id: number, season?: number, episode?: number) =>
+  season !== undefined && episode !== undefined ? `tv:${id}:${season}:${episode}` : `movie:${id}`;
+
+/** Registra evidência já obtida (sem fetch). audioPriority: 0 dublado PT-BR, 1 desconhecido, 2 legendado/original. */
+export function recordPlaybackPresence(
+  id: number, season: number | undefined, episode: number | undefined, serverKey: string,
+  opts: { audioPriority: number; warm?: boolean; ttlMs?: number; warmTtlMs?: number; verifiedAt?: number },
+) {
+  if (!Number.isInteger(id) || id < 1 || !PRESENCE_SERVER_KEYS.has(serverKey) || isServerBlacklisted(serverKey)) return;
+  const now = Date.now();
+  const verifiedAt = opts.verifiedAt && Number.isFinite(opts.verifiedAt) ? Math.min(opts.verifiedAt, now) : now;
+  const expires = verifiedAt + (opts.ttlMs ?? 30 * 60 * 1000);
+  if (expires <= now) return;
+  const warmUntil = opts.warm ? verifiedAt + (opts.warmTtlMs ?? 5 * 60 * 1000) : 0;
+  const audioPriority = Math.min(2, Math.max(0, Math.round(opts.audioPriority)));
+  const liveKey = presenceLiveKey(id, season, episode);
+  let entry = _recordedPresence.get(liveKey);
+  if (!entry) {
+    if (_recordedPresence.size >= 2000) _recordedPresence.delete(_recordedPresence.keys().next().value!);
+    entry = new Map();
+    _recordedPresence.set(liveKey, entry);
+  }
+  const previous = entry.get(serverKey);
+  entry.set(serverKey, {
+    audioPriority: previous && previous.expires > now ? Math.min(previous.audioPriority, audioPriority) : audioPriority,
+    warmUntil: Math.max(previous?.warmUntil || 0, warmUntil),
+    expires: Math.max(previous?.expires || 0, expires),
+  });
+}
+
+/** Indisponibilidade definitiva confirmada apaga a evidência registrada (transitório NÃO chama isto). */
+export function clearPlaybackPresence(id: number, season: number | undefined, episode: number | undefined, serverKey: string) {
+  const liveKey = presenceLiveKey(id, season, episode);
+  const entry = _recordedPresence.get(liveKey);
+  if (!entry) return;
+  entry.delete(serverKey);
+  if (!entry.size) _recordedPresence.delete(liveKey);
+}
+
+/** Vidara/Lulu presentes nos players da discovery Streamberry já consultada (antes descartados). Pura/testável. */
+export function streamberryPresenceHints(players: StreamberryPlayerEntry[]): Record<string, { audioPriority: number }> {
+  const hints: Record<string, { audioPriority: number }> = {};
+  for (const player of players || []) {
+    const key = isVidaraEmbedUrl(player.embedUrl) ? 'srv_vidara' : isLuluEmbedUrl(player.embedUrl) ? 'srv_lulu' : null;
+    if (!key || isServerBlacklisted(player.embedUrl)) continue;
+    // PT-BR primeiro: dublado 0, desconhecido 1 (nunca rotulado dublado), legendado 2.
+    const audioPriority = player.audio === 'dub' ? 0 : player.audio === 'leg' ? 2 : 1;
+    if (!hints[key] || audioPriority < hints[key].audioPriority) hints[key] = { audioPriority };
+  }
+  return hints;
+}
+
+/** Hint do payload AnimesDigital (SQLite): dub/leg por episódio, só com streamUrl https não-blacklisted. Pura/testável. */
+export function anidigitalPresenceHint(payload: any): { audioPriority: number; warm: boolean } | null {
+  const valid = (choice: any) => Boolean(choice?.streamUrl && /^https:\/\//i.test(String(choice.streamUrl)) && !isServerBlacklisted(String(choice.streamUrl)));
+  const hasDub = valid(payload?.dub);
+  const hasLeg = valid(payload?.leg);
+  if (!hasDub && !hasLeg) return null;
+  // warm: a resolução sai do SQLite local (streamUrl já no payload), sem scrape.
+  return { audioPriority: hasDub ? 0 : 2, warm: true };
+}
 
 /** BYSE discovery keeps audio and exact episode identity independent of MixDrop. */
 export async function getByseSources(id: number, season?: number, episode?: number, name?: string, refresh = false) {
@@ -177,6 +263,12 @@ export async function getByseSources(id: number, season?: number, episode?: numb
         name,
         force: refresh,
       });
+      // Vidara/Lulu da mesma discovery (sem rede nova): registra presença
+      // pros hints/seletor em vez de descartar. TTL alinhado ao cache de
+      // players do Streamberry (6h); warm=false — presença ≠ stream resolvido.
+      for (const [serverKey, hint] of Object.entries(streamberryPresenceHints(sbCat.players))) {
+        recordPlaybackPresence(id, season, episode, serverKey, { audioPriority: hint.audioPriority, ttlMs: 6 * 60 * 60 * 1000 });
+      }
       const sbIds = extractStreamberryCatalogIds(sbCat.players);
       if (sbIds) {
         const liveServers: Record<string, string> = {};
@@ -204,12 +296,16 @@ export async function getByseSources(id: number, season?: number, episode?: numb
 }
 
 // Snapshot hints only: absent entries are NOT proof that a provider lacks content.
-export function getPlaybackCataloguePresence(id: number, season?: number, episode?: number) {
+export function getPlaybackCataloguePresence(id: number, season?: number, episode?: number, name?: string) {
   loadCatalogs();
   const tv=season!==undefined&&episode!==undefined,key=`${id}:${season}:${episode}`;
   const liveEntry=_liveDiscoveredServers.get(tv?`tv:${key}`:`movie:${id}`);
   const entries=[tv?getEncontreiEpisodeIndex().get(key):getEncontreiMovieIndex().get(id),tv?getVizerEpisodeIndex().get(key):getVizerMovieIndex().get(id),liveEntry].filter(Boolean);
-  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)),listed:validEntries.length>0,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
+  // warm honesto por servidor: fileId de catálogo (mix/streamtape) ainda
+  // exige resolução no resolver → warm=false; Byse é calculado na rota via
+  // hasWarmByseStream(fileIds); store local (Saimo/AnimesDigital) e mídia já
+  // verificada por probe são warm de verdade.
+  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)),listed:validEntries.length>0,warm:false,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
   const saimoStore = getSaimoStore();
   const saimoItem = saimoStore ? (tv ? saimoStore.findEpisode(id, season, episode) : saimoStore.findMovie(id)) : null;
   if (saimoItem) {
@@ -222,22 +318,112 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
       // Saimo em duas variantes de servidor: HLS (ABR + multi-áudio, default
       // do /api/saimo-stream) e MP4 (início rápido). Cada variante só fica
       // "listed" quando o título tem fonte válida (não desativada nem blacklisted).
+      // Só-legendado é prioridade 2 (nunca 1/desconhecido): PT-BR primeiro.
       const allSaimoUrls = [...dubUrls, ...legUrls];
       const isHlsUrl = (u: string) => /(\.m3u8|\.txt)(\?|$)/i.test(u) || u.includes('embedplayer2.xyz');
       const hasHls = allSaimoUrls.some(isHlsUrl);
       const hasMp4 = allSaimoUrls.some((u: string) => !isHlsUrl(u));
       result.srv_saimo = {
-        audioPriority: hasDub ? 0 : 1,
+        audioPriority: hasDub ? 0 : 2,
         listed: true,
+        warm: true,
         fileIds: []
       };
       if (hasHls) {
-        result.srv_saimo_hls = { audioPriority: hasDub ? 0 : 1, listed: true, fileIds: [] };
+        result.srv_saimo_hls = { audioPriority: hasDub ? 0 : 2, listed: true, warm: true, fileIds: [] };
       }
       if (hasMp4) {
-        result.srv_saimo_mp4 = { audioPriority: hasDub ? 0 : 1, listed: true, fileIds: [] };
+        result.srv_saimo_mp4 = { audioPriority: hasDub ? 0 : 2, listed: true, warm: true, fileIds: [] };
       }
     }
+  }
+  // AnimesDigital via SQLite local (dub/leg por episódio), mesma identidade
+  // do resolver: episódio exato e, na S1 com numeração contínua do TMDB, o
+  // mapeamento por tamanhos reais de temporada do catálogo. Só leitura de
+  // store local — sem fetch no caminho de candidates.
+  try {
+    const anidigitalStore = getAnidigitalStore();
+    if (anidigitalStore) {
+      let payload: any;
+      if (tv) {
+        payload = anidigitalStore.episodeIndex.get(key);
+        if (!payload && season === 1 && episode! > 1) {
+          const seasons = [...(anidigitalStore.seriesSeasonsIndex.get(id) || [])]
+            .filter((n: number) => Number.isInteger(n) && n >= 1)
+            .sort((a: number, b: number) => a - b);
+          if (seasons.length > 1) {
+            let offset = 0;
+            for (const seasonNum of seasons) {
+              const epsInSeason = anidigitalStore.episodeIndex.seasonEpisodes(id, seasonNum);
+              if (epsInSeason.length > 0 && episode! <= offset + epsInSeason.length) {
+                payload = anidigitalStore.episodeIndex.get(`${id}:${seasonNum}:${epsInSeason[episode! - offset - 1] ?? (episode! - offset)}`);
+                break;
+              }
+              offset += epsInSeason.length;
+            }
+          }
+        }
+      } else {
+        payload = anidigitalStore.movieIndex.get(id);
+      }
+      const hint = anidigitalPresenceHint(payload);
+      if (hint) result.srv_anidigital = { audioPriority: hint.audioPriority, listed: true, warm: hint.warm, fileIds: [] };
+    }
+  } catch { /* store indisponível não derruba os demais hints */ }
+  // Peeks somente-leitura dos caches dos resolvers/checks (sem rede nova):
+  // só evidência positiva fresca lista; stream já resolvido = warm, player/
+  // check de presença = listed sem warm. Áudio: dub 0, desconhecido 1, leg 2.
+  try {
+    const mergePeek = (serverKey: string, audioPriority: number, warm: boolean) => {
+      if (isServerBlacklisted(serverKey)) return;
+      const existing = result[serverKey];
+      if (existing?.listed) {
+        existing.audioPriority = Math.min(existing.audioPriority, audioPriority);
+        existing.warm = Boolean(existing.warm || warm);
+      } else {
+        result[serverKey] = { audioPriority, listed: true, warm, fileIds: existing?.fileIds || [] };
+      }
+    };
+    const type = tv ? "tv" as const : "movie" as const;
+    const cleanName = String(name || "").trim();
+    if (cleanName) {
+      const ff = peekFilmeFlixResolution({ id, type, season, episode, name: cleanName });
+      if (ff) mergePeek("srv_vidmoly", ff.audio === "dub" ? 0 : ff.audioUnknown ? 1 : 2, true);
+      const sbPlayers = peekStreamberryPlayers({ id, type, season, episode, name: cleanName });
+      if (sbPlayers) {
+        for (const [serverKey, hint] of Object.entries(streamberryPresenceHints(sbPlayers.players))) {
+          mergePeek(serverKey, hint.audioPriority, false);
+        }
+      }
+      for (const [provider, serverKey] of [["vidara", "srv_vidara"], ["lulu", "srv_lulu"]] as const) {
+        const sbStream = peekStreamberryStream({ id, type, season, episode, name: cleanName, provider });
+        if (sbStream) mergePeek(serverKey, sbStream.audio === "dub" ? 0 : sbStream.audioUnknown ? 1 : 2, true);
+      }
+    }
+    // VIP/Watch são dublados PT-BR; check de temporada VIP sonda o episódio 1
+    // (mesma semântica do checkVipSeason usado no catálogo).
+    const vipOk = tv ? peekVipSeasonCheck(id, season!) : peekVipMovieCheck(id);
+    if (vipOk === true) mergePeek("srv_vip", 0, false);
+    if (!tv && peekWatchPlayerMovieCheck(id) === true) mergePeek("srv_watchplay", 0, false);
+  } catch { /* peek é oportunista: nunca derruba os demais hints */ }
+  // Presença registrada (discovery/probes já pagos): completa quem o
+  // catálogo não lista (Vidara/Lulu/VidMoly/Watch/VIP...) sem sobrescrever
+  // fileIds de catálogo; áudio melhor (PT-BR) e warm de mídia verificada
+  // só melhoram o hint existente.
+  const recorded = _recordedPresence.get(presenceLiveKey(id, season, episode));
+  if (recorded) {
+    const now = Date.now();
+    for (const [serverKey, presence] of recorded) {
+      if (presence.expires <= now) { recorded.delete(serverKey); continue; }
+      const existing = result[serverKey];
+      if (existing?.listed) {
+        existing.audioPriority = Math.min(existing.audioPriority, presence.audioPriority);
+        existing.warm = Boolean(existing.warm || presence.warmUntil > now);
+      } else {
+        result[serverKey] = { audioPriority: presence.audioPriority, listed: true, warm: presence.warmUntil > now, fileIds: existing?.fileIds || [] };
+      }
+    }
+    if (!recorded.size) _recordedPresence.delete(presenceLiveKey(id, season, episode));
   }
   return result;
 }

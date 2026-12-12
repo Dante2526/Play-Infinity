@@ -10,7 +10,6 @@ export type StartupInput = {
   keys: string[];
   preferred?: string;
   userPreferred?: boolean;
-  nixId?: string;
   refresh?: boolean;
 };
 
@@ -34,7 +33,7 @@ function computeStartupOrder(
   // histórico, sem reserva). Com listado, os não-listados presentes em
   // keys entram depois como reserva, na ordem original de keys: são os
   // servidores sem hint de catálogo (VidMoly/Vidara/Lulu/AnimesDigital/
-  // WatchPlay/VIP/Nixplay), que passam a ser sondados já na abertura em
+  // WatchPlay/VIP), que passam a ser sondados já na abertura em
   // vez de só aparecerem após o ciclo de falha/watchdog. Reserva nunca
   // passa na frente de listado na ordem inicial.
   const primary = listed.length ? listed : keys;
@@ -100,15 +99,67 @@ export function orderStartupCandidates(
 ) {
   const healthRank = (k: string) =>
     health[k]?.state === 'available' ? 0 : health[k]?.state === 'unavailable' ? 2 : 1;
+  // Sem hint de catálogo, o áudio que o probe confirmou conta: dublado
+  // verificado (0) não perde pra legendado listado, e vice-versa.
+  const audioPriorityOf = (k: string) =>
+    hints[k]?.audioPriority ?? (health[k]?.audio === 'dub' ? 0 : health[k]?.audio === 'leg' ? 2 : 1);
   return [...candidates].sort((a, b) => {
     const unavailableA = health[a]?.state === 'unavailable' ? 1 : 0;
     const unavailableB = health[b]?.state === 'unavailable' ? 1 : 0;
     if (unavailableA !== unavailableB) return unavailableA - unavailableB;
-    const audioA = hints[a]?.audioPriority ?? 1;
-    const audioB = hints[b]?.audioPriority ?? 1;
+    const audioA = audioPriorityOf(a);
+    const audioB = audioPriorityOf(b);
     if (audioA !== audioB) return audioA - audioB;
     return healthRank(a) - healthRank(b);
   });
+}
+
+const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'];
+// Recentes/sem catálogo clássico: quem os hints novos listam e que antes só
+// entravam como reserva — precisam de slot de probe garantido na abertura.
+const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu', 'srv_watchplay', 'srv_vip']);
+
+/**
+ * Quem é sondado na abertura (máx. 4 em paralelo, mesmo deadline):
+ * 2 primários + até 2 extras. Escolha (a mais segura das duas do plano):
+ * slot garantido na abertura, SEM probe background pós-seleção — health
+ * tardio mutando estado depois da escolha já rotulou servidor em reprodução
+ * como indisponível (guard `settled`), e background não atrasa menos que
+ * isto: os 4 probes já rodam em paralelo dentro do mesmo prazo.
+ *
+ * A família Saimo conta como UM slot: HLS+MP4 são o mesmo catálogo/fonte,
+ * sondar os dois como primárias desperdiçava metade do orçamento e deixava
+ * os recentes de fora (agora que têm hint e viram primários, perderiam o
+ * slot de reserva). Sonda a variante que a ordem colocou primeiro
+ * (preferência do usuário respeitada); a outra continua nos candidates pro
+ * fallback. Extras: recentes primários além dos 2 primeiros primeiro,
+ * depois a reserva na ordem original.
+ */
+export function startupProbeKeys(
+  primary: string[],
+  reserve: string[],
+  hints: Record<string, CatalogueHint> = {},
+) {
+  const isProbeable = (k: string) =>
+    PROBEABLE_SERVERS.includes(k) && (k !== 'srv_byse' || hints[k]?.warm);
+  const family = (k: string) => (k.startsWith('srv_saimo') ? 'srv_saimo' : k);
+  const seen = new Set<string>();
+  const take = (keys: string[], limit: number) => {
+    const picked: string[] = [];
+    for (const key of keys) {
+      if (picked.length >= limit) break;
+      if (!isProbeable(key) || seen.has(family(key))) continue;
+      seen.add(family(key));
+      picked.push(key);
+    }
+    return picked;
+  };
+  const primaryProbe = take(primary, 2);
+  const extras = take(
+    [...primary.filter(k => RECENT_SERVERS.has(k)), ...reserve],
+    2,
+  );
+  return [...primaryProbe, ...extras].slice(0, 4);
 }
 
 const apiOrigin = getApiBaseUrl;
@@ -126,7 +177,6 @@ export async function preparePlaybackStartup(
     s: String(input.season),
     e: String(input.episode),
     name: input.name || '',
-    nixId: input.nixId || '',
     refresh: input.refresh ? '1' : '0',
     ...(input.userPreferred && input.preferred ? { preferred: input.preferred } : {})
   });
@@ -161,20 +211,13 @@ export async function preparePlaybackStartup(
   }
 
   // Cold BYSE resolves directly inside its iframe (12s budget) without spawning a duplicate PoW in health probe.
-  // Sonda até 4 chaves em paralelo no mesmo deadline: os 2 primeiros
-  // primários sondáveis (como antes) + até 2 reservas sondáveis. Sem
-  // reserva, o conjunto sondado é idêntico ao comportamento anterior.
-  // A seleção continua sendo orderStartupCandidates sobre todos os
-  // candidatos: listado dublado "unknown" vence reserva "available"
-  // (PT-BR primeiro); listado "unavailable" confirmado perde pra reserva
-  // "available", que é selecionada já na abertura.
-  const isProbeable = (k: string) =>
-    ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'].includes(k) &&
-    (k !== 'srv_byse' || hints[k]?.warm);
-  const probeKeys = [
-    ...primary.filter(isProbeable).slice(0, 2),
-    ...reserve.filter(isProbeable).slice(0, 2),
-  ].slice(0, 4);
+  // Sonda até 4 chaves em paralelo no mesmo deadline (startupProbeKeys:
+  // família Saimo = 1 slot, recentes com slot garantido). A seleção
+  // continua sendo orderStartupCandidates sobre todos os candidatos:
+  // listado dublado "unknown" vence reserva "available" (PT-BR primeiro);
+  // listado "unavailable" confirmado perde pra reserva "available", que é
+  // selecionada já na abertura.
+  const probeKeys = startupProbeKeys(primary, reserve, hints);
 
   const health: ServerHealthMap = {};
   const urls: Record<string, string> = {};

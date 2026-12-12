@@ -6,6 +6,8 @@ import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { createSharedFileCache } from "../services/sharedFileCache";
+import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 
 export const saimoRouter = Router();
 
@@ -80,8 +82,41 @@ function isHlsSourceUrl(u: string): boolean {
 // vai pro fim da fila da sua família, sem ser banida de vez.
 const SAIMO_PIN_TTL_MS = 2 * 60 * 60 * 1000;
 const SAIMO_NEGATIVE_TTL_MS = 30000;
-const saimoMp4Pins = new Map<string, { url: string; expiresAt: number }>();
-const saimoFailedUrls = new Map<string, number>();
+/** Cap de candidatos sondados por abertura (ordenados, pin garantido). */
+export const SAIMO_MAX_CANDIDATES = 8;
+/** Deadline TOTAL da seleção de fonte (headers/manifesto), não do corpo MP4. */
+export const SAIMO_SELECTION_DEADLINE_MS = 12000;
+// Pin + negativo compartilhados entre workers PM2 (arquivo atômico): o
+// Range seguinte pode cair no outro worker e precisa do MESMO pin, senão
+// emenda encodes diferentes.
+const saimoPinShared = createSharedFileCache<{ url: string; expiresAt: number }>({
+  name: "saimo-mp4-pins.json",
+  maxEntries: 1000,
+  validate: (value): value is { url: string; expiresAt: number } => {
+    const v = value as { url: string; expiresAt: number } | null;
+    return !!v && typeof v === "object" && typeof v.url === "string" &&
+      typeof v.expiresAt === "number";
+  },
+});
+const saimoMp4Pins = {
+  get: (key: string) => saimoPinShared.get(key),
+  set: (key: string, value: { url: string; expiresAt: number }) =>
+    saimoPinShared.set(key, value, value.expiresAt),
+  delete: (key: string) => saimoPinShared.delete(key),
+};
+const saimoFailedShared = createSharedFileCache<number>({
+  name: "saimo-failed-urls.json",
+  maxEntries: 1000,
+  validate: (value): value is number => typeof value === "number",
+});
+const saimoFailedUrls = {
+  get: (url: string) => saimoFailedShared.get(url),
+  set: (url: string, until: number) => saimoFailedShared.set(url, until, until),
+  delete: (url: string) => saimoFailedShared.delete(url),
+};
+// Freio por host upstream (além do negativo por URL): host caído repetido
+// é pulado por 60s quando há alternativa; pin mid-range nunca é pulado.
+const saimoHostBreaker = createProviderCircuitBreaker({ failureThreshold: 3, cooldownMs: 60000 });
 
 export function saimoMp4PinKey(parts: {
   type: string; id: number; season?: number; episode?: number;
@@ -111,7 +146,7 @@ export function orderSaimoCandidates(
   options: {
     prefer: "hls" | "mp4";
     pinnedUrl?: string | null;
-    failedUntil?: ReadonlyMap<string, number>;
+    failedUntil?: { get(url: string): number | undefined };
     nowMs?: number;
   },
 ): string[] {
@@ -935,21 +970,31 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   // encode corrompe o MP4 (offsets/moov diferentes).
   const midRangePinned = prefer === "mp4" && pinnedUrl !== null &&
     rangeStart !== null && rangeStart > 0;
-  const finalCandidates = midRangePinned
+  const orderedCandidates = midRangePinned
     ? [pinnedUrl as string]
     : orderSaimoCandidates(allowedCandidates, { prefer, pinnedUrl, failedUntil: saimoFailedUrls });
+  const finalCandidates = orderedCandidates.slice(0, SAIMO_MAX_CANDIDATES);
+  if (pinnedUrl && !finalCandidates.includes(pinnedUrl)) {
+    finalCandidates[finalCandidates.length - 1] = pinnedUrl;
+  }
   const markSourceFailed = (url: string) => {
-    if (saimoFailedUrls.size >= 1000) saimoFailedUrls.delete(saimoFailedUrls.keys().next().value!);
     saimoFailedUrls.set(url, Date.now() + SAIMO_NEGATIVE_TTL_MS);
+    try { saimoHostBreaker.recordTransientFailure(new URL(url).hostname); } catch {}
     // Fora de mid-range, fonte pinada que falhou perde o pin e a próxima
     // que funcionar vira o novo pin. Em mid-range o pin fica (ver acima).
     if (!midRangePinned && saimoMp4Pins.get(pinKey)?.url === url) saimoMp4Pins.delete(pinKey);
   };
   const markSourceOk = (url: string, isMp4: boolean) => {
     saimoFailedUrls.delete(url);
+    try { saimoHostBreaker.recordSuccess(new URL(url).hostname); } catch {}
     if (isMp4) {
-      if (saimoMp4Pins.size >= 1000) saimoMp4Pins.delete(saimoMp4Pins.keys().next().value!);
-      saimoMp4Pins.set(pinKey, { url, expiresAt: Date.now() + SAIMO_PIN_TTL_MS });
+      // Só grava o pin compartilhado quando muda ou está perto de vencer:
+      // markSourceOk roda a cada Range e não pode virar escrita em disco
+      // por request.
+      const current = saimoMp4Pins.get(pinKey);
+      if (!current || current.url !== url || current.expiresAt < Date.now() + SAIMO_PIN_TTL_MS / 2) {
+        saimoMp4Pins.set(pinKey, { url, expiresAt: Date.now() + SAIMO_PIN_TTL_MS });
+      }
     }
   };
 
@@ -958,20 +1003,33 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     clientAborted.abort();
   });
 
-  // Tenta as fontes em ordem de prioridade
+  // Tenta as fontes em ordem de prioridade, dentro do deadline TOTAL de
+  // seleção: cada candidato recebe min(timeout da família, restante).
+  const selectionDeadlineAt = Date.now() + SAIMO_SELECTION_DEADLINE_MS;
   for (const streamUrl of finalCandidates) {
     if (clientAborted.signal.aborted) break;
+    const selectionRemaining = selectionDeadlineAt - Date.now();
+    if (selectionRemaining <= 0) break;
 
+    let parsedHost = "";
     try {
-      const parsedHost = new URL(streamUrl).hostname;
+      parsedHost = new URL(streamUrl).hostname;
       if (await isPrivateOrLocalHost(parsedHost)) continue;
     } catch {
+      continue;
+    }
+    // Host com breaker aberto é pulado se há alternativa (pin nunca).
+    if (streamUrl !== pinnedUrl && finalCandidates.length > 1 &&
+        saimoHostBreaker.isOpen(parsedHost)) {
       continue;
     }
 
     const isDirectMp4 = /\.mp4(\?|$)/i.test(streamUrl);
     const timeoutCtrl = new AbortController();
-    const timer = setTimeout(() => timeoutCtrl.abort(), isDirectMp4 ? 8000 : 4000);
+    const timer = setTimeout(
+      () => timeoutCtrl.abort(),
+      Math.max(1, Math.min(isDirectMp4 ? 8000 : 4000, selectionRemaining))
+    );
 
     const onAbort = () => timeoutCtrl.abort();
     clientAborted.signal.addEventListener("abort", onAbort, { once: true });
@@ -1011,7 +1069,12 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       const contentLen = Number(upstreamRes.headers.get("content-length") || "0");
       const withinTextLimit = !Number.isFinite(contentLen) || contentLen <= 2 * 1024 * 1024;
       if (withinTextLimit && (isHlsUrl || contentType.includes("mpegurl") || contentType.includes("text/plain"))) {
-        const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+        // Corpo do manifesto com deadline (antes o timer era limpo nos
+        // headers e um corpo pendurado segurava a abertura pra sempre).
+        const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, {
+          timeoutMs: Math.max(1, selectionDeadlineAt - Date.now()),
+          idleTimeoutMs: 4000,
+        });
         if (exceeded) {
           markSourceFailed(streamUrl);
           continue;

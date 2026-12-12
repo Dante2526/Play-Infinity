@@ -77,6 +77,4 @@ if (fs.existsSync(nuvixFile)) {
 
 patchFile(path.join(__dirname, 'server.ts'));
 patchFile(path.join(__dirname, 'server', 'routes', 'videoScrapers.ts'));
-patchFile(path.join(__dirname, 'server', 'routes', 'nixplayRoutes.ts'));
-patchFile(path.join(__dirname, 'server', 'routes', 'vidsrcRoutes.ts'));
 removeNuvix(path.join(__dirname, 'server', 'routes', 'serverBlocks.ts'));

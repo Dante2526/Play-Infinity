@@ -445,7 +445,7 @@ test('actual iframe HTML reports persistent dry-buffer duration and applies rela
   const script = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(match => match[1]).find(text => text.includes('new Artplayer'));
   const b = browser(script);
   b.video.emit('playing'); b.video.emit('waiting'); b.tick(8);
-  const stalls = b.messages.filter(m => m.type === 'NIXPLAY_TELEMETRY_EVENT' && m.event === 'stall');
+  const stalls = b.messages.filter(m => /TELEMETRY/.test(m.type || '') && m.event === 'stall');
   assert.ok(stalls.some(m => m.duration >= 7 && m.bufferAhead === 0));
   assert.equal(b.messages.filter(m => m.type === 'WATCHPLAY_ERROR').length, 0);
   assert.equal(b.loads, 1);

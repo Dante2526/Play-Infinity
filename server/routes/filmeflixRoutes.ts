@@ -11,6 +11,8 @@ import { Router, Request, Response } from "express";
 import {
   resolveFilmeFlixStream,
   buildFilmeFlixWrapperHtml,
+  invalidateFilmeFlixByM3u8,
+  isVidmolyCdnUrl,
 } from "../services/filmeflixResolver";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 
@@ -79,6 +81,25 @@ filmeflixRouter.get("/api/filmeflix-proxy-iframe", async (req: Request, res: Res
       .status(502)
       .send(buildSilentPlayerErrorPage({ reason: "VidMoly: erro ao carregar stream" }));
   }
+});
+
+/**
+ * Beacon do wrapper quando o token VidMoly morre (HLS NETWORK_ERROR
+ * fatal): derruba só as resoluções cacheadas com esse m3u8 exato. Só
+ * aceita URL de CDN VidMoly; o efeito máximo é forçar re-resolução
+ * daquele título (equivalente ao ?refresh=1 já existente).
+ */
+filmeflixRouter.get("/api/filmeflix-invalidate", (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  const url = String(req.query.u || "").trim().slice(0, 2048);
+  if (!url || !isVidmolyCdnUrl(url)) return res.status(400).json({ ok: false });
+  return res.json({ ok: true, removed: invalidateFilmeFlixByM3u8(url) });
+});
+filmeflixRouter.post("/api/filmeflix-invalidate", (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  const url = String(req.query.u || "").trim().slice(0, 2048);
+  if (!url || !isVidmolyCdnUrl(url)) return res.status(400).json({ ok: false });
+  return res.json({ ok: true, removed: invalidateFilmeFlixByM3u8(url) });
 });
 
 export default filmeflixRouter;

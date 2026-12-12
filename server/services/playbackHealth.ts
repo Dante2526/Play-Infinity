@@ -1,9 +1,25 @@
 export type PlaybackHealthState = 'available' | 'unavailable' | 'unknown';
+export type PlaybackHealthAudio = 'dub' | 'leg' | 'unknown';
 export interface PlaybackHealthResult {
   mediaKind?: 'hls' | 'mp4';
+  /** Áudio da fonte quando o probe sabe (dub = dublado PT-BR); ausente = não sabe. */
+  audio?: PlaybackHealthAudio;
   state: PlaybackHealthState;
   checkedAt: number;
   reason: string;
+}
+
+/**
+ * Falha de lookup/resolver → saúde. Só 404/410 é prova de ausência
+ * (unavailable); timeout/rede (status null), 400, 403, 429 e 5xx (502 do
+ * lookup incluso) são transitórios: unknown, nunca unavailable — senão um
+ * soluço do upstream esconde o servidor do seletor como se não tivesse o
+ * conteúdo. Lookup 200 com available=false é tratado na rota (definitivo,
+ * salvo contradição com hint de catálogo).
+ */
+export function lookupFailureHealth(status: number | null | undefined): Omit<PlaybackHealthResult, 'checkedAt'> {
+  if (status === 404 || status === 410) return { state: 'unavailable', reason: 'not_found' };
+  return { state: 'unknown', reason: status ? 'upstream_' + status : 'network' };
 }
 
 /** Bounded per-worker cache and admission control; concurrent viewers share probes. */

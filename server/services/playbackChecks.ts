@@ -12,6 +12,35 @@ const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }
 const VIP_SEASON_TTL = 30 * 60 * 1000;
 const VIP_NEGATIVE_TTL = 5 * 60 * 1000;
 
+/** Peek somente-leitura: true/false só com check fresco em cache; null = sem evidência (nunca faz fetch). */
+function peekCheck(
+  cache: Map<string, { ok: boolean; timestamp: number }>,
+  key: string,
+  positiveTtl: number,
+  negativeTtl: number,
+): boolean | null {
+  const cached = cache.get(key);
+  if (!cached) return null;
+  const ttl = cached.ok ? positiveTtl : negativeTtl;
+  return Date.now() - cached.timestamp < ttl ? cached.ok : null;
+}
+
+/** VIP já verificado (temporada, episódio 1) sem rede nova; null = desconhecido. */
+export function peekVipSeasonCheck(tmdb: string | number, season: string | number): boolean | null {
+  return peekCheck(vipSeasonCache, `${tmdb}:${season}`, VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
+}
+
+/** VIP filme já verificado sem rede nova; null = desconhecido. */
+export function peekVipMovieCheck(tmdb: string | number): boolean | null {
+  return peekCheck(vipMovieCache, String(tmdb), VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
+}
+
+/** WatchPlayer filme já verificado sem rede nova; null = desconhecido. */
+export function peekWatchPlayerMovieCheck(tmdb: string | number): boolean | null {
+  // checkWatchPlayerMovie usa VIP_SEASON_TTL pra positivo e negativo.
+  return peekCheck(watchPlayerMovieCache, String(tmdb), VIP_SEASON_TTL, VIP_SEASON_TTL);
+}
+
 export async function checkVipSeason(
   tmdb: string | number,
   season: string | number

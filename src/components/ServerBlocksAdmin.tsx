@@ -90,20 +90,6 @@ const HOMOLOGATED_SERVERS: ServerOption[] = [
     badgeColor: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
     description: "Arquivo MP4 progressivo direto de alta velocidade",
   },
-  {
-    key: "srv_nixplay",
-    label: "Nixplay",
-    badge: "HLS",
-    badgeColor: "bg-purple-500/15 text-purple-300 border-purple-500/30",
-    description: "Streaming HLS do acervo complementar homologado",
-  },
-  {
-    key: "srv_vidsrc",
-    label: "Seriesflix HD",
-    badge: "HLS",
-    badgeColor: "bg-purple-500/15 text-purple-300 border-purple-500/30",
-    description: "Streaming HLS do provedor Seriesflix/Vidsrc",
-  },
 ];
 
 const SERVER_LABELS: Record<string, string> = {
@@ -114,8 +100,6 @@ const SERVER_LABELS: Record<string, string> = {
   srv_watchplay: "WatchPlayer",
   srv_vip: "VIP Player",
   srv_mixdrop: "MixDrop",
-  srv_nixplay: "Nixplay",
-  srv_vidsrc: "Seriesflix HD",
 };
 
 export function ServerBlocksAdmin() {

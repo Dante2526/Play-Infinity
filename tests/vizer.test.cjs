@@ -12,8 +12,8 @@ async function compile(route = false) {
     stdin: { contents: `export * from './server/services/vizerDomains';${route ? "export {default as router} from './server/routes/encontreiLookup'; export {getVizerCatalogStatus,getStreamtapeSources,getMixdropSources,getByseSources,getPlaybackCataloguePresence} from './server/routes/encontreiLookup';" : ''}`, resolveDir: root, loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     plugins: [{ name: 'no-external-catalogue', setup(build) {
-      build.onResolve({ filter: /^fs$|vidsrcRoutes$/ }, args => ({ path: args.path, namespace: 'fixture' }));
-      build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path === 'fs' ? `export default {existsSync:p=>!!globalThis.__vizerCatalogueFixture && String(p).endsWith('-catalog.json'), statSync:()=>({mtimeMs:1}), readFileSync:p=>JSON.stringify(globalThis.__vizerCatalogueFixture[String(p).includes('vizer-catalog')?'vizer':'encontrei'])};` : 'export const checkVidsrcSeason=async()=>false;' }));
+      build.onResolve({ filter: /^fs$/ }, args => ({ path: args.path, namespace: 'fixture' }));
+      build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: `export default {existsSync:p=>!!globalThis.__vizerCatalogueFixture && String(p).endsWith('-catalog.json'), statSync:()=>({mtimeMs:1}), readFileSync:p=>JSON.stringify(globalThis.__vizerCatalogueFixture[String(p).includes('vizer-catalog')?'vizer':'encontrei'])};` }));
     } }],
   });
   const filename = path.join(root, 'tests/virtual-vizer.cjs');

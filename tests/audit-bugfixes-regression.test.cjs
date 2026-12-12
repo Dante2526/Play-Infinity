@@ -1,6 +1,6 @@
 /**
  * Regressão dos bugs corrigidos na auditoria multi-fase:
- *  1. Anti-SSRF e allowlist em redirecionamentos (httpSecurity, anidigitalRoutes, nixplayRoutes, saimoRoutes)
+ *  1. Anti-SSRF e allowlist em redirecionamentos (httpSecurity, anidigitalRoutes, saimoRoutes)
  *  2. Teto de 2MB em readTextWithCap e resposta oversized no proxy HLS
  *  3. Default audio="dub" em /api/anidigital-lookup e /api/anidigital-proxy-iframe
  *  4. VidSrc: reescrita de URI="..." em #EXT-X-KEY/#EXT-X-MAP e remoção de node-fetch
@@ -254,64 +254,16 @@ describe("AnimesDigital Router — redirect SSRF e áudio padrão dublado", () =
   });
 });
 
-describe("Nixplay Proxy — bloqueio de 302 para IP privado e host não autorizado", () => {
-  test("bloqueia redirect 302 para metadata OCI e domínio externo sem 2o fetch", async () => {
-    const { default: nixplayRouter } = await bundleCjs(
-      `export { default } from './server/routes/nixplayRoutes';`,
-      "virtual-nixplay-redirect.cjs",
-      {
-        "../utils/helpers": {
-          isPrivateOrLocalHost: async (h) => h === "169.254.169.254" || h === "127.0.0.1",
-        },
-      }
-    );
-
-    const app = express();
-    app.use(nixplayRouter);
-    let server;
-    const nativeFetch = global.fetch;
-    const seen = [];
-    try {
-      await new Promise((r) => {
-        server = app.listen(0, "127.0.0.1", r);
-      });
-      const base = `http://127.0.0.1:${server.address().port}`;
-      const startUrl = "https://pub-abc123.r2.dev/video.mp4";
-
-      global.fetch = async (url) => {
-        seen.push(String(url));
-        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
-      };
-      const rMeta = await nativeFetch(`${base}/api/nixplay-proxy?url=${encodeURIComponent(startUrl)}`);
-      assert.equal(rMeta.status, 403);
-      assert.deepEqual(seen, [startUrl]);
-
-      seen.length = 0;
-      global.fetch = async (url) => {
-        seen.push(String(url));
-        return new Response(null, { status: 302, headers: { location: "https://evil.example/payload.mp4" } });
-      };
-      const rExt = await nativeFetch(`${base}/api/nixplay-proxy?url=${encodeURIComponent(startUrl)}`);
-      assert.equal(rExt.status, 403);
-      assert.deepEqual(seen, [startUrl]);
-    } finally {
-      global.fetch = nativeFetch;
-      if (server) {
-        server.closeAllConnections?.();
-        await new Promise((r) => server.close(r));
-      }
-    }
+describe("Provedores aposentados/blacklist — rotas desmontadas", () => {
+  test("vidsrcRoutes não existe e server.ts não o monta", () => {
+    assert.ok(!fs.existsSync(path.join(ROOT, "server/routes/vidsrcRoutes.ts")));
+    const server = fs.readFileSync(path.join(ROOT, "server.ts"), "utf-8");
+    assert.ok(!server.includes("vidsrc"));
+    assert.ok(server.includes("nativePlayerRoutes"));
   });
 });
 
-describe("Regressões de Contratos Estáticos (VidSrc, VideoScrapers, Server, LivePlayerModal)", () => {
-  test("vidsrcRoutes reescreve URI= em tags #EXT-X-* e não usa node-fetch", () => {
-    const src = fs.readFileSync(path.join(ROOT, "server/routes/vidsrcRoutes.ts"), "utf-8");
-    assert.ok(!src.includes('require("node-fetch")'), "node-fetch deve ser substituído por fetch nativo");
-    assert.match(src, /URI="\(\[\^"\]\+\)"/i, "rewriteM3u8 deve reescrever URI=\"...\" em tags");
-    assert.match(src, /\/api\/vidsrc-proxy\?url=/);
-  });
-
+describe("Regressões de Contratos Estáticos (VideoScrapers, Server, LivePlayerModal)", () => {
   test("myembedRoutes aplica &sig= no MyEmbed, readTextWithCap em HLS e não sombreia SEEK_RELATIVE", () => {
     const src = fs.readFileSync(path.join(ROOT, "server/routes/myembedRoutes.ts"), "utf-8")
       + fs.readFileSync(path.join(ROOT, "server/routes/watchplayerRoutes.ts"), "utf-8");
@@ -329,7 +281,6 @@ describe("Regressões de Contratos Estáticos (VidSrc, VideoScrapers, Server, Li
   test("server.ts aplica rate-limit nos proxies de segmento e isServerBlacklisted no PlayerFlix", () => {
     const src = fs.readFileSync(path.join(ROOT, "server.ts"), "utf-8");
     assert.ok(src.includes("/saimo-hls-segment"));
-    assert.ok(src.includes("/nixplay-proxy"));
     assert.ok(src.includes("/anidigital-stream"));
     assert.ok(src.includes("!isServerBlacklisted(embedUrl)"));
   });

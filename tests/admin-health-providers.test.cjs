@@ -53,6 +53,7 @@ function pageResponse(url, totalBytes = 120 * 1024) {
 }
 
 const fetchLog = [];
+let lookupAvailable = true;
 async function mockFetch(url, options = {}) {
   const href = String(url);
   fetchLog.push(href);
@@ -89,9 +90,15 @@ async function mockFetch(url, options = {}) {
   if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop|filmeflix\.boats|streamberry\.com\.br)/.test(href)) {
     return pageResponse(href);
   }
-  // Mock dos endpoints de playback lookup (localhost)
+  // Mock dos endpoints de playback lookup (localhost): available + mídia,
+  // como os lookups reais respondem pro título de teste.
   if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/filmeflix-lookup') || href.includes('/api/streamberry-lookup')) {
-    return new Response(JSON.stringify({ success: true, sources: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(
+      JSON.stringify(lookupAvailable
+        ? { available: true, dub: true, leg: false, streamUrl: '/api/fixture-stream.m3u8' }
+        : { available: false }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
   }
   throw new Error('URL não mockada no teste: ' + href);
 }
@@ -118,7 +125,9 @@ before(async () => {
         const stubs = [
           [/firebaseAdmin$/, 'export const getAdminMessaging=()=>null;export const getAdminDb=()=>null;export const getAdminFieldValue=()=>null;'],
           [/^ssh2$/, 'export class Client{constructor(){}}'],
-          [/adminSentinel$/, 'export const getSentinelStatus=()=>({});export const runSentinelCheck=async()=>({});export const registerAdminPushToken=()=>{};export const sendPushToAdmins=async()=>({});'],
+          // Exports novos do Byte (estado compartilhado, dismiss, poda):
+          // stub acompanha a superfície que adminOps importa.
+          [/adminSentinel$/, 'export const getSentinelStatus=()=>({});export const runSentinelCheck=async()=>({});export const getSentinelStatusShared=async()=>({});export const requestSentinelCheck=async()=>({status:{},checkNow:{}});export const dismissSentinelAlerts=async()=>({dismissed:0});export const setSentinelPruneConfig=async()=>({});export const restorePrunedChannel=async()=>({restored:false});export const registerAdminPushToken=()=>{};export const sendPushToAdmins=async()=>({});'],
           [/dunningWatcher$/, 'export const isDelinquentUser=async()=>false;'],
           [/encontreiResolver$/, 'export const getEncontreiResolverStatus=()=>({ok:true});'],
           [/catalogueSources$/, 'export const getVizerCatalogStatus=()=>({movies:11,episodes:22,series:33});export const getEncontreiCatalogStatus=()=>({movies:44,episodes:55,series:66});'],
@@ -185,10 +194,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
-    // Playback lookups podem estar OFFLINE se o servidor local não estiver rodando
-    if (category !== 'playback') {
-      assert.equal(byName[name].status, 'ONLINE', `${name} deveria estar ONLINE`);
-    }
+    assert.equal(byName[name].status, 'ONLINE', `${name} deveria estar ONLINE`);
   }
   // Byse responde 403 ao probe (anti-bot) e ainda assim o painel mostra
   // ONLINE com nota explicando — timeout/DNS/5xx é que seriam offline.
@@ -244,5 +250,22 @@ test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os de
     assert.equal(byName['Byse'].status, 'ONLINE');
   } finally {
     global.fetch = previous;
+  }
+});
+
+test('lookup HTTP 200 com available=false é OFFLINE no monitor (não ONLINE)', async () => {
+  lookupAvailable = false;
+  try {
+    const results = await getResults();
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    for (const name of ['Saimo (lookup)', 'AnimesDigital (lookup)', 'VidMoly (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+      assert.equal(byName[name].status, 'OFFLINE', `${name} sem fonte pro título de teste deveria estar OFFLINE`);
+      assert.equal(byName[name].statusCode, 200);
+      assert.match(byName[name].error, /available=false/);
+    }
+    // Demais cards não são afetados.
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+  } finally {
+    lookupAvailable = true;
   }
 });

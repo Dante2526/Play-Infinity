@@ -1027,15 +1027,20 @@ test('guard: timeouts da cadeia externa coerentes — painel e sentinela não es
   // + resolver deadline 4500ms na rota (default do resolver segue 7s para
   // uso interno/futuro).
   const iptv = read('server/routes/iptv.ts');
+  // Orçamento >= cadeia inteira: resolver (deadline 8s) + live-stream-proxy
+  // (upstream 8s). 12s estourava quando os dois usavam o teto.
   assert.ok(
-    iptv.includes('targetUrl.startsWith("/api/external-channel") ? 12000 : 7000'),
-    'rota probe-channel (teste de conexão do painel) usa 12s para cadeia externa'
+    iptv.includes('? 18000'),
+    'rota probe-channel (teste de conexão do painel) usa 18s para cadeia externa/saimo'
   );
   const sentinel = read('server/services/adminSentinel.ts');
+  const probe = read('server/services/liveChannelProbe.ts');
   assert.ok(
     sentinel.includes('probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected)') &&
-    read('server/services/liveChannelProbe.ts').includes('isLocalProxyUrl(urlToProbe) ? 12000 : 7000'),
-    'sentinela verifica alternativas com o mesmo orçamento do painel (usa isLocalProxyUrl para 12s)'
+    probe.includes('resolveLocalProxy: 10_000') &&
+    probe.includes('viaLiveStreamProxy: 10_000') &&
+    probe.includes('127.0.0.1'),
+    'sentinela resolve proxy local via 127.0.0.1 (sem hairpin) com orçamento >= resolver/proxy'
   );
   const routes = read('server/routes/externalRoutes.ts');
   assert.ok(

@@ -89,7 +89,8 @@ test('playback-candidates: discovery only blocks when no catalogue hoster is lis
   assert.doesNotMatch(handler,/7000/,'old 7s blocking discovery wait is gone');
   assert.match(handler,/inflight/,'inflight discovery is deduplicated per title');
   assert.match(handler,/activeDiscovery<4/,'discovery concurrency cap preserved');
-  // Formato da resposta e semântica warm/listed intactos; frio nunca sondado aqui.
-  assert.match(handler,/listed:value\.listed,audioPriority:value\.audioPriority,warm:key!=='srv_byse'\|\|value\.fileIds\.some\(hasWarmByseStream\)/);
+  // Formato da resposta intacto; warm real (Byse pelo cache aquecido, demais
+  // pela presença/store — sem warm fictício pra não-Byse); frio nunca sondado aqui.
+  assert.match(handler,/listed:value\.listed,audioPriority:value\.audioPriority,warm:key==='srv_byse'\?value\.fileIds\.some\(hasWarmByseStream\):value\.warm===true/);
   assert.doesNotMatch(handler,/probeHealthMedia|getWarmByseStream/,'candidates never probes/resolves a cold stream');
 });

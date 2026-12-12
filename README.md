@@ -70,7 +70,7 @@ Copie `.env.example` para `.env` e preencha localmente. Principais nomes
 | Firebase (servidor) | `FIREBASE_SERVICE_ACCOUNT` |
 | Pagamentos | `ASAAS_API_KEY`, `ASAAS_ENVIRONMENT`, `ASAAS_WEBHOOK_TOKEN` |
 | Anti-bot | `VITE_CLOUDFLARE_TURNSTILE_SITE_KEY`, `CLOUDFLARE_TURNSTILE_SECRET_KEY` |
-| Proxy/streaming | `VITE_PROXY_URL`, `WORKER_PROXY_URL`, `NIXPLAY_PROXY_EXTRA_HOSTS`, `EMBED_PLAYER_EXTRA_HOSTS` |
+| Proxy/streaming | `VITE_PROXY_URL`, `WORKER_PROXY_URL`, `EMBED_PLAYER_EXTRA_HOSTS` |
 | Xtream (TV ao vivo) | `XTREAM_HOST`, `XTREAM_USER`, `XTREAM_PASS` — obrigatórias em produção; sem elas as rotas Xtream respondem 503 |
 | VPS Oracle | `ORACLE_VPS_HOST`, `ORACLE_VPS_PORT`, `ORACLE_VPS_USER`, `ORACLE_SSH_KEY`, `ORACLE_HEALTH_URL` |
 | Catálogos | `ENCONTREI_COOKIE`, `EXTERNAL_CATALOG_DIR`, `ENABLE_SAIMO_AUTO_SYNC` |

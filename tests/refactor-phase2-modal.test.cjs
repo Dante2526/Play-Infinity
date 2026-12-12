@@ -47,10 +47,9 @@ test('useSubtitleLookup: busca PT-BR com abort, alternativas e retry', () => {
   assert.doesNotMatch(modal, /\/api\/subtitles\?/);
 });
 
-test('useSeasonEpisodes: filtro definitivo, total por maior número e Nixplay', () => {
+test('useSeasonEpisodes: filtro definitivo e total por maior número', () => {
   assert.match(season, /eav\.verifiedFromCatalog/);
   assert.match(season, /maxEpisodeNumber\(filteredSeasonEpisodes\)/);
-  assert.match(season, /nixplayTotalEpisodes > maxOther/);
   assert.match(season, /knownSeasonCounts/);
   assert.match(season, /getAvailableEpisodes\(numericId, season, totalEpCount\)/);
   assert.doesNotMatch(modal, /const filteredSeasonEpisodes = useMemo/);

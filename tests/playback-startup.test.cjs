@@ -17,7 +17,7 @@ test('cold BYSE never blocks startup: other dubbed hosts first, BYSE kept as fal
  const warm=fixture({srv_byse:hint(true,true),srv_streamtape:hint(true)},{});assert.equal((await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},warm.fetch)).selected,'srv_byse');
 });
 test('empty stale catalogue remains eligible, failures are not proof of missing content',async()=>{
- const f=fixture({}, {srv_streamtape:{state:'unknown'},srv_mixdrop:{state:'unknown'}});const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},f.fetch);assert.ok(p.candidates.length);assert.ok(f.calls.length<=3);
+ const f=fixture({}, {srv_streamtape:{state:'unknown'},srv_mixdrop:{state:'unknown'}});const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},f.fetch);assert.ok(p.candidates.length);assert.ok(f.calls.length<=4,'candidates + até 3 probes (2 primários + slot garantido do recente WatchPlay, item 2)');
 });
 test('cancelled old episode never publishes health or selects an old source',async()=>{
  const c=new AbortController(),f=fixture({srv_mixdrop:hint(true)}, {srv_mixdrop:{wait:30},srv_byse:{wait:30},srv_streamtape:{wait:30},srv_watchplay:{wait:30}});let published=0;const pending=api.preparePlaybackStartup(input,c.signal,()=>published++,f.fetch);setTimeout(()=>c.abort(),3);await assert.rejects(pending,{name:'AbortError'});assert.equal(published,0);
@@ -166,16 +166,35 @@ test('listado dublado unknown vence reserva available (PT-BR primeiro)',async()=
  assert.deepEqual(p.candidates,['srv_mixdrop','srv_vidmoly']);
 });
 
-test('sem reserva: probe continua sendo só os 2 primeiros primários',async()=>{
+test('sem reserva: 2 primários + slot garantido pro recente listado (WatchPlay)',async()=>{
  const allListed={...input,keys:['srv_mixdrop','srv_streamtape','srv_watchplay']};
  const f=fixture(
   {srv_mixdrop:hint(true),srv_streamtape:hint(true),srv_watchplay:hint(true)},
-  {srv_mixdrop:{state:'available'},srv_streamtape:{state:'available'}}
+  {srv_mixdrop:{state:'available'},srv_streamtape:{state:'available'},srv_watchplay:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(allListed,new AbortController().signal,()=>{},f.fetch);
- assert.equal(f.calls.length,3,'1 candidates + 2 probes, como antes');
- assert.deepEqual(f.calls.slice(1).map(x=>x.searchParams.get('servers')),['srv_mixdrop','srv_streamtape']);
+ assert.equal(f.calls.length,4,'1 candidates + 3 probes (recente listado não fica sem slot)');
+ assert.deepEqual(f.calls.slice(1).map(x=>x.searchParams.get('servers')),['srv_mixdrop','srv_streamtape','srv_watchplay']);
  assert.equal(p.selected,'srv_mixdrop');
+});
+
+test('família Saimo conta como 1 slot de probe: HLS+MP4 não expulsam os recentes',async()=>{
+ const saimoInput={...input,keys:['srv_saimo_hls','srv_saimo_mp4','srv_vidara','srv_lulu','srv_mixdrop']};
+ const listedDub={listed:true,warm:true,audioPriority:0};
+ const f=fixture(
+  {srv_saimo_hls:listedDub,srv_saimo_mp4:listedDub,srv_vidara:listedDub,srv_lulu:listedDub,srv_mixdrop:listedDub},
+  {srv_saimo_hls:{state:'available'},srv_vidara:{state:'available'},srv_lulu:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(saimoInput,new AbortController().signal,()=>{},f.fetch);
+ const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
+ assert.deepEqual(probed,['srv_saimo_hls','srv_vidara','srv_lulu'],'só 1 variante Saimo sondada; recentes ganham os slots');
+ assert.ok(p.candidates.includes('srv_saimo_mp4'),'MP4 continua nos candidates pro fallback');
+ assert.equal(p.selected,'srv_saimo_hls');
+ // Pura: preferência MP4 primeiro sonda MP4, não HLS.
+ assert.deepEqual(
+  api.startupProbeKeys(['srv_saimo_mp4','srv_saimo_hls','srv_vidmoly'],[],{}),
+  ['srv_saimo_mp4','srv_vidmoly']
+ );
 });
 
 test('userPreferred continua primário e selecionado mesmo sem hint de catálogo',async()=>{

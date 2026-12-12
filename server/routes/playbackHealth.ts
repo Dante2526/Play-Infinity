@@ -1,13 +1,13 @@
 import { getByseTickets } from '../services/byse/tickets';
-import { getPlaybackCataloguePresence, getByseSources } from '../services/catalogueSources';
+import { getPlaybackCataloguePresence, getByseSources, recordPlaybackPresence, clearPlaybackPresence } from '../services/catalogueSources';
 import { verifyWatchPlayerHtmlHasLiveStream } from './encontreiLookup';
 import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
-import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix } from '../services/playbackHealth';
+import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, type PlaybackHealthAudio } from '../services/playbackHealth';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
 const check = createPlaybackHealthCache();
 const router = Router();
 
@@ -16,8 +16,8 @@ const discovery=new Map<string,{expires:number,promise:Promise<any[]>,inflight:b
 router.get('/api/playback-candidates',async(req,res)=>{
   const id=Number(req.query.id),type=String(req.query.type),s=Number(req.query.s),e=Number(req.query.e);
   if(!Number.isInteger(id)||id<1||!['movie','tv'].includes(type)||(type==='tv'&&(!Number.isInteger(s)||s<1||s>999||!Number.isInteger(e)||e<1||e>9999)))return res.status(400).json({error:'Invalid content'});
-  let hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined);
   const name=String(req.query.name||'').slice(0,160),key=`${type}:${id}:${s}:${e}`;
+  let hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
   const forceRefresh=req.query.refresh==='1';
   const preferredByse=req.query.preferred==='srv_byse'&&!hints.srv_byse?.listed;
   const hasCatalogueHoster=['srv_byse','srv_mixdrop','srv_streamtape'].some(k=>hints[k]?.listed);
@@ -44,12 +44,12 @@ router.get('/api/playback-candidates',async(req,res)=>{
       discovery.set(key,created);entry=created;
     }
     const mergeSources=(sources:any[])=>{
-      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,fileIds:sources.map((v:any)=>v.fileId)};
+      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
     };
     if(!hasCatalogueHoster&&entry){
       let timer:ReturnType<typeof setTimeout>|undefined;
       try{const sources=await Promise.race([entry.promise,new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),4000)})]);
-        hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined);
+        hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
         mergeSources(sources);
       }finally{clearTimeout(timer);}
     }else if(entry?.sources){
@@ -58,7 +58,10 @@ router.get('/api/playback-candidates',async(req,res)=>{
     }
   }
   res.setHeader('Cache-Control','no-store');
-  res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>[key,{listed:value.listed,audioPriority:value.audioPriority,warm:key!=='srv_byse'||value.fileIds.some(hasWarmByseStream)}]))});
+  // warm real: Byse pelo cache de stream aquecido; os demais pelo que a
+  // presença sabe (store local / mídia verificada por probe recente).
+  // Antes todo não-Byse era warm=true fictício.
+  res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>[key,{listed:value.listed,audioPriority:value.audioPriority,warm:key==='srv_byse'?value.fileIds.some(hasWarmByseStream):value.warm===true}]))});
 });
 
 router.get('/api/playback-health' , async (req, res) => {
@@ -82,14 +85,42 @@ router.get('/api/playback-health' , async (req, res) => {
   const port = req.socket.localPort;
   const origin = `http://127.0.0.1:${port}`;
   const name = String(req.query.name || '').slice(0, 160);
-  const nixId = String(req.query.nixId || '').replace(/[^0-9]/g, '').slice(0, 12);
-  const identity = [type, id, type === 'tv' ? season : 0, type === 'tv' ? episode : 0, name, nixId].join(':');
+  const identity = [type, id, type === 'tv' ? season : 0, type === 'tv' ? episode : 0, name].join(':');
   const params = new URLSearchParams({ id, type, s: String(season), e: String(episode), name });
   const json = async (url: string, signal: AbortSignal) => {
     const response = await fetch(url, { signal });
     const bytes = await readHealthPrefix(response, 64 * 1024);
-    if (!response.ok) throw new Error('Resolver unavailable');
+    if (!response.ok) {
+      // Status preservado: 404/410 é ausência definitiva, o resto (502 do
+      // lookup, 429, 403...) é transitório e vira unknown, não unavailable.
+      const error: any = new Error('Resolver unavailable');
+      error.status = response.status;
+      throw error;
+    }
     return JSON.parse(new TextDecoder().decode(bytes));
+  };
+  const numId = Number(id);
+  const presenceSeason = type === 'tv' ? season : undefined;
+  const presenceEpisode = type === 'tv' ? episode : undefined;
+  const audioPriorityOf = (audio?: PlaybackHealthAudio) => audio === 'dub' ? 0 : audio === 'leg' ? 2 : 1;
+  const audioOfPriority = (priority?: number): PlaybackHealthAudio => priority === 0 ? 'dub' : priority === 2 ? 'leg' : 'unknown';
+  // Lookup já pago por este probe: se ele afirma que há conteúdo, registra
+  // presença (warm=false) pros hints/seletor mesmo se a mídia der transitório.
+  const recordLookupPresence = (key: string, audio?: PlaybackHealthAudio) => {
+    if (Number.isInteger(numId) && numId >= 1) {
+      recordPlaybackPresence(numId, presenceSeason, presenceEpisode, key, { audioPriority: audioPriorityOf(audio) });
+    }
+  };
+  // Lookup 200 available=false é definitivo — salvo contradição com hint
+  // listado (catálogo/store/presença): aí é transitório/stale, unknown,
+  // pra não esconder do seletor quem o catálogo diz que tem o conteúdo.
+  const lookupAbsentHealth = (key: string, reason: string) => {
+    const hint = Number.isInteger(numId) && numId >= 1
+      ? getPlaybackCataloguePresence(numId, presenceSeason, presenceEpisode, name)[key]
+      : undefined;
+    return hint?.listed
+      ? { state: 'unknown' as const, reason: 'lookup_conflicts_catalogue', audio: audioOfPriority(hint.audioPriority) }
+      : { state: 'unavailable' as const, reason };
   };
   const localMedia = (raw: string, allowedPaths: string[]) => {
     const parsed = new URL(raw, origin);
@@ -97,9 +128,10 @@ router.get('/api/playback-health' , async (req, res) => {
     return origin + parsed.pathname + parsed.search;
   };
   const selected = req.query.startup === '1' ? requested.slice(0,2) : requested.filter(key=>key!=='srv_byse');
-  const entries = await Promise.all(selected.map(async key => [key, await check(identity + ':' + key, async signal => {
+  const entries = await Promise.all(selected.map(async key => {
+    const value = await check(identity + ':' + key, async signal => {
     if(key==='srv_byse') {
-      const hints=getPlaybackCataloguePresence(Number(id),type==='tv'?season:undefined,type==='tv'?episode:undefined);
+      const hints=getPlaybackCataloguePresence(Number(id),type==='tv'?season:undefined,type==='tv'?episode:undefined,name);
       if(!hints.srv_byse.fileIds.some(hasWarmByseStream)) {
         return {state:'unknown',reason:'cold_resolution'};
       }
@@ -109,7 +141,7 @@ router.get('/api/playback-health' , async (req, res) => {
       const prepared=getByseTickets().seal(cached.m3u8,cached.fileId,context);
       const result=await probeHealthMedia(origin+'/api/byse-stream?ticket='+encodeURIComponent(prepared),signal);
       const iframeParams=new URLSearchParams({id,name,prepared});if(type==='tv'){iframeParams.set('s',String(season));iframeParams.set('e',String(episode));}
-      return {...result,...(result.state==='available'?{iframeUrl:'/api/byse-proxy-iframe?'+iframeParams}: {})};
+      return {...result,audio:audioOfPriority(hints.srv_byse.audioPriority),...(result.state==='available'?{iframeUrl:'/api/byse-proxy-iframe?'+iframeParams}: {})};
     }
     if (key === 'srv_saimo' || key === 'srv_saimo_hls' || key === 'srv_saimo_mp4') {
       // Saimo TV VOD em duas variantes: HLS (ABR + multi-áudio, default) e
@@ -118,16 +150,17 @@ router.get('/api/playback-health' , async (req, res) => {
       // srv_saimo (APKs antigos) fica sem prefer → default HLS do servidor.
       const saimoPrefer = key === 'srv_saimo_hls' ? 'hls' : key === 'srv_saimo_mp4' ? 'mp4' : undefined;
       const saimoStore = getSaimoStore();
-      const numId = Number(id);
       const isTv = type === 'tv';
-      const item = saimoStore ? (isTv ? saimoStore.findEpisode(numId, season, episode) : saimoStore.findMovie(numId)) : null;
-      const allUrls: string[] = [
-        ...(item?.servers?.saimo_dub || []),
-        ...(item?.servers?.saimo_leg || []),
-      ].filter((u) => u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
+      // Store local indisponível é transitório de infra, não ausência.
+      if (!saimoStore) return { state: 'unknown', reason: 'catalog_unavailable' };
+      const item = isTv ? saimoStore.findEpisode(numId, season, episode) : saimoStore.findMovie(numId);
+      const dubUrls: string[] = (item?.servers?.saimo_dub || []).filter((u: string) => u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
+      const legUrls: string[] = (item?.servers?.saimo_leg || []).filter((u: string) => u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
+      const allUrls: string[] = [...dubUrls, ...legUrls];
       if (!item || allUrls.length === 0) {
         return { state: 'unavailable', reason: 'not_in_saimo_catalog' };
       }
+      const saimoAudio: PlaybackHealthAudio = dubUrls.length ? 'dub' : 'leg';
       const saimoParams = new URLSearchParams({ id, type });
       if (isTv) {
         saimoParams.set('s', String(season));
@@ -136,7 +169,7 @@ router.get('/api/playback-health' , async (req, res) => {
       if (saimoPrefer) saimoParams.set('prefer', saimoPrefer);
       const result = await probeHealthMedia(origin + '/api/saimo-stream?' + saimoParams, signal);
       if (result.mediaKind) saimoParams.set('prefer', result.mediaKind);
-      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/saimo-proxy-iframe?${saimoParams}` } : {}) };
+      return { ...result, audio: saimoAudio, ...(result.state === 'available' ? { iframeUrl: `/api/saimo-proxy-iframe?${saimoParams}` } : {}) };
     }
     if (key === 'srv_anidigital') {
       // AnimesDigital: anime FHD via SQLite-first (tmdb_id) com fallback de busca textual.
@@ -151,12 +184,16 @@ router.get('/api/playback-health' , async (req, res) => {
         anidigitalParams.set('s', String(season));
         anidigitalParams.set('e', String(episode));
       }
-      const lookup = await json(origin + '/api/anidigital-lookup?' + anidigitalParams, signal).catch(() => null);
-      if (!lookup || !lookup.available || !lookup.streamUrl) {
-        return { state: 'unavailable', reason: 'not_in_anidigital_catalog' };
+      let lookup;
+      try { lookup = await json(origin + '/api/anidigital-lookup?' + anidigitalParams, signal); }
+      catch (error: any) { return lookupFailureHealth(error?.status); }
+      if (!lookup?.available || !lookup.streamUrl) {
+        return lookupAbsentHealth(key, 'not_in_anidigital_catalog');
       }
+      const audio: PlaybackHealthAudio = lookup.dub ? 'dub' : 'leg';
+      recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
-      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
+      return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
     }
     if (key === 'srv_vidmoly') {
       const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
@@ -166,12 +203,16 @@ router.get('/api/playback-health' , async (req, res) => {
         ffParams.set('s', String(season));
         ffParams.set('e', String(episode));
       }
-      const lookup = await json(origin + '/api/filmeflix-lookup?' + ffParams, signal).catch(() => null);
-      if (!lookup || !lookup.available || !lookup.streamUrl) {
-        return { state: 'unavailable', reason: 'not_in_filmeflix' };
+      let lookup;
+      try { lookup = await json(origin + '/api/filmeflix-lookup?' + ffParams, signal); }
+      catch (error: any) { return lookupFailureHealth(error?.status); }
+      if (!lookup?.available || !lookup.streamUrl) {
+        return lookupAbsentHealth(key, 'not_in_filmeflix');
       }
+      const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : 'leg';
+      recordLookupPresence(key, audio);
       const result = await probeHealthMedia(lookup.streamUrl, signal);
-      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/filmeflix-proxy-iframe?${ffParams}` } : {}) };
+      return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/filmeflix-proxy-iframe?${ffParams}` } : {}) };
     }
     if (key === 'srv_vidara' || key === 'srv_lulu') {
       const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
@@ -182,39 +223,46 @@ router.get('/api/playback-health' , async (req, res) => {
         sbParams.set('s', String(season));
         sbParams.set('e', String(episode));
       }
-      const lookup = await json(origin + '/api/streamberry-lookup?' + sbParams, signal).catch(() => null);
-      if (!lookup || !lookup.available || !lookup.streamUrl) {
-        return { state: 'unavailable', reason: 'not_in_streamberry' };
+      let lookup;
+      try { lookup = await json(origin + '/api/streamberry-lookup?' + sbParams, signal); }
+      catch (error: any) { return lookupFailureHealth(error?.status); }
+      if (!lookup?.available || !lookup.streamUrl) {
+        return lookupAbsentHealth(key, 'not_in_streamberry');
       }
+      const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : 'leg';
+      recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
-      return { ...result, ...(result.state === 'available' ? { iframeUrl: `/api/streamberry-proxy-iframe?${sbParams}` } : {}) };
+      return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/streamberry-proxy-iframe?${sbParams}` } : {}) };
     }
     if (key === 'srv_mixdrop' || key === 'srv_streamtape') {
       let resolved;
-      if (key === 'srv_streamtape') {
-        const identity = new URLSearchParams({ id, name });
-        if (type === 'tv') { identity.set('s', String(season)); identity.set('e', String(episode)); }
-        resolved = await json(origin + '/api/streamtape-resolve?' + identity, signal);
-      } else {
-        const identity = new URLSearchParams({ id, name, format: 'json' });
-        if (type === 'tv') { identity.set('s', String(season)); identity.set('e', String(episode)); }
-        resolved = await json(origin + '/api/md-stream?' + identity, signal);
+      try {
+        if (key === 'srv_streamtape') {
+          const identity = new URLSearchParams({ id, name });
+          if (type === 'tv') { identity.set('s', String(season)); identity.set('e', String(episode)); }
+          resolved = await json(origin + '/api/streamtape-resolve?' + identity, signal);
+        } else {
+          const identity = new URLSearchParams({ id, name, format: 'json' });
+          if (type === 'tv') { identity.set('s', String(season)); identity.set('e', String(episode)); }
+          resolved = await json(origin + '/api/md-stream?' + identity, signal);
+        }
+      } catch (error: any) { return lookupFailureHealth(error?.status); }
+      if (!resolved?.proxyUrl && !resolved?.videoUrl) {
+        return lookupAbsentHealth(key, 'resolver_no_media');
       }
-      return probeHealthMedia(localMedia(resolved.proxyUrl || resolved.videoUrl, ['/api/md-proxy', '/api/streamtape-stream']), signal);
-    }
-    if (key === 'srv_nixplay') {
-      let mediaUrl = `https://nixplay.lat/movie/testelogado-vods/GwXanZ3Dj/${id}.mp4`;
-      if (type === 'tv') {
-        const resolved = await json(origin + '/api/nixplay-episode-id?' + new URLSearchParams({ seriesId: nixId || id, season: String(season), episode: String(episode) }), signal);
-        mediaUrl = resolved.nixplayUrl;
-      }
-      const parsed = new URL(mediaUrl);
-      if (parsed.protocol !== 'https:' || parsed.hostname !== 'nixplay.lat' || !/^\/(movie|series)\//.test(parsed.pathname)) throw new Error('Unexpected Nixplay source');
-      return probeHealthMedia(origin + '/api/nixplay-proxy?' + new URLSearchParams({ url: mediaUrl }), signal);
+      const hint = Number.isInteger(numId) && numId >= 1
+        ? getPlaybackCataloguePresence(numId, presenceSeason, presenceEpisode, name)[key]
+        : undefined;
+      const audio = audioOfPriority(hint?.audioPriority);
+      let mediaUrl: string;
+      try { mediaUrl = localMedia(resolved.proxyUrl || resolved.videoUrl, ['/api/md-proxy', '/api/streamtape-stream']); }
+      catch { return { state: 'unknown', reason: 'unexpected_media_path', audio }; }
+      const result = await probeHealthMedia(mediaUrl, signal);
+      return { ...result, audio };
     }
     const watchUrl = type === 'tv' ? `https://v2.watchplay.shop/tvshow/${id}/${episode > 50 ? 1 : season}/${episode}` : `https://v2.watchplay.shop/movie/${id}`;
     const url = key === 'srv_vip'
-      ? origin + '/api/myembed-stream?' + params + (nixId ? '&series_id=' + nixId : '')
+      ? origin + '/api/myembed-stream?' + params
       : origin + '/api/watchplayer-stream?' + new URLSearchParams({ url: watchUrl });
     const response = await fetch(url, { signal });
     const html = new TextDecoder().decode(await readHealthPrefix(response, 256 * 1024));
@@ -225,12 +273,34 @@ router.get('/api/playback-health' , async (req, res) => {
     if (!source) {
       if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
         const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
-        return liveOk ? { state: 'available', reason: 'hls_verified' } : { state: 'unavailable', reason: 'not_found' };
+        // TODO (frente Watch/VIP): verifyWatchPlayerHtmlHasLiveStream devolve
+        // false tanto pra playlist 404 quanto pra timeout de CDN; sem
+        // distinguir (playbackChecks é de outra frente), false segue
+        // unavailable como hoje.
+        return liveOk ? { state: 'available', reason: 'hls_verified', audio: 'dub' as const } : { state: 'unavailable', reason: 'not_found' };
       }
       return { state: 'unknown', reason: 'requires_player' };
     }
-    return probeHealthMedia(localMedia(source, ['/api/anime/hls-proxy', '/api/live-stream-proxy', '/api/vidsrc-proxy', '/api/byse-stream']), signal);
-  })]));
+    // Watch/VIP são dublados PT-BR (badge/catálogo do projeto); fonte no
+    // HTML já é evidência de conteúdo mesmo se a mídia der transitório.
+    recordLookupPresence(key, 'dub');
+    const media = await probeHealthMedia(localMedia(source, ['/api/anime/hls-proxy', '/api/live-stream-proxy', '/api/byse-stream']), signal);
+    return { ...media, audio: 'dub' as const };
+    });
+    // Evidência já paga alimenta os hints da próxima abertura/seletor sem
+    // rede nova: mídia verificada = listed+warm; unavailable definitivo
+    // apaga presença registrada; unknown (transitório) não mexe em nada.
+    if (Number.isInteger(numId) && numId >= 1) {
+      if (value.state === 'available') {
+        recordPlaybackPresence(numId, presenceSeason, presenceEpisode, key, {
+          audioPriority: audioPriorityOf(value.audio), warm: true, verifiedAt: value.checkedAt,
+        });
+      } else if (value.state === 'unavailable') {
+        clearPlaybackPresence(numId, presenceSeason, presenceEpisode, key);
+      }
+    }
+    return [key, value] as const;
+  }));
   res.setHeader('Cache-Control', 'no-store');
   res.json({ identity: `${type}:${id}:${type === 'tv' ? `${season}:${episode}` : ''}`, servers: Object.fromEntries(entries) });
 });

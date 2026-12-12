@@ -10,15 +10,53 @@ import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getMixdropSources } from "../services/catalogueSources";
+import { createSharedFileCache } from "../services/sharedFileCache";
+import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 
-const mixdropMemoryCache = new Map<string, { videoUrl: string; posterUrl: string; title: string; expiresAt: number }>();
-// Cache negativo curto (≤60s) só pra falha transitória do embed (429/5xx/
-// rede/timeout): sem ele, cada Range/play martela um upstream em rate-limit.
-// Refresh explícito sempre ignora o negativo.
-const mixdropNegativeCache = new Map<string, number>();
+type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
+const isMixdropCached = (value: unknown): value is MixdropCached => {
+  const v = value as MixdropCached | null;
+  return !!v && typeof v === "object" && typeof v.videoUrl === "string" &&
+    typeof v.expiresAt === "number";
+};
+// Resolução + negativo compartilhados entre workers PM2 (arquivo atômico,
+// prefixos r:/n:): health num worker e iframe no outro reusam o token, e
+// invalidação/negativo propagam via tombstone.
+const mixdropShared = createSharedFileCache<MixdropCached | number>({
+  name: "mixdrop-resolve-cache.json",
+  maxEntries: 2000,
+  validate: (value): value is MixdropCached | number =>
+    typeof value === "number" || isMixdropCached(value),
+});
+const mixdropMemoryCache = {
+  get: (fileId: string) => {
+    const value = mixdropShared.get("r:" + fileId);
+    return isMixdropCached(value) ? value : undefined;
+  },
+  set: (fileId: string, value: MixdropCached) =>
+    mixdropShared.set("r:" + fileId, value, value.expiresAt),
+  delete: (fileId: string) => mixdropShared.delete("r:" + fileId),
+};
+// Cache negativo curto (≤60s) pra falha transitória do embed (429/5xx/
+// rede/timeout) e negativo longo pra arquivo deletado (404/410): sem ele,
+// cada Range/play martela um upstream em rate-limit ou re-sonda arquivo
+// que não existe mais. Refresh explícito sempre ignora o negativo.
+const mixdropNegativeCache = {
+  get: (fileId: string) => {
+    const value = mixdropShared.get("n:" + fileId);
+    return typeof value === "number" ? value : undefined;
+  },
+  set: (fileId: string, until: number) => mixdropShared.set("n:" + fileId, until, until),
+  delete: (fileId: string) => mixdropShared.delete("n:" + fileId),
+};
+const mixdropBreaker = createProviderCircuitBreaker();
 
-/** TTL do cache negativo MixDrop: transitório ganha ≤60s; resto, 0. */
+/** Arquivo deletado (404/410) não volta: negativo de 15min (refresh fura). */
+export const MIXDROP_DELETED_NEGATIVE_TTL_MS = 15 * 60 * 1000;
+
+/** TTL do cache negativo MixDrop: transitório ≤60s; deletado 15min; resto 0. */
 export function mixdropNegativeCacheTtlMs(status: number | null, requestedMs = 30000): number {
+  if (status === 404 || status === 410) return MIXDROP_DELETED_NEGATIVE_TTL_MS;
   const transient = status === null || status === 429 || (status >= 500 && status <= 599);
   return transient ? Math.max(0, Math.min(60000, requestedMs)) : 0;
 }
@@ -27,12 +65,16 @@ function noteMixdropResolutionFailure(fileId: string, status: number | null) {
   // Embed 404/410 = arquivo removido: a URL em cache não volta a viver.
   // 401/403 do embed pode ser bloqueio transitório — não apaga um token de
   // mídia que talvez ainda funcione (quem invalida é o proxy, na mídia).
-  if (status === 404 || status === 410) mixdropMemoryCache.delete(fileId);
-  const ttl = mixdropNegativeCacheTtlMs(status);
-  if (ttl > 0) {
-    if (mixdropNegativeCache.size >= 1000) mixdropNegativeCache.delete(mixdropNegativeCache.keys().next().value!);
-    mixdropNegativeCache.set(fileId, Date.now() + ttl);
+  if (status === 404 || status === 410) {
+    mixdropMemoryCache.delete(fileId);
+    mixdropBreaker.recordDefinitive("mixdrop");
+  } else if (status === null || status === 429 || (status >= 500 && status <= 599)) {
+    mixdropBreaker.recordTransientFailure("mixdrop");
+  } else {
+    mixdropBreaker.recordDefinitive("mixdrop");
   }
+  const ttl = mixdropNegativeCacheTtlMs(status);
+  if (ttl > 0) mixdropNegativeCache.set(fileId, Date.now() + ttl);
 }
 
 async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.top"): Promise<{ videoUrl: string; posterUrl: string; title: string } | null> {
@@ -70,8 +112,8 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
     let pageTitle = titleMatch && titleMatch[1] ? titleMatch[1].trim() : "Play Infinity • MixDrop Stream";
 
     const result = { videoUrl, posterUrl, title: pageTitle };
+    mixdropBreaker.recordSuccess("mixdrop");
     mixdropNegativeCache.delete(fileId);
-    if (mixdropMemoryCache.size >= 1000) mixdropMemoryCache.delete(mixdropMemoryCache.keys().next().value!);
     mixdropMemoryCache.set(fileId, {
       ...result,
       expiresAt: Date.now() + 10 * 60 * 1000, // 10 minutos (tokens do MixDrop expiram rapidamente)
@@ -103,12 +145,23 @@ function resolveMixdropToken(fileId: string, refresh = false): Promise<MixdropRe
   }
   const cached = mixdropMemoryCache.get(fileId);
   if (!refresh && cached && cached.expiresAt > Date.now() + 60000) return Promise.resolve(cached);
-  if (!refresh) {
+  if (!refresh && !(cached && cached.expiresAt > Date.now())) {
     const negativeUntil = mixdropNegativeCache.get(fileId);
     if (negativeUntil && negativeUntil > Date.now()) return Promise.resolve(null);
     if (negativeUntil) mixdropNegativeCache.delete(fileId);
   }
-  const request = resolveFreshMixdropToken(fileId).finally(() => {
+  // Freio por provedor (refresh do proxy fura: é recuperação do play).
+  if (!mixdropBreaker.allow("mixdrop", { force: refresh })) {
+    return Promise.resolve(cached && cached.expiresAt > Date.now() ? cached : null);
+  }
+  const request = resolveFreshMixdropToken(fileId).then(result => {
+    // Stale-if-error transitório: token anterior ainda válido (só entrou
+    // na margem de 60s) vale mais que derrubar o play. Deletado (404/410)
+    // apaga o cache em noteMixdropResolutionFailure, então não volta.
+    if (!result && !refresh && cached && cached.expiresAt > Date.now() &&
+        (mixdropNegativeCache.get(fileId) || 0) > Date.now()) return cached;
+    return result;
+  }).finally(() => {
     if (mixdropResolutions.get(fileId)?.promise === request) mixdropResolutions.delete(fileId);
   });
   mixdropResolutions.set(fileId, { promise: request, refresh }); return request;
@@ -155,9 +208,23 @@ const router = Router();
           if (!explicitUrlFileId || list.some(item => item.fileId === explicitUrlFileId)) return list;
           return [{ fileId: explicitUrlFileId, source: 'vizer' as const, audio: 'Dublado' }, ...list];
         };
-        const work = (async () => {
-          const first = await mixdropPool.select(mergeExplicitCandidate(await getMixdropSources(id, season, episode, context!.name)), exclude);
-          return first || mixdropPool.select(mergeExplicitCandidate(await getMixdropSources(id, season, episode, context!.name, true)), exclude);
+        // Ticket preparado: health/prewarm chamam format=json (prepare) e
+        // o iframe consome a mesma seleção verificada sem resolver de novo.
+        // Com exclude (troca de cópia) ou fileId explícito divergente, o
+        // ticket não vale e a seleção roda normal.
+        const ticketKey = `${id}:${season ?? '-'}:${episode ?? '-'}`;
+        const isJson = req.query.format === 'json';
+        if (!isJson && !exclude.length) {
+          const ticket = mixdropPool.takePrepared(ticketKey);
+          if (ticket && (!explicitUrlFileId || ticket.fileId === explicitUrlFileId)) selected = ticket;
+        }
+        const pick = (list: Awaited<ReturnType<typeof getMixdropSources>>) =>
+          isJson && !exclude.length
+            ? mixdropPool.prepare(ticketKey, mergeExplicitCandidate(list), exclude)
+            : mixdropPool.select(mergeExplicitCandidate(list), exclude);
+        const work = selected ? Promise.resolve(selected) : (async () => {
+          const first = await pick(await getMixdropSources(id, season, episode, context!.name));
+          return first || pick(await getMixdropSources(id, season, episode, context!.name, true));
         })();
         try { selected = await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 18000); })]); }
         finally { clearTimeout(timer); }
@@ -561,7 +628,7 @@ const router = Router();
 
               // ===== TELEMETRIA MIXDROP (somente F12) =====
               // Rastreia travamentos, tela preta e quedas do stream. Comando manual:
-              // mixdropStats() (contexto do iframe) ou nixplayStats() (contexto top).
+              // mixdropStats() (contexto do iframe) ou playerStats() (contexto top).
               (function initMixdropTelemetry() {
                 var TAG = "%c[MixDrop Telemetria]";
                 var TAG_CSS = "background:#e50914;color:#fff;font-weight:bold;padding:2px 6px;border-radius:3px;";
@@ -627,7 +694,7 @@ const router = Router();
 
                 function toParent(ev, extra) {
                   try {
-                    var m = { type: "NIXPLAY_TELEMETRY_EVENT", event: ev };
+                    var m = { type: "PLAYER_TELEMETRY_EVENT", event: ev };
                     for (var k in extra) m[k] = extra[k];
                     window.parent.postMessage(m, "*");
                   } catch (e) {}
@@ -690,7 +757,7 @@ const router = Router();
                 window.addEventListener("message", function(e) {
                   var d = e.data;
                   if (!d || typeof d !== "object") return;
-                  if (d.type === "REQUEST_NIXPLAY_STATS") { stats(); return; }
+                  if (d.type === "REQUEST_PLAYER_STATS") { stats(); return; }
                   if (/^(PLAY|PAUSE|TOGGLE_PLAY|SEEK|SEEK_ABSOLUTE|SEEK_RELATIVE|seek|SKIP_INTRO)$/.test(String(d.type))) {
                     lastCmdAt = Date.now();
                   }

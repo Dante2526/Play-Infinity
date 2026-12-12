@@ -42,14 +42,11 @@ function baseOptions(overrides = {}) {
     effectiveMovieId: null,
     mixdropFileId: null,
     streamtapeFileId: null,
-    nixplayAvailable: true,
-    nixplaySeriesId: '777',
     blockedServerKeys: new Set(),
     mixdropFileIdsRef: { current: { 'tv:12345:2:3': 'fidMix' } },
     streamtapeFileIdsRef: { current: { 'tv:12345:2:3': 'fidTape' } },
     lastKnownTimeRef: { current: 95.7 },
     connection: null,
-    toNativeBridgeUrl: (u) => `/api/native-player?url=${encodeURIComponent(u)}`,
     buildBalancedMixdropUrl: (fileId, s, e) => {
       calls.push([fileId, s, e]);
       return `balanced:${fileId}:${s}:${e}`;
@@ -66,11 +63,10 @@ const byKey = (list, key) => list.find((s) => s.key === key);
 test('buildPlayerServers série não-anime: ordem e prioridade originais', () => {
   const { options } = baseOptions();
   const list = buildPlayerServers(options);
-  // srv_vidsrc é empurrado na lista mas filtrado pela blacklist permanente
-  // (comportamento original preservado — entrada morta).
+  // Seriesflix/vidsrc (blacklist) fora da lista.
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop', 'srv_watchplay',
-    'srv_vip', 'srv_nixplay', 'srv_streamtape', 'srv_vidmoly',
+    'srv_vip', 'srv_streamtape', 'srv_vidmoly',
     'srv_vidara', 'srv_lulu',
   ]);
   assert.equal(byKey(list, 'srv_streamtape').internalOnly, true);
@@ -111,13 +107,16 @@ test('buildPlayerServers filme: sem Seriesflix, ordem original', () => {
   const list = buildPlayerServers(baseOptions({ isSeries: false }).options);
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop', 'srv_watchplay',
-    'srv_vip', 'srv_nixplay', 'srv_streamtape', 'srv_vidmoly', 'srv_vidara', 'srv_lulu',
+    'srv_vip', 'srv_streamtape', 'srv_vidmoly', 'srv_vidara', 'srv_lulu',
   ]);
+  // Filme: v2 sanitizado (consistente com o probe), não mais v1 direto.
+  const watchMovie = byKey(list, 'srv_watchplay').buildUrl('12345');
+  assert.equal(watchMovie, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/movie/tt1234567')}`);
 });
 
-test('buildPlayerServers: nixplay indisponível some; blocks do admin filtram (incl. srv_saimo legado)', () => {
-  const noNix = buildPlayerServers(baseOptions({ nixplayAvailable: false }).options);
-  assert.ok(!keysOf(noNix).includes('srv_nixplay'));
+test('buildPlayerServers: vidsrc fora da lista; blocks do admin filtram (incl. srv_saimo legado)', () => {
+  const list = buildPlayerServers(baseOptions().options);
+  assert.ok(!keysOf(list).includes('srv_vidsrc'));
 
   const blocked = buildPlayerServers(baseOptions({
     blockedServerKeys: new Set(['srv_byse', 'srv_saimo']),
@@ -135,7 +134,7 @@ test('buildPlayerServers: título curto não injeta VidMoly/Streamberry/AnimesDi
   assert.ok(!keysOf(list2).includes('srv_vidmoly'));
 });
 
-test('buildUrl preservados: byse/vip/nixplay/saimo/mixdrop/streamtape', () => {
+test('buildUrl: byse/vip/watchplay sanitizado/saimo/mixdrop/streamtape', () => {
   const { options, calls } = baseOptions();
   const list = buildPlayerServers(options);
 
@@ -143,13 +142,14 @@ test('buildUrl preservados: byse/vip/nixplay/saimo/mixdrop/streamtape', () => {
   assert.match(byse, /^\/api\/byse-proxy-iframe\?id=12345&name=Serie\+Teste&s=2&e=3&t=95\.7$/);
 
   const vip = byKey(list, 'srv_vip').buildUrl('12345', 2, 3);
-  assert.equal(vip, '/api/vip-proxy-iframe?id=12345&s=2&e=3&nixId=777&name=Serie%20Teste');
+  assert.equal(vip, '/api/vip-proxy-iframe?id=12345&s=2&e=3&name=Serie%20Teste'); // VIP sem ID de provedor aposentado
 
-  const nix = byKey(list, 'srv_nixplay').buildUrl('12345', 2, 3);
-  assert.equal(
-    nix,
-    `/api/native-player?url=${encodeURIComponent('https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/777002003.mp4')}`,
-  );
+  // WatchPlay série: rota sanitizada same-origin v2 (o que o probe sonda),
+  // nunca iframe externo cru; episódio absoluto volta p/ temporada 1.
+  const watch = byKey(list, 'srv_watchplay').buildUrl('12345', 2, 3);
+  assert.equal(watch, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/tvshow/12345/2/3')}`);
+  const watchAbs = byKey(list, 'srv_watchplay').buildUrl('12345', 2, 140);
+  assert.equal(watchAbs, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/tvshow/12345/1/140')}`);
 
   const saimo = byKey(list, 'srv_saimo_hls').buildUrl('12345', 2, 3);
   assert.match(saimo, /^\/api\/saimo-proxy-iframe\?id=12345&type=tv&prefer=hls&cb=\d+&s=2&e=3&t=95\.7$/);

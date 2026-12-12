@@ -12,7 +12,7 @@ export const isSaimoServerKey = (key: string | null | undefined): boolean =>
 export const isAnidigitalServerKey = (key: string | null | undefined): boolean => key === 'srv_anidigital';
 export const isSkinSupportedServerKey = (key: string | null | undefined): boolean =>
   key === 'srv_watchplay' || key === 'srv_vip' || key === 'srv_mixdrop' ||
-  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidsrc' || key === 'srv_vidmoly' || key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidmoly' || key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
 
 
 const SUPERFLIX_REGEX = /superflix[a-z0-9-]*\.(top|net|org|com|shop|site|app|api|online|link|xyz|cc|to|vip|pro)/i;

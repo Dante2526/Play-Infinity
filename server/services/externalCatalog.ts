@@ -41,7 +41,7 @@ import { BLOCKED_EXTERNAL_CHANNELS } from './blockedLiveChannels';
 
 // ---------------------------------------------------------------------------
 // Caminhos — EXTERNAL_CATALOG_DIR na VPS aponta para o deploy real; em dev o
-// default é o data/ do working directory (mesmo padrão do nixplayCatalog.ts).
+// default é o data/ do working directory.
 // ---------------------------------------------------------------------------
 export function externalCatalogDir(): string {
   return process.env.EXTERNAL_CATALOG_DIR || path.join(process.cwd(), "data");

@@ -6,6 +6,7 @@ import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
   ANIDIGITAL_BASE,
   buildAnidigitalWrapperHtml,
+  invalidateAnidigitalByMediaUrl,
   isAnidigitalCdnUrl,
   resolveAnidigitalStream,
   rewriteAnidigitalPlaylist,
@@ -195,6 +196,9 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     });
     if (!upstream.ok) {
       clearTimeout(timer);
+      // Manifesto morto (401/403/404/410): invalida resolução + marca a
+      // URL pra o catálogo SQLite não ressuscitá-la.
+      invalidateAnidigitalByMediaUrl(targetUrl, upstream.status);
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
@@ -208,6 +212,8 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     }
     const trimmed = text.trimStart();
     if (!trimmed.startsWith("#EXTM3U") || trimmed.startsWith("<")) {
+      // 200 com HTML de erro = token morto disfarçado (404 sentinela).
+      invalidateAnidigitalByMediaUrl(targetUrl, 404);
       return res.status(502).send("Manifesto HLS inválido");
     }
 
@@ -286,10 +292,9 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
     });
     if (!upstream.ok && upstream.status !== 206) {
       clearTimeout(timer);
-      // Sem API de invalidação exportada pelo resolver (cache privado em
-      // anidigitalResolver.ts, fora do escopo): 401/403/404/410 aqui não
-      // têm como derrubar a resolução em cache. Mitigação: ?force=1 nas
-      // rotas de lookup/iframe força re-resolução manual.
+      // Segmento 401/403/404/410 = token morto: derruba a resolução
+      // cacheada daquela pasta e marca a URL (catálogo não ressuscita).
+      invalidateAnidigitalByMediaUrl(targetUrl, upstream.status);
       return res.status(502).send(`Segment HTTP ${upstream.status}`);
     }
     if (!upstream.body) {

@@ -16,7 +16,7 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
   buildStreamberryWrapperHtml,
-  clearStreamberryCache,
+  invalidateStreamberryByMediaUrl,
   isSafeStreamberryMediaUrl,
   isStreamberryCdnUrl,
   resolveStreamberryProviderStream,
@@ -37,25 +37,23 @@ export function isStreamberryUpstreamGoneStatus(status: number): boolean {
 }
 
 /**
- * A invalidação é global (clearStreamberryCache não aceita chave) e um
- * token morto gera rajada de 403/404 de segmentos: no máximo uma limpeza
- * a cada 30s, senão cada segmento derruba o cache de todos os títulos e
- * vira tempestade de re-resolução.
+ * Invalidação cirúrgica: token morto derruba só a resolução daquele
+ * título (match por m3u8/pasta em invalidateStreamberryByMediaUrl), sem
+ * clear global nem throttle — rajada de segmentos do mesmo token é
+ * idempotente (segunda chamada não acha mais nada) e os demais títulos
+ * seguem cacheados.
  */
 export function shouldInvalidateStreamberryCache(
   status: number,
-  lastInvalidationAt: number,
-  now: number
+  _lastInvalidationAt?: number,
+  _now?: number
 ): boolean {
-  return isStreamberryUpstreamGoneStatus(status) && now - lastInvalidationAt >= 30000;
+  return isStreamberryUpstreamGoneStatus(status);
 }
 
-let lastStreamberryCacheInvalidationAt = 0;
-function invalidateStreamberryCacheThrottled(status: number): void {
-  const now = Date.now();
-  if (!shouldInvalidateStreamberryCache(status, lastStreamberryCacheInvalidationAt, now)) return;
-  lastStreamberryCacheInvalidationAt = now;
-  clearStreamberryCache();
+function invalidateStreamberryDeadMedia(status: number, mediaUrl: string): void {
+  if (!shouldInvalidateStreamberryCache(status)) return;
+  invalidateStreamberryByMediaUrl(mediaUrl);
 }
 
 /**
@@ -281,10 +279,10 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     });
     if (!upstream.ok && upstream.status !== 206) {
       if (timer) clearTimeout(timer);
-      // 401/403/404/410 = URL resolvida morta/expirada: derruba o cache de
-      // resolução (throttled) para a próxima abertura re-resolver em vez de
-      // reusar o mesmo m3u8 morto até o TTL.
-      invalidateStreamberryCacheThrottled(upstream.status);
+      // 401/403/404/410 = URL resolvida morta/expirada: derruba só a
+      // resolução deste título para a próxima abertura re-resolver em vez
+      // de reusar o mesmo m3u8 morto até o TTL.
+      invalidateStreamberryDeadMedia(upstream.status, targetUrl);
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
@@ -305,7 +303,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       if (!isStreamberryManifestText(text)) {
         // 200 com HTML de login/erro = resolução morta disfarçada: mesma
         // invalidação dos status "gone" (404 é só o código sentinela aqui).
-        invalidateStreamberryCacheThrottled(404);
+        invalidateStreamberryDeadMedia(404, targetUrl);
         return res.status(502).send("Manifesto HLS inválido");
       }
       const rewritten = rewriteStreamberryPlaylist(text, finalUrl, (absUrl) =>

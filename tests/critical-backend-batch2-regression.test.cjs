@@ -92,10 +92,6 @@ const saimo = loadPureFunctions('server/routes/saimoRoutes.ts', [
   SAIMO_EN_AUDIO_LANGS: ['en', 'eng'],
   isHlsSourceUrl: (u) => /\.m3u8($|\?)/i.test(u),
 });
-const vidsrc = loadPureFunctions('server/routes/vidsrcRoutes.ts', [
-  'isVidsrcTokenInvalidStatus', 'vidsrcNegativeCacheTtlMs',
-  'vidsrcTokenExpiresAtMs', 'isVidsrcTokenUsable', 'vidsrcTokenCacheExpiryMs',
-]);
 const mixdrop = loadPureFunctions('server/routes/mixdrop.ts', ['mixdropNegativeCacheTtlMs']);
 const mixdropProxy = loadPureFunctions('server/services/mixdropProxy.ts', ['isMixdropTokenInvalidStatus']);
 
@@ -109,7 +105,6 @@ test('cache negativo: transitório ≤60s, definitivo mantém TTL longo', () => 
   assert.ok(http.negativeCacheTtlMs('transient', 15 * 60 * 1000) <= 60 * 1000);
   assert.equal(http.negativeCacheTtlMs('definitive', 15 * 60 * 1000), 15 * 60 * 1000);
   assert.ok(mixdrop.mixdropNegativeCacheTtlMs(503) <= 60 * 1000);
-  assert.ok(vidsrc.vidsrcNegativeCacheTtlMs(429) <= 60 * 1000);
 });
 
 test('check-season: vazio/parcial não congela; completo mantém TTL por origem', () => {
@@ -198,16 +193,8 @@ test('saimo: pinning ordena fonte pinada e negativo por último; áudio por/pob 
   assert.equal(saimo.pickSaimoAudioTrackIndex(['eng', 'por'], 'dub'), 1);
 });
 
-test('vidsrc/mixdrop: token expirado inutilizável; status de token morto', () => {
-  const jwt = (exp) => `${Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url')}.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.s`;
-  const now = 1_700_000_000_000;
-  assert.equal(vidsrc.vidsrcTokenExpiresAtMs(jwt(1700003600)), 1700003600000);
-  assert.equal(vidsrc.isVidsrcTokenUsable(jwt(1700003600), now), true);
-  assert.equal(vidsrc.isVidsrcTokenUsable(jwt(1699990000), now), false, 'expirado nunca é válido');
-  assert.ok(vidsrc.vidsrcTokenCacheExpiryMs(jwt(1700003600), now) <= 1700003600000);
+test('mixdrop: status de token morto', () => {
   for (const s of [401, 403, 404, 410]) {
-    assert.equal(vidsrc.isVidsrcTokenInvalidStatus(s), true);
     assert.equal(mixdropProxy.isMixdropTokenInvalidStatus(s), true);
   }
-  assert.equal(vidsrc.isVidsrcTokenInvalidStatus(503), false);
 });

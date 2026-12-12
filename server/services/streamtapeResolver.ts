@@ -1,3 +1,6 @@
+import { createSharedFileCache } from './sharedFileCache';
+import { createProviderCircuitBreaker } from './providerCircuitBreaker';
+
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const pageHosts = ['streamtape.com', 'streamtape.net', 'streamtape.cc', 'streamtape.site'];
 const isHost = (host: string, roots: string[]) => roots.some(root => host === root || host.endsWith('.' + root));
@@ -127,9 +130,45 @@ export function streamtapeNegativeCacheTtlMs(
   return Math.max(0, Math.min(60000, requestedMs));
 }
 
-export function createStreamtapeResolver(options: { timeoutMs?: number; phaseTimeoutMs?: number; ttlMs?: number; negativeTtlMs?: number } = {}) {
-  const cache = new Map<string, { result: StreamtapeResolution; expires: number }>();
-  const negativeCache = new Map<string, { result: StreamtapeResolution; expires: number }>();
+type CachedResolution = { result: StreamtapeResolution; expires: number };
+const isCachedResolution = (value: unknown): value is CachedResolution => {
+  const v = value as CachedResolution | null;
+  return !!v && typeof v === 'object' && typeof v.expires === 'number' &&
+    !!v.result && typeof v.result === 'object' &&
+    (typeof v.result.directUrl === 'string' || v.result.directUrl === null);
+};
+
+export function createStreamtapeResolver(options: {
+  timeoutMs?: number; phaseTimeoutMs?: number; ttlMs?: number; negativeTtlMs?: number;
+  /** Margem de expiração: token a <margem de vencer é renovado antes de
+   * ser entregue (o play não nasce com token morrendo). Padrão 60s. */
+  expiryMarginMs?: number;
+  /** Cache compartilhado entre workers PM2 (arquivo atômico). Testes podem
+   * apontar filePath próprio; desligado automaticamente em teste. */
+  sharedCacheFile?: string;
+  sharedCacheEnabled?: boolean;
+} = {}) {
+  // Resolução + negativo no mesmo arquivo compartilhado (prefixos r:/n:):
+  // health num worker e iframe no outro reusam o mesmo token, e a
+  // invalidação (tombstone) propaga pros dois.
+  const shared = createSharedFileCache<CachedResolution>({
+    name: 'streamtape-resolve-cache.json',
+    filePath: options.sharedCacheFile,
+    enabled: options.sharedCacheEnabled,
+    maxEntries: 1000,
+    validate: isCachedResolution,
+  });
+  const cache = {
+    get: (id: string) => shared.get('r:' + id),
+    set: (id: string, value: CachedResolution) => shared.set('r:' + id, value, value.expires),
+    delete: (id: string) => shared.delete('r:' + id),
+  };
+  const negativeCache = {
+    get: (id: string) => shared.get('n:' + id),
+    set: (id: string, value: CachedResolution) => shared.set('n:' + id, value, value.expires),
+    delete: (id: string) => shared.delete('n:' + id),
+  };
+  const breaker = createProviderCircuitBreaker();
   // `refresh` marca jobs que já nasceram como renovação forçada: refreshes
   // concorrentes compartilham esse job, mas um refresh que chega durante um
   // job comum (que pode devolver o token que acabou de morrer) encadeia uma
@@ -228,29 +267,55 @@ export function createStreamtapeResolver(options: { timeoutMs?: number; phaseTim
       );
     }
     const hit = cache.get(clean);
-    if (!refresh && hit && hit.expires > Date.now()) return Promise.resolve(hit.result);
-    if (!refresh) {
+    const margin = options.expiryMarginMs ?? 60000;
+    // Margem de expiração: token a menos da margem de vencer NÃO é
+    // entregue — renova antes (stale-if-error abaixo cobre a renovação
+    // falhar com o token antigo ainda tecnicamente válido).
+    if (!refresh && hit && hit.expires > Date.now() + margin) return Promise.resolve(hit.result);
+    if (!refresh && !(hit && hit.expires > Date.now())) {
       const negative = negativeCache.get(clean);
       if (negative && negative.expires > Date.now()) return Promise.resolve(negative.result);
       if (negative) negativeCache.delete(clean);
     }
-    cache.delete(clean);
+    // Freio por provedor: upstream em 429/5xx/rede repetido abre o
+    // breaker e a resolução falha rápido. Refresh (proxy provou token
+    // morto) fura o freio — é o caminho de recuperação do play atual.
+    if (!breaker.allow('streamtape', { force: refresh })) {
+      const blocked: StreamtapeResolution = { directUrl: null, failure: { stage: 'embed', code: 'circuit_open', status: 429 } };
+      if (hit && hit.expires > Date.now()) return Promise.resolve(hit.result);
+      return Promise.resolve(blocked);
+    }
     negativeCache.delete(clean);
     const promise = load(clean).then(result => {
       if (result.directUrl) {
+        breaker.recordSuccess('streamtape');
         negativeCache.delete(clean);
-        if (cache.size >= 500) cache.delete(cache.keys().next().value!);
         cache.set(clean, { result, expires: Date.now() + (options.ttlMs ?? 20 * 60 * 1000) });
-      } else {
-        // Token/arquivo morto nunca fica em cache positivo; transitório
-        // (429/5xx) ganha negativo curto pra não martelar o upstream.
-        if (isStreamtapeTokenInvalidStatus(result.failure?.status)) cache.delete(clean);
-        const negativeTtl = streamtapeNegativeCacheTtlMs(result.failure, options.negativeTtlMs ?? 30000);
-        if (negativeTtl > 0) {
-          if (negativeCache.size >= 500) negativeCache.delete(negativeCache.keys().next().value!);
-          negativeCache.set(clean, { result, expires: Date.now() + negativeTtl });
-        }
+        return result;
       }
+      const status = result.failure?.status;
+      if (status === 429 || (typeof status === 'number' && status >= 500) ||
+          result.failure?.code === 'network' || result.failure?.code === 'timeout') {
+        breaker.recordTransientFailure('streamtape');
+      } else {
+        breaker.recordDefinitive('streamtape');
+      }
+      // Token/arquivo morto nunca fica em cache positivo; transitório
+      // (429/5xx) ganha negativo curto pra não martelar o upstream.
+      if (isStreamtapeTokenInvalidStatus(status)) cache.delete(clean);
+      const negativeTtl = streamtapeNegativeCacheTtlMs(result.failure, options.negativeTtlMs ?? 30000);
+      if (negativeTtl > 0) {
+        negativeCache.set(clean, { result, expires: Date.now() + negativeTtl });
+      }
+      // Stale-if-error: renovação falhou mas o token anterior ainda não
+      // expirou de fato (só entrou na margem) — entrega ele em vez de
+      // derrubar um play viável. Refresh explícito não usa stale: quem
+      // pediu refresh provou que o token atual morreu.
+      if (!refresh && hit && hit.expires > Date.now() &&
+          !isStreamtapeTokenInvalidStatus(status)) {
+        return hit.result;
+      }
+      if (!hit || hit.expires <= Date.now()) cache.delete(clean);
       return result;
     }).finally(() => {
       if (inflight.get(clean)?.promise === promise) inflight.delete(clean);

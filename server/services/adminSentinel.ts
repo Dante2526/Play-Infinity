@@ -1,11 +1,49 @@
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
 import { probeLiveStreamUrl } from "../routes/iptv";
-import { probeChannelServers } from "./liveChannelProbe";
+import {
+  probeChannelServers,
+  channelSourceInfo,
+  hasResolverNegativeCache,
+  type SignalResult,
+} from "./liveChannelProbe";
+import {
+  groupChannelAlerts,
+  sentinelBadge,
+  isDismissalActive,
+  isAlertExpired,
+  alertStateSignature,
+  type AlertDismissal,
+  type ChannelAlertGroup,
+  type SentinelBadge,
+} from "./sentinelShared";
 import { getEncontreiResolverStatus } from "./encontreiResolver";
 import { getVizerCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
 import { INITIAL_LIVE_CHANNELS } from "../../src/data/liveChannels";
 import { getPublicLiveChannels } from './externalCatalog';
+
+/**
+ * Guardião Byte / Sentinela — letras A–F do plano:
+ *  A. Alertas de canal agrupados por fonte/base no painel (alertGroups +
+ *     badge com canais/grupos), em vez de 70+ itens individuais.
+ *  B. Probe justo (liveChannelProbe/iptv): sem hairpin, timeout em tudo,
+ *     403/timeout/stale = inconclusivo, re-sondagem de fontes com cache
+ *     negativo de 45s só após 52s, e janela do breaker de fonte (30 min)
+ *     não confirma nem perpetua queda.
+ *  C. Anti-fantasma: alerta inconclusivo/sem titular/pausado expira,
+ *     detectedAt original é preservado, isProbing tem teto (watchdog).
+ *  D. Instância: estado compartilhado via Firestore — a secundária serve o
+ *     snapshot da primária e o check-now dela vira solicitação à primária
+ *     (resposta honesta quando pendente), sem badge oscilando.
+ *  E. Dispensar/resolver em massa por grupo/fonte (semântica em
+ *     sentinelShared.AlertDismissal), filtro fonte/statusCode no painel,
+ *     push-resumo para confirmações escalonadas e re-notificação só em
+ *     mudança de estado (assinatura), sem re-push por cooldown.
+ *  F. Poda automática configurável (desligada por padrão — nenhuma
+ *     varredura acontece até o admin ligar): canal confirmado fora há
+ *     N dias é ocultado via blockedChannelIds (mecanismo existente,
+ *     reversível), com registro em prunedRegistry.
+ */
 
 export interface SentinelAlert {
   id: string;
@@ -15,29 +53,81 @@ export interface SentinelAlert {
   level: "info" | "warning" | "error";
   actionTab: "channels" | "bugs" | "health" | "deploy" | "users";
   actionUrl: string;
+  /** Primeira detecção do episódio — preservado entre baterias (letra C). */
   detectedAt: number;
   metadata?: Record<string, any>;
+}
+
+export interface SentinelSuspect {
+  channelId: string;
+  channelName: string;
+  source: string;
+  sourceLabel: string;
+  statusCode: number;
+  error?: string;
+  reason?: string;
+  state: "suspeito" | "inconclusivo" | "aguardando-re-sondagem";
+  detectedAt: number;
+  lastSeenAt: number;
+}
+
+export interface PrunedChannelRecord {
+  channelId: string;
+  channelName: string;
+  source: string;
+  sourceLabel: string;
+  downSince: number;
+  prunedAt: number;
+  afterDays: number;
+}
+
+export interface PruneConfig {
+  enabled: boolean;
+  afterDays: number;
 }
 
 export interface SentinelStatus {
   mood: "happy" | "warning" | "alert";
   activeAlerts: SentinelAlert[];
+  /** Alertas de canal agrupados por fonte/base (letra A). */
+  alertGroups: ChannelAlertGroup[];
+  /** Badge claro: canais fora, grupos, outros alertas, dispensados. */
+  badge: SentinelBadge;
+  /** Falhas ainda não confirmadas / inconclusivas (não entram no badge). */
+  suspects: SentinelSuspect[];
+  prunedChannels: PrunedChannelRecord[];
+  pruneConfig: PruneConfig;
   lastCheckTime: number;
   monitoredCounts: {
     channelsTotal: number;
     channelsDown: number;
+    channelsSuspect: number;
+    dismissedDown: number;
     pendingBugs: number;
     cookieOk: boolean;
     vizerOk: boolean;
     activeAdmins: number;
   };
   isProbing: boolean;
+  instance: {
+    id: string;
+    isPrimary: boolean;
+    /** true quando o status veio do snapshot compartilhado da primária. */
+    shared: boolean;
+    snapshotAt?: number;
+    /** Snapshot velho demais para confiar como "agora" (primária parada?). */
+    stale?: boolean;
+  };
 }
 
-// Estado em memória do Sentinela
+// Estado em memória do Sentinela (instância primária é a dona; ver letra D)
 const activeAlerts = new Map<string, SentinelAlert>();
-const notifiedHistory = new Map<string, number>(); // alertId -> timestamp do último push enviado
-const PUSH_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 horas de intervalo anti-spam para o mesmo alerta
+const suspects = new Map<string, SentinelSuspect>(); // alertId -> suspeito
+const dismissals = new Map<string, AlertDismissal>(); // alertId -> dispensa
+// Assinatura do estado já notificado por push (letra E): re-notifica só
+// quando a assinatura muda ou o episódio é novo (assinatura apagada na
+// recuperação). Substitui o re-push por cooldown de 2h.
+const notifiedState = new Map<string, string>(); // alertId -> assinatura
 // Contador de rodadas consecutivas em que cada canal falhou. O push só é
 // disparado após CHANNEL_FAILS_BEFORE_PUSH rodadas seguidas fora do ar
 // (baterias espaçadas de CHECK_INTERVAL_MS = 20 min), evitando notificar
@@ -45,6 +135,24 @@ const PUSH_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 horas de intervalo anti-spam p
 // mesmo erro nas duas rodadas — erro é erro, independente do motivo.
 const channelConsecutiveFails = new Map<string, number>();
 const CHANNEL_FAILS_BEFORE_PUSH = 2;
+// Episódio atual de cada canal: primeira detecção (detectedAt original),
+// confirmação (base da poda, letra F) e última falha REAL sondada (base
+// da janela do breaker de fonte, letra B).
+const firstDetectedAt = new Map<string, number>();
+const confirmedDownSince = new Map<string, number>();
+const lastRealFailureAt = new Map<string, number>();
+const inconclusiveStreak = new Map<string, number>();
+const prunedRegistry = new Map<string, PrunedChannelRecord>();
+
+// Poda (letra F): DESLIGADA por padrão — a lógica fica pronta, mas nenhuma
+// varredura acontece até o admin ligar no painel ou via env
+// SENTINEL_PRUNE_AFTER_DAYS=<dias> (que já liga com esse prazo).
+const envPruneDays = Number(process.env.SENTINEL_PRUNE_AFTER_DAYS || 0);
+let pruneConfig: PruneConfig = {
+  enabled: envPruneDays > 0 || process.env.SENTINEL_PRUNE_ENABLED === "1",
+  afterDays: envPruneDays > 0 ? envPruneDays : 14,
+};
+const PRUNE_MAX_PER_BATTERY = 5;
 
 // Intervalo entre baterias automáticas de verificação de canais (20 min).
 // IMPORTANTE: este timer vive no PROCESSO do servidor (daemon PM2 na VPS),
@@ -54,134 +162,414 @@ const CHANNEL_FAILS_BEFORE_PUSH = 2;
 // colaterais). O único gatilho de verificação é o daemon de 20 em 20 min
 // (mais o botão "Testar Agora", que é manual e não interfere no ciclo).
 const CHECK_INTERVAL_MS = 20 * 60 * 1000;
+// Re-sondagem de fontes com cache negativo do resolver (45s): só depois de
+// 52s o resultado é uma sondagem de verdade, não o cache da falha anterior.
+const RECHECK_AFTER_NEGATIVE_CACHE_MS = 52_000;
+// Breaker de fonte do resolver externo: 30 min bloqueada após 2 falhas.
+// Dentro dessa janela um 502 do resolver pode ser só o breaker — não
+// confirma queda nova nem estende a existente (letra B).
+const SOURCE_BREAKER_WINDOW_MS = 32 * 60 * 1000;
+// Anti-fantasma (letra C): alerta não re-confirmado em 2h expira da exibição
+// (Sentinela pausado, canal sem titular, órfão de restart).
+const ALERT_TTL_MS = 2 * 60 * 60 * 1000;
+// Inconclusivo repetido: após 3 baterias seguidas sem prova, o episódio
+// (alerta + streak) expira em vez de virar fantasma eterno.
+const INCONCLUSIVE_EXPIRE_STREAK = 3;
+// Watchdog do isProbing: bateria nenhuma pode travar o Sentinela para sempre.
+const PROBING_MAX_MS = 15 * 60 * 1000;
 
-// Doc do Firestore onde o ciclo é persistido entre restarts/instâncias.
+// Doc do Firestore onde o ciclo + snapshot compartilhado são persistidos.
 const SENTINEL_CYCLE_DOC = "sentinel_cycle"; // system_settings/sentinel_cycle
 
 let isProbing = false;
+let probingStartedAt = 0;
+let probingGeneration = 0;
 let lastCheckTime = 0;
+let lastHandledCheckRequestAt = 0;
+let deferredRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastMonitoredCounts = {
   channelsTotal: INITIAL_LIVE_CHANNELS.length,
   channelsDown: 0,
+  channelsSuspect: 0,
+  dismissedDown: 0,
   pendingBugs: 0,
   cookieOk: true,
   vizerOk: true,
   activeAdmins: 0,
 };
 
+export function sentinelInstanceId(): string {
+  return process.env.NODE_APP_INSTANCE ?? "0";
+}
+
+export function isPrimaryInstance(): boolean {
+  const instance = process.env.NODE_APP_INSTANCE;
+  return instance === undefined || instance === "0";
+}
+
+function probingActive(now = Date.now()): boolean {
+  return isProbing && now - probingStartedAt <= PROBING_MAX_MS;
+}
+
+/** Upsert preservando o detectedAt original do episódio (letra C). */
+function upsertAlert(alert: SentinelAlert, now: number): SentinelAlert {
+  const existing = activeAlerts.get(alert.id);
+  const merged: SentinelAlert = {
+    ...alert,
+    detectedAt: existing ? existing.detectedAt : alert.detectedAt,
+    metadata: { ...(alert.metadata || {}), lastSeenAt: now },
+  };
+  activeAlerts.set(alert.id, merged);
+  return merged;
+}
+
+/** Apaga todo o estado de episódio de um canal (recuperação/expiração). */
+function clearChannelEpisode(alertId: string): void {
+  activeAlerts.delete(alertId);
+  suspects.delete(alertId);
+  channelConsecutiveFails.delete(alertId);
+  firstDetectedAt.delete(alertId);
+  confirmedDownSince.delete(alertId);
+  lastRealFailureAt.delete(alertId);
+  inconclusiveStreak.delete(alertId);
+  notifiedState.delete(alertId);
+  dismissals.delete(alertId);
+}
+
+/** Varre alertas expirados (TTL) — anti-fantasma na leitura e na bateria. */
+function expireStaleAlerts(now: number): number {
+  let expired = 0;
+  for (const alert of Array.from(activeAlerts.values())) {
+    if (!isAlertExpired(alert, now, ALERT_TTL_MS)) continue;
+    if (alert.id.startsWith("channel:")) clearChannelEpisode(alert.id);
+    else {
+      activeAlerts.delete(alert.id);
+      notifiedState.delete(alert.id);
+      dismissals.delete(alert.id);
+    }
+    expired++;
+  }
+  // Suspeitos velhos também não ficam pendurados no painel.
+  for (const [alertId, suspect] of Array.from(suspects.entries())) {
+    if (now - suspect.lastSeenAt > ALERT_TTL_MS) suspects.delete(alertId);
+  }
+  if (expired > 0) {
+    console.log(`[AdminSentinel] ${expired} alerta(s) expirado(s) sem re-confirmação (anti-fantasma).`);
+  }
+  return expired;
+}
+
 // =========================================================================
-// PERSISTÊNCIA DO CICLO (Firestore)
+// PERSISTÊNCIA DO CICLO + SNAPSHOT COMPARTILHADO (Firestore) — letras D/E/F
 // O intervalo de 20 min é do processo do servidor e não depende do navegador
 // (abrir/fechar/recarregar o painel não interfere em nada). Para o ciclo
-// sobreviver também a restarts do processo — deploy, crash, reboot da VPS,
-// "o mundo acabar" — e para as 2 instâncias do cluster PM2 (#0/#1, que têm
-// memórias separadas) não divergirem, o essencial é gravado no Firestore ao
-// fim de cada bateria e restaurado no início da próxima:
-//   - channelFails:  streaks de falha consecutiva por canal (dupla verificação)
-//   - notifiedAt:    último push por alerta (cooldown anti-spam global de 2h)
-//   - lastBatteryAt: hora da última verificação (exibida no painel)
+// sobreviver a restarts e para as 2 instâncias do cluster PM2 (#0/#1, com
+// memórias separadas) enxergarem O MESMO estado, a primária grava no fim de
+// cada bateria, em system_settings/sentinel_cycle:
+//   - streaks/episódios/dispensas/assinaturas de push/pruned/config de poda
+//   - snapshot do painel (alertas, suspeitos, contadores) que a secundária
+//     serve em /status — badge não oscila mais entre instâncias.
+// A secundária nunca sobrescreve o snapshot: ações dela (dispensar, config)
+// escrevem só o campo respectivo, mesclado com o que já está no doc.
 // =========================================================================
+
+function serializeMap<V>(map: Map<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  map.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+}
 
 async function persistCycleState(): Promise<void> {
   const db = getAdminDb();
   if (!db) return; // Sem Firestore (dev local) o ciclo vive apenas em memória
+  if (!isPrimaryInstance()) return; // Snapshot é da primária (letra D)
   try {
-    const channelFails: Record<string, number> = {};
-    channelConsecutiveFails.forEach((streak, alertId) => {
-      if (streak > 0) channelFails[alertId] = streak;
-    });
-    const notifiedAt: Record<string, number> = {};
-    notifiedHistory.forEach((ts, alertId) => {
-      notifiedAt[alertId] = ts;
-    });
-    await db.collection("system_settings").doc(SENTINEL_CYCLE_DOC).set({
-      lastBatteryAt: lastCheckTime || Date.now(),
-      channelFails,
-      notifiedAt,
-      savedAt: Date.now(),
-    });
+    const now = Date.now();
+    expireStaleAlerts(now);
+    await db.collection("system_settings").doc(SENTINEL_CYCLE_DOC).set(
+      {
+        lastBatteryAt: lastCheckTime || now,
+        channelFails: serializeMap(channelConsecutiveFails),
+        firstDetectedAt: serializeMap(firstDetectedAt),
+        confirmedDownSince: serializeMap(confirmedDownSince),
+        lastRealFailureAt: serializeMap(lastRealFailureAt),
+        inconclusiveStreaks: serializeMap(inconclusiveStreak),
+        notifiedState: serializeMap(notifiedState),
+        dismissals: serializeMap(dismissals),
+        prunedRegistry: serializeMap(prunedRegistry),
+        pruneConfig,
+        snapshot: {
+          alerts: Array.from(activeAlerts.values()),
+          suspects: Array.from(suspects.values()),
+          monitoredCounts: { ...lastMonitoredCounts },
+          lastCheckTime,
+          snapshotAt: now,
+          instanceId: sentinelInstanceId(),
+        },
+        savedAt: now,
+      },
+      { merge: true }
+    );
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao persistir ciclo no Firestore:", err?.message || err);
   }
 }
 
-async function restoreCycleState(): Promise<void> {
+function mergeNumberMap(target: Map<string, number>, raw: any, keep: "max" | "min"): number {
+  if (!raw || typeof raw !== "object") return 0;
+  let merged = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "number" || value <= 0) continue;
+    const current = target.get(key);
+    if (current === undefined || (keep === "max" ? value > current : value < current)) {
+      target.set(key, value);
+      merged++;
+    }
+  }
+  return merged;
+}
+
+async function readCycleDoc(): Promise<any | null> {
   const db = getAdminDb();
-  if (!db) return;
+  if (!db) return null;
   try {
     const snap = await db.collection("system_settings").doc(SENTINEL_CYCLE_DOC).get();
-    if (!snap.exists) return;
-    const data: any = snap.data() || {};
+    return snap.exists ? snap.data() || {} : {};
+  } catch (err: any) {
+    console.warn("[AdminSentinel] Falha ao ler ciclo do Firestore:", err?.message || err);
+    return null;
+  }
+}
 
-    // Mescla conservadora: SEMPRE o maior streak e o anti-spam mais recente,
-    // tanto para sobreviver a restarts quanto para as instâncias do cluster
-    // manterem uma única visão do ciclo.
-    let restoredFails = 0;
-    if (data.channelFails && typeof data.channelFails === "object") {
-      for (const [alertId, streak] of Object.entries(data.channelFails)) {
-        if (typeof streak !== "number" || streak <= 0) continue;
-        const current = channelConsecutiveFails.get(alertId) || 0;
-        if (streak > current) {
-          channelConsecutiveFails.set(alertId, streak);
-          restoredFails++;
+async function restoreCycleState(): Promise<void> {
+  const data = await readCycleDoc();
+  if (!data) return;
+  try {
+    // Mescla conservadora: maior streak, detectedAt/downSince mais antigos
+    // (episódio original), falha real mais recente — sobrevive a restarts e
+    // mantém as instâncias com uma única visão do ciclo.
+    let restored = 0;
+    restored += mergeNumberMap(channelConsecutiveFails, data.channelFails, "max");
+    restored += mergeNumberMap(firstDetectedAt, data.firstDetectedAt, "min");
+    restored += mergeNumberMap(confirmedDownSince, data.confirmedDownSince, "min");
+    restored += mergeNumberMap(lastRealFailureAt, data.lastRealFailureAt, "max");
+    restored += mergeNumberMap(inconclusiveStreak, data.inconclusiveStreaks, "max");
+
+    if (data.notifiedState && typeof data.notifiedState === "object") {
+      for (const [alertId, signature] of Object.entries(data.notifiedState)) {
+        if (typeof signature === "string" && !notifiedState.has(alertId)) {
+          notifiedState.set(alertId, signature);
+          restored++;
         }
       }
     }
-
-    let restoredNotified = 0;
+    // Compatibilidade com o formato antigo (notifiedAt/cooldown): quem já
+    // foi notificado antes do upgrade não recebe push repetido do mesmo
+    // episódio — assinatura "legacy" casa com qualquer estado de canal.
     if (data.notifiedAt && typeof data.notifiedAt === "object") {
-      for (const [alertId, ts] of Object.entries(data.notifiedAt)) {
-        if (typeof ts !== "number") continue;
-        const current = notifiedHistory.get(alertId) || 0;
-        if (ts > current) {
-          notifiedHistory.set(alertId, ts);
-          restoredNotified++;
+      for (const alertId of Object.keys(data.notifiedAt)) {
+        if (!notifiedState.has(alertId)) notifiedState.set(alertId, "legacy");
+      }
+    }
+    if (data.dismissals && typeof data.dismissals === "object") {
+      for (const [alertId, dismissal] of Object.entries<any>(data.dismissals)) {
+        if (dismissal && typeof dismissal.episodeDetectedAt === "number" && !dismissals.has(alertId)) {
+          dismissals.set(alertId, dismissal as AlertDismissal);
+          restored++;
         }
       }
     }
-
+    if (data.prunedRegistry && typeof data.prunedRegistry === "object") {
+      for (const [channelId, record] of Object.entries<any>(data.prunedRegistry)) {
+        if (record && typeof record.prunedAt === "number" && !prunedRegistry.has(channelId)) {
+          prunedRegistry.set(channelId, record as PrunedChannelRecord);
+        }
+      }
+    }
+    if (data.pruneConfig && typeof data.pruneConfig === "object") {
+      // Config gravada pelo painel vence o default/env após o primeiro uso.
+      pruneConfig = {
+        enabled: data.pruneConfig.enabled === true,
+        afterDays:
+          typeof data.pruneConfig.afterDays === "number" && data.pruneConfig.afterDays > 0
+            ? data.pruneConfig.afterDays
+            : pruneConfig.afterDays,
+      };
+    }
+    // Snapshot: adota alertas/suspeitos só com a memória vazia (restart da
+    // primária) e se forem recentes — o TTL anti-fantasma filtra o resto.
+    const snapshot = data.snapshot;
+    if (snapshot && activeAlerts.size === 0 && Array.isArray(snapshot.alerts)) {
+      const now = Date.now();
+      for (const alert of snapshot.alerts as SentinelAlert[]) {
+        if (alert?.id && !isAlertExpired(alert, now, ALERT_TTL_MS)) activeAlerts.set(alert.id, alert);
+      }
+      if (Array.isArray(snapshot.suspects)) {
+        for (const suspect of snapshot.suspects as SentinelSuspect[]) {
+          if (suspect?.channelId) suspects.set(`channel:${suspect.channelId}`, suspect);
+        }
+      }
+      if (snapshot.monitoredCounts) {
+        lastMonitoredCounts = { ...lastMonitoredCounts, ...snapshot.monitoredCounts };
+      }
+    }
     if (typeof data.lastBatteryAt === "number" && data.lastBatteryAt > lastCheckTime) {
       lastCheckTime = data.lastBatteryAt;
     }
-
-    if (restoredFails > 0 || restoredNotified > 0) {
+    if (restored > 0) {
       const mins = lastCheckTime ? Math.max(0, Math.round((Date.now() - lastCheckTime) / 60000)) : "?";
-      console.log(`[AdminSentinel] Ciclo restaurado do Firestore: ${restoredFails} streak(s) de falha, ${restoredNotified} registro(s) anti-spam, última verificação há ${mins} min.`);
+      console.log(`[AdminSentinel] Ciclo restaurado do Firestore: ${restored} registro(s) de episódio/dispensa/push, última verificação há ${mins} min.`);
     }
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao restaurar ciclo do Firestore:", err?.message || err);
   }
 }
 
-const MASTER_ADMIN_EMAILS = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-
 /**
- * Retorna o status atual e humor do mascote Guardião
+ * Escrita de campo único no doc do ciclo (ações da secundária, letra D):
+ * lê o doc, mescla só o campo pedido e grava com merge — nunca sobrescreve
+ * o snapshot nem o estado de episódio da primária.
  */
-export function getSentinelStatus(): SentinelStatus {
-  const alertsList = Array.from(activeAlerts.values()).sort((a, b) => {
-    // Erros têm prioridade sobre avisos
+async function updateSharedField(
+  field: string,
+  merge: (current: any) => any
+): Promise<boolean> {
+  const db = getAdminDb();
+  if (!db) return false;
+  try {
+    const data = (await readCycleDoc()) || {};
+    await db
+      .collection("system_settings")
+      .doc(SENTINEL_CYCLE_DOC)
+      .set({ [field]: merge(data[field]), savedAt: Date.now() }, { merge: true });
+    return true;
+  } catch (err: any) {
+    console.warn(`[AdminSentinel] Falha ao atualizar campo ${field} do ciclo:`, err?.message || err);
+    return false;
+  }
+}
+
+// =========================================================================
+// STATUS (leitura pura — nunca dispara bateria)
+// =========================================================================
+
+function buildStatus(
+  alerts: SentinelAlert[],
+  suspectList: SentinelSuspect[],
+  counts: typeof lastMonitoredCounts,
+  checkTime: number,
+  instance: SentinelStatus["instance"],
+  dismissalMap: Map<string, AlertDismissal>,
+  pruned: PrunedChannelRecord[],
+  config: PruneConfig
+): SentinelStatus {
+  const now = Date.now();
+  const fresh = alerts.filter((a) => !isAlertExpired(a, now, ALERT_TTL_MS));
+  const visible = fresh.filter((a) => !isDismissalActive(dismissalMap.get(a.id), a, now));
+  const dismissedDown = fresh.length - visible.length;
+  const sorted = [...visible].sort((a, b) => {
     if (a.level === "error" && b.level !== "error") return -1;
     if (a.level !== "error" && b.level === "error") return 1;
     return b.detectedAt - a.detectedAt;
   });
-
-  let mood: "happy" | "warning" | "alert" = "happy";
-  if (alertsList.some((a) => a.level === "error")) {
-    mood = "alert";
-  } else if (alertsList.length > 0) {
-    mood = "warning";
-  }
-
+  const badge = sentinelBadge(sorted, dismissedDown);
+  let mood: SentinelStatus["mood"] = "happy";
+  if (sorted.some((a) => a.level === "error")) mood = "alert";
+  else if (sorted.length > 0) mood = "warning";
   return {
     mood,
-    activeAlerts: alertsList,
-    lastCheckTime,
-    monitoredCounts: { ...lastMonitoredCounts },
-    isProbing,
+    activeAlerts: sorted,
+    alertGroups: groupChannelAlerts(sorted),
+    badge,
+    suspects: suspectList.filter((s) => now - s.lastSeenAt <= ALERT_TTL_MS),
+    prunedChannels: [...pruned].sort((a, b) => b.prunedAt - a.prunedAt),
+    pruneConfig: { ...config },
+    lastCheckTime: checkTime,
+    monitoredCounts: {
+      ...counts,
+      channelsDown: badge.channelsDown,
+      channelsSuspect: suspectList.length,
+      dismissedDown,
+    },
+    isProbing: probingActive(now),
+    instance,
   };
 }
 
+/**
+ * Status local desta instância. Na primária é a verdade; na secundária
+ * prefira getSentinelStatusShared() (snapshot da primária, letra D).
+ */
+export function getSentinelStatus(): SentinelStatus {
+  expireStaleAlerts(Date.now());
+  return buildStatus(
+    Array.from(activeAlerts.values()),
+    Array.from(suspects.values()),
+    lastMonitoredCounts,
+    lastCheckTime,
+    { id: sentinelInstanceId(), isPrimary: isPrimaryInstance(), shared: false },
+    dismissals,
+    Array.from(prunedRegistry.values()),
+    pruneConfig
+  );
+}
+
+/**
+ * Status compartilhado (letra D): a secundária serve o snapshot gravado
+ * pela primária no Firestore, com as dispensas mais recentes aplicadas —
+ * o badge é o mesmo caindo em qualquer instância. Sem snapshot (primária
+ * nunca rodou / Firestore fora), responde o estado local marcado stale,
+ * sem fingir que é o da primária.
+ */
+export async function getSentinelStatusShared(): Promise<SentinelStatus> {
+  if (isPrimaryInstance()) return getSentinelStatus();
+  const data = await readCycleDoc();
+  const snapshot = data?.snapshot;
+  if (!snapshot || !Array.isArray(snapshot.alerts)) {
+    const local = getSentinelStatus();
+    local.instance = { ...local.instance, shared: false, stale: true };
+    return local;
+  }
+  const dismissalMap = new Map<string, AlertDismissal>(dismissals);
+  if (data.dismissals && typeof data.dismissals === "object") {
+    for (const [alertId, dismissal] of Object.entries<any>(data.dismissals)) {
+      if (dismissal && typeof dismissal.episodeDetectedAt === "number") {
+        dismissalMap.set(alertId, dismissal as AlertDismissal);
+      }
+    }
+  }
+  const pruned: PrunedChannelRecord[] =
+    data.prunedRegistry && typeof data.prunedRegistry === "object"
+      ? (Object.values(data.prunedRegistry) as PrunedChannelRecord[])
+      : Array.from(prunedRegistry.values());
+  const config: PruneConfig =
+    data.pruneConfig && typeof data.pruneConfig === "object"
+      ? {
+          enabled: data.pruneConfig.enabled === true,
+          afterDays: typeof data.pruneConfig.afterDays === "number" ? data.pruneConfig.afterDays : pruneConfig.afterDays,
+        }
+      : pruneConfig;
+  const snapshotAt = typeof snapshot.snapshotAt === "number" ? snapshot.snapshotAt : undefined;
+  return buildStatus(
+    snapshot.alerts as SentinelAlert[],
+    Array.isArray(snapshot.suspects) ? (snapshot.suspects as SentinelSuspect[]) : [],
+    { ...lastMonitoredCounts, ...(snapshot.monitoredCounts || {}) },
+    typeof snapshot.lastCheckTime === "number" ? snapshot.lastCheckTime : lastCheckTime,
+    {
+      id: sentinelInstanceId(),
+      isPrimary: false,
+      shared: true,
+      snapshotAt,
+      // Bateria é a cada 20 min; snapshot com >45 min = primária parada.
+      stale: snapshotAt ? Date.now() - snapshotAt > 45 * 60 * 1000 : true,
+    },
+    dismissalMap,
+    pruned,
+    config
+  );
+}
 /**
  * Registra o token Web Push do Painel Admin (/admin) para alertas do Guardião (Byte).
  * IMPORTANTE:
@@ -350,23 +738,507 @@ export async function sendPushToAdmins(alert: SentinelAlert): Promise<number> {
   }
 }
 
+// =========================================================================
+// PUSH: resumo para confirmações escalonadas + re-notificação só em mudança
+// de estado (letra E). Nada de re-push do mesmo episódio por cooldown:
+// a assinatura do estado notificado fica gravada e só muda com episódio
+// novo (recuperação apaga), contagem de bugs nova, domínio novo etc.
+// =========================================================================
+
+interface RecoveredChannel {
+  alertId: string;
+  channelName: string;
+  wasNotified: boolean;
+}
+
+function needsPush(alert: SentinelAlert, forcePush: boolean): boolean {
+  if (forcePush) return true;
+  const stored = notifiedState.get(alert.id);
+  if (!stored) return true;
+  if (stored === "legacy" && alert.category === "tv") return false;
+  return stored !== alertStateSignature(alert);
+}
+
+async function dispatchPushes(opts: {
+  forcePush: boolean;
+  skipPush: boolean;
+  recovered: RecoveredChannel[];
+}): Promise<void> {
+  if (opts.skipPush) return;
+  const now = Date.now();
+  const pending = Array.from(activeAlerts.values()).filter(
+    (a) => !isDismissalActive(dismissals.get(a.id), a, now) && needsPush(a, opts.forcePush)
+  );
+  const channelAlerts = pending.filter((a) => a.category === "tv");
+  const otherAlerts = pending.filter((a) => a.category !== "tv");
+
+  // Confirmações escalonadas (vários canais confirmando na mesma bateria ou
+  // na mesma re-sondagem): 1 push-resumo agrupado por fonte, nunca N pushes.
+  if (channelAlerts.length >= 2) {
+    const groups = groupChannelAlerts(channelAlerts);
+    const bySource = groups.map((g) => `${g.label}: ${g.count}`).join(" · ");
+    console.log(`[AdminSentinel] ${channelAlerts.length} canais confirmados (${bySource}). Push-resumo único.`);
+    await sendPushToAdmins({
+      id: `channel:mass_outage_${now}`,
+      category: "tv",
+      title: `🚨 Byte: ${channelAlerts.length} canais fora do ar (${groups.length} fonte${groups.length === 1 ? "" : "s"})`,
+      message: `${bySource}. Toque para ver os grupos no painel e dispensar/resolver em massa.`,
+      level: "error",
+      actionTab: "channels",
+      actionUrl: "/admin?tab=channels",
+      detectedAt: now,
+      metadata: { count: channelAlerts.length, groups: groups.map((g) => ({ key: g.key, label: g.label, count: g.count })) },
+    });
+    for (const alert of channelAlerts) notifiedState.set(alert.id, alertStateSignature(alert));
+  } else if (channelAlerts.length === 1) {
+    await sendPushToAdmins(channelAlerts[0]);
+    notifiedState.set(channelAlerts[0].id, alertStateSignature(channelAlerts[0]));
+  }
+
+  for (const alert of otherAlerts.slice(0, 3)) {
+    await sendPushToAdmins(alert);
+    notifiedState.set(alert.id, alertStateSignature(alert));
+  }
+
+  // Recuperação também é mudança de estado: resumo único quando 2+ canais
+  // que tinham sido notificados voltam juntos; volta isolada é silenciosa.
+  const recoveredNotified = opts.recovered.filter((r) => r.wasNotified);
+  if (recoveredNotified.length >= 2) {
+    const names = recoveredNotified.slice(0, 5).map((r) => r.channelName).join(", ");
+    await sendPushToAdmins({
+      id: `channel:recovered_${now}`,
+      category: "tv",
+      title: `✅ Byte: ${recoveredNotified.length} canais voltaram ao ar`,
+      message: `${names}${recoveredNotified.length > 5 ? " e outros" : ""} recuperados.`,
+      level: "info",
+      actionTab: "channels",
+      actionUrl: "/admin?tab=channels",
+      detectedAt: now,
+      metadata: { count: recoveredNotified.length },
+    });
+  }
+}
+
+// =========================================================================
+// RESULTADO DE CANAL: episódio, dupla verificação, inconclusivo, fantasma
+// =========================================================================
+
+interface ChannelRef {
+  id: string;
+  name: string;
+  servers: { url: string; isEmbed?: boolean }[];
+}
+
+function setSuspect(
+  ch: ChannelRef,
+  res: SignalResult,
+  state: SentinelSuspect["state"],
+  now: number
+): void {
+  const source = channelSourceInfo(ch.servers);
+  const alertId = `channel:${ch.id}`;
+  suspects.set(alertId, {
+    channelId: ch.id,
+    channelName: ch.name,
+    source: source.key,
+    sourceLabel: source.label,
+    statusCode: res.statusCode,
+    error: res.error,
+    reason: res.reason,
+    state,
+    detectedAt: firstDetectedAt.get(alertId) || now,
+    lastSeenAt: now,
+  });
+}
+
+/**
+ * Aplica o resultado de uma sondagem ao episódio do canal.
+ *  - online: encerra o episódio (alerta, streak, dispensa, assinatura).
+ *  - unknown/sem titular: encerra o episódio — alerta sem canal sondável
+ *    é fantasma (letra C).
+ *  - inconclusivo: não conta falha nem zera streak; 3 seguidos expiram o
+ *    episódio. Janela do breaker (reason "breaker-fonte") nem isso: só
+ *    mantém o alerta vivo sem estender downSince.
+ *  - morto conclusivo: bateria automática conta streak (alerta/push só com
+ *    dupla verificação); checagem manual não conta para o ciclo de 20 min
+ *    e só exibe o que já estava confirmado (letra D).
+ */
+function applyChannelOutcome(
+  ch: ChannelRef,
+  res: SignalResult,
+  mode: "auto" | "manual",
+  now: number,
+  recovered: RecoveredChannel[]
+): void {
+  const alertId = `channel:${ch.id}`;
+  const source = channelSourceInfo(ch.servers);
+
+  if (res.online) {
+    if (activeAlerts.has(alertId)) {
+      recovered.push({
+        alertId,
+        channelName: ch.name,
+        wasNotified: notifiedState.has(alertId),
+      });
+      console.log(`[AdminSentinel] Canal ${ch.name} recuperado e online novamente.`);
+    }
+    clearChannelEpisode(alertId);
+    return;
+  }
+
+  if (res.unknown) {
+    if (activeAlerts.has(alertId) || channelConsecutiveFails.has(alertId)) {
+      console.log(`[AdminSentinel] Canal ${ch.name} sem sinal verificável/sem titular: episódio encerrado (anti-fantasma).`);
+    }
+    clearChannelEpisode(alertId);
+    return;
+  }
+
+  if (res.inconclusive) {
+    if (!firstDetectedAt.has(alertId)) firstDetectedAt.set(alertId, now);
+    setSuspect(ch, res, "inconclusivo", now);
+    if (res.reason === "breaker-fonte") {
+      // Breaker da fonte ainda ativo: mantém o alerta confirmado vivo sem
+      // contar como nova prova de morte nem estender o downSince.
+      const existing = activeAlerts.get(alertId);
+      if (existing) {
+        existing.metadata = { ...(existing.metadata || {}), lastSeenAt: now, breakerWindow: true };
+      }
+      console.log(`[AdminSentinel] Canal ${ch.name}: resolver ainda na janela do breaker da fonte (inconclusivo, sem perpetuar).`);
+      return;
+    }
+    // Só bateria automática conta para expirar o episódio; checagem manual
+    // inconclusiva apenas registra o suspeito.
+    const streak = mode === "auto" ? (inconclusiveStreak.get(alertId) || 0) + 1 : inconclusiveStreak.get(alertId) || 0;
+    if (mode === "auto") inconclusiveStreak.set(alertId, streak);
+    const existing = activeAlerts.get(alertId);
+    if (existing) {
+      existing.metadata = { ...(existing.metadata || {}), lastSeenAt: now };
+    }
+    if (streak >= INCONCLUSIVE_EXPIRE_STREAK) {
+      console.log(`[AdminSentinel] Canal ${ch.name}: ${streak} baterias inconclusivas seguidas — episódio expirado (anti-fantasma).`);
+      clearChannelEpisode(alertId);
+    } else {
+      console.log(`[AdminSentinel] Canal ${ch.name} inconclusivo (${res.reason || res.statusCode || res.error}, ${streak}/${INCONCLUSIVE_EXPIRE_STREAK}): não conta como queda.`);
+    }
+    return;
+  }
+
+  // Morto conclusivo.
+  inconclusiveStreak.delete(alertId);
+  if (!firstDetectedAt.has(alertId)) firstDetectedAt.set(alertId, now);
+  const detectedAt = firstDetectedAt.get(alertId) || now;
+
+  const buildAlert = (failStreak: number): SentinelAlert => ({
+    id: alertId,
+    category: "tv",
+    title: `🚨 Canal ${ch.name} Fora do Ar!`,
+    message: `Nenhuma das alternativas respondeu ao teste (${res.statusCode || res.error || "Sem Sinal"}). Fonte: ${source.label}. Confira no painel.`,
+    level: "error",
+    actionTab: "channels",
+    actionUrl: "/admin?tab=channels",
+    detectedAt,
+    metadata: {
+      channelId: ch.id,
+      channelName: ch.name,
+      statusCode: res.statusCode,
+      error: res.error,
+      source: source.key,
+      sourceLabel: source.label,
+      failStreak,
+      downSince: confirmedDownSince.get(alertId) || null,
+    },
+  });
+
+  if (mode === "manual") {
+    // Checagem manual ("Testar Agora"): não conta para o ciclo de 20 min e
+    // respeita a dupla verificação na EXIBIÇÃO — canal ainda não confirmado
+    // aparece só como suspeito, nunca como alerta novo (letra D).
+    const failStreak = channelConsecutiveFails.get(alertId) || 0;
+    if (failStreak >= CHANNEL_FAILS_BEFORE_PUSH) {
+      if (!confirmedDownSince.has(alertId)) confirmedDownSince.set(alertId, now);
+      suspects.delete(alertId);
+      upsertAlert(buildAlert(failStreak), now);
+    } else {
+      setSuspect(ch, res, "suspeito", now);
+    }
+    console.log(`[AdminSentinel] Canal ${ch.name} fora do ar na checagem manual (não conta para o ciclo de 20 min).`);
+    return;
+  }
+
+  lastRealFailureAt.set(alertId, now);
+  const failStreak = (channelConsecutiveFails.get(alertId) || 0) + 1;
+  channelConsecutiveFails.set(alertId, failStreak);
+  const confirmedDown = failStreak >= CHANNEL_FAILS_BEFORE_PUSH;
+  if (!confirmedDown) {
+    setSuspect(ch, res, "suspeito", now);
+    console.log(`[AdminSentinel] Canal ${ch.name} falhou (${failStreak}/${CHANNEL_FAILS_BEFORE_PUSH}). Aguardando próxima rodada antes de exibir alerta.`);
+    return;
+  }
+  if (!confirmedDownSince.has(alertId)) confirmedDownSince.set(alertId, now);
+  suspects.delete(alertId);
+  upsertAlert(buildAlert(failStreak), now);
+}
+
+// =========================================================================
+// PODA AUTOMÁTICA (letra F) — pronta, desligada por padrão
+// Canal confirmado fora há >= afterDays é OCULTADO via blockedChannelIds
+// (system_settings/live_channels, mecanismo existente e reversível no
+// painel de canais), nunca apagado da fonte. Registro em prunedRegistry
+// permite listar e restaurar pelo Byte. Sem varredura enquanto desligada.
+// =========================================================================
+
+async function updateBlockedChannelIds(add: string[], remove: string[]): Promise<boolean> {
+  const db = getAdminDb();
+  if (!db) return false;
+  try {
+    const ref = db.collection("system_settings").doc("live_channels");
+    const snap = await ref.get();
+    const current: string[] = snap.exists && Array.isArray(snap.data()?.blockedChannelIds)
+      ? snap.data().blockedChannelIds
+      : [];
+    const next = Array.from(new Set([...current.filter((id) => !remove.includes(id)), ...add]));
+    await ref.set({ blockedChannelIds: next }, { merge: true });
+    return true;
+  } catch (err: any) {
+    console.warn("[AdminSentinel] Falha ao atualizar blockedChannelIds:", err?.message || err);
+    return false;
+  }
+}
+
+async function runPruneSweep(skipPush: boolean): Promise<void> {
+  if (!pruneConfig.enabled || pruneConfig.afterDays <= 0) return;
+  const now = Date.now();
+  const threshold = pruneConfig.afterDays * 24 * 60 * 60 * 1000;
+  const candidates = Array.from(confirmedDownSince.entries())
+    .filter(([alertId, downSince]) => {
+      if (now - downSince < threshold) return false;
+      const alert = activeAlerts.get(alertId);
+      if (!alert) return false;
+      // Canal dispensado pelo admin não é podado por baixo dos panos.
+      if (isDismissalActive(dismissals.get(alertId), alert, now)) return false;
+      return true;
+    })
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, PRUNE_MAX_PER_BATTERY);
+  if (candidates.length === 0) return;
+
+  const channelIds = candidates.map(([alertId]) => alertId.substring("channel:".length));
+  const ok = await updateBlockedChannelIds(channelIds, []);
+  if (!ok) {
+    console.warn("[AdminSentinel] Poda adiada: não foi possível ocultar canais (Firestore indisponível).");
+    return;
+  }
+  const prunedNames: string[] = [];
+  for (const [alertId, downSince] of candidates) {
+    const alert = activeAlerts.get(alertId);
+    const channelId = alertId.substring("channel:".length);
+    const record: PrunedChannelRecord = {
+      channelId,
+      channelName: alert?.metadata?.channelName || channelId,
+      source: alert?.metadata?.source || "outra",
+      sourceLabel: alert?.metadata?.sourceLabel || "Outra fonte",
+      downSince,
+      prunedAt: now,
+      afterDays: pruneConfig.afterDays,
+    };
+    prunedRegistry.set(channelId, record);
+    prunedNames.push(record.channelName);
+    clearChannelEpisode(alertId);
+  }
+  console.log(`[AdminSentinel] Poda: ${candidates.length} canal(is) ocultado(s) após ${pruneConfig.afterDays} dia(s) fora confirmado: ${prunedNames.join(", ")}.`);
+  if (!skipPush) {
+    await sendPushToAdmins({
+      id: `channel:pruned_${now}`,
+      category: "tv",
+      title: `🧹 Byte: ${candidates.length} canal(is) podado(s)`,
+      message: `${prunedNames.join(", ")} fora há ${pruneConfig.afterDays}+ dias foram ocultados (reversível no painel).`,
+      level: "warning",
+      actionTab: "channels",
+      actionUrl: "/admin?tab=channels",
+      detectedAt: now,
+      metadata: { count: candidates.length },
+    });
+  }
+}
+
+// =========================================================================
+// AÇÕES DO PAINEL: dispensar em massa, config de poda, restaurar podado
+// (auth admin é do middleware que monta /api/admin — preservada)
+// =========================================================================
+
+export async function dismissSentinelAlerts(opts: {
+  alertIds?: string[];
+  groupKey?: string;
+  days?: number;
+  by?: string;
+}): Promise<{ dismissed: number; status: SentinelStatus }> {
+  const now = Date.now();
+  const status = await getSentinelStatusShared();
+  let targets = status.activeAlerts;
+  if (opts.groupKey) {
+    targets = targets.filter((a) => (a.metadata?.source || "outra") === opts.groupKey);
+  }
+  if (Array.isArray(opts.alertIds) && opts.alertIds.length > 0) {
+    const wanted = new Set(opts.alertIds);
+    targets = targets.filter((a) => wanted.has(a.id));
+  }
+  const until =
+    typeof opts.days === "number" && opts.days > 0 ? now + opts.days * 24 * 60 * 60 * 1000 : undefined;
+  for (const alert of targets) {
+    dismissals.set(alert.id, {
+      dismissedAt: now,
+      episodeDetectedAt: alert.detectedAt,
+      ...(until ? { until } : {}),
+      ...(opts.by ? { by: opts.by } : {}),
+    });
+  }
+  if (targets.length > 0) {
+    if (isPrimaryInstance()) {
+      await persistCycleState();
+    } else {
+      // Secundária: mescla só o campo dismissals (primária adota na próxima
+      // bateria via restore; a exibição compartilhada já filtra na leitura).
+      const local = serializeMap(dismissals);
+      await updateSharedField("dismissals", (current) => ({ ...(current || {}), ...local }));
+    }
+    console.log(`[AdminSentinel] ${targets.length} alerta(s) dispensado(s)${until ? ` por ${opts.days} dia(s)` : " até o canal voltar e cair de novo"}.`);
+  }
+  return { dismissed: targets.length, status: await getSentinelStatusShared() };
+}
+
+export async function setSentinelPruneConfig(opts: {
+  enabled?: boolean;
+  afterDays?: number;
+}): Promise<{ config: PruneConfig; status: SentinelStatus }> {
+  if (typeof opts.enabled === "boolean") pruneConfig.enabled = opts.enabled;
+  if (typeof opts.afterDays === "number" && opts.afterDays >= 1 && opts.afterDays <= 365) {
+    pruneConfig.afterDays = Math.floor(opts.afterDays);
+  }
+  // Ligar a poda NÃO varre agora: vale a partir da próxima bateria.
+  if (isPrimaryInstance()) await persistCycleState();
+  else await updateSharedField("pruneConfig", () => ({ ...pruneConfig }));
+  return { config: { ...pruneConfig }, status: await getSentinelStatusShared() };
+}
+
+export async function restorePrunedChannel(
+  channelId: string
+): Promise<{ restored: boolean; status: SentinelStatus }> {
+  const record = prunedRegistry.get(channelId);
+  const ok = await updateBlockedChannelIds([], [channelId]);
+  if (ok) {
+    prunedRegistry.delete(channelId);
+    if (isPrimaryInstance()) {
+      await persistCycleState();
+    } else {
+      await updateSharedField("prunedRegistry", (current) => {
+        const next = { ...(current || {}) };
+        delete next[channelId];
+        return next;
+      });
+    }
+    console.log(`[AdminSentinel] Canal podado restaurado pelo admin: ${record?.channelName || channelId}.`);
+  }
+  return { restored: ok, status: await getSentinelStatusShared() };
+}
+
+// =========================================================================
+// BATERIA DE VERIFICAÇÃO + RE-SONDAGEM FORA DO CACHE NEGATIVO (letra B)
+// Canal de fonte com resolver (external/saimo) que falha na bateria NÃO é
+// re-sondado 2,5s depois — isso só relia o cache negativo de 45s do
+// resolver. A confirmação daquela rodada acontece numa re-sondagem diferida
+// 52s após a bateria; só ela conta o streak da rodada. Canal direto mantém
+// a retentativa imediata de 2,5s (sem cache negativo no caminho).
+// =========================================================================
+
+interface DeferredRecheck {
+  ch: ChannelRef;
+  firstResult: SignalResult;
+}
+
+async function processDeferredRechecks(items: DeferredRecheck[], skipPush = false): Promise<void> {
+  if (items.length === 0) return;
+  if (probingActive()) {
+    // Outra bateria em curso: adia sem perder a re-sondagem.
+    deferredRecheckTimer = setTimeout(() => {
+      processDeferredRechecks(items, skipPush).catch((err) =>
+        console.warn("[AdminSentinel] Falha na re-sondagem diferida:", err)
+      );
+    }, 30_000);
+    deferredRecheckTimer.unref?.();
+    return;
+  }
+  const generation = ++probingGeneration;
+  isProbing = true;
+  probingStartedAt = Date.now();
+  const recovered: RecoveredChannel[] = [];
+  try {
+    const queue = [...items];
+    await Promise.all(
+      Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          const res = await probeChannelServers(item.ch.servers, probeLiveStreamUrl, false);
+          if (res.providerDown) {
+            console.log(`[AdminSentinel] Re-sondagem de ${item.ch.name}: provedor indisponível (inconclusivo).`);
+            continue;
+          }
+          if (res.online) {
+            console.log(`[AdminSentinel] Canal ${item.ch.name} recuperado na re-sondagem fora do cache negativo (falso alarme evitado).`);
+          }
+          applyChannelOutcome(item.ch, res, "auto", Date.now(), recovered);
+        }
+      })
+    );
+    await dispatchPushes({ forcePush: false, skipPush, recovered });
+    await runPruneSweep(skipPush);
+  } catch (err: any) {
+    console.warn("[AdminSentinel] Erro na re-sondagem diferida:", err?.message || err);
+  } finally {
+    if (generation === probingGeneration) isProbing = false;
+    persistCycleState().catch(() => undefined);
+  }
+}
+
+function scheduleDeferredRechecks(items: DeferredRecheck[], skipPush = false): void {
+  if (items.length === 0) return;
+  if (deferredRecheckTimer) clearTimeout(deferredRecheckTimer);
+  console.log(`[AdminSentinel] ${items.length} canal(is) aguardando re-sondagem fora da janela do cache negativo (52s).`);
+  deferredRecheckTimer = setTimeout(() => {
+    deferredRecheckTimer = null;
+    processDeferredRechecks(items, skipPush).catch((err) =>
+      console.warn("[AdminSentinel] Falha na re-sondagem diferida:", err)
+    );
+  }, RECHECK_AFTER_NEGATIVE_CACHE_MS);
+  deferredRecheckTimer.unref?.();
+}
+
 /**
  * Executa uma rodada completa de verificação (TV Ao Vivo, Bugs, Scrapers e Sistema)
  */
 export async function runSentinelCheck(forcePush = false, skipPush = false, manual = false): Promise<SentinelStatus> {
-  if (isProbing) {
+  const now0 = Date.now();
+  if (probingActive(now0)) {
     return getSentinelStatus();
   }
-
+  if (isProbing) {
+    // Watchdog (letra C): bateria travada além do teto não bloqueia o
+    // Sentinela para sempre; a geração invalida o finally da bateria velha.
+    console.warn(`[AdminSentinel] Watchdog: bateria anterior excedeu ${PROBING_MAX_MS / 60000} min — liberando isProbing.`);
+  }
+  const generation = ++probingGeneration;
   isProbing = true;
-  const now = Date.now();
-  const alertsToNotify: SentinelAlert[] = [];
+  probingStartedAt = now0;
+  const now = now0;
+  const recovered: RecoveredChannel[] = [];
+  const deferred: DeferredRecheck[] = [];
 
   try {
-    // Restaura o ciclo persistido (streaks + anti-spam + última verificação)
-    // ANTES de qualquer decisão: garante continuidade através de restarts do
-    // processo e coerência entre as instâncias #0/#1 do cluster PM2.
+    // Restaura o ciclo persistido antes de qualquer decisão: continuidade
+    // através de restarts e coerência entre as instâncias #0/#1.
     await restoreCycleState();
+    expireStaleAlerts(now);
 
     const db = getAdminDb();
     const liveChannels = getPublicLiveChannels();
@@ -398,102 +1270,52 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       blockedIdsError = "Firebase Admin não inicializado (db = null)";
     }
 
-    // =========================================================================
-    // RESOLUÇÃO AUTOMÁTICA DE ALERTAS DE CANAIS OCULTADOS
-    // Se um canal antes alertado (channel:<id>) foi adicionado a blockedIds,
-    // removemos o alerta ativo e o histórico de push — não faz sentido avisar
-    // queda de um canal que o admin já decidiu ocultar.
-    // =========================================================================
-    if (blockedIds.length > 0) {
-      const staleChannelAlerts = Array.from(activeAlerts.keys()).filter((aid) => {
-        if (!aid.startsWith("channel:")) return false;
-        const chId = aid.substring("channel:".length);
-        return blockedIds.includes(chId);
-      });
-      for (const staleId of staleChannelAlerts) {
-        activeAlerts.delete(staleId);
-        channelConsecutiveFails.delete(staleId);
-        notifiedHistory.delete(staleId);
-      }
-      if (staleChannelAlerts.length > 0) {
-        console.log(`[AdminSentinel] ${staleChannelAlerts.length} alerta(s) de canais ocultos foram resolvidos automaticamente.`);
-      }
-    }
-
-    // =========================================================================
-    // RESOLUÇÃO AUTOMÁTICA DE ALERTAS DE CANAIS REMOVIDOS DO CATÁLOGO
-    // Se um canal antes alertado (channel:<id>) não existe mais no catálogo
-    // ativo (liveChannels), removemos o alerta ativo e o histórico para
-    // não manter alertas fantasmas eternamente.
-    // =========================================================================
+    // Canais ocultados (incl. podados) e removidos do catálogo: episódio
+    // encerrado, sem alerta fantasma.
     const activeChannelIds = new Set(liveChannels.map((c) => c.id));
-    const orphanChannelAlerts = Array.from(activeAlerts.keys()).filter((aid) => {
-      if (!aid.startsWith("channel:")) return false;
-      const chId = aid.substring("channel:".length);
-      return !activeChannelIds.has(chId);
-    });
-    for (const orphanId of orphanChannelAlerts) {
-      activeAlerts.delete(orphanId);
-      channelConsecutiveFails.delete(orphanId);
-      notifiedHistory.delete(orphanId);
+    let ghostCleared = 0;
+    for (const alertId of Array.from(activeAlerts.keys())) {
+      if (!alertId.startsWith("channel:")) continue;
+      const chId = alertId.substring("channel:".length);
+      if (blockedIds.includes(chId) || !activeChannelIds.has(chId)) {
+        clearChannelEpisode(alertId);
+        ghostCleared++;
+      }
     }
-    if (orphanChannelAlerts.length > 0) {
-      console.log(`[AdminSentinel] ${orphanChannelAlerts.length} alerta(s) de canais removidos do catálogo foram limpos.`);
+    if (ghostCleared > 0) {
+      console.log(`[AdminSentinel] ${ghostCleared} alerta(s) de canais ocultos/removidos resolvidos automaticamente.`);
     }
 
-    // =========================================================================
-    // GUARDA DE SEGURANÇA: se não conseguimos ler blockedIds, NÃO testamos
-    // canais cegamente — isso evita enxame de alertas falsos quando as regras
-    // do Firestore mudam ou quando o Admin SDK falha. Gera um alerta de sistema
-    // para o admin saber que algo está errado.
-    // =========================================================================
     if (!blockedIdsLoaded) {
-      const sysAlertId = "system:sentinel_blocked_ids_unavailable";
-      const sysAlert: SentinelAlert = {
-        id: sysAlertId,
-        category: "system",
-        title: "Sentinela não consegue ler canais ocultos",
-        message: `Não foi possível ler system_settings/live_channels (${blockedIdsError}). Verifique as regras do Firestore. Verificação de canais de TV pausada até resolver.`,
-        level: "warning",
-        actionTab: "health",
-        actionUrl: "/admin?tab=health",
-        detectedAt: now,
-        metadata: { error: blockedIdsError },
-      };
-      activeAlerts.set(sysAlertId, sysAlert);
-      const lastNotified = notifiedHistory.get(sysAlertId) || 0;
-      if (!skipPush && (forcePush || !notifiedHistory.has(sysAlertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-        alertsToNotify.push(sysAlert);
-        notifiedHistory.set(sysAlertId, now);
-      }
+      // Sem ler os ocultos, não testamos canais cegamente (enxame de falso
+      // alerta). Alerta de sistema + TTL anti-fantasma cuidam do resto:
+      // alertas de canal antigos expiram se a pausa durar demais.
+      upsertAlert(
+        {
+          id: "system:sentinel_blocked_ids_unavailable",
+          category: "system",
+          title: "Sentinela não consegue ler canais ocultos",
+          message: `Não foi possível ler system_settings/live_channels (${blockedIdsError}). Verifique as regras do Firestore. Verificação de canais de TV pausada até resolver.`,
+          level: "warning",
+          actionTab: "health",
+          actionUrl: "/admin?tab=health",
+          detectedAt: now,
+          metadata: { error: blockedIdsError },
+        },
+        now
+      );
       lastMonitoredCounts.channelsTotal = liveChannels.length;
-      lastMonitoredCounts.channelsDown = 0;
-    } else {
-      // Sistema saudável — remove alerta antigo se existir
-      if (activeAlerts.has("system:sentinel_blocked_ids_unavailable")) {
-        activeAlerts.delete("system:sentinel_blocked_ids_unavailable");
-        notifiedHistory.delete("system:sentinel_blocked_ids_unavailable");
-        console.log("[AdminSentinel] Leitura de canais ocultos restaurada.");
-      }
+    } else if (activeAlerts.has("system:sentinel_blocked_ids_unavailable")) {
+      activeAlerts.delete("system:sentinel_blocked_ids_unavailable");
+      notifiedState.delete("system:sentinel_blocked_ids_unavailable");
+      console.log("[AdminSentinel] Leitura de canais ocultos restaurada.");
     }
 
     const visibleChannels = liveChannels.filter((ch) => !blockedIds.includes(ch.id));
-    const skippedCount = liveChannels.length - visibleChannels.length;
-    if (skippedCount > 0) {
-      console.log(`[AdminSentinel] TV: testando ${visibleChannels.length} canais visíveis (saltando ${skippedCount} oculto(s)).`);
-    }
-    let downCount = 0;
-    // Flag setada quando detectamos que o provedor Xtream (up.kiwi) caiu.
-    // Quando isso acontece, todos os 48 canais /api/iptv/<id> dariam o mesmo
-    // erro, então não faz sentido testar um por um nem gerar 48 alertas.
     let providerDownDetected = false;
     let providerDownInfo: { name: string; error: string } | null = null;
 
-    // Só testa os canais de TV se conseguimos ler a lista de ocultos do Firestore.
-    // Sem isso, o Sentinela testaria cegamente os 40 canais (inclusive os ocultos)
-    // e geraria um enxame de alertas falsos de "fora do ar".
     if (blockedIdsLoaded) {
-      // Testa os canais com pool de 3 workers concorrentes
       const CONCURRENCY = 3;
       const queue = [...visibleChannels];
 
@@ -503,219 +1325,177 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
             const ch = queue.shift();
             if (!ch) break;
 
-            const servers = customServersMap[ch.id] && customServersMap[ch.id].length > 0
-              ? customServersMap[ch.id]
-              : ch.servers;
+            const servers =
+              customServersMap[ch.id] && customServersMap[ch.id].length > 0
+                ? customServersMap[ch.id]
+                : ch.servers;
+            const ref: ChannelRef = { id: ch.id, name: ch.name, servers };
+            const alertId = `channel:${ch.id}`;
 
-            const titularServer = servers && servers[0] ? servers[0].url : "";
-            if (!titularServer) continue;
-
-            // Otimização: se o provedor Xtream caiu, PULA os outros canais
-            // que dependem dele (todos dariam o mesmo erro e gerariam
-            // 48 alertas falsos de "canal fora do ar").
-            if (providerDownDetected && servers.every(s => s.url.startsWith("/api/iptv/"))) {
+            // Sem titular sondável: encerra episódio (anti-fantasma) em vez
+            // de deixar alerta órfão — antes era um `continue` silencioso.
+            if (!servers || !servers.some((s) => s.url && !(s as any).isEmbed)) {
+              applyChannelOutcome(
+                ref,
+                { online: false, unknown: true, statusCode: 0, error: "Sem servidor titular" },
+                manual ? "manual" : "auto",
+                Date.now(),
+                recovered
+              );
               continue;
             }
 
-            // Timeout 12s (era 5s): canais externos (/api/external-channel) têm
-            // cadeia mais longa — resolver com probe profundo (playlist + magic
-            // bytes do segmento, deadline 4.5s) + redirect 302 + proxy
-            // /api/live-stream-proxy que re-busca a playlist upstream (até 8s).
-            // 5s estourava no meio da cadeia e o painel acusava "fora do ar"
-            // mesmo com canal funcionando. 12s = 4.5s resolver + ~3s proxy +
-            // folga para DNS/fila. Canais diretos/amagi continuam rápidos (<1s).
-            const probeRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
-            const alertId = `channel:${ch.id}`;
+            if (providerDownDetected && servers.every((s) => s.url.startsWith("/api/iptv/"))) {
+              continue;
+            }
 
-            // =========================================================================
-            // DETECÇÃO DE QUEDA DO PROVEDOR XTREAM (não de canal individual)
-            // =========================================================================
+            const probeRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
+
             if (probeRes.providerDown) {
               if (!providerDownDetected) {
                 providerDownDetected = true;
                 providerDownInfo = {
                   name: probeRes.providerName || "up.kiwi",
-                  error: probeRes.error || "Indisponível"
+                  error: probeRes.error || "Indisponível",
                 };
-
-                // Gera 1 ÚNICO alerta de sistema (não 48 alertas de canal)
-                const providerAlertId = `system:provider_down_xtream`;
-                const providerAlert: SentinelAlert = {
-                  id: providerAlertId,
-                  category: "system",
-                  title: `🌐 Provedor ${providerDownInfo.name} indisponível`,
-                  message: `${providerDownInfo.error}. Os canais que dependem deste provedor não podem ser testados até a recuperação automática. Não há ação manual necessária.`,
-                  level: "error",
-                  actionTab: "health",
-                  actionUrl: "/admin?tab=health",
-                  detectedAt: now,
-                  metadata: {
-                    provider: providerDownInfo.name,
-                    error: probeRes.error,
-                    affectedChannelsCount: visibleChannels.filter(c =>
-                      (customServersMap[c.id]?.[0]?.url || c.servers?.[0]?.url || "").startsWith("/api/iptv/")
-                    ).length
+                upsertAlert(
+                  {
+                    id: "system:provider_down_xtream",
+                    category: "system",
+                    title: `🌐 Provedor ${providerDownInfo.name} indisponível`,
+                    message: `${providerDownInfo.error}. Os canais que dependem deste provedor não podem ser testados até a recuperação automática. Não há ação manual necessária.`,
+                    level: "error",
+                    actionTab: "health",
+                    actionUrl: "/admin?tab=health",
+                    detectedAt: now,
+                    metadata: {
+                      provider: providerDownInfo.name,
+                      error: probeRes.error,
+                      affectedChannelsCount: visibleChannels.filter((c) =>
+                        (customServersMap[c.id]?.[0]?.url || c.servers?.[0]?.url || "").startsWith("/api/iptv/")
+                      ).length,
+                    },
                   },
-                };
-                activeAlerts.set(providerAlertId, providerAlert);
-                const lastNotified = notifiedHistory.get(providerAlertId) || 0;
-                if (!skipPush && (forcePush || !notifiedHistory.has(providerAlertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-                  alertsToNotify.push(providerAlert);
-                  notifiedHistory.set(providerAlertId, now);
-                }
-
-                // Limpa alertas antigos de canais que dependem do up.kiwi
-                // (eles podem ter sido marcados como "fora do ar" antes por erro falso)
+                  now
+                );
+                // Alertas individuais de canais Xtream saem de cena enquanto
+                // o provedor está fora (episódio/detectedAt preservados).
                 let clearedChannelAlerts = 0;
                 for (const staleId of Array.from(activeAlerts.keys())) {
                   if (!staleId.startsWith("channel:")) continue;
                   const chId = staleId.substring("channel:".length);
-                  const chObj = liveChannels.find(c => c.id === chId);
+                  const chObj = liveChannels.find((c) => c.id === chId);
                   if (chObj && (chObj.servers?.[0]?.url || "").startsWith("/api/iptv/")) {
                     activeAlerts.delete(staleId);
-                    notifiedHistory.delete(staleId);
+                    notifiedState.delete(staleId);
                     clearedChannelAlerts++;
                   }
                 }
                 console.log(`[AdminSentinel] Provedor Xtream (${providerDownInfo.name}) indisponível. Pulando teste dos outros canais /api/iptv/. ${clearedChannelAlerts} alerta(s) de canal antigos foram limpos.`);
               }
-              // Não incrementa downCount (não é problema de canal individual)
               continue;
             }
 
-            let finalProbeRes = probeRes;
-            if (finalProbeRes.unknown) {
-              // Nada sondável (só embed/sem URL): nem online nem fora do ar.
-              // Não conta como queda, não gera alerta e não mexe no streak.
-              console.log(`[AdminSentinel] Canal ${ch.name} sem sinal HLS verificável (inconclusivo, ignorado).`);
+            const mode = manual ? "manual" : "auto";
+            const channelNow = Date.now();
+
+            if (probeRes.online || probeRes.unknown || probeRes.inconclusive) {
+              applyChannelOutcome(ref, probeRes, mode, channelNow, recovered);
               continue;
             }
-            if (!finalProbeRes.online && !finalProbeRes.providerDown) {
-              await new Promise((resolve) => setTimeout(resolve, 2500));
-              const retryRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
-              if (retryRes.online) {
-                console.log(`[AdminSentinel] Canal ${ch.name} recuperado na retentativa (falso alarme evitado).`);
-                finalProbeRes = retryRes;
-              } else {
-                finalProbeRes = retryRes;
-              }
+
+            // Morto conclusivo nesta sondagem.
+            if (manual) {
+              applyChannelOutcome(ref, probeRes, mode, channelNow, recovered);
+              continue;
             }
 
-            if (!finalProbeRes.online) {
-              const alertObj: SentinelAlert = {
-                id: alertId,
-                category: "tv",
-                title: `🚨 Canal ${ch.name} Fora do Ar!`,
-                message: `Nenhuma das alternativas HLS respondeu ao teste (${finalProbeRes.statusCode || finalProbeRes.error || "Sem Sinal"}). Confira as fontes no painel.`,
-                level: "error",
-                actionTab: "channels",
-                actionUrl: "/admin?tab=channels",
-                detectedAt: now,
-                metadata: { channelId: ch.id, channelName: ch.name, statusCode: finalProbeRes.statusCode },
-              };
+            // Janela do breaker de fonte: já houve falha real recente e o
+            // resolver pode estar só bloqueando a fonte por 30 min. Não
+            // confirma queda nova nem perpetua a existente (letra B).
+            const lastReal = lastRealFailureAt.get(alertId) || 0;
+            if (
+              hasResolverNegativeCache(servers) &&
+              lastReal > 0 &&
+              channelNow - lastReal < SOURCE_BREAKER_WINDOW_MS &&
+              ((channelConsecutiveFails.get(alertId) || 0) >= 1 || activeAlerts.has(alertId))
+            ) {
+              applyChannelOutcome(
+                ref,
+                { ...probeRes, inconclusive: true, reason: "breaker-fonte" },
+                mode,
+                channelNow,
+                recovered
+              );
+              continue;
+            }
 
-              if (manual) {
-                // Checagem manual ("Testar Agora" do painel): atualiza o painel
-                // imediatamente para o admin ver o resultado do teste que ele
-                // disparou, mas NÃO conta como rodada do ciclo — a dupla
-                // verificação só vale entre baterias automáticas espaçadas de
-                // 20 min — e nunca dispara push (skipPush do modo manual).
-                downCount++;
-                activeAlerts.set(alertId, alertObj);
-                console.log(`[AdminSentinel] Canal ${ch.name} fora do ar na checagem manual (não conta para o ciclo de 20 min).`);
-              } else {
-                // Verifica se deve notificar via push (anti-spam 2h)
-                const lastNotified = notifiedHistory.get(alertId) || 0;
-                const failStreak = (channelConsecutiveFails.get(alertId) || 0) + 1;
-                channelConsecutiveFails.set(alertId, failStreak);
-                const confirmedDown = forcePush || failStreak >= CHANNEL_FAILS_BEFORE_PUSH;
-                if (!confirmedDown) {
-                  // 1ª falha (1/2): NÃO exibe alerta no painel nem conta no
-                  // downCount — segue a mesma lógica do push. Só aparece após
-                  // 2 falhas consecutivas (ciclos A e B ambos off).
-                  console.log(`[AdminSentinel] Canal ${ch.name} falhou (${failStreak}/${CHANNEL_FAILS_BEFORE_PUSH}). Aguardando próxima rodada antes de exibir alerta.`);
-                } else {
-                  // Confirmado: 2 falhas consecutivas (ou forcePush). Agora
-                  // exibe o alerta no painel e dispara push (com cooldown 2h).
-                  downCount++;
-                  activeAlerts.set(alertId, alertObj);
-                  if (!skipPush && (forcePush || !notifiedHistory.has(alertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-                    alertsToNotify.push(alertObj);
-                    notifiedHistory.set(alertId, now);
-                  }
-                }
-              }
-            } else {
-              // Na bateria manual o ciclo não é tocado (nem zera streak): o
-              // painel é atualizado, mas só o daemon de 20 min avalia quedas.
-              if (!manual) channelConsecutiveFails.delete(alertId);
-              // Se voltou a ficar online, limpa o alerta ativo do painel
-              if (activeAlerts.has(alertId)) {
-                activeAlerts.delete(alertId);
-                if (!manual) notifiedHistory.delete(alertId);
-                console.log(`[AdminSentinel] Canal ${ch.name} recuperado e online novamente.`);
-              }
+            if (hasResolverNegativeCache(servers)) {
+              // Re-sondagem diferida para fora do cache negativo de 45s;
+              // o streak desta rodada só conta lá (letra B).
+              if (!firstDetectedAt.has(alertId)) firstDetectedAt.set(alertId, channelNow);
+              setSuspect(ref, probeRes, "aguardando-re-sondagem", channelNow);
+              deferred.push({ ch: ref, firstResult: probeRes });
+              continue;
+            }
+
+            // Canal direto (sem cache negativo): retentativa imediata.
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+            const retryRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
+            if (retryRes.online) {
+              console.log(`[AdminSentinel] Canal ${ch.name} recuperado na retentativa (falso alarme evitado).`);
+            }
+            if (!retryRes.providerDown) {
+              applyChannelOutcome(ref, retryRes, mode, Date.now(), recovered);
             }
           }
         })
       );
 
-      // =========================================================================
-      // RECUPERAÇÃO DO PROVEDOR: se nesta rodada o provedor NÃO caiu mas
-      // tínhamos um alerta antigo de "provedor indisponível", limpa ele.
-      // =========================================================================
       const providerAlertKey = "system:provider_down_xtream";
       if (!providerDownDetected && activeAlerts.has(providerAlertKey)) {
         activeAlerts.delete(providerAlertKey);
-        notifiedHistory.delete(providerAlertKey);
-        console.log(`[AdminSentinel] Provedor Xtream recuperado e online novamente.`);
+        notifiedState.delete(providerAlertKey);
+        console.log("[AdminSentinel] Provedor Xtream recuperado e online novamente.");
       }
 
       lastMonitoredCounts.channelsTotal = visibleChannels.length;
-      lastMonitoredCounts.channelsDown = downCount;
     }
 
     // =========================================================================
-    // 2. VERIFICAÇÃO DE RELATÓRIOS DE BUGS PENDENTES
+    // 2. BUGS PENDENTES
     // =========================================================================
     let pendingBugsCount = 0;
     if (db) {
       try {
         const bugSnap = await db.collection("bug_reports").where("status", "==", "pending").get();
         pendingBugsCount = bugSnap.size;
-
         const bugAlertId = "bug:pending_reports";
         if (pendingBugsCount > 0) {
           let firstMediaTitle = "";
           bugSnap.forEach((doc: any) => {
-            if (!firstMediaTitle && doc.data()?.mediaTitle) {
-              firstMediaTitle = doc.data().mediaTitle;
-            }
+            if (!firstMediaTitle && doc.data()?.mediaTitle) firstMediaTitle = doc.data().mediaTitle;
           });
-
-          const bugAlert: SentinelAlert = {
-            id: bugAlertId,
-            category: "bug",
-            title: `🐞 ${pendingBugsCount === 1 ? "Novo bug reportado por usuário!" : `${pendingBugsCount} bugs reportados aguardando análise!`}`,
-            message: firstMediaTitle
-              ? `Problema reportado em "${firstMediaTitle}". Toque para analisar no painel.`
-              : `${pendingBugsCount} relatos de usuários aguardando resposta.`,
-            level: "warning",
-            actionTab: "bugs",
-            actionUrl: "/admin?tab=bugs",
-            detectedAt: now,
-            metadata: { count: pendingBugsCount },
-          };
-          activeAlerts.set(bugAlertId, bugAlert);
-
-          const lastNotified = notifiedHistory.get(bugAlertId) || 0;
-          if (!skipPush && (forcePush || !notifiedHistory.has(bugAlertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-            alertsToNotify.push(bugAlert);
-            notifiedHistory.set(bugAlertId, now);
-          }
+          upsertAlert(
+            {
+              id: bugAlertId,
+              category: "bug",
+              title: `🐞 ${pendingBugsCount === 1 ? "Novo bug reportado por usuário!" : `${pendingBugsCount} bugs reportados aguardando análise!`}`,
+              message: firstMediaTitle
+                ? `Problema reportado em "${firstMediaTitle}". Toque para analisar no painel.`
+                : `${pendingBugsCount} relatos de usuários aguardando resposta.`,
+              level: "warning",
+              actionTab: "bugs",
+              actionUrl: "/admin?tab=bugs",
+              detectedAt: now,
+              metadata: { count: pendingBugsCount },
+            },
+            now
+          );
         } else {
           activeAlerts.delete(bugAlertId);
-          notifiedHistory.delete(bugAlertId);
+          notifiedState.delete(bugAlertId);
+          dismissals.delete(bugAlertId);
         }
       } catch (err: any) {
         console.warn("[AdminSentinel] Falha ao consultar bug_reports no Firestore:", err?.message);
@@ -724,196 +1504,247 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     lastMonitoredCounts.pendingBugs = pendingBugsCount;
 
     // =========================================================================
-    // 3. VERIFICAÇÃO DO COOKIE DO ENCONTREI / SCRAPERS
+    // 3. COOKIE DO ENCONTREI / SCRAPERS
     // =========================================================================
     try {
       const resolverStatus = getEncontreiResolverStatus();
       const cookieAlertId = "scraper:encontrei_cookie";
       const isCookieOk = resolverStatus.cookieConfigured && !resolverStatus.breakerActive;
-
       lastMonitoredCounts.cookieOk = isCookieOk;
-
       if (!isCookieOk) {
-        const cookieAlert: SentinelAlert = {
-          id: cookieAlertId,
-          category: "scraper",
-          title: "🍪 Atenção: Cookie do Encontrei Expirado!",
-          message: "O catálogo e links do Encontrei não estão respondendo. Atualize o cookie na aba Scrapers.",
-          level: "error",
-          actionTab: "health",
-          actionUrl: "/admin?tab=health",
-          detectedAt: now,
-        };
-        activeAlerts.set(cookieAlertId, cookieAlert);
-
-        const lastNotified = notifiedHistory.get(cookieAlertId) || 0;
-        if (!skipPush && (forcePush || !notifiedHistory.has(cookieAlertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-          alertsToNotify.push(cookieAlert);
-          notifiedHistory.set(cookieAlertId, now);
-        }
+        upsertAlert(
+          {
+            id: cookieAlertId,
+            category: "scraper",
+            title: "🍪 Atenção: Cookie do Encontrei Expirado!",
+            message: "O catálogo e links do Encontrei não estão respondendo. Atualize o cookie na aba Scrapers.",
+            level: "error",
+            actionTab: "health",
+            actionUrl: "/admin?tab=health",
+            detectedAt: now,
+          },
+          now
+        );
       } else {
         activeAlerts.delete(cookieAlertId);
-        notifiedHistory.delete(cookieAlertId);
+        notifiedState.delete(cookieAlertId);
+        dismissals.delete(cookieAlertId);
       }
     } catch (err: any) {
       console.warn("[AdminSentinel] Falha ao verificar status do Encontrei resolver:", err?.message);
     }
 
     // =========================================================================
-    // 3.2 VERIFICAÇÃO DO DOMÍNIO DO VIZER (Detecção de Mudança de Domínio)
+    // 3.2 DOMÍNIO DO VIZER (mudança real alerta já; timeout exige 3 rodadas)
     // =========================================================================
-    // O catálogo Vizer já roda localmente em vizer-catalog.db; oscilações curtas
-    // da origem (timeout >3s) NÃO derrubam o player. Por isso:
-    //   - Mudança real de domínio (redirect) alerta imediatamente.
-    //   - Timeout/instabilidade exige 3 rodadas seguidas (~60 min) antes de abrir
-    //     alerta/push, usa cooldown próprio de 6h e não zera o anti-spam numa
-    //     recuperação momentânea (evita loop de push a cada 40 min).
     try {
       const vizerRes: any = await checkVizerHealth({ timeoutMs: 14000, phaseTimeoutMs: 6500 });
       const vizerAlertId = "scraper:vizer_domain";
       const isVizerOk = vizerRes.status === "ONLINE";
       const VIZER_FAILS_BEFORE_ALERT = 3;
-      const VIZER_TIMEOUT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-
       lastMonitoredCounts.vizerOk = isVizerOk;
-
       if (!isVizerOk) {
         const isDomainChange = Boolean(vizerRes.detectedNewDomain || vizerRes.error?.includes("redirecionou"));
         const newDomain = vizerRes.detectedNewDomain || "";
         const nextStreak = (channelConsecutiveFails.get(vizerAlertId) || 0) + 1;
         channelConsecutiveFails.set(vizerAlertId, nextStreak);
-
         if (isDomainChange || nextStreak >= VIZER_FAILS_BEFORE_ALERT) {
-          const vizerAlert: SentinelAlert = {
-            id: vizerAlertId,
-            category: "scraper",
-            title: isDomainChange
-              ? `🌐 Vizer mudou de domínio${newDomain ? ` para ${newDomain}` : ""}!`
-              : "⚠️ Catálogo do Vizer Inacessível!",
-            message: isDomainChange
-              ? `O Vizer redirecionou para um novo domínio (${newDomain || "não homologado"}). Toque para atualizar no painel.`
-              : `O catálogo do Vizer falhou em ${nextStreak} verificações seguidas (${vizerRes.error || "Offline"}). O acervo local continua operando normalmente.`,
-            level: isDomainChange ? "error" : "warning",
-            actionTab: "health",
-            actionUrl: "/admin?tab=health",
-            detectedAt: now,
-            metadata: { detectedNewDomain: newDomain, error: vizerRes.error, consecutiveFails: nextStreak },
-          };
-          activeAlerts.set(vizerAlertId, vizerAlert);
-
-          const cooldown = isDomainChange ? PUSH_COOLDOWN_MS : VIZER_TIMEOUT_COOLDOWN_MS;
-          const lastNotified = notifiedHistory.get(vizerAlertId) || 0;
-          if (!skipPush && (forcePush || !notifiedHistory.has(vizerAlertId) || now - lastNotified > cooldown)) {
-            alertsToNotify.push(vizerAlert);
-            notifiedHistory.set(vizerAlertId, now);
-          }
+          upsertAlert(
+            {
+              id: vizerAlertId,
+              category: "scraper",
+              title: isDomainChange
+                ? `🌐 Vizer mudou de domínio${newDomain ? ` para ${newDomain}` : ""}!`
+                : "⚠️ Catálogo do Vizer Inacessível!",
+              message: isDomainChange
+                ? `O Vizer redirecionou para um novo domínio (${newDomain || "não homologado"}). Toque para atualizar no painel.`
+                : `O catálogo do Vizer falhou em ${nextStreak} verificações seguidas (${vizerRes.error || "Offline"}). O acervo local continua operando normalmente.`,
+              level: isDomainChange ? "error" : "warning",
+              actionTab: "health",
+              actionUrl: "/admin?tab=health",
+              detectedAt: now,
+              metadata: { detectedNewDomain: newDomain, error: vizerRes.error, consecutiveFails: nextStreak },
+            },
+            now
+          );
         }
       } else {
         activeAlerts.delete(vizerAlertId);
         channelConsecutiveFails.delete(vizerAlertId);
+        notifiedState.delete(vizerAlertId);
+        dismissals.delete(vizerAlertId);
       }
     } catch (err: any) {
       console.warn("[AdminSentinel] Falha ao verificar saúde do Vizer:", err?.message);
     }
 
     // =========================================================================
-    // 3.3 VERIFICAÇÃO DO CATÁLOGO VIZER EM MEMÓRIA (Detecção de catálogo vazio)
+    // 3.3 CATÁLOGO VIZER EM MEMÓRIA (vazio = arquivo ausente/corrompido)
     // =========================================================================
-    // Se o vizer-catalog.db/.json está ausente/corrompido, o loadCatalogs()
-    // popula 0 filmes — exatamente o incidente que vivemos (10/2026). O Byte
-    // precisa avisar antes que usuários percebam “catálogo sumiu”.
     try {
       const vizerCatAlertId = "system:vizer_catalog_empty";
       const cat = getVizerCatalogStatus();
       const isEmpty = cat.movies === 0 && cat.episodes === 0;
-
       if (isEmpty) {
-        const vizerCatAlert: SentinelAlert = {
-          id: vizerCatAlertId,
-          category: "system",
-          title: "📂 Catálogo do Vizer está vazio na memória!",
-          message:
-            "O catálogo do Vizer carregou 0 filmes e 0 episódios — provável arquivo .db/.json ausente ou corrompido. Verifique deploy e o data/ da VPS.",
-          level: "error",
-          actionTab: "health",
-          actionUrl: "/admin?tab=health",
-          detectedAt: now,
-          metadata: { movies: cat.movies, episodes: cat.episodes, series: cat.series },
-        };
-        activeAlerts.set(vizerCatAlertId, vizerCatAlert);
-
-        const lastNotified = notifiedHistory.get(vizerCatAlertId) || 0;
-        if (!skipPush && (forcePush || !notifiedHistory.has(vizerCatAlertId) || now - lastNotified > PUSH_COOLDOWN_MS)) {
-          alertsToNotify.push(vizerCatAlert);
-          notifiedHistory.set(vizerCatAlertId, now);
-        }
+        upsertAlert(
+          {
+            id: vizerCatAlertId,
+            category: "system",
+            title: "📂 Catálogo do Vizer está vazio na memória!",
+            message:
+              "O catálogo do Vizer carregou 0 filmes e 0 episódios — provável arquivo .db/.json ausente ou corrompido. Verifique deploy e o data/ da VPS.",
+            level: "error",
+            actionTab: "health",
+            actionUrl: "/admin?tab=health",
+            detectedAt: now,
+            metadata: { movies: cat.movies, episodes: cat.episodes, series: cat.series },
+          },
+          now
+        );
       } else {
         activeAlerts.delete(vizerCatAlertId);
-        notifiedHistory.delete(vizerCatAlertId);
+        notifiedState.delete(vizerCatAlertId);
+        dismissals.delete(vizerCatAlertId);
       }
     } catch (err: any) {
       console.warn("[AdminSentinel] Falha ao checar catálogo do Vizer na memória:", err?.message);
     }
 
     // =========================================================================
-    // 4. DISPARO DE NOTIFICAÇÕES PUSH PARA O ADMINISTRADOR (COM TRAVA ANTI-FLOOD)
+    // 4. PUSH (resumo + mudança de estado) E PODA
     // =========================================================================
-    if (!skipPush && alertsToNotify.length > 0) {
-      const channelAlerts = alertsToNotify.filter(a => a.category === "tv");
-      const otherAlerts = alertsToNotify.filter(a => a.category !== "tv");
-
-      // Se houver mais de 3 canais caindo juntos (ex: oscilação em massa de upstream),
-      // NUNCA dispara dezenas de notificações individuais. Agrupa em 1 único resumo urgente!
-      if (channelAlerts.length > 3) {
-        console.log(`[AdminSentinel] Alerta em massa detectado (${channelAlerts.length} canais). Agrupando em 1 notificação resumo anti-spam.`);
-        const summaryAlert: SentinelAlert = {
-          id: `channel:mass_outage_${now}`,
-          category: "tv",
-          title: `🚨 Byte: ${channelAlerts.length} canais com instabilidade!`,
-          message: `Foram detectadas ${channelAlerts.length} quedas de canais de TV. Toque para verificar na aba TV Ao Vivo.`,
-          level: "error",
-          actionTab: "channels",
-          actionUrl: "/admin?tab=channels",
-          detectedAt: now,
-          metadata: { count: channelAlerts.length },
-        };
-        await sendPushToAdmins(summaryAlert);
-        for (const alert of otherAlerts.slice(0, 2)) {
-          await sendPushToAdmins(alert);
-        }
-      } else {
-        console.log(`[AdminSentinel] Disparando ${alertsToNotify.length} notificações prioritárias aos administradores...`);
-        for (const alert of alertsToNotify) {
-          await sendPushToAdmins(alert);
-        }
-      }
-    }
+    await dispatchPushes({ forcePush, skipPush, recovered });
+    if (!manual) await runPruneSweep(skipPush);
 
     const adminTokens = await getAdminPushTokens();
     lastMonitoredCounts.activeAdmins = adminTokens.length;
-    lastCheckTime = now;
+    if (!manual) lastCheckTime = now;
+    else if (!lastCheckTime) lastCheckTime = now;
   } catch (err: any) {
     console.error("[AdminSentinel] Erro inesperado durante verificação do Sentinela:", err);
   } finally {
-    isProbing = false;
-    // Persiste o ciclo (streaks + anti-spam + última verificação) — fire and
-    // forget: não atrasa a resposta e falhas aqui nunca derrubam a bateria.
-    // Com isso o intervalo de 20 min e a dupla verificação sobrevivem a
-    // restarts do processo (deploy, crash, reboot) sem resetar nada.
+    if (generation === probingGeneration) isProbing = false;
     persistCycleState().catch(() => undefined);
   }
 
+  if (!manual && deferred.length > 0) scheduleDeferredRechecks(deferred, skipPush);
   return getSentinelStatus();
+}
+
+// =========================================================================
+// CHECK-NOW ENTRE INSTÂNCIAS (letra D)
+// Na primária roda na hora (manual, sem push salvo forcePush). Na secundária
+// grava a solicitação no doc do ciclo; a primária a executa no poll de 15s
+// e grava o snapshot. A secundária espera até 45s pelo cumprimento e, se
+// não vier, responde honestamente "solicitado, pendente" com o snapshot
+// compartilhado atual — nunca inventa um resultado local divergente.
+// =========================================================================
+
+export interface SentinelCheckRequestResult {
+  status: SentinelStatus;
+  checkNow: {
+    accepted: boolean;
+    pending: boolean;
+    message: string;
+    instance: string;
+    isPrimary: boolean;
+  };
+}
+
+export async function requestSentinelCheck(forcePush = false): Promise<SentinelCheckRequestResult> {
+  if (isPrimaryInstance()) {
+    const status = await runSentinelCheck(forcePush, !forcePush, true);
+    return {
+      status,
+      checkNow: {
+        accepted: true,
+        pending: false,
+        message: "Verificação manual executada na instância primária.",
+        instance: sentinelInstanceId(),
+        isPrimary: true,
+      },
+    };
+  }
+
+  const db = getAdminDb();
+  if (!db) {
+    return {
+      status: await getSentinelStatusShared(),
+      checkNow: {
+        accepted: false,
+        pending: false,
+        message: "Instância secundária sem Firestore: não é possível solicitar verificação à primária.",
+        instance: sentinelInstanceId(),
+        isPrimary: false,
+      },
+    };
+  }
+
+  const requestedAt = Date.now();
+  await updateSharedField("checkRequest", () => ({
+    id: `check_${requestedAt}`,
+    requestedAt,
+    forcePush,
+    requestedByInstance: sentinelInstanceId(),
+  }));
+
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const data = await readCycleDoc();
+    const fulfilledAt = data?.checkRequest?.fulfilledAt;
+    if (typeof fulfilledAt === "number" && fulfilledAt >= requestedAt) {
+      return {
+        status: await getSentinelStatusShared(),
+        checkNow: {
+          accepted: true,
+          pending: false,
+          message: "Verificação manual executada pela instância primária.",
+          instance: sentinelInstanceId(),
+          isPrimary: false,
+        },
+      };
+    }
+  }
+  return {
+    status: await getSentinelStatusShared(),
+    checkNow: {
+      accepted: true,
+      pending: true,
+      message: "Verificação solicitada à instância primária e ainda pendente; o painel atualiza no próximo ciclo de leitura.",
+      instance: sentinelInstanceId(),
+      isPrimary: false,
+    },
+  };
+}
+
+async function pollCheckRequests(): Promise<void> {
+  if (!isPrimaryInstance() || probingActive()) return;
+  const data = await readCycleDoc();
+  const request = data?.checkRequest;
+  if (!request || typeof request.requestedAt !== "number") return;
+  if (request.requestedAt <= lastHandledCheckRequestAt) return;
+  if (typeof request.fulfilledAt === "number" && request.fulfilledAt >= request.requestedAt) {
+    lastHandledCheckRequestAt = request.requestedAt;
+    return;
+  }
+  lastHandledCheckRequestAt = request.requestedAt;
+  console.log("[AdminSentinel] Executando verificação manual solicitada pela instância secundária.");
+  await runSentinelCheck(request.forcePush === true, request.forcePush !== true, true);
+  await updateSharedField("checkRequest", (current) => ({
+    ...(current || {}),
+    fulfilledAt: Date.now(),
+  }));
 }
 
 /**
  * Inicializa o daemon Sentinela na inicialização do servidor (executa a cada 20 min)
  */
 export function startAdminSentinel(): void {
-  // Em modo cluster PM2, apenas a instância principal (#0) executa o daemon de monitoramento
+  // Em modo cluster PM2, apenas a instância principal (#0) executa o daemon
   const instance = process.env.NODE_APP_INSTANCE;
   if (instance !== undefined && instance !== "0") {
-    console.log(`[AdminSentinel] Instância de cluster secundária (#${instance}). Daemon em segundo plano desativado.`);
+    console.log(`[AdminSentinel] Instância de cluster secundária (#${instance}). Daemon em segundo plano desativado; status/check-now usam o estado compartilhado da primária.`);
     return;
   }
 
@@ -935,4 +1766,10 @@ export function startAdminSentinel(): void {
   setInterval(() => {
     runSentinelCheck(false, false).catch((err) => console.warn("[AdminSentinel] Falha na verificação periódica:", err));
   }, CHECK_INTERVAL_MS);
+
+  // Solicitações de verificação manual vindas da instância secundária.
+  const pollTimer = setInterval(() => {
+    pollCheckRequests().catch((err) => console.warn("[AdminSentinel] Falha no poll de check-now:", err));
+  }, 15_000);
+  pollTimer.unref?.();
 }

@@ -1,5 +1,5 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-export type ServerHealth = { state: 'available' | 'unavailable' | 'unknown'; checkedAt: number; reason: string; iframeUrl?:string; mediaKind?: 'hls' | 'mp4' };
+export type ServerHealth = { state: 'available' | 'unavailable' | 'unknown'; checkedAt: number; reason: string; iframeUrl?:string; mediaKind?: 'hls' | 'mp4'; audio?: 'dub' | 'leg' | 'unknown' };
 export type ServerHealthMap = Record<string, ServerHealth>;
 
 export function playbackHealthState(health: ServerHealthMap, key: string): ServerHealth['state'] {
@@ -22,10 +22,10 @@ export function chooseHealthStartupServer<T extends { key: string }>(servers: T[
 }
 
 export async function fetchPlaybackHealth(input: {
-  id: string; type: 'movie' | 'tv'; season: number; episode: number; servers: string[]; name?: string; nixId?: string;
+  id: string; type: 'movie' | 'tv'; season: number; episode: number; servers: string[]; name?: string;
 }, signal: AbortSignal): Promise<ServerHealthMap> {
   const origin = getApiBaseUrl();
-  const query = new URLSearchParams({ id: input.id, type: input.type, s: String(input.season), e: String(input.episode), servers: input.servers.filter(key=>key!=='srv_byse').join(','), name: input.name || '', nixId: input.nixId || '' });
+  const query = new URLSearchParams({ id: input.id, type: input.type, s: String(input.season), e: String(input.episode), servers: input.servers.filter(key=>key!=='srv_byse').join(','), name: input.name || '' });
   const response = await fetch(origin + '/api/playback-health?' + query, { signal, cache: 'no-store' });
   if (!response.ok) throw new Error('Health check unavailable');
   const data = await response.json();

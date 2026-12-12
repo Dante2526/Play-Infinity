@@ -228,7 +228,10 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
 test('fiação das prioridades nos chamadores', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
-  assert.equal((modal.match(/priority: 'high'/g) || []).length, 2, 'próximo episódio + Byse frio preterido = high');
+  // 3 ocorrências, 2 invariantes: Byse frio preterido = high; próximo
+  // episódio = high nos dois ramos mutuamente exclusivos (provedor atual
+  // via triggerNextEpisodePrewarm OU Byse via triggerBysePrewarm).
+  assert.equal((modal.match(/priority: 'high'/g) || []).length, 3, 'próximo episódio (2 ramos) + Byse frio preterido = high');
   assert.match(read('src/components/ContentRow.tsx'), /priority: "low"/);
   assert.equal((read('src/pages/DetailsPage.tsx').match(/priority: 'low'/g) || []).length, 2);
   const home = read('src/pages/HomePage.tsx');

@@ -125,7 +125,7 @@ test('HTTP batch probes the requested episode, shares catalog lookup and hides s
     assert.equal(response.headers.get('cache-control'), 'no-store');
   } finally { global.fetch = nativeFetch; }
 });
-test('VIP, WatchPlayer and Nixplay probes use exact episode adapters and verify media', async () => {
+test('VIP and WatchPlayer probes use exact episode adapters and verify media', async () => {
   const calls = [];
   global.fetch = async raw => {
     const url = new URL(raw); calls.push(url);
@@ -138,19 +138,15 @@ test('VIP, WatchPlayer and Nixplay probes use exact episode adapters and verify 
       assert.match(url.searchParams.get('url'), /\/tvshow\/77777\/3\/4$/);
       return new Response('Unavailable', { status: 404 });
     }
-    if (url.pathname === '/api/nixplay-episode-id') {
-      assert.equal(url.searchParams.get('seriesId'), '123'); assert.equal(url.searchParams.get('episode'), '4');
-      return Response.json({ nixplayUrl: 'https://nixplay.lat/series/fixture.mp4' });
-    }
-    if (url.pathname === '/api/nixplay-proxy') return new Response(mp4);
     assert.ok(['/api/live-stream-proxy'].includes(url.pathname));
     return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts');
   };
   try {
-    const response = await nativeFetch(base + '/api/playback-health?id=77777&type=tv&s=3&e=4&nixId=123&servers=srv_vip,srv_watchplay,srv_nixplay');
+    const response = await nativeFetch(base + '/api/playback-health?id=77777&type=tv&s=3&e=4&servers=srv_vip,srv_watchplay');
     const data = await response.json();
     assert.equal(data.servers.srv_watchplay.state, 'unavailable');
-    for (const key of ['srv_vip', 'srv_nixplay']) assert.equal(data.servers[key].state, 'available');
+    assert.equal(data.servers.srv_vip.state, 'available');
+    assert.equal(data.servers.srv_vip.audio, 'dub', 'VIP é dublado PT-BR e o health devolve o áudio');
   } finally { global.fetch = nativeFetch; }
 });
 
@@ -167,7 +163,64 @@ test('background health waits for MixDrop to exhaust its own two catalogue copie
 
 test('startup candidates expose exact identity and hints without returning file URLs',async()=>{
  const r=await nativeFetch(base+'/api/playback-candidates?id=84958&type=tv&s=1&e=1');assert.equal(r.status,200);const d=await r.json();assert.equal(d.identity,'tv:84958:1:1');assert.ok(['srv_byse','srv_mixdrop','srv_streamtape'].every(k=>typeof d.servers[k].listed==='boolean'));assert.doesNotMatch(JSON.stringify(d),/ticket=|\.m3u8|fileIds/);
+ // warm honesto: sem mídia verificada/store local, não-Byse não é warm.
+ assert.equal(d.servers.srv_mixdrop.warm,false);
+ assert.equal(d.servers.srv_streamtape.warm,false);
  assert.equal((await nativeFetch(base+'/api/playback-candidates?id=84958&type=tv&s=0&e=1')).status,400);
+});
+
+test('lookup transitório (502) vira unknown, não unavailable; available=false definitivo é unavailable', async () => {
+  global.fetch = async raw => {
+    const url = new URL(raw);
+    if (url.pathname === '/api/filmeflix-lookup') {
+      if (url.searchParams.get('id') === '990102') return Response.json({ available: false, error: 'Erro ao consultar VidMoly' }, { status: 502 });
+      return Response.json({ available: false, audio: 'leg' });
+    }
+    throw new Error('unexpected ' + url.pathname);
+  };
+  try {
+    const transient = await (await nativeFetch(base + '/api/playback-health?id=990102&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
+    assert.equal(transient.servers.srv_vidmoly.state, 'unknown');
+    assert.equal(transient.servers.srv_vidmoly.reason, 'upstream_502');
+    const absent = await (await nativeFetch(base + '/api/playback-health?id=990103&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
+    assert.equal(absent.servers.srv_vidmoly.state, 'unavailable');
+    // Transitório não registra presença nem limpa: candidates segue sem VidMoly listado.
+    const candidates = await (await nativeFetch(base + '/api/playback-candidates?id=990102&type=movie')).json();
+    assert.equal(candidates.servers.srv_vidmoly, undefined);
+  } finally { global.fetch = nativeFetch; }
+});
+
+test('probe available devolve audio e registra presença: candidates lista VidMoly warm sem rede nova', async () => {
+  let vidaraLookupAvailable = true;
+  global.fetch = async raw => {
+    const url = new URL(raw);
+    if (url.pathname === '/api/filmeflix-lookup') return Response.json({ available: true, audio: 'dub', streamUrl: 'https://cdn.example.com/vidmoly.m3u8' });
+    if (url.pathname === '/api/streamberry-lookup') {
+      return vidaraLookupAvailable
+        ? Response.json({ available: true, provider: 'vidara', audio: 'dub', streamUrl: '/api/streamberry-stream?fixture=1' })
+        : Response.json({ available: false, provider: 'vidara', audio: 'leg' });
+    }
+    if (url.pathname === '/api/streamberry-stream' || url.hostname === 'cdn.example.com') {
+      return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts');
+    }
+    throw new Error('unexpected ' + url.pathname);
+  };
+  try {
+    const health = await (await nativeFetch(base + '/api/playback-health?id=990101&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
+    assert.equal(health.servers.srv_vidmoly.state, 'available');
+    assert.equal(health.servers.srv_vidmoly.audio, 'dub');
+    const candidates = await (await nativeFetch(base + '/api/playback-candidates?id=990101&type=movie')).json();
+    assert.deepEqual(candidates.servers.srv_vidmoly, { listed: true, audioPriority: 0, warm: true });
+    // Lookup posterior available=false contradizendo presença registrada =
+    // transitório/stale (unknown), não esconde o servidor do seletor.
+    const vidara = await (await nativeFetch(base + '/api/playback-health?id=990104&type=movie&name=Filme%20Teste&servers=srv_vidara')).json();
+    assert.equal(vidara.servers.srv_vidara.state, 'available');
+    vidaraLookupAvailable = false;
+    const conflict = await (await nativeFetch(base + '/api/playback-health?id=990104&type=movie&name=Outro%20Nome&servers=srv_vidara')).json();
+    assert.equal(conflict.servers.srv_vidara.state, 'unknown');
+    assert.equal(conflict.servers.srv_vidara.reason, 'lookup_conflicts_catalogue');
+    assert.equal(conflict.servers.srv_vidara.audio, 'dub');
+  } finally { global.fetch = nativeFetch; }
 });
 test('cold BYSE startup health never calls its resolver or starts PoW',async()=>{
  let calls=0;global.fetch=async()=>{calls++;throw Error('Must not resolve')};const r=await nativeFetch(base+'/api/playback-health?id=84958&type=tv&s=1&e=1&servers=srv_byse&startup=1');const d=await r.json();assert.equal(d.servers.srv_byse.state,'unknown');assert.equal(calls,0);

@@ -16,7 +16,6 @@ import { sanitizeString, checkTrackPlayRateLimit, isSuperflixDetected, isPrivate
 import { initializeApp } from "firebase/app";
 import { getFirestore, doc, setDoc, getDoc } from "firebase/firestore";
 import { verifyFirebaseUserToken } from "./server/middlewares/requireAdminAuth";
-import { checkVidsrcSeason } from "./server/routes/vidsrcRoutes";
 import { checkVipSeason, checkVizerSeason } from "./server/routes/encontreiLookup";
 import { configureServerLifecycle } from "./server/utils/serverLifecycle";
 import { startCatalogWatcher } from "./server/services/catalogWatcher";
@@ -166,7 +165,7 @@ process.on("uncaughtException", (err) => {
     }
   });
 
-  // 2) Páginas de player em /api/* (watchplayer-stream, myembed-stream, vidsrc, mixdrop...)
+  // 2) Páginas de player em /api/* (watchplayer-stream, myembed-stream, mixdrop...)
   //    carregam <base>, CSS e scripts de terceiros: uma CSP restritiva as quebra por completo.
   const playerHelmet = helmet({ ...commonHelmet, contentSecurityPolicy: false });
 
@@ -401,11 +400,8 @@ process.on("uncaughtException", (err) => {
     "/bolodechocolate",
     "/stream-proxy",
     
-    "/vidsrc-stream",
-    "/vidsrc-player",
     "/streamberry-lookup",
-    "/streamberry-proxy-iframe",
-    "/nixplay"
+    "/streamberry-proxy-iframe"
   ];
 
   app.use("/api", (req, res, next) => {
@@ -415,19 +411,16 @@ process.on("uncaughtException", (err) => {
     //   /live-stream-proxy  → HLS chunks de TV ao vivo
     //   /md-proxy           → MP4 Range requests do MixDrop (player faz 5-10/min)
     //   /anime/hls-proxy    → HLS de anime
-    //   /vidsrc-proxy       → HLS chunks de Seriesflix HD
     if (
       req.path.startsWith("/live-stream-proxy") ||
       req.path.startsWith("/anime/hls-proxy") ||
       req.path.startsWith("/saimo-hls-segment") ||
-      req.path.startsWith("/nixplay-proxy") ||
       req.path.startsWith("/anidigital-stream") ||
       req.path.startsWith("/anidigital-segment") ||
       req.path.startsWith("/streamberry-hls") ||
       req.path.startsWith("/md-proxy") ||
       req.path.startsWith("/byse-stream") ||
       req.path.startsWith("/byse-hls.js") ||
-      req.path.startsWith("/vidsrc-proxy") ||
       req.path.startsWith("/streamtape-stream") ||
       req.path.startsWith("/streamtape-proxy-iframe")
     ) {
@@ -468,8 +461,7 @@ process.on("uncaughtException", (err) => {
   import iptvRouter from "./server/routes/iptv";
 import encontreiLookupRouter from "./server/routes/encontreiLookup";
 import bolodechocolateRouter from "./server/routes/bolodechocolate";
-import nixplayRouter from "./server/routes/nixplayRoutes";
-import vidsrcRouter from "./server/routes/vidsrcRoutes";
+import nativePlayerRouter from "./server/routes/nativePlayerRoutes";
 import serverBlocksRouter from "./server/routes/serverBlocks";
 import byseRouter from "./server/routes/byseRoutes";
 import streamtapeRouter from "./server/routes/streamtapeRoutes";
@@ -492,8 +484,7 @@ app.use("/api/admin", requireAdminAuth);
   app.use(iptvRouter);
 app.use(encontreiLookupRouter);
 app.use(bolodechocolateRouter);
-app.use(nixplayRouter);
-app.use(vidsrcRouter);
+app.use(nativePlayerRouter);
 app.use(byseRouter);
 app.use(streamtapeRouter);
 

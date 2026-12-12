@@ -8,7 +8,6 @@ coverage/
 !.env.example
 !.env.production
 uploads/
-data/nixplay-catalog-cache.json
 scratch/
 scratch*
 *.tmp
@@ -48,3 +47,12 @@ data/minhatela-cache.json
 data/saimo-live-tokens-cache.json
 data/vizer-fresh-map.json
 data/byse-resolve-cache.json
+# Caches de resolução compartilhados entre workers PM2 (resolvers/pool).
+data/mixdrop-resolve-cache.json
+data/streamtape-resolve-cache.json
+data/filmeflix-resolve-cache.json
+data/streamberry-resolve-cache.json
+data/anidigital-resolve-cache.json
+data/anidigital-dead-urls.json
+data/saimo-mp4-pins.json
+data/saimo-failed-urls.json

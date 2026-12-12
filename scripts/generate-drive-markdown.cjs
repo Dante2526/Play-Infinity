@@ -129,7 +129,7 @@ const frontendMd = buildMarkdownBundle(
 
 const backendMd = buildMarkdownBundle(
   "Play Infinity - Backend, Rotas e Servidores",
-  "Servidor Express, rotas de vídeo (StreamTape, MixDrop, VIP, DoodStream, NixPlay), resolvers e proxies de streaming.",
+  "Servidor Express, rotas de vídeo (StreamTape, MixDrop, VIP, DoodStream), resolvers e proxies de streaming.",
   backendFiles
 );
 

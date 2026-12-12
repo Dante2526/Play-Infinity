@@ -31,9 +31,13 @@ test('contratos do handler preservados (verbatim)', () => {
   // Cache-Control e fallback seguro
   assert.match(wp, /Cache-Control", "no-cache, no-store, must-revalidate"/);
   assert.match(wp, /WATCHPLAY_UNAVAILABLE", reason: "stream_error"/);
-  // Sondagem paralela de prefixos e timeouts
+  // Sondagem paralela de prefixos e timeouts. O timeout fixo de 15s por
+  // chamada foi substituído (item 4 WatchPlay) por deadline TOTAL de 6s:
+  // cada fetch usa o orçamento restante, nunca 15s soltos somando ~27s.
   assert.match(wp, /Promise\.any\(alternateVariants\.map\(probeVariant\)\)/);
-  assert.match(wp, /AbortSignal\.timeout\(15000\)/);
+  assert.match(wp, /WATCH_PLAYER_DEADLINE_MS = 6000/);
+  assert.match(wp, /AbortSignal\.timeout\(Math\.max\(300, pageDeadlineAt - Date\.now\(\)\)\)/);
+  assert.doesNotMatch(wp, /AbortSignal\.timeout\(15000\)/);
 });
 
 test('watchPlayerWorkingPrefixCache continua singleton importado de caches.ts', () => {
