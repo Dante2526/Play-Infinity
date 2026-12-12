@@ -54,6 +54,7 @@ function pageResponse(url, totalBytes = 120 * 1024) {
 
 const fetchLog = [];
 let lookupAvailable = true;
+let filmeflixLookupBroken = false;
 async function mockFetch(url, options = {}) {
   const href = String(url);
   fetchLog.push(href);
@@ -87,11 +88,18 @@ async function mockFetch(url, options = {}) {
   if (href.startsWith('https://bysebuho.com')) {
     return new Response('<html><body>Forbidden</body></html>', { status: 403, headers: { 'content-type': 'text/html' } });
   }
-  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop|filmeflix\.boats|streamberry\.com\.br)/.test(href)) {
+  // VidMoly/FilmeFlix também fica atrás de anti-bot: 403 no probe HTML.
+  if (href.startsWith('https://filmeflix.boats')) {
+    return new Response('<html><body>Forbidden</body></html>', { status: 403, headers: { 'content-type': 'text/html' } });
+  }
+  if (/^https:\/\/(mxdrop\.top|streamtape\.com|myembed\.biz|v[12]\.watchplay\.shop|streamberry\.com\.br)/.test(href)) {
     return pageResponse(href);
   }
   // Mock dos endpoints de playback lookup (localhost): available + mídia,
   // como os lookups reais respondem pro título de teste.
+  if (href.includes('/api/filmeflix-lookup') && filmeflixLookupBroken) {
+    return new Response(JSON.stringify({ available: false, error: 'Erro ao consultar VidMoly' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
   if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/filmeflix-lookup') || href.includes('/api/streamberry-lookup')) {
     return new Response(
       JSON.stringify(lookupAvailable
@@ -253,19 +261,42 @@ test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os de
   }
 });
 
-test('lookup HTTP 200 com available=false é OFFLINE no monitor (não ONLINE)', async () => {
+test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE nem ONLINE)', async () => {
   lookupAvailable = false;
   try {
     const results = await getResults();
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
     for (const name of ['Saimo (lookup)', 'AnimesDigital (lookup)', 'VidMoly (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)']) {
-      assert.equal(byName[name].status, 'OFFLINE', `${name} sem fonte pro título de teste deveria estar OFFLINE`);
+      assert.equal(byName[name].status, 'SEM_FONTE', `${name} sem fonte pro título de teste deveria estar SEM_FONTE`);
       assert.equal(byName[name].statusCode, 200);
-      assert.match(byName[name].error, /available=false/);
+      assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
+      assert.match(byName[name].note, /sem fonte pro título de teste/);
     }
-    // Demais cards não são afetados.
+    // Demais cards não são afetados; VidMoly 403 anti-bot com lookup
+    // saudável (SEM_FONTE) continua ONLINE com nota, igual ao Byse.
     assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.equal(byName['VidMoly (FilmeFlix)'].status, 'ONLINE');
+    assert.equal(byName['VidMoly (FilmeFlix)'].statusCode, 403);
+    assert.match(byName['VidMoly (FilmeFlix)'].note, /Anti-bot/);
+    // Título de teste do AnimesDigital é One Piece (37854), não o 1399.
+    assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854')), 'Ani deveria testar One Piece 37854');
   } finally {
     lookupAvailable = true;
+  }
+});
+
+test('VidMoly 403 com lookup interno em erro de verdade é OFFLINE', async () => {
+  filmeflixLookupBroken = true;
+  try {
+    const results = await getResults();
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    assert.equal(byName['VidMoly (lookup)'].status, 'OFFLINE');
+    assert.equal(byName['VidMoly (lookup)'].statusCode, 502);
+    assert.equal(byName['VidMoly (FilmeFlix)'].status, 'OFFLINE');
+    assert.equal(byName['VidMoly (FilmeFlix)'].statusCode, 403);
+    assert.match(byName['VidMoly (FilmeFlix)'].error, /lookup interno também falhou/);
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+  } finally {
+    filmeflixLookupBroken = false;
   }
 });

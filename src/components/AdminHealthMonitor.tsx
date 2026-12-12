@@ -4,8 +4,8 @@ import { Activity, CheckCircle2, XCircle, Loader2, RefreshCw, Globe, AlertTriang
 interface HealthResult {
   name: string;
   url: string;
-  status: "ONLINE" | "OFFLINE";
-  category?: "catalog" | "server" | "api";
+  status: "ONLINE" | "OFFLINE" | "SEM_FONTE";
+  category?: "catalog" | "server" | "playback" | "api";
   latencyMs: number | null;
   statusCode: number;
   error?: string;
@@ -124,7 +124,9 @@ export function AdminHealthMonitor() {
             ? "bg-amber-500/5 border-amber-500/40 hover:border-amber-500/60 animate-pulse" // destaque âmbar pulsante
             : item.status === "ONLINE"
               ? "bg-emerald-500/5 border-emerald-500/20 hover:border-emerald-500/40"
-              : "bg-red-500/5 border-red-500/20 hover:border-red-500/40"
+              : item.status === "SEM_FONTE"
+                ? "bg-amber-500/5 border-amber-500/20 hover:border-amber-500/40"
+                : "bg-red-500/5 border-red-500/20 hover:border-red-500/40"
         } transition-colors`}
       >
         <div className="flex items-center justify-between">
@@ -138,6 +140,11 @@ export function AdminHealthMonitor() {
             <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/30 text-amber-300 rounded-lg text-xs font-bold">
               <AlertTriangle className="w-3.5 h-3.5" />
               {cookieMissing ? "SEM COOKIE" : "COOKIE EXPIRADO"}
+            </div>
+          ) : item.status === "SEM_FONTE" ? (
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Lookup respondeu, mas sem fonte pro título de teste">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              SEM FONTE NO TESTE
             </div>
           ) : (
             <div className="flex items-center gap-1.5 px-2 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs font-bold">
@@ -322,7 +329,7 @@ export function AdminHealthMonitor() {
           <div className="text-sm text-orange-200/80">
             <p className="font-bold text-orange-400 mb-1">Atenção Necessária</p>
             <p>Não foi possível confirmar o acesso a um ou mais provedores. Isso pode ocorrer por timeout, bloqueio ou mudança de domínio. O aviso não significa que todos os vídeos ou os dados de catálogo já carregados deixaram de funcionar.</p>
-            <p className="mt-2">Caso seja uma troca de domínio do Vizer ou Encontrei, você precisará atualizar a variável no arquivo <code className="bg-black/30 px-1.5 py-0.5 rounded text-orange-300">encontreiLookup.ts</code> ou <code className="bg-black/30 px-1.5 py-0.5 rounded text-orange-300">videoScrapers.ts</code>.</p>
+            <p className="mt-2">Caso seja uma troca de domínio do Vizer ou Encontrei, você precisará atualizar a variável no arquivo <code className="bg-black/30 px-1.5 py-0.5 rounded text-orange-300">encontreiLookup.ts</code> ou <code className="bg-black/30 px-1.5 py-0.5 rounded text-orange-300">vizerDomains.ts</code>.</p>
           </div>
         </div>
       )}
