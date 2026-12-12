@@ -12,8 +12,8 @@ A aplicação possui dois ecossistemas distintos de reprodução:
 | :--- | :--- | :--- |
 | **Componente Principal** | `LivePlayerModal.tsx` | `VideoPlayerModal.tsx` + `NetflixPlayerSkin.tsx` |
 | **Reprodução de Mídia** | Local (`new Hls()`, `<video>` nativo) | Iframe isolado com player HTML5 / Artplayer |
-| **Tráfego de Dados** | VPS Dedicada Oracle (`play-infinity.stream`) | **Direto da CDN de origem para o navegador do cliente** |
-| **Consumo de Banda** | Proxy dedicado para evitar limite do Render | **Zero tráfego de vídeo pelo servidor principal** |
+| **Tráfego de Dados** | VPS Dedicada Oracle (`play-infinity.stream`) | Misto: parte direto da CDN ao navegador, parte via proxy same-origin na VPS (BYSE, StreamTape, MixDrop, live) |
+| **Consumo de Banda** | Proxy dedicado na VPS Oracle | Provedores via proxy consomem banda da VPS; embeds homologados podem ir direto |
 | **Controle de Interface** | Controles nativos da aplicação | Skin customizada Netflix comunicando via `postMessage` |
 
 ---
@@ -45,7 +45,7 @@ O sistema emprega uma estratégia de resiliência em dois níveis complementares
               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │  NÍVEL 1 (Macro): VideoPlayerModal.tsx                      │
-│  Watchdog de Carregamento Inicial (10s a 14s)               │
+│  Watchdog de Carregamento Inicial (12s/18s/45s por fonte)  │
 └─────────────────────────────────────────────────────────────┘
               │
     ┌─────────┴────────────────────────┐
@@ -70,9 +70,10 @@ O sistema emprega uma estratégia de resiliência em dois níveis complementares
 ```
 
 ### Nível 1: Watchdog Macro (`VideoPlayerModal.tsx`)
-- Monitora se o player informou prontidão (`playerSkinReady`) dentro do tempo limite.
-- **WatchPlayer Oficial:** 10 segundos de tolerância.
-- **VIP Player Dublado:** 14 segundos de tolerância.
+- Monitora avanço efetivo do vídeo (metadados sozinhos não contam) dentro do limite por fonte (`startupMediaLimit`).
+- **BYSE frio, sem alternativa e sem ticket preparado:** 45 segundos.
+- **StreamTape/MixDrop sem alternativa:** 18 segundos (seleção entre cópias dos catálogos).
+- **Com alternativa restante, fonte preparada ou demais provedores:** 12 segundos, com fallback rápido de 10,5s sem metadados quando há outro servidor.
 - **Ação:** Se o servidor não responder, executa `handleSilentFallback()`, comutando o iframe para a próxima fonte homologada sem exibir erros técnicos ao usuário.
 
 ### Nível 2: Watchdog Micro (`NetflixPlayerSkin.tsx`)
@@ -85,7 +86,7 @@ O sistema emprega uma estratégia de resiliência em dois níveis complementares
 
 ## 4. Otimização do Endpoint `/api/watchplayer-stream`
 
-Localizado em `server.ts`, este endpoint entrega o player do WatchPlayer com autoplay imediato.
+Localizado nas rotas do servidor (`server/routes/`), este endpoint entrega o player do WatchPlayer com autoplay imediato.
 
 ### 4.1. Sondagem Concorrente em Paralelo (`Promise.any`)
 Algumas séries no WatchPlayer usam a rota `/tvshow/`, outras `/series/`, e outras `/serie/`. 
@@ -107,7 +108,7 @@ Ao reproduzir o episódio 2, 3 ou temporadas seguintes, a requisição já é mo
 
 ## 5. Otimização do Endpoint `/api/anime/hls-proxy`
 
-Localizado em `server.ts`, este proxy contorna restrições de CORS e cabeçalhos Referer para manifests HLS (`.m3u8`) e segmentos (`.ts`/`.m4s`).
+Localizado nas rotas do servidor (`server/routes/`), este proxy contorna restrições de CORS e cabeçalhos Referer para manifests HLS (`.m3u8`) e segmentos (`.ts`/`.m4s`).
 
 ### 5.1. Timeouts Segmentados
 - **Manifests `.m3u8`:** Timeout de **8 segundos**. Por serem arquivos leves de texto com a lista de segmentos, devem responder imediatamente.
@@ -121,7 +122,7 @@ Localizado em `server.ts`, este proxy contorna restrições de CORS e cabeçalho
 
 ## 6. Checklist de Conformidade Técnica
 
-- [x] **Zero consumo da franquia do servidor com VOD:** Vídeos trafegam diretamente CDN → Navegador.
+- [x] **Tráfego VOD misto:** embeds homologados podem ir direto CDN → navegador; BYSE/StreamTape/MixDrop e live passam por proxy same-origin na VPS (ver apêndices por provedor abaixo, que substituem a descrição histórica de tráfego direto).
 - [x] **Timeouts com `AbortController` em todas as rotas VOD:** Sem requisições eternas no Node.js.
 - [x] **Tratamento de fechamento prematuro (`req.on('close')`):** Evita sockets zumbis consumindo CPU.
 - [x] **Sondagem paralela (`Promise.any`) nas variantes do WatchPlayer:** Abertura rápida de séries.
@@ -155,7 +156,7 @@ Integração autorizada especificamente pelo dono: BYSE removido da blacklist gl
 
 `/api/byse-proxy-iframe?id=TMDB&s=1&e=4` consulta as fontes dos dois catálogos com prioridade de áudio declarada em português. Conteúdo apenas BYSE também pode ser confirmado na busca. Não há fallback posicional para o número do episódio no lookup BYSE. `/api/byse-resolve` devolve referências locais, sem URL assinada direta. `/api/byse-stream?ticket=...` reescreve variantes, chaves e init por tickets AES-GCM, valida cada redirect, rejeita recursos fora dos hosts autorizados e suporta Range. A chave privada de proxy `data/byse-proxy.key` é criada com permissão0600, ignorada pelo git e mantida no data compartilhado da VPS para funcionar entre workers/releases.
 
-Núcleo adaptado do material fornecido: fingerprint estável por sessão, attest compartilhado, cache limitado, PoW em worker com fila limitada4 e prazo total30s incluindo espera. Nunca executa o PoW como fallback síncrono. O resolvedor rejeita origens embed inesperadas e payloads inválidos. A seleção da rota é limitada45s. O wrapper renova uma vez após falha de manifesto/mídia, mantém posição e sinaliza esgotamento para fallback a outro provedor. Watchdog externo BYSE95s cobre seleção + renovação; demais provedores mantêm seus prazos anteriores. O verificador em segundo plano não inicia PoW em massa; a disponibilidade BYSE é resolvida ao escolher o servidor.
+Núcleo adaptado do material fornecido: fingerprint estável por sessão, attest compartilhado, cache limitado, PoW em worker com fila limitada4 e prazo total30s incluindo espera. Nunca executa o PoW como fallback síncrono. O resolvedor rejeita origens embed inesperadas e payloads inválidos. A seleção da rota é limitada45s. O wrapper renova após falha de manifesto/mídia com timeout de guarda de 15s, cooldown de 30s entre renovações e teto de 8 por sessão, mantém posição e sinaliza esgotamento para fallback a outro provedor. Watchdog de startup do BYSE frio solo é 45s (ver Nível 1); demais provedores mantêm seus prazos. O verificador em segundo plano não inicia PoW em massa; a disponibilidade BYSE é resolvida ao escolher o servidor.
 
 Validação local: cadeia criptográfica simulada, rotas HTTP e testes de regressão; reprodução efetivamente decodificada no Chromium com H264/HLS sintético e NetflixPlayerSkin real em desktop e perfil Android emulado. Play/pause/seek/resume e renovação de manifesto passaram, sem popups ou tráfego externo nessas sessões. Isso não confirma reprodução de conteúdo real na CDN BYSE, aparelho físico Android ou ausência de anúncios inseridos no próprio vídeo upstream. Script reproduzível: `BYSE_TEST_CSS=/caminho/do/build/dist/assets/index-....css node scripts/test-byse-browser.cjs` (requer ffmpeg, Chromium e Playwright no ambiente de teste).
 

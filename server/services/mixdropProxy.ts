@@ -11,8 +11,16 @@ type Options = {
   idleTimeoutMs?: number;
   maxRetries?: number;
   onStreamError?: () => void;
+  /** URL provada morta (401/403/404/410): quem chama apaga ESSA URL do
+   * cache. Erro genérico de stream (stall, reset) não invalida token. */
+  onTokenInvalid?: (status: number, url: string) => void;
   observe?: (ok: boolean, latencyMs?: number) => void;
 };
+
+/** Status que provam token/arquivo morto: invalidar cache e renovar 1x. */
+export function isMixdropTokenInvalidStatus(status: number | undefined | null): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
 
 export function isMixdropMediaUrl(value: string): boolean {
   try {
@@ -127,7 +135,8 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
         if (response?.ok) options.observe?.(true, Date.now() - responseStarted);
         if (!response) throw new Error("Missing CDN response");
         if (!response.ok) options.observe?.(false);
-        if ([403, 404, 410].includes(response.status) && options.renewUrl && !renewed && attempt < maxRetries) {
+        if (isMixdropTokenInvalidStatus(response.status)) options.onTokenInvalid?.(response.status, url);
+        if (isMixdropTokenInvalidStatus(response.status) && options.renewUrl && !renewed && attempt < maxRetries) {
           renewed = true;
           void response.body?.cancel().catch(() => {});
           const fresh = await options.renewUrl();

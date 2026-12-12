@@ -132,7 +132,8 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     const extCatFile = path.join(__dirname, "..", "server", "services", "externalCatalog.ts");
     const content = fs.readFileSync(extCatFile, "utf-8");
     assert.match(content, /pluto\.tv/, "RELIABLE_CDN_PATTERNS deve incluir pluto.tv");
-    assert.match(content, /METHOD=AES-128/, "Deve aceitar streams com criptografia AES-128 sem falha de magic bytes");
+    assert.match(content, /#EXT-X-KEY:/, "Deve validar chave AES (EXT-X-KEY) do stream criptografado, sem exigir magic bytes do segmento cifrado");
+    assert.match(content, /METHOD=NONE/, "Chave só é sondada quando o método não é NONE (AES-128 real)");
 
     // Verifica se o arquivo de canais existe localmente (pode não ter dados da VPS)
     const channelsPath = path.join(__dirname, "..", "data", "external-channels.txt");

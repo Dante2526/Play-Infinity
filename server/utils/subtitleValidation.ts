@@ -38,6 +38,21 @@ export interface SubtitleValidationResult {
   error?: string;
 }
 
+/**
+ * Idioma de legenda que as fontes da rota realmente entregam: somente
+ * português, com prioridade PT-BR (AGENTS.md §1.4). "pt" e "pt-BR"
+ * (qualquer caixa) normalizam para a chave canônica "pt-BR" — assim a
+ * mesma legenda PT não é cacheada sob chaves diferentes. Qualquer outro
+ * idioma ("en", "es", "pt-PT"...) retorna null: a rota deve rejeitar em
+ * vez de servir/cachear legenda PT como se fosse outro idioma.
+ */
+export function normalizeSupportedSubtitleLang(lang: unknown): string | null {
+  if (typeof lang !== "string") return null;
+  const normalized = lang.trim().toLowerCase().replace(/_/g, "-");
+  if (normalized === "pt" || normalized === "pt-br") return "pt-BR";
+  return null;
+}
+
 export function validateSubtitleParams(query: {
   tmdb?: unknown;
   type?: unknown;

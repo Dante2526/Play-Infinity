@@ -16,8 +16,9 @@
  *       (proxy assinado; a rota de proxy já faz anti-SSRF + reescrita de URIs
  *       dos segmentos, garantindo CORS same-origin para o player)
  *
- *   Com ?format=json → retorna { url, directUrl, source, ... } sem redirect
- *   (uso administrativo/futuro; nunca usado pelo player).
+ *   Com ?format=json → retorna { url, source, ... } sem redirect, onde url
+ *   é o destino seguro (proxy assinado quando a fonte exige ou carrega
+ *   credencial); a URL upstream nunca é devolvida ao cliente.
  *
  * POST /api/admin/external-sync-saimo   — sync manual do catálogo (admin-only)
  * GET  /api/admin/external-catalog      — estatísticas do catálogo (admin-only)
@@ -110,9 +111,19 @@ router.get("/api/external-channel", async (req, res) => {
     // http:// (bloqueado pelo browser em página https) ou referer/agente
     // exigidos → encapsular no proxy interno assinado.
     const lowerUrl = resolved.url.toLowerCase();
+    // URL com credencial embutida (padrão Xtream /live/<user>/<pass>/ ou
+    // parâmetros de autenticação) nunca vai direto ao cliente: sempre proxy.
+    let hasEmbeddedCredential = false;
+    try {
+      const parsed = new URL(resolved.url);
+      hasEmbeddedCredential =
+        /\/live\/[^/]+\/[^/]+\//i.test(parsed.pathname) ||
+        ["username", "password", "pass", "auth"].some((k) => parsed.searchParams.has(k));
+    } catch { hasEmbeddedCredential = true; }
     const needsProxy =
       lowerUrl.startsWith("http://") ||
       lowerUrl.includes("offthesun.net") ||
+      hasEmbeddedCredential ||
       !!resolved.referer ||
       !!resolved.agente;
 
@@ -157,12 +168,10 @@ router.get("/api/external-channel", async (req, res) => {
       return res.json({
         success: true,
         url: target,
-        directUrl: resolved.url,
         source: "external",
         channel: resolved.channelName,
         fonteIndex: resolved.fonteIndex,
         quality: resolved.qualidade || null,
-        referer: resolved.referer || null,
         needsProxy,
       });
     }

@@ -107,7 +107,7 @@ test('guard: múltiplos servidores → troca automática com aviso visível', ()
     src.indexOf('const checkAudioCodecSupport'),
     src.indexOf('hls.on(Hls.Events.MANIFEST_LOADED')
   );
-  assert.ok(policy.includes('channel.servers.length > 1'), 'só troca com alternativa real');
+  assert.ok(policy.includes('servers.length > 1'), 'só troca com alternativa real (lista já deduplicada)');
   assert.ok(policy.includes('switchToNextServer(`áudio ${codecList}'), 'troca com motivo identificável');
   assert.ok(policy.includes('showServerNotice'), 'aviso visível ao usuário');
 });

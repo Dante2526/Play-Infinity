@@ -2,7 +2,7 @@ import { createByseSourcePool } from '../services/byse/sources';
 import { Router } from 'express';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
-import { resolveByseStream, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
+import { resolveByseStream, invalidateByseStream, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { getByseSources } from './encontreiLookup';
@@ -64,24 +64,42 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       let html = buildByseWrapperHtml(proxyUrl, resolved.fileId, Math.max(0, Number(req.query.t ?? req.query.start) || 0));
       const renewalIdentity=new URLSearchParams(identity);renewalIdentity.delete('fileId');
       const renewal = '/api/byse-resolve?' + renewalIdentity;
-      // One bounded renewal on manifest failure. The next error reaches the modal.
-      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var currentFileId = ${JSON.stringify(resolved.fileId)};`);
+      // Bounded renewals on manifest failure/expiry: at most 8 per session with
+      // a 30s cooldown between attempts, so a long film can renew on each
+      // expiry without looping on a dead source. A guard timer covers the
+      // renewed manifest never producing loadedmetadata: without it, the
+      // fatal swallowed while renewing would leave an endless spinner.
+      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var renewalCount = 0; var lastRenewalAt = 0; var renewalGuardTimer = null; var currentFileId = ${JSON.stringify(resolved.fileId)};`);
       html = html.replace('function reportFatal(reason, resume) {', `function reportFatal(reason, resume) {
-        if (renewing) return;
-        if (resume) renewalAttempted = false;
-        if (!renewalAttempted) {
-          renewalAttempted = true;
+        if (renewing || fatalReported) return;
+        if (renewalCount < 8 && (!lastRenewalAt || Date.now() - lastRenewalAt >= 30000)) {
+          renewalCount++; renewalAttempted = true; lastRenewalAt = Date.now();
           var position=resume ? pausedPosition : (v.currentTime||pausedPosition||initialSeek||0);
           desiredPaused = resume ? false : v.paused; renewing=true;
           var ctl=new AbortController();var deadline=setTimeout(function(){ctl.abort()},45000);
+          var guardCleanup=null;
           fetch(${JSON.stringify(renewal)}+'&refresh=1&fileId='+encodeURIComponent(currentFileId)+(resume?'':'&exclude='+encodeURIComponent(currentFileId)),{signal:ctl.signal,cache:'no-store'}).then(function(r){if(!r.ok)throw Error('resolve');return r.json()}).then(function(data){
             if(!data.proxyUrl)throw Error('source'); streamUrl=data.proxyUrl;if(data.fileId)currentFileId=data.fileId;
             initialSeek=position;appliedInitial=false;
-            v.addEventListener('loadedmetadata',function(){
+            var settled=false;
+            var onMeta=function(){
+              if(settled)return; settled=true;
+              if(renewalGuardTimer){clearTimeout(renewalGuardTimer);renewalGuardTimer=null;}
               v.currentTime=position;renewing=false;pausedAt=null;
               if(!desiredPaused)v.play().catch(function(){});else v.pause();
-            },{once:true});startHls();
-          }).catch(function(){renewing=false; if (resume) { if (!desiredPaused) v.play().catch(function(){}); } else { reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+            };
+            guardCleanup=function(){
+              if(settled)return; settled=true;
+              if(renewalGuardTimer){clearTimeout(renewalGuardTimer);renewalGuardTimer=null;}
+              if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
+            };
+            renewalGuardTimer=setTimeout(function(){
+              if(settled)return; settled=true; renewalGuardTimer=null; renewing=false;
+              if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
+              reportFatal(reason, resume);
+            },15000);
+            v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) v.play().catch(function(){}); } else { reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);
@@ -115,7 +133,12 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
         if (upstream.status<300 || upstream.status>=400) break;
         const location=upstream.headers.get('location');await upstream.body?.cancel();if(!location||hop===3)throw new Error('redirect');url=new URL(location,url).href;
       }
-      if (!upstream?.ok || !upstream.body || /text\/html|application\/json/i.test(upstream.headers.get('content-type')||'')) throw new Error('upstream');
+      if (!upstream?.ok || !upstream.body || /text\/html|application\/json/i.test(upstream.headers.get('content-type')||'')) {
+        // Token morto provado pelo upstream: invalida a resolução cacheada
+        // para a próxima tentativa re-resolver em vez de repetir o m3u8 morto.
+        if (upstream) invalidateByseStream(fileId, undefined, upstream.status);
+        throw new Error('upstream');
+      }
       res.setHeader('Cache-Control','no-store');res.setHeader('X-Accel-Buffering','no');
       if (/\.m3u8(?:\?|$)/i.test(url) || /mpegurl/i.test(upstream.headers.get('content-type')||'')) {
         const reader=upstream.body.getReader();const chunks:Uint8Array[]=[];let size=0;

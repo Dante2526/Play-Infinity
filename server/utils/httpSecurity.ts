@@ -9,11 +9,184 @@ export class RedirectBlockedError extends Error {
   }
 }
 
+/** Erro de deadline (headers ou corpo) com `name === "TimeoutError"`. */
+export function createTimeoutError(message = "Tempo limite excedido ao ler a resposta."): Error {
+  const err = new Error(message);
+  err.name = "TimeoutError";
+  return err;
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  return Boolean(err) && typeof err === "object" && (err as { name?: unknown }).name === "TimeoutError";
+}
+
+/**
+ * Classificação de falha HTTP para cache negativo:
+ * - "transient": pode se recuperar sozinho (rede, 401/403 token morto,
+ *   408/425/429, 5xx) — cache negativo curto (≤60s).
+ * - "definitive": o destino não existe/não serve (404/410 e demais 4xx) —
+ *   cache negativo pode ser mais longo.
+ */
+export type HttpFailureKind = "transient" | "definitive";
+
+export function classifyHttpFailureStatus(status: number): HttpFailureKind {
+  if (!Number.isFinite(status) || status <= 0) return "transient";
+  if (status === 401 || status === 403 || status === 408 || status === 425 || status === 429) {
+    return "transient";
+  }
+  if (status >= 500) return "transient";
+  return "definitive";
+}
+
+/** TTL de cache negativo: transitório nunca passa de 60s. */
+export function negativeCacheTtlMs(
+  kind: HttpFailureKind | undefined,
+  definitiveTtlMs: number,
+  transientTtlMs = 60 * 1000
+): number {
+  return kind === "definitive" ? definitiveTtlMs : Math.min(transientTtlMs, 60 * 1000);
+}
+
+export interface BodyTimeoutOptions {
+  /** Deadline total para consumir o corpo inteiro (texto/HTML/JSON). */
+  totalTimeoutMs?: number;
+  /**
+   * Deadline de inatividade entre chunks. Use para streaming de corpo
+   * grande (segmentos HLS/MP4): não mata download longo que está
+   * progredindo, só corpo travado.
+   */
+  idleTimeoutMs?: number;
+  /** Chamado ao estourar total/idle (ex.: abortar o fetch subjacente). */
+  onTimeout?: () => void;
+  /** Chamado uma única vez quando o corpo termina/é cancelado/estoura. */
+  onSettled?: () => void;
+}
+
+/**
+ * Envolve o corpo da resposta para que o timeout cubra também a LEITURA,
+ * não só os headers: o timer só é limpo quando o stream termina, é
+ * cancelado ou erra. Sem `totalTimeoutMs`/`idleTimeoutMs` positivos (ou
+ * sem corpo legível) devolve a resposta original e chama `onSettled` já.
+ *
+ * Preserva status/headers e, quando possível, `url`/`redirected`/`type`.
+ */
+export function wrapResponseBodyWithTimeout(res: Response, opts: BodyTimeoutOptions = {}): Response {
+  const totalTimeoutMs = opts.totalTimeoutMs && opts.totalTimeoutMs > 0 ? opts.totalTimeoutMs : 0;
+  const idleTimeoutMs = opts.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : 0;
+  const bodyAny = res.body as any;
+  if (
+    (!totalTimeoutMs && !idleTimeoutMs) ||
+    !bodyAny ||
+    typeof bodyAny.getReader !== "function" ||
+    res.status === 204 ||
+    res.status === 205 ||
+    res.status === 304
+  ) {
+    opts.onSettled?.();
+    return res;
+  }
+
+  const reader = bodyAny.getReader();
+  let settled = false;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    if (totalTimer) clearTimeout(totalTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    totalTimer = null;
+    idleTimer = null;
+    try {
+      reader.releaseLock();
+    } catch {}
+    opts.onSettled?.();
+  };
+
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const fail = () => {
+    if (settled) return;
+    try {
+      opts.onTimeout?.();
+    } catch {}
+    try {
+      streamController?.error(createTimeoutError());
+    } catch {}
+    // Cancela o corpo subjacente para liberar o socket.
+    Promise.resolve(reader.cancel()).catch(() => {});
+    cleanup();
+  };
+  const armIdle = () => {
+    if (!idleTimeoutMs || settled) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(fail, idleTimeoutMs);
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+      if (totalTimeoutMs) totalTimer = setTimeout(fail, totalTimeoutMs);
+      armIdle();
+    },
+    async pull(controller) {
+      armIdle();
+      try {
+        const { done, value } = await reader.read();
+        if (settled) return;
+        if (done) {
+          cleanup();
+          try {
+            controller.close();
+          } catch {}
+          return;
+        }
+        if (value) controller.enqueue(value);
+      } catch (err) {
+        if (settled) return;
+        cleanup();
+        try {
+          controller.error(err);
+        } catch {}
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      try {
+        await reader.cancel(reason);
+      } catch {}
+    },
+  });
+
+  const wrapped = new Response(stream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+  for (const prop of ["url", "redirected", "type"] as const) {
+    try {
+      Object.defineProperty(wrapped, prop, { value: (res as any)[prop], configurable: true });
+    } catch {}
+  }
+  return wrapped;
+}
+
 export interface ValidatedRedirectOptions extends RequestInit {
   maxRedirects?: number;
   validateUrl?: (url: URL) => Promise<boolean> | boolean;
   checkPrivateHost?: (hostname: string) => Promise<boolean>;
+  /**
+   * Deadline total da operação. Por padrão (`timeoutScope: "total"`)
+   * cobre headers + redirects + leitura do corpo — o timer NÃO é limpo
+   * ao receber os headers. Para streaming de corpo grande, use
+   * `timeoutScope: "headers"` + `bodyIdleTimeoutMs`.
+   */
   timeoutMs?: number;
+  timeoutScope?: "total" | "headers";
+  /** Deadline total só do corpo, contado da resposta final. */
+  bodyTimeoutMs?: number;
+  /** Deadline de inatividade do corpo (streaming longo que progride). */
+  bodyIdleTimeoutMs?: number;
 }
 
 /**
@@ -29,90 +202,136 @@ export async function fetchWithValidatedRedirects(
     validateUrl,
     checkPrivateHost = defaultIsPrivateOrLocalHost,
     timeoutMs,
+    timeoutScope = "total",
+    bodyTimeoutMs,
+    bodyIdleTimeoutMs,
     signal: outerSignal,
     ...restInit
   } = options;
   let currentUrl = initialUrl;
 
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    let controller: AbortController | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let combinedSignal = outerSignal;
+  const hasDeadline = Boolean(timeoutMs && timeoutMs > 0);
+  const startedAt = Date.now();
+  const controller = hasDeadline || bodyTimeoutMs || bodyIdleTimeoutMs ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onOuterAbort = () => controller?.abort();
+  if (controller) {
+    if (outerSignal?.aborted) controller.abort();
+    else outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+    if (hasDeadline) timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  const releaseDeadline = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  };
 
-    if (timeoutMs && timeoutMs > 0) {
-      controller = new AbortController();
-      timer = setTimeout(() => controller?.abort(), timeoutMs);
-      if (outerSignal) {
-        if (outerSignal.aborted) {
-          controller.abort();
-        } else {
-          outerSignal.addEventListener("abort", () => controller?.abort(), { once: true });
-        }
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      if (hasDeadline && Date.now() - startedAt >= (timeoutMs as number)) {
+        throw createTimeoutError("Tempo limite excedido antes do redirecionamento.");
       }
-      combinedSignal = controller.signal;
-    }
-
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(currentUrl, {
+      const upstreamRes = await fetch(currentUrl, {
         ...restInit,
         redirect: "manual",
-        signal: combinedSignal,
+        signal: controller ? controller.signal : outerSignal,
       });
-    } finally {
-      if (timer) clearTimeout(timer);
+
+      if (![301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+        // Resposta final: o deadline total continua valendo durante a
+        // leitura do corpo (wrap só limpa o timer no fim do stream).
+        const remainingTotal =
+          hasDeadline && timeoutScope === "total"
+            ? Math.max(0, (timeoutMs as number) - (Date.now() - startedAt))
+            : 0;
+        const bodyTotal = Math.min(
+          remainingTotal || Number.POSITIVE_INFINITY,
+          bodyTimeoutMs && bodyTimeoutMs > 0 ? bodyTimeoutMs : Number.POSITIVE_INFINITY
+        );
+        if (controller && (Number.isFinite(bodyTotal) || bodyIdleTimeoutMs)) {
+          if (bodyTotal <= 0) {
+            try {
+              await upstreamRes.body?.cancel?.();
+            } catch {}
+            controller.abort();
+            throw createTimeoutError();
+          }
+          return wrapResponseBodyWithTimeout(upstreamRes, {
+            totalTimeoutMs: Number.isFinite(bodyTotal) ? bodyTotal : undefined,
+            idleTimeoutMs: bodyIdleTimeoutMs,
+            onTimeout: () => controller.abort(),
+            onSettled: releaseDeadline,
+          });
+        }
+        releaseDeadline();
+        return upstreamRes;
+      }
+
+      const location = upstreamRes.headers.get("location");
+      try {
+        await upstreamRes.body?.cancel?.();
+      } catch {}
+
+      if (!location) {
+        releaseDeadline();
+        return upstreamRes;
+      }
+
+      if (hop === maxRedirects) {
+        throw new RedirectBlockedError("Limite de redirecionamentos excedido.", 502);
+      }
+
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new RedirectBlockedError("Cabeçalho Location de redirecionamento inválido.", 502);
+      }
+
+      if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+        throw new RedirectBlockedError("Protocolo inválido no redirecionamento.", 403);
+      }
+
+      if (await checkPrivateHost(nextUrl.hostname)) {
+        throw new RedirectBlockedError("Redirecionamento para IP privado bloqueado (Anti-SSRF).", 403);
+      }
+
+      if (validateUrl && !(await validateUrl(nextUrl))) {
+        throw new RedirectBlockedError(`Redirecionamento para domínio '${nextUrl.hostname}' não autorizado.`, 403);
+      }
+
+      currentUrl = nextUrl.toString();
     }
 
-    if (![301, 302, 303, 307, 308].includes(upstreamRes.status)) {
-      return upstreamRes;
-    }
-
-    const location = upstreamRes.headers.get("location");
-    try {
-      await upstreamRes.body?.cancel?.();
-    } catch {}
-
-    if (!location) {
-      return upstreamRes;
-    }
-
-    if (hop === maxRedirects) {
-      throw new RedirectBlockedError("Limite de redirecionamentos excedido.", 502);
-    }
-
-    let nextUrl: URL;
-    try {
-      nextUrl = new URL(location, currentUrl);
-    } catch {
-      throw new RedirectBlockedError("Cabeçalho Location de redirecionamento inválido.", 502);
-    }
-
-    if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
-      throw new RedirectBlockedError("Protocolo inválido no redirecionamento.", 403);
-    }
-
-    if (await checkPrivateHost(nextUrl.hostname)) {
-      throw new RedirectBlockedError("Redirecionamento para IP privado bloqueado (Anti-SSRF).", 403);
-    }
-
-    if (validateUrl && !(await validateUrl(nextUrl))) {
-      throw new RedirectBlockedError(`Redirecionamento para domínio '${nextUrl.hostname}' não autorizado.`, 403);
-    }
-
-    currentUrl = nextUrl.toString();
+    throw new RedirectBlockedError("Limite de redirecionamentos excedido.", 502);
+  } catch (err) {
+    releaseDeadline();
+    throw err;
   }
+}
 
-  throw new RedirectBlockedError("Limite de redirecionamentos excedido.", 502);
+export interface ReadTextWithCapOptions {
+  /** Deadline total da leitura (texto/HTML/manifesto). */
+  timeoutMs?: number;
+  /** Deadline de inatividade entre chunks. */
+  idleTimeoutMs?: number;
 }
 
 /**
  * Lê um corpo de resposta de texto até `maxBytes` via stream (com fallback seguro para mocks)
- * para evitar OOM em manifestos ou respostas gigantes.
+ * para evitar OOM em manifestos ou respostas gigantes. Com `timeoutMs`/
+ * `idleTimeoutMs`, corpo travado retorna `{ exceeded: true, timedOut: true }`
+ * e é cancelado, em vez de pendurar o chamador.
  */
 export async function readTextWithCap(
   res: Response,
-  maxBytes = 2 * 1024 * 1024
-): Promise<{ text: string; exceeded: boolean }> {
+  maxBytes = 2 * 1024 * 1024,
+  opts: ReadTextWithCapOptions = {}
+): Promise<{ text: string; exceeded: boolean; timedOut?: boolean }> {
+  const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 0;
+  const idleTimeoutMs = opts.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : 0;
+  const startedAt = Date.now();
+
   const contentLength = Number(res.headers?.get?.("content-length") || "0");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     try {
@@ -121,23 +340,48 @@ export async function readTextWithCap(
     return { text: "", exceeded: true };
   }
 
+  const withDeadline = async <T>(promise: Promise<T>): Promise<T> => {
+    const budgets: number[] = [];
+    if (timeoutMs) budgets.push(timeoutMs - (Date.now() - startedAt));
+    if (idleTimeoutMs) budgets.push(idleTimeoutMs);
+    if (!budgets.length) return promise;
+    const budget = Math.min(...budgets);
+    if (budget <= 0) throw createTimeoutError();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(createTimeoutError()), budget);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   const bodyAny = res.body as any;
   if (!bodyAny || typeof bodyAny.getReader !== "function") {
-    const t = typeof res.text === "function"
-      ? await res.text()
-      : Buffer.from(await res.arrayBuffer()).toString("utf-8");
-    if (Buffer.byteLength(t, "utf8") > maxBytes) {
-      return { text: "", exceeded: true };
+    try {
+      const t = typeof res.text === "function"
+        ? await withDeadline(res.text())
+        : Buffer.from(await withDeadline(res.arrayBuffer())).toString("utf-8");
+      if (Buffer.byteLength(t, "utf8") > maxBytes) {
+        return { text: "", exceeded: true };
+      }
+      return { text: t, exceeded: false };
+    } catch (err) {
+      if (isTimeoutError(err)) return { text: "", exceeded: true, timedOut: true };
+      throw err;
     }
-    return { text: t, exceeded: false };
   }
 
-  const reader = bodyAny.getReader();
+  const reader = bodyAny.getReader() as ReadableStreamDefaultReader<Uint8Array>;
   const chunks: Buffer[] = [];
   let total = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await withDeadline(reader.read());
       if (done) break;
       if (value) {
         total += value.byteLength;
@@ -150,6 +394,14 @@ export async function readTextWithCap(
         chunks.push(Buffer.from(value));
       }
     }
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      try {
+        await reader.cancel();
+      } catch {}
+      return { text: "", exceeded: true, timedOut: true };
+    }
+    throw err;
   } finally {
     try {
       reader.releaseLock();

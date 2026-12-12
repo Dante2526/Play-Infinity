@@ -393,7 +393,7 @@ test.skip('getPublicLiveChannels: anexa fontes embed sem mutar INITIAL_LIVE_CHAN
 // ---------------------------------------------------------------------------
 // 7. Probe: canal 100% embed não gera alerta falso
 // ---------------------------------------------------------------------------
-test('probeChannelServers: canal só de embeds → online (sem sinal HLS verificável é esperado)', async () => {
+test('probeChannelServers: canal só de embeds → unknown, nunca online', async () => {
   const neverCalled = async () => { throw new Error('não deveria provar embed'); };
   const res = await probe.probeChannelServers(
     [
@@ -402,7 +402,8 @@ test('probeChannelServers: canal só de embeds → online (sem sinal HLS verific
     ],
     neverCalled
   );
-  assert.equal(res.online, true);
+  assert.equal(res.online, false);
+  assert.equal(res.unknown, true);
 
   // misto: embed é pulado e o HLS é provado
   const probed = [];

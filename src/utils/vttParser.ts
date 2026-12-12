@@ -107,10 +107,15 @@ export function findActiveSubtitleText(
   }
   if (lastStartIdx === -1) return null;
 
-  // Recua enquanto cues anteriores ainda puderem estar ativos (sobreposição típica <= 15 cues)
+  // Recua enquanto cues anteriores ainda puderem estar ativos. A janela é
+  // por TEMPO (não por contagem): uma cue longa (placa/música, minutos)
+  // sobreposta a dezenas de falas curtas sumia com o teto antigo de 20 cues.
+  // Teto de contagem alto só como proteção contra arquivo patológico.
   let firstIdx = lastStartIdx;
-  const minScanIdx = Math.max(0, lastStartIdx - 20);
-  for (let i = lastStartIdx - 1; i >= minScanIdx; i--) {
+  const earliestStart = lookupTime - 900; // cue de até 15 min ainda pode estar ativa
+  let scanned = 0;
+  for (let i = lastStartIdx - 1; i >= 0 && scanned < 1000; i--, scanned++) {
+    if (cues[i].start < earliestStart && cues[i].end < lookupTime) break;
     if (cues[i].end >= lookupTime) firstIdx = i;
   }
 

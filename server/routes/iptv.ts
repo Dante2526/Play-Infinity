@@ -1,27 +1,55 @@
 import { isAllowedEmbedUrl, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
-import { isPrivateOrLocalHost } from "../utils/helpers";
+import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
 
 const router = Router();
 
 // Cache de tokens por 1 hora (tokens Xtream duram mais que isso, mas refresh preventivo)
 let cachedToken: { url: string; expires: number } | null = null;
 
+export class XtreamNotConfiguredError extends Error {
+  readonly code = "XTREAM_NOT_CONFIGURED";
+  constructor() {
+    super("Provedor Xtream não configurado no servidor.");
+    this.name = "XtreamNotConfiguredError";
+  }
+}
+
+export function getXtreamConfig(): { host: string; user: string; pass: string } | null {
+  const user = (process.env.XTREAM_USER || "").trim();
+  const pass = (process.env.XTREAM_PASS || "").trim();
+  const rawHost = (process.env.XTREAM_HOST || "").trim().replace(/\/+$/, "");
+  if (!user || !pass || !rawHost) return null;
+  try {
+    const parsed = new URL(rawHost);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return { host: parsed.origin, user, pass };
+  } catch {
+    return null;
+  }
+}
+
+function requireXtreamConfig() {
+  const config = getXtreamConfig();
+  if (!config) throw new XtreamNotConfiguredError();
+  return config;
+}
+
+export function xtreamProviderName(): string {
+  const config = getXtreamConfig();
+  if (!config) return "Xtream";
+  try { return new URL(config.host).hostname; } catch { return "Xtream"; }
+}
+
 export async function getFreshXtreamToken(): Promise<string> {
   if (cachedToken && cachedToken.expires > Date.now()) {
     return cachedToken.url;
   }
-  const user = process.env.XTREAM_USER || "351921603109";
-  const pass = process.env.XTREAM_PASS || "34939156";
-  const host = process.env.XTREAM_HOST || "http://up.kiwi";
-
-  if (!user || !pass || !host) {
-    throw new Error("Credenciais Xtream não configuradas no .env e fallbacks falharam");
-  }
+  const { host, user, pass } = requireXtreamConfig();
 
   // Faz autenticacao Xtream Codes — recebe player_api
-  const authUrl = `${host}/player_api.php?username=${user}&password=${pass}`;
+  const authUrl = `${host}/player_api.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}`;
   const res = await fetch(authUrl, { signal: AbortSignal.timeout(15000) });
   const data = await res.json();
 
@@ -29,14 +57,11 @@ export async function getFreshXtreamToken(): Promise<string> {
     throw new Error("Credenciais Xtream invalidas");
   }
 
-  // Constrói URL mestre com formato correto por provedor:
-  // - up.kiwi usa formato não-padrão:  http://up.kiwi/USER/PASS/CANAL.m3u8
-  // - provedores Xtream padrão usam:    http://host/live/USER/PASS/CANAL.m3u8
-  // Testado empiricamente: o formato /live/ retorna Xtream 404 no up.kiwi.
-  const isUpKiwi = host.includes("up.kiwi");
+  // Formato da URL mestre varia por provedor Xtream (com ou sem /live/).
+  const isUpKiwi = new URL(host).hostname.endsWith("up.kiwi");
   const base = isUpKiwi
-    ? `${host}/${user}/${pass}`
-    : `${host}/live/${user}/${pass}`;
+    ? `${host}/${encodeURIComponent(user)}/${encodeURIComponent(pass)}`
+    : `${host}/live/${encodeURIComponent(user)}/${encodeURIComponent(pass)}`;
 
   cachedToken = {
     url: base,
@@ -57,9 +82,14 @@ router.get("/api/iptv/:channelId", async (req, res) => {
     // Força o protocolo correto no redirect absoluto para evitar que o Express herde HTTPS via proxy local
     const protocol = process.env.NODE_ENV === "production" ? "https" : "http";
     const host = req.get("host") || "localhost:3000";
-    res.redirect(`${protocol}://${host}/api/live-stream-proxy?url=${encodeURIComponent(streamUrl)}`);
+    const params = new URLSearchParams({ url: streamUrl, sig: signProxyUrl(streamUrl) });
+    res.setHeader("Cache-Control", "no-store");
+    res.redirect(`${protocol}://${host}/api/live-stream-proxy?${params.toString()}`);
   } catch (e: any) {
-    res.status(500).send("Erro obtendo token Xtream: " + e.message);
+    if (e instanceof XtreamNotConfiguredError) {
+      return res.status(503).json({ success: false, error: "Canais Xtream indisponíveis: provedor não configurado no servidor." });
+    }
+    return res.status(502).json({ success: false, error: "Não foi possível obter o canal Xtream no momento." });
   }
 });
 
@@ -72,11 +102,9 @@ router.get("/api/admin/iptv-streams", async (req, res) => {
     const q = String(req.query.q || "").trim().toLowerCase();
 
     if (!cachedLiveStreams || cachedLiveStreams.expires < Date.now()) {
-      const user = process.env.XTREAM_USER || "351921603109";
-      const pass = process.env.XTREAM_PASS || "34939156";
-      const host = process.env.XTREAM_HOST || "http://up.kiwi";
+      const { host, user, pass } = requireXtreamConfig();
 
-      const authUrl = `${host}/player_api.php?username=${user}&password=${pass}&action=get_live_streams`;
+      const authUrl = `${host}/player_api.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}&action=get_live_streams`;
       const response = await fetch(authUrl, { signal: AbortSignal.timeout(15000) });
       const list = await response.json();
 
@@ -106,7 +134,10 @@ router.get("/api/admin/iptv-streams", async (req, res) => {
       streams: filtered
     });
   } catch (e: any) {
-    res.status(500).json({ success: false, error: e.message });
+    if (e instanceof XtreamNotConfiguredError) {
+      return res.status(503).json({ success: false, error: "Provedor Xtream não configurado no servidor." });
+    }
+    return res.status(502).json({ success: false, error: "Não foi possível consultar o provedor Xtream." });
   }
 });
 
@@ -142,7 +173,7 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
           statusCode: 0,
           error: `Provedor Xtream indisponível: ${authErr.message}`,
           providerDown: true,
-          providerName: process.env.XTREAM_HOST || "up.kiwi"
+          providerName: xtreamProviderName()
         };
       }
     } else if (targetUrl.startsWith("/")) {
@@ -188,9 +219,9 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
       return {
         online: false,
         statusCode: response.status,
-        error: `Provedor Xtream (${process.env.XTREAM_HOST || "up.kiwi"}) retornou HTTP ${response.status}`,
+        error: `Provedor Xtream (${xtreamProviderName()}) retornou HTTP ${response.status}`,
         providerDown: true,
-        providerName: process.env.XTREAM_HOST || "up.kiwi"
+        providerName: xtreamProviderName()
       };
     }
 

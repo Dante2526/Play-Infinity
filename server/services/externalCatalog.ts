@@ -36,7 +36,7 @@ import { validateExternalChannelName } from "../utils/externalValidation";
 import fs from "fs";
 import path from "path";
 import { isPrivateOrLocalHost } from "../utils/helpers";
-import { INITIAL_LIVE_CHANNELS, type LiveChannel } from '../../src/data/liveChannels';
+import { INITIAL_LIVE_CHANNELS, dedupeLiveServers, type LiveChannel } from '../../src/data/liveChannels';
 import { BLOCKED_EXTERNAL_CHANNELS } from './blockedLiveChannels';
 
 // ---------------------------------------------------------------------------
@@ -193,22 +193,51 @@ export function normalizeChannelName(s: string): string {
     .trim();
 }
 
+const CHANNEL_QUALITY_TOKENS = new Set(["hd", "fhd", "sd", "4k", "uhd", "ao", "vivo"]);
+
+export function channelNameTokens(name: string): string[] {
+  return normalizeChannelName(name)
+    .replace(/[^a-z0-9+]+/g, " ")
+    .split(" ")
+    .filter((t) => t && !CHANNEL_QUALITY_TOKENS.has(t));
+}
+
+function numericTokens(tokens: string[]): string[] {
+  return tokens.flatMap((t) => t.match(/\d+/g) || []);
+}
+
+/**
+ * Contenção segura entre nomes de canal: uma sequência de tokens inteiros
+ * contida na outra (fronteira de palavra), sem divergência numérica.
+ * "premiere 2 hd" casa "premiere 2"; "premiere" NÃO casa "premiere 2";
+ * "sportv" NÃO casa "sportv 2"; "globo" NÃO casa "globo sp" (token extra
+ * não-qualidade); "canal 1" NÃO casa "canal 10".
+ */
+export function isChannelNameContainmentMatch(query: string, candidate: string): boolean {
+  const q = channelNameTokens(query);
+  const c = channelNameTokens(candidate);
+  if (!q.length || !c.length) return false;
+  if (q.join(" ") === c.join(" ")) return true;
+  const qNums = numericTokens(q).join(",");
+  const cNums = numericTokens(c).join(",");
+  if (qNums !== cNums) return false;
+  if (q.join("").length < 4) return false;
+  // Tokens extras do nome maior só podem ser qualidades já removidas acima;
+  // qualquer token substantivo extra (sp, money, action...) é outro canal.
+  // Logo, após remover qualidades, os tokens precisam ser IDÊNTICOS —
+  // mesmo número de tokens com palavras diferentes é outro canal
+  // ("not listed" NÃO casa "n sports").
+  return q.join(" ") === c.join(" ");
+}
+
 export function findExternalChannel(name: string, channels: ExternalChannel[]): ExternalChannel | null {
   const target = normalizeChannelName(name);
   if (!target) return null;
-  // 1. match exato normalizado
   for (const ch of channels) {
     if (normalizeChannelName(ch.name) === target) return ch;
   }
-  // 2. match por contenção (ex: "premiere 2 hd" acha "premiere 2").
-  //    Guard de tamanho mínimo: sem ele, um canal curto como "X" casaria com
-  //    QUALQUER query que contenha a letra x (bug pego pelo teste de regressão
-  //    com "Canal Que Nao Existe" — "existe" contém "x").
-  if (target.length >= 4) {
-    for (const ch of channels) {
-      const n = normalizeChannelName(ch.name);
-      if (n.length >= 4 && (n.includes(target) || target.includes(n))) return ch;
-    }
+  for (const ch of channels) {
+    if (isChannelNameContainmentMatch(name, ch.name)) return ch;
   }
   return null;
 }
@@ -346,77 +375,139 @@ export const NON_MEDIA_EXTENSIONS = new Set([
   "txt", "html", "htm", "js", "css", "json", "xml", "md",
 ]);
 
+export interface PlaylistProbeInfo {
+  ok: boolean;
+  kind?: "media" | "master";
+  firstUrl?: string | null;
+  /** URLs de segmento (media) ou variante (master), em ordem da playlist. */
+  urls?: string[];
+  /** Segmentos mais recentes (últimos até 3) — o live edge, não o início. */
+  recentUrls?: string[];
+  keyUrl?: string | null;
+  mapUrl?: string | null;
+  mediaSequence?: number | null;
+  /** Epoch ms estimado do fim da janela live via EXT-X-PROGRAM-DATE-TIME. */
+  liveEdgeAt?: number | null;
+  ended?: boolean;
+  reason?: string;
+}
+
+function resolvePlaylistUri(raw: string, baseUrl?: string): string | null {
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (!baseUrl) return raw;
+  try { return new URL(raw, baseUrl).toString(); } catch { return null; }
+}
+
+function uriAttr(line: string): string | null {
+  const m = line.match(/URI="([^"]+)"/i);
+  return m ? m[1] : null;
+}
+
 /**
  * Valida conteúdo de playlist HLS de forma estrita e barata (puro, síncrono,
- * testável em node sem rede).
- *
- * Retorna:
- *   { ok: true, kind: "media"|"master", firstUrl }
- *     firstUrl é a URL absoluta (resolvida contra baseUrl se relativa) do
- *     primeiro segmento (media) ou primeira variante (master).
- *   { ok: false, reason }
+ * testável em node sem rede). Além do primeiro segmento, expõe os segmentos
+ * recentes, variantes, chave AES/init fMP4 e o live edge estimado — sondar
+ * só o primeiro segmento gerava falso vivo (janela velha em cache) e falso
+ * morto (primeiro segmento expirado, resto bom).
  */
-export function validatePlaylistContent(
-  text: string,
-  baseUrl?: string
-): { ok: boolean; kind?: "media" | "master"; firstUrl?: string | null; reason?: string } {
-  if (!text || !text.includes("#EXTM3U")) {
-    return { ok: false, reason: "sem #EXTM3U" };
-  }
+export function validatePlaylistContent(text: string, baseUrl?: string): PlaylistProbeInfo {
+  if (!text || !text.includes("#EXTM3U")) return { ok: false, reason: "sem #EXTM3U" };
   const hasInf = /^#EXTINF:/m.test(text);
   const hasStreamInf = /^#EXT-X-STREAM-INF:/m.test(text);
-  if (!hasInf && !hasStreamInf) {
-    return { ok: false, reason: "sem #EXTINF ou #EXT-X-STREAM-INF" };
-  }
+  if (!hasInf && !hasStreamInf) return { ok: false, reason: "sem #EXTINF ou #EXT-X-STREAM-INF" };
   const kind: "media" | "master" = hasInf ? "media" : "master";
 
-  // Primeira linha não-vazia que não começa com '#' é a URL do segmento
-  // (media) ou variante (master). Pode ser relativa.
-  let firstRaw: string | null = null;
+  const rawUrls: string[] = [];
+  let keyUrl: string | null = null;
+  let mapUrl: string | null = null;
+  let mediaSequence: number | null = null;
+  let ended = false;
+  let lastPdt: number | null = null;
+  let durationAfterPdt = 0;
+  let pendingDuration = 0;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    firstRaw = line;
-    break;
-  }
-  if (!firstRaw) {
-    return { ok: false, reason: "playlist sem URL de segmento/variante" };
-  }
-
-  // Resolve URL relativa contra baseUrl (a URL da playlist original)
-  let firstUrl: string;
-  if (/^https?:\/\//i.test(firstRaw)) {
-    firstUrl = firstRaw;
-  } else if (baseUrl) {
-    try {
-      firstUrl = new URL(firstRaw, baseUrl).toString();
-    } catch {
-      return { ok: false, reason: "URL de segmento inválida/irresolvível" };
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-KEY:") || line.startsWith("#EXT-X-SESSION-KEY:")) {
+      const uri = uriAttr(line);
+      if (uri && !/METHOD=NONE/i.test(line)) {
+        const resolvedKey = resolvePlaylistUri(uri, baseUrl);
+        if (resolvedKey && resolvedKey.length <= 8192) keyUrl = resolvedKey;
+      }
+      continue;
     }
-  } else {
-    // Sem baseUrl não dá pra checar extensão relativa; aceita (não deveria
-    // acontecer em produção — probe sempre tem a URL da playlist).
-    firstUrl = firstRaw;
+    if (line.startsWith("#EXT-X-MAP:")) {
+      const uri = uriAttr(line);
+      if (uri) {
+        const resolvedMap = resolvePlaylistUri(uri, baseUrl);
+        if (resolvedMap && resolvedMap.length <= 8192) mapUrl = resolvedMap;
+      }
+      continue;
+    }
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      const n = Number(line.slice("#EXT-X-MEDIA-SEQUENCE:".length));
+      if (Number.isFinite(n)) mediaSequence = n;
+      continue;
+    }
+    if (line.startsWith("#EXT-X-ENDLIST")) { ended = true; continue; }
+    if (line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
+      const t = Date.parse(line.slice("#EXT-X-PROGRAM-DATE-TIME:".length).trim());
+      if (Number.isFinite(t)) { lastPdt = t; durationAfterPdt = 0; }
+      continue;
+    }
+    if (line.startsWith("#EXTINF:")) {
+      const d = Number(line.slice("#EXTINF:".length).split(",")[0]);
+      pendingDuration = Number.isFinite(d) && d > 0 ? d : 0;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    rawUrls.push(line);
+    if (lastPdt !== null) durationAfterPdt += pendingDuration;
+    pendingDuration = 0;
   }
+  if (!rawUrls.length) return { ok: false, reason: "playlist sem URL de segmento/variante" };
 
-  // Denylist de extensão: isca clássica é .png/.woff que 404 ou retorna lixo
-  try {
-    const u = new URL(firstUrl);
-    if (!["http:", "https:"].includes(u.protocol)) return { ok: false, reason: "protocolo de mídia inválido" };
-    const pathLower = u.pathname.toLowerCase();
-    const dot = pathLower.lastIndexOf(".");
-    if (dot >= 0) {
-      const ext = pathLower.slice(dot + 1);
-      if (NON_MEDIA_EXTENSIONS.has(ext)) {
+  const urls: string[] = [];
+  for (const raw of rawUrls) {
+    const resolved = resolvePlaylistUri(raw, baseUrl);
+    if (!resolved) return { ok: false, reason: "URL de segmento inválida/irresolvível" };
+    // URL absurda (dezenas de KB) é isca/lixo: rejeita sem sondar.
+    if (resolved.length > 8192) return { ok: false, reason: "URL de segmento longa demais" };
+    try {
+      const u = new URL(resolved);
+      if (!["http:", "https:"].includes(u.protocol)) return { ok: false, reason: "protocolo de mídia inválido" };
+      const dot = u.pathname.toLowerCase().lastIndexOf(".");
+      const ext = dot >= 0 ? u.pathname.toLowerCase().slice(dot + 1) : "";
+      if (ext && NON_MEDIA_EXTENSIONS.has(ext)) {
         return { ok: false, reason: `extensão .${ext} não é mídia (segmento isca)` };
       }
+    } catch {
+      if (/^https?:\/\//i.test(resolved)) return { ok: false, reason: "URL de segmento inválida" };
     }
-    // Sem extensão: aceita (Xtream, /live/u/p/123 sem .m3u8, etc.)
-  } catch {
-    // URL inválida — deixa o fetch falhar mais adiante
+    urls.push(resolved);
   }
+  return {
+    ok: true,
+    kind,
+    firstUrl: urls[0],
+    urls,
+    recentUrls: urls.slice(-3),
+    keyUrl,
+    mapUrl,
+    mediaSequence,
+    liveEdgeAt: lastPdt !== null ? lastPdt + durationAfterPdt * 1000 : null,
+    ended,
+  };
+}
 
-  return { ok: true, kind, firstUrl };
+/**
+ * Playlist live velha servida de cache: live edge muito no passado e sem
+ * ENDLIST. Conservador (15 min) para não matar canal com PDT torto; sem PDT
+ * não dá para afirmar nada.
+ */
+export function isPlaylistStale(info: PlaylistProbeInfo, now = Date.now()): boolean {
+  if (!info.ok || info.kind !== "media" || info.ended || !info.liveEdgeAt) return false;
+  return now - info.liveEdgeAt > 15 * 60 * 1000;
 }
 
 /**
@@ -482,7 +573,7 @@ export async function probeSegmentMagicBytes(
     // fMP4 ftyp/styp box (size 4 bytes + tag 4 bytes)
     if (buf.length >= 8) {
       const tag = String.fromCharCode(buf[4], buf[5], buf[6], buf[7]);
-      if (tag === "ftyp" || tag === "styp") return true;
+      if (tag === "ftyp" || tag === "styp" || tag === "moof" || tag === "sidx") return true;
     }
     // AAC ADTS sync (áudio)
     if (buf[0] === 0xff && (buf[1] & 0xf0) === 0xf0) return true;
@@ -492,15 +583,38 @@ export async function probeSegmentMagicBytes(
   }
 }
 
-export async function probeExternalFonte(
+async function probeKeyOrInit(url: string, opts: { referer?: string; agente?: string }, kind: "key" | "map"): Promise<boolean> {
+  try {
+    if (!await isFonteAllowed(url)) return false;
+    const res = await fetchAllowedFonte(url, {
+      signal: AbortSignal.timeout(2500),
+      headers: {
+        "User-Agent": opts.agente || PROBE_DEFAULT_UA,
+        Accept: "*/*",
+        ...(opts.referer ? { Referer: opts.referer } : {}),
+      },
+    });
+    if (res.status < 200 || res.status >= 400) { await res.body?.cancel(); return false; }
+    const { bytes } = await readProbePrefix(res, 64);
+    if (kind === "key") return bytes.length >= 16;
+    if (bytes.length < 8) return false;
+    const tag = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    return tag === "ftyp" || tag === "styp" || tag === "moof";
+  } catch {
+    return false;
+  }
+}
+
+export interface ProbeFonteResult { ok: boolean; cached: boolean }
+
+export async function probeExternalFonteWithMeta(
   url: string,
   opts: { referer?: string; agente?: string; timeoutMs?: number; _depth?: number } = {}
-): Promise<boolean> {
+): Promise<ProbeFonteResult> {
   const depth = opts._depth ?? 0;
-  // Cache key inclui depth para diferenciar probe direto vs recursão de master
   const cacheKey = `${url}|${opts.referer || ""}|${opts.agente || ""}|d=${depth}`;
   const cached = probeCache.get(cacheKey);
-  if (cached && cached.expires > Date.now()) return cached.ok;
+  if (cached && cached.expires > Date.now()) return { ok: cached.ok, cached: true };
 
   let ok = false;
   try {
@@ -515,8 +629,6 @@ export async function probeExternalFonte(
     if (res.status >= 200 && res.status < 400) {
       const contentType = (res.headers.get("content-type") || "").toLowerCase();
       const contentLength = Number(res.headers.get("content-length") || "0");
-      // Resposta 2xx grande (MP4 que ignora Range): aceita sem parsear corpo
-      // — legado de compat para fontes que são MP4 direto, não HLS.
       if (
         !contentType.includes("mpegurl") &&
         !contentType.includes("vnd.apple") &&
@@ -526,39 +638,41 @@ export async function probeExternalFonte(
         await res.body?.cancel();
         ok = true;
       } else {
-        // Lê texto e valida conteúdo da playlist estritamente
-        const prefix = await readProbePrefix(res, 64 * 1024);
+        const prefix = await readProbePrefix(res, 256 * 1024);
         let text = new TextDecoder().decode(prefix.bytes);
-        // A capped prefix must never turn a partial URI into a request.
         if (!prefix.complete) text = text.slice(0, text.lastIndexOf("\n") + 1);
         const valid = validatePlaylistContent(text, res.url || url);
-        if (!valid.ok || !valid.firstUrl || !await isFonteAllowed(valid.firstUrl)) {
+        if (!valid.ok || !valid.urls?.length || isPlaylistStale(valid)) {
           ok = false;
-        } else if (valid.kind === "master" && valid.firstUrl) {
-          // Master playlist: sonda recursivamente a primeira variante.
-          // Guard de depth impede loop infinito (master → master → ...).
+        } else if (valid.kind === "master") {
+          // Tenta variantes em ordem (até 3): a primeira pode estar morta
+          // com as demais boas — sondar só ela era falso morto.
           if (depth < 1) {
-            ok = await probeExternalFonte(valid.firstUrl, { ...opts, _depth: depth + 1 });
-          } else {
-            // Já estamos na recursão: variante era master — suspeito, falha
-            ok = false;
+            for (const variantUrl of valid.urls.slice(0, 3)) {
+              if (!await isFonteAllowed(variantUrl)) continue;
+              const sub = await probeExternalFonteWithMeta(variantUrl, { ...opts, _depth: depth + 1 });
+              if (sub.ok) { ok = true; break; }
+            }
           }
-        } else if (valid.kind === "media" && valid.firstUrl) {
-          // Se a playlist é de um CDN confiável, o corpo #EXTM3U + #EXTINF é suficiente
-          const isTrusted = RELIABLE_CDN_PATTERNS.some((p) => url.toLowerCase().includes(p) || (res.url && res.url.toLowerCase().includes(p)));
-          const isAesEncrypted = text.includes("METHOD=AES-128") || text.includes("METHOD=SAMPLE-AES");
-          if (isTrusted || isAesEncrypted) {
-            ok = true;
-          } else {
-            // Fontes não homologadas: checa magic bytes do primeiro segmento contra fake png
-            ok = await probeSegmentMagicBytes(valid.firstUrl, {
-              referer: opts.referer,
-              agente: opts.agente,
-              timeoutMs: 2500,
-            });
+        } else if (valid.kind === "media") {
+          // Chave AES/init fMP4 presentes precisam responder: playlist viva
+          // com chave 403 é falso vivo (player não descriptografa/inicializa).
+          const keyOk = !valid.keyUrl || await probeKeyOrInit(valid.keyUrl, opts, "key");
+          const mapOk = !valid.mapUrl || await probeKeyOrInit(valid.mapUrl, opts, "map");
+          if (keyOk && mapOk) {
+            // Segmentos RECENTES (live edge), do mais novo pro mais antigo:
+            // o primeiro da janela pode ter expirado com o resto bom, e o
+            // primeiro em cache pode mascarar janela morta.
+            const recent = [...(valid.recentUrls || [])].reverse();
+            for (const segUrl of recent) {
+              if (!await isFonteAllowed(segUrl)) continue;
+              if (await probeSegmentMagicBytes(segUrl, {
+                referer: opts.referer,
+                agente: opts.agente,
+                timeoutMs: 2500,
+              })) { ok = true; break; }
+            }
           }
-        } else {
-          ok = false;
         }
       }
     }
@@ -571,7 +685,14 @@ export async function probeExternalFonte(
     expires: Date.now() + (ok ? PROBE_POSITIVE_TTL_MS : PROBE_NEGATIVE_TTL_MS),
   });
   if (probeCache.size > 5000) probeCache.clear();
-  return ok;
+  return { ok, cached: false };
+}
+
+export async function probeExternalFonte(
+  url: string,
+  opts: { referer?: string; agente?: string; timeoutMs?: number; _depth?: number } = {}
+): Promise<boolean> {
+  return (await probeExternalFonteWithMeta(url, opts)).ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -626,9 +747,11 @@ export async function resolveExternalChannel(
   const batchSize = opts.batch ?? 4;
   const probeTimeoutMs = opts.probeTimeoutMs ?? 3000;
 
+  if (BLOCKED_EXTERNAL_CHANNELS.has(normalizeChannelName(name))) return null;
   const channels = loadExternalChannels();
   if (channels.length === 0) return null;
   const channel = findExternalChannel(name, channels);
+  if (channel && BLOCKED_EXTERNAL_CHANNELS.has(normalizeChannelName(channel.name))) return null;
   if (!channel || channel.fontes.length === 0) return null;
 
   const bases = loadExternalBases();
@@ -682,14 +805,18 @@ export async function resolveExternalChannel(
     const slice = allowed.slice(i, i + batchSize);
     await Promise.all(
       slice.map(async (c) => {
-        const ok = await probeExternalFonte(c.url, {
+        const probe = await probeExternalFonteWithMeta(c.url, {
           referer: c.fonte.referer,
           agente: c.fonte.agente,
           timeoutMs: probeTimeoutMs,
         });
-        probed.set(c.index, ok);
-        if (ok) registraFonteSucesso(c.url);
-        else registraFonteFalha(c.url);
+        probed.set(c.index, probe.ok);
+        // Resultado vindo do cache NÃO conta de novo: duas resoluções em
+        // <45s sobre a mesma falha cacheada bloqueavam a fonte por 30 min.
+        if (!probe.cached) {
+          if (probe.ok) registraFonteSucesso(c.url);
+          else registraFonteFalha(c.url);
+        }
       })
     );
     if (!retry && slice.some((c) => probed.get(c.index) === true)) break;
@@ -879,7 +1006,7 @@ export function getPublicLiveChannels(): LiveChannel[] {
       }
       return true;
     });
-    return { ...ch, servers: srvs };
+    return { ...ch, servers: dedupeLiveServers(srvs) };
   }).filter((ch) => ch.servers.length > 0);
 }
 

@@ -47,7 +47,11 @@ test('Bug 4 (Pass 2): Saimo e VidSrc possuem idle timeout por chunk e X-Accel-Bu
 
   const vidsrc = read('server/routes/vidsrcRoutes.ts');
   assert.match(vidsrc, /X-Accel-Buffering",\s*"no"/);
-  assert.match(vidsrc, /source\.on\("data",\s*armIdle\)/);
+  // Idle batch2: loop reader.read() com timer só esperando o upstream
+  // (não pune backpressure de cliente lento, ao contrário do pipe+data).
+  assert.match(vidsrc, /reader\.read\(\),/);
+  assert.match(vidsrc, /idleTimer = setTimeout/);
+  assert.match(vidsrc, /clearTimeout\(idleTimer\)/);
 });
 
 test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef, desmuta em SET_VOLUME e auto-rola gaveta de episódios', () => {

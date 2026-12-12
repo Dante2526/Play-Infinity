@@ -70,6 +70,24 @@ function buildTempDb(dbPath) {
   db.close();
 }
 
+// Monta o catálogo temporário no caminho que o singleton lê, preservando um
+// .db real existente (backup + restore) — rodar a suíte numa máquina de dev
+// não pode destruir o catálogo local.
+async function withTempCatalogDb(m, fn) {
+  const dbPath = path.join(root, 'data', 'anidigital-catalog.db');
+  const backupPath = `${dbPath}.bak-test-${process.pid}`;
+  const existed = fs.existsSync(dbPath);
+  if (existed) fs.renameSync(dbPath, backupPath);
+  buildTempDb(dbPath);
+  try {
+    return await fn();
+  } finally {
+    const store = m.getAnidigitalStore(); if (store) store.close();
+    try { fs.unlinkSync(dbPath); } catch {}
+    if (existed) fs.renameSync(backupPath, dbPath);
+  }
+}
+
 test('anidigitalSqliteStore: node:sqlite disponível', async () => {
   const m = await compile();
   assert.equal(m.isAnidigitalSqliteAvailable(), true);
@@ -97,39 +115,37 @@ test('anidigitalSqliteStore: abre .db temporário e consulta episódio por tmdb_
 test('resolveAnidigitalStream({tmdbId}): SQLite-first retorna m3u8 sem live search', async () => {
   if (!sqlite3) { test.skip('node:sqlite indisponível'); return; }
   const m = await compile();
-  // O código usa getAnidigitalStore() singleton com DB real
-  // Teste apenas verifica que a função existe e não quebra
-  const res = await m.resolveAnidigitalStream({
-    tmdbId: 999999, type: 'tv', episode: 1, audio: 'dub', name: 'zzz-nonexistent-title',
+  // Hermético: monta o catálogo temporário no caminho que o singleton lê e
+  // usa name vazio — se o SQLite-first falhar, o resolver retorna resolução
+  // vazia imediatamente em vez de fazer live search na rede (flaky no CI).
+  await withTempCatalogDb(m, async () => {
+    const res = await m.resolveAnidigitalStream({
+      tmdbId: 999999, type: 'tv', season: 1, episode: 1, audio: 'dub', name: '',
+    });
+    assert.ok(res && res.m3u8, 'deve resolver pelo catálogo SQLite');
+    assert.ok(res.m3u8.includes('test-anime-dublado'), 'm3u8 dub do episódio 999999:1:1');
   });
-  // Pode retornar null ou um resultado válido dependendo do DB real
-  assert.ok(res === null || (res && res.m3u8), 'deve retornar null ou resolução válida');
 });
 
 test('resolveAnidigitalStream({tmdbId}): pede leg e cai no dub quando leg ausente no filme', async () => {
   if (!sqlite3) { test.skip('node:sqlite indisponível'); return; }
   const m = await compile();
-  const dbPath = path.join(root, 'data', 'anidigital-catalog.db');
-  const existed = fs.existsSync(dbPath);
-  buildTempDb(dbPath);
-  try {
+  await withTempCatalogDb(m, async () => {
     const res = await m.resolveAnidigitalStream({
-      tmdbId: 888888, type: 'movie', audio: 'leg', name: 'zzz-nonexistent',
+      tmdbId: 888888, type: 'movie', audio: 'leg', name: '',
     });
     assert.ok(res.m3u8, 'filme deve resolver via fallback dub');
     assert.ok(res.m3u8.includes('test-movie'), 'm3u8 do filme');
-  } finally {
-    if (!existed) try { fs.unlinkSync(dbPath); } catch {}
-    const store = m.getAnidigitalStore(); if (store) store.close();
-  }
+  });
 });
 
 test('resolveAnidigitalStream({tmdbId}): fallback graceful quando .db ausente', async () => {
   const m = await compile();
   const dbPath = path.join(root, 'data', 'anidigital-catalog.db');
   if (fs.existsSync(dbPath)) { test.skip('.db presente — não dá pra testar fallback ausente'); return; }
+  // name vazio: sem live search na rede (CI hermético)
   const res = await m.resolveAnidigitalStream({
-    tmdbId: 12345, type: 'tv', episode: 1, audio: 'leg', name: 'zzz',
+    tmdbId: 12345, type: 'tv', episode: 1, audio: 'leg', name: '',
   });
   assert.ok(!res.m3u8 || typeof res.m3u8 === 'string', 'sem crash; m3u8 ausente ou string');
 });

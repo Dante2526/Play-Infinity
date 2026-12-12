@@ -19,6 +19,12 @@
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost } from "../utils/helpers";
+import {
+  classifyHttpFailureStatus,
+  negativeCacheTtlMs,
+  wrapResponseBodyWithTimeout,
+  type HttpFailureKind,
+} from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 
 export const STREAMBERRY_BASE = "https://streamberry.com.br";
@@ -36,9 +42,12 @@ export type StreamberryProvider = "vidara" | "lulu";
 export interface StreamberryPlayerEntry {
   serverName: string;
   embedUrl: string;
-  audio: "dub" | "leg";
+  /** "unknown" = sem evidência de áudio; nunca rotulado como dublado. */
+  audio: "dub" | "leg" | "unknown";
   quality?: string;
 }
+
+export type StreamberryFailureKind = HttpFailureKind;
 
 export interface StreamberryCatalogIds {
   byse?: string;
@@ -54,20 +63,32 @@ export interface StreamberryStreamResolution {
   referer?: string;
   origin?: string;
   title?: string;
+  /** Áudio desconhecido é reportado como "leg" (conservador), com `audioUnknown`. */
   audio: "dub" | "leg";
+  audioUnknown?: boolean;
   resolvedAt: number;
+  failureKind?: StreamberryFailureKind;
 }
 
 const CATALOG_TTL_OK = 6 * 60 * 60 * 1000; // 6h
-const CATALOG_TTL_FAIL = 2 * 60 * 1000; // 2min (evita travar título por oscilação transitória)
+const CATALOG_TTL_FAIL = 2 * 60 * 1000; // 2min só p/ falha definitiva (título fora do catálogo)
+const CATALOG_TTL_FAIL_TRANSIENT = 60 * 1000; // transitória: no máx. 60s
 const STREAM_TTL_OK = 2 * 60 * 60 * 1000; // 2h
 const STREAM_TTL_FAIL = 45 * 1000; // 45s (recuperação rápida após timeout pontual)
+
+/** TTL do cache negativo do catálogo conforme o tipo de falha (pura, testável). */
+export function streamberryNegativeCacheTtlMs(kind: StreamberryFailureKind | undefined): number {
+  return negativeCacheTtlMs(kind, CATALOG_TTL_FAIL, CATALOG_TTL_FAIL_TRANSIENT);
+}
+
+export { classifyHttpFailureStatus as classifyStreamberryFailureStatus };
 const MAX_CACHE_ENTRIES = 600;
 
 interface CachedPlayers {
   players: StreamberryPlayerEntry[];
   title?: string;
   resolvedAt: number;
+  failureKind?: StreamberryFailureKind;
 }
 
 const playersCache = new Map<string, CachedPlayers>();
@@ -92,6 +113,94 @@ export function slugifyStreamberryTitle(title: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 90);
+}
+
+/** Título normalizado p/ comparação (sem acentos/pontuação, lowercase). */
+export function normalizeStreamberryTitle(t?: string): string {
+  if (!t || typeof t !== "string") return "";
+  return t
+    .replace(/\s*-\s*(?:T\d+|S\d+|Temporada\s*\d+|Season\s*\d+|\d+ª\s*Temp(?:orada)?|Epis[óo]dio\s*\d+).*$/i, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Compatibilidade de títulos; metadado ausente (vazio) nunca diverge. */
+export function streamberryTitlesCompatible(requested: string, candidate: string): boolean {
+  const a = normalizeStreamberryTitle(requested);
+  const b = normalizeStreamberryTitle(candidate);
+  if (!a || !b) return true;
+  if (a === b) return true;
+  if (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)) return true;
+  const aTokens = new Set(a.split(" ").filter(Boolean));
+  const bTokens = new Set(b.split(" ").filter(Boolean));
+  const shared = [...aTokens].filter((t) => bTokens.has(t)).length;
+  const union = new Set([...aTokens, ...bTokens]).size;
+  return union > 0 && shared / union >= 0.5;
+}
+
+export interface StreamberryDestinationInput {
+  title: string;
+  type: "movie" | "tv";
+  year?: string | number;
+  tmdbId?: string | number;
+  /** Payload bruto da API (title/tmdbId/year/type quando presentes). */
+  data: any;
+}
+
+export interface StreamberryDestinationCheck {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Valida o destino da API antes de aceitar/cachear: só rejeita divergência
+ * CLARA — tmdbId diferente, tipo (movie/tv) diferente, ano diferente
+ * (tolerância de 1 ano) ou título divergente SEM corroboração do tmdbId
+ * (com tmdbId igual, o site pode usar título original/PT diferente).
+ * Metadado ausente nunca rejeita.
+ */
+export function validateStreamberryDestination(
+  input: StreamberryDestinationInput
+): StreamberryDestinationCheck {
+  const data = input.data || {};
+  const wantedTmdb = String(input.tmdbId || "").replace(/[^0-9]/g, "");
+  const dataTmdb = String(data.tmdbId ?? data.tmdb_id ?? "").replace(/[^0-9]/g, "");
+  if (wantedTmdb && dataTmdb && wantedTmdb !== dataTmdb) {
+    return { ok: false, reason: "tmdb-divergente" };
+  }
+
+  const dataTypeRaw = String(data.type ?? data.mediaType ?? data.media_type ?? "").toLowerCase();
+  const dataType = dataTypeRaw === "movie" || dataTypeRaw === "filme"
+    ? "movie"
+    : dataTypeRaw === "tv" || dataTypeRaw === "series" || dataTypeRaw === "serie" || dataTypeRaw === "série"
+      ? "tv"
+      : "";
+  if (dataType && dataType !== input.type) {
+    return { ok: false, reason: "tipo-divergente" };
+  }
+
+  const wantedYear = Number(String(input.year || "").replace(/[^0-9]/g, "").slice(0, 4)) || 0;
+  if (wantedYear) {
+    const dataYear =
+      Number(String(data.year ?? data.releaseYear ?? "").replace(/[^0-9]/g, "").slice(0, 4)) ||
+      Number(String(data.releaseDate ?? data.firstAirDate ?? data.first_air_date ?? "").slice(0, 4)) ||
+      0;
+    if (dataYear && Math.abs(dataYear - wantedYear) > 1) {
+      return { ok: false, reason: "ano-divergente" };
+    }
+  }
+
+  const tmdbCorroborates = Boolean(wantedTmdb && dataTmdb && wantedTmdb === dataTmdb);
+  const dataTitle = String(data.title ?? data.name ?? "");
+  if (dataTitle && !tmdbCorroborates && !streamberryTitlesCompatible(input.title, dataTitle)) {
+    return { ok: false, reason: "titulo-divergente" };
+  }
+
+  return { ok: true };
 }
 
 export function isVidaraEmbedUrl(url: string): boolean {
@@ -162,15 +271,28 @@ function setBounded<T>(map: Map<string, T>, key: string, value: T) {
   map.set(key, value);
 }
 
+/**
+ * Fetch com deadline TOTAL (headers + leitura do corpo): o timer só é
+ * limpo quando o corpo termina/é cancelado. Usos aqui leem JSON/HTML
+ * pequeno logo em seguida — nunca stream de vídeo.
+ */
 async function fetchWithTimeout(
   url: string,
   init: RequestInit & { timeoutMs?: number } = {}
 ): Promise<Response> {
-  const { timeoutMs = 5000, ...rest } = init;
+  const { timeoutMs = 5000, signal: outerSignal, ...rest } = init;
   const controller = new AbortController();
+  const startedAt = Date.now();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onOuterAbort = () => controller.abort();
+  if (outerSignal?.aborted) controller.abort();
+  else outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+  const release = () => {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  };
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...rest,
       signal: controller.signal,
       headers: {
@@ -179,8 +301,23 @@ async function fetchWithTimeout(
         ...(rest.headers as Record<string, string> | undefined),
       },
     });
-  } finally {
-    clearTimeout(timer);
+    const remaining = timeoutMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      try { await res.body?.cancel?.(); } catch {}
+      controller.abort();
+      release();
+      const err = new Error("Streamberry: tempo limite excedido.");
+      err.name = "TimeoutError";
+      throw err;
+    }
+    return wrapResponseBodyWithTimeout(res, {
+      totalTimeoutMs: remaining,
+      onTimeout: () => controller.abort(),
+      onSettled: release,
+    });
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
@@ -193,16 +330,20 @@ function normalizePlayersList(rawPlayers: any[]): StreamberryPlayerEntry[] {
     if (!embedUrl || !embedUrl.startsWith("https://") || isServerBlacklisted(embedUrl)) continue;
     const serverName = String(p.serverName || p.name || "").trim();
     const audioRaw = `${p.audioType || ""} ${serverName}`.toUpperCase();
-    const isLeg = /\bLEGENDADO\b|\bLEG\b|\bSUB\b/.test(audioRaw) && !/\bDUBLADO\b|\bDUB\b|\bNACIONAL\b/.test(audioRaw);
+    const hasDub = /\bDUBLADO\b|\bDUB\b|\bNACIONAL\b|\bPT-?BR\b/.test(audioRaw);
+    const hasLeg = /\bLEGENDADO\b|\bLEG\b|\bSUB\b/.test(audioRaw);
+    // Sem evidência de áudio = "unknown" (nunca rotular como dublado).
+    const audio: StreamberryPlayerEntry["audio"] = hasDub ? "dub" : hasLeg ? "leg" : "unknown";
     list.push({
       serverName,
       embedUrl,
-      audio: isLeg ? "leg" : "dub",
+      audio,
       quality: p.quality ? String(p.quality) : undefined,
     });
   }
-  // Prioridade estrita PT-BR (AGENTS.md §1.4): Dublado sempre antes de Legendado
-  list.sort((a, b) => (a.audio === b.audio ? 0 : a.audio === "dub" ? -1 : 1));
+  // Prioridade estrita PT-BR (AGENTS.md §1.4): Dublado → desconhecido → Legendado
+  const audioRank = (a: StreamberryPlayerEntry["audio"]) => (a === "dub" ? 0 : a === "unknown" ? 1 : 2);
+  list.sort((a, b) => audioRank(a.audio) - audioRank(b.audio));
   return list;
 }
 
@@ -249,6 +390,7 @@ export async function fetchStreamberryPlayers(opts: {
   season?: number;
   episode?: number;
   name: string;
+  year?: string | number;
   force?: boolean;
 }): Promise<CachedPlayers> {
   const cleanName = String(opts.name || "")
@@ -257,26 +399,32 @@ export async function fetchStreamberryPlayers(opts: {
   const s = Math.max(1, Number(opts.season) || 1);
   const e = Math.max(1, Number(opts.episode) || 1);
   const tmdbNum = opts.id && /^\d+$/.test(String(opts.id)) ? String(opts.id) : "";
-  const key =
-    opts.type === "tv"
-      ? `tv:${tmdbNum || slugifyStreamberryTitle(cleanName)}:${s}:${e}`
-      : `movie:${tmdbNum || slugifyStreamberryTitle(cleanName)}`;
+  const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
+  // Chave inclui tmdbId (quando houver), título e ano (remakes homônimos).
+  const identity = `${tmdbNum}:${slugifyStreamberryTitle(cleanName)}:${cleanYear}`;
+  const key = opts.type === "tv" ? `tv:${identity}:${s}:${e}` : `movie:${identity}`;
 
   if (!opts.force) {
     const cached = playersCache.get(key);
     if (cached) {
-      const ttl = cached.players.length > 0 ? CATALOG_TTL_OK : CATALOG_TTL_FAIL;
+      const ttl = cached.players.length > 0 ? CATALOG_TTL_OK : streamberryNegativeCacheTtlMs(cached.failureKind);
       if (Date.now() - cached.resolvedAt < ttl) return cached;
     }
   }
 
   const existing = playersInFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!opts.force) return existing;
+    // force/refresh NÃO retorna o job em voo: aguarda e re-resolve (sem loop).
+    await existing.catch(() => undefined);
+    const newer = playersInFlight.get(key);
+    if (newer && newer !== existing) return newer;
+  }
 
   const job = (async (): Promise<CachedPlayers> => {
-    const empty: CachedPlayers = { players: [], resolvedAt: Date.now() };
     const slug = slugifyStreamberryTitle(cleanName);
     if (!slug) {
+      const empty: CachedPlayers = { players: [], resolvedAt: Date.now(), failureKind: "definitive" };
       setBounded(playersCache, key, empty);
       return empty;
     }
@@ -289,24 +437,36 @@ export async function fetchStreamberryPlayers(opts: {
 
     // Consulta slug-tmdbId e slug em paralelo (corta latência fria de ~4,5s para ~0,4s em títulos sem -tmdbId)
     const results = await Promise.all(
-      candidates.map(async (url) => {
+      candidates.map(async (url): Promise<{ data: any; failureKind: StreamberryFailureKind }> => {
         try {
           const res = await fetchWithTimeout(url, {
             headers: { Referer: `${STREAMBERRY_BASE}/`, Accept: "application/json" },
             timeoutMs: 4500,
           });
-          if (!res.ok) return null;
+          if (!res.ok) {
+            try { await res.body?.cancel?.(); } catch {}
+            return { data: null, failureKind: classifyHttpFailureStatus(res.status) };
+          }
           const data: any = await res.json().catch(() => null);
-          if (!data || data.error) return null;
-          if (tmdbNum && data.tmdbId && String(data.tmdbId) !== tmdbNum) return null;
-          return data;
+          if (!data || data.error) return { data: null, failureKind: "transient" };
+          // Conteúdo errado (tmdb/tipo/ano/título divergentes): descarta
+          // este candidato e tenta o próximo, sem cachear como hit.
+          const check = validateStreamberryDestination({
+            title: cleanName,
+            type: opts.type,
+            year: cleanYear || undefined,
+            tmdbId: tmdbNum || undefined,
+            data,
+          });
+          if (!check.ok) return { data: null, failureKind: "definitive" };
+          return { data, failureKind: "definitive" };
         } catch {
-          return null;
+          return { data: null, failureKind: "transient" };
         }
       })
     );
 
-    const winner = results.find(Boolean);
+    const winner = results.find((r) => Boolean(r.data))?.data;
     if (winner) {
       const players =
         opts.type === "movie"
@@ -317,15 +477,23 @@ export async function fetchStreamberryPlayers(opts: {
         players,
         title: String(winner.title || cleanName),
         resolvedAt: Date.now(),
+        // Título existe mas episódio/players ausentes: definitivo (TTL curto do catálogo).
+        ...(players.length ? {} : { failureKind: "definitive" as const }),
       };
       setBounded(playersCache, key, hit);
       return hit;
     }
 
+    const failureKind: StreamberryFailureKind = results.some((r) => r.failureKind === "transient")
+      ? "transient"
+      : "definitive";
+    const empty: CachedPlayers = { players: [], resolvedAt: Date.now(), failureKind };
+    // Invalida hit positivo anterior (ex.: 401/403/404/410 na API).
+    playersCache.delete(key);
     setBounded(playersCache, key, empty);
     return empty;
   })().finally(() => {
-    playersInFlight.delete(key);
+    if (playersInFlight.get(key) === job) playersInFlight.delete(key);
   });
 
   playersInFlight.set(key, job);
@@ -339,7 +507,7 @@ export async function fetchStreamberryPlayers(opts: {
  */
 export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]): StreamberryCatalogIds | null {
   if (!players.length) return null;
-  const pickForAudio = (audio: "dub" | "leg"): StreamberryCatalogIds | null => {
+  const pickForAudio = (audio: StreamberryPlayerEntry["audio"]): StreamberryCatalogIds | null => {
     const subset = players.filter((p) => p.audio === audio);
     let byse: string | undefined;
     let mixdrop: string | undefined;
@@ -359,10 +527,11 @@ export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]):
       ...(byse ? { byse } : {}),
       ...(mixdrop ? { mixdrop } : {}),
       ...(streamtape ? { streamtape } : {}),
+      // Desconhecido nunca é rotulado "Dublado" (conservador: "Legendado").
       audio: audio === "dub" ? "Dublado" : "Legendado",
     };
   };
-  return pickForAudio("dub") || pickForAudio("leg");
+  return pickForAudio("dub") || pickForAudio("unknown") || pickForAudio("leg");
 }
 
 /** Extrai master.m3u8 do Vidara via POST /api/stream { filecode }. */
@@ -385,7 +554,10 @@ export async function extractVidaraM3u8(embedUrl: string): Promise<{ m3u8: strin
       body: JSON.stringify({ filecode }),
       timeoutMs: 5000,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return null;
+    }
     const data: any = await res.json().catch(() => null);
     const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
     if (!rawUrl || !isSafeStreamberryMediaUrl(rawUrl)) return null;
@@ -416,11 +588,15 @@ export async function extractLuluM3u8(embedUrl: string): Promise<{ m3u8: string;
       });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
+        try { await res.body?.cancel?.(); } catch {}
         if (!loc) return null;
         currentUrl = new URL(loc, currentUrl).toString();
         continue;
       }
-      if (!res.ok) return null;
+      if (!res.ok) {
+        try { await res.body?.cancel?.(); } catch {}
+        return null;
+      }
       html = await res.text();
       break;
     }
@@ -449,13 +625,16 @@ export async function resolveStreamberryProviderStream(opts: {
   season?: number;
   episode?: number;
   name: string;
+  year?: string | number;
   provider: StreamberryProvider;
   force?: boolean;
 }): Promise<StreamberryStreamResolution> {
   const s = Math.max(1, Number(opts.season) || 1);
   const e = Math.max(1, Number(opts.episode) || 1);
-  const idPart = opts.id || slugifyStreamberryTitle(opts.name);
-  const key = `${opts.provider}:${opts.type}:${idPart}:${opts.type === "tv" ? `${s}:${e}` : "0"}`;
+  const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
+  // Chave inclui tmdbId (quando houver), título e ano (remakes homônimos).
+  const identity = `${opts.id || ""}:${slugifyStreamberryTitle(opts.name)}:${cleanYear}`;
+  const key = `${opts.provider}:${opts.type}:${identity}:${opts.type === "tv" ? `${s}:${e}` : "0"}`;
 
   if (!opts.force) {
     const cached = streamCache.get(key);
@@ -466,30 +645,44 @@ export async function resolveStreamberryProviderStream(opts: {
   }
 
   const existing = streamInFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!opts.force) return existing;
+    // force/refresh NÃO retorna o job em voo: aguarda e re-resolve (sem loop).
+    // O force também é repassado ao catálogo (fetchStreamberryPlayers).
+    await existing.catch(() => undefined);
+    const newer = streamInFlight.get(key);
+    if (newer && newer !== existing) return newer;
+  }
 
   const job = (async (): Promise<StreamberryStreamResolution> => {
     const fail: StreamberryStreamResolution = {
       available: false,
       provider: opts.provider,
-      audio: "dub",
+      // Falha nunca afirma dublagem.
+      audio: "leg",
+      audioUnknown: true,
       resolvedAt: Date.now(),
+      failureKind: "transient",
     };
 
     const cat = await fetchStreamberryPlayers(opts);
     if (!cat.players.length) {
-      setBounded(streamCache, key, fail);
-      return fail;
+      const definitiveFail = { ...fail, failureKind: cat.failureKind || ("transient" as const) };
+      streamCache.delete(key);
+      setBounded(streamCache, key, definitiveFail);
+      return definitiveFail;
     }
 
     const matcher = opts.provider === "vidara" ? isVidaraEmbedUrl : isLuluEmbedUrl;
     const candidates = cat.players.filter((p) => matcher(p.embedUrl));
     if (!candidates.length) {
-      setBounded(streamCache, key, fail);
-      return fail;
+      const definitiveFail = { ...fail, failureKind: "definitive" as const };
+      streamCache.delete(key);
+      setBounded(streamCache, key, definitiveFail);
+      return definitiveFail;
     }
 
-    // candidates já está ordenado com Dublado PT-BR antes de Legendado
+    // candidates já está ordenado: Dublado PT-BR → desconhecido → Legendado
     for (const cand of candidates) {
       const extracted =
         opts.provider === "vidara"
@@ -503,7 +696,8 @@ export async function resolveStreamberryProviderStream(opts: {
           origin: extracted.origin,
           referer: extracted.referer,
           title: cat.title || opts.name,
-          audio: cand.audio,
+          audio: cand.audio === "dub" ? "dub" : "leg",
+          ...(cand.audio === "unknown" ? { audioUnknown: true } : {}),
           resolvedAt: Date.now(),
         };
         setBounded(streamCache, key, result);
@@ -511,10 +705,13 @@ export async function resolveStreamberryProviderStream(opts: {
       }
     }
 
+    // Extração falhou (embed/token rotativo, 401/403/404/410): transitório,
+    // cache negativo de 45s e invalidação de hit positivo anterior.
+    streamCache.delete(key);
     setBounded(streamCache, key, fail);
     return fail;
   })().finally(() => {
-    streamInFlight.delete(key);
+    if (streamInFlight.get(key) === job) streamInFlight.delete(key);
   });
 
   streamInFlight.set(key, job);

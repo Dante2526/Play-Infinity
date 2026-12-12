@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
 import type { PlayerVoiceAction } from "../utils/voiceCommandParser";
-import { savePlaybackProgress } from "../services/playbackHistory";
+import { savePlaybackProgress, playbackIdentityKey, shouldSaveProgressForIdentity } from "../services/playbackHistory";
 import { getTimelinePreviewImages } from "../services/tmdb";
 import { Capacitor } from "@capacitor/core";
 import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, type VttCue } from "../utils/vttParser";
@@ -52,6 +52,8 @@ export interface NetflixPlayerStatus {
   playbackRate: number;
   readyState: number;
   buffering?: boolean;
+  /** Identidade (mediaId:season:episode) do conteúdo que gerou este status. */
+  identity?: string;
 }
 
 interface NetflixPlayerSkinProps {
@@ -218,6 +220,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     readyState: 0,
   });
 
+  // Identidade do conteúdo atual: status carimbado com ela só pode salvar
+  // progresso neste episódio/título (troca rápida não grava o tempo do
+  // episódio anterior no novo).
+  const currentIdentity = playbackIdentityKey(tmdbId || mediaId, season, episode);
+  const currentIdentityRef = useRef(currentIdentity);
+  currentIdentityRef.current = currentIdentity;
+
   const awaitingMetadata = !isEffectiveExternal && playerStatus.duration <= 0 && playerStatus.currentTime <= 0 && playerStatus.readyState < 2;
   const showMediaLoading = awaitingMetadata || !!playerStatus.buffering;
 
@@ -332,6 +341,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_nixplay" ? "nixplay" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidmoly" ? "vidmoly" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_vidsrc" ? "vidsrc" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
     const [selectedSubtitle, setSelectedSubtitle] = useState<string>(isAnime ? "on" : "off");
+  // Escolha manual do usuário vence a sincronização automática com isAnime
+  // (que pode resolver tarde, após os detalhes da série carregarem).
+  const subtitleManuallyChosenRef = useRef(false);
+  const chooseSubtitle = useCallback((value: string) => {
+    subtitleManuallyChosenRef.current = true;
+    setSelectedSubtitle(value);
+  }, []);
+  useEffect(() => {
+    if (!subtitleManuallyChosenRef.current) {
+      setSelectedSubtitle(isAnime ? "on" : "off");
+    }
+  }, [isAnime]);
 
   // Estado dos cues VTT, carregamento, relógio interpolado 60fps e offset persistente por título
   const [vttCues, setVttCues] = useState<VttCue[]>([]);
@@ -413,14 +434,21 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     } catch {}
     setSubtitleOffset(restoredOffset);
 
+    // Troca de versão/episódio: cues da versão anterior saem da tela já,
+    // não quando o fetch novo terminar (nem para sempre, se ele pendurar).
+    setVttCues([]);
+    setActiveCue(null);
     if (!subtitleUrl) {
-      setVttCues([]);
-      setActiveCue(null);
       setVttFetching(false);
       setVttLoadFailed(false);
       return;
     }
     const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 10000);
     setVttFetching(true);
     setVttLoadFailed(false);
     fetch(subtitleUrl, { signal: controller.signal })
@@ -436,12 +464,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setVttFetching(false);
       })
       .catch((err) => {
-        if (controller.signal.aborted || err?.name === "AbortError") return;
+        // Abort por cleanup (troca de URL/desmonte) é silencioso; abort por
+        // timeout é falha de carregamento visível, com retry disponível.
+        if (!timedOut && (controller.signal.aborted || err?.name === "AbortError")) return;
         setVttCues([]);
         setVttLoadFailed(true);
         setVttFetching(false);
-      });
-    return () => controller.abort();
+      })
+      .finally(() => clearTimeout(timeoutId));
+    return () => {
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
   }, [subtitleUrl, subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
 
   // Motor de sincronização 60fps: atualiza activeCue somente quando o texto muda (zero re-render extra)
@@ -786,8 +820,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Salvamento contínuo do progresso para a fileira "Continue Assistindo"
   const lastSavedTimeRef = useRef<number>(0);
   const lastSavedServerKeyRef = useRef<string | undefined>(undefined);
+  const lastSavedIdentityRef = useRef<string | undefined>(undefined);
   useEffect(() => {
+    // Troca de episódio/título: zera o marcador de save para o diff de 4s
+    // não ser medido contra o tempo do conteúdo anterior.
+    if (lastSavedIdentityRef.current !== currentIdentity) {
+      lastSavedIdentityRef.current = currentIdentity;
+      lastSavedTimeRef.current = 0;
+      lastSavedServerKeyRef.current = activeServerKey;
+    }
     if (!mediaId || playerStatus.duration <= 0 || playerStatus.currentTime < 2) return;
+    // Status ainda é do episódio/título anterior (props já trocaram, o
+    // iframe novo ainda não reportou): nunca salvar neste registro.
+    if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
     const serverChanged = Boolean(activeServerKey && activeServerKey !== lastSavedServerKeyRef.current);
     if (Math.abs(playerStatus.currentTime - lastSavedTimeRef.current) >= 4 || serverChanged) {
       lastSavedTimeRef.current = playerStatus.currentTime;
@@ -810,7 +855,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         serverKey: activeServerKey,
       });
     }
-  }, [playerStatus.currentTime, playerStatus.duration, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey]);
+  }, [playerStatus.currentTime, playerStatus.duration, playerStatus.identity, currentIdentity, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey]);
 
   // Expor comando de telemetria sob demanda no console principal F12
   useEffect(() => {
@@ -1280,6 +1325,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const timeTolerance = (controlsVisibleRef.current || hasActiveSubtitlesRef.current) ? 0.25 : 0.9;
           const isFirstNonZeroTick = prev.currentTime === 0 && updatedTime > 0;
           const isUnchanged =
+            prev.identity === currentIdentityRef.current &&
             !isFirstNonZeroTick &&
             !isSeekingTransitionRef.current &&
             nextDuration === prev.duration &&
@@ -1298,6 +1344,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
           return {
             ...prev,
+            identity: currentIdentityRef.current,
             currentTime: updatedTime,
             duration: nextDuration,
             paused: resolvedPaused,
@@ -1895,6 +1942,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Atalhos de teclado
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Dona única dos atalhos S/N/F (o modal não trata mais essas teclas).
+      // Nunca sequestra atalhos do navegador/sistema (Ctrl+F, Cmd+S, Alt+...).
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (
         document.activeElement &&
         (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")
@@ -1953,11 +2003,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           }
           break;
         case "s":
-          if (isSeries) {
-            e.preventDefault();
-            setHasSkippedThisEpisode(true);
-            handleSkipIntroAction();
-          }
+          // Sem gate de série: o handler antigo do modal aceitava S também
+          // em filme; manter o atalho em todos os modos.
+          e.preventDefault();
+          setHasSkippedThisEpisode(true);
+          handleSkipIntroAction();
           break;
         case "n":
           if (isSeries) {
@@ -3223,7 +3273,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                 </div>
                 <div className="space-y-1.5">
                   <button
-                    onClick={() => setSelectedSubtitle("on")}
+                    onClick={() => chooseSubtitle("on")}
                     className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
                       selectedSubtitle === "on"
                         ? "bg-gradient-to-r from-emerald-500/10 to-emerald-500/5 text-emerald-400 font-bold border-emerald-500/50 shadow-lg shadow-emerald-500/10"
@@ -3235,7 +3285,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                   </button>
 
                   <button
-                    onClick={() => setSelectedSubtitle("off")}
+                    onClick={() => chooseSubtitle("off")}
                     className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
                       selectedSubtitle === "off"
                         ? "bg-gradient-to-r from-rose-500/10 to-rose-500/5 text-rose-400 font-bold border-rose-500/50 shadow-lg shadow-rose-500/10"

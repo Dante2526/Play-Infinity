@@ -16,6 +16,87 @@ import { Readable } from "node:stream";
 
 export const anidigitalRouter = Router();
 
+/** Playlist HLS pelo conteúdo (cobre variante extensionless, sem .m3u8). */
+export function isHlsManifestText(text: string): boolean {
+  return String(text || "").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+}
+
+/**
+ * Content-Type de segmento anidigital. A CDN mascara TS como image/webp
+ * (vira video/mp2t), mas .m4s/.aac/.vtt/.mp4 não podem ser forçados a
+ * mp2t — a extensão decide nesses casos, mesmo com CT mascarado.
+ */
+export function resolveAnidigitalSegmentContentType(url: string, upstreamContentType: string | null): string {
+  let pathname = "";
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
+  }
+  if (/\.(m4s|mp4|m4v)$/.test(pathname)) return "video/mp4";
+  if (/\.aac$/.test(pathname)) return "audio/aac";
+  if (/\.mp3$/.test(pathname)) return "audio/mpeg";
+  if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
+  const ct = String(upstreamContentType || "");
+  return ct && !ct.toLowerCase().includes("image/webp") ? ct : "video/mp2t";
+}
+
+function rewriteAnidigitalForProxy(text: string, baseUrl: string): string {
+  return rewriteAnidigitalPlaylist(text, baseUrl, (absUrl) => {
+    const enc = encodeURIComponent(absUrl);
+    const segSig = signProxyUrl(absUrl);
+    const isPlaylist = /\.m3u8?(\?|$)/i.test(absUrl);
+    return `${isPlaylist ? "/api/anidigital-stream" : "/api/anidigital-segment"}?u=${enc}&sig=${segSig}`;
+  });
+}
+
+const SEGMENT_IDLE_TIMEOUT_MS = 15000;
+
+/**
+ * Próximo chunk com timeout de OCIOSIDADE do upstream. O relógio só corre
+ * enquanto esperamos o upstream; enquanto o cliente drena (backpressure),
+ * nenhum timer está armado — cliente lento não é punido, upstream travado é.
+ */
+async function nextChunkWithIdleTimeout(
+  iterator: AsyncIterator<Buffer>,
+  idleMs: number,
+  onStall: () => void
+): Promise<IteratorResult<Buffer>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      iterator.next(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          onStall();
+          reject(new Error("upstream idle timeout"));
+        }, idleMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Escreve respeitando backpressure; false se o cliente já foi embora. */
+async function writeChunkRespectingBackpressure(res: Response, chunk: Buffer): Promise<boolean> {
+  if (res.writableEnded || res.destroyed) return false;
+  if (res.write(chunk)) return true;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
+  return !res.writableEnded && !res.destroyed;
+}
+
+
 const STREAM_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -44,6 +125,7 @@ anidigitalRouter.get("/api/anidigital-lookup", async (req: Request, res: Respons
     episode,
     audio: String(req.query.audio || "dub").toLowerCase() === "leg" ? "leg" : "dub",
     tmdbId,
+    force: req.query.refresh === "1" || req.query.force === "1",
   });
 
   const response: Record<string, unknown> = {
@@ -111,13 +193,16 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
         return isAnidigitalCdnUrl(s) && !isServerBlacklisted(s);
       },
     });
-    clearTimeout(timer);
-
     if (!upstream.ok) {
+      clearTimeout(timer);
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
+    // O timer continua armado durante a leitura do corpo: manifesto é
+    // pequeno, então o teto total de 10s não pune cliente lento (a resposta
+    // só sai depois de lida) e evita corpo upstream pendurado para sempre.
     const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+    clearTimeout(timer);
     if (exceeded) {
       return res.status(502).send("Manifesto HLS excedeu limite de tamanho");
     }
@@ -129,12 +214,7 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     // A CDN cdn-s01.mywallpaper-4k-image.net bloqueia XHR cross-origin de
     // play-infinity.stream com HTTP 403 (exige Origin/Referer api.anivideo.net).
     // Roteia variantes via /api/anidigital-stream e segmentos via /api/anidigital-segment.
-    const rewritten = rewriteAnidigitalPlaylist(text, upstream.url || targetUrl, (absUrl) => {
-      const enc = encodeURIComponent(absUrl);
-      const segSig = signProxyUrl(absUrl);
-      const isPlaylist = /\.m3u8(\?|$)/i.test(absUrl);
-      return `${isPlaylist ? "/api/anidigital-stream" : "/api/anidigital-segment"}?u=${enc}&sig=${segSig}`;
-    });
+    const rewritten = rewriteAnidigitalForProxy(text, upstream.url || targetUrl);
     res.status(200);
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -204,38 +284,121 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
         return isAnidigitalCdnUrl(s) && !isServerBlacklisted(s);
       },
     });
-    clearTimeout(timer);
-
     if (!upstream.ok && upstream.status !== 206) {
+      clearTimeout(timer);
+      // Sem API de invalidação exportada pelo resolver (cache privado em
+      // anidigitalResolver.ts, fora do escopo): 401/403/404/410 aqui não
+      // têm como derrubar a resolução em cache. Mitigação: ?force=1 nas
+      // rotas de lookup/iframe força re-resolução manual.
       return res.status(502).send(`Segment HTTP ${upstream.status}`);
+    }
+    if (!upstream.body) {
+      clearTimeout(timer);
+      return res.end();
+    }
+
+    const nodeStream = Readable.fromWeb(upstream.body as any);
+    const iterator = nodeStream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+    const stall = () => {
+      controller.abort();
+      nodeStream.destroy();
+    };
+    res.once("close", () => {
+      if (!res.writableEnded) stall();
+    });
+
+    // Primeiro chunk decide: playlist extensionless (variante sem .m3u8)
+    // cai nesta rota de segmento; se o conteúdo é #EXTM3U, trata como
+    // manifesto (rewrite + mpegurl) em vez de entregar texto como mp2t.
+    // Peek mínimo: "#EXTM3U" pode vir partido entre chunks pequenos.
+    const peekChunks: Buffer[] = [];
+    let peekBytes = 0;
+    let peekDone = false;
+    while (peekBytes < 16 && !peekDone) {
+      const part = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
+      if (part.done) peekDone = true;
+      else {
+        const buf = Buffer.from(part.value as any);
+        peekChunks.push(buf);
+        peekBytes += buf.byteLength;
+      }
+    }
+    const first = { done: peekDone && peekBytes === 0, value: Buffer.concat(peekChunks) };
+    // Daqui em diante quem governa é o idle por chunk, não um teto total:
+    // segmento longo / cliente lento não são cortados por relógio global.
+    clearTimeout(timer);
+    const firstChunk: Buffer | null = first.done ? null : first.value;
+    const hasRange = typeof req.headers.range === "string" && !!req.headers.range;
+
+    if (
+      firstChunk &&
+      upstream.status === 200 &&
+      !hasRange &&
+      isHlsManifestText(firstChunk.toString("utf-8"))
+    ) {
+      const chunks: Buffer[] = [firstChunk];
+      let total = firstChunk.byteLength;
+      const deadline = Date.now() + SEGMENT_IDLE_TIMEOUT_MS;
+      for (;;) {
+        const next = await nextChunkWithIdleTimeout(
+          iterator,
+          Math.max(1, deadline - Date.now()),
+          stall
+        );
+        if (next.done) break;
+        const buf = Buffer.from(next.value as any);
+        total += buf.byteLength;
+        if (total > 2 * 1024 * 1024) {
+          stall();
+          return res.status(502).send("Manifesto HLS excedeu limite de tamanho");
+        }
+        chunks.push(buf);
+      }
+      const text = Buffer.concat(chunks).toString("utf-8");
+      res.status(200);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-cache");
+      return res.send(rewriteAnidigitalForProxy(text, upstream.url || targetUrl));
     }
 
     res.status(upstream.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=300");
-    const ct = upstream.headers.get("content-type");
-    res.setHeader("Content-Type", ct && !ct.includes("image/webp") ? ct : "video/mp2t");
+    res.setHeader(
+      "Content-Type",
+      resolveAnidigitalSegmentContentType(upstream.url || targetUrl, upstream.headers.get("content-type"))
+    );
     const cl = upstream.headers.get("content-length");
     if (cl) res.setHeader("Content-Length", cl);
     const cr = upstream.headers.get("content-range");
     if (cr) res.setHeader("Content-Range", cr);
 
-    if (!upstream.body) return res.end();
-    const nodeStream = Readable.fromWeb(upstream.body as any);
-    nodeStream.on("error", () => {
-      if (!res.headersSent) res.status(502).end();
-      else res.end();
-    });
-    nodeStream.pipe(res);
+    if (firstChunk && !(await writeChunkRespectingBackpressure(res, firstChunk))) {
+      stall();
+      return;
+    }
+    for (;;) {
+      const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
+      if (next.done) break;
+      if (!(await writeChunkRespectingBackpressure(res, Buffer.from(next.value as any)))) {
+        stall();
+        return;
+      }
+    }
+    return res.end();
   } catch (err: any) {
     clearTimeout(timer);
     if (err instanceof RedirectBlockedError) {
       if (!res.headersSent) return res.status(err.statusCode).send(err.message);
       return;
     }
+    if (res.destroyed || res.writableEnded) return;
     if (!res.headersSent) {
       return res.status(502).send("Segment fetch error");
     }
+    // Erro/idle no meio do corpo: encerra a resposta em vez de pendurar.
+    if (!res.writableEnded) res.destroy();
   }
 });
 
@@ -259,7 +422,7 @@ anidigitalRouter.get("/api/anidigital-proxy-iframe", async (req: Request, res: R
     return res.status(400).send("Nome ou tmdb_id inválido");
   }
 
-  const resolution = await resolveAnidigitalStream({ name, type, season, episode, audio, tmdbId });
+  const resolution = await resolveAnidigitalStream({ name, type, season, episode, audio, tmdbId, force: req.query.refresh === "1" || req.query.force === "1" });
 
   if (!resolution.m3u8) {
     return res.status(404).send(buildSilentPlayerErrorPage({

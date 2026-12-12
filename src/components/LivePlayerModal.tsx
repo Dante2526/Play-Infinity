@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import Hls from 'hls.js';
 import { Cast, 
   X, 
@@ -20,10 +20,11 @@ import { Cast,
   ListFilter,
   AlertCircle
 } from 'lucide-react';
-import { LiveChannel } from '../data/liveChannels';
+import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, classifyDashError, embedProbeStatusFromResult, type EmbedProbeStatus } from '../data/liveChannels';
 import { ChannelLogo } from './ChannelLogo';
 import { CastModal } from './CastModal';
 import { detectConnectionQuality } from '../services/networkQuality';
+import { shouldClearLiveServerFailures } from '../services/playbackStartup';
 import { Capacitor } from '@capacitor/core';
 import { PiP } from '../utils/pipPlugin';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
@@ -49,6 +50,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const hlsRef = useRef<Hls | null>(null);
 
   const [selectedServerIndex, setSelectedServerIndex] = useState<number>(0);
+  // Servidores idênticos (mesma URL/modo/embed) colapsam: "Servidor 2" nunca
+  // é o mesmo stream do 1 disfarçado.
+  const servers = useMemo(() => dedupeLiveServers(channel.servers || []), [channel.servers]);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [volume, setVolume] = useState<number>(1);
@@ -65,6 +69,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const [showServerMenu, setShowServerMenu] = useState<boolean>(false);
   const [streamHealth, setStreamHealth] = useState<'online' | 'connecting' | 'error'>('connecting');
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const volumeRef = useRef(1);
+  const isMutedRef = useRef(false);
+  const freezeReloadsRef = useRef(0);
+  const lastFreezeReloadAtRef = useRef(0);
+  useEffect(() => { volumeRef.current = volume; }, [volume]);
+  useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
+  /** Aplica volume/mudo DO USUÁRIO — troca de servidor/canal/play nunca reseta. */
+  const applyUserVolume = useCallback((video: HTMLVideoElement) => {
+    video.volume = volumeRef.current;
+    video.muted = isMutedRef.current;
+  }, []);
 
   // Ajuste automático de estabilidade para conexão (sem notificações intrusivas)
   const [isLowBandwidthMode, setIsLowBandwidthMode] = useState<boolean>(false);
@@ -103,7 +118,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   //   'alive'   → probe disse que tem player
   //   'dead'    → probe disse que caiu no stub de fallback
   // ─────────────────────────────────────────────────────────────────────────
-  type EmbedServerStatus = 'probing' | 'alive' | 'dead';
+  type EmbedServerStatus = EmbedProbeStatus;
   const [embedStatus, setEmbedStatus] = useState<Record<number, EmbedServerStatus>>({});
 
   // Limpa o timer do aviso no desmonte do modal
@@ -402,7 +417,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
   // Função centralizada para alternar de servidor automaticamente em caso de queda ou erro
   const switchToNextServer = useCallback((reason?: string) => {
-    if (channel.servers.length <= 1) {
+    if (servers.length <= 1) {
       console.log(`[LivePlayer] Servidor único falhou (${reason}). Recarregando master playlist...`);
       setReloadNonce(prev => prev + 1);
       return;
@@ -411,8 +426,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     failedServersRef.current.add(selectedServerIndex);
 
     // Se todos os servidores deste canal já falharam, para de alternar e mostra mensagem clara com botão de recarregar
-    if (failedServersRef.current.size >= channel.servers.length) {
-      console.warn(`[LivePlayer] Todos os ${channel.servers.length} servidores do canal falharam.`);
+    if (failedServersRef.current.size >= servers.length) {
+      console.warn(`[LivePlayer] Todos os ${servers.length} servidores do canal falharam.`);
       setHasError(true);
       setStreamHealth('error');
       setIsLoading(false);
@@ -421,10 +436,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
 
     // Busca próximo servidor que ainda não falhou (prioriza fontes online que não estejam 'dead')
-    let nextIdx = (selectedServerIndex + 1) % channel.servers.length;
+    let nextIdx = (selectedServerIndex + 1) % servers.length;
     let foundHealthy = false;
-    for (let i = 0; i < channel.servers.length; i++) {
-      const candidate = (selectedServerIndex + 1 + i) % channel.servers.length;
+    for (let i = 0; i < servers.length; i++) {
+      const candidate = (selectedServerIndex + 1 + i) % servers.length;
       if (!failedServersRef.current.has(candidate) && embedStatus[candidate] !== 'dead') {
         nextIdx = candidate;
         foundHealthy = true;
@@ -432,8 +447,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
     }
     if (!foundHealthy) {
-      for (let i = 0; i < channel.servers.length; i++) {
-        const candidate = (selectedServerIndex + 1 + i) % channel.servers.length;
+      for (let i = 0; i < servers.length; i++) {
+        const candidate = (selectedServerIndex + 1 + i) % servers.length;
         if (!failedServersRef.current.has(candidate)) {
           nextIdx = candidate;
           break;
@@ -441,18 +456,22 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
     }
 
-    console.log(`[LivePlayer] Alternando automaticamente de servidor (${channel.servers[selectedServerIndex]?.name} -> ${channel.servers[nextIdx]?.name}). Motivo: ${reason || 'queda ou erro'}`);
+    console.log(`[LivePlayer] Alternando automaticamente de servidor (${servers[selectedServerIndex]?.name} -> ${servers[nextIdx]?.name}). Motivo: ${reason || 'queda ou erro'}`);
     setSelectedServerIndex(nextIdx);
-  }, [channel.servers, selectedServerIndex, embedStatus]);
+  }, [servers, selectedServerIndex, embedStatus]);
 
   // Recuperação automática em caso de queda e retorno de conexão com a internet
   useEffect(() => {
     const handleOnline = () => {
       console.log('[LivePlayer] Conexão restaurada. Tentando reconectar transmissão...');
       failedServersRef.current.clear();
+      freezeReloadsRef.current = 0;
       setHasError(false);
       setIsLoading(true);
       setSelectedServerIndex(0);
+      // Mesmo já estando no Servidor 1, remontar/recarregar de verdade:
+      // sem o nonce, streamUrl não muda e o efeito do player não roda.
+      setReloadNonce(prev => prev + 1);
     };
 
     window.addEventListener('online', handleOnline);
@@ -460,7 +479,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   }, []);
 
   // Determina a URL atual baseada no servidor selecionado e status de proxy
-  const currentServer = channel.servers[selectedServerIndex] || channel.servers[0];
+  const currentServer = servers[selectedServerIndex] || servers[0];
   // Web uses its own origin; a build-time localhost must never reach viewers.
   // Packaged Capacitor clients use the public HTTPS API.
   const proxyBase = Capacitor.isNativePlatform() ? 'https://play-infinity.stream' : '';
@@ -481,7 +500,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // muda. Reusa o cache 5min do proxy sanitizador server-side.
   // ─────────────────────────────────────────────────────────────────────────
   useEffect(() => {
-    const servers = channel.servers || [];
     if (servers.length === 0) return;
     const embedIndices: number[] = [];
     servers.forEach((s, idx) => { if (s.isEmbed && s.url) embedIndices.push(idx); });
@@ -500,23 +518,20 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       const url = servers[idx].url as string;
       const probeUrl = `${proxyBase}/api/embed-probe?url=${encodeURIComponent(url)}`;
       fetch(probeUrl, { headers: { accept: 'application/json' } })
-        .then((r) => r.json())
-        .then((data: { alive?: boolean } | null) => {
-          if (cancelled || !data) return;
-          setEmbedStatus((prev) => ({
-            ...prev,
-            [idx]: data.alive ? 'alive' : 'dead',
-          }));
+        .then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) }))
+        .then(({ ok, data }) => {
+          if (cancelled) return;
+          // Só alive===false válido é dead; probe falho é unknown.
+          setEmbedStatus((prev) => ({ ...prev, [idx]: embedProbeStatusFromResult(ok, data) }));
         })
         .catch(() => {
           if (cancelled) return;
-          // Probe falhou (rede/offline/timeout) — marca como morto para deletar/não enganar o usuário
-          setEmbedStatus((prev) => ({ ...prev, [idx]: 'dead' }));
+          setEmbedStatus((prev) => ({ ...prev, [idx]: 'unknown' }));
         });
     });
 
     return () => { cancelled = true; };
-  }, [channel.id, channel.servers, proxyBase]);
+  }, [channel.id, servers, proxyBase]);
 
   // Auto-troca quando o servidor EMBED atual é marcado como morto pelo
   // probe. Roda só quando o status muda (não a cada render) e respeita o
@@ -526,14 +541,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     const status = embedStatus[selectedServerIndex];
     if (status !== 'dead') return;
     if (failedServersRef.current.has(selectedServerIndex)) return;
-    if (channel.servers.length <= 1) {
+    if (servers.length <= 1) {
       // Servidor único: avisa e segue (não dá pra trocar).
       showServerNotice('Este servidor não está respondendo agora — transmissão pode estar indisponível.', 12000);
       return;
     }
     showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000);
     switchToNextServer('embed morto (probe /api/embed-probe)');
-  }, [embedStatus, selectedServerIndex, currentServer, channel.servers, showServerNotice, switchToNextServer]);
+  }, [embedStatus, selectedServerIndex, currentServer, servers, showServerNotice, switchToNextServer]);
   
   // Detecta se é stream DASH (bolodechocolate) — usa dash.js em vez de hls.js
   const isDashStream = currentServer?.url?.includes("/api/bolodechocolate") || false;
@@ -551,6 +566,41 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (!video || !streamUrl) return;
     if (isEmbedStream) { setStreamHealth("online"); setIsLoading(false); return; }
 
+    // Só esquece os servidores que falharam após reprodução estável
+    // comprovada (fragmento bufferizado + currentTime avançando ~10s).
+    // Limpar no MANIFEST_PARSED/loadedmetadata fazia servidores que entregam
+    // o manifesto mas falham nos segmentos (ou no áudio AC-3) apagarem o
+    // histórico, e o player alternava entre eles para sempre sem atingir
+    // "todos falharam". Troca manual de canal/reload/online continuam
+    // resetando como antes.
+    let liveFragBuffered = false;
+    let stableSince = 0;
+    let stableStartTime = 0;
+    let lastStableNote = 0;
+    let liveFailuresCleared = false;
+    const noteStableLivePlayback = (fragBufferedSignal = false) => {
+      if (liveFailuresCleared) return;
+      if (fragBufferedSignal) liveFragBuffered = true;
+      const now = Date.now();
+      if (video.paused) { stableSince = 0; return; }
+      if (!stableSince || now - lastStableNote > 5000 || video.currentTime < stableStartTime) {
+        stableSince = now;
+        stableStartTime = video.currentTime;
+      }
+      lastStableNote = now;
+      if (shouldClearLiveServerFailures({
+        fragBuffered: liveFragBuffered,
+        stablePlaybackMs: now - stableSince,
+        currentTimeAdvancedSec: video.currentTime - stableStartTime,
+        paused: video.paused,
+        // Volume zerado também impede a guarda de AC-3 de rodar.
+        muted: video.muted || video.volume === 0,
+      })) {
+        liveFailuresCleared = true;
+        failedServersRef.current.clear();
+      }
+    };
+
     let recoveryTimeout: NodeJS.Timeout | null = null;
     const clearRecoveryTimeout = () => {
       if (recoveryTimeout) {
@@ -560,8 +610,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
 
     // Garante que o elemento inicie com volume no máximo (100%)
-    video.volume = 1.0;
-    video.muted = false;
+    applyUserVolume(video);
 
     // Destrói instância HLS prévia
     if (hlsRef.current) {
@@ -574,13 +623,42 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       delete (video as any)._dashPlayer;
     }
 
+    // Freeze/token expirado: 1 reload no mesmo servidor, depois troca com
+    // backoff/teto — nunca reload infinito no servidor morto.
+    const handleFreezeRecovery = (reason: string) => {
+      if (!isMounted) return;
+      const action = decideLiveFreezeRecovery({
+        reloadsUsed: freezeReloadsRef.current,
+        lastReloadAt: lastFreezeReloadAtRef.current,
+        now: Date.now(),
+        hasAlternative: servers.length > 1,
+      });
+      if (action === 'reload') {
+        freezeReloadsRef.current += 1;
+        lastFreezeReloadAtRef.current = Date.now();
+        setIsLoading(true);
+        setReloadNonce(prev => prev + 1);
+      } else if (action === 'switch') {
+        freezeReloadsRef.current = 0;
+        lastFreezeReloadAtRef.current = 0;
+        switchToNextServer(reason);
+      } else if (action === 'error') {
+        setHasError(true);
+        setIsLoading(false);
+        setIsBuffering(false);
+        setStreamHealth('error');
+        setErrorMessage('A transmissão travou repetidamente neste servidor.');
+      }
+      // 'wait': backoff entre reload e troca; próximo tick reavalia.
+    };
+
     // Se for stream DASH (bolodechocolate), usa dash.js com ClearKey DRM
     if (isDashStream) {
       let dashFailed = false;
       const triggerDashError = (reason: string, fallbackMsg: string) => {
         if (!isMounted || dashFailed) return;
         dashFailed = true;
-        if (channel.servers.length > 1) {
+        if (servers.length > 1) {
           switchToNextServer(reason);
         } else {
           setHasError(true);
@@ -592,15 +670,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       };
 
       const handleDashWaiting = () => { if (isMounted) setIsBuffering(true); };
-      const handleDashPlaying = () => { if (!isMounted) return; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); };
-      const handleDashTimeUpdate = () => { if (!isMounted) return; setIsLoading(false); setIsBuffering(false); };
+      const handleDashPlaying = () => { if (!isMounted) return; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); noteStableLivePlayback(true); };
+      const handleDashTimeUpdate = () => { if (!isMounted) return; setIsLoading(false); setIsBuffering(false); noteStableLivePlayback(true); };
       const handleDashCanPlay = () => { if (!isMounted) return; setIsLoading(false); setStreamHealth('online'); };
 
-      const startDash = async () => {
+      const startDash = async (attempt = 0): Promise<void> => {
         try {
           // 1. Busca o MPD URL + ClearKey do backend
           const canal = new URLSearchParams(streamUrl.split('?')[1] || '').get('canal') || 'premiereclubes';
-          const cbSuffix = reloadNonce > 0 ? `&_cb=${reloadNonce}` : '';
+          const cbSuffix = reloadNonce > 0 || attempt > 0 ? `&_cb=${reloadNonce}-${attempt}-${Date.now()}` : '';
           const res = await fetch(`${proxyBase}/api/bolodechocolate?canal=${encodeURIComponent(canal)}${cbSuffix}`);
           if (!res.ok) throw new Error(`Backend retornou ${res.status}`);
           const data = await res.json();
@@ -635,7 +713,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
           player.addEventListener('error', (e: any) => {
             if (!isMounted) return;
+            const cls = classifyDashError(e?.detail);
             console.warn('[LivePlayer] DASH error:', e?.detail || e);
+            if (!cls.critical) return; // recuperável: Shaka se recupera sozinho
+            if (cls.manifestOrToken && attempt === 0) {
+              // Token/manifesto expirado: refetch uma vez antes de trocar.
+              try { void player.destroy(); } catch {}
+              void startDash(1);
+              return;
+            }
             triggerDashError('erro dash stream', 'Não foi possível reproduzir o stream DASH.');
           });
 
@@ -668,19 +754,57 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           setStreamHealth('online');
           setIsLoading(false);
           setIsBuffering(false);
+          applyUserVolume(video);
           video.play().catch(() => {
             video.muted = true;
+            setIsMuted(true);
             video.play().catch(() => {});
           });
         } catch (err: any) {
           if (!isMounted) return;
           console.error('[LivePlayer] DASH init error:', err);
+          const msg = String(err?.message || err || '');
+          const unsupported = /Shaka Player|MPEG-DASH|suporte/i.test(msg);
+          const cls = classifyDashError(err);
+          if (!unsupported && attempt === 0 && (cls.manifestOrToken || /Backend retornou|MPD URL/i.test(msg))) {
+            if ((video as any)._dashPlayer) {
+              try { void (video as any)._dashPlayer.destroy(); } catch {}
+              delete (video as any)._dashPlayer;
+            }
+            return startDash(1);
+          }
           triggerDashError('erro init dash', 'Não foi possível carregar o stream DASH.');
         }
       };
       startDash();
+      // Watchdog DASH: sem frame inicial ou freeze segue a mesma política
+      // do HLS (1 reload, depois troca com backoff/teto).
+      const dashStartedAt = Date.now();
+      let dashLastTime = -1;
+      let dashFrozenTicks = 0;
+      let dashInitialActed = false;
+      const dashWatchdog = setInterval(() => {
+        if (!isMounted) return;
+        const v = videoRef.current;
+        if (!v || v.paused) return;
+        if (!dashInitialActed && Date.now() - dashStartedAt > 18000 && v.currentTime === 0 && v.readyState < 2) {
+          dashInitialActed = true;
+          if (servers.length > 1) switchToNextServer('timeout de sintonia dash');
+          else handleFreezeRecovery('timeout de sintonia dash');
+          return;
+        }
+        if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
+          dashFrozenTicks += 1;
+          if (dashFrozenTicks >= 5) { dashFrozenTicks = 0; handleFreezeRecovery('freeze dash'); }
+        } else {
+          dashFrozenTicks = 0;
+          dashLastTime = v.currentTime;
+          if (v.currentTime > 0) freezeReloadsRef.current = 0;
+        }
+      }, 3000);
       return () => {
         isMounted = false;
+        clearInterval(dashWatchdog);
         video.removeEventListener('waiting', handleDashWaiting);
         video.removeEventListener('playing', handleDashPlaying);
         video.removeEventListener('timeupdate', handleDashTimeUpdate);
@@ -791,7 +915,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           }
           const codecList = list.join(', ');
           console.warn(`[LivePlayer] Áudio não suportado neste aparelho (${codecList}, detectado via ${origin}) — o vídeo ficaria mudo.`);
-          if (channel.servers.length > 1) {
+          if (servers.length > 1) {
             showServerNotice('Este servidor usa áudio Dolby (AC-3) que este aparelho não reproduz — mudando de servidor...');
             // Pequeno delay para o aviso ser visto antes do switch resetar o player.
             setTimeout(() => {
@@ -844,7 +968,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
         hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
           if (!isMounted) return;
-          failedServersRef.current.clear();
+          // Manifesto sozinho não prova reprodução: NÃO limpar as falhas
+          // aqui (ver noteStableLivePlayback).
 
           // ANTI-TELA-PRETA: NUNCA forçar currentLevel manualmente.
           // Deixar ABR automático escolher. Forçar um nível causa flush de buffer → tela preta.
@@ -876,7 +1001,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           }
 
           // Assegura volume inicial
-          video.volume = 1.0;
+          applyUserVolume(video);
 
           const playPromise = video.play();
           if (playPromise !== undefined) {
@@ -936,6 +1061,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           if (!isMounted) return;
           // Somente agora temos vídeo real adicionado ao buffer de reprodução
+          noteStableLivePlayback(true);
           setStreamHealth('online');
           setIsLoading(false);
           setIsBuffering(false);
@@ -1026,12 +1152,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         
         const handleNativeLoadedMetadata = () => {
           if (!isMounted) return;
-          failedServersRef.current.clear();
+          // Metadados sozinhos não provam reprodução: NÃO limpar as falhas
+          // aqui (ver noteStableLivePlayback).
           setIsLoading(false);
           setIsBuffering(false);
           setStreamHealth('online');
 
-          video.volume = 1.0;
+          applyUserVolume(video);
           const playPromise = video.play();
           if (playPromise !== undefined) {
             playPromise.catch(() => {
@@ -1087,13 +1214,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     const initialTimeoutServerSwitchTimer = setTimeout(() => {
       if (!isMounted) return;
       const v = videoRef.current;
-      const hls = hlsRef.current;
-      const hasLevels = (hls && hls.levels && hls.levels.length > 0) || (v && v.readyState >= 1);
-      // Dá tempo suficiente (18s) para conexões mais lentas antes de considerar servidor inoperante
-      if (v && v.readyState === 0 && v.currentTime === 0 && !hasLevels) {
-        if (channel.servers.length > 1) {
-          console.log('[LivePlayer] Timeout de conexão inicial (18s sem dados), tentando próximo servidor...');
+      // Sem frame após 18s troca mesmo se manifesto/metadados chegaram:
+      // manifesto sem segmento decodificável é servidor morto, não sintonia.
+      if (v && v.readyState < 2 && v.currentTime === 0) {
+        if (servers.length > 1) {
+          console.log('[LivePlayer] Timeout de sintonia inicial (18s sem frame), tentando próximo servidor...');
           switchToNextServer('timeout de sintonia');
+        } else {
+          handleFreezeRecovery('timeout de sintonia');
         }
       }
     }, 18000);
@@ -1130,13 +1258,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // Se ficar congelado no buffering por mais de 35s seguidos, alterna para o próximo servidor se houver
       bufferStallTimer = setTimeout(() => {
         if (!isMounted) return;
-        if (channel.servers.length > 1) {
-          console.log('[LivePlayer] Buffering persistente (35s) detectado. Alternando automaticamente...');
-          switchToNextServer('buffering prolongado');
-        } else {
-          console.log('[LivePlayer] Buffering persistente (35s) detectado. Recarregando playlist mestre...');
-          setReloadNonce(prev => prev + 1);
-        }
+        console.log('[LivePlayer] Buffering persistente (35s) detectado.');
+        handleFreezeRecovery('buffering prolongado');
       }, 35000);
     };
 
@@ -1157,11 +1280,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       setIsBuffering(false);
       setIsPlaying(true);
       setStreamHealth('online');
+      noteStableLivePlayback(true);
     };
 
     // Ao avançar o tempo de reprodução, cancela qualquer aviso de buffering pendente imediatamente
     let audioDecodedCheckPassed = false;
     const handleTimeUpdate = () => {
+      noteStableLivePlayback();
       if (bufferingDebounceTimer) {
         clearTimeout(bufferingDebounceTimer);
         bufferingDebounceTimer = null;
@@ -1192,7 +1317,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         if (typeof webkitBytes === 'number' && webkitBytes === 0) {
           audioDecodedCheckPassed = true;
           console.warn('[LivePlayer] webkitAudioDecodedByteCount === 0 após 1.5s — stream sem áudio decodificável.');
-          if (channel.servers.length > 1) {
+          if (servers.length > 1) {
             showServerNotice('Este servidor usa áudio Dolby (AC-3) que este aparelho não reproduz — mudando de servidor...');
             setTimeout(() => {
               if (isMounted) switchToNextServer('áudio mudo no player (webkitAudioDecodedByteCount=0)');
@@ -1203,7 +1328,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         } else if (typeof mozHasAudio === 'boolean' && mozHasAudio === false) {
           audioDecodedCheckPassed = true;
           console.warn('[LivePlayer] mozHasAudio === false após 1.5s — stream sem áudio.');
-          if (channel.servers.length > 1) {
+          if (servers.length > 1) {
             showServerNotice('Este servidor usa áudio Dolby (AC-3) que este aparelho não reproduz — mudando de servidor...');
             setTimeout(() => {
               if (isMounted) switchToNextServer('áudio mudo no player (mozHasAudio=false)');
@@ -1269,13 +1394,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         // ANTI-TELA-PRETA: espera 15s de freeze antes de agir (antes eram 9s)
         // Ação prematura causava re-load desnecessário que reiniciava o buffer → tela preta
         if (frozenFrameTicks >= 5) {
-          console.log('[LivePlayer] Fluxo inerte detectado (15s). Recarregando playlist mestre (possível token expirado)...');
-          setReloadNonce(prev => prev + 1);
+          console.log('[LivePlayer] Fluxo inerte detectado (15s, possível token expirado).');
+          handleFreezeRecovery('freeze');
           frozenFrameTicks = 0;
         }
       } else {
         frozenFrameTicks = 0;
         lastObservedTime = v.currentTime;
+        if (v.currentTime > 0) freezeReloadsRef.current = 0;
       }
     }, 3000);
 
@@ -1549,8 +1675,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
   const reloadStream = () => {
     failedServersRef.current.clear();
-    if (channel.servers.length > 1) {
-      setSelectedServerIndex(prev => (prev + 1) % channel.servers.length);
+    if (servers.length > 1) {
+      setSelectedServerIndex(prev => (prev + 1) % servers.length);
     } else {
       setReloadNonce(prev => prev + 1);
     }
@@ -1750,9 +1876,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             setIsPlaying(true);
             setIsLoading(false);
             setIsBuffering(false);
-            if (videoRef.current && !videoRef.current.muted) {
-              videoRef.current.volume = 1.0;
-            }
+            if (videoRef.current) applyUserVolume(videoRef.current);
           }}
           onPlaying={() => {
             setIsPlaying(true);
@@ -1886,9 +2010,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             <div className="flex items-center gap-2">
               <h2 className="text-white font-bold text-sm sm:text-base md:text-lg drop-shadow truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs md:max-w-md">{channel.name}</h2>
             </div>
-            {channel.currentProgram && (
+            {(channel.description || channel.currentProgram) && (
               <p className="text-[11px] sm:text-xs text-neutral-300 truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs md:max-w-md drop-shadow">
-                {channel.currentProgram}
+                Descrição do canal: {channel.description || channel.currentProgram}
               </p>
             )}
           </div>
@@ -2069,7 +2193,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             </button>
 
             {/* Seletor Manual de Servidores */}
-            {channel.servers && channel.servers.length > 1 && (
+            {servers && servers.length > 1 && (
               <div className="relative shrink-0">
                 <button
                   type="button"
@@ -2089,9 +2213,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
                       <span>Opções de Servidor</span>
                       <span className="text-[9px] text-neutral-500 normal-case tracking-normal font-medium">verde = online</span>
                     </div>
-                    {channel.servers
+                    {servers
                       .map((s, idx) => ({ s, idx }))
-                      .filter(({ idx }) => embedStatus[idx] !== 'dead' || selectedServerIndex === idx)
                       .map(({ s, idx }) => {
                         const status = embedStatus[idx];
                         const isDead = status === 'dead';
@@ -2102,6 +2225,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
                             key={idx}
                             type="button"
                             onClick={() => {
+                              freezeReloadsRef.current = 0;
                               setSelectedServerIndex(idx);
                               setShowServerMenu(false);
                               if (isDead) {

@@ -539,7 +539,29 @@ export interface ByseResolved {
 
 const byseResolveCache = new Map<string, ByseResolved>();
 
-const byseResolveInflight = new Map<string, Promise<ByseResolved>>();
+const byseResolveInflight = new Map<string, { promise: Promise<ByseResolved>; refresh: boolean }>();
+// Cache negativo curto (<=60s) so pra falha transitoria (429/5xx):
+// sem ele, cada play repete a cadeia inteira (challenge+PoW+captcha)
+// contra um upstream em rate-limit/indisponibilidade.
+const byseNegativeCache = new Map<string, { message: string; expiresAt: number }>();
+
+/** Status que provam token/arquivo morto: invalidar cache, nunca reusar. */
+export function isByseTokenInvalidStatus(status: number | undefined | null): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+/** TTL do cache negativo BYSE: so 429/5xx, sempre <=60s. */
+export function byseNegativeCacheTtlMs(status: number | undefined | null, requestedMs = 30000): number {
+  const transient = status === 429 || (typeof status === "number" && status >= 500 && status <= 599);
+  return transient ? Math.max(0, Math.min(60000, requestedMs)) : 0;
+}
+
+/** Status HTTP embutido nas mensagens de erro do resolvedor, se houver. */
+export function byseFailureStatus(err: unknown): number | null {
+  const message = err instanceof Error ? err.message : String(err || "");
+  const match = message.match(/\((\d{3})\)/) || message.match(/HTTP (\d{3})\b/);
+  return match ? Number(match[1]) : null;
+}
 
 const BYSE_CACHE_TTL = Math.floor(2.5 * 60 * 60 * 1000); // 2h30min (tokens CDN duram ~3h)
 const BYSE_RENEW_BEFORE_MS = 5 * 60 * 1000; // renovar 5min antes de expirar
@@ -639,14 +661,12 @@ export function renewExpiringByseTokens(): void {
   const now = Date.now();
   const threshold = now + BYSE_RENEW_BEFORE_MS;
   for (const [fileId, cached] of byseResolveCache.entries()) {
-    if (cached.expiresAt <= threshold && cached.expiresAt > now) {
-      // Dispara renovação assíncrona sem aguardar
-      resolveByseStreamUncached(fileId)
-        .then((r) => {
-          byseResolveCache.set(fileId, r);
-          persistSharedByseCache();
-        })
-        .catch(() => { /* ignora falha silenciosa */ });
+    if (cached.expiresAt <= threshold && cached.expiresAt > now && !byseResolveInflight.has(fileId)) {
+      // Dispara renovacao assincrona sem aguardar, registrada no inflight:
+      // um refresh explicito durante ela encadeia resolucao nova em vez de
+      // receber o job de background, e nao nascem dois PoW pro mesmo arquivo.
+      // Falha mantem o token ainda valido em cache.
+      void startByseResolution(fileId, false, true).catch(() => { /* ignora falha silenciosa */ });
     }
   }
 }
@@ -911,37 +931,81 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
 
     }
 
-    if (cached && cached.expiresAt > Date.now()) return cached;
-
+    if (cached && cached.expiresAt > Date.now()) return cached;
+
+    const negative = byseNegativeCache.get(cleanId);
+    if (negative && negative.expiresAt > Date.now()) throw new Error(negative.message);
+    if (negative) byseNegativeCache.delete(cleanId);
+
   }
 
-  const inflight = byseResolveInflight.get(cleanId);
-
-  if (inflight) return inflight;
-
-  if (byseResolveInflight.size >= 6) throw new Error('BYSE ocupado');
-
-  const p = resolveByseStreamUncached(cleanId)
-
-    .then((r) => {
-
-      if (byseResolveCache.size >= 500) byseResolveCache.delete(byseResolveCache.keys().next().value!);
-
-      byseResolveCache.set(cleanId, r);
-
-      persistSharedByseCache();
-
-      return r;
-
-    })
-
-    .catch((err) => { if (!isTestEnv) console.warn(`[byse] Falha ao resolver ${cleanId}: ${err instanceof Error ? err.message : String(err)}`); throw err; })
-    .finally(() => byseResolveInflight.delete(cleanId));
-
-  byseResolveInflight.set(cleanId, p);
-
-  return p;
-
+  const inflight = byseResolveInflight.get(cleanId);
+
+  if (inflight) {
+    if (!refresh || inflight.refresh) return inflight.promise;
+    // Refresh durante job comum/background: encadeia resolucao NOVA ao fim
+    // dele em vez de retornar o job em voo (que pode trazer o token morto).
+    return inflight.promise.then(
+      () => resolveByseStream(cleanId, true),
+      () => resolveByseStream(cleanId, true),
+    );
+  }
+
+  if (byseResolveInflight.size >= 6) throw new Error('BYSE ocupado');
+
+  return startByseResolution(cleanId, refresh);
+
+}
+
+function startByseResolution(cleanId: string, refresh: boolean, preserveCacheOnFailure = false): Promise<ByseResolved> {
+  const p = resolveByseStreamUncached(cleanId)
+    .then((r) => {
+      byseNegativeCache.delete(cleanId);
+      if (byseResolveCache.size >= 500) byseResolveCache.delete(byseResolveCache.keys().next().value!);
+      byseResolveCache.set(cleanId, r);
+      persistSharedByseCache();
+      return r;
+    })
+    .catch((err) => {
+      const status = byseFailureStatus(err);
+      // Token/arquivo morto provado: nada dele fica em cache (memoria nem
+      // arquivo compartilhado). Transitorio 429/5xx: negativo curto.
+      if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status) && byseResolveCache.delete(cleanId)) {
+        persistSharedByseCache();
+      }
+      const negativeTtl = byseNegativeCacheTtlMs(status);
+      if (negativeTtl > 0) {
+        if (byseNegativeCache.size >= 500) byseNegativeCache.delete(byseNegativeCache.keys().next().value!);
+        byseNegativeCache.set(cleanId, {
+          message: err instanceof Error ? err.message : String(err),
+          expiresAt: Date.now() + negativeTtl,
+        });
+      }
+      if (!isTestEnv) console.warn(`[byse] Falha ao resolver ${cleanId}: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    })
+    .finally(() => {
+      if (byseResolveInflight.get(cleanId)?.promise === p) byseResolveInflight.delete(cleanId);
+    });
+  byseResolveInflight.set(cleanId, { promise: p, refresh });
+  return p;
+}
+
+/**
+ * Invalida a resolucao cacheada quando o proxy de midia prova que o m3u8
+ * morreu (401/403/404/410). Com `m3u8`, so apaga se ainda for o mesmo -
+ * uma renovacao concorrente pode ja ter gravado um token novo valido.
+ * Quem chama: rota/proxy que recebe o status do upstream.
+ */
+export function invalidateByseStream(fileId: string, m3u8?: string, status?: number): boolean {
+  if (status !== undefined && !isByseTokenInvalidStatus(status)) return false;
+  const cleanId = String(fileId || "").trim();
+  const cached = byseResolveCache.get(cleanId);
+  if (!cached) return false;
+  if (m3u8 && cached.m3u8 !== m3u8) return false;
+  byseResolveCache.delete(cleanId);
+  persistSharedByseCache();
+  return true;
 }
 
 

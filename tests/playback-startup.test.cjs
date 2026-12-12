@@ -9,7 +9,7 @@ test('content exists on 3 and 4: skip 1 and 2, probe only listed and open fastes
  const f=fixture({srv_byse:hint(false,false),srv_streamtape:hint(false),srv_mixdrop:hint(true),srv_watchplay:hint(true)},{srv_mixdrop:{wait:30},srv_watchplay:{wait:1}});const results=[];
  const plan=await api.preparePlaybackStartup(input,new AbortController().signal,h=>results.push(h),f.fetch);
  assert.equal(plan.selected,'srv_watchplay');assert.deepEqual(new Set(plan.candidates),new Set(['srv_mixdrop','srv_watchplay']));assert.equal(f.calls.length,3);assert.ok(f.calls.slice(1).every(x=>['srv_mixdrop','srv_watchplay'].includes(x.searchParams.get('servers'))));
- await new Promise(r=>setTimeout(r,40));assert.equal(results.at(-1).srv_mixdrop.state,'available');
+ await new Promise(r=>setTimeout(r,40));assert.equal(results.at(-1).srv_mixdrop,undefined,'probe tardio é abortado após a seleção e não publica saúde depois');
 });
 test('cold BYSE never blocks startup: other dubbed hosts first, BYSE kept as fallback; warm BYSE stays #1',async()=>{
  const cold=fixture({srv_byse:hint(true,false),srv_streamtape:hint(true),srv_mixdrop:hint(true)},{});
@@ -46,8 +46,23 @@ test('five seconds of discovery still leaves a full eight seconds after iframe a
 test('content-routed MixDrop is never reloaded by a late catalogue file ID',()=>{
  assert.equal(api.shouldReloadMixdropFrame('/api/md-stream?id=674&t=4',false),false);assert.equal(api.shouldReloadMixdropFrame('/api/md-stream?id=674&url=https%3A%2F%2Fmxdrop.top%2Fe%2Fmknjxedxixxo8l3',true),false);assert.equal(api.shouldReloadMixdropFrame(null,false),false);assert.equal(api.shouldReloadMixdropFrame('/api/md-stream?url=legacy',false),true);assert.equal(api.shouldReloadMixdropFrame('/api/md-stream?url=legacy',true),false);
 });
-test('source attachment keeps a 12-second media budget even when another server is listed',()=>{
- for(const key of ['srv_byse','srv_mixdrop','srv_streamtape','srv_saimo_mp4'])for(const alt of [false,true])assert.equal(api.startupMediaLimit(key,alt,false),12000);
+test('media budget follows the documented contract per provider/alternative/prepared',()=>{
+ // BYSE frio solo (sem alternativa, sem ticket): seleção pode levar 45s.
+ assert.equal(api.startupMediaLimit('srv_byse',false,false),45000);
+ // StreamTape/MixDrop solo: seleção entre cópias dos catálogos = 18s.
+ assert.equal(api.startupMediaLimit('srv_streamtape',false,false),18000);
+ assert.equal(api.startupMediaLimit('srv_mixdrop',false,false),18000);
+ // Com alternativa restante ou fonte preparada, teto de 12s (fallback rápido).
+ for(const key of ['srv_byse','srv_mixdrop','srv_streamtape']) {
+  assert.equal(api.startupMediaLimit(key,true,false),12000);
+  assert.equal(api.startupMediaLimit(key,false,true),12000);
+  assert.equal(api.startupMediaLimit(key,true,true),12000);
+ }
+ // Demais provedores: 12s em qualquer cenário.
+ for(const alt of [false,true])for(const prep of [false,true]) {
+  assert.equal(api.startupMediaLimit('srv_saimo_mp4',alt,prep),12000);
+  assert.equal(api.startupMediaLimit('srv_watchplay',alt,prep),12000);
+ }
 });
 
 test('MP4-only Saimo hints do not manufacture HLS or legacy duplicate fallback attempts',()=>{

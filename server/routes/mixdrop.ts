@@ -12,6 +12,28 @@ import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "
 import { getMixdropSources } from "./encontreiLookup";
 
 const mixdropMemoryCache = new Map<string, { videoUrl: string; posterUrl: string; title: string; expiresAt: number }>();
+// Cache negativo curto (≤60s) só pra falha transitória do embed (429/5xx/
+// rede/timeout): sem ele, cada Range/play martela um upstream em rate-limit.
+// Refresh explícito sempre ignora o negativo.
+const mixdropNegativeCache = new Map<string, number>();
+
+/** TTL do cache negativo MixDrop: transitório ganha ≤60s; resto, 0. */
+export function mixdropNegativeCacheTtlMs(status: number | null, requestedMs = 30000): number {
+  const transient = status === null || status === 429 || (status >= 500 && status <= 599);
+  return transient ? Math.max(0, Math.min(60000, requestedMs)) : 0;
+}
+
+function noteMixdropResolutionFailure(fileId: string, status: number | null) {
+  // Embed 404/410 = arquivo removido: a URL em cache não volta a viver.
+  // 401/403 do embed pode ser bloqueio transitório — não apaga um token de
+  // mídia que talvez ainda funcione (quem invalida é o proxy, na mídia).
+  if (status === 404 || status === 410) mixdropMemoryCache.delete(fileId);
+  const ttl = mixdropNegativeCacheTtlMs(status);
+  if (ttl > 0) {
+    if (mixdropNegativeCache.size >= 1000) mixdropNegativeCache.delete(mixdropNegativeCache.keys().next().value!);
+    mixdropNegativeCache.set(fileId, Date.now() + ttl);
+  }
+}
 
 async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.top"): Promise<{ videoUrl: string; posterUrl: string; title: string } | null> {
   const embedUrl = `https://${host}/e/${fileId}`;
@@ -27,7 +49,7 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
       },
       signal: controller.signal,
     });
-    if (!upstream.ok) return null;
+    if (!upstream.ok) { noteMixdropResolutionFailure(fileId, upstream.status); return null; }
 
     const html = await upstream.text();
     const packerMatch = html.match(/eval\(function\(p,a,c,k,e,d\)[\s\S]+?\}\)\)/);
@@ -48,6 +70,7 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
     let pageTitle = titleMatch && titleMatch[1] ? titleMatch[1].trim() : "Play Infinity • MixDrop Stream";
 
     const result = { videoUrl, posterUrl, title: pageTitle };
+    mixdropNegativeCache.delete(fileId);
     if (mixdropMemoryCache.size >= 1000) mixdropMemoryCache.delete(mixdropMemoryCache.keys().next().value!);
     mixdropMemoryCache.set(fileId, {
       ...result,
@@ -56,34 +79,47 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
 
     return result;
   } catch (err) {
+    noteMixdropResolutionFailure(fileId, null);
     return null;
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
-const tokenRefreshes = new Map<string, Promise<string | null>>();
+type MixdropResolution = Awaited<ReturnType<typeof resolveFreshMixdropToken>>;
+// Job em voo com a marca de como nasceu: refreshes concorrentes compartilham
+// um job refresh, mas um refresh que chega durante um job comum encadeia uma
+// resolução nova ao fim dele — o job comum pode devolver justamente o token
+// que o proxy acabou de provar morto.
+const mixdropResolutions = new Map<string, { promise: Promise<MixdropResolution>; refresh: boolean }>();
+function resolveMixdropToken(fileId: string, refresh = false): Promise<MixdropResolution> {
+  const pending = mixdropResolutions.get(fileId);
+  if (pending) {
+    if (!refresh || pending.refresh) return pending.promise;
+    return pending.promise.then(
+      () => resolveMixdropToken(fileId, true),
+      () => resolveMixdropToken(fileId, true),
+    );
+  }
+  const cached = mixdropMemoryCache.get(fileId);
+  if (!refresh && cached && cached.expiresAt > Date.now() + 60000) return Promise.resolve(cached);
+  if (!refresh) {
+    const negativeUntil = mixdropNegativeCache.get(fileId);
+    if (negativeUntil && negativeUntil > Date.now()) return Promise.resolve(null);
+    if (negativeUntil) mixdropNegativeCache.delete(fileId);
+  }
+  const request = resolveFreshMixdropToken(fileId).finally(() => {
+    if (mixdropResolutions.get(fileId)?.promise === request) mixdropResolutions.delete(fileId);
+  });
+  mixdropResolutions.set(fileId, { promise: request, refresh }); return request;
+}
+
 function refreshMixdropUrl(fileId: string, expiredUrl: string): Promise<string | null> {
   const cached = mixdropMemoryCache.get(fileId);
   if (cached && cached.expiresAt > Date.now() + 60000 && cached.videoUrl !== expiredUrl) {
     return Promise.resolve(cached.videoUrl);
   }
-  const pending = tokenRefreshes.get(fileId);
-  if (pending) return pending;
-  const refresh = resolveFreshMixdropToken(fileId)
-    .then(result => result?.videoUrl || null)
-    .finally(() => tokenRefreshes.delete(fileId));
-  tokenRefreshes.set(fileId, refresh);
-  return refresh;
-}
-
-const mixdropResolutions = new Map<string, Promise<Awaited<ReturnType<typeof resolveFreshMixdropToken>>>>();
-function resolveMixdropToken(fileId: string, refresh = false) {
-  const pending = mixdropResolutions.get(fileId); if (pending) return pending;
-  const cached = mixdropMemoryCache.get(fileId);
-  if (!refresh && cached && cached.expiresAt > Date.now() + 60000) return Promise.resolve(cached);
-  const request = resolveFreshMixdropToken(fileId).finally(() => mixdropResolutions.delete(fileId));
-  mixdropResolutions.set(fileId, request); return request;
+  return resolveMixdropToken(fileId, true).then(result => result?.videoUrl || null);
 }
 const mixdropPool = createMediaSourcePool({
   resolve: async (fileId, refresh) => (await resolveMixdropToken(fileId, refresh))?.videoUrl || null,
@@ -166,7 +202,15 @@ const router = Router();
       let posterUrl = "";
       let pageTitle = "Play Infinity • MixDrop Stream";
 
-      if (req.query.refresh !== '1' && cached && cached.expiresAt > Date.now() + 60000) {
+      if (selected) {
+        // Fonte já verificada pelo pool (probe de bytes): usar direto, sem
+        // forçar uma renovação que pode falhar e derrubar um play viável.
+        videoUrl = selected.directUrl;
+        if (cached) {
+          posterUrl = cached.posterUrl;
+          pageTitle = cached.title || pageTitle;
+        }
+      } else if (req.query.refresh !== '1' && cached && cached.expiresAt > Date.now() + 60000) {
         videoUrl = cached.videoUrl;
         posterUrl = cached.posterUrl;
         pageTitle = cached.title || pageTitle;
@@ -179,8 +223,6 @@ const router = Router();
         posterUrl = fresh.posterUrl;
         pageTitle = fresh.title;
       }
-
-      if (selected) videoUrl = selected.directUrl;
       // Keep the same VPS egress for CDN tokens and preserve the original
       // embed ID even when the MP4 object has a different filename.
       const streamUrl = `/api/md-proxy?url=${encodeURIComponent(videoUrl)}&fileId=${encodeURIComponent(fileId)}`;
@@ -982,19 +1024,24 @@ const router = Router();
       if (!fresh) return res.status(502).send("Não foi possível renovar o vídeo.");
       videoUrl = fresh;
     } else if (fileId) {
+      // Cache ainda válido e diferente: usa sem renovar. Sem cache válido,
+      // tenta PRIMEIRO a URL recebida — ela pode estar viva mesmo com o
+      // nosso cache vencido; renovar antes só adiciona um scrape (e um
+      // ponto de falha) a cada play. Se estiver morta, o proxy renova 1x.
       const cached = mixdropMemoryCache.get(fileId);
       if (cached && cached.expiresAt > Date.now() + 60000) videoUrl = cached.videoUrl;
-      else {
-        const fresh = await refreshMixdropUrl(fileId, videoUrl);
-        if (!fresh) return res.status(502).send("Não foi possível renovar o vídeo.");
-        videoUrl = fresh;
-      }
     }
     const release = mixdropPool.begin(fileId);
     res.once('close', release); res.once('finish', release);
     await proxyMixdropVideo(req, res, {
       videoUrl,
-      onStreamError: () => { if (fileId) mixdropMemoryCache.delete(fileId); },
+      // Só erro de token (401/403/404/410) apaga o cache — e só se a URL
+      // morta ainda for a cacheada. Stall/reset genérico não invalida.
+      onTokenInvalid: (_status, deadUrl) => {
+        if (fileId && mixdropMemoryCache.get(fileId)?.videoUrl === deadUrl) {
+          mixdropMemoryCache.delete(fileId);
+        }
+      },
       observe: (ok, latencyMs) => mixdropPool.report(fileId, ok, latencyMs),
       renewUrl: fileId ? () => refreshMixdropUrl(fileId, videoUrl) : undefined,
     });
@@ -1095,8 +1142,9 @@ const router = Router();
         // Token pode ter nascido morto ou expirado na CDN: renova 1x antes de
         // desistir (mesmo padrão do /api/md-proxy; sem isto um 403 devolvia 502
         // direto, sem nenhuma chance de recuperação).
-        if ([403, 404, 410].includes(upstream.status)) {
+        if (upstream.status === 401 || [403, 404, 410].includes(upstream.status)) {
           void upstream.body?.cancel().catch(() => {});
+          if (mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) mixdropMemoryCache.delete(fileId);
           const fresh = await resolveFreshMixdropToken(fileId, host);
           if (fresh) {
             videoUrl = fresh.videoUrl;
@@ -1106,6 +1154,11 @@ const router = Router();
         clearTimeout(timeoutId);
 
         if (!upstream.ok) {
+          // Token renovado também morto: não deixa a URL morta no cache.
+          if ((upstream.status === 401 || [403, 404, 410].includes(upstream.status)) &&
+              mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) {
+            mixdropMemoryCache.delete(fileId);
+          }
           return res.status(502).send(`CDN retornou status ${upstream.status}`);
         }
 

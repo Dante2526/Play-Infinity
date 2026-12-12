@@ -19,7 +19,7 @@ test('playbackHistory handles tv type, canonical tmdbId dedupe, zombie removal a
   assert.ok(historySrc.includes('mergeFields: ["historicoReproducao", "historicoRemovido"]'), 'Must use mergeFields so deleted map keys are not resurrected in Firestore');
   assert.ok(historySrc.includes('const canonicalId = item.tmdbId || item.id;'), 'Must prefer canonical tmdbId on savePlaybackProgress');
   assert.ok(historySrc.includes('const sameTitleLegacy = Boolean(extraNormTitle && entryNormTitle && extraNormTitle === entryNormTitle);'), 'Must allow removing legacy mismatched-type zombie entries');
-  assert.ok(historySrc.includes('if (purgedGhostFromCloud || filteredRemoteByTombstone)'), 'Must push tombstone cleanup back to cloud');
+  assert.ok(historySrc.includes('if (purgedGhostFromCloud || filteredRemoteByTombstone || pruned.length > 0)'), 'Must push tombstone cleanup (incl. pruning) back to cloud');
 
   const rowSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'ContinueWatchingRow.tsx'), 'utf8');
   assert.ok(rowSrc.includes('Boolean(item.isAnime)'), 'ContinueWatchingRow must forward isAnime flag');

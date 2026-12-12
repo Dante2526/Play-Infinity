@@ -34,6 +34,101 @@ function isAllowedNixplayProxyHost(hostname: string): boolean {
   return NIXPLAY_PROXY_ALLOWED_HOSTS.some((allowed) => host === allowed || host.endsWith("." + allowed));
 }
 
+/**
+ * Normaliza o `episodes` do get_series_info (Xtream) em temporadas ordenadas.
+ * Formatos reais: dict { "0": [...], "1": [...], "2": [...] } (chave =
+ * temporada, 0 = especiais) ou, raramente, array único com campo `season`
+ * em cada episódio. Dentro da temporada, ordena por
+ * episode_num/episode_number quando o campo existe (a ordem do upstream
+ * nem sempre é a ordem de exibição); sem o campo, preserva a ordem dada.
+ */
+export function normalizeNixplaySeasons(episodesData: any): Array<{ season: number; episodes: any[] }> {
+  const bySeason = new Map<number, any[]>();
+  const push = (season: number, eps: any[]) => {
+    if (!Number.isInteger(season) || season < 0 || !Array.isArray(eps)) return;
+    const list = bySeason.get(season) || [];
+    list.push(...eps);
+    bySeason.set(season, list);
+  };
+  if (Array.isArray(episodesData)) {
+    const hasSeasonField = episodesData.some((ep: any) => Number.isInteger(Number(ep?.season)));
+    if (hasSeasonField) {
+      for (const ep of episodesData) push(Number(ep?.season), [ep]);
+    } else {
+      push(1, episodesData);
+    }
+  } else if (episodesData && typeof episodesData === "object") {
+    for (const key of Object.keys(episodesData)) push(Number(key), episodesData[key]);
+  }
+  const epOrder = (ep: any): number => {
+    const n = Number(ep?.episode_num ?? ep?.episode_number ?? ep?.ep_num);
+    return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+  };
+  return [...bySeason.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([season, episodes]) => ({
+      season,
+      episodes: episodes
+        .map((ep: any, i: number) => ({ ep, i }))
+        .sort((a, b) => (epOrder(a.ep) - epOrder(b.ep)) || (a.i - b.i))
+        .map((x) => x.ep),
+    }));
+}
+
+/**
+ * Resolve (season, episode) do TMDB para o episódio certo do Nixplay.
+ *
+ * O TMDB numera reiniciando por temporada (S2E1 = 1º ep da S2), mas alguns
+ * animes chegam com numeração contínua (S2E63 = 63º ep global, ex. HxH).
+ * Heurística, nesta ordem:
+ *  1. season=0 → especiais da temporada 0 do Nixplay (nunca vira S1).
+ *  2. Se a temporada pedida existe no Nixplay e o episódio cabe nela
+ *     (episode <= nº de eps daquela temporada) → numeração que reinicia:
+ *     pega o episode-ésimo daquela temporada. É o caso S2E1.
+ *  3. Senão, se episode cabe no total (sem especiais) → numeração contínua:
+ *     pega o episode-ésimo global. Cobre S1E62 com Nixplay dividido em
+ *     várias temporadas e o anime contínuo S2E63.
+ * Ambiguidade residual (sem dados do TMDB aqui, impossível distinguir):
+ * temporada do TMDB mais longa que a do Nixplay com splits diferentes
+ * (ex. TMDB S2E30, Nixplay S2 com 12 eps) cai no ramo contínuo. Preferimos
+ * preservar o comportamento antigo nesse caso a inventar um offset.
+ * Retorna null quando não há episódio correspondente (nunca chuta outro).
+ */
+export function resolveNixplayEpisode(
+  episodesData: any,
+  season: number,
+  episode: number
+): { episode: any; globalEp: number; totalEpisodes: number } | null {
+  if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 1) return null;
+  const seasons = normalizeNixplaySeasons(episodesData);
+  const totalEpisodes = seasons.reduce((sum, s) => sum + s.episodes.length, 0);
+  if (totalEpisodes === 0) return null;
+
+  if (season === 0) {
+    const specials = seasons.find((s) => s.season === 0);
+    if (!specials || episode > specials.episodes.length) return null;
+    return { episode: specials.episodes[episode - 1], globalEp: episode, totalEpisodes };
+  }
+
+  const regular = seasons.filter((s) => s.season >= 1);
+  const totalRegular = regular.reduce((sum, s) => sum + s.episodes.length, 0);
+  const target = regular.find((s) => s.season === season);
+
+  if (target && episode <= target.episodes.length) {
+    const offset = regular
+      .filter((s) => s.season < season)
+      .reduce((sum, s) => sum + s.episodes.length, 0);
+    return { episode: target.episodes[episode - 1], globalEp: offset + episode, totalEpisodes };
+  }
+
+  if (episode <= totalRegular) {
+    const flat = regular.flatMap((s) => s.episodes);
+    return { episode: flat[episode - 1], globalEp: episode, totalEpisodes };
+  }
+
+  return null;
+}
+
 // Verifica se um filme/série existe no Nixplay e retorna o series_id correto
 // (necessário porque para algumas séries, series_id != tmdb_id, ex: HxH)
 router.get("/api/nixplay-check", async (req, res) => {
@@ -111,28 +206,23 @@ router.get("/api/nixplay-resolve", async (req, res) => {
 // Ex: HxH TMDB S1 tem 62 eps, mas Nixplay tem 6 temporadas (26+12+20+17+61+12=148).
 // Este endpoint faz o "flatten" dos episódios do Nixplay e encontra o ID correto.
 // Cache em memória pra não re-fetchar get_series_info toda vez.
-const nixplayEpisodeCache = new Map<string, { episodes: any[]; fetchedAt: number }>();
+const nixplayEpisodeCache = new Map<string, { episodesData: any; fetchedAt: number }>();
 const NIXPLAY_CACHE_TTL = 6 * 60 * 60 * 1000; // 6h
 
 router.get("/api/nixplay-episode-id", async (req, res) => {
   const seriesId = req.query.seriesId as string;
-  const season = parseInt(req.query.season as string, 10) || 1;
-  const episode = parseInt(req.query.episode as string, 10) || 1;
+  // season=0 (especiais) é válido — `parseInt(...) || 1` o convertia em S1
+  // e tocava o episódio errado. Ausente = S1E1 (legado); inválido = 400.
+  const season = req.query.season === undefined ? 1 : Number(req.query.season);
+  const episode = req.query.episode === undefined ? 1 : Number(req.query.episode);
   if (!seriesId) return res.status(400).json({ error: "Missing seriesId" });
+  if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 1) {
+    return res.status(400).json({ error: "season/episode inválidos" });
+  }
 
   try {
-    // Calcula o episódio GLOBAL (número contínuo)
-    // Para HxH TMDB S1: E1-E62 (global 1-62)
-    // Para HxH TMDB S2: E63-E74 (global 63-74) — se TMDB tiver S2
-    // Na prática, a maioria dos animes tem S1 com numeração contínua
-    // Então globalEpisode = (season-1) * eps_per_season + episode
-    // Mas como não sabemos eps_per_season do TMDB aqui, usamos uma abordagem mais simples:
-    // Para S1: globalEp = episode (1-62)
-    // Para S2+: globalEp = episode + (episode offset da temporada anterior)
-    // Como não temos essa info aqui, vamos assumir que S1 cobre tudo e usar o episode direto
-    // se season == 1. Para season > 1, tentamos achar pela season do Nixplay.
-
-    // Busca (ou usa cache) do get_series_info
+    // Busca (ou usa cache) do get_series_info. O mapeamento TMDB→Nixplay
+    // (reinicia por temporada vs. contínuo de anime) é resolveNixplayEpisode.
     let cached = nixplayEpisodeCache.get(seriesId);
     if (!cached || (Date.now() - cached.fetchedAt > NIXPLAY_CACHE_TTL)) {
       const infoUrl = `https://nixplay.lat/player_api.php?username=testelogado-vods&password=GwXanZ3Dj&action=get_series_info&series_id=${seriesId}`;
@@ -144,51 +234,23 @@ router.get("/api/nixplay-episode-id", async (req, res) => {
         return res.status(502).json({ error: `Nixplay API retornou ${response.status}` });
       }
       const data = await response.json();
-      const episodesData = data.episodes || {};
-      // Flatten: cria lista única de todos os episódios em ordem
-      const flatEps: any[] = [];
-      if (Array.isArray(episodesData)) {
-        flatEps.push(...episodesData);
-      } else if (typeof episodesData === 'object') {
-        // episodes é um dict com seasons como keys
-        for (const seasonKey of Object.keys(episodesData).sort((a,b) => Number(a) - Number(b))) {
-          const seasonEps = episodesData[seasonKey];
-          if (Array.isArray(seasonEps)) {
-            flatEps.push(...seasonEps);
-          }
-        }
-      }
-      cached = { episodes: flatEps, fetchedAt: Date.now() };
+      // Guarda o episodes cru (dict por temporada): achatar aqui perdia a
+      // fronteira de temporada e fazia S2E1 cair no 1º ep da S1.
+      cached = { episodesData: data.episodes || {}, fetchedAt: Date.now() };
       nixplayEpisodeCache.set(seriesId, cached);
     }
 
-    // Calcula o episódio global
-    // Para S1 E1: global 1. Para S1 E62: global 62.
-    // Para S2 E1 (se existir): global = (eps em S1) + 1
-    // Mas o TMDB pode ter S1 com 62 eps e o app mostra S2 a partir do ep 63
-    // Então globalEpisode = (season - 1) * ??? + episode
-    // Como não sabemos quantos eps o TMDB tem por season, vamos usar uma heurística:
-    // Se season == 1: globalEp = episode
-    // Se season > 1: tentamos usar o episode number direto (assume que TMDB usa numeração contínua)
-    // Ex: TMDB S2 E63 = global 63 = 63º episódio na lista flatten do Nixplay
-    let globalEp;
-    if (season === 1) {
-      globalEp = episode;
-    } else {
-      // Para season > 1, assume que o episódio number do TMDB já é o global
-      // (ex: TMDB S2 E63 = episódio 63 global)
-      globalEp = episode;
-    }
-
-    // Pega o episódio na posição globalEp - 1 (0-indexed)
-    if (globalEp < 1 || globalEp > cached.episodes.length) {
+    const resolved = resolveNixplayEpisode(cached.episodesData, season, episode);
+    if (!resolved) {
+      const totalEpisodes = normalizeNixplaySeasons(cached.episodesData)
+        .reduce((sum, s) => sum + s.episodes.length, 0);
       return res.status(404).json({
-        error: `Episódio ${globalEp} não encontrado (série tem ${cached.episodes.length} eps)`,
-        totalEpisodes: cached.episodes.length,
+        error: `Episódio S${season}E${episode} não encontrado (série tem ${totalEpisodes} eps)`,
+        totalEpisodes,
       });
     }
 
-    const ep = cached.episodes[globalEp - 1];
+    const ep = resolved.episode;
     const epId = ep.id || ep.episode_id;
     if (!epId) {
       return res.status(404).json({ error: "ID do episódio não encontrado" });
@@ -226,7 +288,7 @@ router.get("/api/nixplay-episode-id", async (req, res) => {
       episodeId: epId,
       nixplayUrl: nixUrl,
       videoUrl: finalUrl,
-      totalEpisodes: cached.episodes.length,
+      totalEpisodes: resolved.totalEpisodes,
     });
   } catch (err: any) {
     console.error("[nixplay-episode-id] Erro:", err?.message);
@@ -267,30 +329,21 @@ router.get("/api/native-player", async (req, res) => {
           clearTimeout(timeout);
           if (response.ok) {
             const data = await response.json();
-            const episodesData = data.episodes || {};
-            const flatEps: any[] = [];
-            if (Array.isArray(episodesData)) {
-              flatEps.push(...episodesData);
-            } else if (typeof episodesData === 'object') {
-              for (const sk of Object.keys(episodesData).sort((a,b) => Number(a) - Number(b))) {
-                if (Array.isArray(episodesData[sk])) flatEps.push(...episodesData[sk]);
-              }
-            }
-            cached = { episodes: flatEps, fetchedAt: Date.now() };
+            cached = { episodesData: data.episodes || {}, fetchedAt: Date.now() };
             nixplayEpisodeCache.set(seriesId, cached);
           }
         }
 
         if (cached) {
-          // Calcula episódio global (assume numeração contínua do TMDB)
-          const globalEp = tmdbSeason === 1 ? tmdbEpisode : tmdbEpisode;
-          if (globalEp >= 1 && globalEp <= cached.episodes.length) {
-            const correctEp = cached.episodes[globalEp - 1];
-            const correctId = correctEp.id || correctEp.episode_id;
+          // Mesmo mapeamento do /api/nixplay-episode-id: S2E1 é o 1º ep da
+          // S2 (não o 1º global); anime contínuo S2E63 segue global.
+          const resolved = resolveNixplayEpisode(cached.episodesData, tmdbSeason, tmdbEpisode);
+          if (resolved) {
+            const correctId = resolved.episode.id || resolved.episode.episode_id;
             if (correctId) {
               // Substitui a URL com o ID correto
               videoUrl = `https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/${correctId}.mp4`;
-              console.log(`[nixplay] Episódio remapeado: TMDB S${tmdbSeason}E${tmdbEpisode} → Nixplay ID ${correctId} (ep global ${globalEp})`);
+              console.log(`[nixplay] Episódio remapeado: TMDB S${tmdbSeason}E${tmdbEpisode} → Nixplay ID ${correctId} (ep global ${resolved.globalEp})`);
             }
           }
         }

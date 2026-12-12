@@ -122,8 +122,14 @@ test.skip('guard: externalCatalog promove fonte com AAC para Servidor 1 quando S
   assert.ok(catSrc.includes('Servidor ${idx + 1}'), 'renumera servidores sequencialmente');
 });
 
-test('guard: LivePlayerModal filtra visualmente servidores dead do menu e corrige catch', () => {
+test('guard: LivePlayerModal mantém servidor dead selecionável e probe falho vira unknown', () => {
   const modalSrc = read('src/components/LivePlayerModal.tsx');
-  assert.ok(modalSrc.includes("embedStatus[idx] !== 'dead' || selectedServerIndex === idx"), 'deleta servidores mortos do menu');
-  assert.ok(modalSrc.includes("[idx]: 'dead'"), 'catch do probe define status como dead');
+  // Contrato batch2: dead NÃO some do menu (probe pode errar) — fica riscado
+  // e selecionável manualmente, com aviso; auto-troca só em dead confirmado.
+  assert.ok(modalSrc.includes("const isDead = status === 'dead'"), 'menu marca servidor dead sem removê-lo');
+  assert.ok(modalSrc.includes('tentando mesmo assim'), 'seleção manual de dead avisa e tenta');
+  assert.ok(modalSrc.includes("if (status !== 'dead') return;"), 'auto-troca só em dead confirmado');
+  // Catch do probe (rede/HTTP inválido) é inconclusivo: unknown, nunca dead.
+  assert.ok(modalSrc.includes("[idx]: 'unknown'"), 'catch do probe define status como unknown');
+  assert.ok(!modalSrc.includes("[idx]: 'dead'"), 'catch do probe nunca marca dead');
 });

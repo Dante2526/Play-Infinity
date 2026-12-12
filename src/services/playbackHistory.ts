@@ -121,7 +121,68 @@ export interface PlaybackHistoryItem {
   isCam?: boolean;
   isAnime?: boolean;
   serverKey?: string;
+  /** Episódio finalizado (≥96%): marcador de concluído, sem resume nos créditos. */
+  completed?: boolean;
   updatedAt: number;
+}
+
+/** Identidade do conteúdo em reprodução, para não salvar progresso de um
+ *  episódio/título no registro de outro após troca rápida. */
+export function playbackIdentityKey(
+  mediaId: string | number | null | undefined,
+  season?: number | null,
+  episode?: number | null,
+): string {
+  return `${mediaId ?? ''}:${season ?? ''}:${episode ?? ''}`;
+}
+
+export function shouldSaveProgressForIdentity(
+  statusIdentity: string | null | undefined,
+  currentIdentity: string,
+): boolean {
+  return !!statusIdentity && statusIdentity === currentIdentity;
+}
+
+/** Sync agendado só pode escrever na conta que o agendou. */
+export function shouldSyncForUid(
+  capturedUid: string | null | undefined,
+  currentUid: string | null | undefined,
+): boolean {
+  return !!capturedUid && capturedUid === currentUid;
+}
+
+/** Merge de tombstones: por chave vale o MAIOR timestamp (remoção mais
+ *  recente vence), nunca o spread que deixava a nuvem sobrescrever uma
+ *  remoção local mais nova com um valor antigo. */
+export function mergeDeletedStores(
+  local: Record<string, number>,
+  remote: Record<string, number>,
+): Record<string, number> {
+  const merged: Record<string, number> = { ...local };
+  for (const [key, ts] of Object.entries(remote || {})) {
+    const value = Number(ts) || 0;
+    if (value > (merged[key] || 0)) merged[key] = value;
+  }
+  return merged;
+}
+
+/** Poda o store para os `maxItems` mais recentes, devolvendo os podados
+ *  para o chamador registrar tombstone (senão o merge com a nuvem
+ *  ressuscita item podado). */
+export function pruneHistoryStore(
+  store: Record<string, PlaybackHistoryItem>,
+  maxItems: number,
+): { store: Record<string, PlaybackHistoryItem>; pruned: PlaybackHistoryItem[] } {
+  const entries = Object.entries(store);
+  if (entries.length <= maxItems) return { store, pruned: [] };
+  entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  const kept: Record<string, PlaybackHistoryItem> = {};
+  const pruned: PlaybackHistoryItem[] = [];
+  entries.forEach(([key, item], index) => {
+    if (index < maxItems) kept[key] = item;
+    else pruned.push(item);
+  });
+  return { store: kept, pruned };
 }
 
 const STORAGE_KEY = "playinfinity_playback_history";
@@ -255,6 +316,9 @@ function getStore(): Record<string, PlaybackHistoryItem> {
 
 // Timer para evitar spam de writes no Firestore (Debounce de 10s)
 let syncTimeout: any = null;
+// Conta que agendou o sync pendente: trocar de conta dentro do debounce
+// NÃO pode gravar o histórico da conta A no documento da conta B.
+let pendingSyncUid: string | null = null;
 
 /** Remove campos undefined/null recursivamente — Firestore rejeita undefined */
 function sanitizeForFirestore(obj: Record<string, any>): Record<string, any> {
@@ -272,11 +336,17 @@ function sanitizeForFirestore(obj: Record<string, any>): Record<string, any> {
 
 function syncStoreToCloud(store: Record<string, PlaybackHistoryItem>) {
   if (syncTimeout) clearTimeout(syncTimeout);
-  
+  const capturedUid = auth.currentUser?.uid || null;
+  pendingSyncUid = capturedUid;
+
   syncTimeout = setTimeout(async () => {
+    syncTimeout = null;
+    pendingSyncUid = null;
     const user = auth.currentUser;
-    if (!user) return; // Só sincroniza se estiver logado
-    
+    // Conta trocou (ou deslogou) dentro do debounce: aborta em vez de
+    // escrever o histórico capturado na conta errada.
+    if (!user || !shouldSyncForUid(capturedUid, user.uid)) return;
+
     try {
       const userRef = doc(db, "usuarios", user.uid);
       const deletedStore = getDeletedStore();
@@ -285,11 +355,11 @@ function syncStoreToCloud(store: Record<string, PlaybackHistoryItem>) {
         historicoRemovido: deletedStore
       });
     } catch (e: any) {
-      if (e.code === 'not-found') {
+      if (e.code === 'not-found' && shouldSyncForUid(capturedUid, auth.currentUser?.uid)) {
         try {
           const userRef = doc(db, "usuarios", user.uid);
           const deletedStore = getDeletedStore();
-          await setDoc(userRef, { 
+          await setDoc(userRef, {
             historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
             historicoRemovido: deletedStore
           }, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
@@ -309,8 +379,10 @@ async function syncStoreToCloudImmediate(store: Record<string, PlaybackHistoryIt
     clearTimeout(syncTimeout);
     syncTimeout = null;
   }
+  pendingSyncUid = null;
   const user = auth.currentUser;
   if (!user) return;
+  const capturedUid = user.uid;
 
   const deletedStore = deletedMap || getDeletedStore();
   const payload = {
@@ -321,15 +393,16 @@ async function syncStoreToCloudImmediate(store: Record<string, PlaybackHistoryIt
     const userRef = doc(db, "usuarios", user.uid);
     await updateDoc(userRef, payload);
   } catch (e: any) {
-    if (e.code === 'not-found') {
+    if (e.code === 'not-found' && shouldSyncForUid(capturedUid, auth.currentUser?.uid)) {
       try {
         const userRef = doc(db, "usuarios", user.uid);
         await setDoc(userRef, payload, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
       } catch {}
-    } else {
+    } else if (e.code !== 'not-found') {
       console.warn("[Firestore Sync Immediate] Falha:", e);
     }
   }
+  if (!shouldSyncForUid(capturedUid, auth.currentUser?.uid)) return;
   // Também limpa a coleção legada "users" se existir, evitando ressurreição em fetchHistoryFromCloud
   updateDoc(doc(db, "users", user.uid), payload).catch(() => {});
 }
@@ -339,9 +412,13 @@ function flushPendingHistorySync(): void {
   if (!syncTimeout) return;
   clearTimeout(syncTimeout);
   syncTimeout = null;
+  const capturedUid = pendingSyncUid;
+  pendingSyncUid = null;
 
   const user = auth.currentUser;
-  if (!user) return;
+  // Flush só vale para a conta que agendou; conta nova não recebe o
+  // histórico local acumulado na conta anterior.
+  if (!user || !shouldSyncForUid(capturedUid, user.uid)) return;
 
   const store = getStore();
   const deletedStore = getDeletedStore();
@@ -351,8 +428,8 @@ function flushPendingHistorySync(): void {
     historicoRemovido: deletedStore
   })
     .catch((e: any) => {
-      if (e.code === 'not-found') {
-        return setDoc(doc(db, "usuarios", user.uid), { 
+      if (e.code === 'not-found' && shouldSyncForUid(capturedUid, auth.currentUser?.uid)) {
+        return setDoc(doc(db, "usuarios", user.uid), {
           historicoReproducao: sanitizeForFirestore(store as unknown as Record<string, any>),
           historicoRemovido: deletedStore 
         }, { mergeFields: ["historicoReproducao", "historicoRemovido"] })
@@ -376,20 +453,26 @@ if (typeof window !== "undefined") {
 export async function fetchHistoryFromCloud(): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
-  
+  const capturedUid = user.uid;
+  // Fetch lento + troca de conta: o histórico da conta anterior não pode
+  // entrar no localStorage (nem ser re-sincronizado na conta nova).
+  const stillSameUser = () => shouldSyncForUid(capturedUid, auth.currentUser?.uid);
+
   try {
     let snap = await getDoc(doc(db, "usuarios", user.uid));
+    if (!stillSameUser()) return;
     if (!snap.exists()) {
       snap = await getDoc(doc(db, "users", user.uid));
+      if (!stillSameUser()) return;
     }
     if (snap.exists()) {
       const data = snap.data();
       const remoteHistory = data.historicoReproducao || data.playbackHistory;
       const remoteDeleted: Record<string, number> = data.historicoRemovido || {};
       
-      // Unifica tombstone de remoção local com nuvem
+      // Unifica tombstone de remoção local com nuvem (maior timestamp vence)
       const localDeleted = getDeletedStore();
-      const mergedDeleted: Record<string, number> = { ...localDeleted, ...remoteDeleted };
+      const mergedDeleted: Record<string, number> = mergeDeletedStores(localDeleted, remoteDeleted);
       saveDeletedStore(mergedDeleted);
 
       if (remoteHistory) {
@@ -455,17 +538,32 @@ export async function fetchHistoryFromCloud(): Promise<void> {
           merged[key] = item;
         }
 
-        if (purgedGhostFromCloud || filteredRemoteByTombstone) {
+        if (!stillSameUser()) return;
+
+        // Merge também respeita o teto: podado ganha tombstone, senão o
+        // próximo merge com a nuvem ressuscita o item além do limite.
+        const { store: finalMerged, pruned } = pruneHistoryStore(merged, MAX_HISTORY_ITEMS);
+        for (const item of pruned) {
+          const itemType = normalizeHistoryMediaType(item.type || item.mediaType);
+          const key = makeDeletedKey(item.id, itemType);
+          mergedDeleted[key] = Math.max(mergedDeleted[key] || 0, Date.now());
+          if (item.tmdbId !== undefined && item.tmdbId !== null) {
+            const tmdbKey = makeDeletedKey(item.tmdbId, itemType);
+            mergedDeleted[tmdbKey] = Math.max(mergedDeleted[tmdbKey] || 0, Date.now());
+          }
+        }
+
+        if (purgedGhostFromCloud || filteredRemoteByTombstone || pruned.length > 0) {
           saveDeletedStore(mergedDeleted);
-          syncStoreToCloudImmediate(merged, mergedDeleted);
+          syncStoreToCloudImmediate(finalMerged, mergedDeleted);
         }
 
         try {
-          const serialized = JSON.stringify(merged);
+          const serialized = JSON.stringify(finalMerged);
           localStorage.setItem(STORAGE_KEY, serialized);
           cachedHistoryRaw = serialized;
-          cachedHistoryStore = merged;
-          window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: merged }));
+          cachedHistoryStore = finalMerged;
+          window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: finalMerged }));
         } catch (e) {
           console.error("Erro ao aplicar historico mesclado:", e);
         }
@@ -544,6 +642,10 @@ function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number;
           removed = true;
         }
         if (removed) {
+          // Tombstone: sem ele, o merge com a nuvem ressuscita a série
+          // finalizada no próximo fetch.
+          markAsDeletedLocally(item.id, 'series');
+          if (item.tmdbId) markAsDeletedLocally(item.tmdbId, 'series');
           saveStore(store);
         }
       }
@@ -589,26 +691,33 @@ export function savePlaybackProgress(item: {
   const progressPercent = Math.min(100, Math.max(0, Math.round((item.currentTime / item.duration) * 100)));
 
   // Conteúdo finalizado (>96%):
-  // - Filmes: sai do "Continue Assistindo" e do Firebase automaticamente.
-  // - Séries: só sai se o episódio atual for o ÚLTIMO episódio da ÚLTIMA temporada.
-  //   Final de temporada (com outras temporadas pela frente) ou episódio comum NÃO remove,
-  //   senão sumiria um item que o usuário ainda pode continuar.
-  if (progressPercent >= 96) {
-    if (effectiveType !== 'series') {
-      let removed = false;
-      if (store[key]) {
-        delete store[key];
-        removed = true;
-      }
-      if (legacyMatchesType) {
-        delete store[legacyKey];
-        removed = true;
-      }
-      if (removed) {
-        saveStore(store);
-      }
+  // - Filmes: sai do "Continue Assistindo" com tombstone (sem ele o merge
+  //   com a nuvem ressuscita o filme concluído).
+  // - Séries: grava marcador de concluído (completed) em vez de descartar —
+  //   descartar mantinha o progresso antigo (~90%) e o resume voltava nos
+  //   créditos. Só sai da fileira se for o ÚLTIMO episódio da ÚLTIMA
+  //   temporada (maybeRemoveFinishedSeries, após salvar o marcador).
+  const isCompleted = progressPercent >= 96;
+  if (isCompleted && effectiveType !== 'series') {
+    let removed = false;
+    if (store[key]) {
+      delete store[key];
+      removed = true;
+    }
+    if (legacyMatchesType) {
+      delete store[legacyKey];
+      removed = true;
+    }
+    markAsDeletedLocally(canonicalId, effectiveType);
+    if (String(item.id) !== String(canonicalId)) {
+      markAsDeletedLocally(item.id, effectiveType);
+    }
+    if (removed) {
+      saveStore(store);
     } else {
-      maybeRemoveFinishedSeries({ ...item, id: canonicalId }, key);
+      // Nada local para remover, mas o tombstone precisa subir para a
+      // cópia da nuvem não ressuscitar no próximo merge.
+      syncStoreToCloud(store);
     }
     return;
   }
@@ -667,22 +776,23 @@ export function savePlaybackProgress(item: {
     isCam: item.isCam ?? existing?.isCam,
     isAnime: item.isAnime ?? existing?.isAnime,
     serverKey: item.serverKey || existing?.serverKey,
+    completed: isCompleted,
     updatedAt: Date.now(),
   };
 
-  // Mantém apenas os MAX_HISTORY_ITEMS mais recentes
-  const entries = Object.entries(store);
-  if (entries.length > MAX_HISTORY_ITEMS) {
-    entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-    const pruned: Record<string, PlaybackHistoryItem> = {};
-    for (let i = 0; i < MAX_HISTORY_ITEMS; i++) {
-      pruned[entries[i][0]] = entries[i][1];
-    }
-    saveStore(pruned);
-    return;
+  // Mantém apenas os MAX_HISTORY_ITEMS mais recentes; podado ganha
+  // tombstone para o merge com a nuvem não ressuscitar o item.
+  const { store: prunedStore, pruned } = pruneHistoryStore(store, MAX_HISTORY_ITEMS);
+  for (const prunedItem of pruned) {
+    const prunedType = normalizeHistoryMediaType(prunedItem.type || prunedItem.mediaType);
+    markAsDeletedLocally(prunedItem.id, prunedType);
+    if (prunedItem.tmdbId) markAsDeletedLocally(prunedItem.tmdbId, prunedType);
   }
+  saveStore(prunedStore);
 
-  saveStore(store);
+  if (isCompleted && effectiveType === 'series') {
+    maybeRemoveFinishedSeries({ ...item, id: canonicalId }, key);
+  }
 }
 
 /**
@@ -870,6 +980,7 @@ export function findSavedEpisodeResume(
   const duration = Number(match.duration) || 0;
   const progress = Number(match.progressPercent) || (duration > 0 ? (savedTime / duration) * 100 : 0);
   if (savedTime <= 5) return null;
+  if (match.completed) return null;
   if (duration > 0 && progress >= 95) return null;
 
   return {

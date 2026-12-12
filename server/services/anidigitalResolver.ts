@@ -28,6 +28,12 @@
  */
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import {
+  classifyHttpFailureStatus,
+  negativeCacheTtlMs,
+  wrapResponseBodyWithTimeout,
+  type HttpFailureKind,
+} from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 
@@ -85,12 +91,176 @@ export function slugifyAnidigitalTitle(title: string): string {
     .slice(0, 90);
 }
 
+/** Compatibilidade de títulos normalizados; metadado ausente nunca diverge. */
+export function anidigitalTitlesCompatible(requested: string, candidate: string): boolean {
+  const a = normalizeAnidigitalTitle(stripEpisodeSuffix(requested || ""));
+  const b = normalizeAnidigitalTitle(stripEpisodeSuffix(candidate || ""));
+  if (!a || !b) return true;
+  if (a === b) return true;
+  if (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)) return true;
+  const aTokens = new Set(a.split(" ").filter(Boolean));
+  const bTokens = new Set(b.split(" ").filter(Boolean));
+  const shared = [...aTokens].filter((t) => bTokens.has(t)).length;
+  const union = new Set([...aTokens, ...bTokens]).size;
+  return union > 0 && shared / union >= 0.5;
+}
+
+/** Título da página (og:title → title → heading principal), ou "" se ausente. */
+export function extractAnidigitalPageTitle(html?: string): string {
+  if (!html) return "";
+  const raw =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+    html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] ||
+    html.match(/<(?:h1)[^>]*>([\s\S]*?)<\/(?:h1)>/i)?.[1]?.replace(/<[^>]+>/g, " ") ||
+    "";
+  return raw
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/\banimesdigital\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface AnidigitalDestinationInput {
+  title: string;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  year?: string | number;
+  /** URL final (pós-redirect) da página candidata. */
+  pageUrl?: string;
+  html?: string;
+  /** Slug esperado da série/filme (sem sufixo -dublado), se houver. */
+  expectedSlug?: string;
+  /** Título do item de episódio encontrado (ex.: "One Piece Episódio 12"). */
+  itemTitle?: string;
+}
+
+export interface AnidigitalDestinationCheck {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Valida o destino antes de aceitar/cachear: só rejeita divergência CLARA
+ * de episódio (título do item), ano (título da página, tolerância de 1
+ * ano) ou título (quando título da página/item E slug final divergem —
+ * slug obfuscado /anime/b/<hash> não corrobora nem condena). Metadado
+ * ausente nunca rejeita.
+ */
+export function validateAnidigitalDestination(
+  input: AnidigitalDestinationInput
+): AnidigitalDestinationCheck {
+  if (input.type === "tv" && input.itemTitle) {
+    const ep = input.itemTitle.match(/epis[oó]dio\s*(\d+)/i);
+    const wanted = Math.max(1, Number(input.episode) || 1);
+    if (ep && Number(ep[1]) !== wanted) {
+      return { ok: false, reason: "episodio-divergente-item" };
+    }
+  }
+
+  const pageTitle = extractAnidigitalPageTitle(input.html);
+  const wantedYear = Number(String(input.year || "").replace(/[^0-9]/g, "").slice(0, 4)) || 0;
+  if (wantedYear && pageTitle) {
+    const titleYear = Number(pageTitle.match(/\(((?:19|20)\d{2})\)/)?.[1] || 0);
+    if (titleYear && Math.abs(titleYear - wantedYear) > 1) {
+      return { ok: false, reason: "ano-divergente" };
+    }
+  }
+
+  let slugCorroborates = false;
+  if (input.pageUrl && input.expectedSlug) {
+    try {
+      const segments = new URL(input.pageUrl).pathname.toLowerCase().split("/").filter(Boolean);
+      const last = segments[segments.length - 1] || "";
+      const isObfuscated = segments.includes("b") && segments.includes("anime");
+      const slugBase = last.replace(/-dublado$/, "").replace(/-legendado$/, "");
+      slugCorroborates =
+        !isObfuscated &&
+        (slugBase === input.expectedSlug ||
+          anidigitalTitlesCompatible(input.title, slugBase.replace(/-/g, " ")));
+      // Slug final legível e claramente de outra obra + título da página
+      // também divergente = conteúdo errado. Um sinal só não rejeita.
+      if (
+        !isObfuscated &&
+        slugBase &&
+        !slugCorroborates &&
+        pageTitle &&
+        !anidigitalTitlesCompatible(input.title, pageTitle)
+      ) {
+        return { ok: false, reason: "titulo-divergente" };
+      }
+    } catch {
+      /* URL inválida: sem metadado, não rejeita */
+    }
+  }
+
+  if (
+    input.itemTitle &&
+    !slugCorroborates &&
+    !anidigitalTitlesCompatible(input.title, input.itemTitle)
+  ) {
+    return { ok: false, reason: "titulo-divergente-item" };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * URL de stream do catálogo SQLite só é servida se for HTTPS, de CDN
+ * homologada, manifesto .m3u8 e fora da blacklist. (Não há timestamp por
+ * item no DB — só scraped_at/built_at globais em `meta`; ver abaixo.)
+ */
+export function isValidAnidigitalCatalogStreamUrl(url?: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      isAnidigitalCdnUrl(url) &&
+      !isServerBlacklisted(url) &&
+      /\.m3u8$/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Idade do catálogo a partir de meta.scraped_at/built_at
+ * ("YYYY-MM-DD HH:mm:ss" ou ISO). null = sem timestamp confiável.
+ */
+export function anidigitalCatalogAgeMs(
+  scrapedAt: string | null | undefined,
+  now: number = Date.now()
+): number | null {
+  if (!scrapedAt || typeof scrapedAt !== "string") return null;
+  const normalized = scrapedAt.trim().replace(" ", "T");
+  const ts = Date.parse(normalized);
+  if (!Number.isFinite(ts)) return null;
+  const age = now - ts;
+  return age >= 0 ? age : null;
+}
+
+/** Catálogo velho demais p/ servir hit sem revalidar no site (pura). */
+export function isAnidigitalCatalogStale(
+  scrapedAt: string | null | undefined,
+  now: number = Date.now(),
+  maxAgeMs: number = ANIDIGITAL_CATALOG_MAX_AGE_MS
+): boolean {
+  const age = anidigitalCatalogAgeMs(scrapedAt, now);
+  return age !== null && age > maxAgeMs;
+}
+
 export interface AnidigitalSearchResult {
   url: string;
   title: string;
   episode?: number;
   audio: "dub" | "leg";
 }
+
+export type AnidigitalFailureKind = HttpFailureKind;
 
 export interface AnidigitalResolution {
   m3u8?: string;
@@ -99,35 +269,90 @@ export interface AnidigitalResolution {
   dub: boolean;
   leg: boolean;
   resolvedAt: number;
+  /** Só em falha: transitória (≤60s de cache) vs definitiva. */
+  failureKind?: AnidigitalFailureKind;
 }
 
 // ── Cache (mesma filosofia do byse: dedupe de resolucoes em voo) ──
 const RESOLVE_TTL_OK = 6 * 60 * 60 * 1000; // 6h para resolucoes positivas
-const RESOLVE_TTL_FAIL = 20 * 60 * 1000; // 20min para negativas (site instavel)
+const RESOLVE_TTL_FAIL = 20 * 60 * 1000; // 20min só p/ negativa definitiva
+const RESOLVE_TTL_FAIL_TRANSIENT = 60 * 1000; // transitória: no máx. 60s
 const TOKEN_TTL = 45 * 60 * 1000;
+/** Catálogo SQLite mais velho que isso é revalidado via live search antes de servir. */
+export const ANIDIGITAL_CATALOG_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+
+/** TTL do cache negativo conforme o tipo de falha (pura, testável). */
+export function anidigitalNegativeCacheTtlMs(kind: AnidigitalFailureKind | undefined): number {
+  return negativeCacheTtlMs(kind, RESOLVE_TTL_FAIL, RESOLVE_TTL_FAIL_TRANSIENT);
+}
+
+export { classifyHttpFailureStatus as classifyAnidigitalFailureStatus };
 
 const resolutionCache = new Map<string, AnidigitalResolution>();
 const inFlight = new Map<string, Promise<AnidigitalResolution>>();
 
 let tokenCache: { token: string; at: number } | null = null;
+let tokenInFlight: Promise<string> | null = null;
 
+/** Limpa caches em memória (resoluções + token de busca). */
+export function clearAnidigitalCache(): void {
+  resolutionCache.clear();
+  inFlight.clear();
+  tokenCache = null;
+}
+
+/** Invalida o token de busca cacheado (ex.: 401/403 = token morto). */
+export function invalidateAnidigitalSearchToken(): void {
+  tokenCache = null;
+}
+
+/**
+ * Fetch com deadline TOTAL (headers + leitura do corpo): o timer só é
+ * limpo quando o corpo termina/é cancelado. O signal externo é COMBINADO
+ * com o do timeout (antes, signal externo anulava o timeout).
+ */
 function fetchWithTimeout(url: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<Response> {
-  const { timeoutMs = 12000, ...rest } = init;
+  const { timeoutMs = 12000, signal: outerSignal, ...rest } = init;
   const controller = new AbortController();
+  const startedAt = Date.now();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const signal = rest.signal || controller.signal;
-  if (rest.signal) {
-    rest.signal.addEventListener("abort", () => controller.abort(), { once: true });
-  }
-  return fetch(url, {
-    ...rest,
-    signal,
-    headers: {
-      "User-Agent": USER_AGENT,
-      "Accept-Language": "pt-BR,pt;q=0.9",
-      ...(rest.headers as Record<string, string> | undefined),
-    },
-  }).finally(() => clearTimeout(timer));
+  const onOuterAbort = () => controller.abort();
+  if (outerSignal?.aborted) controller.abort();
+  else outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+  const release = () => {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  };
+  return (async (): Promise<Response> => {
+    try {
+      const res = await fetch(url, {
+        ...rest,
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          "Accept-Language": "pt-BR,pt;q=0.9",
+          ...(rest.headers as Record<string, string> | undefined),
+        },
+      });
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
+        try { await res.body?.cancel?.(); } catch {}
+        controller.abort();
+        release();
+        const err = new Error("Anidigital: tempo limite excedido.");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return wrapResponseBodyWithTimeout(res, {
+        totalTimeoutMs: remaining,
+        onTimeout: () => controller.abort(),
+        onSettled: release,
+      });
+    } catch (err) {
+      release();
+      throw err;
+    }
+  })();
 }
 
 /** Raspagem do token de busca (data-secury) de uma pagina de listagem. */
@@ -135,13 +360,28 @@ export async function getAnidigitalSearchToken(force = false): Promise<string> {
   if (!force && tokenCache && Date.now() - tokenCache.at < TOKEN_TTL) {
     return tokenCache.token;
   }
-  const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/animes-legendados-online001`, { timeoutMs: 10000 });
-  if (!res.ok) throw new Error(`Anidigital: listagem HTTP ${res.status}`);
-  const html = await res.text();
-  const m = html.match(/data-secury="([a-f0-9]{6,32})"/);
-  if (!m) throw new Error("Anidigital: token data-secury não encontrado");
-  tokenCache = { token: m[1], at: Date.now() };
-  return m[1];
+  if (tokenInFlight) {
+    if (!force) return tokenInFlight;
+    // force não retorna o token em voo: aguarda e raspa um novo (sem loop).
+    await tokenInFlight.catch(() => undefined);
+    if (tokenInFlight) return tokenInFlight;
+  }
+  const job = (async (): Promise<string> => {
+    const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/animes-legendados-online001`, { timeoutMs: 10000 });
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      throw new Error(`Anidigital: listagem HTTP ${res.status}`);
+    }
+    const html = await res.text();
+    const m = html.match(/data-secury="([a-f0-9]{6,32})"/);
+    if (!m) throw new Error("Anidigital: token data-secury não encontrado");
+    tokenCache = { token: m[1], at: Date.now() };
+    return m[1];
+  })().finally(() => {
+    if (tokenInFlight === job) tokenInFlight = null;
+  });
+  tokenInFlight = job;
+  return job;
 }
 
 /**
@@ -149,44 +389,56 @@ export async function getAnidigitalSearchToken(force = false): Promise<string> {
  * Cada resultado é um HTML de card; extraimos href + titulo.
  */
 export async function searchAnidigital(query: string, limit = 30): Promise<AnidigitalSearchResult[]> {
-  const token = await getAnidigitalSearchToken();
-  const body = new URLSearchParams({
-    token,
-    pagina: "1",
-    search: query,
-    limit: String(limit),
-    type: "lista",
-    filters: "",
-  });
-  const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/func/listanime`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "X-Requested-With": "XMLHttpRequest",
-      Referer: `${ANIDIGITAL_BASE}/animes-legendados-online001`,
-      Origin: ANIDIGITAL_BASE,
-    },
-    body: body.toString(),
-    timeoutMs: 12000,
-  });
-  if (!res.ok) throw new Error(`Anidigital: busca HTTP ${res.status}`);
-  const data = (await res.json()) as { results?: string[] };
-  const out: AnidigitalSearchResult[] = [];
-  for (const cardHtml of data.results || []) {
-    const href = cardHtml.match(/href="(https:\\?\/\\?\/animesdigital\.org\\?\/video\\?\/a\\?\/[0-9a-z]+\\?\/?)"/);
-    const title = cardHtml.match(/title_anime">([^<]+)</);
-    if (!href || !title) continue;
-    const url = href[1].replace(/\\/g, "");
-    const rawTitle = title[1].replace(/\\/g, "");
-    const epMatch = rawTitle.match(/epis[oó]dio\s*(\d+)/i);
-    out.push({
-      url,
-      title: rawTitle,
-      episode: epMatch ? Number(epMatch[1]) : undefined,
-      audio: /dublado/i.test(rawTitle) ? "dub" : "leg",
+  // Token morto (401/403): invalida, raspa token novo e tenta UMA vez.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getAnidigitalSearchToken(attempt > 0);
+    const body = new URLSearchParams({
+      token,
+      pagina: "1",
+      search: query,
+      limit: String(limit),
+      type: "lista",
+      filters: "",
     });
+    const res = await fetchWithTimeout(`${ANIDIGITAL_BASE}/func/listanime`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        Referer: `${ANIDIGITAL_BASE}/animes-legendados-online001`,
+        Origin: ANIDIGITAL_BASE,
+      },
+      body: body.toString(),
+      timeoutMs: 12000,
+    });
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        invalidateAnidigitalSearchToken();
+        continue;
+      }
+      throw new Error(`Anidigital: busca HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { results?: string[] };
+    const out: AnidigitalSearchResult[] = [];
+    for (const cardHtml of data.results || []) {
+      const href = cardHtml.match(/href="(https:\\?\/\\?\/animesdigital\.org\\?\/video\\?\/a\\?\/[0-9a-z]+\\?\/?)"/);
+      const title = cardHtml.match(/title_anime">([^<]+)</);
+      if (!href || !title) continue;
+      const url = href[1].replace(/\\/g, "");
+      const rawTitle = title[1].replace(/\\/g, "");
+      const epMatch = rawTitle.match(/epis[oó]dio\s*(\d+)/i);
+      out.push({
+        url,
+        title: rawTitle,
+        episode: epMatch ? Number(epMatch[1]) : undefined,
+        // Sem "dublado" explícito nunca rotula dub (desconhecido → leg).
+        audio: /dublado/i.test(rawTitle) ? "dub" : "leg",
+      });
+    }
+    return out;
   }
-  return out;
+  throw new Error("Anidigital: busca falhou após renovar o token");
 }
 
 /**
@@ -227,10 +479,25 @@ export function extractSeriesLinkFromEpisodeHtml(html: string): string | null {
   return m ? m[1] : null;
 }
 
-async function fetchEpisodeStreamUrl(episodeUrl: string): Promise<string | null> {
-  const res = await fetchWithTimeout(episodeUrl, { timeoutMs: 8000 });
-  if (!res.ok) return null;
-  const html = await res.text();
+async function fetchEpisodeStreamUrl(
+  episodeUrl: string
+): Promise<{ m3u8: string | null; failureKind: AnidigitalFailureKind }> {
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(episodeUrl, { timeoutMs: 8000 });
+  } catch {
+    return { m3u8: null, failureKind: "transient" };
+  }
+  if (!res.ok) {
+    try { await res.body?.cancel?.(); } catch {}
+    return { m3u8: null, failureKind: classifyHttpFailureStatus(res.status) };
+  }
+  let html: string;
+  try {
+    html = await res.text();
+  } catch {
+    return { m3u8: null, failureKind: "transient" };
+  }
   let m3u8 = extractM3u8FromEpisodeHtml(html);
   if (!m3u8) {
     const v1Iframe = extractAnivideoV1IframeUrl(html);
@@ -247,13 +514,19 @@ async function fetchEpisodeStreamUrl(episodeUrl: string): Promise<string | null>
         },
       }).catch(() => null);
       if (v1Res && v1Res.ok) {
-        const v1Html = await v1Res.text();
+        const v1Html = await v1Res.text().catch(() => "");
         m3u8 = extractM3u8FromEpisodeHtml(v1Html);
+      } else if (v1Res) {
+        try { await v1Res.body?.cancel?.(); } catch {}
       }
     }
   }
-  if (!m3u8 || !isAnidigitalCdnUrl(m3u8) || isServerBlacklisted(m3u8)) return null;
-  return m3u8;
+  // Página do episódio existe mas sem m3u8 válido: pode ser player
+  // trocado/token rotativo — transitório (retry em ≤60s).
+  if (!m3u8 || !isAnidigitalCdnUrl(m3u8) || isServerBlacklisted(m3u8)) {
+    return { m3u8: null, failureKind: "transient" };
+  }
+  return { m3u8, failureKind: "definitive" };
 }
 
 /**
@@ -265,20 +538,32 @@ async function fetchEpisodeStreamUrl(episodeUrl: string): Promise<string | null>
 async function resolveViaSeriesPage(
   seriesLink: string,
   targetEpisode: number,
-  page1Html?: string
-): Promise<{ m3u8: string; title: string } | null> {
+  page1Html?: string,
+  expectedTitle?: string
+): Promise<{ hit: { m3u8: string; title: string } | null; failureKind: AnidigitalFailureKind }> {
+  let sawTransient = false;
   const html =
     page1Html !== undefined
       ? page1Html
       : await (async () => {
-          const res = await fetchWithTimeout(seriesLink, {
-            headers: { Referer: ANIDIGITAL_BASE },
-            timeoutMs: 12000,
-            redirect: "follow",
-          });
-          return res.ok ? res.text() : "";
+          try {
+            const res = await fetchWithTimeout(seriesLink, {
+              headers: { Referer: ANIDIGITAL_BASE },
+              timeoutMs: 12000,
+              redirect: "follow",
+            });
+            if (!res.ok) {
+              sawTransient = classifyHttpFailureStatus(res.status) === "transient";
+              try { await res.body?.cancel?.(); } catch {}
+              return "";
+            }
+            return await res.text();
+          } catch {
+            sawTransient = true;
+            return "";
+          }
         })();
-  if (!html) return null;
+  if (!html) return { hit: null, failureKind: sawTransient ? "transient" : "definitive" };
 
   // Paginacao: <li><a href=".../page/25/">25</a></li> — ultimo numero = total
   const pageNumbers = [...html.matchAll(/\/page\/(\d+)\/"/g)].map((m) => Number(m[1]));
@@ -307,20 +592,36 @@ async function resolveViaSeriesPage(
   for (const page of pagesToTry) {
     const pageHtml =
       page === 1 ? html : await (async () => {
-        const r = await fetchWithTimeout(`${base}/page/${page}/`, { headers: { Referer: base }, timeoutMs: 12000 });
-        return r.ok ? r.text() : "";
+        try {
+          const r = await fetchWithTimeout(`${base}/page/${page}/`, { headers: { Referer: base }, timeoutMs: 12000 });
+          if (!r.ok) {
+            if (classifyHttpFailureStatus(r.status) === "transient") sawTransient = true;
+            try { await r.body?.cancel?.(); } catch {}
+            return "";
+          }
+          return await r.text();
+        } catch {
+          sawTransient = true;
+          return "";
+        }
       })();
     if (!pageHtml) continue;
     const hit = parseItems(pageHtml).find((m) => {
       const ep = m.title.match(/epis[oó]dio\s*(\d+)/i);
-      return ep && Number(ep[1]) === targetEpisode;
+      if (!ep || Number(ep[1]) !== targetEpisode) return false;
+      // Item de outra série na página (conteúdo errado): ignora.
+      if (expectedTitle && !anidigitalTitlesCompatible(expectedTitle, m.title)) return false;
+      return true;
     });
     if (hit) {
-      const m3u8 = await fetchEpisodeStreamUrl(hit.url);
-      if (m3u8) return { m3u8, title: hit.title };
+      const ep = await fetchEpisodeStreamUrl(hit.url);
+      if (ep.m3u8) return { hit: { m3u8: ep.m3u8, title: hit.title }, failureKind: "definitive" };
+      if (ep.failureKind === "transient") sawTransient = true;
     }
   }
-  return null;
+  // Episódio ausente nas páginas sondadas = definitivo; erro de rede/5xx
+  // em qualquer sonda = transitório.
+  return { hit: null, failureKind: sawTransient ? "transient" : "definitive" };
 }
 
 /**
@@ -347,9 +648,19 @@ const CONTINUOUS_ANIME_ARCS: Record<string, Array<{ start: number; end: number; 
  */
 async function resolveViaSlugProbe(
   slug: string,
-  opts: { type: "movie" | "tv"; season?: number; episode: number; audio: "dub" | "leg" }
-): Promise<{ m3u8: string; title: string; audio: "dub" | "leg" } | null> {
-  if (!slug) return null;
+  opts: {
+    type: "movie" | "tv";
+    season?: number;
+    episode: number;
+    audio: "dub" | "leg";
+    name?: string;
+    year?: string | number;
+  }
+): Promise<{
+  hit: { m3u8: string; title: string; audio: "dub" | "leg" } | null;
+  failureKind: AnidigitalFailureKind;
+}> {
+  if (!slug) return { hit: null, failureKind: "definitive" };
 
   const tryPaths: Array<{ url: string; audio: "dub" | "leg" }> = [];
   const s = Math.max(1, opts.season || 1);
@@ -396,24 +707,50 @@ async function resolveViaSlugProbe(
           timeoutMs: 4000,
           redirect: "follow",
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          try { await res.body?.cancel?.(); } catch {}
+          return { page: null, failureKind: classifyHttpFailureStatus(res.status) };
+        }
         const html = await res.text();
-        return html ? { path: res.url || entry.url, html, audio: entry.audio } : null;
+        return {
+          page: html ? { path: res.url || entry.url, html, audio: entry.audio } : null,
+          failureKind: "definitive" as AnidigitalFailureKind,
+        };
       } catch {
-        return null;
+        return { page: null, failureKind: "transient" as AnidigitalFailureKind };
       }
     })
   );
 
-  for (const hit of fetched) {
+  let sawTransient = fetched.some((f) => f.failureKind === "transient");
+
+  for (const attempt of fetched) {
+    const hit = attempt.page;
     if (!hit) continue;
     const { path, html, audio } = hit;
+
+    // Destino errado (redirect p/ outra obra, ano divergente): descarta.
+    if (opts.name) {
+      const check = validateAnidigitalDestination({
+        title: opts.name,
+        type: opts.type,
+        season: s,
+        episode: targetEpisode,
+        year: opts.year,
+        pageUrl: path,
+        html,
+        expectedSlug: effectiveSlug,
+      });
+      if (!check.ok) continue;
+    }
 
     if (opts.type === "movie") {
       const m3u8 = extractM3u8FromEpisodeHtml(html);
       if (m3u8 && isAnidigitalCdnUrl(m3u8) && !isServerBlacklisted(m3u8)) {
-        return { m3u8, title: effectiveSlug, audio };
+        return { hit: { m3u8, title: effectiveSlug, audio }, failureKind: "definitive" };
       }
+      // Página do filme sem m3u8: player pode ter mudado — transitório.
+      sawTransient = true;
       continue;
     }
 
@@ -421,10 +758,11 @@ async function resolveViaSlugProbe(
     if (!html.includes("title_anime") && !html.includes("itens_ep")) continue;
 
     // Episodio alvo na propria pagina (series curtas) ou via paginacao
-    const viaSeries = await resolveViaSeriesPage(path, targetEpisode, html);
-    if (viaSeries) return { ...viaSeries, audio };
+    const viaSeries = await resolveViaSeriesPage(path, targetEpisode, html, opts.name);
+    if (viaSeries.hit) return { hit: { ...viaSeries.hit, audio }, failureKind: "definitive" };
+    if (viaSeries.failureKind === "transient") sawTransient = true;
   }
-  return null;
+  return { hit: null, failureKind: sawTransient ? "transient" : "definitive" };
 }
 
 export interface AnidigitalResolveOptions {
@@ -433,6 +771,7 @@ export interface AnidigitalResolveOptions {
   season?: number;
   episode?: number;
   audio?: "dub" | "leg";
+  year?: string | number;
   force?: boolean;
   /** tmdb_id do TMDB — quando presente, o resolver consulta o catálogo SQLite
    *  (data/anidigital-catalog.db) PRIMEIRO (lookup instantâneo por tmdb_id).
@@ -456,7 +795,8 @@ function resolveByTmdbId(
   season: number | undefined,
   episode: number | undefined,
   wantAudio: "dub" | "leg",
-): AnidigitalResolution | null {
+  expectedTitle?: string,
+): { hit: AnidigitalResolution; catalogStale: boolean } | null {
   const store = getAnidigitalStore();
   if (!store) return null;
   try {
@@ -489,27 +829,43 @@ function resolveByTmdbId(
       }
       if (!p) return null;
       const choice = p[wantAudio] || p.dub || p.leg;
-      if (!choice || !choice.streamUrl || !isAnidigitalCdnUrl(choice.streamUrl)) return null;
+      // Hit do catálogo só é servido com URL válida (https/CDN/.m3u8/
+      // blacklist) e título compatível com o pedido (quando há nome).
+      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl)) return null;
+      if (expectedTitle && p.title && !anidigitalTitlesCompatible(expectedTitle, p.title)) return null;
       return {
-        m3u8: choice.streamUrl,
-        title: p.title,
-        audio: p.dub && choice === p.dub ? "dub" : "leg",
-        dub: !!p.dub,
-        leg: !!p.leg,
-        resolvedAt: Date.now(),
+        hit: {
+          m3u8: choice.streamUrl,
+          title: p.title,
+          audio: p.dub && choice === p.dub ? "dub" : "leg",
+          dub: !!p.dub,
+          leg: !!p.leg,
+          resolvedAt: Date.now(),
+        },
+        // Sem timestamp por item no DB: a idade é a do catálogo inteiro
+        // (meta.scraped_at/built_at). Velho demais → revalida no site.
+        catalogStale: isAnidigitalCatalogStale(store.meta("scraped_at") || store.meta("built_at")),
       };
     } else {
       const p = store.movieIndex.get(tmdbId);
       if (!p) return null;
       const choice = p[wantAudio] || p.dub || p.leg;
-      if (!choice || !choice.streamUrl || !isAnidigitalCdnUrl(choice.streamUrl)) return null;
+      // Hit do catálogo só é servido com URL válida (https/CDN/.m3u8/
+      // blacklist) e título compatível com o pedido (quando há nome).
+      if (!choice || !isValidAnidigitalCatalogStreamUrl(choice.streamUrl)) return null;
+      if (expectedTitle && p.title && !anidigitalTitlesCompatible(expectedTitle, p.title)) return null;
       return {
-        m3u8: choice.streamUrl,
-        title: p.title,
-        audio: p.dub && choice === p.dub ? "dub" : "leg",
-        dub: !!p.dub,
-        leg: !!p.leg,
-        resolvedAt: Date.now(),
+        hit: {
+          m3u8: choice.streamUrl,
+          title: p.title,
+          audio: p.dub && choice === p.dub ? "dub" : "leg",
+          dub: !!p.dub,
+          leg: !!p.leg,
+          resolvedAt: Date.now(),
+        },
+        // Sem timestamp por item no DB: a idade é a do catálogo inteiro
+        // (meta.scraped_at/built_at). Velho demais → revalida no site.
+        catalogStale: isAnidigitalCatalogStale(store.meta("scraped_at") || store.meta("built_at")),
       };
     }
   } catch {
@@ -519,15 +875,37 @@ function resolveByTmdbId(
 
 export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): Promise<AnidigitalResolution> {
   // ---- SQLite-first: se tmdb_id disponível, consulta o catálogo antes do live search ----
+  // force/refresh fura o hit do catálogo e re-resolve no site; catálogo
+  // velho demais (>180d) também revalida no site, mas volta pro hit se o
+  // live falhar (não quebra o catálogo por idade).
+  let staleCatalogHit: AnidigitalResolution | null = null;
   if (opts.tmdbId && Number.isFinite(opts.tmdbId)) {
     const sqliteWantAudio: "dub" | "leg" = opts.audio === "leg" ? "leg" : "dub";
-    const hit = resolveByTmdbId(opts.tmdbId, opts.type, opts.season, opts.episode, sqliteWantAudio);
-    if (hit) return hit;
+    const catalog = resolveByTmdbId(
+      opts.tmdbId,
+      opts.type,
+      opts.season,
+      opts.episode,
+      sqliteWantAudio,
+      (opts.name || "").trim() || undefined
+    );
+    if (catalog && !opts.force && !catalog.catalogStale) return catalog.hit;
+    if (catalog && !opts.force && catalog.catalogStale) staleCatalogHit = catalog.hit;
     // senão: cai pro live search abaixo (fallback)
   }
 
+  const live = await resolveAnidigitalLive(opts);
+  if (!live.m3u8 && staleCatalogHit) return staleCatalogHit;
+  return live;
+}
+
+async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<AnidigitalResolution> {
+  const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
+  // Chave inclui tmdbId (quando houver), título e ano (remakes homônimos).
   const key = [
+    opts.tmdbId && Number.isFinite(opts.tmdbId) ? String(opts.tmdbId) : "",
     normalizeAnidigitalTitle(opts.name),
+    cleanYear,
     opts.type,
     opts.type === "tv" ? `s${opts.season || 1}e${opts.episode || 1}` : "",
     opts.audio || "",
@@ -535,24 +913,36 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
 
   const cached = resolutionCache.get(key);
   if (!opts.force && cached) {
-    const ttl = cached.m3u8 ? RESOLVE_TTL_OK : RESOLVE_TTL_FAIL;
+    const ttl = cached.m3u8 ? RESOLVE_TTL_OK : anidigitalNegativeCacheTtlMs(cached.failureKind);
     if (Date.now() - cached.resolvedAt < ttl) return cached;
   }
 
   const existing = inFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!opts.force) return existing;
+    // force/refresh NÃO retorna o job em voo: aguarda e re-resolve (sem loop).
+    await existing.catch(() => undefined);
+    const newer = inFlight.get(key);
+    if (newer && newer !== existing) return newer;
+  }
 
   const job = (async (): Promise<AnidigitalResolution> => {
-    const now = Date.now();
     const wantAudio: "dub" | "leg" = opts.audio === "dub" ? "dub" : "leg";
 
     const query = (opts.name || "").trim();
     if (!query) {
-      return { audio: wantAudio, dub: false, leg: false, resolvedAt: now };
+      return {
+        audio: wantAudio,
+        dub: false,
+        leg: false,
+        resolvedAt: Date.now(),
+        failureKind: "definitive",
+      };
     }
 
     let dub = false;
     let leg = false;
+    let sawTransient = false;
 
     try {
       // ── (1) Probe direto por slug (1 request, sem token) ──
@@ -566,14 +956,17 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
         season: opts.season,
         episode: Math.max(1, opts.episode || 1),
         audio: wantAudio,
+        name: query,
+        year: opts.year,
       });
-      if (viaSlug) {
+      if (viaSlug.failureKind === "transient") sawTransient = true;
+      if (viaSlug.hit) {
         const resolution: AnidigitalResolution = {
-          m3u8: viaSlug.m3u8,
-          title: viaSlug.title,
-          audio: viaSlug.audio,
-          dub: viaSlug.audio === "dub" ? true : dub,
-          leg: viaSlug.audio === "leg" ? true : leg,
+          m3u8: viaSlug.hit.m3u8,
+          title: viaSlug.hit.title,
+          audio: viaSlug.hit.audio,
+          dub: viaSlug.hit.audio === "dub" ? true : dub,
+          leg: viaSlug.hit.audio === "leg" ? true : leg,
           resolvedAt: Date.now(),
         };
         resolutionCache.set(key, resolution);
@@ -592,14 +985,16 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       leg = results.some((r) => r.audio === "leg");
 
       let target: AnidigitalSearchResult | undefined;
+      let sameSeries: AnidigitalSearchResult[] = [];
       if (results.length) {
         const normQuery = normalizeAnidigitalTitle(seasonResults.length ? seasonQuery : query);
-        // Mantém só resultados da MESMA serie (titulo base igual ao buscado)
-        const sameSeries = results.filter((r) => {
+        // Mantém só resultados da MESMA serie (titulo base igual ao buscado).
+        // Sem match da mesma série, NÃO cai pra lista inteira (conteúdo errado).
+        sameSeries = results.filter((r) => {
           const base = normalizeAnidigitalTitle(stripEpisodeSuffix(r.title));
           return base === normQuery || (base.length > 3 && (base.startsWith(normQuery) || normQuery.startsWith(base)));
         });
-        const pool = sameSeries.length ? sameSeries : results;
+        const pool = sameSeries;
 
         const byAudio = pool.filter((r) => r.audio === wantAudio);
         const audioPool = byAudio.length ? byAudio : pool;
@@ -628,29 +1023,43 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       let title: string | undefined;
 
       if (target) {
-        m3u8 = await fetchEpisodeStreamUrl(target.url);
+        const ep = await fetchEpisodeStreamUrl(target.url);
+        m3u8 = ep.m3u8;
+        if (ep.failureKind === "transient") sawTransient = true;
         title = target.title;
       }
 
       // ── (3) Fallback: pagina da serie a partir de um resultado da busca ──
       // Só executa para T1 ou quando a busca realmente trouxe resultados da temporada `s`
-      // (evita abrir a página da T1 e tocar T1:E1 quando o usuário pediu T2:E1).
-      if (!m3u8 && opts.type === "tv" && results.length && (s === 1 || seasonResults.length > 0)) {
-        const first = results[0];
-        const res = await fetchWithTimeout(first.url, { timeoutMs: 12000 });
-        if (res.ok) {
-          const epHtml = await res.text();
-          const seriesLink = extractSeriesLinkFromEpisodeHtml(epHtml);
-          if (seriesLink) {
-            const viaSeries = await resolveViaSeriesPage(
-              seriesLink,
-              Math.max(1, opts.episode || 1)
-            );
-            if (viaSeries) {
-              m3u8 = viaSeries.m3u8;
-              title = viaSeries.title;
+      // (evita abrir a página da T1 e tocar T1:E1 quando o usuário pediu T2:E1),
+      // e só a partir de resultado da MESMA série (nunca results[0] qualquer).
+      if (!m3u8 && opts.type === "tv" && sameSeries.length && (s === 1 || seasonResults.length > 0)) {
+        const first = sameSeries[0];
+        try {
+          const res = await fetchWithTimeout(first.url, { timeoutMs: 12000 });
+          if (!res.ok) {
+            if (classifyHttpFailureStatus(res.status) === "transient") sawTransient = true;
+            try { await res.body?.cancel?.(); } catch {}
+          } else {
+            const epHtml = await res.text();
+            const seriesLink = extractSeriesLinkFromEpisodeHtml(epHtml);
+            if (seriesLink) {
+              const viaSeries = await resolveViaSeriesPage(
+                seriesLink,
+                Math.max(1, opts.episode || 1),
+                undefined,
+                query
+              );
+              if (viaSeries.hit) {
+                m3u8 = viaSeries.hit.m3u8;
+                title = viaSeries.hit.title;
+              } else if (viaSeries.failureKind === "transient") {
+                sawTransient = true;
+              }
             }
           }
+        } catch {
+          sawTransient = true;
         }
       }
 
@@ -661,17 +1070,24 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
         dub,
         leg,
         resolvedAt: Date.now(),
+        // Busca respondeu e não achou a obra/episódio = definitivo (20min);
+        // qualquer erro de rede/5xx/401/403 no caminho = transitório (≤60s).
+        ...(m3u8 ? {} : { failureKind: sawTransient ? ("transient" as const) : ("definitive" as const) }),
       };
+      if (!m3u8) resolutionCache.delete(key);
       resolutionCache.set(key, resolution);
       return resolution;
     } catch {
-      // Falha de rede/site: cache negativo curto para nao martelar o site
+      // Falha de rede/site/token: cache negativo transitório (≤60s),
+      // invalidando qualquer hit positivo anterior.
       const resolution: AnidigitalResolution = {
         audio: wantAudio,
         dub: false,
         leg: false,
         resolvedAt: Date.now(),
+        failureKind: "transient",
       };
+      resolutionCache.delete(key);
       resolutionCache.set(key, resolution);
       return resolution;
     }
@@ -681,7 +1097,7 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
   try {
     return await job;
   } finally {
-    inFlight.delete(key);
+    if (inFlight.get(key) === job) inFlight.delete(key);
   }
 }
 

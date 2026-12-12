@@ -110,12 +110,15 @@ test('VideoPlayerModal: cadeia de confiança original intacta (isTrustedPlayerEv
 // janela de transição quando o erro provém do frame recém-commitado.
 // =====================================================================
 
-test('VideoPlayerModal: frame que declara morte é marcado ANTES do guard de transição (safety timers nunca o revelam)', () => {
+test('VideoPlayerModal: frameFatal só é marcado DEPOIS do guard de transição aprovar o erro', () => {
   const branch = errorBranch();
   const fatalIdx = branch.indexOf('frameFatalRef.current = true');
   const guardIdx = branch.indexOf('const msSinceTransition');
   assert.ok(fatalIdx !== -1, 'branch de erro marca frameFatalRef');
-  assert.ok(fatalIdx < guardIdx, 'marcação vem antes do guard: frame morto não pode ser revelado nem quando o erro é ignorado');
+  // Erro ignorado (iframe anterior em descarte) não pode marcar o frame
+  // NOVO como morto — isso impedia safety timer/onLoad de revelá-lo e
+  // deixava spinner preto até o watchdog trocar de servidor.
+  assert.ok(fatalIdx > guardIdx, 'marcação vem depois do guard: erro ignorado não contamina o frame novo');
 });
 
 test('VideoPlayerModal: erro do frame NOVO (playerFrameUrl === URL commitada) passa pela janela de transição', () => {

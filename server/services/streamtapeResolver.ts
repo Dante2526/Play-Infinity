@@ -107,9 +107,34 @@ export type StreamtapeResolution = {
   failure?: { stage: 'embed' | 'extract' | 'handoff'; code: string; status?: number };
 };
 
-export function createStreamtapeResolver(options: { timeoutMs?: number; phaseTimeoutMs?: number; ttlMs?: number } = {}) {
+/** Status que provam token/arquivo morto: a URL em cache nunca deve ser reusada. */
+export function isStreamtapeTokenInvalidStatus(status: number | undefined | null): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+/**
+ * Só falha transitória do upstream (429/5xx) ganha cache negativo curto
+ * (≤60s): martelar o provedor durante rate-limit/indisponibilidade só piora.
+ * 401/403/404/410, timeout e erro de rede NÃO são cacheados — a próxima
+ * tentativa pode recuperar de imediato (e refresh sempre ignora o negativo).
+ */
+export function streamtapeNegativeCacheTtlMs(
+  failure: StreamtapeResolution['failure'],
+  requestedMs = 30000,
+): number {
+  const status = failure?.status;
+  if (status !== 429 && !(typeof status === 'number' && status >= 500 && status <= 599)) return 0;
+  return Math.max(0, Math.min(60000, requestedMs));
+}
+
+export function createStreamtapeResolver(options: { timeoutMs?: number; phaseTimeoutMs?: number; ttlMs?: number; negativeTtlMs?: number } = {}) {
   const cache = new Map<string, { result: StreamtapeResolution; expires: number }>();
-  const inflight = new Map<string, Promise<StreamtapeResolution>>();
+  const negativeCache = new Map<string, { result: StreamtapeResolution; expires: number }>();
+  // `refresh` marca jobs que já nasceram como renovação forçada: refreshes
+  // concorrentes compartilham esse job, mas um refresh que chega durante um
+  // job comum (que pode devolver o token que acabou de morrer) encadeia uma
+  // resolução NOVA depois que ele termina, em vez de retornar o job em voo.
+  const inflight = new Map<string, { promise: Promise<StreamtapeResolution>; refresh: boolean }>();
   async function load(fileId: string): Promise<StreamtapeResolution> {
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), options.timeoutMs ?? 12000);
@@ -188,22 +213,65 @@ export function createStreamtapeResolver(options: { timeoutMs?: number; phaseTim
     } catch { return { directUrl: null, failure: { stage, code: controller.signal.aborted ? 'timeout' : 'network' } }; }
     finally { clearTimeout(deadline); }
   }
-  return {
-    resolve(fileId: string, refresh = false): Promise<StreamtapeResolution> {
-      const clean = String(fileId || '').trim();
-      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(clean)) return Promise.resolve({ directUrl: null, failure: { stage: 'extract', code: 'invalid_file_id' } });
-      const pending = inflight.get(clean); if (pending) return pending;
-      const hit = cache.get(clean);
-      if (!refresh && hit && hit.expires > Date.now()) return Promise.resolve(hit.result);
-      cache.delete(clean);
-      const promise = load(clean).then(result => {
-        if (result.directUrl) {
-          if (cache.size >= 500) cache.delete(cache.keys().next().value!);
-          cache.set(clean, { result, expires: Date.now() + (options.ttlMs ?? 20 * 60 * 1000) });
+  function resolve(fileId: string, refresh = false): Promise<StreamtapeResolution> {
+    const clean = String(fileId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(clean)) return Promise.resolve({ directUrl: null, failure: { stage: 'extract', code: 'invalid_file_id' } });
+    const pending = inflight.get(clean);
+    if (pending) {
+      if (!refresh || pending.refresh) return pending.promise;
+      // Encadeia: espera o job comum terminar (sem propagar o resultado
+      // dele) e só então força uma resolução nova. Refreshes que chegarem
+      // enquanto o job encadeado roda compartilham esse job (refresh=true).
+      return pending.promise.then(
+        () => resolve(clean, true),
+        () => resolve(clean, true),
+      );
+    }
+    const hit = cache.get(clean);
+    if (!refresh && hit && hit.expires > Date.now()) return Promise.resolve(hit.result);
+    if (!refresh) {
+      const negative = negativeCache.get(clean);
+      if (negative && negative.expires > Date.now()) return Promise.resolve(negative.result);
+      if (negative) negativeCache.delete(clean);
+    }
+    cache.delete(clean);
+    negativeCache.delete(clean);
+    const promise = load(clean).then(result => {
+      if (result.directUrl) {
+        negativeCache.delete(clean);
+        if (cache.size >= 500) cache.delete(cache.keys().next().value!);
+        cache.set(clean, { result, expires: Date.now() + (options.ttlMs ?? 20 * 60 * 1000) });
+      } else {
+        // Token/arquivo morto nunca fica em cache positivo; transitório
+        // (429/5xx) ganha negativo curto pra não martelar o upstream.
+        if (isStreamtapeTokenInvalidStatus(result.failure?.status)) cache.delete(clean);
+        const negativeTtl = streamtapeNegativeCacheTtlMs(result.failure, options.negativeTtlMs ?? 30000);
+        if (negativeTtl > 0) {
+          if (negativeCache.size >= 500) negativeCache.delete(negativeCache.keys().next().value!);
+          negativeCache.set(clean, { result, expires: Date.now() + negativeTtl });
         }
-        return result;
-      }).finally(() => inflight.delete(clean));
-      inflight.set(clean, promise); return promise;
+      }
+      return result;
+    }).finally(() => {
+      if (inflight.get(clean)?.promise === promise) inflight.delete(clean);
+    });
+    inflight.set(clean, { promise, refresh }); return promise;
+  }
+  return {
+    resolve,
+    /**
+     * Invalida a URL cacheada quando o proxy de mídia prova que ela morreu
+     * (401/403/404/410). Com `directUrl`, só apaga se ainda for a mesma URL —
+     * uma renovação concorrente pode já ter gravado um token novo válido.
+     */
+    invalidate(fileId: string, directUrl?: string, status?: number): boolean {
+      if (status !== undefined && !isStreamtapeTokenInvalidStatus(status)) return false;
+      const clean = String(fileId || '').trim();
+      const hit = cache.get(clean);
+      if (!hit) return false;
+      if (directUrl && hit.result.directUrl !== directUrl) return false;
+      cache.delete(clean);
+      return true;
     },
   };
 }

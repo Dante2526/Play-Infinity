@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { getMinhaTelaEmbedHosts } from "./minhatelaCatalog";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 
 /**
  * Hosts mortos, que retornam erro (403/404/502), caem em telas brancas com anúncio
@@ -113,23 +114,40 @@ const KNOWN_EMBED_HOSTS = new Set([
 
 const discoveredHosts = new Set<string>();
 
-/** Registra host descoberto de iframes/redirects de fontes autorizadas */
-export function recordDiscoveredEmbedHost(rawUrl: string): void {
+/** Host (ou subdomínio dele) está na lista de hosts mortos/quebrados? */
+export function isDeadOrBrokenEmbedHost(hostname: string): boolean {
+  const host = String(hostname || "").trim().toLowerCase();
+  if (!host) return false;
+  for (const dead of DEAD_OR_BROKEN_EMBED_HOSTS) {
+    if (host === dead || host.endsWith("." + dead)) return true;
+  }
+  return false;
+}
+
+/**
+ * Registra host descoberto de iframes/redirects de fontes autorizadas.
+ * Só registra o que o handler depois aceitaria: https público, fora da
+ * lista de mortos e fora da blacklist de servidores (checada por hostname,
+ * para um path legítimo contendo uma palavra banida não derrubar o host).
+ * Retorna true se o host ficou registrado (ou já estava).
+ */
+export function recordDiscoveredEmbedHost(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    if (DEAD_OR_BROKEN_EMBED_HOSTS.has(host)) return;
-    for (const dead of DEAD_OR_BROKEN_EMBED_HOSTS) {
-      if (host === dead || host.endsWith("." + dead)) return;
+    if (isDeadOrBrokenEmbedHost(host)) return false;
+    if (isServerBlacklisted(host)) return false;
+    if (u.protocol !== "https:" || !isSafePublicHttpsUrl(u.href)) return false;
+    if (discoveredHosts.has(host)) return true;
+    if (discoveredHosts.size >= 500) {
+      const first = discoveredHosts.values().next().value;
+      if (first) discoveredHosts.delete(first);
     }
-    if (u.protocol === "https:" && isSafePublicHttpsUrl(u.href)) {
-      if (discoveredHosts.size >= 500) {
-        const first = discoveredHosts.values().next().value;
-        if (first) discoveredHosts.delete(first);
-      }
-      discoveredHosts.add(host);
-    }
-  } catch {}
+    discoveredHosts.add(host);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -141,14 +159,68 @@ export function isAllowedEmbedUrl(raw: string): boolean {
   if (!isSafePublicHttpsUrl(raw)) return false;
   try {
     const host = new URL(raw).hostname.toLowerCase();
-    if (DEAD_OR_BROKEN_EMBED_HOSTS.has(host)) return false;
-    for (const dead of DEAD_OR_BROKEN_EMBED_HOSTS) {
-      if (host === dead || host.endsWith("." + dead)) return false;
-    }
+    if (isDeadOrBrokenEmbedHost(host)) return false;
+    if (isServerBlacklisted(host)) return false;
     if (getMinhaTelaEmbedHosts().has(host)) return true;
     if (KNOWN_EMBED_HOSTS.has(host)) return true;
     if (discoveredHosts.has(host)) return true;
     return extraHosts().includes(host);
+  } catch {
+    return false;
+  }
+}
+
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/**
+ * Hosts que o handler aceitaria neste momento (MinhaTela + conhecidos +
+ * descobertos + extras do env), sem mortos/blacklist e só com hostname
+ * bem-formado — a lista é injetada no sanitizador para o interceptador de
+ * iframes dinâmicos NÃO reescrever filhos para hosts que o handler
+ * recusaria com 403 (tela preta). `baseUrl` (URL final da página) entra
+ * quando ela própria seria aceita pelo handler.
+ */
+export function getEmbedPlayerAllowedHosts(baseUrl?: string): string[] {
+  const hosts = new Set<string>();
+  const add = (host: string) => {
+    const h = String(host || "").trim().toLowerCase();
+    if (!HOSTNAME_RE.test(h)) return;
+    if (isDeadOrBrokenEmbedHost(h) || isServerBlacklisted(h)) return;
+    hosts.add(h);
+  };
+  for (const h of getMinhaTelaEmbedHosts()) add(h);
+  for (const h of KNOWN_EMBED_HOSTS) add(h);
+  for (const h of discoveredHosts) add(h);
+  for (const h of extraHosts()) add(h);
+  if (baseUrl && isAllowedEmbedUrl(baseUrl)) {
+    try {
+      add(new URL(baseUrl).hostname);
+    } catch {}
+  }
+  return [...hosts].sort();
+}
+
+/**
+ * Um iframe filho (estático ou criado dinamicamente) pode ser reescrito
+ * para /api/embed-player? Só https (ou protocol-relative, que herda https
+ * da nossa página) cujo host esteja na allowlist do handler. Qualquer
+ * outro caso (http, host desconhecido/morto/blacklist, URL relativa ou
+ * já proxied) NÃO reescreve: o filho carrega direto, herdando o sandbox
+ * do iframe pai, em vez de cair no 403 do handler.
+ */
+export function shouldRewriteChildEmbedUrl(rawUrl: string, allowedHosts: Iterable<string>): boolean {
+  const raw = String(rawUrl || "").trim();
+  if (!raw || raw.includes("/api/embed-player")) return false;
+  const absolute = raw.startsWith("//") ? `https:${raw}` : raw;
+  if (!/^https:\/\//i.test(absolute)) return false;
+  if (!isSafePublicHttpsUrl(absolute)) return false;
+  try {
+    const host = new URL(absolute).hostname.toLowerCase();
+    if (isDeadOrBrokenEmbedHost(host) || isServerBlacklisted(host)) return false;
+    for (const allowed of allowedHosts) {
+      if (String(allowed).trim().toLowerCase() === host) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -270,15 +342,28 @@ const SANITIZER_JS = [
   "    }",
   "  } catch (_) {}",
   "",
-  "  /* 5) Interceptador dinâmico de iframes: roteia filhos para /api/embed-player */",
+  "  /* 5) Interceptador dinâmico de iframes: roteia filhos para /api/embed-player",
+  "        SOMENTE se o host estiver na allowlist injetada pelo servidor",
+  "        (__EMBED_ALLOWED_HOSTS__). Host desconhecido/http NÃO é reescrito:",
+  "        o handler recusaria com 403 (tela preta); o filho carrega direto,",
+  "        herdando o sandbox do iframe pai. */",
   "  try {",
+  "    var EMBED_HOSTS = window.__EMBED_ALLOWED_HOSTS__ || [];",
+  "    function rewriteChildSrc(v) {",
+  "      if (typeof v !== 'string') return v;",
+  "      var raw = v.replace(/^\\s+|\\s+$/g, '');",
+  "      if (!raw || raw.indexOf('/api/embed-player') >= 0) return v;",
+  "      var abs = raw.indexOf('//') === 0 ? 'https:' + raw : raw;",
+  "      if (!/^https:\\/\\//i.test(abs)) return v;",
+  "      try {",
+  "        var host = new URL(abs).hostname.toLowerCase();",
+  "        if (EMBED_HOSTS.indexOf(host) < 0) return v;",
+  "      } catch (e) { return v; }",
+  "      return '/api/embed-player?url=' + encodeURIComponent(abs);",
+  "    }",
   "    var origSetAttr = HTMLIFrameElement.prototype.setAttribute;",
   "    HTMLIFrameElement.prototype.setAttribute = function (n, v) {",
-  "      if (String(n).toLowerCase() === 'src' && typeof v === 'string' && /^https?:\\/\\//i.test(v)) {",
-  "        if (v.indexOf('/api/embed-player') < 0) {",
-  "          v = '/api/embed-player?url=' + encodeURIComponent(v);",
-  "        }",
-  "      }",
+  "      if (String(n).toLowerCase() === 'src') v = rewriteChildSrc(v);",
   "      return origSetAttr.call(this, n, v);",
   "    };",
   "    var srcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');",
@@ -287,12 +372,7 @@ const SANITIZER_JS = [
   "      Object.defineProperty(HTMLIFrameElement.prototype, 'src', {",
   "        configurable: true, enumerable: true,",
   "        get: srcDesc.get,",
-  "        set: function (v) {",
-  "          if (typeof v === 'string' && /^https?:\\/\\//i.test(v) && v.indexOf('/api/embed-player') < 0) {",
-  "            v = '/api/embed-player?url=' + encodeURIComponent(v);",
-  "          }",
-  "          return origSrcSet.call(this, v);",
-  "        }",
+  "        set: function (v) { return origSrcSet.call(this, rewriteChildSrc(v)); }",
   "      });",
   "    }",
   "  } catch (_) {}",
@@ -414,16 +494,41 @@ function stripAdversarialScripts(html: string): string {
   return cleaned;
 }
 
-/** Reescreve tags <iframe> estáticas no HTML para passarem pelo /api/embed-player */
+/**
+ * Reescreve tags <iframe> estáticas no HTML para passarem pelo
+ * /api/embed-player — mas só quando o host, depois de registrado como
+ * descoberto (de forma segura), seria aceito pelo handler. Filho http,
+ * morto, blacklist ou privado fica com o src original (carrega direto,
+ * herdando o sandbox) em vez de virar 403/tela preta no handler.
+ */
 export function rewriteChildIframes(html: string): string {
   return html.replace(/(<iframe\b[^>]*?\s)src=['"]([^'"]+)['"]([^>]*)>/gi, (whole, before, src, after) => {
-    if (/^https?:\/\//i.test(src) && !src.includes("/api/embed-player")) {
-      recordDiscoveredEmbedHost(src);
-      const safeUrl = src.replace(/&amp;/g, "&").replace(/[&]/g, "%26").replace(/#/g, "%23");
-      return `${before}src="/api/embed-player?url=${safeUrl}"${after}>`;
-    }
-    return whole;
+    const decoded = src.replace(/&amp;/g, "&").trim();
+    const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;
+    if (!/^https:\/\//i.test(absolute) || absolute.includes("/api/embed-player")) return whole;
+    recordDiscoveredEmbedHost(absolute);
+    if (!isAllowedEmbedUrl(absolute)) return whole;
+    const safeUrl = absolute.replace(/[&]/g, "%26").replace(/#/g, "%23");
+    return `${before}src="/api/embed-player?url=${safeUrl}"${after}>`;
   });
+}
+
+/**
+ * href do <base> injetado: o DIRETÓRIO da URL final (não a raiz do host),
+ * para recursos relativos (player.js, ../assets) resolverem como na página
+ * original. Ex.: https://host/myplay/watch2.html?id=x → https://host/myplay/
+ * Retorna null para URL não-https/inválida.
+ */
+export function embedBaseHref(finalUrl: string): string | null {
+  try {
+    const u = new URL(finalUrl);
+    if (u.protocol !== "https:") return null;
+    const path = u.pathname || "/";
+    const dir = path.endsWith("/") ? path : path.slice(0, path.lastIndexOf("/") + 1) || "/";
+    return `${u.origin}${dir}`.replace(/"/g, "%22");
+  } catch {
+    return null;
+  }
 }
 
 /** Desempacota URLs de wrappers conhecidos para o player direto */
@@ -457,17 +562,17 @@ export function sanitizeEmbedHtml(html: string, baseUrl: string): string {
 
   let baseTag = "";
   if (!/<base\s/i.test(out)) {
-    try {
-      const u = new URL(baseUrl);
-      if (u.protocol === "https:") {
-        baseTag = `<base href="${u.origin}/">`;
-      }
-    } catch {
-      /* sem base — página com URLs absolutas */
-    }
+    const href = embedBaseHref(baseUrl);
+    if (href) baseTag = `<base href="${href}">`;
+    /* sem base válida — página com URLs absolutas */
   }
 
-  const searchInitJs = `window.__EMBED_SEARCH__ = ${JSON.stringify(origSearch)}; window.__EMBED_HREF__ = ${JSON.stringify(origHref)};`;
+  // Allowlist vigente do handler, para o interceptador dinâmico só
+  // reescrever iframes filhos que o handler aceitaria (ver SANITIZER_JS §5).
+  // Hostnames já filtrados por HOSTNAME_RE; o replace de "<" é defesa extra
+  // contra quebra do bloco <script>.
+  const allowedHostsJson = JSON.stringify(getEmbedPlayerAllowedHosts(baseUrl)).replace(/</g, "\\u003c");
+  const searchInitJs = `window.__EMBED_SEARCH__ = ${JSON.stringify(origSearch)}; window.__EMBED_HREF__ = ${JSON.stringify(origHref)}; window.__EMBED_ALLOWED_HOSTS__ = ${allowedHostsJson};`;
   const inject = `${baseTag}<script>${searchInitJs}\n${SANITIZER_JS}</script>`;
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => m + inject);
@@ -524,7 +629,25 @@ export function extractRedirectUrl(html: string, currentUrl?: string): string | 
 // Fetch + ressanitização da cadeia
 // ---------------------------------------------------------------------------
 
-async function fetchHtml(url: string, referer?: string): Promise<string | null> {
+interface FetchHtmlResult {
+  html: string | null;
+  /** Status HTTP do upstream (0 em erro de rede/timeout). */
+  status: number;
+  /** URL final após redirects HTTP (res.url), ou a pedida. */
+  finalUrl: string;
+}
+
+/** Status que indicam que a página sumiu/foi barrada: invalida cache. */
+export function shouldInvalidateEmbedCache(status: number): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+/** Cache-Control da resposta do handler: fallback nunca é cacheável. */
+export function embedCacheControl(fellBack: boolean): string {
+  return fellBack ? "no-store" : "public, max-age=300";
+}
+
+async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -538,14 +661,15 @@ async function fetchHtml(url: string, referer?: string): Promise<string | null> 
         referer: referer || url,
       },
     });
-    if (!res.ok) return null;
+    const finalUrl = typeof res.url === "string" && res.url ? res.url : url;
+    if (!res.ok) return { html: null, status: res.status, finalUrl };
     const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct && !/text\/html|application\/xhtml/.test(ct)) return null;
+    if (ct && !/text\/html|application\/xhtml/.test(ct)) return { html: null, status: res.status, finalUrl };
     const buf = await res.arrayBuffer();
-    if (buf.byteLength === 0 || buf.byteLength > MAX_HTML_BYTES) return null;
-    return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+    if (buf.byteLength === 0 || buf.byteLength > MAX_HTML_BYTES) return { html: null, status: res.status, finalUrl };
+    return { html: new TextDecoder("utf-8", { fatal: false }).decode(buf), status: res.status, finalUrl };
   } catch {
-    return null;
+    return { html: null, status: 0, finalUrl: url };
   } finally {
     clearTimeout(timer);
   }
@@ -557,9 +681,22 @@ export function buildEmbedFallbackHtml(url: string): string {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#000;overflow:hidden}</style></head><body><script>location.replace(${safe});</script></body></html>`;
 }
 
-const htmlCache = new Map<string, { at: number; value: string }>();
+export interface EmbedPlayerHtmlMeta {
+  /** HTML sanitizado pronto para servir (ou o stub de fallback). */
+  html: string;
+  /** true quando o fetch falhou e `html` é o stub de fallback. */
+  fellBack: boolean;
+  /** HTML cru pré-sanitização (regra do rawHtml); null no fallback. */
+  rawHtml: string | null;
+}
 
-function cacheGet(url: string): string | null {
+// O cache guarda o meta completo {html, fellBack, rawHtml} — nunca só o
+// HTML — para o probe continuar detectando player no rawHtml mesmo em hit
+// de cache (nunca no HTML sanitizado). Fallback NÃO é cacheado: uma falha
+// transitória (403/timeout) não pode virar "sucesso" por 5 minutos.
+const htmlCache = new Map<string, { at: number; value: EmbedPlayerHtmlMeta }>();
+
+function cacheGet(url: string): EmbedPlayerHtmlMeta | null {
   const hit = htmlCache.get(url);
   if (!hit) return null;
   if (Date.now() - hit.at > CACHE_TTL_MS) {
@@ -569,12 +706,18 @@ function cacheGet(url: string): string | null {
   return hit.value;
 }
 
-function cacheSet(url: string, value: string): void {
+function cacheSet(url: string, value: EmbedPlayerHtmlMeta): void {
+  if (value.fellBack) return;
   htmlCache.set(url, { at: Date.now(), value });
   if (htmlCache.size > CACHE_MAX_ENTRIES) {
     const oldest = htmlCache.keys().next().value;
     if (oldest !== undefined) htmlCache.delete(oldest);
   }
+}
+
+/** Remove uma entrada do cache (ex.: upstream respondeu 401/403/404/410). */
+export function invalidateEmbedCache(url: string): void {
+  htmlCache.delete(url);
 }
 
 /**
@@ -583,26 +726,19 @@ function cacheSet(url: string, value: string): void {
  * Em caso de falha devolve o stub de fallback (location.replace original).
  */
 export async function resolveEmbedPlayerHtml(url: string): Promise<string> {
-  const cached = cacheGet(url);
-  if (cached) return cached;
-  const { html, fellBack } = await resolveEmbedPlayerHtmlWithMeta(url);
-  cacheSet(url, html);
+  const { html } = await resolveEmbedPlayerHtmlWithMeta(url);
   return html;
 }
 
 /**
  * Variante que devolve metadata sobre o resultado — usada pelo probe
  * /api/embed-probe para saber se o HTML veio do stub de fallback (fetch
- * falhou) ou de uma página real sanitizada.
+ * falhou) ou de uma página real sanitizada. Sucesso é cacheado com o meta
+ * completo; fallback nunca entra no cache.
  */
-export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<{ html: string; fellBack: boolean; rawHtml: string | null }> {
+export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<EmbedPlayerHtmlMeta> {
   const cached = cacheGet(url);
-  if (cached) {
-    // Não dá pra saber se o cache veio de fallback ou não sem guardar —
-    //assume sanitized (o caller do probe só quer saber de vida, e o cache
-    // só dura 5min, então se voltou no cache é porque alguem probeou antes).
-    return { html: cached, fellBack: false, rawHtml: null };
-  }
+  if (cached) return cached;
 
   let current = unwrapKnownEmbedUrl(url);
   recordDiscoveredEmbedHost(current);
@@ -610,13 +746,24 @@ export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<{ htm
   let lastHopUrl = current;
   for (let hop = 0; hop < REDIRECT_HOPS; hop++) {
     const page = await fetchHtml(current, hop > 0 ? lastHopUrl : undefined);
-    if (page == null) {
+    if (page.html == null) {
+      if (shouldInvalidateEmbedCache(page.status)) {
+        invalidateEmbedCache(url);
+        invalidateEmbedCache(current);
+        invalidateEmbedCache(page.finalUrl);
+      }
       html = null;
       break;
     }
-    html = page;
+    html = page.html;
     lastHopUrl = current;
-    const next = extractRedirectUrl(page, current);
+    // URL final após redirects HTTP: é dela que saem <base>, host
+    // descoberto e a resolução de stubs — não da URL pedida.
+    if (page.finalUrl && page.finalUrl !== current && isSafePublicHttpsUrl(page.finalUrl)) {
+      current = page.finalUrl;
+      recordDiscoveredEmbedHost(current);
+    }
+    const next = extractRedirectUrl(page.html, current);
     if (next && next !== current && isSafePublicHttpsUrl(next)) {
       current = unwrapKnownEmbedUrl(next);
       recordDiscoveredEmbedHost(current);
@@ -626,7 +773,9 @@ export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<{ htm
   }
 
   if (html != null) {
-    return { html: sanitizeEmbedHtml(html, current), fellBack: false, rawHtml: html };
+    const meta: EmbedPlayerHtmlMeta = { html: sanitizeEmbedHtml(html, current), fellBack: false, rawHtml: html };
+    cacheSet(url, meta);
+    return meta;
   }
   return { html: buildEmbedFallbackHtml(url), fellBack: true, rawHtml: null };
 }
@@ -651,10 +800,10 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
     return;
   }
   try {
-    const html = await resolveEmbedPlayerHtml(raw);
+    const { html, fellBack } = await resolveEmbedPlayerHtmlWithMeta(raw);
     res.status(200)
       .set("Content-Type", "text/html; charset=utf-8")
-      .set("Cache-Control", "public, max-age=300")
+      .set("Cache-Control", embedCacheControl(fellBack))
       .set("Referrer-Policy", "no-referrer")
       .set("X-Content-Type-Options", "nosniff")
       .send(html);
@@ -671,6 +820,11 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
 /** [TESTES] Limpa o cache em memória. */
 export function __clearEmbedCacheForTests(): void {
   htmlCache.clear();
+}
+
+/** [TESTES] Limpa os hosts descobertos em memória. */
+export function __clearDiscoveredEmbedHostsForTests(): void {
+  discoveredHosts.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -724,15 +878,16 @@ export async function probeEmbedPlayer(url: string): Promise<EmbedProbeResult> {
     html = meta.html;
     rawHtml = meta.rawHtml;
     fellBack = meta.fellBack;
-    // Guarda no cache pra o próximo probe/iframe não refetch.
-    cacheSet(url, html);
+    // O cache é responsabilidade do resolve (sucesso com meta completo;
+    // fallback nunca é cacheado).
   } catch {
     return { url, status: "fetch_failed", fallback: true, sizeBytes: 0, hasPlayer: false, alive: false, probedAt };
   }
-  // hasPlayer examina o HTML cru (não sanitizado) — o sanitizer injeta
-  // ~5KB de JS que contém nomes de libs (bitmovin, shaka...) no próprio
-  // regex dele, o que causaria falso positivo.
-  const probeHtml = rawHtml ?? html;
+  // hasPlayer examina SOMENTE o HTML cru pré-sanitização (regra do
+  // rawHtml, AGENTS.md §8) — nunca o HTML sanitizado, cujo JS injetado
+  // contém nomes de libs (bitmovin, shaka...) e daria falso positivo.
+  // Sem rawHtml (fallback) não há player para detectar.
+  const probeHtml = rawHtml ?? "";
   // Para meuplayeronlinehd.com/myplay/watch(.html|2.html)?id=X:
   // watch2.html é um arquivo único de 262KB com dezenas de branches `if (id === "...")`.
   // Avaliar apenas o bloco correspondente ao `id` consultado (evita falso-positivo OFF 200

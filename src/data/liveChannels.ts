@@ -11,8 +11,12 @@ export interface LiveChannel {
     url: string;
     isProxy?: boolean;
     isEmbed?: boolean;
+    referer?: string;
+    userAgent?: string;
   }[];
   description?: string;
+  /** Nome do canal que realmente toca quando este item é um substituto. */
+  substituteLabel?: string;
   /**
    * Quando true, getPublicLiveChannels NAO anexa fontes embed do MinhaTela
    * nem reordena servidores — o canal fica travado nos servers definidos
@@ -449,7 +453,7 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     logo: 'https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/brazil/record-news-br.png',
     currentProgram: 'JR News / Notícias do Brasil e do Mundo em Tempo Real',
     quality: '720p',
-    description: 'A primeira TV de notícias em canal aberto do Brasil com cobertura 24 horas.',
+    description: 'Canal substituto: a transmissão exibida é CNN Brasil Money.',
     servers: [
       {
         name: 'Servidor 1',
@@ -468,7 +472,8 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'BM&C News',
     category: 'Notícias',
     logo: 'https://images.pluto.tv/channels/666c9c60a7efd40008f552f0/colorLogoPNG.png',
-    currentProgram: 'Mercado Financeiro, Economia e Negócios Ao Vivo',
+    currentProgram: 'Substituto: CNN Brasil Money — Mercado financeiro e economia',
+    substituteLabel: 'CNN Brasil Money',
     quality: '720p',
     description: 'Canal especializado em finanças, cotações da bolsa, dólar e investimentos.',
     servers: [
@@ -486,9 +491,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Adrenalina Pura TV',
     category: 'Filmes & Séries',
     logo: 'https://images.pluto.tv/channels/61b790b985706b00072cb797/colorLogoPNG.png',
-    currentProgram: 'Filmes de Ação, Explosão e Artes Marciais',
+    currentProgram: 'Substituto: Telecine Action — Filmes de ação',
+    substituteLabel: 'Telecine Action',
     quality: '720p',
-    description: 'Grandes sucessos do cinema de ação internacional sem pausas.',
+    description: 'Canal substituto: a transmissão exibida é Telecine Action.',
     servers: [
       {
         name: 'Servidor 1',
@@ -502,9 +508,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Filmes Suspense & Mistério',
     category: 'Filmes & Séries',
     logo: 'https://images.pluto.tv/channels/5f171d3442a0500007362f22/colorLogoPNG.png',
-    currentProgram: 'Cinema de Suspense, Terror e Thriller Psicológico',
+    currentProgram: 'Substituto: Cinemax — Suspense e terror',
+    substituteLabel: 'Cinemax',
     quality: '720p',
-    description: 'As produções mais instigantes do cinema de mistério e investigação criminal.',
+    description: 'Canal substituto: a transmissão exibida é Cinemax.',
     servers: [
       {
         name: 'Servidor 1',
@@ -518,9 +525,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Comedy Central Ao Vivo',
     category: 'Filmes & Séries',
     logo: 'https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/united-states/comedy-central-us.png',
-    currentProgram: 'South Park, Stand-up e Comédias Hilárias',
+    currentProgram: 'Substituto: Telecine Fun — Comédias',
+    substituteLabel: 'Telecine Fun',
     quality: '720p',
-    description: 'O melhor canal de comédia do mundo com animações e shows de humor.',
+    description: 'Canal substituto: a transmissão exibida é Telecine Fun.',
     servers: [
       {
         name: 'Servidor 1',
@@ -536,9 +544,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Pluto TV Anime Brasil',
     category: 'Infantil',
     logo: 'https://images.pluto.tv/channels/5f4fb4cf605ddf000748e16f/colorLogoPNG.png',
-    currentProgram: 'Naruto, Bleach, Yu-Gi-Oh! & Animes Clássicos Dublados',
+    currentProgram: 'Substituto: Cartoon Network — Animações',
+    substituteLabel: 'Cartoon Network',
     quality: '720p',
-    description: 'Canal 100% focado em animes japoneses de sucesso dublados em português.',
+    description: 'Canal substituto: a transmissão exibida é Cartoon Network.',
     servers: [
       {
         name: 'Servidor 1',
@@ -552,9 +561,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Pluto TV Animações',
     category: 'Infantil',
     logo: 'https://images.pluto.tv/channels/5ffcc5130fd98c0007f2e216/colorLogoPNG.png',
-    currentProgram: 'Desenhos Animados, Clássicos e Aventuras',
+    currentProgram: 'Substituto: Discovery Kids — Desenhos e aventuras',
+    substituteLabel: 'Discovery Kids',
     quality: '720p',
-    description: 'Animações clássicas, séries animadas e aventuras para toda a família.',
+    description: 'Canal substituto: a transmissão exibida é Discovery Kids.',
     servers: [
       {
         name: 'Servidor 1',
@@ -649,9 +659,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'Fox Sports HD',
     category: 'Esportes',
     logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/d/d3/Fox_Sports_1_logo.svg/512px-Fox_Sports_1_logo.svg.png',
-    currentProgram: 'Libertadores, Sul-Americana e Eventos',
+    currentProgram: 'Substituto: ESPN 4 — Eventos esportivos',
+    substituteLabel: 'ESPN 4',
     quality: '720p',
-    description: 'Fox Sports com transmissões de futebol sul-americano e esportes radicais.',
+    description: 'Canal substituto: Fox Sports virou ESPN 4 no Brasil; a transmissão exibida é ESPN 4.',
     servers: [
       {
         name: 'Servidor 1',
@@ -666,9 +677,10 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     name: 'TNT Sports HD',
     category: 'Esportes',
     logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/d/d0/TNT_Sports.svg/512px-TNT_Sports.svg.png',
-    currentProgram: 'NBA, Champions e Premier League',
+    currentProgram: 'Substituto: ESPN 2 — NBA e ligas internacionais',
+    substituteLabel: 'ESPN 2',
     quality: '720p',
-    description: 'TNT Sports com transmissões de NBA, Champions League e Premier League.',
+    description: 'Canal substituto: a transmissão exibida é ESPN 2.',
     servers: [
       {
         name: 'Servidor 1',
@@ -820,3 +832,136 @@ export const INITIAL_LIVE_CHANNELS: LiveChannel[] = [
     ]
   }
 ];
+
+export type LiveServer = LiveChannel['servers'][number];
+
+/** Remove servidores realmente idênticos (mesma URL e mesmo modo de entrega). */
+export function dedupeLiveServers(servers: LiveServer[] | undefined | null): LiveServer[] {
+  const seen = new Set<string>();
+  const out: LiveServer[] = [];
+  for (const server of servers || []) {
+    if (!server || typeof server.url !== 'string' || !server.url.trim()) continue;
+    const key = [server.url.trim(), server.isProxy ? 'proxy' : 'direct', server.isEmbed ? 'embed' : 'stream', server.referer || '', server.userAgent || ''].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(server);
+  }
+  return out;
+}
+
+export function normalizeLiveSearchText(value: string): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function liveChannelMatchesSearch(channel: LiveChannel, query: string): boolean {
+  const q = normalizeLiveSearchText(query);
+  if (!q) return true;
+  const haystack = [channel.name, channel.currentProgram || '', channel.description || '', channel.category, channel.substituteLabel || '']
+    .map(normalizeLiveSearchText)
+    .join(' ');
+  return q.split(' ').every((token) => haystack.includes(token));
+}
+
+/**
+ * Aplica a edição do formulário sem destruir o que ele não edita: servidores
+ * além do primeiro, flags embed/DASH (url interna), fallbacks e metadados.
+ * Se a URL do primeiro servidor não mudou, a lista original é preservada
+ * integralmente; se mudou, só o primeiro é substituído (mantendo isEmbed
+ * apenas quando a nova URL continua sendo rota interna/embed conhecida).
+ */
+export function mergeEditedLiveChannel(
+  existing: LiveChannel | null,
+  edited: { id: string; name: string; category: LiveChannel['category']; quality: LiveChannel['quality']; logo: string; streamUrl: string },
+): LiveChannel {
+  const streamUrl = edited.streamUrl.trim();
+  if (!existing) {
+    return {
+      id: edited.id,
+      name: edited.name.trim(),
+      category: edited.category,
+      quality: edited.quality,
+      logo: edited.logo,
+      currentProgram: 'Transmissão Ao Vivo Personalizada',
+      isCustom: true,
+      servers: dedupeLiveServers([
+        { name: 'Servidor Proxy Play Infinity (Recomendado)', url: streamUrl, isProxy: !streamUrl.startsWith('/api/') },
+        { name: 'Servidor Direto', url: streamUrl, isProxy: false },
+      ]),
+    };
+  }
+  const originalServers = dedupeLiveServers(existing.servers);
+  const first = originalServers[0];
+  const servers = first && first.url === streamUrl
+    ? originalServers
+    : dedupeLiveServers([
+        {
+          ...(first || { name: 'Servidor 1' }),
+          name: first?.name || 'Servidor 1',
+          url: streamUrl,
+          // Rota interna (/api/...) não vai pelo live-stream-proxy; URL externa
+          // editada pelo usuário mantém o modo proxy recomendado do formulário.
+          isProxy: streamUrl.startsWith('/api/') ? false : true,
+          isEmbed: streamUrl.startsWith('/api/') ? first?.isEmbed : undefined,
+        },
+        ...originalServers.slice(1),
+      ]);
+  return {
+    ...existing,
+    id: edited.id,
+    name: edited.name.trim(),
+    category: edited.category,
+    quality: edited.quality,
+    logo: edited.logo || existing.logo,
+    isCustom: true,
+    servers,
+  };
+}
+
+export type LiveFreezeAction = 'reload' | 'switch' | 'wait' | 'error';
+
+/**
+ * Freeze/token expirado: 1 reload no mesmo servidor; persistindo, troca de
+ * servidor após backoff (nunca reload infinito no servidor morto). Servidor
+ * único recarrega no máximo 3x com backoff crescente e depois erro final.
+ */
+export function decideLiveFreezeRecovery(input: {
+  reloadsUsed: number;
+  lastReloadAt: number;
+  now: number;
+  hasAlternative: boolean;
+}): LiveFreezeAction {
+  const { reloadsUsed, lastReloadAt, now, hasAlternative } = input;
+  if (reloadsUsed <= 0) return 'reload';
+  const elapsed = now - lastReloadAt;
+  if (hasAlternative) return elapsed >= 20000 ? 'switch' : 'wait';
+  if (reloadsUsed >= 3) return 'error';
+  return elapsed >= 30000 * reloadsUsed ? 'reload' : 'wait';
+}
+
+export interface DashErrorClassification { critical: boolean; manifestOrToken: boolean }
+
+/** Shaka: severity 2 = CRITICAL, 1 = RECOVERABLE. Manifest = categoria 4/códigos 4xxx; token = HTTP 401/403/404/410. */
+export function classifyDashError(detail: any): DashErrorClassification {
+  if (!detail || typeof detail !== 'object') return { critical: true, manifestOrToken: false };
+  const severity = Number(detail.severity);
+  const category = Number(detail.category);
+  const code = Number(detail.code);
+  const httpStatus = Array.isArray(detail.data) ? Number(detail.data[1]) : NaN;
+  const manifestOrToken =
+    category === 4 || (code >= 4000 && code < 5000) ||
+    [401, 403, 404, 410].includes(httpStatus);
+  return { critical: severity !== 1, manifestOrToken };
+}
+
+export type EmbedProbeStatus = 'probing' | 'alive' | 'dead' | 'unknown';
+
+/** Falha do próprio probe (rede/HTTP inválido) é unknown, nunca dead. */
+export function embedProbeStatusFromResult(httpOk: boolean, data: any): EmbedProbeStatus {
+  if (!httpOk || !data || typeof data.alive !== 'boolean') return 'unknown';
+  return data.alive ? 'alive' : 'dead';
+}

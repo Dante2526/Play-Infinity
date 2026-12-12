@@ -117,9 +117,13 @@ export function computeNextEpisode(options: ComputeNextEpisodeOptions): NextEpis
   const currentEpNum = Number(episode);
   const curSeasonNum = Number(season || 1);
 
-  // 1. Procura próximo episódio dentro da mesma temporada
+  // 1. Procura próximo episódio dentro da mesma temporada: o MENOR número
+  // maior que o atual. Catálogo com buraco (ex.: [1,2,3,5], E4 indisponível)
+  // não pode pular o resto da temporada direto para a próxima.
   if (episodesList && episodesList.length > 0) {
-    const nextInSameSeason = episodesList.find((e) => Number(e.episode_number) === currentEpNum + 1);
+    const nextInSameSeason = episodesList
+      .filter((e) => Number(e.episode_number) > currentEpNum)
+      .sort((a, b) => Number(a.episode_number) - Number(b.episode_number))[0];
     if (nextInSameSeason) {
       if (
         nextInSameSeason.air_date &&
@@ -131,7 +135,7 @@ export function computeNextEpisode(options: ComputeNextEpisodeOptions): NextEpis
         ...nextInSameSeason,
         seasonNumber: curSeasonNum,
         isNextSeason: false,
-        name: nextInSameSeason.name || ('Episódio ' + (currentEpNum + 1)),
+        name: nextInSameSeason.name || ('Episódio ' + Number(nextInSameSeason.episode_number)),
       };
     }
   } else {
@@ -150,10 +154,11 @@ export function computeNextEpisode(options: ComputeNextEpisodeOptions): NextEpis
     }
   }
 
-  // 2. Transição para próxima temporada (SOMENTE se a próxima temporada existir em availableSeasons)
-  const nextSeasonNum = curSeasonNum + 1;
-  const availList = (availableSeasons || []).map(Number);
-  if (availList.length > 0 && availList.includes(nextSeasonNum)) {
+  // 2. Transição para a próxima temporada DISPONÍVEL (menor número maior que
+  // a atual; numeração pode ter buraco, ex.: temporadas [1,3]).
+  const availList = (availableSeasons || []).map(Number).filter((s) => Number.isFinite(s) && s > curSeasonNum);
+  const nextSeasonNum = availList.length > 0 ? Math.min(...availList) : NaN;
+  if (Number.isFinite(nextSeasonNum)) {
     return {
       episode_number: 1,
       name: 'Temporada ' + nextSeasonNum + ' • Episódio 1',
@@ -165,6 +170,56 @@ export function computeNextEpisode(options: ComputeNextEpisodeOptions): NextEpis
   }
 
   return null;
+}
+
+/**
+ * Maior número de episódio de uma lista (não a contagem): temporada com
+ * buraco [1,2,3,5] tem total/limite 5, não 4 — senão o botão Próximo
+ * desabilita antes do E5 e o prewarm nunca mira o episódio certo.
+ * Aceita itens {episode_number} ou números crus. Retorna 0 se vazio.
+ */
+export function maxEpisodeNumber(
+  episodes?: readonly (EpisodeItem | number)[] | null,
+): number {
+  if (!episodes || episodes.length === 0) return 0;
+  let max = 0;
+  for (const ep of episodes) {
+    const n = typeof ep === 'number' ? ep : Number(ep?.episode_number);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max;
+}
+
+/** Próximo número de episódio disponível depois do atual, ou null. */
+export function nextAvailableEpisodeNumber(
+  episodeNumbers: readonly number[] | null | undefined,
+  currentEpisode: number,
+): number | null {
+  if (!episodeNumbers || episodeNumbers.length === 0) return null;
+  const greater = episodeNumbers
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n > currentEpisode)
+    .sort((a, b) => a - b);
+  return greater.length > 0 ? greater[0] : null;
+}
+
+/**
+ * Marcar episódio como assistido ao navegar?
+ * Só quando o vídeo terminou (ended) ou o usuário está AVANÇANDO já tendo
+ * assistido ~90%+. Abrir e espiar outro episódio/temporada, ou voltar,
+ * nunca marca — isso contaminava grade e "temporada completa".
+ */
+export function shouldMarkWatchedOnAdvance(options: {
+  advancing: boolean;
+  ended?: boolean;
+  currentTime?: number | null;
+  duration?: number | null;
+}): boolean {
+  if (options.ended) return true;
+  if (!options.advancing) return false;
+  const { currentTime, duration } = options;
+  if (!currentTime || !duration || duration <= 0) return false;
+  return currentTime / duration >= 0.9;
 }
 
 /**

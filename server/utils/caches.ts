@@ -43,9 +43,48 @@ export const searchCache = new LRUCache<string, any>({
 // 5. Season Episode Availability Cache - guarda quais episódios de uma temporada
 // realmente têm streaming disponível no servidor de origem, evitando reconsultar
 // (e sobrecarregar) o WatchPlayer a cada vez que alguém abre a mesma série/temporada.
-export const seasonAvailabilityCache = new LRUCache<string, { episodes: number[]; timestamp: number }>({
+export interface SeasonAvailabilityCacheEntry {
+  episodes: number[];
+  timestamp: number;
+  /**
+   * true somente quando a resposta veio do catálogo local (definitiva: o front
+   * pode ocultar episódios "fantasma"). Resultado de sondagem de rede é false
+   * e PRECISA continuar false no cache hit — sem guardar a flag junto, o hit
+   * perdia a distinção e o front tratava sondagem parcial como definitiva.
+   */
+  verifiedFromCatalog: boolean;
+}
+
+export const SEASON_AVAILABILITY_TTL_MS = 1000 * 60 * 20; // 20 minutos (resultado completo)
+export const SEASON_AVAILABILITY_PROBED_TTL_MS = 1000 * 60 * 5; // sondagem completa: 5 minutos
+export const SEASON_AVAILABILITY_NEGATIVE_TTL_MS = 1000 * 60; // vazio/parcial transitório: 60s
+
+/**
+ * Política pura de TTL do /api/check-season.
+ *
+ * Resultado vazio ou parcial (catálogo ainda sem a temporada, ou sondagem de
+ * rede que falhou no meio) NÃO pode ficar 20 min no cache: um episódio que
+ * entra no ar / uma falha transitória de probe ficaria escondido esse tempo
+ * todo. Esses casos ganham só um TTL negativo curto (60s), suficiente para
+ * não martelar a origem em rajada sem congelar a grade. Resultado completo
+ * do catálogo mantém 20 min; sondagem que achou todos os episódios pedidos
+ * fica 5 min (não é definitiva, a origem pode cair).
+ */
+export function seasonAvailabilityCacheTtlMs(input: {
+  episodeCount: number;
+  requestedCount: number;
+  verifiedFromCatalog: boolean;
+}): number {
+  const complete = input.requestedCount > 0 && input.episodeCount >= input.requestedCount;
+  if (!complete) return SEASON_AVAILABILITY_NEGATIVE_TTL_MS;
+  return input.verifiedFromCatalog
+    ? SEASON_AVAILABILITY_TTL_MS
+    : SEASON_AVAILABILITY_PROBED_TTL_MS;
+}
+
+export const seasonAvailabilityCache = new LRUCache<string, SeasonAvailabilityCacheEntry>({
   max: 200,
-  ttl: 1000 * 60 * 20, // 20 minutos
+  ttl: SEASON_AVAILABILITY_TTL_MS,
 });
 
 // 6. TMDB Response Cache - acelera o catálogo para Smart TVs e conexões lentas

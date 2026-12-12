@@ -16,6 +16,7 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
   buildStreamberryWrapperHtml,
+  clearStreamberryCache,
   isSafeStreamberryMediaUrl,
   isStreamberryCdnUrl,
   resolveStreamberryProviderStream,
@@ -24,6 +25,111 @@ import {
 } from "../services/streamberryResolver";
 
 export const streamberryRouter = Router();
+
+/** Playlist HLS pelo conteúdo (cobre variante extensionless, sem .m3u8). */
+export function isStreamberryManifestText(text: string): boolean {
+  return String(text || "").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+}
+
+/** Status que indicam URL/token de resolução morto (cache deve cair). */
+export function isStreamberryUpstreamGoneStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+/**
+ * A invalidação é global (clearStreamberryCache não aceita chave) e um
+ * token morto gera rajada de 403/404 de segmentos: no máximo uma limpeza
+ * a cada 30s, senão cada segmento derruba o cache de todos os títulos e
+ * vira tempestade de re-resolução.
+ */
+export function shouldInvalidateStreamberryCache(
+  status: number,
+  lastInvalidationAt: number,
+  now: number
+): boolean {
+  return isStreamberryUpstreamGoneStatus(status) && now - lastInvalidationAt >= 30000;
+}
+
+let lastStreamberryCacheInvalidationAt = 0;
+function invalidateStreamberryCacheThrottled(status: number): void {
+  const now = Date.now();
+  if (!shouldInvalidateStreamberryCache(status, lastStreamberryCacheInvalidationAt, now)) return;
+  lastStreamberryCacheInvalidationAt = now;
+  clearStreamberryCache();
+}
+
+/**
+ * Content-Type de segmento streamberry. Alguns CDNs mascaram TS como
+ * text/css ou image/* (vira video/mp2t), mas .m4s/.aac/.vtt/.mp4 não
+ * podem ser forçados a mp2t — a extensão decide nesses casos.
+ */
+export function resolveStreamberrySegmentContentType(
+  url: string,
+  upstreamContentType: string
+): string {
+  let pathname = "";
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
+  }
+  if (/\.(m4s|mp4|m4v)$/.test(pathname)) return "video/mp4";
+  if (/\.aac$/.test(pathname)) return "audio/aac";
+  if (/\.mp3$/.test(pathname)) return "audio/mpeg";
+  if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
+  if (/\.(ts|m2ts)$/.test(pathname)) return "video/mp2t";
+  const ct = String(upstreamContentType || "").toLowerCase();
+  return /^(?:video\/|audio\/|application\/octet-stream)/.test(ct) ? ct : "video/mp2t";
+}
+
+const SEGMENT_IDLE_TIMEOUT_MS = 12000;
+
+/**
+ * Próximo chunk com timeout de OCIOSIDADE do upstream. O relógio só corre
+ * enquanto esperamos o upstream; enquanto o cliente drena (backpressure),
+ * nenhum timer está armado — cliente lento não é punido, upstream travado é.
+ * (O arm-on-data anterior abortava cliente lento: com o buffer cheio, os
+ * eventos de data param e o idle disparava contra quem só estava devagar.)
+ */
+async function nextChunkWithIdleTimeout(
+  iterator: AsyncIterator<Buffer>,
+  idleMs: number,
+  onStall: () => void
+): Promise<IteratorResult<Buffer>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      iterator.next(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          onStall();
+          reject(new Error("upstream idle timeout"));
+        }, idleMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Escreve respeitando backpressure; false se o cliente já foi embora. */
+async function writeChunkRespectingBackpressure(res: Response, chunk: Buffer): Promise<boolean> {
+  if (res.writableEnded || res.destroyed) return false;
+  if (res.write(chunk)) return true;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
+  return !res.writableEnded && !res.destroyed;
+}
+
 
 const STREAM_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -173,26 +279,104 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       checkPrivateHost: isPrivateOrLocalHost,
       validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
     });
-    if (timer) clearTimeout(timer);
-
     if (!upstream.ok && upstream.status !== 206) {
+      if (timer) clearTimeout(timer);
+      // 401/403/404/410 = URL resolvida morta/expirada: derruba o cache de
+      // resolução (throttled) para a próxima abertura re-resolver em vez de
+      // reusar o mesmo m3u8 morto até o TTL.
+      invalidateStreamberryCacheThrottled(upstream.status);
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
     const finalUrl = upstream.url || targetUrl;
     const ct = (upstream.headers.get("content-type") || "").toLowerCase();
     const isManifest =
-      /\.m3u8(\?|$)/i.test(finalUrl) ||
+      /\.m3u8?(\?|$)/i.test(finalUrl) ||
       ct.includes("mpegurl") ||
       ct.includes("vnd.apple");
 
     if (isManifest) {
+      // O timer inicial continua armado durante a leitura do corpo:
+      // manifesto é pequeno, o teto total não pune cliente lento (a
+      // resposta só sai depois de lida) e evita corpo pendurado.
       const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+      if (timer) clearTimeout(timer);
       if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite");
-      const trimmed = text.trimStart();
-      if (!trimmed.startsWith("#EXTM3U") || trimmed.startsWith("<")) {
+      if (!isStreamberryManifestText(text)) {
+        // 200 com HTML de login/erro = resolução morta disfarçada: mesma
+        // invalidação dos status "gone" (404 é só o código sentinela aqui).
+        invalidateStreamberryCacheThrottled(404);
         return res.status(502).send("Manifesto HLS inválido");
       }
+      const rewritten = rewriteStreamberryPlaylist(text, finalUrl, (absUrl) =>
+        buildSignedHlsUrl(absUrl, referer)
+      );
+      res.status(200);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-cache");
+      return res.send(rewritten);
+    }
+
+    if (!upstream.body) {
+      if (timer) clearTimeout(timer);
+      return res.end();
+    }
+    const nodeStream = Readable.fromWeb(upstream.body as any);
+    const iterator = nodeStream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+    const stall = () => {
+      controller.abort();
+      nodeStream.destroy();
+    };
+    res.once("close", () => {
+      if (!res.writableEnded) stall();
+    });
+
+    // Primeiro chunk decide: playlist extensionless (sem .m3u8 e sem CT de
+    // manifesto) com conteúdo #EXTM3U é manifesto, não segmento mp2t.
+    // Peek mínimo: "#EXTM3U" pode vir partido entre chunks pequenos.
+    const peekChunks: Buffer[] = [];
+    let peekBytes = 0;
+    let peekDone = false;
+    while (peekBytes < 16 && !peekDone) {
+      const part = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
+      if (part.done) peekDone = true;
+      else {
+        const buf = Buffer.from(part.value as any);
+        peekChunks.push(buf);
+        peekBytes += buf.byteLength;
+      }
+    }
+    const first = { done: peekDone && peekBytes === 0, value: Buffer.concat(peekChunks) };
+    if (timer) clearTimeout(timer);
+    const firstChunk: Buffer | null = first.done ? null : first.value;
+    const hasRange = typeof req.headers.range === "string" && !!req.headers.range;
+
+    if (
+      firstChunk &&
+      upstream.status === 200 &&
+      !hasRange &&
+      isStreamberryManifestText(firstChunk.toString("utf-8"))
+    ) {
+      const chunks: Buffer[] = [firstChunk];
+      let total = firstChunk.byteLength;
+      const deadline = Date.now() + SEGMENT_IDLE_TIMEOUT_MS;
+      for (;;) {
+        const next = await nextChunkWithIdleTimeout(
+          iterator,
+          Math.max(1, deadline - Date.now()),
+          stall
+        );
+        if (next.done) break;
+        const buf = Buffer.from(next.value as any);
+        total += buf.byteLength;
+        if (total > 2 * 1024 * 1024) {
+          stall();
+          return res.status(502).send("Manifesto HLS excedeu limite");
+        }
+        chunks.push(buf);
+      }
+      const text = Buffer.concat(chunks).toString("utf-8");
       const rewritten = rewriteStreamberryPlaylist(text, finalUrl, (absUrl) =>
         buildSignedHlsUrl(absUrl, referer)
       );
@@ -206,42 +390,38 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     res.status(upstream.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=300");
-    // Alguns CDNs (ex.: Vidara) mascaram segmentos MPEG-TS como text/css ou image/*;
-    // normalizar para video/mp2t garante reprodução nativa em Safari/iOS/Smart TVs com nosniff.
-    const isMediaContentType = /^(?:video\/|audio\/|application\/octet-stream)/i.test(ct);
-    res.setHeader("Content-Type", isMediaContentType ? ct : "video/mp2t");
+    // CDN mascara TS como text/css ou image/* (vira mp2t), mas .m4s/.aac/
+    // .vtt mantêm o tipo real pela extensão.
+    res.setHeader("Content-Type", resolveStreamberrySegmentContentType(finalUrl, ct));
     const cl = upstream.headers.get("content-length");
     if (cl) res.setHeader("Content-Length", cl);
     const cr = upstream.headers.get("content-range");
     if (cr) res.setHeader("Content-Range", cr);
 
-    if (!upstream.body) return res.end();
-    const nodeStream = Readable.fromWeb(upstream.body as any);
-    arm(12000);
-    nodeStream.on("data", () => arm(12000));
-    const cleanupStream = () => {
-      if (timer) clearTimeout(timer);
-      nodeStream.destroy();
-    };
-    res.once("close", cleanupStream);
-    nodeStream.once("end", () => {
-      if (timer) clearTimeout(timer);
-    });
-    nodeStream.on("error", () => {
-      if (timer) clearTimeout(timer);
-      if (!res.headersSent) res.status(502).end();
-      else res.destroy();
-    });
-    nodeStream.pipe(res);
+    if (firstChunk && !(await writeChunkRespectingBackpressure(res, firstChunk))) {
+      stall();
+      return;
+    }
+    for (;;) {
+      const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
+      if (next.done) break;
+      if (!(await writeChunkRespectingBackpressure(res, Buffer.from(next.value as any)))) {
+        stall();
+        return;
+      }
+    }
+    return res.end();
   } catch (err: any) {
     if (timer) clearTimeout(timer);
     if (err instanceof RedirectBlockedError) {
       if (!res.headersSent) return res.status(err.statusCode).send(err.message);
       return;
     }
+    if (res.destroyed || res.writableEnded) return;
     if (!res.headersSent) {
       return res.status(502).send("Streamberry HLS proxy error");
     }
+    if (!res.writableEnded) res.destroy();
   }
 });
 

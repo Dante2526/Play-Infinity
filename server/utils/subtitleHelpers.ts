@@ -15,23 +15,73 @@ export interface SubtitleCatAnchor {
 }
 
 /**
- * Decodifica bytes de `.srt` tentando UTF-8 estrito primeiro e caindo para
- * Windows-1252 (ISO-8859-1 estendido), muito comum em legendas PT-BR antigas
- * onde acentos (`é`, `ç`, `ã`) viravam `` ao decodificar direto em UTF-8.
+ * Decodifica bytes de `.srt` respeitando BOM: UTF-16LE (FF FE) e UTF-16BE
+ * (FE FF) são decodificados como UTF-16 (sem isso, cada caractere ASCII
+ * vira "X\0" e os acentos viram mojibake); UTF-8 (EF BB BF ou sem BOM) é
+ * tentado de forma estrita, caindo para Windows-1252 (ISO-8859-1
+ * estendido), muito comum em legendas PT-BR antigas onde acentos
+ * (`é`, `ç`, `ã`) viravam `` ao decodificar direto em UTF-8.
  */
 export function decodeSubtitleBuffer(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes).replace(/^\uFEFF/, "");
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(bytes).replace(/^\uFEFF/, "");
+  }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
   } catch {
     return new TextDecoder("windows-1252").decode(bytes);
   }
 }
 
 /**
+ * Normaliza um timestamp de legenda para `HH:MM:SS.mmm`. Aceita
+ * `HH:MM:SS,mmm`/`H:MM:SS.mmm` e também `MM:SS,mmm` (sem horas, comum em
+ * SRT de episódios curtos/animes), inclusive minutos totais acima de 59
+ * (ex.: `75:30,500` → `01:15:30.500`). Retorna null se inválido
+ * (segundos/minutos fora de faixa quando há horas).
+ */
+export function normalizeSubtitleTimestamp(raw: string): string | null {
+  const m = String(raw || "").trim().match(/^(?:(\d{1,3}):)?(\d{1,3}):(\d{2})[,.](\d{3})$/);
+  if (!m) return null;
+  const hasHours = m[1] !== undefined;
+  const hours = hasHours ? Number(m[1]) : 0;
+  const minutes = Number(m[2]);
+  const seconds = Number(m[3]);
+  if (seconds > 59) return null;
+  if (hasHours && minutes > 59) return null;
+  const totalMinutes = hours * 60 + minutes;
+  const hh = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
+  const mm = String(totalMinutes % 60).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return `${hh}:${mm}:${ss}.${m[4]}`;
+}
+
+/**
+ * Conta cues num VTT/SRT convertido, aceitando timestamps com ou sem
+ * horas (`HH:MM:SS.mmm -->` e `MM:SS.mmm -->`).
+ */
+export function countVttCues(vtt: string): number {
+  return (String(vtt || "").match(/(?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3}\s+-->/g) || []).length;
+}
+
+/**
+ * TTL do cache negativo de legendas: miss por falha transitória de
+ * upstream expira rápido (1 min) para não esconder legenda que existe;
+ * "não encontrada" após busca completa dura um pouco mais (5 min), ainda
+ * curto para títulos recém-lançados ganharem legenda sem esperar 10 min.
+ */
+export function subtitleMissTtlMs(kind: "transient" | "not_found"): number {
+  return kind === "transient" ? 60 * 1000 : 5 * 60 * 1000;
+}
+
+/**
  * Converte SRT (ou VTT já existente) em WEBVTT padronizado.
- * Aceita BOM `\uFEFF`, `\r\n`, índice numérico com espaços e timestamps com
- * 1 ou 2 dígitos de hora separados por `,` ou `.`.
+ * Aceita BOM `\uFEFF`, `\r\n`, índice numérico com espaços e timestamps
+ * `HH:MM:SS,mmm` ou `MM:SS,mmm` (normalizados para `HH:MM:SS.mmm`).
  */
 export function srtToVtt(srt: string): string {
   const normalized = srt.replace(/^\uFEFF/, "").replace(/\r\n|\r/g, "\n");
@@ -41,7 +91,7 @@ export function srtToVtt(srt: string): string {
 
   const lines = normalized.split("\n");
   const out: string[] = ["WEBVTT", ""];
-  const timeRe = /^\s*(\d{1,2}):(\d{2}:\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}:\d{2})[,.](\d{3})(.*)$/;
+  const timeRe = /^\s*((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})\s*-->\s*((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})(.*)$/;
 
   let i = 0;
   while (i < lines.length) {
@@ -52,10 +102,10 @@ export function srtToVtt(srt: string): string {
     }
 
     const m = line.match(timeRe);
-    if (m) {
-      const start = `${m[1].padStart(2, "0")}:${m[2]}.${m[3]}`;
-      const end = `${m[4].padStart(2, "0")}:${m[5]}.${m[6]}`;
-      const settings = m[7] ? m[7].trimEnd() : "";
+    const start = m ? normalizeSubtitleTimestamp(m[1]) : null;
+    const end = m ? normalizeSubtitleTimestamp(m[2]) : null;
+    if (m && start && end) {
+      const settings = m[3] ? m[3].trimEnd() : "";
       out.push(`${start} --> ${end}${settings}`);
       i++;
       while (i < lines.length && lines[i].trim() !== "") {

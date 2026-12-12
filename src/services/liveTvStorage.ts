@@ -1,4 +1,4 @@
-import { LiveChannel, INITIAL_LIVE_CHANNELS } from '../data/liveChannels';
+import { LiveChannel, INITIAL_LIVE_CHANNELS, dedupeLiveServers, normalizeLiveSearchText } from '../data/liveChannels';
 import { getLocalChannelSettings, mergeChannelsWithSettings } from './liveChannelService';
 import { resolveChannelLogo } from '../utils/channelLogos';
 import { getLiveCatalogue } from './liveCatalogue';
@@ -10,7 +10,9 @@ const LAST_CHANNEL_KEY = 'play_infinity_last_channel_id';
 export function getFavoriteChannelIds(): string[] {
   try {
     const raw = localStorage.getItem(FAVORITES_KEY);
-    return raw ? JSON.parse(raw) : ['premiere-1', 'ge-fast', 'globo'];
+    if (!raw) return ['premiere-1', 'ge-fast', 'globo'];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id) : ['premiere-1', 'ge-fast', 'globo'];
   } catch (err) {
     console.error("Erro em liveTvStorage (getFavorites):", err);
     return ['premiere-1', 'ge-fast'];
@@ -29,10 +31,56 @@ export function toggleFavoriteChannel(channelId: string): boolean {
   return !exists;
 }
 
+const LIVE_CATEGORIES = new Set(['Esportes', 'TV Aberta', 'Notícias', 'Filmes & Séries', 'Infantil', 'Variedades']);
+
+/** Valida/migra um canal vindo do localStorage; null = descartar sem quebrar a página. */
+export function sanitizeStoredLiveChannel(raw: unknown): LiveChannel | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const c = raw as Record<string, unknown>;
+  if (typeof c.id !== 'string' || !c.id || typeof c.name !== 'string' || !c.name.trim()) return null;
+  if (!Array.isArray(c.servers)) return null;
+  const servers = dedupeLiveServers(c.servers.filter((srv): srv is LiveChannel['servers'][number] =>
+    !!srv && typeof srv === 'object' && typeof (srv as any).url === 'string' && !!(srv as any).url.trim()
+  ).map((srv: any) => ({
+    name: typeof srv.name === 'string' && srv.name ? srv.name : 'Servidor',
+    url: srv.url.trim(),
+    isProxy: !!srv.isProxy,
+    ...(srv.isEmbed ? { isEmbed: true } : {}),
+    ...(typeof srv.referer === 'string' && srv.referer ? { referer: srv.referer } : {}),
+    ...(typeof srv.userAgent === 'string' && srv.userAgent ? { userAgent: srv.userAgent } : {}),
+  })));
+  if (!servers.length) return null;
+  return {
+    id: c.id,
+    name: c.name.trim(),
+    category: (typeof c.category === 'string' && LIVE_CATEGORIES.has(c.category) ? c.category : 'Variedades') as LiveChannel['category'],
+    logo: typeof c.logo === 'string' ? c.logo : '',
+    currentProgram: typeof c.currentProgram === 'string' ? c.currentProgram : undefined,
+    quality: c.quality === '1080p' || c.quality === '720p' ? c.quality : 'HD',
+    isCustom: true,
+    servers,
+    description: typeof c.description === 'string' ? c.description : undefined,
+    substituteLabel: typeof c.substituteLabel === 'string' ? c.substituteLabel : undefined,
+  };
+}
+
+export function sanitizeStoredLiveChannels(raw: unknown): LiveChannel[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: LiveChannel[] = [];
+  for (const item of raw) {
+    const ch = sanitizeStoredLiveChannel(item);
+    if (!ch || seen.has(ch.id)) continue;
+    seen.add(ch.id);
+    out.push(ch);
+  }
+  return out;
+}
+
 export function getCustomChannels(): LiveChannel[] {
   try {
     const raw = localStorage.getItem(CUSTOM_CHANNELS_KEY);
-    return raw ? JSON.parse(raw) : [];
+    return raw ? sanitizeStoredLiveChannels(JSON.parse(raw)) : [];
   } catch (err) {
     console.error("Erro em liveTvStorage (getCustomChannels):", err);
     return [];
@@ -84,7 +132,7 @@ export function getAllChannels(): LiveChannel[] {
     if (blockedIds.includes(c.id) || (c as any).category === '+18' || (c as any).category === 'Adultos') {
       return false;
     }
-    const hasBrokenUrl = c.servers?.some(s => s.url.includes('plu-6102e04e9ab1db0007a980a1') || s.url.includes('mediatailor'));
+    const hasBrokenUrl = c.servers?.some(s => typeof s.url === 'string' && (s.url.includes('plu-6102e04e9ab1db0007a980a1') || s.url.includes('mediatailor')));
     // Se o canal estiver no catálogo oficial e tiver apenas 1 servidor antigo ou url problemática, prioriza o catálogo oficial atualizado
     if (initialMap.has(c.id) && (hasBrokenUrl || (c.servers && c.servers.length < 2))) {
       return false;
@@ -124,16 +172,39 @@ export function setLastPlayedChannelId(channelId: string): void {
   }
 }
 
-/**
- * Analisa e extrai canais a partir de texto de lista M3U/M3U8
- */
-export function parseM3UPlaylist(m3uContent: string): LiveChannel[] {
-  const lines = m3uContent.split('\n');
-  const results: LiveChannel[] = [];
-  let currentMeta: Partial<LiveChannel> | null = null;
+/** ID estável de canal importado: mesmo nome+URL = mesmo ID entre importações. */
+export function stableImportedChannelId(name: string, url: string): string {
+  const slug = normalizeLiveSearchText(name).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'canal';
+  let hash = 5381;
+  const seed = `${normalizeLiveSearchText(name)}|${url.trim()}`;
+  for (let i = 0; i < seed.length; i++) hash = ((hash << 5) + hash + seed.charCodeAt(i)) >>> 0;
+  return `custom-${slug}-${hash.toString(36)}`;
+}
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+/**
+ * Analisa lista M3U/M3U8: #EXTINF, #EXTVLCOPT (http-referrer/http-user-agent),
+ * URLs relativas (resolvidas contra baseUrl quando informada; sem base,
+ * rota interna "/api/..." é aceita como está) e ID estável por nome+URL.
+ */
+export function parseM3UPlaylist(m3uContent: string, baseUrl?: string): LiveChannel[] {
+  const lines = (m3uContent || '').split(/\r?\n/);
+  const results: LiveChannel[] = [];
+  const seenIds = new Set<string>();
+  let currentMeta: (Partial<LiveChannel> & { referer?: string; userAgent?: string }) | null = null;
+
+  const resolveUrl = (raw: string): string | null => {
+    const value = raw.trim();
+    if (!value) return null;
+    if (/^https?:\/\//i.test(value) || value.startsWith('/api/')) return value;
+    if (baseUrl) {
+      try { return new URL(value, baseUrl).toString(); } catch { return null; }
+    }
+    // Relativa sem base não é reproduzível — descarta em vez de importar quebrada.
+    return null;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
     if (!line) continue;
 
     if (line.startsWith('#EXTINF:')) {
@@ -141,56 +212,63 @@ export function parseM3UPlaylist(m3uContent: string): LiveChannel[] {
       const name = nameMatch ? nameMatch[1].trim() : 'Canal Importado';
       const logoMatch = line.match(/tvg-logo="([^"]+)"/);
       const groupMatch = line.match(/group-title="([^"]+)"/);
-
       let category: LiveChannel['category'] = 'Variedades';
-      const grp = (groupMatch ? groupMatch[1] : '').toLowerCase();
-      const n = name.toLowerCase();
-
-      if (grp.includes('sport') || grp.includes('esporte') || n.includes('premiere') || n.includes('sport') || n.includes('espn') || n.includes('futebol')) {
-        category = 'Esportes';
-      } else if (grp.includes('aberta') || grp.includes('aberto') || n.includes('globo') || n.includes('sbt') || n.includes('record') || n.includes('band')) {
-        category = 'TV Aberta';
-      } else if (grp.includes('news') || grp.includes('noticia') || n.includes('news') || n.includes('jornal')) {
-        category = 'Notícias';
-      } else if (grp.includes('filme') || grp.includes('cinema') || grp.includes('serie') || n.includes('telecine') || n.includes('hbo') || n.includes('filme')) {
-        category = 'Filmes & Séries';
-      } else if (grp.includes('infantil') || grp.includes('kids') || grp.includes('anime') || grp.includes('desenho')) {
-        category = 'Infantil';
-      }
-
+      const grp = normalizeLiveSearchText(groupMatch ? groupMatch[1] : '');
+      const n = normalizeLiveSearchText(name);
+      if (grp.includes('sport') || grp.includes('esporte') || n.includes('premiere') || n.includes('sport') || n.includes('espn') || n.includes('futebol')) category = 'Esportes';
+      else if (grp.includes('aberta') || grp.includes('aberto') || n.includes('globo') || n.includes('sbt') || n.includes('record') || n.includes('band')) category = 'TV Aberta';
+      else if (grp.includes('news') || grp.includes('noticia') || n.includes('news') || n.includes('jornal')) category = 'Notícias';
+      else if (grp.includes('filme') || grp.includes('cinema') || grp.includes('serie') || n.includes('telecine') || n.includes('hbo') || n.includes('filme')) category = 'Filmes & Séries';
+      else if (grp.includes('infantil') || grp.includes('kids') || grp.includes('anime') || n.includes('desenho')) category = 'Infantil';
       currentMeta = {
         name,
         category,
         logo: logoMatch ? logoMatch[1] : '',
         quality: n.includes('1080') || n.includes('fhd') ? '1080p' : '720p',
-        isCustom: true
+        isCustom: true,
       };
-    } else if (line.startsWith('http') && currentMeta) {
-      const id = 'custom-' + Math.random().toString(36).substring(2, 9);
+      continue;
+    }
+
+    if (line.startsWith('#EXTVLCOPT:')) {
+      if (!currentMeta) continue;
+      const opt = line.slice('#EXTVLCOPT:'.length);
+      const eq = opt.indexOf('=');
+      if (eq < 0) continue;
+      const key = opt.slice(0, eq).trim().toLowerCase();
+      const value = opt.slice(eq + 1).trim();
+      if (key === 'http-referrer' || key === 'http-referer') currentMeta.referer = value;
+      if (key === 'http-user-agent') currentMeta.userAgent = value;
+      continue;
+    }
+
+    if (line.startsWith('#')) continue;
+    if (!currentMeta) continue;
+    const url = resolveUrl(line);
+    if (!url) { currentMeta = null; continue; }
+    const name = currentMeta.name || 'Canal M3U';
+    const id = stableImportedChannelId(name, url);
+    if (!seenIds.has(id)) {
+      seenIds.add(id);
+      const extra = {
+        ...(currentMeta.referer ? { referer: currentMeta.referer } : {}),
+        ...(currentMeta.userAgent ? { userAgent: currentMeta.userAgent } : {}),
+      };
       results.push({
         id,
-        name: currentMeta.name || 'Canal M3U',
+        name,
         category: currentMeta.category || 'Variedades',
         logo: currentMeta.logo || 'https://images.unsplash.com/photo-1593784991095-a205069470b6?w=320&auto=format&fit=crop&q=80',
         currentProgram: 'Transmissão Ao Vivo Importada M3U',
         quality: currentMeta.quality || 'HD',
         isCustom: true,
-        servers: [
-          {
-            name: 'Servidor Proxy (Recomendado)',
-            url: line,
-            isProxy: true
-          },
-          {
-            name: 'Servidor Direto',
-            url: line,
-            isProxy: false
-          }
-        ]
+        servers: dedupeLiveServers([
+          { name: 'Servidor Proxy (Recomendado)', url, isProxy: !url.startsWith('/api/'), ...extra },
+          { name: 'Servidor Direto', url, isProxy: false, ...extra },
+        ]),
       });
-      currentMeta = null;
     }
+    currentMeta = null;
   }
-
   return results;
 }

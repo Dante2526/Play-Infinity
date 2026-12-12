@@ -1,5 +1,10 @@
 import type { Request, Response } from 'express';
-import { Readable } from 'node:stream';
+import { once } from 'node:events';
+
+/** Status que provam token/arquivo morto: invalidar cache e renovar 1x. */
+export function isStreamtapeMediaTokenInvalidStatus(status: number | undefined | null): boolean {
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
 
 function allowedMediaUrl(value: string) {
   try {
@@ -14,6 +19,9 @@ function allowedMediaUrl(value: string) {
 export async function proxyStreamtapeMedia(req: Request, res: Response, options: {
   url: string; fileId: string;
   refresh: (fileId: string) => Promise<string | null>;
+  /** Chamado quando o upstream prova que a URL morreu (401/403/404/410 ou
+   * página HTML/JSON no lugar do vídeo): quem chama apaga essa URL do cache. */
+  invalidate?: (fileId: string, url: string, status: number) => void;
   timeoutMs?: number;
   observe?: (ok: boolean, latencyMs?: number) => void;
 }) {
@@ -26,12 +34,16 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
   };
   let controller: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let source: Readable | undefined;
   let disconnected = false;
-  const stop = () => { disconnected = true; clearTimeout(timer); controller?.abort(); source?.destroy(); };
+  const client = new AbortController();
+  const stop = () => {
+    disconnected = true;
+    clearTimeout(timer);
+    controller?.abort();
+    if (!client.signal.aborted) client.abort();
+  };
   req.once('aborted', stop);
   res.once('close', stop);
-  const armTimeout = () => { clearTimeout(timer); timer = setTimeout(() => controller?.abort(), timeoutMs); };
   let url = options.url;
   try {
     for (let attempt = 0; attempt < 2 && !disconnected; attempt++) {
@@ -48,7 +60,10 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         if (disconnected) return;
       }
       const rejectedMedia = upstream?.ok && /text\/html|application\/json/i.test(upstream.headers.get('content-type') || '');
-      const retryable = !upstream || rejectedMedia || [403, 404, 410, 429, 500, 502, 503, 504].includes(upstream.status);
+      const tokenInvalid = !!upstream && (isStreamtapeMediaTokenInvalidStatus(upstream.status) || rejectedMedia);
+      if (tokenInvalid && options.fileId) options.invalidate?.(options.fileId, url, upstream!.status);
+      const retryable = !upstream || rejectedMedia || isStreamtapeMediaTokenInvalidStatus(upstream.status) ||
+        [429, 500, 502, 503, 504].includes(upstream.status);
       if (retryable) options.observe?.(false);
       else if (upstream?.ok) options.observe?.(true, Date.now() - started);
       if (attempt === 0 && retryable && options.fileId) {
@@ -70,12 +85,37 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         if (value !== null) res.setHeader(key, value);
       }
       if (!upstream.body) { res.end(); return; }
-      source = Readable.fromWeb(upstream.body as any);
-      source.on('data', armTimeout);
-      source.once('end', () => clearTimeout(timer));
-      source.once('error', () => { options.observe?.(false); clearTimeout(timer); controller?.abort(); res.destroy(); });
-      armTimeout();
-      source.pipe(res);
+      // Idle-timeout só enquanto espera bytes do upstream (reader.read),
+      // nunca enquanto espera o drain de um cliente lento — mesmo padrão do
+      // MixDrop. Com pipe()+timer por 'data', backpressure do celular
+      // pausava a origem e o timer matava um stream saudável.
+      const reader = upstream.body.getReader();
+      try {
+        while (!disconnected) {
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          let chunk: ReadableStreamReadResult<Uint8Array>;
+          try {
+            chunk = await Promise.race([
+              reader.read(),
+              new Promise<never>((_, reject) => {
+                idleTimer = setTimeout(() => {
+                  reject(new Error('CDN stopped sending bytes'));
+                  controller?.abort();
+                }, timeoutMs);
+              }),
+            ]);
+          } finally { clearTimeout(idleTimer); }
+          if (chunk.done) { res.end(); return; }
+          if (!chunk.value.byteLength) continue;
+          if (!res.write(chunk.value)) await once(res, 'drain', { signal: client.signal });
+        }
+      } catch {
+        options.observe?.(false);
+        controller?.abort();
+        if (!disconnected) res.destroy();
+      } finally {
+        void reader.cancel().catch(() => {});
+      }
       return;
     }
   } catch {
@@ -84,5 +124,9 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
     if (disconnected) return;
     if (res.headersSent) res.destroy();
     else res.status(502).end('Erro de comunicação com o StreamTape.');
+  } finally {
+    clearTimeout(timer);
+    req.off('aborted', stop);
+    res.off('close', stop);
   }
 }

@@ -1,5 +1,7 @@
 interface SignalResult {
   online: boolean;
+  /** true quando nada foi sondado (embed/sem URL) — nem online nem fora do ar. */
+  unknown?: boolean;
   statusCode: number;
   error?: string;
   providerDown?: boolean;
@@ -58,12 +60,11 @@ export async function probeChannelServers(
     if (last.online) return last;
     if (last.providerDown) providerFailure = last;
   }
-  // Canal 100% embed (MinhaTela e provedores de iframe): não existe playlist
-  // HLS nossa para sondar — o player de terceiros gerencia o sinal dentro do
-  // iframe (mesma semântica do LivePlayerModal: embed = online por definição).
-  // Sem isso, o Sentinela acusaria "fora do ar" em canal que nunca foi testável.
-  if (probed === 0 && servers.length > 0) {
-    return { online: true, statusCode: 0, error: 'Embed (sem probe HLS)' };
+  // Nada sondável (100% embed, sem URL ou só Xtream pulado): estado é
+  // DESCONHECIDO — nunca "online" (painel verde com canal preto) nem
+  // "fora do ar" (alerta falso). Quem consome deve tratar unknown à parte.
+  if (probed === 0) {
+    return { online: false, unknown: true, statusCode: 0, error: 'Sem sinal HLS verificável (não sondado)' };
   }
   return providerFailure || last;
 }

@@ -9,13 +9,143 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { validateSafeUrl, sanitizeString, isSuperflixDetected, isPrivateOrLocalIp, isPrivateOrLocalHost, isAllowedLiveStreamingDomain, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
-import { animeDirectStreamCache, vixsrcStreamCache, liveChunkCache, liveVariantRefreshCache, seasonAvailabilityCache } from "../utils/caches";
+import { animeDirectStreamCache, vixsrcStreamCache, liveChunkCache, liveVariantRefreshCache, seasonAvailabilityCache, seasonAvailabilityCacheTtlMs } from "../utils/caches";
 import { Readable } from "stream";
 import { getFirestore, doc, setDoc } from "firebase/firestore";
 import { checkVidsrcSeason } from "./vidsrcRoutes";
 import { checkVipSeason, checkVizerSeason, getEncontreiSeasonEpisodes, verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 import { loadNixplayCatalog, resolveNixplaySeriesId } from "../services/nixplayCatalog";
 import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
+
+/**
+ * Filtra as linhas de uma playlist live: remove lixo HTML/WARNING e variantes
+ * #EXT-X-STREAM-INF abaixo de 480p (o ABR pode cair até 480p em rede instável).
+ *
+ * Se TODAS as variantes forem <480p (canal só SD), mantém ao menos a menor —
+ * antes o master saía sem nenhuma variante e o canal nunca abria. Variante
+ * sem RESOLUTION é mantida (não dá para afirmar que é baixa).
+ *
+ * A MESMA função é aplicada no rewrite do master e na renovação de variante
+ * (vidx): o índice que o player vê é o da playlist filtrada, então a
+ * renovação precisa contar sobre a lista filtrada, senão uma variante <480p
+ * removida desalinhava o vidx e a renovação devolvia a variante errada.
+ */
+export function filterLivePlaylistLines(lines: string[]): string[] {
+  const variantHeight = (trimmed: string): number | null => {
+    const match = trimmed.match(/RESOLUTION=\d+x(\d+)/i);
+    return match ? parseInt(match[1], 10) : null;
+  };
+  const isJunk = (trimmed: string): boolean =>
+    trimmed.startsWith("<") || trimmed.includes("</") || trimmed.includes("WARNING");
+
+  // 1ª passada: quais tags STREAM-INF ficam.
+  const keptVariantTags = new Set<number>();
+  let smallestLowTag = -1;
+  let smallestLowHeight = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed.startsWith("#EXT-X-STREAM-INF:")) continue;
+    const height = variantHeight(trimmed);
+    if (height === null || height >= 480) {
+      keptVariantTags.add(i);
+    } else if (height < smallestLowHeight) {
+      smallestLowHeight = height;
+      smallestLowTag = i;
+    }
+  }
+  if (keptVariantTags.size === 0 && smallestLowTag >= 0) {
+    keptVariantTags.add(smallestLowTag);
+  }
+
+  // 2ª passada: monta a saída pulando tag removida + sua URI associada.
+  const filteredLines: string[] = [];
+  let skipNextLine = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      filteredLines.push(line);
+      continue;
+    }
+    if (isJunk(trimmed)) continue;
+
+    if (skipNextLine && !trimmed.startsWith("#")) {
+      skipNextLine = false;
+      continue; // URI da variante removida
+    }
+    skipNextLine = false;
+
+    if (trimmed.startsWith("#EXT-X-STREAM-INF:") && !keptVariantTags.has(i)) {
+      skipNextLine = true;
+      continue;
+    }
+    filteredLines.push(line);
+  }
+  return filteredLines;
+}
+
+/**
+ * Extrai a URL absoluta da variante `vidx` de um master live recém-buscado,
+ * contando na MESMA ordem filtrada que o rewrite entregou ao player
+ * (filterLivePlaylistLines). Só contam URIs logo após #EXT-X-STREAM-INF;
+ * master malformado sem essas tags cai no comportamento legado (toda linha
+ * não-# é candidata). Retorna "" se o índice não existir.
+ */
+export function extractLiveMasterVariantUrl(masterText: string, vidx: string, baseUrl: string): string {
+  const wanted = parseInt(vidx, 10);
+  if (!Number.isInteger(wanted) || wanted < 0) return "";
+  const lines = filterLivePlaylistLines(String(masterText || "").split("\n"));
+  const variantUris: string[] = [];
+  const looseUris: string[] = [];
+  let lastTag = "";
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#")) {
+      lastTag = trimmed.split(":")[0];
+      continue;
+    }
+    looseUris.push(trimmed);
+    if (lastTag === "#EXT-X-STREAM-INF") variantUris.push(trimmed);
+  }
+  const uri = (variantUris.length > 0 ? variantUris : looseUris)[wanted];
+  if (!uri) return "";
+  try {
+    return uri.startsWith("http") ? uri : new URL(uri, baseUrl).toString();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Content-Type de um segmento live explícito. A extensão manda quando o
+ * upstream mascara o tipo (CDN devolvendo .m4s/.aac/.vtt como text/css ou
+ * image/*): forçar video/MP2T em init segment fMP4, faixa AAC ou legenda
+ * VTT quebra player nativo/Safari com nosniff. Sem extensão conhecida,
+ * mantém o Content-Type plausível do upstream e só cai para MP2T no resto.
+ */
+export function resolveLiveSegmentContentType(url: string, upstreamContentType: string): string {
+  let pathname = "";
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
+  }
+  if (/\.(m4s|mp4|m4v)$/.test(pathname)) return "video/mp4";
+  if (/\.aac$/.test(pathname)) return "audio/aac";
+  if (/\.mp3$/.test(pathname)) return "audio/mpeg";
+  if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
+  if (/\.(ts|m2ts)$/.test(pathname)) return "video/MP2T";
+  const ct = String(upstreamContentType || "").toLowerCase();
+  if (
+    ct.includes("mp4") || ct.includes("aac") || ct.includes("octet-stream") ||
+    ct.startsWith("video/") || ct.startsWith("audio/") || ct.includes("text/vtt")
+  ) {
+    return upstreamContentType;
+  }
+  return "video/MP2T";
+}
 
 const router = Router();
 
@@ -2732,6 +2862,11 @@ const router = Router();
           availableEpisodes: cached.episodes,
           totalAvailable: cached.episodes.length,
           cached: true,
+          // Preserva a origem do resultado: sondagem parcial em cache NÃO
+          // vira "verificada" só porque veio do cache (o front ocultaria
+          // episódios reais). Entrada legada sem a flag é tratada como não
+          // verificada, o lado seguro.
+          verifiedFromCatalog: cached.verifiedFromCatalog === true,
         });
       }
 
@@ -2751,7 +2886,13 @@ const router = Router();
       // Se o catálogo não tem NENHUM episódio para esta temporada, retorna vazio imediatamente
       // (evita false positives de live checks que ignoram o parâmetro 'season')
       if (catalogEpisodeNumbers.size === 0) {
-        seasonAvailabilityCache.set(cacheKey, { episodes: [], timestamp: Date.now() });
+        // Negativo do catálogo: TTL curto (a temporada pode entrar no
+        // catálogo a qualquer momento), não os 20 min do resultado completo.
+        seasonAvailabilityCache.set(
+          cacheKey,
+          { episodes: [], timestamp: Date.now(), verifiedFromCatalog: true },
+          { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: 0, requestedCount: count, verifiedFromCatalog: true }) }
+        );
         return res.json({
           success: true,
           id: tmdbId,
@@ -2766,7 +2907,11 @@ const router = Router();
       // Se temos todos os episódios solicitados já no catálogo local, podemos retornar direto
       if (catalogEpisodeNumbers.size >= count) {
         const sortedEps = Array.from(catalogEpisodeNumbers).sort((a, b) => a - b);
-        seasonAvailabilityCache.set(cacheKey, { episodes: sortedEps, timestamp: Date.now() });
+        seasonAvailabilityCache.set(
+          cacheKey,
+          { episodes: sortedEps, timestamp: Date.now(), verifiedFromCatalog: true },
+          { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: sortedEps.length, requestedCount: count, verifiedFromCatalog: true }) }
+        );
         return res.json({
           success: true,
           id: tmdbId,
@@ -2912,7 +3057,15 @@ const router = Router();
         ])
       ).sort((a, b) => a - b);
 
-      seasonAvailabilityCache.set(cacheKey, { episodes: availableEpisodes, timestamp: Date.now() });
+      // Sondagem vazia/parcial é transitória (falha de probe != episódio
+      // inexistente): TTL negativo curto em vez de congelar a grade por
+      // 20 min. Só sondagem completa ganha TTL maior — e mesmo assim
+      // continua verifiedFromCatalog=false no hit.
+      seasonAvailabilityCache.set(
+        cacheKey,
+        { episodes: availableEpisodes, timestamp: Date.now(), verifiedFromCatalog: false },
+        { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: availableEpisodes.length, requestedCount: count, verifiedFromCatalog: false }) }
+      );
 
       res.json({
         success: true,
@@ -3005,7 +3158,10 @@ const router = Router();
       const cached = isM3U8Request ? liveChunkCache.get(cacheKey) : null;
       if (cached && cached.expires > Date.now()) {
         res.setHeader("Content-Type", cached.contentType);
-        res.setHeader("Cache-Control", "public, max-age=2, immutable");
+        // Playlist live é mutável (novos segmentos a cada poucos segundos):
+        // nada de immutable nem no cache hit, senão navegador/CDN servem
+        // manifesto velho e o player trava no fim da janela.
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         res.setHeader("X-Cache-Status", "HIT-MEMORY");
         return res.send(cached.buffer);
       }
@@ -3083,18 +3239,10 @@ const router = Router();
              if (mRes.ok) {
                const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024);
                if (!mExceeded && mTxt.includes("#EXTM3U")) {
-                 let vIdxCounter = 0;
-                 let newVariant = "";
-                 const mLines = mTxt.split("\n").map(l => l.trim());
-                 for (const line of mLines) {
-                   if (line && !line.startsWith("#")) { // é uma variante
-                     if (vIdxCounter.toString() === vidx) {
-                       newVariant = line.startsWith("http") ? line : new URL(line, mRes.url || masterUrl).toString();
-                       break;
-                     }
-                     vIdxCounter++;
-                   }
-                 }
+                 // vidx é o índice na playlist FILTRADA que o player recebeu
+                 // (variantes <480p removidas); contar no master cru
+                 // desalinhava e renovava para a variante errada.
+                 const newVariant = extractLiveMasterVariantUrl(mTxt, vidx, mRes.url || masterUrl);
                  if (newVariant && newVariant !== currentUrl) {
                     console.log(`[Proxy] Token renovado para a variante ${vidx}: ${newVariant.substring(0, 100)}...`);
                     // Salva no cache para os próximos requests
@@ -3155,6 +3303,13 @@ const router = Router();
       if (!upstreamRes.ok) {
         if (upstreamRes.status === 404 && (currentUrl.includes("s25-cloudfront-net.lat") || currentUrl.includes("error.txt"))) {
           forceTokenRefresh().catch(() => {});
+        }
+        if ([401, 403, 404, 410].includes(upstreamRes.status)) {
+          // URL/token morto: não deixar manifesto em cache nem variante
+          // "renovada" apontando para o mesmo endereço expirado — o próximo
+          // request precisa buscar/renovar do zero.
+          liveChunkCache.delete(cacheKey);
+          if (masterUrl && vidx) liveVariantRefreshCache.delete(`${masterUrl}|${vidx}`);
         }
         return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
       }
@@ -3269,7 +3424,7 @@ const router = Router();
           return res.status(502).send("Manifesto inválido recebido da fonte original");
         }
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
-        res.setHeader("Cache-Control", "public, max-age=2, immutable");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
 
         let cleanText = text;
         const m3uIdx = cleanText.indexOf("#EXTM3U");
@@ -3278,39 +3433,7 @@ const router = Router();
         }
 
         const lines = cleanText.split("\n");
-        const filteredLines: string[] = [];
-        let skipNextLine = false;
-
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          const trimmed = line.trim();
-          
-          if (!trimmed) {
-            filteredLines.push(line);
-            continue;
-          }
-
-          if (trimmed.startsWith("<") || trimmed.includes("</") || trimmed.includes("WARNING")) {
-            continue;
-          }
-
-          if (skipNextLine && !trimmed.startsWith("#")) {
-            skipNextLine = false;
-            continue; // Pula a URI associada à qualidade baixa
-          }
-          skipNextLine = false;
-
-          if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
-            // Permitimos o ABR cair até 480p em redes instáveis para evitar travamentos
-            const resMatch = trimmed.match(/RESOLUTION=\d+x(\d+)/i);
-            if (resMatch && parseInt(resMatch[1], 10) < 480) {
-              skipNextLine = true;
-              continue; // Pula esta tag e a próxima linha (URI)
-            }
-          }
-
-          filteredLines.push(line);
-        }
+        const filteredLines = filterLivePlaylistLines(lines);
 
         let baseReferer = req.query.referer as string;
         if (!baseReferer) {
@@ -3326,6 +3449,43 @@ const router = Router();
         const isMasterManifest = filteredLines.some(l => l.startsWith("#EXT-X-STREAM-INF"));
         const masterParam = isMasterManifest ? `&master=${encodeURIComponent(finalUrl)}&msig=${signProxyUrl(finalUrl)}` : "";
 
+        /**
+         * Classifica o URI="..." de uma tag HLS do live-stream-proxy.
+         *
+         * "manifest" = o destino é outra playlist e precisa de rewrite interno
+         * (is_manifest=true): EXT-X-MEDIA (áudio/legenda), EXT-X-I-FRAME-STREAM-INF
+         * (playlist de I-frames) e EXT-X-RENDITION-REPORT (LL-HLS: devolve a
+         * playlist da outra rendition).
+         * "segment" = recurso binário/dado, passthrough sem validação de manifesto
+         * (is_segment=true): EXT-X-KEY / EXT-X-SESSION-KEY (chave AES),
+         * EXT-X-MAP (init segment fMP4), EXT-X-PRELOAD-HINT (partial segment),
+         * EXT-X-SESSION-DATA e EXT-X-CONTENT-STEERING (JSON).
+         * Antes TODA tag ia como is_manifest=true: a chave AES/init binária era
+         * lida como texto, não tinha #EXTM3U e o proxy respondia 502
+         * "Manifesto inválido" — canal criptografado/fMP4 nunca abria.
+         * Tag desconhecida: só é manifesto se o caminho terminar em .m3u8/.m3u.
+         */
+        // (sem anotações de tipo: tests/live-proxy-context executa este bloco como JS puro)
+        function classifyLiveHlsUriTag(tagLine, uri) {
+          const match = String(tagLine || "").trim().match(/^#([A-Za-z0-9-]+)/);
+          const tag = match ? match[1].toUpperCase() : "";
+          if (tag === "EXT-X-MEDIA" || tag === "EXT-X-I-FRAME-STREAM-INF" || tag === "EXT-X-RENDITION-REPORT") {
+            return "manifest";
+          }
+          if (
+            tag === "EXT-X-KEY" || tag === "EXT-X-SESSION-KEY" || tag === "EXT-X-MAP" ||
+            tag === "EXT-X-PRELOAD-HINT" || tag === "EXT-X-SESSION-DATA" || tag === "EXT-X-CONTENT-STEERING"
+          ) {
+            return "segment";
+          }
+          try {
+            const pathname = new URL(uri, "https://placeholder.invalid/").pathname.toLowerCase();
+            return pathname.endsWith(".m3u8") || pathname.endsWith(".m3u") ? "manifest" : "segment";
+          } catch {
+            return "segment";
+          }
+        }
+
         let lastTag = "";
         let variantIndex = 0;
         const rewritten = filteredLines.map(line => {
@@ -3338,11 +3498,16 @@ const router = Router();
               try {
                 const fullUri = uri.startsWith("http") ? uri : new URL(uri, finalUrl).toString();
                 if (fullUri.includes("plutotv.net")) return `URI="${fullUri}"`;
-                // URI= em tags são sempre sub-playlists (EXT-X-MEDIA, EXT-X-KEY, etc.)
-                // Devem usar is_manifest=true para que o proxy reescreva as URLs internas
-                // (se usarmos is_segment=true, o proxy pula o rewriting e o HLS.js
-                // recebe URLs diretas de plosia*.xyz causando erros CORS)
-                return `URI="/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullUri)}&is_manifest=true"`;
+                // Por tipo de tag: sub-playlist (EXT-X-MEDIA/I-FRAME/
+                // RENDITION-REPORT) vai is_manifest=true p/ rewrite interno
+                // (senão o HLS.js recebe URL direta e bate CORS); chave AES,
+                // init segment e partial vão is_segment=true (binário, sem
+                // validação #EXTM3U — como manifesto davam 502 e o canal
+                // criptografado/fMP4 nunca abria).
+                const kindParam = classifyLiveHlsUriTag(trimmed, uri) === "manifest"
+                  ? "is_manifest=true"
+                  : "is_segment=true";
+                return `URI="/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullUri)}&${kindParam}"`;
               } catch {
                 return `URI="${uri}"`;
               }
@@ -3407,7 +3572,11 @@ const router = Router();
 
       let finalContentType = contentType || "video/MP2T";
       if (isExplicitSegment && !contentType.includes("mpegurl")) {
-        finalContentType = "video/MP2T";
+        // Segmento TS vira MP2T, mas init segment fMP4 (EXT-X-MAP/.m4s),
+        // faixa AAC, legenda VTT e chave AES (EXT-X-KEY) não podem ser
+        // forçados a MP2T — quebra player nativo/Safari com nosniff. A
+        // extensão decide quando o upstream mascara o Content-Type.
+        finalContentType = resolveLiveSegmentContentType(finalUrl, contentType);
       }
       res.setHeader("Content-Type", finalContentType);
       res.setHeader("Cache-Control", "public, max-age=60, immutable");

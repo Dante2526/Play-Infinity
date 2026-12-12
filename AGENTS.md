@@ -58,10 +58,10 @@
 > NUNCA sugira ao usuário para "atualizar na Vercel" ou "atualizar no Render". Use sempre "VPS Oracle".
 
 1. **Dados da VPS Oracle:**
-   - **IP Público:** `147.15.57.146` (Região: São Paulo - AS31898 Oracle)
+   - **Host da VPS:** configurado fora do repositório (secret `ORACLE_HOST` no GitHub Actions / variável de ambiente na VPS). Nunca commitar IP, host interno ou credencial neste arquivo.
    - **Domínio Oficial HTTPS:** `https://play-infinity.stream` (SSL Let's Encrypt ativo via Nginx)
-   - **Chave SSH:** `oracle-vps.key`
-   - **Código do Proxy:** `/home/ubuntu/proxy.mjs` (gerenciado por PM2 como `video-proxy` na porta interna 8080)
+   - **Acesso SSH:** somente pela chave de deploy guardada em secret do GitHub Actions (`ORACLE_SSH_KEY`) ou no cofre do dono. Nunca commitar nome/caminho de chave privada nem a própria chave.
+   - **Proxy de live:** processo gerenciado por PM2 na VPS (detalhes operacionais fora do repositório).
    - **Endpoint de Saúde:** `https://play-infinity.stream/api/health`
 
 2. **Como o Frontend consome:**
@@ -131,7 +131,7 @@ Várias sessões de IA trabalham neste repositório em paralelo (já aconteceu d
 2. **Antes de commitar:** `git fetch origin && git rebase origin/main` (se novos commits chegaram).
 3. **Commit cedo, commit por tema:** sessões que acumulam trabalho não-commitado perdem tudo quando o contexto estoura. Um commit por gargalo/feature, com mensagem autocontida.
 4. **Arquivos auto-gerados NUNCA são commitados** (ex.: `data/available-tmdb-ids.json` — restaurar com `git checkout HEAD -- <arquivo>` se sujar).
-5. **Antes de push:** ver seção 7 (autorização explícita do dono) e usar o fluxo de token da VPS (`GH_TOKEN=$(python3 /home/z/my-project/scripts/vps_get_github_token.py)` + push via `x-access-token`). Push em `main` dispara deploy automático (GitHub Action `main.yml`) e build Android (`build-android.yml`).
+5. **Antes de push:** ver seção 7 (autorização explícita do dono). Credenciais e tokens ficam fora do repositório (secrets do GitHub Actions / ambiente da VPS); nunca documentar fluxo, caminho ou valor de token neste arquivo. Push em `main` dispara deploy automático (GitHub Action `main.yml`) e build Android (`build-android.yml`).
 
 ---
 

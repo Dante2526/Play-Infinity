@@ -20,6 +20,12 @@
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost } from "../utils/helpers";
+import {
+  classifyHttpFailureStatus,
+  negativeCacheTtlMs,
+  wrapResponseBodyWithTimeout,
+  type HttpFailureKind,
+} from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 
 export const FILMEFLIX_BASE = "https://filmeflix.boats";
@@ -35,21 +41,36 @@ export interface FilmeFlixOption {
   post: string;
   nume: string;
   label: string;
-  audio: "dub" | "leg";
+  /** "unknown" = sem evidência de áudio; nunca rotulado como dublado. */
+  audio: "dub" | "leg" | "unknown";
   vidmolyHint?: boolean;
 }
+
+export type FilmeFlixFailureKind = HttpFailureKind;
 
 export interface FilmeFlixResolution {
   available: boolean;
   m3u8?: string;
   title?: string;
+  /** Áudio desconhecido é reportado como "leg" (conservador), com `audioUnknown`. */
   audio: "dub" | "leg";
+  audioUnknown?: boolean;
   pageUrl?: string;
   resolvedAt: number;
+  /** Só em falha: transitória (≤60s de cache) vs definitiva. */
+  failureKind?: FilmeFlixFailureKind;
 }
 
 const RESOLVE_TTL_OK = 6 * 60 * 60 * 1000; // 6h (token VidMoly dura 12h)
-const RESOLVE_TTL_FAIL = 15 * 60 * 1000; // 15min
+const RESOLVE_TTL_FAIL = 15 * 60 * 1000; // 15min só p/ falha definitiva
+const RESOLVE_TTL_FAIL_TRANSIENT = 60 * 1000; // transitória: no máx. 60s
+
+/** TTL do cache negativo conforme o tipo de falha (pura, testável). */
+export function filmeFlixNegativeCacheTtlMs(kind: FilmeFlixFailureKind | undefined): number {
+  return negativeCacheTtlMs(kind, RESOLVE_TTL_FAIL, RESOLVE_TTL_FAIL_TRANSIENT);
+}
+
+export { classifyHttpFailureStatus as classifyFilmeFlixFailureStatus };
 const MAX_CACHE_ENTRIES = 600;
 
 const resolutionCache = new Map<string, FilmeFlixResolution>();
@@ -78,6 +99,155 @@ export function slugifyFilmeFlixTitle(title: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 90);
+}
+
+function decodeBasicHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+/** Título da página (og:title → title → heading principal), ou "" se ausente. */
+export function extractFilmeFlixPageTitle(html?: string): string {
+  if (!html) return "";
+  const raw =
+    html.match(/<meta[^>]+property=['"]og:title['"][^>]+content=['"]([^'"]+)['"]/i)?.[1] ||
+    html.match(/<meta[^>]+content=['"]([^'"]+)['"][^>]+property=['"]og:title['"]/i)?.[1] ||
+    html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] ||
+    html.match(/<(?:h1)[^>]*>([\s\S]*?)<\/(?:h1)>/i)?.[1]?.replace(/<[^>]+>/g, " ") ||
+    "";
+  return decodeBasicHtmlEntities(raw).replace(/\s+/g, " ").trim();
+}
+
+/** Remove ruído do título da página antes de comparar (site, áudio, NxM, ano). */
+export function cleanFilmeFlixPageTitle(rawTitle: string): string {
+  return rawTitle
+    .replace(/\bassistir\b/gi, " ")
+    .replace(/\bonline\b/gi, " ")
+    .replace(/\bfilmeflix\b/gi, " ")
+    .replace(/\b(?:dublado|legendado|nacional)\b/gi, " ")
+    .replace(/\b\d{1,3}x\d{1,4}\b/g, " ")
+    .replace(/\b(?:temporada|season)\s*\d+\b/gi, " ")
+    .replace(/\bepis[óo]dio\s*\d+\b/gi, " ")
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, " ")
+    .replace(/\s*[-|–—]\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Compatibilidade de títulos normalizados: igualdade, contenção ou
+ * sobreposição forte de tokens. Falta de metadado (vazio) NÃO diverge.
+ */
+export function filmeFlixTitlesCompatible(requested: string, candidate: string): boolean {
+  const a = normalizeFilmeFlixTitle(requested);
+  const b = normalizeFilmeFlixTitle(candidate);
+  if (!a || !b) return true;
+  if (a === b) return true;
+  if (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)) return true;
+  const aTokens = new Set(a.split(" ").filter(Boolean));
+  const bTokens = new Set(b.split(" ").filter(Boolean));
+  const shared = [...aTokens].filter((t) => bTokens.has(t)).length;
+  const union = new Set([...aTokens, ...bTokens]).size;
+  return union > 0 && shared / union >= 0.5;
+}
+
+export interface FilmeFlixDestinationInput {
+  title: string;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  year?: string | number;
+  /** URL final (pós-redirect) da página candidata. */
+  pageUrl: string;
+  html?: string;
+  /** Slug esperado (derivado do título ou vindo da busca), se houver. */
+  expectedSlug?: string;
+}
+
+export interface FilmeFlixDestinationCheck {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Valida o destino antes de aceitar/cachear: só rejeita divergência CLARA
+ * de temporada/episódio (URL final ou título da página), ano (slug/título,
+ * tolerância de 1 ano) ou título (quando título da página E slug final
+ * divergem do pedido — um sinal só não basta, pois o site pode usar o
+ * título original). Metadado ausente nunca rejeita.
+ */
+export function validateFilmeFlixDestination(input: FilmeFlixDestinationInput): FilmeFlixDestinationCheck {
+  let pathname = "";
+  try {
+    pathname = new URL(input.pageUrl).pathname.toLowerCase();
+  } catch {
+    return { ok: true };
+  }
+  const segments = pathname.split("/").filter(Boolean);
+  const section = segments[0] || "";
+  const slug = segments[segments.length - 1] || "";
+
+  if (input.type === "movie" && section === "episodios") {
+    return { ok: false, reason: "tipo-divergente" };
+  }
+  if (input.type === "tv" && section === "filmes") {
+    return { ok: false, reason: "tipo-divergente" };
+  }
+
+  const pageTitle = extractFilmeFlixPageTitle(input.html);
+
+  if (input.type === "tv") {
+    const s = Math.max(1, Number(input.season) || 1);
+    const e = Math.max(1, Number(input.episode) || 1);
+    const urlEp = slug.match(/-(\d{1,3})x(\d{1,4})$/);
+    if (urlEp && (Number(urlEp[1]) !== s || Number(urlEp[2]) !== e)) {
+      return { ok: false, reason: "episodio-divergente-url" };
+    }
+    const titleEp = pageTitle.match(/\b(\d{1,3})x(\d{1,4})\b/);
+    if (titleEp && (Number(titleEp[1]) !== s || Number(titleEp[2]) !== e)) {
+      return { ok: false, reason: "episodio-divergente-titulo" };
+    }
+    const titleSeason = pageTitle.match(/\b(?:temporada|season)\s*(\d{1,3})\b/i);
+    const titleEpisode = pageTitle.match(/\bepis[óo]dio\s*(\d{1,4})\b/i);
+    if (titleSeason && Number(titleSeason[1]) !== s) {
+      return { ok: false, reason: "temporada-divergente-titulo" };
+    }
+    if (titleEpisode && Number(titleEpisode[1]) !== e) {
+      return { ok: false, reason: "episodio-divergente-titulo" };
+    }
+  }
+
+  const requestedYear = Number(String(input.year || "").replace(/[^0-9]/g, "").slice(0, 4)) || 0;
+  if (requestedYear) {
+    const slugYear = slug.match(/-((?:19|20)\d{2})$/)?.[1];
+    const titleYear = pageTitle.match(/\(((?:19|20)\d{2})\)/)?.[1];
+    const foundYear = Number(slugYear || titleYear || 0);
+    if (foundYear && Math.abs(foundYear - requestedYear) > 1) {
+      return { ok: false, reason: "ano-divergente" };
+    }
+  }
+
+  const slugBase = slug
+    .replace(/-\d{1,3}x\d{1,4}$/, "")
+    .replace(/-(?:19|20)\d{2}$/, "")
+    .replace(/-(?:dublado|legendado)$/, "");
+  const expectedSlug = (input.expectedSlug || slugifyFilmeFlixTitle(input.title))
+    .replace(/-(?:19|20)\d{2}$/, "");
+  const slugCorroborates =
+    Boolean(slugBase) &&
+    Boolean(expectedSlug) &&
+    (slugBase === expectedSlug ||
+      filmeFlixTitlesCompatible(input.title, slugBase.replace(/-/g, " ")));
+  const cleanedTitle = cleanFilmeFlixPageTitle(pageTitle);
+  if (cleanedTitle && !slugCorroborates && !filmeFlixTitlesCompatible(input.title, cleanedTitle)) {
+    return { ok: false, reason: "titulo-divergente" };
+  }
+
+  return { ok: true };
 }
 
 export function isVidmolyEmbedUrl(url: string): boolean {
@@ -124,20 +294,22 @@ export function parseDooplayOptions(html: string): FilmeFlixOption[] {
     const hasBrFlag = /flags\/(?:br|pt)\.[a-z]+/i.test(block);
     const hasDubWord = /\bdublado\b|\bdub\b|\bnacional\b|\bpt-?br\b|\bportugu[eê]s\b/i.test(combinedMeta) || hasBrFlag;
     const hasLegWord = /\blegendado\b|\bleg\b|\bsub(?:titled|s)?\b/i.test(combinedMeta) || (hasForeignFlag && !hasBrFlag);
-    const isDub = hasDubWord || !hasLegWord;
+    // Sem evidência de áudio = "unknown" (nunca rotular como dublado).
+    const audio: FilmeFlixOption["audio"] = hasDubWord ? "dub" : hasLegWord ? "leg" : "unknown";
     const vidmolyHint = /\bvidmoly\b/i.test(combinedMeta);
     options.push({
       type,
       post,
       nume,
       label: titleText || serverText || plainBlock,
-      audio: isDub ? "dub" : "leg",
+      audio,
       vidmolyHint,
     });
   }
-  // Prioridade estrita PT-BR: Dublado sempre antes de Legendado; dentro do mesmo áudio, prioriza dica explícita de VidMoly
+  // Prioridade estrita PT-BR: Dublado → desconhecido → Legendado; dentro do mesmo áudio, prioriza dica explícita de VidMoly
+  const audioRank = (a: FilmeFlixOption["audio"]) => (a === "dub" ? 0 : a === "unknown" ? 1 : 2);
   options.sort((a, b) => {
-    if (a.audio !== b.audio) return a.audio === "dub" ? -1 : 1;
+    if (a.audio !== b.audio) return audioRank(a.audio) - audioRank(b.audio);
     if (Boolean(a.vidmolyHint) !== Boolean(b.vidmolyHint)) return a.vidmolyHint ? -1 : 1;
     return Number(a.nume) - Number(b.nume);
   });
@@ -159,18 +331,29 @@ export function extractVidmolyM3u8(html: string): string | null {
   return null;
 }
 
+/**
+ * Fetch com deadline TOTAL (headers + leitura do corpo): o timer só é
+ * limpo quando o corpo termina/é cancelado (wrapResponseBodyWithTimeout).
+ * Todos os usos aqui leem HTML/JSON pequeno logo em seguida.
+ */
 async function fetchWithTimeout(
   url: string,
   init: RequestInit & { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<Response> {
   const { timeoutMs = 5000, signal, ...rest } = init;
   const controller = new AbortController();
+  const startedAt = Date.now();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   // Se já há signal externo, aborta quando ele abortar
   const abortHandler = () => controller.abort();
-  signal?.addEventListener("abort", abortHandler);
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", abortHandler, { once: true });
+  const release = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abortHandler);
+  };
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...rest,
       signal: controller.signal,
       headers: {
@@ -179,13 +362,38 @@ async function fetchWithTimeout(
         ...(rest.headers as Record<string, string> | undefined),
       },
     });
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", abortHandler);
+    const remaining = timeoutMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
+      controller.abort();
+      release();
+      const err = new Error("FilmeFlix: tempo limite excedido.");
+      err.name = "TimeoutError";
+      throw err;
+    }
+    return wrapResponseBodyWithTimeout(res, {
+      totalTimeoutMs: remaining,
+      onTimeout: () => controller.abort(),
+      onSettled: release,
+    });
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
-async function fetchPageIfOptions(pageUrl: string, signal?: AbortSignal): Promise<{ url: string; html: string; options: FilmeFlixOption[] } | null> {
+interface FilmeFlixPageHit {
+  url: string;
+  html: string;
+  options: FilmeFlixOption[];
+}
+
+async function fetchPageIfOptions(
+  pageUrl: string,
+  signal?: AbortSignal
+): Promise<{ page: FilmeFlixPageHit | null; failureKind: FilmeFlixFailureKind }> {
   try {
     const res = await fetchWithTimeout(pageUrl, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
@@ -193,13 +401,19 @@ async function fetchPageIfOptions(pageUrl: string, signal?: AbortSignal): Promis
       redirect: "follow",
       signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
+      return { page: null, failureKind: classifyHttpFailureStatus(res.status) };
+    }
     const html = await res.text();
     const options = parseDooplayOptions(html);
-    if (!options.length) return null;
-    return { url: res.url || pageUrl, html, options };
+    // Página existe mas sem opções de player: destino definitivo sem fonte.
+    if (!options.length) return { page: null, failureKind: "definitive" };
+    return { page: { url: res.url || pageUrl, html, options }, failureKind: "definitive" };
   } catch {
-    return null;
+    return { page: null, failureKind: "transient" };
   }
 }
 
@@ -207,16 +421,19 @@ async function searchFilmeFlixSlug(
   query: string,
   type: "movie" | "tv",
   year?: string | number
-): Promise<string | null> {
+): Promise<{ slug: string | null; failureKind: FilmeFlixFailureKind }> {
   const normQuery = normalizeFilmeFlixTitle(query);
-  if (!normQuery) return null;
+  if (!normQuery) return { slug: null, failureKind: "definitive" };
   const cleanYear = year ? String(year).replace(/[^0-9]/g, "").slice(0, 4) : "";
   try {
     const res = await fetchWithTimeout(`${FILMEFLIX_BASE}/?s=${encodeURIComponent(query.trim())}`, {
       headers: { Referer: `${FILMEFLIX_BASE}/` },
       timeoutMs: 4500,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return { slug: null, failureKind: classifyHttpFailureStatus(res.status) };
+    }
     const html = await res.text();
     const sectionPrefix = type === "movie" ? "filmes" : "series";
     // Extrai cada bloco result-item / article da busca (evita links da barra lateral de recomendados)
@@ -252,15 +469,16 @@ async function searchFilmeFlixSlug(
       }
     }
     const exactWithYear = cleanYear && candidates.find((c) => c.normTitle === normQuery && c.yearMatch);
-    if (exactWithYear) return exactWithYear.slug;
+    if (exactWithYear) return { slug: exactWithYear.slug, failureKind: "definitive" };
     const exact = candidates.find((c) => c.normTitle === normQuery);
-    if (exact) return exact.slug;
+    if (exact) return { slug: exact.slug, failureKind: "definitive" };
     const prefixMatch = candidates.find(
       (c) => c.normTitle.startsWith(normQuery) || normQuery.startsWith(c.normTitle)
     );
-    return prefixMatch ? prefixMatch.slug : null;
+    // Busca respondeu e não achou título compatível: definitivo.
+    return { slug: prefixMatch ? prefixMatch.slug : null, failureKind: "definitive" };
   } catch {
-    return null;
+    return { slug: null, failureKind: "transient" };
   }
 }
 
@@ -278,11 +496,15 @@ async function fetchVidmolyHtmlSafe(initialUrl: string, signal?: AbortSignal): P
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
+      try { await res.body?.cancel?.(); } catch {}
       if (!loc) return null;
       currentUrl = new URL(loc, currentUrl).toString();
       continue;
     }
-    if (!res.ok) return null;
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return null;
+    }
     return await res.text();
   }
   return null;
@@ -310,7 +532,10 @@ async function resolveOptionToVidmolyM3u8(
       }).toString(),
       timeoutMs: 4500,
     });
-    if (!ajaxRes.ok) return null;
+    if (!ajaxRes.ok) {
+      try { await ajaxRes.body?.cancel?.(); } catch {}
+      return null;
+    }
     const data = (await ajaxRes.json().catch(() => null)) as { embed_url?: string } | null;
     const embedUrl = String(data?.embed_url || "").trim();
     if (!embedUrl || isServerBlacklisted(embedUrl) || !isVidmolyEmbedUrl(embedUrl)) {
@@ -354,93 +579,145 @@ export async function resolveFilmeFlixStream(opts: {
   const s = Math.max(1, Number(opts.season) || 1);
   const e = Math.max(1, Number(opts.episode) || 1);
   const audio = opts.audio || "dub"; // "dub" | "leg"
+  const cleanYear = String(opts.year || "").replace(/[^0-9]/g, "").slice(0, 4);
+  // Chave inclui tmdbId (quando houver), título normalizado e ano: remakes
+  // homônimos de anos diferentes nunca compartilham resolução.
+  const identity = `${opts.id || ""}:${normalizeFilmeFlixTitle(cleanName)}:${cleanYear}`;
   const key =
-    opts.type === "tv"
-      ? `tv:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${s}:${e}:${audio}`
-      : `movie:${opts.id || normalizeFilmeFlixTitle(cleanName)}:${audio}`;
+    opts.type === "tv" ? `tv:${identity}:${s}:${e}:${audio}` : `movie:${identity}:${audio}`;
 
   if (!opts.force) {
     const cached = resolutionCache.get(key);
     if (cached) {
-      const ttl = cached.available ? RESOLVE_TTL_OK : RESOLVE_TTL_FAIL;
+      const ttl = cached.available ? RESOLVE_TTL_OK : filmeFlixNegativeCacheTtlMs(cached.failureKind);
       if (Date.now() - cached.resolvedAt < ttl) return cached;
     }
   }
 
   const existing = inFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!opts.force) return existing;
+    // force/refresh NÃO retorna o job em voo: aguarda ele terminar e
+    // re-resolve do zero (sem loop — no máximo uma nova resolução).
+    await existing.catch(() => undefined);
+    const newer = inFlight.get(key);
+    // Outro force já iniciou a re-resolução depois do nosso pedido:
+    // o resultado dele já é fresco, basta acompanhar.
+    if (newer && newer !== existing) return newer;
+  }
 
   const abortController = new AbortController();
   const signal = abortController.signal;
   // Placeholder imediato no inFlight para evitar race condition entre chamadas concorrentes
   // (ex: Promise.all com mesmos parâmetros). O placeholder é substituído pela promise real.
-  let resolveJob: (value: FilmeFlixResolution) => void;
-  let rejectJob: (reason: Error) => void;
+  let resolveJob!: (value: FilmeFlixResolution) => void;
+  let rejectJob!: (reason: Error) => void;
   const jobPromise = new Promise<FilmeFlixResolution>((resolve, reject) => {
     resolveJob = resolve;
     rejectJob = reject;
   });
   inFlight.set(key, jobPromise);
 
+  const failWith = (failureKind: FilmeFlixFailureKind): FilmeFlixResolution => ({
+    available: false,
+    // Falha nunca afirma dublagem: áudio desconhecido reportado como "leg".
+    audio: "leg",
+    audioUnknown: true,
+    resolvedAt: Date.now(),
+    failureKind,
+  });
+
   // Inicia trabalho assíncrono APÓS registrar no inFlight
   (async () => {
     try {
-      const fallbackFail: FilmeFlixResolution = {
-        available: false,
-        audio: "dub",
-        resolvedAt: Date.now(),
-      };
       if (!cleanName) {
-        setBoundedCache(key, fallbackFail);
-        resolveJob(fallbackFail);
+        const fail = failWith("definitive");
+        setBoundedCache(key, fail);
+        resolveJob(fail);
         return;
       }
+
+      // Qualquer sinal transitório (rede/5xx/401/403/429) encurta o cache
+      // negativo para ≤60s; só falha 100% definitiva usa o TTL longo.
+      let sawTransient = false;
+      const noteFailure = (kind: FilmeFlixFailureKind) => {
+        if (kind === "transient") sawTransient = true;
+      };
 
       const slug = slugifyFilmeFlixTitle(cleanName);
       const slugWithoutAmp = /&/.test(cleanName)
         ? slugifyFilmeFlixTitle(cleanName.replace(/&/g, " "))
         : "";
       const slugVariants = [...new Set([slugWithoutAmp, slug].filter(Boolean))];
-      const directCandidates: string[] = [];
+      const directCandidates: Array<{ url: string; expectedSlug: string }> = [];
       for (const sv of slugVariants) {
         if (opts.type === "movie") {
-          directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}/`);
-          if (opts.year) directCandidates.push(`${FILMEFLIX_BASE}/filmes/${sv}-${opts.year}/`);
+          directCandidates.push({ url: `${FILMEFLIX_BASE}/filmes/${sv}/`, expectedSlug: sv });
+          if (cleanYear) {
+            directCandidates.push({ url: `${FILMEFLIX_BASE}/filmes/${sv}-${cleanYear}/`, expectedSlug: sv });
+          }
         } else {
-          directCandidates.push(`${FILMEFLIX_BASE}/episodios/${sv}-${s}x${e}/`);
+          directCandidates.push({ url: `${FILMEFLIX_BASE}/episodios/${sv}-${s}x${e}/`, expectedSlug: sv });
         }
       }
 
-      let pageHit: { url: string; html: string; options: FilmeFlixOption[] } | null = null;
-      for (const candidateUrl of directCandidates) {
-        pageHit = await fetchPageIfOptions(candidateUrl, abortController.signal);
+      let pageHit: FilmeFlixPageHit | null = null;
+      const acceptPage = (page: FilmeFlixPageHit | null, expectedSlug: string): FilmeFlixPageHit | null => {
+        if (!page) return null;
+        const check = validateFilmeFlixDestination({
+          title: cleanName,
+          type: opts.type,
+          season: s,
+          episode: e,
+          year: cleanYear || undefined,
+          pageUrl: page.url,
+          html: page.html,
+          expectedSlug,
+        });
+        // Conteúdo errado (divergência clara): descarta sem cachear como hit.
+        return check.ok ? page : null;
+      };
+
+      for (const candidate of directCandidates) {
+        const attempt = await fetchPageIfOptions(candidate.url, abortController.signal);
+        noteFailure(attempt.failureKind);
+        pageHit = acceptPage(attempt.page, candidate.expectedSlug);
         if (pageHit) break;
       }
 
       // Fallback via busca textual quando o slug difere do título TMDB
       if (!pageHit) {
-        const foundSlug = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
-        if (foundSlug && !slugVariants.includes(foundSlug)) {
+        const found = await searchFilmeFlixSlug(cleanName, opts.type, opts.year);
+        noteFailure(found.failureKind);
+        if (found.slug && !slugVariants.includes(found.slug)) {
           const foundUrl =
             opts.type === "movie"
-              ? `${FILMEFLIX_BASE}/filmes/${foundSlug}/`
-              : `${FILMEFLIX_BASE}/episodios/${foundSlug}-${s}x${e}/`;
-          pageHit = await fetchPageIfOptions(foundUrl, abortController.signal);
+              ? `${FILMEFLIX_BASE}/filmes/${found.slug}/`
+              : `${FILMEFLIX_BASE}/episodios/${found.slug}-${s}x${e}/`;
+          const attempt = await fetchPageIfOptions(foundUrl, abortController.signal);
+          noteFailure(attempt.failureKind);
+          pageHit = acceptPage(attempt.page, found.slug);
         }
       }
 
       if (!pageHit) {
-        setBoundedCache(key, fallbackFail);
-        resolveJob(fallbackFail);
+        const fail = failWith(sawTransient ? "transient" : "definitive");
+        // Invalida qualquer hit positivo anterior (ex.: token morto 401/403).
+        resolutionCache.delete(key);
+        setBoundedCache(key, fail);
+        resolveJob(fail);
         return;
       }
 
-      // Sonda em paralelo por camada de áudio: primeiro todas as opções Dublado PT-BR;
-      // só tenta Legendado se nenhuma opção Dublado resolver VidMoly (AGENTS.md §1.4),
-      // mantendo a latência fria ~1.1s (< deadline de 4.5s do playbackHealth).
-      const dubBatch = pageHit.options.filter((o) => o.audio === "dub").slice(0, 4);
-      const legBatch = pageHit.options.filter((o) => o.audio === "leg").slice(0, 3);
-      for (const batch of [dubBatch, legBatch]) {
+      // Sonda em paralelo por camada de áudio: Dublado PT-BR, depois
+      // desconhecido, só então Legendado (AGENTS.md §1.4), mantendo a
+      // latência fria ~1.1s (< deadline de 4.5s do playbackHealth).
+      const batches = [
+        pageHit.options.filter((o) => o.audio === "dub").slice(0, 4),
+        pageHit.options.filter((o) => o.audio === "unknown").slice(0, 3),
+        pageHit.options.filter((o) => o.audio === "leg").slice(0, 3),
+      ];
+      for (const batch of batches) {
         if (!batch.length) continue;
         const resolvedBatch = await Promise.all(
           batch.map(async (option) => ({
@@ -454,7 +731,8 @@ export async function resolveFilmeFlixStream(opts: {
             available: true,
             m3u8: winner.m3u8,
             title: cleanName,
-            audio: winner.option.audio,
+            audio: winner.option.audio === "dub" ? "dub" : "leg",
+            ...(winner.option.audio === "unknown" ? { audioUnknown: true } : {}),
             pageUrl: pageHit.url,
             resolvedAt: Date.now(),
           };
@@ -464,14 +742,18 @@ export async function resolveFilmeFlixStream(opts: {
         }
       }
 
-      setBoundedCache(key, fallbackFail);
-      resolveJob(fallbackFail);
+      // Página certa, mas nenhuma opção resolveu (embed/token rotativo,
+      // 401/403/404 no ajax/embed): transitório, retry em ≤60s.
+      const fail = failWith("transient");
+      resolutionCache.delete(key);
+      setBoundedCache(key, fail);
+      resolveJob(fail);
     } catch (err) {
       // Aborta requisições pendentes se o job falhar
       abortController.abort();
       rejectJob(err instanceof Error ? err : new Error(String(err)));
     } finally {
-      inFlight.delete(key);
+      if (inFlight.get(key) === jobPromise) inFlight.delete(key);
     }
   })();
 

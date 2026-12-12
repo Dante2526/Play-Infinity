@@ -72,15 +72,130 @@ function isHlsSourceUrl(u: string): boolean {
   return /(\.m3u8|\.txt)(\?|$)/i.test(u) || u.includes("embedplayer2.xyz");
 }
 
+// ── Pinning de fonte MP4 + cache negativo por URL ──────────────────────────
+// Cada Range do <video> é um request novo: sem pin, a ordem de tentativa
+// pode entregar ranges de encodes DIFERENTES (moov/offsets distintos) e
+// corromper a reprodução. O pin fixa a fonte MP4 que funcionou por
+// título/episódio/cliente; URL que falhou ganha negativo curto (≤60s) e
+// vai pro fim da fila da sua família, sem ser banida de vez.
+const SAIMO_PIN_TTL_MS = 2 * 60 * 60 * 1000;
+const SAIMO_NEGATIVE_TTL_MS = 30000;
+const saimoMp4Pins = new Map<string, { url: string; expiresAt: number }>();
+const saimoFailedUrls = new Map<string, number>();
+
+export function saimoMp4PinKey(parts: {
+  type: string; id: number; season?: number; episode?: number;
+  audio: string; prefer: string; clientKey?: string;
+}): string {
+  return [
+    parts.type, parts.id,
+    parts.season === undefined ? "-" : parts.season,
+    parts.episode === undefined ? "-" : parts.episode,
+    parts.audio, parts.prefer, parts.clientKey || "anon",
+  ].join(":");
+}
+
+/** Início (byte) de um Range simples; null = sem Range ou suffix-range. */
+export function saimoRangeStart(rangeHeader: unknown): number | null {
+  const match = String(rangeHeader || "").trim().match(/^bytes=(\d+)-/);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Ordena candidatos: família preferida primeiro (protoScore), dentro da
+ * família a fonte pinada antes das demais, e URL em cache negativo por
+ * último (ainda tentável se for a única opção). Estável pra empates.
+ */
+export function orderSaimoCandidates(
+  candidates: string[],
+  options: {
+    prefer: "hls" | "mp4";
+    pinnedUrl?: string | null;
+    failedUntil?: ReadonlyMap<string, number>;
+    nowMs?: number;
+  },
+): string[] {
+  const now = options.nowMs ?? Date.now();
+  const score = (u: string) => {
+    const isHls = isHlsSourceUrl(u);
+    const family = isHls ? (options.prefer === "mp4" ? 1 : 0) : (options.prefer === "mp4" ? 0 : 1);
+    const failed = (options.failedUntil?.get(u) || 0) > now ? 1 : 0;
+    const pinned = options.pinnedUrl && u === options.pinnedUrl ? 0 : 1;
+    return family * 100 + failed * 10 + pinned;
+  };
+  return candidates
+    .map((url, index) => ({ url, index, score: score(url) }))
+    .sort((a, b) => a.score - b.score || a.index - b.index)
+    .map((entry) => entry.url);
+}
+
+const SAIMO_PT_AUDIO_LANGS = ["pt-br", "pt", "por", "pob"];
+const SAIMO_EN_AUDIO_LANGS = ["en", "eng"];
+
+/** A faixa casa com o idioma pedido? Aceita pt/por/pt-br/pob e en/eng. */
+export function saimoAudioLanguageMatches(lang: unknown, want: "pt" | "en"): boolean {
+  const normalized = String(lang || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!normalized) return false;
+  const accepted = want === "pt" ? SAIMO_PT_AUDIO_LANGS : SAIMO_EN_AUDIO_LANGS;
+  return accepted.some((code) => normalized === code || normalized.startsWith(code + "-"));
+}
+
+/**
+ * Índice da faixa de áudio pro modo pedido (dub → português, leg → inglês),
+ * com prioridade pt-br > pt > por > pob. -1 = nenhuma casa.
+ */
+export function pickSaimoAudioTrackIndex(langs: unknown[], audioParam: string): number {
+  const priority = audioParam === "leg" ? SAIMO_EN_AUDIO_LANGS : SAIMO_PT_AUDIO_LANGS;
+  for (const code of priority) {
+    const index = langs.findIndex((lang) => {
+      const normalized = String(lang || "").trim().toLowerCase().replace(/_/g, "-");
+      return normalized === code || normalized.startsWith(code + "-");
+    });
+    if (index >= 0) return index;
+  }
+  return -1;
+}
+
+/**
+ * Valida type/s/e dos endpoints Saimo. Antes, qualquer coisa que não fosse
+ * exatamente type=tv com s+e presentes caía em findMovie(id) — inclusive
+ * type=tv sem episódio e type desconhecido. Como IDs TMDB de filme e série
+ * compartilham o mesmo espaço numérico, isso tocava OUTRO título em silêncio.
+ * Agora: type ausente = movie (legado); type fora de {movie, tv} = erro;
+ * tv exige s/e inteiros com season>=0 (especiais) e episode>=1.
+ */
+export function validateSaimoPlaybackParams(
+  rawType: unknown,
+  rawSeason: unknown,
+  rawEpisode: unknown
+): { ok: true; isTv: boolean; season?: number; episode?: number; error?: undefined } | { ok: false; error: string } {
+  const type = rawType === undefined || rawType === null || rawType === ""
+    ? "movie"
+    : String(rawType).trim().toLowerCase();
+  if (type === "movie") return { ok: true, isTv: false };
+  if (type !== "tv") return { ok: false, error: "Invalid type" };
+  const parse = (v: unknown): number =>
+    typeof v === "string" && v.trim() !== "" ? Number(v) : typeof v === "number" ? v : NaN;
+  const season = parse(rawSeason);
+  const episode = parse(rawEpisode);
+  if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 1) {
+    return { ok: false, error: "Invalid season/episode for tv" };
+  }
+  return { ok: true, isTv: true, season, episode };
+}
+
 /**
  * GET /api/saimo-lookup
  * Consulta disponibilidade de título no Saimo TV VOD SQLite.
  */
 saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
   const rawId = req.query.id;
-  const type = String(req.query.type || "movie");
-  const season = req.query.s !== undefined ? Number(req.query.s) : undefined;
-  const episode = req.query.e !== undefined ? Number(req.query.e) : undefined;
+  const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
+  if (!params.ok) {
+    return res.status(400).json({ error: params.error });
+  }
+  const season = params.season;
+  const episode = params.episode;
 
   const id = Number(rawId);
   if (!Number.isInteger(id) || id < 1) {
@@ -92,8 +207,8 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
     return res.status(503).json({ error: "Saimo catalog unavailable" });
   }
 
-  if (type === "tv" && season !== undefined && episode !== undefined) {
-    const ep = store.findEpisode(id, season, episode);
+  if (params.isTv) {
+    const ep = store.findEpisode(id, season as number, episode as number);
     if (!ep) {
       return res.json({ available: false });
     }
@@ -332,9 +447,13 @@ saimoRouter.get("/api/saimo-hls-segment", handleSaimoHlsSegment);
  */
 export function handleSaimoProxyIframe(req: Request, res: Response): void | Response {
   const rawId = req.query.id;
-  const type = String(req.query.type || "movie");
-  const season = req.query.s !== undefined ? Number(req.query.s) : undefined;
-  const episode = req.query.e !== undefined ? Number(req.query.e) : undefined;
+  const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
+  if (!params.ok) {
+    return res.status(400).send(params.error);
+  }
+  const type = params.isTv ? "tv" : "movie";
+  const season = params.season;
+  const episode = params.episode;
   const audio = String(req.query.audio || "dub").toLowerCase();
   const rawT = Number(req.query.t);
   const initialTime = Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
@@ -349,8 +468,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
     return res.status(503).send("Catálogo Saimo indisponível");
   }
 
-  const isTv = type === "tv" && season !== undefined && episode !== undefined;
-  const item = isTv ? store.findEpisode(id, season, episode) : store.findMovie(id);
+  const isTv = params.isTv;
+  const item = isTv ? store.findEpisode(id, season as number, episode as number) : store.findMovie(id);
 
   if (!item) {
     return res.status(404).send(buildSilentPlayerErrorPage({
@@ -463,25 +582,36 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       function pickTracks() {
         if (!hls) return;
         try {
-          var wantAudio = audioParam === "leg" ? "en" : "pt";
+          // Mesma regra de pickSaimoAudioTrackIndex (server): aceita
+          // pt/por/pt-br/pob e en/eng — os manifestos declaram por/eng,
+          // que o prefixo "pt"/"en" antigo não casava direito.
+          var priority = audioParam === "leg" ? ["en", "eng"] : ["pt-br", "pt", "por", "pob"];
+          var matchLang = function(lang, code) {
+            var l = String(lang || "").trim().toLowerCase().replace(/_/g, "-");
+            return l === code || l.indexOf(code + "-") === 0;
+          };
           var at = hls.audioTracks || [];
           if (at.length > 1) {
-            for (var i = 0; i < at.length; i++) {
-              var l = String(at[i].lang || "").toLowerCase();
-              if (l === wantAudio || l.indexOf(wantAudio) === 0) {
-                if (hls.audioTrack !== i) hls.audioTrack = i;
+            for (var p = 0; p < priority.length; p++) {
+              var found = -1;
+              for (var i = 0; i < at.length; i++) {
+                if (matchLang(at[i].lang, priority[p])) { found = i; break; }
+              }
+              if (found >= 0) {
+                if (hls.audioTrack !== found) hls.audioTrack = found;
                 break;
               }
             }
           }
           if (audioParam === "leg") {
             var st = hls.subtitleTracks || [];
-            for (var j = 0; j < st.length; j++) {
-              var sl = String(st[j].lang || "").toLowerCase();
-              if (sl === "pt" || sl.indexOf("pt") === 0) {
-                hls.subtitleTrack = j;
-                break;
+            var ptCodes = ["pt-br", "pt", "por", "pob"];
+            for (var q = 0; q < ptCodes.length; q++) {
+              var subFound = -1;
+              for (var j = 0; j < st.length; j++) {
+                if (matchLang(st[j].lang, ptCodes[q])) { subFound = j; break; }
               }
+              if (subFound >= 0) { hls.subtitleTrack = subFound; break; }
             }
           }
         } catch(e) {}
@@ -742,9 +872,12 @@ saimoRouter.get("/api/saimo-proxy-iframe", handleSaimoProxyIframe);
  */
 export async function handleSaimoStream(req: Request, res: Response): Promise<void | Response> {
   const rawId = req.query.id;
-  const type = String(req.query.type || "movie");
-  const season = req.query.s !== undefined ? Number(req.query.s) : undefined;
-  const episode = req.query.e !== undefined ? Number(req.query.e) : undefined;
+  const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
+  if (!params.ok) {
+    return res.status(400).send(params.error);
+  }
+  const season = params.season;
+  const episode = params.episode;
   const audio = String(req.query.audio || "dub").toLowerCase();
 
   const id = Number(rawId);
@@ -758,8 +891,8 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   }
 
   let candidates: string[] = [];
-  if (type === "tv" && season !== undefined && episode !== undefined) {
-    const ep = store.findEpisode(id, season, episode);
+  if (params.isTv) {
+    const ep = store.findEpisode(id, season as number, episode as number);
     if (!ep) return res.status(404).send("Episode not found");
     candidates = audio === "leg" ? (ep.servers?.saimo_leg || []) : (ep.servers?.saimo_dub || []);
     if (!candidates.length) {
@@ -782,11 +915,43 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   // (a) HLS antes de MP4 por padrão: ABR + multi-áudio + legendas dos
   // manifestos FirePlayer. prefer=mp4 inverte (início rápido / seek direto).
   const prefer = String(req.query.prefer || "").toLowerCase() === "mp4" ? "mp4" : "hls";
-  const protoScore = (u: string): number => {
-    const isHls = isHlsSourceUrl(u);
-    return isHls ? (prefer === "mp4" ? 1 : 0) : (prefer === "mp4" ? 0 : 1);
+  // Pinning MP4 por título/episódio/cliente: a fonte que funcionou continua
+  // sendo a dos próximos Ranges (nunca emendar encodes diferentes).
+  const sessionKey = String(req.query.session || req.query.sid || "").slice(0, 64);
+  const forwardedFor = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  const clientKey = sessionKey || forwardedFor || (req as any).ip ||
+    (req as any).socket?.remoteAddress || "anon";
+  const pinKey = saimoMp4PinKey({
+    type: params.isTv ? "tv" : "movie", id, season, episode, audio, prefer,
+    clientKey: String(clientKey),
+  });
+  const pin = saimoMp4Pins.get(pinKey);
+  const pinnedUrl = pin && pin.expiresAt > Date.now() && allowedCandidates.includes(pin.url)
+    ? pin.url : null;
+  if (pin && !pinnedUrl) saimoMp4Pins.delete(pinKey);
+  const rangeStart = saimoRangeStart(req.headers.range);
+  // Range no meio do arquivo com fonte pinada: SÓ ela. Se morreu, erro
+  // explícito pro player recarregar do início — servir esse range de outro
+  // encode corrompe o MP4 (offsets/moov diferentes).
+  const midRangePinned = prefer === "mp4" && pinnedUrl !== null &&
+    rangeStart !== null && rangeStart > 0;
+  const finalCandidates = midRangePinned
+    ? [pinnedUrl as string]
+    : orderSaimoCandidates(allowedCandidates, { prefer, pinnedUrl, failedUntil: saimoFailedUrls });
+  const markSourceFailed = (url: string) => {
+    if (saimoFailedUrls.size >= 1000) saimoFailedUrls.delete(saimoFailedUrls.keys().next().value!);
+    saimoFailedUrls.set(url, Date.now() + SAIMO_NEGATIVE_TTL_MS);
+    // Fora de mid-range, fonte pinada que falhou perde o pin e a próxima
+    // que funcionar vira o novo pin. Em mid-range o pin fica (ver acima).
+    if (!midRangePinned && saimoMp4Pins.get(pinKey)?.url === url) saimoMp4Pins.delete(pinKey);
   };
-  const finalCandidates = [...allowedCandidates].sort((a, b) => protoScore(a) - protoScore(b));
+  const markSourceOk = (url: string, isMp4: boolean) => {
+    saimoFailedUrls.delete(url);
+    if (isMp4) {
+      if (saimoMp4Pins.size >= 1000) saimoMp4Pins.delete(saimoMp4Pins.keys().next().value!);
+      saimoMp4Pins.set(pinKey, { url, expiresAt: Date.now() + SAIMO_PIN_TTL_MS });
+    }
+  };
 
   const clientAborted = new AbortController();
   req.once("close", () => {
@@ -835,6 +1000,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       clientAborted.signal.removeEventListener("abort", onAbort);
 
       if (!upstreamRes.ok && upstreamRes.status !== 206) {
+        markSourceFailed(streamUrl);
         continue;
       }
 
@@ -847,11 +1013,13 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       if (withinTextLimit && (isHlsUrl || contentType.includes("mpegurl") || contentType.includes("text/plain"))) {
         const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
         if (exceeded) {
+          markSourceFailed(streamUrl);
           continue;
         }
         const trimmed = text.trimStart();
         // Se for HTML de erro (404, nginx, etc) ou security error
         if (trimmed.startsWith("<") || trimmed.includes("security error") || !trimmed.startsWith("#EXTM3U")) {
+          markSourceFailed(streamUrl);
           continue;
         }
 
@@ -861,6 +1029,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         const effectiveStreamUrl = upstreamRes.url || streamUrl;
         const referer = effectiveStreamUrl.includes("embedplayer2.xyz") ? "https://embedplayer2.xyz/" : effectiveStreamUrl;
         const rewritten = rewriteHlsPlaylist(text, effectiveStreamUrl, referer);
+        markSourceOk(streamUrl, false);
 
         res.status(200);
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
@@ -871,6 +1040,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
 
       // Se upstream retornou página HTML de erro, tenta a próxima fonte
       if (contentType.includes("text/html")) {
+        markSourceFailed(streamUrl);
         continue;
       }
 
@@ -890,16 +1060,55 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       res.setHeader("X-Accel-Buffering", "no");
 
       if (upstreamRes.body) {
+        // Fonte MP4 que respondeu vira o pin desta sessão/cliente.
+        markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
         const bodyAny = upstreamRes.body as any;
+        if (req.destroyed) {
+          try { await bodyAny.cancel?.(); } catch {}
+          return;
+        }
+        // Idle-timeout só esperando bytes do upstream (reader.read), nunca
+        // no drain de cliente lento — padrão MixDrop. Fallback pipe pra
+        // corpos sem getReader (mocks/legado), com o timer antigo.
+        if (typeof bodyAny.getReader === "function" && typeof (res as any).write === "function") {
+          const reader = bodyAny.getReader();
+          const client = new AbortController();
+          const onClose = () => { if (!client.signal.aborted) client.abort(); timeoutCtrl.abort(); };
+          if (typeof res.once === "function") res.once("close", onClose);
+          try {
+            const { once } = (await import("node:events")) as any;
+            while (!client.signal.aborted && !clientAborted.signal.aborted) {
+              let idleTimer: ReturnType<typeof setTimeout> | undefined;
+              let chunk: ReadableStreamReadResult<Uint8Array>;
+              try {
+                chunk = await Promise.race([
+                  reader.read(),
+                  new Promise<never>((_, reject) => {
+                    idleTimer = setTimeout(() => {
+                      reject(new Error("upstream parado"));
+                      timeoutCtrl.abort();
+                    }, 15000);
+                    if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
+                  }),
+                ]);
+              } finally { clearTimeout(idleTimer); }
+              if (chunk.done) { res.end(); return; }
+              if (!chunk.value.byteLength) continue;
+              if (!(res as any).write(chunk.value)) await once(res as any, "drain", { signal: client.signal });
+            }
+          } catch {
+            timeoutCtrl.abort();
+            if (!client.signal.aborted && !clientAborted.signal.aborted &&
+                typeof (res as any).destroy === "function") (res as any).destroy();
+          } finally {
+            if (typeof (res as any).off === "function") (res as any).off("close", onClose);
+            try { await reader.cancel(); } catch {}
+          }
+          return;
+        }
         const nodeStream: any = typeof bodyAny.pipe === "function"
           ? bodyAny
           : Readable.fromWeb(upstreamRes.body as any);
-
-        if (req.destroyed) {
-          try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
-          return;
-        }
-
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
         const clearIdle = () => clearTimeout(idleTimer);
         const armIdle = () => {
@@ -912,7 +1121,6 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
           if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
         };
         armIdle();
-
         if (typeof nodeStream.on === "function") {
           nodeStream.on("data", armIdle);
           nodeStream.on("end", clearIdle);
@@ -921,7 +1129,6 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
             try { if (typeof res.destroy === "function") res.destroy(); } catch {}
           });
         }
-
         nodeStream.pipe(res);
         const cleanupOnClose = () => {
           clearIdle();
@@ -937,10 +1144,12 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         }
         return;
       }
+      markSourceFailed(streamUrl);
     } catch (e: any) {
       clearTimeout(timer);
       clientAborted.signal.removeEventListener("abort", onAbort);
       if (clientAborted.signal.aborted) return;
+      markSourceFailed(streamUrl);
       console.warn(`[saimo-stream] Falha ao conectar em ${streamUrl}:`, e?.message || e);
     }
   }

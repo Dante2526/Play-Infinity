@@ -583,6 +583,12 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
             }
 
             let finalProbeRes = probeRes;
+            if (finalProbeRes.unknown) {
+              // Nada sondável (só embed/sem URL): nem online nem fora do ar.
+              // Não conta como queda, não gera alerta e não mexe no streak.
+              console.log(`[AdminSentinel] Canal ${ch.name} sem sinal HLS verificável (inconclusivo, ignorado).`);
+              continue;
+            }
             if (!finalProbeRes.online && !finalProbeRes.providerDown) {
               await new Promise((resolve) => setTimeout(resolve, 2500));
               const retryRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);

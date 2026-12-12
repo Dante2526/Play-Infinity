@@ -329,7 +329,7 @@ test('resolveEmbedPlayerHtml: segue stub de redirect (redecanaistv.pk → .by) e
       'https://redecanaistv.pk/player3/ch.php?categoria=live&canal=premiereclubes',
       'https://redecanaistv.by/player3/ch.php?categoria=live&canal=premiereclubes',
     ], 'seguiu o salto do stub');
-    assert.ok(out.includes('<base href="https://redecanaistv.by/">'), 'base do destino final');
+    assert.ok(out.includes('<base href="https://redecanaistv.by/player3/">'), 'base = diretório do destino final');
     assert.ok(out.includes("window, 'open'"), 'sanitizador aplicado na página final');
     assert.ok(!out.includes('location.replace('), 'não é fallback');
   } finally {

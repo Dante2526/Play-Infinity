@@ -2,14 +2,16 @@ import express, { Router } from "express";
 import fs from "fs";
 import path from "path";
 import * as cheerio from "cheerio";
-import { validateSubtitleParams } from "../utils/subtitleValidation";
+import { normalizeSupportedSubtitleLang, validateSubtitleParams } from "../utils/subtitleValidation";
 import {
   buildSubtitleSearchQueries,
+  countVttCues,
   decodeSubtitleBuffer,
   pickOpenSubtitlesV3Urls,
   pickSubtitleCatDownloadLinks,
   rankSubtitleCatResults,
   srtToVtt,
+  subtitleMissTtlMs,
 } from "../utils/subtitleHelpers";
 
 export const subtitlesRouter = Router();
@@ -21,23 +23,19 @@ if (!fs.existsSync(CACHE_DIR)) {
 
 // Mínimo de cues para considerar uma legenda válida (evita intertítulos/abertura)
 const MIN_VALID_CUES = 20;
-const SUBTITLE_MISS_TTL_MS = 10 * 60 * 1000;
 const subtitleMissCache = new Map<string, { expires: number; reason: string }>();
 
 function buildSubtitleKeyUrl(cacheKey: string): string {
   return `/api/subtitle-file?key=${encodeURIComponent(cacheKey)}`;
 }
 
-function recordSubtitleMiss(cacheKey: string, reason: string): void {
-  if (subtitleMissCache.size >= 500) {
+// Cache negativo curto e transitório (ver subtitleMissTtlMs): falha de
+// upstream expira em 1 min, "não encontrada" em 5 min.
+function recordSubtitleMiss(cacheKey: string, reason: string, kind: "transient" | "not_found" = "not_found"): void {
+  if (subtitleMissCache.size >= 500 && !subtitleMissCache.has(cacheKey)) {
     subtitleMissCache.delete(subtitleMissCache.keys().next().value!);
   }
-  subtitleMissCache.set(cacheKey, { expires: Date.now() + SUBTITLE_MISS_TTL_MS, reason });
-}
-
-// Conta o número de cues num VTT — usado para validar a legenda
-function countVttCues(vtt: string): number {
-  return (vtt.match(/\d{2}:\d{2}:\d{2}\.\d{3}\s+-->/g) || []).length;
+  subtitleMissCache.set(cacheKey, { expires: Date.now() + subtitleMissTtlMs(kind), reason });
 }
 
 // Padrões de crédito/watermark de tradutores que devem ser removidos
@@ -92,7 +90,8 @@ async function tryFetchTracksFromOpenSubtitlesV3(
   mediaType: "movie" | "tv",
   season: string,
   episode: string,
-  maxTracks = 3
+  maxTracks = 3,
+  state?: { transientFailure: boolean }
 ): Promise<Array<{ vtt: string; label: string; source: string }>> {
   if (!/^tt\d{5,12}$/.test(imdbId)) return [];
   const tracks: Array<{ vtt: string; label: string; source: string }> = [];
@@ -106,7 +105,10 @@ async function tryFetchTracksFromOpenSubtitlesV3(
       signal: AbortSignal.timeout(5000),
       headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
     });
-    if (!listRes.ok) return [];
+    if (!listRes.ok) {
+      if (state) state.transientFailure = true;
+      return [];
+    }
     const data: any = await listRes.json().catch(() => null);
     const urls = pickOpenSubtitlesV3Urls(Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 5);
     for (const subUrl of urls) {
@@ -116,7 +118,10 @@ async function tryFetchTracksFromOpenSubtitlesV3(
           signal: AbortSignal.timeout(8000),
           headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
         });
-        if (!subRes.ok) continue;
+        if (!subRes.ok) {
+          if (state) state.transientFailure = true;
+          continue;
+        }
         const buf = await subRes.arrayBuffer();
         const text = decodeSubtitleBuffer(buf);
         const vtt = stripCreditCues(srtToVtt(text));
@@ -126,22 +131,30 @@ async function tryFetchTracksFromOpenSubtitlesV3(
         seenTextSig.add(sig);
         tracks.push({ vtt, label: `OpenSubtitles #${tracks.length + 1}`, source: "opensubtitles-v3" });
       } catch {
+        if (state) state.transientFailure = true;
         continue;
       }
     }
   } catch {
+    if (state) state.transientFailure = true;
     // fallback para SubtitleCat
   }
   return tracks;
 }
 
 // Tenta baixar a legenda PT-BR de um resultado específico do SubtitleCat
-async function tryFetchSubtitleFromResult(resultHref: string): Promise<string | null> {
+async function tryFetchSubtitleFromResult(
+  resultHref: string,
+  state?: { transientFailure: boolean }
+): Promise<string | null> {
   try {
     const cleanHref = resultHref.replace(/^\/+/, "");
     const detailUrl = `https://www.subtitlecat.com/${cleanHref}`;
     const detailRes = await fetch(detailUrl, { signal: AbortSignal.timeout(8000) });
-    if (!detailRes.ok) return null;
+    if (!detailRes.ok) {
+      if (state) state.transientFailure = true;
+      return null;
+    }
     const detailHtml = await detailRes.text();
     const $detail = cheerio.load(detailHtml);
 
@@ -155,7 +168,10 @@ async function tryFetchSubtitleFromResult(resultHref: string): Promise<string | 
     for (const downloadHref of candidateLinks) {
       const downloadUrl = `https://www.subtitlecat.com/${downloadHref}`;
       const srtRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(10000) });
-      if (!srtRes.ok) continue;
+      if (!srtRes.ok) {
+        if (state) state.transientFailure = true;
+        continue;
+      }
       const srtBuffer = await srtRes.arrayBuffer();
       const srtText = decodeSubtitleBuffer(srtBuffer);
       const vttText = stripCreditCues(srtToVtt(srtText));
@@ -163,6 +179,7 @@ async function tryFetchSubtitleFromResult(resultHref: string): Promise<string | 
     }
     return null;
   } catch {
+    if (state) state.transientFailure = true;
     return null;
   }
 }
@@ -179,7 +196,14 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
     if (!validation.ok) {
       return res.status(400).json({ error: validation.error });
     }
-    const { tmdbId, mediaType, season: s, episode: e, lang: langStr } = validation.params!;
+    const { tmdbId, mediaType, season: s, episode: e, lang: requestedLang } = validation.params!;
+    // As fontes só entregam legenda PT (prioridade PT-BR). lang fora de pt
+    // é rejeitado — nunca servir/cachear legenda PT como outro idioma — e
+    // "pt"/"pt-BR" compartilham a chave canônica "pt-BR".
+    const langStr = normalizeSupportedSubtitleLang(requestedLang);
+    if (!langStr) {
+      return res.status(400).json({ error: "lang não suportado: apenas legendas em português (pt ou pt-BR) estão disponíveis." });
+    }
     const cacheKey = `${mediaType}_${tmdbId}_s${s}_e${e}_${langStr}.vtt`;
     const cachePath = path.join(CACHE_DIR, cacheKey);
 
@@ -234,6 +258,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
       if (miss && miss.expires > Date.now()) {
         return res.json({ success: false, found: false, url: null, reason: miss.reason });
       }
+      if (miss) subtitleMissCache.delete(cacheKey);
     } else {
       subtitleMissCache.delete(cacheKey);
     }
@@ -258,8 +283,9 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
 
     // 3. Fonte 1: OpenSubtitles v3 por IMDb ID (busca exata ~250ms, priorizando WEB-DL 23.976fps PT-BR)
     const collectedTracks: Array<{ vtt: string; label: string; source: string }> = [];
+    const upstreamState = { transientFailure: false };
     if (imdbId) {
-      const osTracks = await tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3);
+      const osTracks = await tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3, upstreamState);
       for (const tr of osTracks) {
         collectedTracks.push(tr);
       }
@@ -273,8 +299,11 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
       for (const searchTitle of searchQueries) {
         console.log(`[Subtitles] Buscando: "${searchTitle}" (TMDB ${tmdbId})`);
         const searchUrl = `https://www.subtitlecat.com/index.php?search=${encodeURIComponent(searchTitle)}`;
-        const searchRes = await fetch(searchUrl, { signal: AbortSignal.timeout(10000) });
-        if (!searchRes.ok) continue;
+        const searchRes = await fetch(searchUrl, { signal: AbortSignal.timeout(10000) }).catch(() => null);
+        if (!searchRes || !searchRes.ok) {
+          upstreamState.transientFailure = true;
+          continue;
+        }
         const searchHtml = await searchRes.text();
         const $ = cheerio.load(searchHtml);
 
@@ -292,7 +321,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
 
         for (const item of rankedLinks) {
           if (collectedTracks.length >= 3) break;
-          const vtt = await tryFetchSubtitleFromResult(item.href);
+          const vtt = await tryFetchSubtitleFromResult(item.href, upstreamState);
           if (vtt) {
             collectedTracks.push({ vtt, label: `SubtitleCat #${collectedTracks.length + 1}`, source: "subtitlecat" });
             console.log(`[Subtitles] Legenda válida (${countVttCues(vtt)} cues): ${item.href}`);
@@ -304,7 +333,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
 
     if (collectedTracks.length === 0) {
       const reason = "Legenda PT-BR com conteúdo suficiente não encontrada.";
-      recordSubtitleMiss(cacheKey, reason);
+      recordSubtitleMiss(cacheKey, reason, upstreamState.transientFailure ? "transient" : "not_found");
       return res.json({ success: false, found: false, url: null, reason });
     }
 

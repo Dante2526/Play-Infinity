@@ -1,4 +1,4 @@
-import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, type CatalogueHint } from "../services/playbackStartup";
+import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 export const __NIXPLAY_TOTAL_EPISODES_VERSION__ = "2.1.0";
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
@@ -14,7 +14,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, isSeasonEpisodeReleased, normalizeVisibleServerKey, filterVisibleServers } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, isSeasonEpisodeReleased, normalizeVisibleServerKey, filterVisibleServers, maxEpisodeNumber, nextAvailableEpisodeNumber, shouldMarkWatchedOnAdvance } from "../utils/playerIntegration";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import {
   isEpisodeWatched,
@@ -147,8 +147,13 @@ async function fetchBlockedServers(tmdbId: number | string | undefined, forceRef
     return cached.keys;
   }
 
+  // Timeout curto fail-open: a escolha do servidor aguarda esta lista, e
+  // um /api/server-blocks pendurado (VPS reiniciando) travava a abertura
+  // para sempre, sem watchdog (ele só existe com iframe montado).
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
   try {
-    const res = await fetch(`/api/server-blocks?tmdb_id=${id}&_t=${Date.now()}`, { cache: "no-store" });
+    const res = await fetch(`/api/server-blocks?tmdb_id=${id}&_t=${Date.now()}`, { cache: "no-store", signal: controller.signal });
     if (!res.ok) return cached?.keys || new Set();
     const data = await res.json();
     const keys = new Set<string>(data.blockedServerKeys || []);
@@ -156,6 +161,8 @@ async function fetchBlockedServers(tmdbId: number | string | undefined, forceRef
     return keys;
   } catch {
     return cached?.keys || new Set();
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -603,6 +610,7 @@ export function VideoPlayerModal({
   };
   const hasSeekedInitialTimeRef = useRef<boolean>(false);
   const lastKnownTimeRef = useRef<number>(initialTime || 0);
+  const lastKnownDurationRef = useRef<number>(0);
 
   // Escuta atualizações de episódios assistidos para re-renderizar em tempo real
   useEffect(() => {
@@ -1389,24 +1397,26 @@ export function VideoPlayerModal({
     );
   }, [seasonData, episodeAvailabilityInfo, episode]);
 
-  // Total de episódios da temporada selecionada com streaming comprovado
+  // Maior NÚMERO de episódio da temporada (não a contagem): temporada com
+  // buraco [1,2,3,5] tem limite 5 — com contagem (4), o botão Próximo
+  // desabilitava antes do E5 e o prewarm mirava o episódio errado.
   const totalSeasonEpisodes = useMemo(() => {
-    if (seasonData?.catalogEpisodes) return seasonData.episodes?.length || 0;
+    if (seasonData?.catalogEpisodes) return maxEpisodeNumber(seasonData.episodes);
     if (filteredSeasonEpisodes.length > 0) {
-      return filteredSeasonEpisodes.length;
+      return maxEpisodeNumber(filteredSeasonEpisodes);
     }
     if (episodeAvailabilityInfo?.verifiedFromCatalog && episodeAvailabilityInfo.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return episodeAvailabilityInfo.episodes.length;
+      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
     }
     if (seasonData?.episodes && seasonData.episodes.length > 0) {
-      return seasonData.episodes.length;
+      return maxEpisodeNumber(seasonData.episodes);
     }
     const sInfo = seriesDetails?.seasons?.find(s => s.season_number === season);
     if (sInfo?.episode_count && sInfo.episode_count > 0) {
       return sInfo.episode_count;
     }
     if (episodeAvailabilityInfo?.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return episodeAvailabilityInfo.episodes.length;
+      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
     }
     return 8;
   }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, seriesDetails, season]);
@@ -1435,7 +1445,7 @@ export function VideoPlayerModal({
             if (isMounted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
               setKnownSeasonCounts(prev => ({
                 ...prev,
-                [s]: Math.max(prev[s] || 0, data.episodes.length)
+                [s]: Math.max(prev[s] || 0, maxEpisodeNumber(data.episodes))
               }));
             }
           })
@@ -1917,7 +1927,8 @@ export function VideoPlayerModal({
     const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
     if (!Number.isInteger(targetId) || targetId < 1) return;
     if (totalSeasonEpisodes <= 0 || episode >= totalSeasonEpisodes) return;
-    const nextEp = episode + 1;
+    // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente)
+    const nextEp = nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1;
     const nextKey = `${targetId}:${season}:${nextEp}`;
     if (prewarmedNextEpKeyRef.current === nextKey) return;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
@@ -1933,7 +1944,7 @@ export function VideoPlayerModal({
       });
     }, 8000);
     return () => clearTimeout(timer);
-  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, title]);
+  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, title]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
@@ -2030,7 +2041,7 @@ export function VideoPlayerModal({
 
   const handleSilentFallback = useCallback(async () => {
     const plan=startupPlanRef.current;
-    if(plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current) {
+    if(plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current) {
       if(fallbackAttemptsRef.current.has(selectedServerKey))return;
       fallbackAttemptsRef.current.add(selectedServerKey);
       const health=healthRef.current.identity===plan.identity?healthRef.current.servers:{};
@@ -2135,7 +2146,8 @@ export function VideoPlayerModal({
 
   // Watchdog inteligente de segurança: se o player demorar sem iniciar,
   // comuta automaticamente e silenciosamente para o próximo player disponível sem travar a experiência.
-  // Tolerância: no mínimo 15s para servidores diretos e 18s para WatchPlayer.
+  // Tolerância: startupMediaLimit() por provedor/alternativa (BYSE frio solo
+  // 45s, StreamTape/MixDrop solo 18s, com alternativa/preparado 12s).
   useEffect(() => {
     if (!activeIframeUrl || error) return;
     if (selectedServerKey === 'srv_consumet' || activeIframeUrl.includes('anime-stream')) return;
@@ -2156,17 +2168,17 @@ export function VideoPlayerModal({
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey]);
-    const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current
+    const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
       ? startupClockRef.current.remaining(`${activeIframeUrl}:${transitionEpochRef.current}`,limit):providerTimeout;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
-      if (!(plan?healthPlaybackStartedRef.current:playbackConfirmedRef.current) && !error) {
+      if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
         // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
         if (metadataStartedRef.current) {
           console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
           graceTimer = setTimeout(() => {
-            if (!(plan?healthPlaybackStartedRef.current:playbackConfirmedRef.current) && !error) {
+            if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
               handleSilentFallback();
             }
@@ -2178,7 +2190,7 @@ export function VideoPlayerModal({
       }
     }, timeoutDuration);
     const fastMetaTimer = alternative && timeoutDuration > 10500 ? setTimeout(() => {
-      if (!metadataStartedRef.current && !(plan?healthPlaybackStartedRef.current:playbackConfirmedRef.current) && !error) {
+      if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após 10.5s. Acionando fallback rápido.`);
         handleSilentFallback();
       }
@@ -2211,7 +2223,7 @@ export function VideoPlayerModal({
       setPlayerSkinReady(true);
       if (frameFatalRef.current) return;
       const skinSupported = isSkinSupportedServerKey(selectedServerKey);
-      if (!skinSupported || (playbackConfirmedRef.current && healthPlaybackStartedRef.current)) {
+      if (!skinSupported || playbackConfirmedRef.current || healthPlaybackStartedRef.current) {
         setIsLoading(false);
         setIframeVisible(true);
       }
@@ -2508,8 +2520,19 @@ export function VideoPlayerModal({
           pausedAtRef.current = null;
         }
 
+        if (typeof data.duration === "number" && data.duration > 0) {
+          lastKnownDurationRef.current = data.duration;
+        }
         const resumeTargetBeforeUpdate = lastKnownTimeRef.current;
-        if (incomingTime > lastKnownTimeRef.current && incomingTime - lastKnownTimeRef.current < 1.5 && isPaused === false && (data.readyState === undefined || data.readyState >= 2)) {
+        // Status esparso, 2x e resume longo também provam reprodução; os
+        // guards de transição/epoch acima já descartaram status stale.
+        if (isPlaybackStartedStatus({
+          incomingTime,
+          lastKnownTime: lastKnownTimeRef.current,
+          isPaused,
+          duration: typeof data.duration === "number" ? data.duration : undefined,
+          readyState: typeof data.readyState === "number" ? data.readyState : undefined,
+        })) {
           healthPlaybackStartedRef.current = true;
         }
         // 4. Atualiza a memória de tempo (deve ser DEPOIS do diff)
@@ -2521,7 +2544,9 @@ export function VideoPlayerModal({
         if (data.duration > 0 && !metadataStartedRef.current) {
           metadataStartedRef.current = true;
           const target = data.duration > 10 && resumeTargetBeforeUpdate >= data.duration - 5 ? 0 : resumeTargetBeforeUpdate;
-          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrl || "");
+          // Ref, não a closure: o handler não recria quando activeIframeUrl
+          // muda, e a URL stale causava SEEK duplicado ou resume suprimido.
+          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrlRef.current || "");
           if (target > 2 && !hasSeekedInitialTimeRef.current) {
             hasSeekedInitialTimeRef.current = true;
             if (isOfflineMediaRef.current) {
@@ -2573,7 +2598,7 @@ export function VideoPlayerModal({
             // Salto automático para o segundo exato salvo se aberto via "Continuar Assistindo"
             if (lastKnownTimeRef.current && lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
               hasSeekedInitialTimeRef.current = true;
-              const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrl || "");
+              const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrlRef.current || "");
               try {
                 if (isOfflineMediaRef.current) {
                   window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
@@ -2638,7 +2663,6 @@ export function VideoPlayerModal({
         // — cache-buster/troca de fileId sempre muda) e são processados na
         // hora: sem isso, um StreamTape/Byse que falha < 3s após a troca só
         // seria resgatado pelo watchdog de startup (45–95s de tela parada).
-        frameFatalRef.current = true;
         const msSinceTransition = Date.now() - transitionEpochRef.current;
         if (msSinceTransition < 3000) {
           let fromCommittedFrame = false;
@@ -2650,9 +2674,12 @@ export function VideoPlayerModal({
           } catch { fromCommittedFrame = false; }
           if (!(fromCommittedFrame || event.data?.byseExhausted === true || event.data?.vizerExhausted === true || event.data?.streamtapeExhausted === true || (selectedServerKey === 'srv_vip' && event.data?.vipExhausted === true) || (isSaimoServerKey(selectedServerKey) && event.data?.saimoExhausted === true))) {
             console.warn(`[VideoPlayerModal] Erro de player ignorado — iframe anterior em descarte (${msSinceTransition}ms após a troca): ${event.data.reason || event.data.type}`);
+            // Erro ignorado NÃO marca o frame novo como morto: frameFatal
+            // aqui impedia safety timer/onLoad de revelar o iframe novo.
             return;
           }
         }
+        frameFatalRef.current = true;
         const reason = String(event.data.reason || "");
         if (selectedServerKey === 'srv_mixdrop') {
           if (event.data.mixdropFileId) mixdropRoutingRef.current.track(String(event.data.mixdropFileId));
@@ -2675,6 +2702,11 @@ export function VideoPlayerModal({
         }
 
         if (fallbackAttemptsRef.current.has(selectedServerKey)) {
+          // Beco sem saída silencioso vira tela de erro com retry: sem
+          // isso, nada acontecia — sem fallback e sem mensagem.
+          setActiveIframeUrl(null);
+          setIsLoading(false);
+          setError('Não foi possível iniciar nas fontes disponíveis. Tente novamente.');
           return;
         }
         console.warn(`[VideoPlayerModal] Servidor informou erro/indisponibilidade (${event.data.reason || event.data.type}). Acionando fallback automático para próximo servidor homologado...`);
@@ -2953,8 +2985,13 @@ export function VideoPlayerModal({
       }
     }
     const selectionEpoch = ++serverSelectionEpochRef.current;
-    // Marca o episódio atual como assistido ao avançar
-    if (isSeries && resolvedId) {
+    // Marca como assistido só ao AVANÇAR já tendo visto ~90%+ (ended já
+    // marca no handler próprio). Navegar/espiar/voltar não marca.
+    if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
+      advancing: newEpisode > episode,
+      currentTime: lastKnownTimeRef.current,
+      duration: lastKnownDurationRef.current,
+    })) {
       markEpisodeWatched(resolvedId, season, episode, true);
     }
     // Pausa imediatamente o áudio do player anterior para evitar ruído residual
@@ -2968,6 +3005,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setError(null);
     lastKnownTimeRef.current = 0;
+    lastKnownDurationRef.current = 0;
     hasPlayedRef.current = false;
     pausedAtRef.current = null;
     retrySameServerRef.current = false;
@@ -3013,8 +3051,12 @@ export function VideoPlayerModal({
   // Handler to switch season
   const handleSeasonChange = async (newSeason: number) => {
     const selectionEpoch = ++serverSelectionEpochRef.current;
-    // Marca o episódio atual como assistido ao mudar de temporada
-    if (isSeries && resolvedId) {
+    // Idem: só marca ao avançar de temporada com ~90%+ assistido.
+    if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
+      advancing: newSeason > season,
+      currentTime: lastKnownTimeRef.current,
+      duration: lastKnownDurationRef.current,
+    })) {
       markEpisodeWatched(resolvedId, season, episode, true);
     }
     try {
@@ -3028,6 +3070,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setError(null);
     lastKnownTimeRef.current = 0;
+    lastKnownDurationRef.current = 0;
     hasPlayedRef.current = false;
     pausedAtRef.current = null;
     retrySameServerRef.current = false;
@@ -3087,6 +3130,10 @@ export function VideoPlayerModal({
   const handleExtract = async (rawInput: string) => {
     const cleanUrl = extractSrcFromInput(rawInput);
     if (!cleanUrl) return;
+    // Epoch da seleção atual: se episódio/servidor trocar (ou fechar)
+    // enquanto o extract está em voo, a resposta tardia é descartada em
+    // vez de ressuscitar a URL do conteúdo anterior.
+    const extractEpoch = serverSelectionEpochRef.current;
 
     setError(null);
     setIsLoading(true);
@@ -3138,6 +3185,7 @@ export function VideoPlayerModal({
     try {
       const res = await fetch(`/api/extract-player?url=${encodeURIComponent(cleanUrl)}`);
       const data = await res.json();
+      if (extractEpoch !== serverSelectionEpochRef.current) return;
 
       if (data.success && data.playerUrl) {
         setActiveIframeUrl(resolveStreamIframeUrl(data.playerUrl));
@@ -3149,6 +3197,7 @@ export function VideoPlayerModal({
         handleSilentFallback();
       }
     } catch {
+      if (extractEpoch !== serverSelectionEpochRef.current) return;
       handleSilentFallback();
     }
   };
@@ -3355,25 +3404,21 @@ export function VideoPlayerModal({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      // Nunca sequestra atalhos do navegador/sistema (Ctrl+F, Cmd+S, Alt+...)
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       // Não intercepta se estiver digitando em campo de texto
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
-      if (e.key === "n" || e.key === "N") {
-        if (isSeries) {
-          e.preventDefault();
-          handleEpisodeChange(episode + 1);
-        }
-      } else if (e.key === "p" || e.key === "P") {
+      // S/N/F pertencem exclusivamente à NetflixPlayerSkin, que está sempre
+      // montada com o modal aberto (inclusive offline/externo). Tratar aqui
+      // também fazia S pular a abertura 2x, F alternar fullscreen 2x e N
+      // disparar duas trocas de episódio. Aqui fica só o P (anterior), que a
+      // skin não trata.
+      if (e.key === "p" || e.key === "P") {
         if (isSeries && episode > 1) {
           e.preventDefault();
           handleEpisodeChange(episode - 1);
         }
-      } else if (e.key === "s" || e.key === "S") {
-        e.preventDefault();
-        handleSkipIntro();
-      } else if (e.key === "f" || e.key === "F") {
-        e.preventDefault();
-        handleFullScreen();
       }
     };
 
@@ -3642,8 +3687,8 @@ export function VideoPlayerModal({
                 </div>
 
                 <button
-                  onClick={() => handleEpisodeChange(episode + 1)}
-                  disabled={episode >= totalSeasonEpisodes}
+                  onClick={() => handleEpisodeChange(nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1)}
+                  disabled={episode >= totalSeasonEpisodes && !availableSeasons.some(s => s > season)}
                   className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer active:scale-95"
                 >
                   <span className="hidden sm:inline">Próximo</span>
@@ -3838,7 +3883,7 @@ export function VideoPlayerModal({
                       // Só libera o spinner e revela o iframe se a reprodução foi efetivamente confirmada
                       setTimeout(() => {
                         if (frameFatalRef.current) return;
-                        if (playbackConfirmedRef.current && healthPlaybackStartedRef.current) {
+                        if (playbackConfirmedRef.current || healthPlaybackStartedRef.current) {
                           setIsLoading(false);
                           setIframeVisible(true);
                         }

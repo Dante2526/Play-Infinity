@@ -294,40 +294,9 @@ export async function forceTokenRefresh(channelId?: string): Promise<boolean> {
  */
 export function getSaimoLiveSource(channelIdOrName: string, sourceIndex: number): SaimoLiveSource | null {
   if (!channelIdOrName || sourceIndex < 1) return null;
-
-  // 1. Tenta resolver via mapa de aliases conhecidos
-  const rawLower = channelIdOrName.toLowerCase().trim();
-  const aliasKey = CHANNEL_ID_ALIAS_MAP[rawLower];
-
-  let entry: SaimoChannelEntry | undefined;
-
-  if (aliasKey) {
-    entry = memoryCatalog.get(aliasKey);
-  }
-
-  // 2. Tenta por normalização do nome/ID
-  if (!entry) {
-    const normKey = normalizeKey(channelIdOrName);
-    entry = memoryCatalog.get(normKey);
-  }
-
-  // 3. Fallback: contenção parcial de chave
-  if (!entry) {
-    const normKey = normalizeKey(channelIdOrName);
-    for (const [k, v] of memoryCatalog.entries()) {
-      if (k.includes(normKey) || normKey.includes(k)) {
-        entry = v;
-        break;
-      }
-    }
-  }
-
-  if (!entry || !entry.sources || entry.sources.length === 0) {
-    return null;
-  }
-
-  const idx = sourceIndex - 1;
-  return entry.sources[idx] || null;
+  const entry = findWatcherEntry(channelIdOrName);
+  if (!entry || !entry.sources || entry.sources.length === 0) return null;
+  return entry.sources[sourceIndex - 1] || null;
 }
 
 const WATCHER_DEAD_HOSTS = [
@@ -353,25 +322,31 @@ function findWatcherEntry(channelIdOrName: string): SaimoChannelEntry | undefine
   const rawLower = channelIdOrName.toLowerCase().trim();
   const aliasKey = CHANNEL_ID_ALIAS_MAP[rawLower];
   if (aliasKey && memoryCatalog.has(aliasKey)) return memoryCatalog.get(aliasKey);
+  // Somente match exato normalizado (qualidade HD/FHD já é removida por
+  // normalizeKey). Contenção fazia "sportv" casar SporTV 2, "globo" casar
+  // Globo SP e "premiere" casar Premiere 2 — canal errado silencioso.
   const normKey = normalizeKey(channelIdOrName);
-  if (memoryCatalog.has(normKey)) return memoryCatalog.get(normKey);
-  if (normKey.length >= 3) {
-    for (const [k, v] of memoryCatalog.entries()) {
-      if (k.includes(normKey) || normKey.includes(k)) return v;
-    }
-  }
-  return undefined;
+  return normKey ? memoryCatalog.get(normKey) : undefined;
+}
+
+export function selectSaimoLiveHlsSource(
+  sources: SaimoLiveSource[] | undefined | null,
+  sourceIndex: number,
+): SaimoLiveSource | null {
+  if (!sources?.length || !Number.isInteger(sourceIndex) || sourceIndex < 1) return null;
+  // Índice ORIGINAL do catálogo: source=2 é a segunda fonte publicada, não a
+  // segunda utilizável. Se ela é DASH/morta/ausente, retorna null para o
+  // player avançar — nunca devolve a fonte 1 disfarçada de Servidor 2.
+  const source = sources[sourceIndex - 1];
+  if (!source || source.chave || !source.url || isWatcherSourceDead(source.url)) return null;
+  return source;
 }
 
 /** Resolve apenas fontes HLS utilizáveis (pula DASH ClearKey e hosts mortos como cdn8embed.xyz). */
 export function getSaimoLiveHlsSource(channelIdOrName: string, sourceIndex: number): SaimoLiveSource | null {
   if (!channelIdOrName || sourceIndex < 1) return null;
   const entry = findWatcherEntry(channelIdOrName);
-  if (!entry || !entry.sources?.length) return null;
-  const hlsSources = entry.sources.filter((s) => !s.chave && s.url && !isWatcherSourceDead(s.url));
-  if (hlsSources.length === 0) return null;
-  const idx = sourceIndex - 1;
-  return hlsSources[idx] || hlsSources[0];
+  return selectSaimoLiveHlsSource(entry?.sources, sourceIndex);
 }
 
 /** Resolve fonte MPEG-DASH ClearKey oficial (ex.: aiv-cdn.net) do cache do watcher. */

@@ -89,9 +89,9 @@ router.get("/api/saimo-source", async (req: Request, res: Response) => {
       success: true,
       channel,
       sourceIndex,
-      url: source.url,
-      referer: source.referer,
-      agente: source.agente,
+      // Nunca devolver a URL upstream (pode carregar token/credencial):
+      // url e proxyUrl apontam para o proxy assinado same-origin.
+      url: targetProxyUrl,
       proxyUrl: targetProxyUrl
     });
   }

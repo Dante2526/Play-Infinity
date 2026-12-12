@@ -107,6 +107,12 @@ streamtapeRouter.get("/api/streamtape-stream", async (req: Request, res: Respons
   res.once('close', release); res.once('finish', release);
   await proxyStreamtapeMedia(req, res, {
     url, fileId, refresh: id => resolveStreamTapeToken(id, true),
+    // URL provada morta (401/403/404/410) sai do cache do resolver e do
+    // mapa reverso — sem isso o próximo play reusaria o token morto.
+    invalidate: (id, deadUrl, status) => {
+      tokenResolver.invalidate(id, deadUrl, status);
+      if (directUrlToFileId.get(deadUrl) === id) directUrlToFileId.delete(deadUrl);
+    },
     observe: (ok, latencyMs) => sourcePool.report(fileId, ok, latencyMs),
   });
 });

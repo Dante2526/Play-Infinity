@@ -25,7 +25,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
-import { LiveChannel, INITIAL_LIVE_CHANNELS } from '../data/liveChannels';
+import { LiveChannel, INITIAL_LIVE_CHANNELS, liveChannelMatchesSearch, mergeEditedLiveChannel, normalizeLiveSearchText } from '../data/liveChannels';
 import { subscribeLiveChannelSettings } from '../services/liveChannelService';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
 import { ChannelLogo } from './ChannelLogo';
@@ -106,7 +106,7 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
           <div className="flex items-center gap-2 text-[10px] sm:text-[11px] text-neutral-400 truncate">
             <span className="text-orange-400/90 font-medium shrink-0">{formatCategoryLabel(channel.category)}</span>
             <span className="w-1 h-1 rounded-full bg-neutral-700 shrink-0"></span>
-            <span className="truncate">{channel.currentProgram || channel.description || 'Programação contínua'}</span>
+            <span className="truncate">Descrição do canal: {channel.description || channel.currentProgram || 'Programação contínua'}</span>
           </div>
         </div>
       </div>
@@ -229,7 +229,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
           </div>
 
           <p className="text-[10px] sm:text-xs text-neutral-400 line-clamp-1 sm:line-clamp-2 leading-relaxed h-4 sm:h-8">
-            {channel.currentProgram || channel.description || 'Programação contínua 24h'}
+            {'Descrição do canal: ' + (channel.description || channel.currentProgram || 'Programação contínua 24h')}
           </p>
         </div>
       </div>
@@ -375,13 +375,9 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
   // Filtro de canais
   const filteredChannels = useMemo(() => {
-    const queryLower = searchQuery.toLowerCase();
     return channels.filter(ch => {
-      const matchesSearch = !queryLower ||
-        ch.name.toLowerCase().includes(queryLower) ||
-        (ch.currentProgram && ch.currentProgram.toLowerCase().includes(queryLower)) ||
-        ch.category.toLowerCase().includes(queryLower) ||
-        formatCategoryLabel(ch.category).toLowerCase().includes(queryLower);
+      const matchesSearch = liveChannelMatchesSearch(ch, searchQuery) ||
+        normalizeLiveSearchText(formatCategoryLabel(ch.category)).includes(normalizeLiveSearchText(searchQuery));
 
       if (!matchesSearch) return false;
 
@@ -484,27 +480,16 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     if (!formName.trim() || !formStreamUrl.trim()) return;
 
     const channelId = editingChannel ? editingChannel.id : 'custom-' + Date.now();
-    const newChannel: LiveChannel = {
+    // Editar canal oficial preserva servidores/embed/DASH/fallbacks que o
+    // formulário não edita; só o primeiro servidor muda se a URL mudar.
+    const newChannel = mergeEditedLiveChannel(editingChannel, {
       id: channelId,
-      name: formName.trim(),
+      name: formName,
       category: formCategory,
       quality: formQuality,
-      logo: formLogoUrl.trim() || 'https://images.unsplash.com/photo-1593784991095-a205069470b6?w=320&auto=format&fit=crop&q=80',
-      currentProgram: editingChannel?.currentProgram || 'Transmissão Ao Vivo Personalizada',
-      isCustom: true,
-      servers: [
-        {
-          name: 'Servidor Proxy Play Infinity (Recomendado)',
-          url: formStreamUrl.trim(),
-          isProxy: true
-        },
-        {
-          name: 'Servidor Direto',
-          url: formStreamUrl.trim(),
-          isProxy: false
-        }
-      ]
-    };
+      logo: formLogoUrl.trim(),
+      streamUrl: formStreamUrl,
+    });
 
     saveCustomChannel(newChannel);
     refreshChannels();
@@ -593,7 +578,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               </div>
 
               <p className="text-neutral-300 text-xs sm:text-sm md:text-base leading-relaxed mb-4 sm:mb-6 line-clamp-2 sm:line-clamp-3 drop-shadow">
-                {heroChannel.currentProgram || heroChannel.description || 'Transmissão contínua em tempo real com qualidade HD e múltiplos servidores.'}
+                {'Descrição do canal: ' + (heroChannel.description || heroChannel.currentProgram || 'Transmissão contínua em tempo real com qualidade HD e múltiplos servidores.')}
               </p>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3">
@@ -983,7 +968,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
                     URL do Stream (.m3u8 ou HLS)
                   </label>
                   <input
-                    type="url"
+                    type="text" inputMode="url"
                     required
                     placeholder="https://exemplo.com/live/premiere/index.m3u8"
                     value={formStreamUrl}
@@ -1000,7 +985,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
                     URL do Logo (Opcional)
                   </label>
                   <input
-                    type="url"
+                    type="text" inputMode="url"
                     placeholder="https://exemplo.com/logo-canal.png"
                     value={formLogoUrl}
                     onChange={(e) => setFormLogoUrl(e.target.value)}

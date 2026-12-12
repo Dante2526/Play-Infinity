@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { INITIAL_LIVE_CHANNELS, type LiveChannel } from '../data/liveChannels';
+import { INITIAL_LIVE_CHANNELS, dedupeLiveServers, type LiveChannel } from '../data/liveChannels';
 
 let catalogue = INITIAL_LIVE_CHANNELS;
 let loadedAt = 0;
@@ -15,7 +15,7 @@ export function fetchLiveCatalogue(): Promise<LiveChannel[]> {
     if (!response.ok) throw Error('Não foi possível carregar o catálogo de TV');
     const data = await response.json();
     if (!data.success || !Array.isArray(data.channels) || !data.channels.length) throw Error('Catálogo de TV inválido');
-    catalogue = data.channels;
+    catalogue = data.channels.filter((ch: any) => ch && typeof ch.id === 'string' && typeof ch.name === 'string' && Array.isArray(ch.servers)).map((ch: LiveChannel) => ({ ...ch, servers: dedupeLiveServers(ch.servers) })).filter((ch: LiveChannel) => ch.servers.length > 0);
     loadedAt = Date.now();
     return catalogue;
   })().finally(() => { inflight = null; });
