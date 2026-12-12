@@ -333,10 +333,10 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
       { channelsDown: 3, channelGroups: 2, otherAlerts: 1, dismissedDown: 1 }
     );
     const widget = fs.readFileSync(path.join(__dirname, "..", "src", "components", "AdminMascotWidget.tsx"), "utf-8");
-    assert.match(widget, /canais fora/, "Badge/balão mostra canais fora");
-    assert.match(widget, /Filtrar por fonte/, "Painel filtra por fonte");
-    assert.match(widget, /Filtrar por status/, "Painel filtra por statusCode");
-    assert.match(widget, /Dispensar grupo/, "Painel dispensa em massa por grupo");
+    // Visual original do Byte (pedido do dono): sem grupos/categorias/
+    // filtros dentro dele — agrupamento segue só no backend/push-resumo.
+    assert.match(widget, /ocorrências que precisam de atenção no painel/, "Balão original");
+    assert.doesNotMatch(widget, /Filtrar por fonte|Filtrar por status|Dispensar grupo/, "Sem categorias/filtros na UI");
   });
 
   test("19. (B) Probe justo: hairpin local com timeout, 403/timeout inconclusivos, orçamento do proxy", async () => {
@@ -452,10 +452,11 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.match(ops, /\/sentinel\/dismiss/, "Rota de dispensa em massa existe");
   });
 
-  test("23. (F) Poda configurável desligada por padrão, reversível via blockedChannelIds", () => {
+  test("23. (F/H) Poda por prazo desligada por padrão; auto-remoção ligada; reversível via blockedChannelIds", () => {
     const sentinel = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
     assert.match(sentinel, /SENTINEL_PRUNE_AFTER_DAYS/, "Prazo configurável por env/painel");
-    assert.match(sentinel, /if \(!pruneConfig\.enabled \|\| pruneConfig\.afterDays <= 0\) return;/, "Sem varredura enquanto desligada");
+    assert.match(sentinel, /if \(!pruneConfig\.enabled \|\| pruneConfig\.afterDays <= 0\) return;/, "Sem varredura por prazo enquanto desligada");
+    assert.match(sentinel, /autoRemove: process\.env\.SENTINEL_AUTO_REMOVE !== "0"/, "Auto-remoção ligada por padrão (letra H)");
     assert.match(sentinel, /blockedChannelIds/, "Oculta pelo mecanismo existente de ocultos");
     assert.match(sentinel, /prunedRegistry/, "Registro de podados para restaurar");
     assert.match(sentinel, /export async function restorePrunedChannel/, "Restauração pelo admin");

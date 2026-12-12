@@ -91,7 +91,7 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.match(sentinel, /updateSharedField\("prunedRegistry"/, "Secundária mescla registro compartilhado");
     assert.match(sentinel, /prunedIds\.has\(/, "Status filtra podados na leitura (badge cai nas duas instâncias)");
     // Bateria não sonda oculto e sync não ressuscita: visibleChannels filtra blocked
-    assert.match(sentinel, /const visibleChannels = liveChannels\.filter\(\(ch\) => !blockedIds\.includes\(ch\.id\)\)/);
+    assert.match(sentinel, /let visibleChannels = liveChannels\.filter\(\(ch\) => !blockedIds\.includes\(ch\.id\)\)/);
 
     const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
     assert.match(ops, /\/sentinel\/prune-now/, "Rota prune-now existe");
@@ -100,19 +100,16 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.match(ops, /result\.failed/, "Falha de Firestore responde erro, não sucesso falso");
   });
 
-  test("UI: botão geral e por grupo com confirmação, distinto de dispensar", () => {
+  test("UI original do Byte: sem botões em massa; remoção é automática no backend", () => {
     const widget = fs.readFileSync(path.join(__dirname, "..", "src", "components", "AdminMascotWidget.tsx"), "utf-8");
-    assert.match(widget, /Remover canais fora agora \(\{channelsDown\}\)/, "Botão geral com contagem");
-    assert.match(widget, /Remover canais fora agora \(\{group\.count\}\)/, "Botão por grupo/fonte");
-    assert.match(widget, /\/api\/admin\/sentinel\/prune-now/);
-    assert.match(widget, /pendingPrune/, "Confirmação inline antes de remover");
-    assert.match(widget, /Confirmar remoção/);
-    assert.match(widget, /setPendingPrune\(null\)/, "Cancelar fecha a confirmação");
+    // Visual original: balão + lista simples + Testar Agora, sem categorias.
+    assert.match(widget, /Testar Agora/);
+    assert.match(widget, /\{alerts\.map\(\(al\) => \(/, "Lista simples de alertas individuais");
+    assert.doesNotMatch(widget, /Remover canais fora agora|Dispensar grupo|pendingPrune|Confirmar remoção/);
+    assert.doesNotMatch(widget, /\/api\/admin\/sentinel\/(prune-now|dismiss|prune-config)/, "Sem ações em massa na UI");
     assert.doesNotMatch(widget, /window\.(confirm|alert|prompt)\(/, "Sem diálogo nativo");
-    assert.match(widget, /somem da lista do cliente imediatamente \(não é só dispensar o alerta\)/);
-    assert.match(widget, /Dispensar só some o alerta\. Remover oculta o canal/);
-    assert.match(widget, /data\?\.pruned > 0/, "Feedback com quantos foram removidos");
-    assert.match(widget, /Dispensar grupo/, "Dispensar continua existindo, distinto");
+    // No máximo uma linha simples de removidos no balão.
+    assert.match(widget, /Removi \{status\.autoRemoved\.count\} canal\(is\) morto\(s\) da lista do cliente/);
   });
 
   test("restauração volta a exibir e episódio não volta junto", () => {
@@ -120,9 +117,8 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.match(sentinel, /export async function restorePrunedChannel/);
     assert.match(sentinel, /updateBlockedChannelIds\(\[\], \[channelId\]\)/, "Restaurar tira de blockedChannelIds");
     assert.match(sentinel, /clearChannelEpisode\(`channel:\$\{channelId\}`\)/, "Restaurado só alerta após nova dupla bateria");
-    const widget = fs.readFileSync(path.join(__dirname, "..", "src", "components", "AdminMascotWidget.tsx"), "utf-8");
-    assert.match(widget, /\/api\/admin\/sentinel\/pruned\/restore/);
-    assert.match(widget, /restauração\s*\n?\s*volta a exibir na lista do cliente/);
+    const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
+    assert.match(ops, /\/sentinel\/pruned\/restore/, "Endpoint de restauração continua (sem UI)");
     // Cliente some com ocultado: merge filtra blockedChannelIds
     const svc = fs.readFileSync(path.join(__dirname, "..", "src", "services", "liveChannelService.ts"), "utf-8");
     assert.match(svc, /filter\(ch => includeBlocked \|\| !blockedSet\.has\(ch\.id\)\)/);

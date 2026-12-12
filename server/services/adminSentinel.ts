@@ -13,6 +13,9 @@ import {
   isAlertExpired,
   alertStateSignature,
   selectPruneNowTargets,
+  selectAutoRemovalTargets,
+  type AutoRemovalHeldSource,
+  type PruneNowTarget,
   type AlertDismissal,
   type ChannelAlertGroup,
   type SentinelBadge,
@@ -48,6 +51,15 @@ import { getPublicLiveChannels } from './externalCatalog';
  *     os canais com queda confirmada (dupla bateria), sem esperar a poda
  *     nem só dispensar o alerta — mesmo blockedChannelIds/prunedRegistry,
  *     reversível pela restauração. Suspeito/inconclusivo nunca entra.
+ *  H. Remoção AUTOMÁTICA (pedido do dono: canal morto confirmado sai
+ *     logo, sem botão): ao confirmar a queda (dupla bateria), o canal é
+ *     ocultado na hora pelo mesmo mecanismo reversível, ligado por
+ *     padrão. Guarda contra catástrofe: fonte/base com >=10 canais e
+ *     >=80% confirmados fora na mesma bateria é queda DA FONTE — segura
+ *     a remoção em massa dela e alerta agregado (ver sentinelShared).
+ *     Teto de 100 remoções por bateria. Desligável via prune-config
+ *     (autoRemove=false) ou env SENTINEL_AUTO_REMOVE=0; o visual do Byte
+ *     é o original (sem categorias/grupos), só uma linha de resumo.
  */
 
 export interface SentinelAlert {
@@ -86,12 +98,28 @@ export interface PrunedChannelRecord {
   afterDays: number;
   /** true = remoção manual imediata ("remover agora"), não poda por prazo. */
   manual?: boolean;
+  /** true = remoção automática ao confirmar a queda (letra H). */
+  auto?: boolean;
   by?: string;
 }
 
 export interface PruneConfig {
   enabled: boolean;
   afterDays: number;
+  /**
+   * Remoção automática ao confirmar a queda (letra H), LIGADA por padrão:
+   * canal morto confirmado sai da lista do cliente sem ação do admin.
+   * Desligar volta ao modo manual (alerta + botão prune-now/poda).
+   */
+  autoRemove: boolean;
+}
+
+export interface AutoRemovalSummary {
+  count: number;
+  at: number;
+  sources: Array<{ key: string; label: string; count: number }>;
+  /** Fontes seguradas pela guarda anti-catástrofe na última bateria. */
+  heldSources: AutoRemovalHeldSource[];
 }
 
 export interface SentinelStatus {
@@ -105,6 +133,8 @@ export interface SentinelStatus {
   suspects: SentinelSuspect[];
   prunedChannels: PrunedChannelRecord[];
   pruneConfig: PruneConfig;
+  /** Última remoção automática (resumo simples pro balão do Byte). */
+  autoRemoved: AutoRemovalSummary | null;
   lastCheckTime: number;
   monitoredCounts: {
     channelsTotal: number;
@@ -152,14 +182,18 @@ const lastRealFailureAt = new Map<string, number>();
 const inconclusiveStreak = new Map<string, number>();
 const prunedRegistry = new Map<string, PrunedChannelRecord>();
 
-// Poda (letra F): DESLIGADA por padrão — a lógica fica pronta, mas nenhuma
-// varredura acontece até o admin ligar no painel ou via env
-// SENTINEL_PRUNE_AFTER_DAYS=<dias> (que já liga com esse prazo).
+// Poda por prazo (letra F): DESLIGADA por padrão. Remoção automática
+// (letra H): LIGADA por padrão — só desliga via prune-config
+// (autoRemove=false, persistido) ou env SENTINEL_AUTO_REMOVE=0.
 const envPruneDays = Number(process.env.SENTINEL_PRUNE_AFTER_DAYS || 0);
 let pruneConfig: PruneConfig = {
   enabled: envPruneDays > 0 || process.env.SENTINEL_PRUNE_ENABLED === "1",
   afterDays: envPruneDays > 0 ? envPruneDays : 14,
+  autoRemove: process.env.SENTINEL_AUTO_REMOVE !== "0",
 };
+// Resumo da última remoção automática (persistido no ciclo p/ o balão do
+// Byte mostrar uma linha simples, sem categoria/grupo).
+let lastAutoRemoval: AutoRemovalSummary | null = null;
 const PRUNE_MAX_PER_BATTERY = 5;
 
 // Intervalo entre baterias automáticas de verificação de canais (20 min).
@@ -308,6 +342,7 @@ async function persistCycleState(): Promise<void> {
         dismissals: serializeMap(dismissals),
         prunedRegistry: serializeMap(prunedRegistry),
         pruneConfig,
+        lastAutoRemoval,
         snapshot: {
           alerts: Array.from(activeAlerts.values()),
           suspects: Array.from(suspects.values()),
@@ -404,7 +439,18 @@ async function restoreCycleState(): Promise<void> {
           typeof data.pruneConfig.afterDays === "number" && data.pruneConfig.afterDays > 0
             ? data.pruneConfig.afterDays
             : pruneConfig.afterDays,
+        // Config antiga (sem autoRemove) = ligada, o novo padrão do dono;
+        // só desliga quem desligou explicitamente.
+        autoRemove: data.pruneConfig.autoRemove !== false && process.env.SENTINEL_AUTO_REMOVE !== "0",
       };
+    }
+    if (
+      data.lastAutoRemoval &&
+      typeof data.lastAutoRemoval.count === "number" &&
+      typeof data.lastAutoRemoval.at === "number" &&
+      (!lastAutoRemoval || data.lastAutoRemoval.at > lastAutoRemoval.at)
+    ) {
+      lastAutoRemoval = data.lastAutoRemoval as AutoRemovalSummary;
     }
     // Snapshot: adota alertas/suspeitos só com a memória vazia (restart da
     // primária) e se forem recentes — o TTL anti-fantasma filtra o resto.
@@ -513,7 +559,8 @@ function buildStatus(
   instance: SentinelStatus["instance"],
   dismissalMap: Map<string, AlertDismissal>,
   pruned: PrunedChannelRecord[],
-  config: PruneConfig
+  config: PruneConfig,
+  autoRemoved: AutoRemovalSummary | null = lastAutoRemoval
 ): SentinelStatus {
   const now = Date.now();
   enrichChannelAlertMetadata(alerts);
@@ -552,6 +599,7 @@ function buildStatus(
     ),
     prunedChannels: [...pruned].sort((a, b) => b.prunedAt - a.prunedAt),
     pruneConfig: { ...config },
+    autoRemoved,
     lastCheckTime: checkTime,
     monitoredCounts: {
       ...counts,
@@ -615,6 +663,7 @@ export async function getSentinelStatusShared(): Promise<SentinelStatus> {
       ? {
           enabled: data.pruneConfig.enabled === true,
           afterDays: typeof data.pruneConfig.afterDays === "number" ? data.pruneConfig.afterDays : pruneConfig.afterDays,
+          autoRemove: data.pruneConfig.autoRemove !== false,
         }
       : pruneConfig;
   const snapshotAt = typeof snapshot.snapshotAt === "number" ? snapshot.snapshotAt : undefined;
@@ -633,7 +682,10 @@ export async function getSentinelStatusShared(): Promise<SentinelStatus> {
     },
     dismissalMap,
     pruned,
-    config
+    config,
+    data.lastAutoRemoval && typeof data.lastAutoRemoval.count === "number"
+      ? (data.lastAutoRemoval as AutoRemovalSummary)
+      : lastAutoRemoval
   );
 }
 /**
@@ -1072,6 +1124,180 @@ async function updateBlockedChannelIds(add: string[], remove: string[]): Promise
   }
 }
 
+
+/**
+ * Oculta canais via blockedChannelIds + registro reversível e encerra os
+ * episódios. Só usa alert.id/metadata — aceita o alvo puro (PruneNowTarget,
+ * alert: SentinelAlertLike) da seleção automática/manual, sem exigir os
+ * campos de apresentação (actionTab/actionUrl) do SentinelAlert completo.
+ */
+async function executeChannelRemoval(
+  targets: PruneNowTarget[],
+  fields: { afterDays: number; manual?: boolean; auto?: boolean; by?: string }
+): Promise<PrunedChannelRecord[] | null> {
+  if (targets.length === 0) return [];
+  const now = Date.now();
+  const channelIds = targets.map((t) => t.channelId);
+  const ok = await updateBlockedChannelIds(channelIds, []);
+  if (!ok) return null;
+  const records: PrunedChannelRecord[] = targets.map((t) => ({
+    channelId: t.channelId,
+    channelName: t.alert.metadata?.channelName || t.channelId,
+    source: t.alert.metadata?.source || "outra",
+    sourceLabel: t.alert.metadata?.sourceLabel || "Outra fonte",
+    downSince: t.downSince,
+    prunedAt: now,
+    afterDays: fields.afterDays,
+    ...(fields.manual ? { manual: true } : {}),
+    ...(fields.auto ? { auto: true } : {}),
+    ...(fields.by ? { by: fields.by } : {}),
+  }));
+  for (const record of records) prunedRegistry.set(record.channelId, record);
+  for (const t of targets) clearChannelEpisode(t.alert.id);
+  return records;
+}
+
+/**
+ * Totais de canais visíveis por fonte/base — denominador da guarda
+ * anti-catástrofe. Inclui os já confirmados fora (ainda visíveis nesta
+ * bateria); canal já oculto/removido não entra.
+ */
+function sourceTotalsOf(
+  channels: Array<{ id: string; servers?: Array<{ url: string; isEmbed?: boolean }> }>,
+  customServersMap: Record<string, Array<{ name: string; url: string }>> = {}
+): Record<string, number> {
+  const totals: Record<string, number> = {};
+  for (const ch of channels) {
+    const servers =
+      customServersMap[ch.id] && customServersMap[ch.id].length > 0
+        ? customServersMap[ch.id]
+        : ch.servers || [];
+    const key = channelSourceInfo(servers).key;
+    totals[key] = (totals[key] || 0) + 1;
+  }
+  return totals;
+}
+
+/**
+ * REMOÇÃO AUTOMÁTICA (letra H): canal com queda confirmada (dupla
+ * bateria) é ocultado na hora, sem botão e sem esperar poda. Roda na
+ * primária ao fim de cada bateria/re-sondagem (e no início da bateria
+ * pros já confirmados persistidos — os 73 atuais saem na primeira
+ * bateria após o deploy, sem o dono apertar nada). Alerta do removido
+ * não fica no badge; o Byte informa um resumo simples (lastAutoRemoval)
+ * e o push, se houver, é um resumo único. Fonte segurada pela guarda
+ * (>=80% de >=10 canais confirmados) gera alerta agregado de queda de
+ * fonte e nada dela é removido em massa.
+ */
+async function currentSourceTotals(): Promise<Record<string, number>> {
+  const db = getAdminDb();
+  let blockedIds: string[] = [];
+  let customServersMap: Record<string, Array<{ name: string; url: string }>> = {};
+  if (db) {
+    try {
+      const snap = await db.collection("system_settings").doc("live_channels").get();
+      if (snap.exists) {
+        const data = snap.data();
+        if (Array.isArray(data?.blockedChannelIds)) blockedIds = data.blockedChannelIds;
+        if (data?.customServers && typeof data.customServers === "object") customServersMap = data.customServers;
+      }
+    } catch {
+      // Sem leitura, denominador usa o catálogo inteiro (guarda mais frouxa).
+    }
+  }
+  const visible = getPublicLiveChannels().filter((ch) => !blockedIds.includes(ch.id));
+  return sourceTotalsOf(visible, customServersMap);
+}
+
+async function runAutoRemoval(opts: {
+  skipPush: boolean;
+  sourceTotals: Record<string, number>;
+}): Promise<number> {
+  if (!pruneConfig.autoRemove || !isPrimaryInstance()) return 0;
+  const now = Date.now();
+  enrichChannelAlertMetadata(Array.from(activeAlerts.values()));
+  const selection = selectAutoRemovalTargets(
+    Array.from(activeAlerts.values()),
+    confirmedDownSince,
+    { sourceTotals: opts.sourceTotals, alreadyPrunedIds: prunedRegistry.keys() }
+  );
+
+  // Guarda anti-catástrofe: fonte inteira fora = alerta agregado, sem poda em massa.
+  const heldKeys = new Set(selection.heldSources.map((h) => h.source));
+  for (const held of selection.heldSources) {
+    upsertAlert(
+      {
+        id: `system:source_outage:${held.source}`,
+        category: "system",
+        title: `🌐 Fonte ${held.sourceLabel} fora do ar`,
+        message: `${held.confirmedDown} de ${held.total} canais da fonte confirmados fora (${Math.round(held.ratio * 100)}%). Remoção automática segurada: parece queda da fonte, não canais mortos individuais.`,
+        level: "error",
+        actionTab: "channels",
+        actionUrl: "/admin?tab=channels",
+        detectedAt: now,
+        metadata: { source: held.source, confirmedDown: held.confirmedDown, total: held.total },
+      },
+      now
+    );
+    console.warn(
+      `[AdminSentinel] Guarda anti-catástrofe: fonte ${held.source} com ${held.confirmedDown}/${held.total} confirmados fora — remoção automática segurada.`
+    );
+  }
+  for (const alertId of Array.from(activeAlerts.keys())) {
+    if (!alertId.startsWith("system:source_outage:")) continue;
+    if (!heldKeys.has(alertId.substring("system:source_outage:".length))) {
+      activeAlerts.delete(alertId);
+      notifiedState.delete(alertId);
+    }
+  }
+
+  if (selection.targets.length === 0) {
+    if (selection.heldSources.length > 0) {
+      lastAutoRemoval = {
+        count: lastAutoRemoval?.count || 0,
+        at: lastAutoRemoval?.at || now,
+        sources: lastAutoRemoval?.sources || [],
+        heldSources: selection.heldSources,
+      };
+    }
+    return 0;
+  }
+  const records = await executeChannelRemoval(selection.targets, { afterDays: 0, auto: true });
+  if (!records) {
+    console.warn("[AdminSentinel] Remoção automática adiada: não foi possível ocultar canais (Firestore indisponível).");
+    return 0;
+  }
+  const bySource = new Map<string, { key: string; label: string; count: number }>();
+  for (const record of records) {
+    const entry = bySource.get(record.source) || { key: record.source, label: record.sourceLabel, count: 0 };
+    entry.count++;
+    bySource.set(record.source, entry);
+  }
+  lastAutoRemoval = {
+    count: records.length,
+    at: now,
+    sources: Array.from(bySource.values()),
+    heldSources: selection.heldSources,
+  };
+  console.log(
+    `[AdminSentinel] Remoção automática: ${records.length} canal(is) morto(s) confirmado(s) removido(s) da lista do cliente (${Array.from(bySource.values()).map((g) => `${g.label}: ${g.count}`).join(" · ")})${selection.deferred > 0 ? `; ${selection.deferred} além do teto saem na próxima bateria` : ""} (reversível na restauração).`
+  );
+  if (!opts.skipPush) {
+    await sendPushToAdmins({
+      id: `channel:auto_removed_${now}`,
+      category: "tv",
+      title: `🧹 Byte: removi ${records.length} canal(is) morto(s)`,
+      message: `${Array.from(bySource.values()).map((g) => `${g.label}: ${g.count}`).join(" · ")} — confirmados fora em dupla verificação e removidos da lista do cliente (reversível no painel).`,
+      level: "warning",
+      actionTab: "channels",
+      actionUrl: "/admin?tab=channels",
+      detectedAt: now,
+      metadata: { count: records.length },
+    });
+  }
+  return records.length;
+}
+
 async function runPruneSweep(skipPush: boolean): Promise<void> {
   if (!pruneConfig.enabled || pruneConfig.afterDays <= 0) return;
   const now = Date.now();
@@ -1176,8 +1402,10 @@ export async function dismissSentinelAlerts(opts: {
 export async function setSentinelPruneConfig(opts: {
   enabled?: boolean;
   afterDays?: number;
+  autoRemove?: boolean;
 }): Promise<{ config: PruneConfig; status: SentinelStatus }> {
   if (typeof opts.enabled === "boolean") pruneConfig.enabled = opts.enabled;
+  if (typeof opts.autoRemove === "boolean") pruneConfig.autoRemove = opts.autoRemove;
   if (typeof opts.afterDays === "number" && opts.afterDays >= 1 && opts.afterDays <= 365) {
     pruneConfig.afterDays = Math.floor(opts.afterDays);
   }
@@ -1357,6 +1585,7 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
         }
       })
     );
+    await runAutoRemoval({ skipPush, sourceTotals: await currentSourceTotals() });
     await dispatchPushes({ forcePush: false, skipPush, recovered });
     await runPruneSweep(skipPush);
   } catch (err: any) {
@@ -1477,7 +1706,16 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       console.log("[AdminSentinel] Leitura de canais ocultos restaurada.");
     }
 
-    const visibleChannels = liveChannels.filter((ch) => !blockedIds.includes(ch.id));
+    let visibleChannels = liveChannels.filter((ch) => !blockedIds.includes(ch.id));
+    if (blockedIdsLoaded && pruneConfig.autoRemove) {
+      // Já confirmados persistidos (ex.: os 73 atuais no primeiro deploy):
+      // saem logo no início da bateria, sem esperar re-sondagem nem botão.
+      await runAutoRemoval({
+        skipPush,
+        sourceTotals: sourceTotalsOf(visibleChannels, customServersMap),
+      });
+      visibleChannels = visibleChannels.filter((ch) => !prunedRegistry.has(ch.id));
+    }
     let providerDownDetected = false;
     let providerDownInfo: { name: string; error: string } | null = null;
 
@@ -1779,6 +2017,12 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     // =========================================================================
     // 4. PUSH (resumo + mudança de estado) E PODA
     // =========================================================================
+    if (blockedIdsLoaded) {
+      await runAutoRemoval({
+        skipPush,
+        sourceTotals: sourceTotalsOf(visibleChannels, customServersMap),
+      });
+    }
     await dispatchPushes({ forcePush, skipPush, recovered });
     if (!manual) await runPruneSweep(skipPush);
 

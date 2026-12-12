@@ -199,6 +199,94 @@ export function selectPruneNowTargets(
   return targets;
 }
 
+/**
+ * Remoção AUTOMÁTICA de canal morto confirmado (pedido do dono: canal
+ * offline que não presta mais sai logo, sem botão e sem esperar poda).
+ * Mesmo critério do prune-now (dupla bateria via confirmedDownSince;
+ * suspeito/inconclusivo 403/timeout nunca entra), com guarda contra
+ * catástrofe: se uma fonte/base com pelo menos
+ * AUTO_REMOVE_SOURCE_MIN_CHANNELS canais tem >= 80% deles confirmados
+ * fora na mesma bateria, isso é queda DA FONTE (resolver/upstream), não
+ * 80% de canais mortos independentes — a fonte é SEGURADA (heldSources),
+ * gera alerta agregado e nada dela é removido em massa até a proporção
+ * cair. Caso atual do dono (72 de ~328 do catálogo Saimo ≈ 22%) fica bem
+ * abaixo do limiar e é removido normalmente. Fonte pequena (<10 canais)
+ * nunca é segurada: 1 canal de fonte dinâmica morto sai como os outros.
+ * Teto por bateria evita esvaziar o catálogo num erro de probe em massa;
+ * o excedente (mais antigos primeiro) sai na bateria seguinte.
+ */
+export const AUTO_REMOVE_SOURCE_MIN_CHANNELS = 10;
+export const AUTO_REMOVE_SOURCE_HELD_RATIO = 0.8;
+export const AUTO_REMOVE_MAX_PER_BATTERY = 100;
+
+export interface AutoRemovalHeldSource {
+  source: string;
+  sourceLabel: string;
+  confirmedDown: number;
+  total: number;
+  ratio: number;
+}
+
+export interface AutoRemovalSelection {
+  targets: PruneNowTarget[];
+  heldSources: AutoRemovalHeldSource[];
+  /** Confirmados além do teto da bateria (saem na próxima). */
+  deferred: number;
+}
+
+export function selectAutoRemovalTargets(
+  alerts: SentinelAlertLike[],
+  confirmedDownSince: Map<string, number> | Record<string, number> | null | undefined,
+  opts: {
+    /** Total de canais visíveis por fonte/base (denominador da guarda). */
+    sourceTotals?: Record<string, number>;
+    alreadyPrunedIds?: Iterable<string>;
+    maxPerBattery?: number;
+  } = {}
+): AutoRemovalSelection {
+  const all = selectPruneNowTargets(alerts, confirmedDownSince, {
+    alreadyPrunedIds: opts.alreadyPrunedIds,
+  });
+  const totals = opts.sourceTotals || {};
+  const bySource = new Map<string, PruneNowTarget[]>();
+  for (const target of all) {
+    const source = target.alert.metadata?.source || "outra";
+    const list = bySource.get(source) || [];
+    list.push(target);
+    bySource.set(source, list);
+  }
+  const heldSources: AutoRemovalHeldSource[] = [];
+  const held = new Set<string>();
+  // forEach (não for-of em entries()): iterador de Map rebaixado sem
+  // downlevelIteration vira loop por índice e nunca executa — a guarda
+  // precisa segurar em qualquer alvo de transpilação.
+  bySource.forEach((list, source) => {
+    const total = totals[source] || 0;
+    if (total >= AUTO_REMOVE_SOURCE_MIN_CHANNELS && list.length / total >= AUTO_REMOVE_SOURCE_HELD_RATIO) {
+      held.add(source);
+      heldSources.push({
+        source,
+        sourceLabel: list[0].alert.metadata?.sourceLabel || source,
+        confirmedDown: list.length,
+        total,
+        ratio: list.length / total,
+      });
+    }
+  });
+  const eligible = all
+    .filter((t) => !held.has(t.alert.metadata?.source || "outra"))
+    .sort((a, b) => a.downSince - b.downSince);
+  const max =
+    typeof opts.maxPerBattery === "number" && opts.maxPerBattery > 0
+      ? Math.floor(opts.maxPerBattery)
+      : AUTO_REMOVE_MAX_PER_BATTERY;
+  return {
+    targets: eligible.slice(0, max),
+    heldSources,
+    deferred: Math.max(0, eligible.length - max),
+  };
+}
+
 export function alertStateSignature(alert: SentinelAlertLike): string {
   const meta = alert.metadata || {};
   const parts = [alert.category, alert.level];

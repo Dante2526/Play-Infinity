@@ -1403,16 +1403,18 @@ adminOpsRouter.post("/sentinel/dismiss", async (req: Request, res: Response) => 
 
 /**
  * POST /api/admin/sentinel/prune-config
- * Configura a poda automática (letra F). Desligada por padrão; ligar NÃO
- * varre agora — vale a partir da próxima bateria.
- * Body: { enabled?: boolean, afterDays?: number }
+ * Configura poda por prazo (letra F, desligada por padrão) e remoção
+ * automática de canal morto confirmado (letra H, LIGADA por padrão —
+ * autoRemove=false volta ao modo manual). Vale a partir da próxima bateria.
+ * Body: { enabled?: boolean, afterDays?: number, autoRemove?: boolean }
  */
 adminOpsRouter.post("/sentinel/prune-config", async (req: Request, res: Response) => {
   try {
-    const { enabled, afterDays } = req.body || {};
+    const { enabled, afterDays, autoRemove } = req.body || {};
     const result = await setSentinelPruneConfig({
       enabled: typeof enabled === "boolean" ? enabled : undefined,
       afterDays: typeof afterDays === "number" ? afterDays : undefined,
+      autoRemove: typeof autoRemove === "boolean" ? autoRemove : undefined,
     });
     res.json({ success: true, config: result.config, status: result.status });
   } catch (err: any) {
