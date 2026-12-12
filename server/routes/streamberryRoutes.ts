@@ -170,7 +170,14 @@ streamberryRouter.get("/api/streamberry-lookup", async (req: Request, res: Respo
   try {
     const resolved = await resolveStreamberryProviderStream(params);
     if (!resolved.available || !resolved.m3u8) {
-      return res.status(200).json({ available: false, provider: params.provider, audio: resolved.audio });
+      return res.status(200).json({
+        available: false,
+        provider: params.provider,
+        audio: resolved.audio,
+        // Motivo sem dado sensível: monitor/admin distinguem rate-limit
+        // (429 do upstream) de título sem fonte.
+        ...(resolved.rateLimited ? { reason: "rate_limited" } : {}),
+      });
     }
     const remoteAddr = req.socket?.remoteAddress || "";
     const isInternalLoopback =

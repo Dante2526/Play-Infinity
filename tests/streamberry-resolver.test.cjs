@@ -6,7 +6,7 @@ const esbuild = require('esbuild');
 
 function loadResolver() {
   const root = path.resolve(__dirname, '..');
-  const entry = path.join(root, 'server/services/streamberryResolver.ts');
+  const entry = path.join(__dirname, '..', 'server/services/streamberryResolver.ts');
   const out = esbuild.buildSync({
     entryPoints: [entry],
     bundle: true,
@@ -173,4 +173,14 @@ test('wrapper HTML respeita PAUSE (canplay não despausa) e usa 40s no SKIP_INTR
   assert.equal(v.paused, true, 'canplay após PAUSE nunca deve despausar');
   cmd({ type: 'SKIP_INTRO' });
   assert.equal(v.currentTime, 100);
+});
+
+test('Vidara extrai candidatos em série e para no 429 (rate-limit por IP)', () => {
+  const src = require('node:fs').readFileSync(path.join(__dirname, '..', 'server/services/streamberryResolver.ts'), 'utf8');
+  // Branch serial do Vidara existe e o Promise.any ficou só pro Lulu.
+  assert.match(src, /opts\.provider === "vidara"[\s\S]{0,900}for \(const cand of batch\)/);
+  assert.match(src, /extracted\?\.rateLimited\) \{ sawRateLimited = true; break; \}/);
+  assert.match(src, /rateLimited: true/);
+  const vidaraBranch = src.slice(src.indexOf('if (opts.provider === "vidara")'), src.indexOf('} else {', src.indexOf('if (opts.provider === "vidara")')));
+  assert.ok(!vidaraBranch.includes('Promise.any'), 'Vidara não pode extrair em paralelo (429 em todos)');
 });

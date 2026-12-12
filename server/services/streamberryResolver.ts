@@ -74,6 +74,8 @@ export interface StreamberryStreamResolution {
   failureKind?: StreamberryFailureKind;
   /** Negativo mais longo que o padrão (ex.: 429 rate-limit do upstream). */
   negativeTtlMs?: number;
+  /** Upstream respondeu 429 (rate-limit por IP) na extração. */
+  rateLimited?: boolean;
 }
 
 const CATALOG_TTL_OK = 6 * 60 * 60 * 1000; // 6h
@@ -923,29 +925,38 @@ export async function resolveStreamberryProviderStream(opts: {
       ];
       let sawRateLimited = false;
       for (const batch of batches) {
-        if (!batch.length || deadlineAt - Date.now() <= 0) continue;
-        const controllers = batch.map(() => new AbortController());
-        const onJobAbort = () => controllers.forEach((c) => c.abort());
-        if (controller.signal.aborted) onJobAbort();
-        else controller.signal.addEventListener("abort", onJobAbort, { once: true });
-        const winner = await Promise.any(
-          batch.map(async (cand, index) => {
-            // Cap por candidato dentro do deadline total.
-            const candidateDeadline = Math.min(
-              deadlineAt,
-              Date.now() + (opts.provider === "lulu" ? 6000 : 5000)
-            );
-            const extracted =
-              opts.provider === "vidara"
-                ? await extractVidaraM3u8(cand.embedUrl, controllers[index].signal, candidateDeadline)
-                : await extractLuluM3u8(cand.embedUrl, controllers[index].signal, candidateDeadline);
-            if (extracted && "rateLimited" in extracted && extracted.rateLimited) sawRateLimited = true;
-            if (!extracted?.m3u8) throw new Error("candidato sem m3u8");
-            return { cand, extracted };
-          })
-        ).catch(() => null);
-        controller.signal.removeEventListener("abort", onJobAbort);
-        controllers.forEach((c) => c.abort());
+        if (!batch.length || deadlineAt - Date.now() <= 0 || sawRateLimited) continue;
+        let winner: { cand: (typeof batch)[number]; extracted: { m3u8: string; origin: string; referer: string } } | null = null;
+        if (opts.provider === "vidara") {
+          // Vidara: extração SERIAL, um candidato por vez. O /api/stream
+          // limita por IP (429) — disparar até 4 candidatos em paralelo
+          // (visita ao embed + POST cada um) derrubava TODOS com 429 no IP
+          // da VPS, mesmo com payload/cookies corretos (produção
+          // 2026-12-12: lookup sempre available=false ~11s). Serial para
+          // no primeiro sucesso e NÃO tenta o próximo após 429.
+          for (const cand of batch) {
+            if (deadlineAt - Date.now() <= 0 || controller.signal.aborted) break;
+            const candidateDeadline = Math.min(deadlineAt, Date.now() + 6000);
+            const extracted = await extractVidaraM3u8(cand.embedUrl, controller.signal, candidateDeadline);
+            if (extracted?.rateLimited) { sawRateLimited = true; break; }
+            if (extracted?.m3u8) { winner = { cand, extracted }; break; }
+          }
+        } else {
+          const controllers = batch.map(() => new AbortController());
+          const onJobAbort = () => controllers.forEach((c) => c.abort());
+          if (controller.signal.aborted) onJobAbort();
+          else controller.signal.addEventListener("abort", onJobAbort, { once: true });
+          winner = await Promise.any(
+            batch.map(async (cand, index) => {
+              const candidateDeadline = Math.min(deadlineAt, Date.now() + 6000);
+              const extracted = await extractLuluM3u8(cand.embedUrl, controllers[index].signal, candidateDeadline);
+              if (!extracted?.m3u8) throw new Error("candidato sem m3u8");
+              return { cand, extracted };
+            })
+          ).catch(() => null);
+          controller.signal.removeEventListener("abort", onJobAbort);
+          controllers.forEach((c) => c.abort());
+        }
         if (winner) {
           streamberryBreaker.recordSuccess(opts.provider);
           const result: StreamberryStreamResolution = {
@@ -969,7 +980,7 @@ export async function resolveStreamberryProviderStream(opts: {
       // 429 (rate-limit): negativo de 5min pra não martelar o upstream.
       streamberryBreaker.recordTransientFailure(opts.provider);
       const finalFail = sawRateLimited
-        ? { ...fail, negativeTtlMs: STREAM_TTL_FAIL_RATE_LIMITED }
+        ? { ...fail, negativeTtlMs: STREAM_TTL_FAIL_RATE_LIMITED, rateLimited: true }
         : fail;
       streamCache.delete(key);
       setBounded(streamCache, key, finalFail);

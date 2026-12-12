@@ -165,8 +165,8 @@ after(async () => {
   await new Promise(r => server.close(r));
 });
 
-const getResults = async () => {
-  const data = await (await nativeFetch(base + '/api/admin/health-check')).json();
+const getResults = async (fresh = false) => {
+  const data = await (await nativeFetch(base + '/api/admin/health-check' + (fresh ? '?fresh=1' : ''))).json();
   assert.equal(data.success, true);
   return data.results;
 };
@@ -258,7 +258,7 @@ test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os de
 test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE nem ONLINE)', async () => {
   lookupAvailable = false;
   try {
-    const results = await getResults();
+    const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
     for (const name of ['Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)']) {
       assert.equal(byName[name].status, 'SEM_FONTE', `${name} sem fonte pro título de teste deveria estar SEM_FONTE`);
@@ -273,6 +273,13 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
     assert.match(byName['Byse'].note, /Anti-bot/);
     // Título de teste do AnimesDigital é One Piece (37854), não o 1399.
     assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854')), 'Ani deveria testar One Piece 37854');
+    // Vidara/Lulu testam Rauls S1E1 (fonte real), não o filme 278.
+    for (const provider of ['vidara', 'lulu']) {
+      assert.ok(
+        fetchLog.some(u => u.includes('/api/streamberry-lookup') && u.includes(`provider=${provider}`) && u.includes('id=336108') && u.includes('name=Rauls')),
+        `${provider} deveria testar Rauls 336108 S1E1`
+      );
+    }
   } finally {
     lookupAvailable = true;
   }
@@ -281,7 +288,7 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
 test('lookup Streamberry em erro de verdade (502) é OFFLINE, sem derrubar os demais', async () => {
   streamberryLookupBroken = true;
   try {
-    const results = await getResults();
+    const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
     for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
       assert.equal(byName[name].status, 'OFFLINE');
@@ -291,5 +298,21 @@ test('lookup Streamberry em erro de verdade (502) é OFFLINE, sem derrubar os de
     assert.equal(byName['MixDrop'].status, 'ONLINE');
   } finally {
     streamberryLookupBroken = false;
+  }
+});
+
+test('probe Vidara/Lulu usa cache do monitor (verde confirmado, sem martelar upstream)', async () => {
+  // Primeira chamada fresh confirma e cacheia; a segunda, sem fresh,
+  // responde do cache com a idade na nota e sem novo lookup Streamberry.
+  const first = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+  assert.equal(first['Vidara HD (lookup)'].status, 'ONLINE');
+  assert.equal(first['Lulu HD (lookup)'].status, 'ONLINE');
+  const lookupsBefore = fetchLog.filter(u => u.includes('/api/streamberry-lookup')).length;
+  const second = Object.fromEntries((await getResults()).map(r => [r.name, r]));
+  const lookupsAfter = fetchLog.filter(u => u.includes('/api/streamberry-lookup')).length;
+  assert.equal(lookupsAfter, lookupsBefore, 'segunda abertura não deveria re-sondar Vidara/Lulu');
+  for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    assert.equal(second[name].status, 'ONLINE');
+    assert.match(second[name].note, /cache do monitor/);
   }
 });

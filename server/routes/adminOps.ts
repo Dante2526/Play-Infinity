@@ -16,6 +16,16 @@ import { buildPushPayload } from "../services/pushPayload";
 
 export const adminOpsRouter = Router();
 
+/**
+ * Cache do probe de playback do monitor (Vidara/Lulu): abrir/recarregar a
+ * aba Saúde não pode martelar o upstream — o Vidara limita por IP (429) e
+ * o próprio monitor ajudava a manter o limite fechado. Verde confirmado
+ * vale 15min (idade exibida na nota); falha re-sonda após 60s.
+ */
+const playbackProbeCache = new Map<string, { at: number; result: any }>();
+const PLAYBACK_PROBE_OK_TTL_MS = 15 * 60 * 1000;
+const PLAYBACK_PROBE_FAIL_TTL_MS = 60 * 1000;
+
 /** Tipo da resposta global do fetch (o `Response` deste arquivo é o do Express). */
 type FetchResponse = Awaited<ReturnType<typeof fetch>>;
 
@@ -163,6 +173,8 @@ function executeSshCommand(command: string, timeoutMs = 25000): Promise<{ stdout
  *    servindo a VPS; null quando não há corpo suficiente pra medir.
  */
 adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
+  // ?fresh=1 fura o cache do probe Vidara/Lulu (refresh manual consciente).
+  const freshProbe = req.query.fresh === "1";
   const tmdbApiKey = process.env.TMDB_API_KEY || process.env.VITE_TMDB_API_KEY;
 
   // Cookie de sessão do encontrei.me (fórum IPS exige login desde out/2026).
@@ -427,10 +439,14 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // dublado em produção em 2026-12-12. (O id antigo, 1399, é Game of
     // Thrones, não Attack on Titan — nunca teve fonte de anime.)
     { name: "AnimesDigital (lookup)", url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=37854&s=1&e=1&name=One%20Piece`, category: "playback", serverKey: "srv_anidigital" },
-    // Streamberry Vidara: precisa do parâmetro 'name' obrigatório
-    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_vidara" },
-    // Streamberry Lulu: precisa do parâmetro 'name' obrigatório
-    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_lulu" },
+    // Streamberry Vidara/Lulu: Rauls (TMDB 336108) S1E1 — título do
+    // catálogo Streamberry com player VIDARA DUB e LULU DUB. Lulu
+    // confirmado available=true dublado em produção 2× em 2026-12-12
+    // (8,9s frio / 3,3s). Vidara: extração era paralela e tomava 429 em
+    // todos os candidatos no IP da VPS — serializada na mesma data;
+    // verde exige available=true + mídia, sem atalho.
+    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_vidara" },
+    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_lulu" },
   ];
 
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
@@ -445,16 +461,34 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // HTTP 200 com {available:false} NÃO é OFFLINE: o lookup respondeu
   // saudável, só não tem fonte pro título de teste — estado distinto
   // SEM_FONTE (âmbar). OFFLINE fica pra erro/timeout/5xx/corpo inválido e
-  // available=true sem mídia. (Vidara/Lulu: nenhum título popular
-  // testado em produção em 2026-12-12 confirmou available=true, então o
-  // SEM_FONTE é o estado principal deles até um título confiável existir.)
+  // available=true sem mídia. Vidara/Lulu testam Rauls S1E1 (fonte real
+  // no catálogo Streamberry) com cache de probe — verde é available=true
+  // confirmado, nunca presumido.
   const playbackResults = await Promise.all(
     playbackTargets.map(async (target) => {
+      const cacheable = target.serverKey === "srv_vidara" || target.serverKey === "srv_lulu";
+      if (cacheable && !freshProbe) {
+        const hit = playbackProbeCache.get(target.serverKey);
+        if (hit) {
+          const ttl = hit.result.status === "ONLINE" ? PLAYBACK_PROBE_OK_TTL_MS : PLAYBACK_PROBE_FAIL_TTL_MS;
+          const ageMs = Date.now() - hit.at;
+          if (ageMs < ttl) {
+            const ageMin = Math.max(1, Math.round(ageMs / 60000));
+            return {
+              ...hit.result,
+              note: [hit.result.note, `Probe confirmado há ${ageMin} min (cache do monitor, re-sonda automática).`]
+                .filter(Boolean)
+                .join(" "),
+            };
+          }
+        }
+      }
       try {
         const start = Date.now();
         const response = await fetch(target.url, {
           redirect: "follow",
-          signal: AbortSignal.timeout(10000),
+          // Lookup Streamberry frio leva ~9-13s; 10s marcava timeout à toa.
+          signal: AbortSignal.timeout(cacheable ? 20000 : 10000),
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           }
@@ -475,7 +509,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           : lookup?.available === true
             ? "lookup available=true mas sem mídia (streamUrl/dub/leg ausentes)"
             : "lookup respondeu sem o campo available (corpo inesperado)";
-        return {
+        const result = {
           name: target.name,
           url: target.url,
           category: target.category,
@@ -485,11 +519,20 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
           ...(online && !hasMedia ? { note: "available=true; streamUrl não exposto neste probe (base não-loopback), mídia não verificada." } : {}),
-          ...(semFonte ? { note: "Lookup respondeu (HTTP 200), mas sem fonte pro título de teste — provedor no ar, título não confirmado." } : {}),
+          ...(semFonte
+            ? {
+                note:
+                  lookup?.reason === "rate_limited"
+                    ? "Upstream limitou o IP da VPS (429) na extração — re-sonda automática após a janela; não é título sem fonte."
+                    : "Lookup respondeu (HTTP 200), mas sem fonte pro título de teste — provedor no ar, título não confirmado.",
+              }
+            : {}),
           ...(online || semFonte ? {} : { error }),
         };
+        if (cacheable) playbackProbeCache.set(target.serverKey, { at: Date.now(), result });
+        return result;
       } catch (error: any) {
-        return {
+        const result = {
           name: target.name,
           url: target.url,
           category: target.category,
@@ -499,6 +542,8 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           statusCode: error.response?.status || 0,
           error: error.message
         };
+        if (cacheable) playbackProbeCache.set(target.serverKey, { at: Date.now(), result });
+        return result;
       }
     })
   );
