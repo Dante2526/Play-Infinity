@@ -1,0 +1,227 @@
+import { collection, doc, getDocs, updateDoc } from "firebase/firestore";
+import { db } from "./firebase";
+import {
+  buildClientSubscriptionHistory,
+  createSubscriptionHistoryEntry,
+  formatDatePtBr,
+  isShortTrialPlan,
+  toMonthKey,
+  type SubscriptionHistoryEntry,
+} from "../utils/subscriptionHistory";
+import { resolveUserDevices } from "./deviceSessionService";
+import type { ClientUser } from "../types/admin";
+
+export interface AdminUsersStats {
+  total: number;
+  active: number;
+  inactive: number;
+  watchingNow: number;
+  totalDevices: number;
+}
+
+/**
+ * Carga da lista de clientes do Admin (extraída do AdminPage na Fase 4 da
+ * refatoração, sem mudança de comportamento).
+ *
+ * ATENÇÃO: não é só leitura — durante a carga faz migrações e escritas no
+ * Firestore (histórico de vencimento sem renovação + assinatura EXPIRADA,
+ * mensalidade legada), na mesma ordem e condições originais. Os Sets de ids
+ * já migrados vivem no pai (refs por sessão) e entram por parâmetro: são os
+ * mesmos objetos, então a guarda "uma vez por sessão/doc" é idêntica.
+ * Erros propagam pro chamador, que mantém catch/finally (loading) originais.
+ */
+export async function loadAdminUsers(
+  migratedExpiredIds: Set<string>,
+  migratedFeeIds: Set<string>,
+): Promise<{ list: ClientUser[]; stats: AdminUsersStats }> {
+  let usersSnap = await getDocs(collection(db, "usuarios"));
+  // Se usuarios estiver vazio, busca de users para migração pendente
+  if (usersSnap.empty) {
+    const legacySnap = await getDocs(collection(db, "users"));
+    if (!legacySnap.empty) {
+      usersSnap = legacySnap;
+    }
+  }
+
+  let total = 0;
+  let active = 0;
+  let inactive = 0;
+  let watchingNow = 0;
+  let totalDevices = 0;
+  const list: ClientUser[] = [];
+  
+  const fiveMinutesAgo = new Date();
+  fiveMinutesAgo.setMinutes(fiveMinutesAgo.getMinutes() - 5);
+
+  usersSnap.forEach((docSnap) => {
+    total++;
+    const data = docSnap.data();
+    
+    const isExplicitlyActive = (data.subscription === "ACTIVE" || data.assinatura === "ATIVA");
+    const expDateStr = data.dataExpiracao || data.expirationDate;
+    let isExpired = false;
+
+    if (expDateStr) {
+      const expDate = new Date(expDateStr);
+      if (!isNaN(expDate.getTime()) && expDate.getFullYear() < 2099) {
+        isExpired = expDate.getTime() <= Date.now();
+      }
+    }
+
+    const activeStatus = isExplicitlyActive && !isExpired;
+
+    if (activeStatus) {
+      active++;
+    } else {
+      inactive++;
+    }
+
+    let currentRawHistory: SubscriptionHistoryEntry[] = Array.isArray(data.subscriptionHistory)
+      ? [...data.subscriptionHistory]
+      : Array.isArray(data.historicoAssinatura)
+        ? [...data.historicoAssinatura]
+        : [];
+
+    if (isExplicitlyActive && isExpired) {
+      try {
+        const expIso = expDateStr || new Date().toISOString();
+        const expMKey = toMonthKey(expIso);
+        const hasNotRenewedForMonth = currentRawHistory.some(
+          (h: any) => h && (h.type === "not_renewed" || h.type === "revoked") && h.monthKey === expMKey
+        );
+        if (!hasNotRenewedForMonth && !isShortTrialPlan(data.tipoAcesso || data.accessType)) {
+          const expiredEntry = createSubscriptionHistoryEntry({
+            type: "not_renewed",
+            origin: "system",
+            date: expIso,
+            monthKey: expMKey,
+            expirationDate: expIso,
+            paymentMethod: "Vencimento sem renovação",
+            note: `Assinatura venceu em ${formatDatePtBr(expIso)} sem renovação no prazo`,
+          });
+          currentRawHistory = [...currentRawHistory, expiredEntry];
+        }
+        if (!migratedExpiredIds.has(docSnap.id)) {
+          migratedExpiredIds.add(docSnap.id);
+          updateDoc(doc(db, "usuarios", docSnap.id), {
+            assinatura: "EXPIRADA",
+            subscription: "INACTIVE",
+            subscriptionHistory: currentRawHistory,
+          }).catch((err) => {
+            migratedExpiredIds.delete(docSnap.id);
+            console.warn("Silenced error:", err);
+          });
+        }
+      } catch(e){console.warn("Silenced error:", e);}
+    }
+
+    // Pessoas assistindo nos últimos 5 minutos (exclui administradores)
+    const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
+    const userEmailLower = (data.email || "").toLowerCase();
+    const isAdminUser = adminEmails.includes(userEmailLower);
+
+    if (!isAdminUser && (data.lastActive || data.ultimoAcesso)) {
+      const lastActiveDate = new Date(data.lastActive || data.ultimoAcesso);
+      if (lastActiveDate >= fiveMinutesAgo) {
+        watchingNow++;
+      }
+    }
+
+    const rawFee = data.valorMensalidade ?? data.valor ?? data.monthlyFee;
+    let feeFormatted: string | undefined = undefined;
+    if (rawFee !== undefined && rawFee !== null && rawFee !== "") {
+      if (typeof rawFee === "number") {
+        feeFormatted = rawFee === 17 ? "17,00" : rawFee === 13 ? "13,00" : "9,90";
+      } else {
+        const str = String(rawFee);
+        feeFormatted = str.includes("17") ? "17,00" : str.includes("13") ? "13,00" : "9,90";
+      }
+    } else if ((data.tipoAcesso || data.accessType || "mensal") === "mensal") {
+      const createdDate = data.criadoEm || data.createdAt;
+      const isLegacy = !createdDate || new Date(createdDate) < new Date("2026-09-19T00:00:00-03:00");
+      const assignedNum = isLegacy ? 9.90 : 13.00;
+      const assignedTxt = isLegacy ? "9,90" : "13,00";
+      feeFormatted = assignedTxt;
+      
+      // Grava automaticamente o campo no documento do cliente no Firestore (uma vez por sessão/doc)
+      if (!migratedFeeIds.has(docSnap.id)) {
+        migratedFeeIds.add(docSnap.id);
+        try {
+          updateDoc(doc(db, "usuarios", docSnap.id), {
+            valorMensalidade: assignedNum,
+            valor: assignedTxt
+          }).catch(() => {
+            migratedFeeIds.delete(docSnap.id);
+          });
+        } catch(e){
+          migratedFeeIds.delete(docSnap.id);
+          console.warn("Silenced error:", e);
+        }
+      }
+    }
+
+    const fcmTokensCount = Array.isArray(data.fcmTokens)
+      ? data.fcmTokens.filter((t: any) => typeof t === "string" && t.trim()).length
+      : (typeof data.fcmToken === "string" && data.fcmToken.trim() ? 1 : 0);
+    const resolvedDevs = resolveUserDevices(data.devices, fcmTokensCount, data.ultimoAcesso || data.lastActive);
+    totalDevices += resolvedDevs.count;
+
+    const historySummary = buildClientSubscriptionHistory({
+      ...data,
+      monthlyFee: feeFormatted,
+      subscriptionHistory: currentRawHistory,
+    });
+
+    list.push({
+      id: docSnap.id,
+      name: data.nome || data.name || data.displayName || data.nomeExibicao || "",
+      email: data.email || "Sem e-mail",
+      subscription: activeStatus ? "ACTIVE" : "INACTIVE",
+      accessType: data.tipoAcesso || data.accessType || "mensal",
+      monthlyFee: feeFormatted,
+      expirationDate: data.dataExpiracao || data.expirationDate,
+      initialPassword: data.senha || data.senhaInicial || data.initialPassword,
+      createdAt: data.criadoEm || data.createdAt,
+      lastActive: data.ultimoAcesso || data.lastActive,
+      notes: data.notes || "",
+      fixedDiscount: Number(data.fixedDiscount) || 0,
+      oneTimeDiscount: Number(data.oneTimeDiscount) || 0,
+      referralCode: data.referralCode,
+      referredBy: data.referredBy,
+      referredByName: data.referredByName,
+      rootReferrer: data.rootReferrer,
+      rootReferrerName: data.rootReferrerName,
+      referralLevel: typeof data.referralLevel === "number" ? data.referralLevel : 0,
+      referralChain: Array.isArray(data.referralChain) ? data.referralChain : [],
+      referralStatus: data.referralStatus || (data.trialUntil ? "trial" : (activeStatus ? "active" : "registered")),
+      trialUntil: data.trialUntil || data.testeExpiracao || data.testarAte,
+      devices: data.devices || {},
+      devicesCount: resolvedDevs.count,
+      devicesList: resolvedDevs.activeDevices,
+      isDevicesEstimated: resolvedDevs.isEstimated,
+      acquisitionSource: (data.acquisitionSource === "saimon" || data.acquisitionSource === "embedtv")
+        ? data.acquisitionSource
+        : null,
+      paymentDate: data.dataPagamento || data.paymentDate,
+      asaasPaymentId: data.asaasPaymentId,
+      asaasPaymentDate: data.asaasPaymentDate,
+      subscriptionId: data.subscriptionId,
+      createdByAdmin: Boolean(data.criadoPorAdmin),
+      firstSubscribedAt: historySummary.firstSubscribedAt || undefined,
+      lastRenewalAt: historySummary.lastRenewalAt || undefined,
+      lastPaymentOrigin: historySummary.lastPaymentOrigin,
+      lastPaymentMethod: historySummary.lastPaymentMethodLabel,
+      subscriptionHistory: currentRawHistory,
+      historySummary,
+    });
+  });
+
+  // Ordenar pelos mais recentes criados
+  list.sort((a, b) => {
+    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return timeB - timeA;
+  });
+
+  return { list, stats: { total, active, inactive, watchingNow, totalDevices } };
+}

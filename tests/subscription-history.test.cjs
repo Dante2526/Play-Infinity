@@ -134,8 +134,10 @@ test('buildClientSubscriptionHistory: reconstrói histórico automaticamente par
 });
 
 test('Painel Admin e Webhook Asaas: integração completa do Controle de Histórico', () => {
+  // Fase 3 da refatoração: lista + drawer de histórico saíram do
+  // AdminPage para AdminUsersList.
   const adminSrc = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'pages', 'AdminPage.tsx'),
+    path.join(__dirname, '..', 'src', 'components', 'admin', 'AdminUsersList.tsx'),
     'utf-8'
   );
   const paymentsSrc = fs.readFileSync(
@@ -151,7 +153,7 @@ test('Painel Admin e Webhook Asaas: integração completa do Controle de Histór
     adminSrc.includes('Última Renovação & Origem') &&
     adminSrc.includes('Pago pelo App') &&
     adminSrc.includes('Renovação Manual'),
-    'AdminPage.tsx deve renderizar o Controle de Histórico com mês de entrada, 1ª assinatura, meses sem renovar, reativação e origem App vs Manual'
+    'AdminUsersList.tsx deve renderizar o Controle de Histórico com mês de entrada, 1ª assinatura, meses sem renovar, reativação e origem App vs Manual'
   );
 
   assert.ok(

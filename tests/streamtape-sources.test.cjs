@@ -17,7 +17,7 @@ before(async () => {
     stdin: { contents: `export * from './server/services/streamtapeSources'; export * from './server/services/streamtapeRecovery'; export {default as router} from './server/routes/streamtapeRoutes';`, resolveDir: root, loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     plugins: [{ name: 'catalogue-candidates', setup(build) {
-      build.onResolve({ filter: /encontreiLookup$/ }, args => ({ path: args.path, namespace: 'fixture' }));
+      build.onResolve({ filter: /catalogueSources$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `export const getStreamtapeSources=async(id,s,e,name,refresh)=>{globalThis.__tapeSourceCalls.push({id,s,e,name});return (refresh&&globalThis.__tapeSourcesRefreshed)||globalThis.__tapeSources||[]};` }));
     } }],
   });

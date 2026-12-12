@@ -1,5 +1,6 @@
 import { getByseTickets } from '../services/byse/tickets';
-import { getPlaybackCataloguePresence, getByseSources, verifyWatchPlayerHtmlHasLiveStream } from './encontreiLookup';
+import { getPlaybackCataloguePresence, getByseSources } from '../services/catalogueSources';
+import { verifyWatchPlayerHtmlHasLiveStream } from './encontreiLookup';
 import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';

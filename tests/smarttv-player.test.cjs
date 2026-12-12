@@ -28,7 +28,8 @@ test('NetflixPlayerSkin supports Smart TV remote control keys (Enter, MediaPlayP
 
   assert.ok(content.includes('case "enter":'), 'Must handle enter key for remote OK');
   assert.ok(content.includes('case "mediaplaypause":'), 'Must handle media play pause remote button');
-  assert.ok(content.includes('data-tv-primary="true"'), 'Must have data-tv-primary on play button');
+  const centerControls = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'player', 'SkinCenterControls.tsx'), 'utf8');
+  assert.ok(centerControls.includes('data-tv-primary="true"'), 'Must have data-tv-primary on play button');
 });
 
 test('useSmartTV hook detects TCL TVs and BrowseHere browser', () => {

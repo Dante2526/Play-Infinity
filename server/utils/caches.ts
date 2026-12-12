@@ -92,3 +92,11 @@ export const tmdbCache = new LRUCache<string, { status: number; data: any }>({
   max: 400,
   ttl: 1000 * 60 * 15, // 15 minutos
 });
+
+// 7. WatchPlayer Working Prefix Cache - rota/prefixo funcional de séries do
+// WatchPlayer (/tvshow/, /series/, /serie/) com TTL de 24h. Singleton de
+// módulo compartilhado: /api/watchplayer-stream escreve o prefixo que
+// funcionou e /api/check-season lê — um único Map, nunca duas cópias
+// (Fase 3 da refatoração; antes vivia em videoScrapers.ts).
+export const watchPlayerWorkingPrefixCache = new Map<string, { prefix: string; timestamp: number }>();
+export const WATCH_PLAYER_WORKING_PREFIX_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas em milissegundos

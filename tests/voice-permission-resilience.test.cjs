@@ -566,14 +566,15 @@ test('voicePermissionService requests echoCancellation, falls back to audio:true
     else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true });
   }
 
-  const skinSource = fs.readFileSync(path.join(root, 'src/components/NetflixPlayerSkin.tsx'), 'utf8');
+  const voiceOverlaysSource = fs.readFileSync(path.join(root, 'src/components/player/SkinVoiceOverlays.tsx'), 'utf8');
   assert.match(
-    skinSource,
+    voiceOverlaysSource,
     /\{\(voiceAwake \|\| \(voiceFeedback\.visible && voiceFeedback\.type === 'listening'\)\) && \(/,
     'Perimeter orange glow must only trigger when voiceAwake is true or listening feedback is visible'
   );
+  const topBarSource = fs.readFileSync(path.join(root, 'src/components/player/SkinTopBar.tsx'), 'utf8');
   assert.match(
-    skinSource,
+    topBarSource,
     /onClick=\{\(e\) => \{\s*e\.stopPropagation\(\);\s*if \(voiceAwake\) \{\s*toggleContinuousMode\(\);\s*\} else \{\s*triggerPushToTalk\(\);\s*\}\s*\}\}[\s\S]*?onContextMenu=\{\(e\) => \{\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);\s*toggleContinuousMode\(\);\s*\}\}[\s\S]*?min-h-\[44px\] min-w-\[44px\]/,
     'Voice button must trigger awake listening on click, toggle on contextmenu/awake-click, and use 44x44px touch target'
   );

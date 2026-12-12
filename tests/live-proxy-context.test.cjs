@@ -2,7 +2,9 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const source=fs.readFileSync('server/routes/videoScrapers.ts','utf8').split('router.get("/api/live-stream-proxy"')[1].split('// Healthcheck')[0];
+const {stripTypeScriptTypes}=require('node:module');
+const classifyLiveHlsUriTag=new Function(stripTypeScriptTypes(fs.readFileSync('server/utils/liveHlsPlaylist.ts','utf8')).match(/function classifyLiveHlsUriTag[\s\S]*?\n}/)[0]+';return classifyLiveHlsUriTag;')();
+const source=fs.readFileSync('server/routes/liveStreamProxy.ts','utf8').split('router.get("/api/live-stream-proxy"')[1];
 test('only explicit segment requests bypass initial TS manifest',()=>{
  const expression=source.match(/const isExplicitSegment = ([^;]+);/)[1];
  for(const query of [{},{is_segment:'false'},{is_manifest:'true'}]) {
@@ -13,7 +15,7 @@ test('only explicit segment requests bypass initial TS manifest',()=>{
 test('rewritten variants, segments and tag URIs retain agent and referer',()=>{
  const block=source.slice(source.indexOf('const isMasterManifest ='),source.indexOf('const rewrittenBuffer ='));
  for(const lines of [['#EXTM3U','#EXT-X-STREAM-INF:BANDWIDTH=100','child.m3u8'],['#EXTM3U','#EXT-X-KEY:METHOD=AES-128,URI="key"','#EXTINF:6,','part.ts']]) {
-  const out=vm.runInNewContext(block+';rewritten',{filteredLines:lines,finalUrl:'https://cdn.example/live/index.m3u8',refererParam:'&referer=https%3A%2F%2Fsite.example',agenteParam:'&agente=Custom%2F1',signProxyUrl:()=> 'signature',URL,encodeURIComponent});
+  const out=vm.runInNewContext(block+';rewritten',{filteredLines:lines,finalUrl:'https://cdn.example/live/index.m3u8',refererParam:'&referer=https%3A%2F%2Fsite.example',agenteParam:'&agente=Custom%2F1',signProxyUrl:()=> 'signature',classifyLiveHlsUriTag,URL,encodeURIComponent});
   for(const match of out.matchAll(/\/api\/live-stream-proxy[^"\n]+/g)) {
    const url=new URL(match[0],'https://app.example');
    assert.equal(url.searchParams.get('agente'),'Custom/1');

@@ -1,7 +1,8 @@
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
 import { probeLiveStreamUrl } from "../routes/iptv";
 import { probeChannelServers } from "./liveChannelProbe";
-import { getEncontreiResolverStatus, getVizerCatalogStatus } from "../routes/encontreiLookup";
+import { getEncontreiResolverStatus } from "./encontreiResolver";
+import { getVizerCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
 import { INITIAL_LIVE_CHANNELS } from "../../src/data/liveChannels";
 import { getPublicLiveChannels } from './externalCatalog';

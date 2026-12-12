@@ -80,7 +80,7 @@ const nixplay = loadPureFunctions('server/routes/nixplayRoutes.ts', [
 ]);
 const saimo = loadPureFunctions('server/routes/saimoRoutes.ts', ['validateSaimoPlaybackParams']);
 const vidsrc = loadPureFunctions('server/routes/vidsrcRoutes.ts', ['isValidM3u8Text', 'rewriteM3u8']);
-const live = loadPureFunctions('server/routes/videoScrapers.ts', ['classifyLiveHlsUriTag']);
+const live = loadPureFunctions('server/utils/liveHlsPlaylist.ts', ['classifyLiveHlsUriTag']);
 
 // ---------------------------------------------------------------- Nixplay
 function makeSeasons(counts) {
@@ -258,9 +258,8 @@ test('live: classificação de tag HLS (manifesto vs binário)', () => {
 });
 
 test('live: rewrite real marca KEY/MAP como segmento e MEDIA como manifesto', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'server/routes/videoScrapers.ts'), 'utf8')
-    .split('router.get("/api/live-stream-proxy"')[1]
-    .split('// Healthcheck')[0];
+  const src = fs.readFileSync(path.join(ROOT, 'server/routes/liveStreamProxy.ts'), 'utf8')
+    .split('router.get("/api/live-stream-proxy"')[1];
   const block = src.slice(src.indexOf('const isMasterManifest ='), src.indexOf('const rewrittenBuffer ='));
   const lines = [
     '#EXTM3U',
@@ -277,6 +276,7 @@ test('live: rewrite real marca KEY/MAP como segmento e MEDIA como manifesto', ()
     refererParam: '',
     agenteParam: '',
     signProxyUrl: () => 'signature',
+    classifyLiveHlsUriTag: live.classifyLiveHlsUriTag,
     URL,
     encodeURIComponent,
   });

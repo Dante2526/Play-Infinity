@@ -8,9 +8,13 @@ const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
 
 test('Bug 1 (Pass 2): handleExtract aceita /api/anidigital-proxy-iframe e blockedServerKeys usa effectiveMovieId/resolvedId', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
+  // Fase 1 da refatoração: isBlockedByAdmin/chaves de servidor saíram do
+  // modal para src/utils/playerServerKeys.ts.
+  const serverKeys = read('src/utils/playerServerKeys.ts');
   assert.match(modal, /cleanUrl\.startsWith\("\/api\/anidigital-proxy-iframe"\)/);
   assert.match(modal, /cleanUrl\.startsWith\("\/api\/anidigital-stream"\)/);
-  assert.match(modal, /key === 'srv_vidsrc'/);
+  assert.match(serverKeys, /key === 'srv_vidsrc'/);
+  assert.match(serverKeys, /export function isBlockedByAdmin/);
   assert.match(modal, /serverKey === "srv_vidsrc"/);
   assert.match(modal, /effectiveMovieId \? Number\(effectiveMovieId\)/);
 });
@@ -56,7 +60,10 @@ test('Bug 4 (Pass 2): Saimo e VidSrc possuem idle timeout por chunk e X-Accel-Bu
 
 test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef, desmuta em SET_VOLUME e auto-rola gaveta de episódios', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
-  assert.match(skin, /const seekOriginTimeRef = useRef<number>\(0\);/);
+  // seekOriginTimeRef é dono do scrubber (useProgressScrubber, Fase 2); a
+  // skin consome o ref no handleMessage para o seek reverso.
+  assert.match(read('src/hooks/useProgressScrubber.ts'), /const seekOriginTimeRef = useRef<number>\(0\);/);
+  assert.match(skin, /seekOriginTimeRef/);
   assert.match(skin, /const seekForward = seekTarget >= seekOrigin;/);
   assert.match(skin, /!seekForward && incomingTime <= seekTarget \+ 1\.5 && incomingTime < seekOrigin - 0\.5/);
   assert.match(skin, /if \(prev\.muted && next > 0\) \{\s*sendCommand\(\{ type: "SET_MUTED", muted: false \}\);/);
@@ -68,6 +75,6 @@ test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef
   const mixdrop = read('server/routes/mixdrop.ts');
   assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,360}if \(volVal > 0\) art\.muted = false/);
 
-  const scrapers = read('server/routes/videoScrapers.ts');
+  const scrapers = read('server/routes/animeStreamRoutes.ts');
   assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(volNext > 0\) art\.muted = false/);
 });

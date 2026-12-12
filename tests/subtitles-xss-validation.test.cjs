@@ -238,10 +238,10 @@ test('guarda de fonte: NetflixPlayerSkin renderiza activeCue como texto puro', (
     'NetflixPlayerSkin deve renderizar {activeCue} como texto puro (React escapa < >)');
 });
 
-test('guarda de fonte: NetflixPlayerSkin importa parseVtt de vttParser (nao define local)', () => {
-  const src = read('src/components/NetflixPlayerSkin.tsx');
+test('guarda de fonte: useSubtitleCues importa parseVtt de vttParser (nao define local)', () => {
+  const src = read('src/hooks/useSubtitleCues.ts');
   assert.ok(/from\s+['"]\.\.\/utils\/vttParser['"]/.test(src),
-    'NetflixPlayerSkin deve importar parseVtt de utils/vttParser');
+    'useSubtitleCues deve importar parseVtt de utils/vttParser');
   const withoutComments = src.replace(/^\s*\/\/.*$/gm, '').replace(/^\s*\*.*$/gm, '');
   assert.ok(!/^\s*function\s+parseVtt\b/m.test(withoutComments),
     'parseVtt nao deve ser definida localmente em NetflixPlayerSkin');
@@ -424,9 +424,9 @@ test('guarda de fonte: subtitleValidation.ts tem regex estrito para cada campo',
     assert.deepEqual(links, ['subs/1/show-pt-BR.srt', 'subs/1/show-pt.srt']);
   });
 
-  test('guarda de fonte: VideoPlayerModal usa getApiBaseUrl e AbortController; NetflixPlayerSkin usa findActiveSubtitleText', () => {
-    const modal = read('src/components/VideoPlayerModal.tsx');
-    const skin = read('src/components/NetflixPlayerSkin.tsx');
+  test('guarda de fonte: useSubtitleLookup usa getApiBaseUrl e AbortController; useSubtitleCues usa findActiveSubtitleText', () => {
+    const modal = read('src/hooks/useSubtitleLookup.ts');
+    const skin = read('src/hooks/useSubtitleCues.ts');
     assert.match(modal, /\$\{apiBase\}\/api\/subtitles\?/);
     assert.match(modal, /new AbortController\(\)/);
     assert.match(skin, /findActiveSubtitleText\(/);

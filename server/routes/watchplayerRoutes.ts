@@ -1,0 +1,1669 @@
+import { Router } from "express";
+import { ARTPLAYER_VOLUME_FIX_SNIPPET } from "../utils/playerAudioBoost";
+import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
+import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
+import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
+
+// Extraído de videoScrapers.ts (Fase 4 da refatoração, sem mudança de
+// comportamento): handler movido verbatim — paths, headers, status,
+// timeouts, sondagem paralela de prefixos e watchdog idênticos. O cache
+// de prefixo funcional é o singleton de ../utils/caches, compartilhado
+// com /api/check-season — um único Map, nunca duas cópias.
+const router = Router();
+
+  // API 6: Stream do WatchPlayer com Autoplay Imediato (sem ter que clicar em Opção 1)
+  router.get("/api/watchplayer-stream", async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      
+      const targetUrl = req.query.url as string;
+      const validation = validateSafeUrl(targetUrl);
+      if (!validation.valid) {
+        return res.status(403).send(`Acesso bloqueado por segurança: ${validation.error}`);
+      }
+
+      // Se for requisição de assinatura MD5 de stream feita pelo próprio player da página
+      if (req.query.action_secure_sign) {
+        const rawUrl = req.query.raw_url as string;
+        const signTarget = new URL(targetUrl);
+        signTarget.searchParams.set("action_secure_sign", "1");
+        if (rawUrl) signTarget.searchParams.set("raw_url", rawUrl);
+
+        const signRes = await fetch(signTarget.toString(), { signal: AbortSignal.timeout(15000),
+          headers: {
+            "Referer": targetUrl,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          },
+        });
+        const signData = await signRes.json();
+        return res.json(signData);
+      }
+
+      const isWatchPlayerUnavailable = (content: string, url: string, status: number): boolean => {
+        if (status >= 400) return true;
+        const lowerUrl = (url || "").toLowerCase();
+        if (lowerUrl.includes("/login") || lowerUrl.includes("/admin") || lowerUrl.includes("/painel")) return true;
+        const lower = (content || "").toLowerCase();
+        if (
+          lower.includes("login-card") ||
+          lower.includes("login-page") ||
+          lower.includes("entrar • myplayer") ||
+          lower.includes("painel administrativo") ||
+          (lower.includes("myplayer") && (lower.includes("bem-vindo") || lower.includes("bem vindo"))) ||
+          lower.includes("série não encontrada") ||
+          lower.includes("serie não encontrada") ||
+          lower.includes("filme não encontrado") ||
+          lower.includes("acesso protegido por sessão segura")
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const parsedTarget = new URL(targetUrl);
+      let effectiveTargetUrl = targetUrl;
+
+      // Otimização: Identifica ID da série e aplica prefixo funcional previamente cacheado
+      const seriesKeyMatch = parsedTarget.pathname.match(/\/(tvshow|series|serie)\/([^/]+)/);
+      const seriesId = seriesKeyMatch ? seriesKeyMatch[2] : null;
+      const currentPrefix = seriesKeyMatch ? seriesKeyMatch[1] : null;
+
+      const cached = seriesId ? watchPlayerWorkingPrefixCache.get(seriesId) : null;
+      if (seriesId && currentPrefix && cached && (Date.now() - cached.timestamp < PREFIX_CACHE_TTL)) {
+        const cachedPrefix = cached.prefix;
+        if (cachedPrefix !== currentPrefix) {
+          effectiveTargetUrl = effectiveTargetUrl.replace(`/${currentPrefix}/`, `/${cachedPrefix}/`);
+        }
+      }
+
+      const initialController = new AbortController();
+      const initialTimeout = setTimeout(() => initialController.abort(), 4500);
+      req.on("close", () => initialController.abort());
+
+      let html = "";
+      let isUnavailable = false;
+      let upstreamRes: Response | null = null;
+
+      try {
+        let resAttempt = await fetch(effectiveTargetUrl, {
+          headers: {
+            "Referer": parsedTarget.origin + "/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          },
+          redirect: "manual",
+          signal: initialController.signal,
+        });
+
+        // Trata redirecionamentos manuais (evitando telas de login ou erro)
+        if (resAttempt.status >= 300 && resAttempt.status < 400) {
+          const loc = resAttempt.headers.get("location") || "";
+          if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
+            isUnavailable = true;
+          } else {
+            try {
+              const redirectedUrl = new URL(loc, effectiveTargetUrl).toString();
+              effectiveTargetUrl = redirectedUrl;
+              resAttempt = await fetch(effectiveTargetUrl, {
+                headers: {
+                  "Referer": parsedTarget.origin + "/",
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                },
+                redirect: "manual",
+                signal: initialController.signal,
+              });
+            } catch (e) {
+              isUnavailable = true;
+            }
+          }
+        }
+
+        upstreamRes = resAttempt;
+
+        if (upstreamRes.status === 200) {
+          html = await upstreamRes.text();
+          if (isWatchPlayerUnavailable(html, effectiveTargetUrl, upstreamRes.status)) {
+            isUnavailable = true;
+          }
+        } else {
+          isUnavailable = true;
+        }
+      } catch (err) {
+        isUnavailable = true;
+      } finally {
+        clearTimeout(initialTimeout);
+      }
+
+      // Se a rota inicial falhou, testa todas as variantes concorrentemente em paralelo (sem esperar uma por uma)
+      if (isUnavailable) {
+        const alternateVariants: string[] = [];
+        if (effectiveTargetUrl.includes("/tvshow/")) {
+          alternateVariants.push(effectiveTargetUrl.replace("/tvshow/", "/series/"));
+          alternateVariants.push(effectiveTargetUrl.replace("/tvshow/", "/serie/"));
+        } else if (effectiveTargetUrl.includes("/series/")) {
+          alternateVariants.push(effectiveTargetUrl.replace("/series/", "/tvshow/"));
+          alternateVariants.push(effectiveTargetUrl.replace("/series/", "/serie/"));
+        } else if (effectiveTargetUrl.includes("/serie/")) {
+          alternateVariants.push(effectiveTargetUrl.replace("/serie/", "/series/"));
+          alternateVariants.push(effectiveTargetUrl.replace("/serie/", "/tvshow/"));
+        }
+
+        if (alternateVariants.length > 0) {
+          const probeVariant = async (altUrl: string): Promise<{ url: string; res: Response; html: string }> => {
+            const probeCtrl = new AbortController();
+            const probeTimer = setTimeout(() => probeCtrl.abort(), 4000);
+            req.on("close", () => probeCtrl.abort());
+
+            try {
+              let currentUrl = altUrl;
+              let altRes = await fetch(currentUrl, {
+                headers: {
+                  "Referer": new URL(altUrl).origin + "/",
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                },
+                redirect: "manual",
+                signal: probeCtrl.signal,
+              });
+
+              if (altRes.status >= 300 && altRes.status < 400) {
+                const loc = altRes.headers.get("location") || "";
+                if (!loc.includes("/login") && !loc.includes("/admin") && !loc.includes("/painel")) {
+                  currentUrl = new URL(loc, currentUrl).toString();
+                  altRes = await fetch(currentUrl, {
+                    headers: {
+                      "Referer": new URL(altUrl).origin + "/",
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    },
+                    redirect: "manual",
+                    signal: probeCtrl.signal,
+                  });
+                }
+              }
+
+              if (altRes.status === 200) {
+                const altText = await altRes.text();
+                if (!isWatchPlayerUnavailable(altText, currentUrl, altRes.status)) {
+                  return { url: currentUrl, res: altRes, html: altText };
+                }
+              }
+              throw new Error("Unavailable");
+            } finally {
+              clearTimeout(probeTimer);
+            }
+          };
+
+          try {
+            // Executa todas as variantes em paralelo: a primeira que responder com sucesso vence imediatamente!
+            const winner = await Promise.any(alternateVariants.map(probeVariant));
+            effectiveTargetUrl = winner.url;
+            upstreamRes = winner.res;
+            html = winner.html;
+            isUnavailable = false;
+
+            // Salva no cache o prefixo que funcionou para essa série
+            if (seriesId) {
+              const matchedWinner = winner.url.match(/\/(tvshow|series|serie)\//);
+              if (matchedWinner) {
+                watchPlayerWorkingPrefixCache.set(seriesId, { prefix: matchedWinner[1], timestamp: Date.now() });
+              }
+            }
+          } catch (e) {
+            // Nenhuma variante respondeu positivamente
+          }
+        }
+      }
+
+      if (isUnavailable) {
+        console.warn(`[WatchPlayer Stream Status ${upstreamRes.status}]: Episódio não encontrado ou tela de login no WatchPlayer (${effectiveTargetUrl}). Acionando fallback.`);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.status(404).send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="utf-8">
+            <style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+            </style>
+          </head>
+          <body>
+            <script>
+              try {
+                window.parent.postMessage({ 
+                  type: "WATCHPLAY_UNAVAILABLE", 
+                  reason: "content_not_found",
+                  playerFrameUrl: window.location.href
+                }, "*");
+              } catch(e) {}
+            </script>
+          </body>
+          </html>
+        `);
+      }
+
+      // 0.05 Filtro de Idioma: Detecta se o WatchPlayer retornou a versão Legendada / Inglês
+      // Se for Legendado, aciona o fallback silencioso do frontend para buscar a versão Dublada nos outros servidores (VIP/NixPlay/MixDrop).
+      const isLegendado = html.includes('MyPlayerAudio="Legendado"') || 
+                          html.includes("MyPlayerAudio='Legendado'") ||
+                          html.includes('MyPlayerAudio="Inglês"') ||
+                          html.includes("MyPlayerAudio='Inglês'");
+
+      if (isLegendado) {
+        console.warn(`[WatchPlayer Stream]: Versão Legendada/Inglês detectada (${effectiveTargetUrl}). Acionando fallback para buscar versão PT-BR.`);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.status(404).send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="utf-8">
+            <style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+            </style>
+          </head>
+          <body>
+            <script>
+              try {
+                window.parent.postMessage({ 
+                  type: "WATCHPLAY_UNAVAILABLE", 
+                  reason: "english_language",
+                  playerFrameUrl: window.location.href
+                }, "*");
+              } catch(e) {}
+            </script>
+          </body>
+          </html>
+        `);
+      }
+
+      // 0.0 Se o WatchPlayer retornou uma página de escolha de players intermediária (ex: "Escolha uma opção de player"),
+      // auto-seleciona a opção prioritária (Dublado PT-BR / ?player=0) no próprio servidor de forma invisível
+      if (
+        html.includes("player-choice") ||
+        html.includes("player-choice-option") ||
+        html.includes("player-choice-title") ||
+        /Escolha uma op[çc][ãa]o/i.test(html)
+      ) {
+        const optionMatches = [
+          ...html.matchAll(/<a[^>]*class=["'][^"']*player-choice-option[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)
+        ];
+        let selectedHref = "";
+        // Prioriza estritamente Dublado PT-BR
+        for (const match of optionMatches) {
+          const href = match[1];
+          const text = match[2];
+          if (/dublado|pt-br|nacional|portugu/i.test(text)) {
+            selectedHref = href;
+            break;
+          }
+        }
+        if (!selectedHref && optionMatches.length > 0) {
+          selectedHref = optionMatches[0][1];
+        }
+        if (!selectedHref && !effectiveTargetUrl.includes("player=")) {
+          selectedHref = "?player=0";
+        }
+
+        if (selectedHref) {
+          const choiceUrl = new URL(selectedHref, effectiveTargetUrl).toString();
+          console.log(`[WatchPlayer Stream] Auto-resolvendo tela de opções para o player direto: ${choiceUrl}`);
+          effectiveTargetUrl = choiceUrl;
+          try {
+            const choiceRes = await fetch(effectiveTargetUrl, { signal: AbortSignal.timeout(15000),
+              headers: {
+                "Referer": parsedTarget.origin + "/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              },
+              redirect: "manual",
+            });
+            if (choiceRes.status === 200) {
+              const choiceHtml = await choiceRes.text();
+              if (!isWatchPlayerUnavailable(choiceHtml, effectiveTargetUrl, choiceRes.status)) {
+                html = choiceHtml;
+              } else {
+                isUnavailable = true;
+              }
+            } else {
+              isUnavailable = true;
+            }
+          } catch (err: any) {
+            console.warn("[WatchPlayer Choice Resolution Error]:", err.message);
+            isUnavailable = true;
+          }
+
+          if (isUnavailable) {
+            console.warn(`[WatchPlayer Stream]: Opção de player inválida ou inacessível (${effectiveTargetUrl}). Acionando fallback.`);
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.status(404).send(`
+              <!DOCTYPE html>
+              <html lang="pt-BR">
+              <head>
+                <meta charset="utf-8">
+                <style>
+                  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+                </style>
+              </head>
+              <body>
+                <script>
+                  try {
+                    window.parent.postMessage({ 
+                      type: "WATCHPLAY_UNAVAILABLE", 
+                      reason: "choice_unavailable",
+                      playerFrameUrl: window.location.href
+                    }, "*");
+                  } catch(e) {}
+                </script>
+              </body>
+              </html>
+            `);
+          }
+        }
+      }
+
+      // 0. Bloqueio definitivo do Superflix via heurística robusta (regex multi-domínio, meta refresh, scripts e redirects)
+      const isFallbackMode = isSuperflixDetected(html, effectiveTargetUrl) || (upstreamRes.url ? isSuperflixDetected("", upstreamRes.url) : false);
+
+      if (isFallbackMode) {
+        console.warn(`[Superflix Banido]: WatchPlayer tentou redirecionar para Superflix (${effectiveTargetUrl}). Bloqueando e acionando fallback.`);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.status(404).send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="utf-8">
+            <style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+            </style>
+          </head>
+          <body>
+            <script>
+              try {
+                window.parent.postMessage({ 
+                  type: "WATCHPLAY_UNAVAILABLE", 
+                  reason: "superflix_banned",
+                  playerFrameUrl: window.location.href
+                }, "*");
+              } catch(e) {}
+            </script>
+          </body>
+          </html>
+        `);
+      }
+
+      // 0.05 Fail-fast: se o WatchPlayer embutiu createMyPlayer({ url: "...m3u8" }) mas o manifesto
+      // retorna 404 na CDN (ex.: temporada recém-lançada no TMDB ainda sem arquivo no WatchPlayer),
+      // emite WATCHPLAY_UNAVAILABLE em ~300ms em vez de travar 10s tentando 5x o 404 no ArtPlayer.
+      if (/createMyPlayer\s*\(/i.test(html) && /url\s*:\s*["']https?:\\?\/\\?\//i.test(html)) {
+        const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
+        if (!liveOk) {
+          console.warn(`[WatchPlayer Proxy] Stream embutido retornou 404/inválido para ${targetUrl}. Emitindo WATCHPLAY_UNAVAILABLE rápido.`);
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          return res.status(200).send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <body style="margin:0;padding:0;background:#000;overflow:hidden;">
+            <script>
+              try {
+                window.parent.postMessage({
+                  type: "WATCHPLAY_UNAVAILABLE",
+                  reason: "m3u8_not_found",
+                  playerFrameUrl: window.location.href
+                }, "*");
+              } catch(e) {}
+            </script>
+          </body>
+          </html>
+        `);
+        }
+      }
+
+      // 0.1 Remoção do devtools detector e scripts que redirecionam para tela preta/404
+      html = html.replace(/<script[^>]*devtools[^>]*><\/script>/gi, "");
+      html = html.replace(/<script[^>]*analytics\.js[^>]*><\/script>/gi, "");
+      html = html.replace(/<script[^>]*>[\s\S]*?devtoolsDetector[\s\S]*?<\/script>/gi, "");
+
+      // 1. Ativar AUTO_PLAY_ENABLED no player oficial
+      html = html.replace(/var AUTO_PLAY_ENABLED = false;/g, "var AUTO_PLAY_ENABLED = true;");
+      html = html.replace(/AUTO_PLAY_ENABLED && options\.length == 1/g, "true");
+
+      // 2. Redirecionar requisições da API interna para o proxy local e garantir carregamento dos assets (suporta v1 e v2)
+      html = html.replace(/var HOME_URL = ['"]https:\/\/v[12]\.watchplay\.shop['"];/g, "var HOME_URL = '/api/watchplay-proxy';");
+      html = html.replace(/\$\{HOME_URL\}\/api/g, "/api/watchplay-proxy-api");
+      html = html.replace(/src=["']\/assets\//g, 'src="https://v2.watchplay.shop/assets/');
+      html = html.replace(/href=["']\/assets\//g, 'href="https://v2.watchplay.shop/assets/');
+
+      // 3. Remover rastreadores, banners conhecidos, loaders nativos e telas de escolha
+      html = html.replace(/_wau\.push\([^)]*\);?/g, "");
+      html = html.replace(/<main[^>]*class=["'][^"']*player-choice[^"']*["'][^>]*>[\s\S]*?<\/main>/gi, "");
+      html = html.replace(/<a[^>]*class=["'][^"']*player-back-options[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "");
+      html = html.replace(/<div[^>]*class=["'][^"']*changeOptions[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "");
+      html = html.replace(/Mostrar\s*Op[çc][õo]es/gi, "");
+      html = html.replace(/\$\('body'\)\.append\(`<div class="player_loading">[\s\S]*?<\/div>`\);/g, "/* player_loading bloqueado */");
+      html = html.replace(/\$\('body'\)\.append\(textoContexto\);/g, "/* notify bloqueado */");
+
+      // 4. Inutilizar todos os controles e overlays nativos do Artplayer na própria inicialização
+      html = html.replace(/setting:\s*true,/g, "setting: false,");
+      html = html.replace(/pip:\s*true,/g, "pip: false,");
+      html = html.replace(/playbackRate:\s*true,/g, "playbackRate: false,");
+      html = html.replace(/aspectRatio:\s*true,/g, "aspectRatio: false,");
+      html = html.replace(/lock:\s*true,/g, "lock: false,");
+      html = html.replace(/fastForward:\s*true,/g, "fastForward: false,");
+      html = html.replace(/autoOrientation:\s*true,/g, "autoOrientation: false,");
+      html = html.replace(/fullscreen:\s*true,/g, "fullscreen: false,");
+      html = html.replace(/fullscreenWeb:\s*true,/g, "fullscreenWeb: false,");
+
+      // 4.0 Suporte robusto a filmes diretos com createMyPlayer e Artplayer
+      html = html.replace(/createMyPlayer\(\s*\{/g, "window.artInstance = createMyPlayer({ autoplay: true, ");
+      html = html.replace(/autoplay:\s*false/g, "autoplay: true");
+
+      html = html.replace(
+        /artInstance = new Artplayer\(\{/g,
+        `${ARTPLAYER_VOLUME_FIX_SNIPPET}
+          artInstance = new Artplayer({
+            volume: 1,
+            controls: [],
+            hotkey: false,
+            gesture: false,
+            miniProgressBar: false,
+            backdrop: false,
+            playsInline: true,
+            autoPlayback: false,
+            icons: { state: '' },`
+      );
+
+      // 4.1 Otimização de Buffer e ABR estilo Netflix no Hls.js
+      html = html.replace(
+        /maxBufferLength:\s*10,\s*maxMaxBufferLength:\s*20/g,
+        `enableWorker: true,
+         lowLatencyMode: false,
+         maxBufferLength: 60,
+         maxMaxBufferLength: 120,
+         maxBufferSize: 100 * 1000 * 1000,
+         maxBufferHole: 0.5,
+         backBufferLength: 90,
+         abrEwmaDefaultEstimate: 4000000,
+         abrBandWidthFactor: 0.85,
+         abrBandWidthUpFactor: 0.7,
+         fragLoadingMaxRetry: 6,
+         manifestLoadingMaxRetry: 6,
+         levelLoadingMaxRetry: 6,
+         fragLoadingRetryDelay: 500`
+      );
+
+      // 5. Ocultar seletores nativos e carrossel de episódios no HTML inicial
+      html = html.replace(
+        /<div class="players_select_container">/g,
+        '<div class="players_select_container" style="display:none !important; opacity:0 !important; visibility:hidden !important; pointer-events:none !important;">'
+      );
+      html = html.replace(
+        /<div class="player_container">/g,
+        '<div class="player_container visible" style="position:absolute !important; top:0 !important; left:0 !important; width:100% !important; height:100% !important; transition:none !important;">'
+      );
+
+      // 5.1 Garantir que todos os scripts, estilos e fontes carreguem da CDN oficial (v2.watchplay.shop) sem redirect 301 em cascata
+      html = html.replace(/(src|href)=["']\/assets\/([^"']+)["']/gi, '$1="https://v2.watchplay.shop/assets/$2"');
+      html = html.replace(/<head>/i, '<head><base href="https://v2.watchplay.shop/">');
+
+      // 6. Injetar CSS de blackout absoluto e script de monitoramento no <head>
+      const autoPlayInjection = `
+        <style>
+          * {
+            -webkit-tap-highlight-color: transparent !important;
+          }
+
+          html, body {
+            background: #000 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            overflow: hidden !important;
+          }
+
+          /* Oculta tudo que não for o vídeo: seletores de opções, carrossel, banners, toasts e loaders nativos */
+          .players_select_container,
+          .player-choice,
+          .player-choice-card,
+          .player-choice-options,
+          .player-choice-option,
+          .player-back-options,
+          #player-choice-title,
+          [class*="player-choice"],
+          [class*="player-back"],
+          .seasonepisodeSelector,
+          .seasonSelector,
+          .episodeSelector,
+          .player_select_item,
+          .player_loading,
+          .changeOptions,
+          .changeEpisode,
+          .btn-opcoes,
+          .mostrar_opcoes,
+          #mostrar_opcoes,
+          .embedder_especial,
+          .embedder_info,
+          .shion_native_notify_system,
+          #_wau_container,
+          [class*="player_loading"],
+          [class*="seasonepisode"],
+          [class*="select_language"],
+          [class*="languages_selector"],
+          [class*="changeOptions"],
+          [class*="players_select"],
+          [class*="option"],
+          [id*="option"],
+          .art-poster {
+            display: none !important;
+            opacity: 0 !important;
+            visibility: hidden !important;
+            pointer-events: none !important;
+            width: 0 !important;
+            height: 0 !important;
+            z-index: -9999 !important;
+          }
+
+          /* Container do player e raiz do Artplayer: SEMPRE visíveis e em tela cheia */
+          .player_container,
+          .player_container.visible,
+          .player_container .infra,
+          #artplayer-container,
+          #tv-player,
+          .art-video-player {
+            display: block !important;
+            position: absolute !important;
+            top: 0 !important;
+            left: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+            transition: none !important;
+            transform: none !important;
+            background: #000 !important;
+            pointer-events: auto !important;
+          }
+
+          /* O vídeo original é a única coisa exibida com foco total */
+          video,
+          .art-video,
+          .art-video-player video {
+            display: block !important;
+            position: absolute !important;
+            top: 0 !important;
+            left: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            object-fit: contain !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+            background: #000 !important;
+            z-index: 5 !important;
+          }
+
+          /* BLINDAGEM COMPLETA DOS CONTROLES NATIVOS DO ARTPLAYER:
+             Oculta a barra de controles e menus nativos para a Skin Netflix assumir,
+             mas NUNCA destrói a camada de vídeo nem impede o funcionamento do player. */
+          body.hide-native-controls .art-top,
+          body.hide-native-controls .art-bottom,
+          body.hide-native-controls .art-controls,
+          body.hide-native-controls .art-controls-left,
+          body.hide-native-controls .art-controls-center,
+          body.hide-native-controls .art-controls-right,
+          body.hide-native-controls .art-settings,
+          body.hide-native-controls .art-setting,
+          body.hide-native-controls .art-subtitle-setting,
+          body.hide-native-controls .art-contextmenu,
+          body.hide-native-controls .art-danmuku,
+          body.hide-native-controls .art-fast-forward,
+          body.hide-native-controls .art-lock,
+          body.hide-native-controls .art-poster,
+          body.hide-native-controls .art-notice,
+          body.hide-native-controls .art-notice-inner,
+          body.hide-native-controls .art-info,
+          body.hide-native-controls .art-info-panel,
+          body.hide-native-controls .art-progress,
+          body.hide-native-controls .art-progress-loaded,
+          body.hide-native-controls .art-progress-played,
+          body.hide-native-controls .art-progress-highlight,
+          body.hide-native-controls .art-progress-tip,
+          body.hide-native-controls .art-control,
+          body.hide-native-controls .art-control-fullscreen,
+          body.hide-native-controls .art-control-volume,
+          body.hide-native-controls .art-control-play,
+          body.hide-native-controls .art-control-time,
+          body.hide-native-controls [class*="art-control"],
+          body.hide-native-controls .art-volume-panel,
+          body.hide-native-controls .art-icon-state,
+          body.hide-native-controls .wp-seek-10,
+          body.hide-native-controls .wp-seek-back,
+          body.hide-native-controls .wp-seek-forward,
+          body.hide-native-controls [class*="wp-seek"],
+          body.hide-native-controls #pip-skip-intro-btn,
+          body.hide-native-controls #pip-skip-toast,
+          body.hide-native-controls #tv-player .art-bottom,
+          body.hide-native-controls #tv-player .art-controls,
+          body.hide-native-controls #tv-player [class*="art-control"],
+          body.hide-native-controls #tv-player .art-progress {
+            display: none !important;
+            opacity: 0 !important;
+            visibility: hidden !important;
+            pointer-events: none !important;
+            animation: none !important;
+          }
+
+          /* Ocultar elementos de estado sem usar display: none para não quebrar o Artplayer */
+          .art-state,
+          .art-layer-state,
+          .art-loading,
+          .art-layer-loading,
+          .art-mask {
+            opacity: 0 !important;
+            visibility: hidden !important;
+            pointer-events: none !important;
+            animation: none !important;
+          }
+        </style>
+
+        <script>
+          (function() {
+            // Recebe estado da skin do iframe pai para mostrar/ocultar controles nativos
+            window.addEventListener("message", function(e) {
+              if (e.data && e.data.type === "NETFLIX_SKIN_ACTIVE") {
+                document.body.classList.add("hide-native-controls");
+              } else if (e.data && e.data.type === "NETFLIX_SKIN_INACTIVE") {
+                document.body.classList.remove("hide-native-controls");
+              }
+            });
+
+            // 0. Otimização Agressiva de Buffer e Fast-Seek no Hls.js
+            function applyHlsFastSeekConfig(cfg) {
+              if (!cfg) return;
+              try {
+                cfg.enableWorker = true;
+                cfg.lowLatencyMode = false;
+                cfg.maxBufferLength = 60; // 60s de buffer à frente para busca ágil
+                cfg.maxMaxBufferLength = 120; // 120s mantidos conforme requisitado
+                cfg.backBufferLength = 90; // Libera imediatamente segmentos passados da memória
+                cfg.maxBufferSize = 100 * 1000 * 1000;
+                cfg.maxBufferHole = 0.5;
+                cfg.nudgeOffset = 0.15; // Nudge automático para transpor gaps de keyframe
+                cfg.nudgeMaxRetry = 6;
+                cfg.maxFragLookUpTolerance = 0.25;
+                cfg.highBufferWatchdogPeriod = 1.5;
+                cfg.startFragPrefetch = true; // Pré-busca o próximo segmento ao avançar
+                cfg.progressive = true; // Decodificação progressiva imediata
+                cfg.fragLoadingTimeOut = 20000;
+                cfg.fragLoadingMaxRetry = 6;
+                cfg.fragLoadingRetryDelay = 500;
+                cfg.levelLoadingTimeOut = 20000;
+                cfg.levelLoadingMaxRetry = 6;
+                cfg.manifestLoadingTimeOut = 20000;
+                cfg.manifestLoadingMaxRetry = 6;
+              } catch(err) {}
+            }
+
+            function patchHlsConstructor(HlsClass) {
+              if (!HlsClass || HlsClass.__patchedFastSeek) return HlsClass;
+              var OrigHls = HlsClass;
+              function PatchedHls(config) {
+                config = config || {};
+                applyHlsFastSeekConfig(config);
+                var inst = new OrigHls(config);
+                window.__lastHlsInstance = inst;
+                return inst;
+              }
+              PatchedHls.prototype = OrigHls.prototype;
+              Object.keys(OrigHls).forEach(function(k) {
+                try { PatchedHls[k] = OrigHls[k]; } catch(e) {}
+              });
+              if (OrigHls.DefaultConfig) {
+                applyHlsFastSeekConfig(OrigHls.DefaultConfig);
+                PatchedHls.DefaultConfig = OrigHls.DefaultConfig;
+              }
+              PatchedHls.__patchedFastSeek = true;
+              return PatchedHls;
+            }
+
+            if (window.Hls) {
+              window.Hls = patchHlsConstructor(window.Hls);
+            }
+            try {
+              var _Hls = window.Hls;
+              Object.defineProperty(window, 'Hls', {
+                configurable: true,
+                enumerable: true,
+                get: function() { return _Hls; },
+                set: function(val) {
+                  _Hls = patchHlsConstructor(val);
+                }
+              });
+            } catch(e) {}
+
+            // 1. MutationObserver que oculta overlays nativos adicionados dinamicamente
+            // CUIDADO: não ocultar 'art-video-player' (container raiz) nem elementos de vídeo
+            var observer = new MutationObserver(function(mutations) {
+              for (var i = 0; i < mutations.length; i++) {
+                var added = mutations[i].addedNodes;
+                for (var j = 0; j < added.length; j++) {
+                  var node = added[j];
+                  if (node.nodeType !== 1) continue;
+                  var cls = typeof node.className === 'string' ? node.className : '';
+                  var tag = (node.tagName || '').toUpperCase();
+                  // Remove poster padrao para evitar imagem de fundo (fundo cinza piscando)
+                  if (tag === 'VIDEO') {
+                    node.setAttribute('poster', 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+                  }
+                  // Nunca tocar no container raiz do Artplayer nem nos elementos de vídeo para outras propriedades
+                  if (cls.indexOf('art-video-player') !== -1 || tag === 'VIDEO') continue;
+                  // Ocultar apenas elementos de overlay nativos desnecessários
+                  if (
+                    cls.indexOf('player_loading') !== -1 ||
+                    cls.indexOf('shion_native') !== -1 ||
+                    cls === 'art-state' ||
+                    cls === 'art-mask' ||
+                    cls === 'art-loading' ||
+                    cls === 'art-notice' ||
+                    cls === 'art-notice-inner'
+                  ) {
+                    if (cls !== 'art-state' && cls !== 'art-mask' && cls !== 'art-loading') {
+                      node.style.setProperty('display', 'none', 'important');
+                    }
+                    node.style.setProperty('opacity', '0', 'important');
+                    node.style.setProperty('visibility', 'hidden', 'important');
+                    node.style.setProperty('pointer-events', 'none', 'important');
+                  }
+                }
+              }
+            });
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+
+            // 2. Auto-Start rápido e resiliente para filmes e séries
+            var tries = 0;
+            var optionClicked = false;
+            var autoStartTimer = setInterval(function() {
+              tries++;
+
+              // D) Detecção proativa do vídeo (Filmes via #tv-player e Séries)
+              var v = getVideoElement();
+              if (v) {
+                // NOVO v2.2: restaurar posição de playback após reload do AV Sync
+                // Espera readyState >= 3 (HAVE_FUTURE_DATA) antes de tentar seek
+                // porque em HLS, seek com readyState baixo (só metadata) falha
+                // e o player fica em tela preta.
+                if (!window._piSeekRestored && v.readyState >= 3) {
+                  try {
+                    var seekPos = sessionStorage.getItem('_pi_avsync_seek_pos');
+                    if (seekPos) {
+                      var pos = parseFloat(seekPos);
+                      if (pos > 1 && !isNaN(pos)) {
+                        // Retry até 5x (a cada 60ms pelo setInterval): espera artInstance ficar pronto
+                        if (window._piSeekRetries === undefined) window._piSeekRetries = 0;
+                        window._piSeekRetries++;
+                        try {
+                          var seeked = false;
+                          if (window.artInstance && typeof window.artInstance.seek === 'number') {
+                            window.artInstance.seek = pos;
+                            seeked = true;
+                          } else if (window.artInstance && typeof window.artInstance.currentTime !== 'undefined') {
+                            window.artInstance.currentTime = pos;
+                            seeked = true;
+                          } else {
+                            v.currentTime = pos;
+                            seeked = true;
+                          }
+                          if (seeked) {
+                            console.warn('[A/V Sync v2] Restaurando posição após reload:', pos, 's (readyState=' + v.readyState + ', retry #' + window._piSeekRetries + ')');
+                            // Dispara play logo depois (HLS pode precisar do play pra requisitar segmentos da posição)
+                            try { v.play().catch(function(){}); } catch(e) {}
+                            // Marca como restaurado e limpa sessionStorage
+                            sessionStorage.removeItem('_pi_avsync_seek_pos');
+                            window._piSeekRestored = true;
+                          }
+                        } catch(e) {
+                          console.warn('[A/V Sync v2] Erro no seek de restore:', e?.message || e);
+                          // Se falhou 5x, desiste
+                          if (window._piSeekRetries >= 5) {
+                            sessionStorage.removeItem('_pi_avsync_seek_pos');
+                            window._piSeekRestored = true;
+                          }
+                        }
+                      } else {
+                        // Posição inválida, remove
+                        sessionStorage.removeItem('_pi_avsync_seek_pos');
+                        window._piSeekRestored = true;
+                      }
+                    }
+                  } catch(e) {}
+                }
+
+                // Se o vídeo estiver pausado mas já com metadados ou pronto, tenta dar play
+                if (v.paused && (v.readyState >= 1 || v.currentTime > 0)) {
+                  v.play().catch(function() {
+                    v.muted = true;
+                    v.play().then(function() {
+                      try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+                    }).catch(function() {});
+                  });
+                }
+                // Se já possui duração válida ou está reproduzindo, envia status e estabiliza
+                if ((v.duration > 0 && !isNaN(v.duration)) || v.currentTime > 0 || !v.paused) {
+                  sendPlayerStatus(v);
+                  if (!v.paused) {
+                    clearInterval(autoStartTimer);
+                    return;
+                  }
+                }
+              }
+
+              // A) Séries: aciona getepi imediatamente no episódio selecionado sem esperar dezenas de miniaturas
+              var ep = document.querySelector('.episodeOption.active') || document.querySelector('.episodeOption');
+              if (ep && window.$ && typeof window.getepi === 'function' && !window._epAutoTriggered) {
+                window._epAutoTriggered = true;
+                window.$(ep).removeClass('active');
+                window.getepi(window.$(ep));
+              }
+
+              // B) Seletor de áudio (Dublado preferencialmente)
+              var dublado = document.querySelector('.select_language[data-target="1"]');
+              if (dublado && !dublado.classList.contains('active')) {
+                dublado.click();
+              }
+
+              // C) Clica na opção de player assim que surgir (preferindo sempre versões com qualidade normal HD/FHD)
+              if (!optionClicked) {
+                var choiceOptions = Array.prototype.slice.call(document.querySelectorAll('.player-choice-option, a[href*="player="]'));
+                if (choiceOptions.length > 0) {
+                  // Filtra priorizando opções que NÃO sejam CAM/Cinema
+                  var bestChoice = null;
+                  var bestScore = -999;
+                  for (var c = 0; c < choiceOptions.length; c++) {
+                    var txt = (choiceOptions[c].textContent || '').toLowerCase();
+                    var href = choiceOptions[c].getAttribute('href') || '';
+                    var score = 0;
+                    if (txt.includes('cam') || txt.includes('cinema') || txt.includes('ts') || href.includes('cam')) score -= 100;
+                    if (txt.includes('dublado') || txt.includes('pt-br')) score += 10;
+                    if (txt.includes('hd') || txt.includes('fhd') || txt.includes('1080')) score += 50;
+                    
+                    score += (c * 0.1); // Desempate preferindo as últimas opções (frequentemente as em HD)
+                    
+                    if (score > bestScore) {
+                      bestScore = score;
+                      bestChoice = choiceOptions[c];
+                    }
+                  }
+
+                  if (!bestChoice) {
+                    bestChoice = choiceOptions[choiceOptions.length - 1];
+                  }
+
+                  if (bestChoice && bestChoice.getAttribute('href')) {
+                    optionClicked = true;
+                    var optHref = bestChoice.getAttribute('href');
+                    if (optHref) window.location.href = optHref;
+                    return;
+                  }
+                }
+
+                var selectItems = Array.prototype.slice.call(document.querySelectorAll('.players_select_items.visible .player_select_item, .player_select_item'));
+                if (selectItems.length > 0) {
+                  var bestItem = null;
+                  var bestItemScore = -999;
+                  for (var s = 0; s < selectItems.length; s++) {
+                    var sTxt = (selectItems[s].textContent || '').toLowerCase();
+                    var score = 0;
+                    if (sTxt.includes('cam') || sTxt.includes('cinema') || sTxt.includes('ts')) score -= 100;
+                    if (sTxt.includes('dublado') || sTxt.includes('pt-br')) score += 10;
+                    if (sTxt.includes('hd') || sTxt.includes('fhd') || sTxt.includes('1080')) score += 50;
+                    
+                    score += (s * 0.1);
+                    
+                    if (score > bestItemScore) {
+                      bestItemScore = score;
+                      bestItem = selectItems[s];
+                    }
+                  }
+                  if (!bestItem) {
+                    bestItem = selectItems[selectItems.length - 1];
+                  }
+                  optionClicked = true;
+                  bestItem.click();
+                } else if (!document.querySelector('#tv-player') && !document.querySelector('video') && !window.artInstance) {
+                  // Só aciona indisponibilidade se NÃO for um player direto de filme (#tv-player) e não houver vídeo após tempo razoável
+                  if (tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
+                    clearInterval(autoStartTimer);
+                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "no_sources" }, "*"); } catch(e){}
+                    return;
+                  }
+                }
+              }
+
+              // Timeout após 100 ticks (6.0 segundos sem stream válido)
+              if (tries > 100) {
+                clearInterval(autoStartTimer);
+                if (!v || (!v.duration && v.currentTime === 0 && v.paused)) {
+                  try {
+                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "timeout_no_stream" }, "*");
+                  } catch(e) {}
+                }
+              }
+            }, 60);
+
+            // 3. Funções de controle de vídeo e telemetria para o NetflixPlayerSkin
+            var introSkippedForCurrentVideo = false;
+            var skipDurationSeconds = 40;
+            try {
+              var savedSkip = parseInt(localStorage.getItem("playinfinity_skip_duration") || "40", 10);
+              skipDurationSeconds = !savedSkip || savedSkip === 35 ? 40 : savedSkip;
+            } catch(e) {}
+
+            function getVideoElement() {
+              if (window.artInstance && window.artInstance.video) {
+                return window.artInstance.video;
+              }
+              return document.querySelector("video");
+            }
+
+            function triggerPlay() {
+              if (window.artInstance && typeof window.artInstance.play === "function") {
+                try { window.artInstance.play(); } catch(e) {}
+              }
+              var v = getVideoElement();
+              if (v) {
+                v.play().catch(function() {
+                  v.muted = true;
+                  v.play().then(function() {
+                    try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+                  }).catch(function() {});
+                });
+                sendPlayerStatus(v);
+              }
+            }
+
+            function triggerPause() {
+              if (window.artInstance && typeof window.artInstance.pause === "function") {
+                try { window.artInstance.pause(); } catch(e) {}
+              }
+              var v = getVideoElement();
+              if (v) {
+                v.pause();
+                sendPlayerStatus(v);
+              }
+            }
+
+            function triggerTogglePlay() {
+              if (window.artInstance && typeof window.artInstance.toggle === "function") {
+                try {
+                  window.artInstance.toggle();
+                  var v = getVideoElement();
+                  if (v) sendPlayerStatus(v);
+                  return;
+                } catch(e) {}
+              }
+              var v = getVideoElement();
+              if (v) {
+                if (v.paused) {
+                  triggerPlay();
+                } else {
+                  triggerPause();
+                }
+              }
+            }
+
+            function doSkipIntro(seconds) {
+              var sec = Number(seconds) !== undefined && !isNaN(Number(seconds)) ? Number(seconds) : (skipDurationSeconds || 40);
+              var video = getVideoElement();
+              if (video) {
+                var current = video.currentTime || 0;
+                var duration = video.duration || 3600;
+                var targetTime = Math.max(0, Math.min(current + sec, duration - 10));
+                
+                try {
+                  video.currentTime = targetTime;
+                } catch(e) {}
+
+                if (window.artInstance) {
+                  try {
+                    window.artInstance.currentTime = targetTime;
+                  } catch(e) {}
+                }
+
+                if (sec > 0) {
+                  introSkippedForCurrentVideo = true;
+                }
+
+                try {
+                  window.parent.postMessage({ 
+                    type: "WATCHPLAY_INTRO_SKIPPED", 
+                    seconds: sec, 
+                    newTime: targetTime 
+                  }, "*");
+                } catch(e) {}
+              }
+            }
+
+            var seekStallWatchdog = null;
+            function monitorSeekProgress(targetTime) {
+              if (seekStallWatchdog) clearInterval(seekStallWatchdog);
+              var checkCount = 0;
+              var lastPos = targetTime;
+              seekStallWatchdog = setInterval(function() {
+                checkCount++;
+                var v = getVideoElement();
+                if (!v) {
+                  if (checkCount > 10) clearInterval(seekStallWatchdog);
+                  return;
+                }
+                // Se o vídeo já está avançando normalmente
+                if (Math.abs(v.currentTime - lastPos) > 0.15) {
+                  clearInterval(seekStallWatchdog);
+                  return;
+                }
+                // Verifica se a posição já está em buffer na memória
+                var isBuffered = false;
+                if (v.buffered && v.buffered.length > 0) {
+                  for (var b = 0; b < v.buffered.length; b++) {
+                    if (v.currentTime >= v.buffered.start(b) - 0.2 && v.currentTime <= v.buffered.end(b) + 0.2) {
+                      isBuffered = true;
+                      break;
+                    }
+                  }
+                }
+                // Se já baixou no buffer mas travou em gap de keyframe
+                if (isBuffered && checkCount >= 3) {
+                  try {
+                    v.currentTime = v.currentTime + 0.12;
+                  } catch(err) {}
+                  v.play().catch(function() {});
+                  clearInterval(seekStallWatchdog);
+                  return;
+                }
+                // Se ainda está baixando da rede, apenas garante que o HLS está carregando
+                var activeHls = (window.artInstance && window.artInstance.hls) || window.__lastHlsInstance;
+                if (activeHls && typeof activeHls.startLoad === "function") {
+                  try { activeHls.startLoad(targetTime); } catch(err) {}
+                }
+                if (!v.paused) {
+                  v.play().catch(function() {});
+                }
+                lastPos = v.currentTime;
+                if (checkCount > 10) clearInterval(seekStallWatchdog);
+              }, 400);
+            }
+
+            // Tecla S manual
+            window.addEventListener("keydown", function(e) {
+              if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+              if (e.key === "s" || e.key === "S") {
+                e.preventDefault();
+                doSkipIntro(skipDurationSeconds);
+              }
+            });
+
+            // Mensagens enviadas pela Skin Netflix VIP
+            window.addEventListener("message", function(e) {
+                  if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
+                      var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
+                      if (!vid) vid = document.querySelector('video');
+                      if (vid) {
+                          var oldTrack = document.getElementById('playinfinity-subtitle');
+                          if (oldTrack) { oldTrack.remove(); }
+                          if (e.data.url) {
+                              var track = document.createElement('track');
+                              track.id = 'playinfinity-subtitle';
+                              track.kind = 'captions';
+                              track.label = e.data.label || 'Português (Brasil)';
+                              track.srclang = 'pt-BR';
+                              track.src = e.data.url;
+                              track.default = true;
+                              vid.appendChild(track);
+                              // Espera carregar para forçar o modo showing
+                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                          }
+                      }
+                      return;
+                  }
+                  if (e.data && e.data.type === 'SHOW_SUBTITLE') {
+                      var tr = document.getElementById('playinfinity-subtitle');
+                      if (tr) {
+                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                      }
+                      return;
+                  }
+
+              if (!e.data) return;
+              var v = getVideoElement();
+
+              switch (e.data.type) {
+                case "SKIP_INTRO":
+                  doSkipIntro(e.data.seconds || skipDurationSeconds);
+                  break;
+
+                case "PLAY":
+                  triggerPlay();
+                  break;
+
+                case "PAUSE":
+                  triggerPause();
+                  break;
+
+                case "TOGGLE_PLAY":
+                  triggerTogglePlay();
+                  break;
+
+                case "SEEK":
+                case "SEEK_ABSOLUTE":
+                  var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
+                  if (typeof t === "number" && !isNaN(t)) {
+                    var maxDur = (v && v.duration > 0) ? v.duration : ((window.artInstance && window.artInstance.duration > 0) ? window.artInstance.duration : 99999);
+                    var targetTime = Math.max(0, Math.min(t, maxDur - 0.5));
+                    var activeHls = (window.artInstance && window.artInstance.hls) || window.__lastHlsInstance;
+                    if (activeHls && typeof activeHls.startLoad === "function") {
+                      try { activeHls.startLoad(targetTime); } catch(err) {}
+                    }
+                    if (window.artInstance) {
+                      try { window.artInstance.seek = targetTime; } catch(err) {}
+                      try { window.artInstance.currentTime = targetTime; } catch(err) {}
+                    }
+                    if (v) {
+                      try { v.currentTime = targetTime; } catch(err) {}
+                      sendPlayerStatus(v);
+                      if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
+                        v.play().catch(function() {});
+                      }
+                    }
+                    monitorSeekProgress(targetTime);
+                  }
+                  break;
+
+                case "SEEK_RELATIVE":
+                  if (typeof e.data.seconds === "number" && !isNaN(e.data.seconds)) {
+                    var curT = (v && typeof v.currentTime === "number") ? v.currentTime : ((window.artInstance && window.artInstance.currentTime) || 0);
+                    var maxD = (v && v.duration > 0) ? v.duration : ((window.artInstance && window.artInstance.duration > 0) ? window.artInstance.duration : 99999);
+                    var newTime = typeof e.data.time === "number" && !isNaN(e.data.time)
+                      ? Math.max(0, Math.min(e.data.time, maxD - 0.5))
+                      : Math.max(0, Math.min(curT + e.data.seconds, maxD - 0.5));
+                    var activeHlsRel = (window.artInstance && window.artInstance.hls) || window.__lastHlsInstance;
+                    if (activeHlsRel && typeof activeHlsRel.startLoad === "function") {
+                      try { activeHlsRel.startLoad(newTime); } catch(err) {}
+                    }
+                    if (window.artInstance) {
+                      try { window.artInstance.seek = newTime; } catch(err) {}
+                      try { window.artInstance.currentTime = newTime; } catch(err) {}
+                    }
+                    if (v) {
+                      try { v.currentTime = newTime; } catch(err) {}
+                      sendPlayerStatus(v);
+                      if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
+                        v.play().catch(function() {});
+                      }
+                    }
+                    monitorSeekProgress(newTime);
+                  }
+                  break;
+
+                case "SET_VOLUME":
+                  if (v && typeof e.data.volume === "number") {
+                    var vol = Math.max(0, Math.min(1, e.data.volume));
+                    v.volume = vol;
+                    v.muted = (vol === 0);
+                    sendPlayerStatus(v);
+                  }
+                  break;
+
+                case "SET_MUTED":
+                  if (v) {
+                    v.muted = !!e.data.muted;
+                    sendPlayerStatus(v);
+                  }
+                  break;
+
+                case "SET_PLAYBACK_RATE":
+                  if (v && typeof e.data.rate === "number") {
+                    v.playbackRate = e.data.rate;
+                    sendPlayerStatus(v);
+                  }
+                  break;
+
+                case "SET_SKIP_DURATION":
+                  if (e.data.seconds) {
+                    skipDurationSeconds = Number(e.data.seconds);
+                    try {
+                      localStorage.setItem("playinfinity_skip_duration", String(skipDurationSeconds));
+                    } catch(err) {}
+                  }
+                  break;
+
+                case "TOGGLE_PIP":
+                case "REQUEST_PIP":
+                  if (v) {
+                    try {
+                      if (document.pictureInPictureElement) {
+                        document.exitPictureInPicture().catch(function() {});
+                      } else if (v.requestPictureInPicture) {
+                        v.requestPictureInPicture().catch(function() {});
+                      }
+                    } catch(err) {}
+                  }
+                  break;
+
+                case "REQUEST_STATUS":
+                  sendPlayerStatus(v);
+                  break;
+              }
+            });
+
+            // Envia telemetria limpa para a Skin Netflix do aplicativo principal
+            function sendPlayerStatus(v) {
+              if (!v) v = getVideoElement();
+              if (!v) return;
+              try {
+                var bufferedEnd = 0;
+                if (v.buffered && v.buffered.length > 0) {
+                  bufferedEnd = v.buffered.end(v.buffered.length - 1);
+                }
+                var dur = v.duration;
+                if ((!dur || isNaN(dur) || dur === Infinity) && window.artInstance && window.artInstance.duration) {
+                  dur = window.artInstance.duration;
+                }
+                if (!dur || isNaN(dur) || dur === Infinity) {
+                  dur = 0;
+                }
+                window.parent.postMessage({
+                  type: "WATCHPLAY_STATUS",
+                  currentTime: v.currentTime || 0,
+                  duration: dur,
+                  paused: !!v.paused, buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
+                  muted: !!v.muted,
+                  volume: typeof v.volume === "number" ? v.volume : 1,
+                  buffered: bufferedEnd,
+                  playbackRate: v.playbackRate || 1,
+                  readyState: v.readyState || 0
+                }, "*");
+              } catch(e) {}
+            }
+
+            var hasNotifiedEnded = false;
+            function notifyEpisodeEnded() {
+              if (hasNotifiedEnded) return;
+              hasNotifiedEnded = true;
+              try {
+                window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*");
+              } catch(e) {}
+            }
+
+            document.addEventListener('ended', function(e) {
+              if (e.target && (e.target.tagName === 'VIDEO' || e.target.nodeName === 'VIDEO')) {
+                notifyEpisodeEnded();
+              }
+            }, true);
+
+            function handleVideoTimeUpdate(v) {
+              if (!v) return;
+              var cur = v.currentTime || 0;
+              var dur = v.duration || 0;
+
+              if (cur < 2 && introSkippedForCurrentVideo) {
+                introSkippedForCurrentVideo = false;
+              }
+
+              if (cur >= 5 && cur <= 130 && !introSkippedForCurrentVideo) {
+                try {
+                  window.parent.postMessage({ type: "WATCHPLAY_INTRO_ACTIVE", active: true, currentTime: cur }, "*");
+                } catch(e) {}
+              } else {
+                try {
+                  window.parent.postMessage({ type: "WATCHPLAY_INTRO_ACTIVE", active: false, currentTime: cur }, "*");
+                } catch(e) {}
+              }
+
+              if (dur > 30 && cur >= (dur - 1.5)) {
+                notifyEpisodeEnded();
+              }
+
+              sendPlayerStatus(v);
+            }
+
+            setInterval(function() {
+              var v = getVideoElement();
+              if (v) {
+                sendPlayerStatus(v);
+                if (!v.paused) {
+                  handleVideoTimeUpdate(v);
+                }
+              }
+            }, 250);
+
+            ['play', 'pause', 'playing', 'timeupdate', 'waiting', 'stalled', 'seeking', 'seeked', 'volumechange', 'ratechange', 'loadedmetadata', 'canplay'].forEach(function(evtName) {
+              document.addEventListener(evtName, function(e) {
+                if (e.target && (e.target.tagName === 'VIDEO' || e.target.nodeName === 'VIDEO')) {
+                  sendPlayerStatus(e.target);
+                }
+              }, true);
+            });
+
+            // Detecção de erros no stream de vídeo ou perda de conexão para acionar fallback automático
+            document.addEventListener('error', function(e) {
+              if (e.target && (e.target.tagName === 'VIDEO' || e.target.nodeName === 'VIDEO')) {
+                try {
+                  window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "video_playback_error" }, "*");
+                } catch(err) {}
+              }
+            }, true);
+
+            window.addEventListener('offline', function() {
+              try {
+                window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "network_offline" }, "*");
+              } catch(err) {}
+            });
+
+            // Monitor e Auto-Healer de Integridade Áudio/Vídeo (A/V Sync & Frame Freeze Recovery)
+            // Corrige automaticamente quando a voz/áudio continua mas a imagem do vídeo congela no navegador/GPU
+            // v2: threshold 4 (era 2 → menos disparos falsos), reload após 2 heals falhados, cleanup do interval
+            (function initAVSyncAutoHealer() {
+              var lastFrameCallbackTime = Date.now();
+              var lastCheckedCurrentTime = 0;
+              var lastTotalFrames = 0;
+              var stallTicks = 0;
+              var isHealing = false;
+              var lastHealAt = 0;
+              // NOVO v2: tracking de heals falhos consecutivos e frames frescos sustentados
+              var consecutiveFailedHeals = 0;
+              var consecutiveFreshTicks = 0;
+              var checkIntervalId = null;
+              // NOVO v2: estado persistido entre reloads pra evitar loop infinito
+              var sessionState = { reloadCount: 0, firstReloadAt: 0 };
+              try {
+                var saved = sessionStorage.getItem('_pi_avsync_state');
+                if (saved) {
+                  var parsed = JSON.parse(saved);
+                  // Só considera se foi nos últimos 60s
+                  if (parsed.firstReloadAt && Date.now() - parsed.firstReloadAt < 60000) {
+                    sessionState = parsed;
+                    console.warn('[A/V Sync v2 DEBUG] IIFE init: sessionState recuperado do sessionStorage:', JSON.stringify(sessionState));
+                  } else {
+                    sessionStorage.removeItem('_pi_avsync_state');
+                    console.warn('[A/V Sync v2 DEBUG] IIFE init: sessionStorage expirado (>60s), removido');
+                  }
+                } else {
+                  console.warn('[A/V Sync v2 DEBUG] IIFE init: nenhum sessionStorage encontrado (primeira sessão ou sessionStorage não persiste)');
+                }
+              } catch(e) {
+                console.warn('[A/V Sync v2 DEBUG] IIFE init: erro lendo sessionStorage:', e?.message || e);
+              }
+
+              function trackFrameRender(v) {
+                if (!v) return;
+                if (typeof v.requestVideoFrameCallback === 'function' && !v._rvfcActive) {
+                  v._rvfcActive = true;
+                  function onFrame() {
+                    lastFrameCallbackTime = Date.now();
+                    if (v && !v.paused) {
+                      v.requestVideoFrameCallback(onFrame);
+                    } else if (v) {
+                      v._rvfcActive = false;
+                    }
+                  }
+                  try {
+                    v.requestVideoFrameCallback(onFrame);
+                  } catch(e) {
+                    v._rvfcActive = false;
+                  }
+                }
+              }
+
+              function checkAVHealth() {
+                var v = getVideoElement();
+                if (!v) return;
+
+                trackFrameRender(v);
+
+                if (v.paused || v.ended || v.seeking || v.readyState < 2) {
+                  stallTicks = 0;
+                  consecutiveFreshTicks = 0;
+                  lastCheckedCurrentTime = v.currentTime || 0;
+                  return;
+                }
+
+                var now = Date.now();
+                var cur = v.currentTime || 0;
+                var audioMovingForward = cur > (lastCheckedCurrentTime + 0.35);
+                lastCheckedCurrentTime = cur;
+
+                if (audioMovingForward) {
+                  var frameIsFresh = false;
+
+                  if (typeof v.requestVideoFrameCallback === 'function') {
+                    if ((now - lastFrameCallbackTime) < 1800) {
+                      frameIsFresh = true;
+                    }
+                  }
+
+                  if (typeof v.getVideoPlaybackQuality === 'function') {
+                    try {
+                      var q = v.getVideoPlaybackQuality();
+                      if (q && typeof q.totalVideoFrames === 'number') {
+                        if (q.totalVideoFrames > lastTotalFrames) {
+                          frameIsFresh = true;
+                          lastTotalFrames = q.totalVideoFrames;
+                        }
+                      }
+                    } catch(e) {}
+                  }
+
+                  if (frameIsFresh) {
+                    // NOVO v2: só reseta o contador de heals falhos se o frame ficar fresco
+                    // por ~2.4s (3 ticks) — recuperação sustentada, não momentânea
+                    consecutiveFreshTicks++;
+                    // CORREÇÃO v2.1: era 3 ticks (2.4s) — agressivo demais, resetava entre reloads
+                    // porque o frame recuperava brevemente. Agora 30 ticks (24s) = recuperação REAL.
+                    if (consecutiveFreshTicks >= 30) {
+                      if (consecutiveFailedHeals > 0 || sessionState.reloadCount > 0) {
+                        console.warn('[A/V Sync v2 DEBUG] Recuperação sustentada (24s estável). Resetando contadores.');
+                      }
+                      consecutiveFailedHeals = 0;
+                      // Limpa estado de session se recovery foi sustentado
+                      if (sessionState.reloadCount > 0) {
+                        sessionState = { reloadCount: 0, firstReloadAt: 0 };
+                        try { sessionStorage.removeItem('_pi_avsync_state'); } catch(e) {}
+                      }
+                    }
+                    stallTicks = 0;
+                  } else if (typeof v.requestVideoFrameCallback === 'function' || typeof v.getVideoPlaybackQuality === 'function') {
+                    consecutiveFreshTicks = 0;
+                    stallTicks++;
+                    // NOVO v2: threshold 4 (era 2) — requer 3.2s de stall sustentado antes de heal
+                    if (stallTicks >= 4 && (now - lastHealAt > 3500) && !isHealing) {
+                      // NOVO v2: se 2 heals falharam consecutivamente nesta sessão, escalar
+                      if (consecutiveFailedHeals >= 2) {
+                        // Se ainda não fizemos 2 reloads em 60s, fazer reload do iframe
+                        if (sessionState.reloadCount < 2) {
+                          // NOVO v2.2: salvar posição de playback antes de reload pra restaurar depois
+                          // (evita episódio voltar do começo após reload)
+                          try {
+                            var savedPos = v.currentTime || 0;
+                            if (savedPos > 1) {
+                              sessionStorage.setItem('_pi_avsync_seek_pos', String(savedPos));
+                              console.warn('[A/V Sync v2 DEBUG] Posição salva pra restore:', savedPos, 's');
+                            }
+                          } catch(e) {}
+                          sessionState.reloadCount = (sessionState.reloadCount || 0) + 1;
+                          if (!sessionState.firstReloadAt) sessionState.firstReloadAt = now;
+                          console.warn('[A/V Sync v2 DEBUG] Reload disparado. Novo reloadCount:', sessionState.reloadCount, 'firstReloadAt:', sessionState.firstReloadAt, 'agora:', now);
+                          try { sessionStorage.setItem('_pi_avsync_state', JSON.stringify(sessionState)); } catch(e) {
+                            console.warn('[A/V Sync v2 DEBUG] ERRO salvando sessionStorage:', e?.message || e);
+                          }
+                          // Verificar se salvou mesmo
+                          try {
+                            var verify = sessionStorage.getItem('_pi_avsync_state');
+                            console.warn('[A/V Sync v2 DEBUG] Verificação pós-save:', verify);
+                          } catch(e) {}
+                          console.warn('[Play Infinity A/V Sync] 2 heals falharam consecutivos. Recarregando player para recriar pipeline HLS...');
+                          // Para o interval antes de recarregar
+                          if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+                          try { window.location.reload(); } catch(e) {
+                            console.error('[Play Infinity A/V Recovery Error]: reload falhou', e);
+                          }
+                          return;
+                        } else {
+                          // 2 reloads em 60s não resolveram — desistir e notificar parent pra trocar de servidor
+                          console.error('[Play Infinity A/V Sync] Player persiste congelado após 2 reloads em 60s. Acionando fallback de servidor.');
+                          try {
+                            window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "av_sync_persistent_freeze" }, "*");
+                          } catch(e) {}
+                          if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+                          try { sessionStorage.removeItem('_pi_avsync_state'); } catch(e) {}
+                          return;
+                        }
+                      }
+
+                      console.warn('[Play Infinity A/V Sync] Imagem congelada com áudio em reprodução detectada. Executando auto-healing instantâneo...');
+                      isHealing = true;
+                      lastHealAt = now;
+                      stallTicks = 0;
+                      consecutiveFailedHeals++; // NOVO v2: incrementa contador antes do heal
+
+                      try {
+                        var hls = (window.artInstance && window.artInstance.hls) || window.hls;
+                        if (hls && typeof hls.recoverMediaError === 'function') {
+                          try { hls.recoverMediaError(); } catch(he) {}
+                        }
+
+                        // Micro-nudge no decodificador de vídeo para desobstruir o pipeline da GPU sem perda de posição
+                        var nowPos = v.currentTime;
+                        v.currentTime = nowPos + 0.005;
+
+                        v._rvfcActive = false;
+                        trackFrameRender(v);
+                      } catch(err) {
+                        console.error('[Play Infinity A/V Recovery Error]:', err);
+                      } finally {
+                        setTimeout(function() { isHealing = false; }, 800);
+                      }
+                    }
+                  } else {
+                    stallTicks = 0;
+                  }
+                }
+              }
+
+              checkIntervalId = setInterval(checkAVHealth, 800);
+
+              // NOVO v2: cleanup ao descarregar — evita leak de interval se iframe for removido
+              window.addEventListener('beforeunload', function() {
+                if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+              });
+              // pagehide é mais confiável em mobile (iOS especialmente)
+              window.addEventListener('pagehide', function() {
+                if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+              });
+            })();
+
+            // Blindagem do Artplayer: oculta controles via style (NÃO remove do DOM para não quebrar o player)
+            var cleanArtNodes = function() {
+              if (window.artInstance) {
+                try {
+                  if (window.artInstance.controls) window.artInstance.controls.show = false;
+                } catch(e) {}
+                // Ocultar via style apenas barras nativas de controle e avisos, sem bloquear a camada de vídeo e estado
+                if (window.artInstance.template) {
+                  ['$bottom', '$top', '$notice', '$controls', '$state', '$mask', '$loading'].forEach(function(k) {
+                    try {
+                      var el = window.artInstance.template[k];
+                      if (el && el.style) {
+                        if (k !== '$state' && k !== '$mask' && k !== '$loading') {
+                          el.style.setProperty('display', 'none', 'important');
+                        }
+                        el.style.setProperty('opacity', '0', 'important');
+                        el.style.setProperty('visibility', 'hidden', 'important');
+                        el.style.setProperty('pointer-events', 'none', 'important');
+                      }
+                    } catch(e) {}
+                  });
+                }
+              }
+            };
+
+            var artCheckInterval = setInterval(function() {
+              if (window.artInstance) {
+                cleanArtNodes();
+                if (!window.artInstance._endedHooked) {
+                  window.artInstance._endedHooked = true;
+                  cleanArtNodes();
+                  window.artInstance.on('ready', cleanArtNodes);
+                  window.artInstance.on('video:play', cleanArtNodes);
+                  window.artInstance.on('video:pause', cleanArtNodes);
+                  window.artInstance.on('video:ended', notifyEpisodeEnded);
+                  window.artInstance.on('error', function() {
+                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "art_error" }, "*"); } catch(e) {}
+                  });
+                  window.artInstance.on('video:timeupdate', function() {
+                    var v = window.artInstance.video;
+                    if (v) handleVideoTimeUpdate(v);
+                  });
+                }
+              }
+            }, 300);
+          })();
+        </script>
+      `;
+
+      html = html.replace("</head>", `${autoPlayInjection}</head>`);
+
+      // Verificação proativa de integridade da mídia no CDN (se retornar 404, aciona fallback para VIP Player imediatamente)
+      const m3u8Match = html.match(/url:\s*["']([^"']+\.m3u8[^"']*)["']/i);
+      if (m3u8Match) {
+        let testUrl = m3u8Match[1].replace(/\\/g, "");
+        try {
+          const cdnCheck = await fetch(testUrl, {
+            method: "HEAD",
+            headers: { "Referer": effectiveTargetUrl, "User-Agent": "Mozilla/5.0" },
+            signal: AbortSignal.timeout(1800)
+          });
+          if (cdnCheck.status === 404) {
+            console.warn(`[WatchPlayer Stream]: CDN retornou 404 para o manifesto m3u8 (${testUrl}). Acionando indisponibilidade para fallback imediato.`);
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.send(`
+              <!DOCTYPE html>
+              <html lang="pt-BR">
+              <head><meta charset="utf-8"></head>
+              <body style="background:#000;">
+                <script>
+                  try {
+                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "cdn_404" }, "*");
+                  } catch(e) {}
+                </script>
+              </body>
+              </html>
+            `);
+          }
+        } catch (e) {
+          // Em caso de timeout ou falha de rede na verificação rápida, segue o fluxo normal
+        }
+      }
+
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      return res.send(html);
+    } catch (err: any) {
+      console.warn("[WatchPlayer Stream Error]:", err.message, "- Acionando fallback seguro.");
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      return res.send(`
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+          </style>
+        </head>
+        <body>
+          <script>
+            try {
+              window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "stream_error" }, "*");
+            } catch(e) {}
+          </script>
+        </body>
+        </html>
+      `);
+    }
+  });
+
+export default router;

@@ -264,13 +264,16 @@ test('promotes widescreen -> native browser fullscreen on F, doubleClick or prom
   assert.match(modalSrc, /needsNativeFullscreenPrompt=\{nativeFsPending && isExpanded && !isFullscreen/);
   // Skin promove para tela cheia real do navegador em F, doubleClick ou clique no aviso
   assert.match(skinSrc, /if \(needsNativeFullscreenPrompt && onRequestNativeFullscreen\)/);
-  assert.match(skinSrc, /Clique aqui ou aperte F para Tela Cheia real/);
+  const voiceOverlaysSrc = fs.readFileSync(path.join(root, 'src/components/player/SkinVoiceOverlays.tsx'), 'utf8');
+  assert.match(voiceOverlaysSrc, /Clique aqui ou aperte F para Tela Cheia real/);
 });
 
 test('prevents phantom player controls popup on mobile while continuous voice assistant is listening', () => {
   const root = path.resolve(__dirname, '..');
   const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/usePlayerVoiceAssistant.ts'), 'utf8');
   const skinSrc = fs.readFileSync(path.join(root, 'src/components/NetflixPlayerSkin.tsx'), 'utf8');
+  // Auto-hide/atividade extraídos para useControlsVisibility (refatoração Fase 1)
+  const controlsSrc = fs.readFileSync(path.join(root, 'src/hooks/useControlsVisibility.ts'), 'utf8');
 
   // 1. Hook notifica onSessionStarting antes de rec.start() no mobile enquanto o vídeo está tocando
   assert.match(hookSrc, /onSessionStarting\?: \(\) => void;/);
@@ -282,11 +285,11 @@ test('prevents phantom player controls popup on mobile while continuous voice as
   const startFnMatch = skinSrc.match(/const handleVoiceSessionStarting = useCallback\(\(\) => \{[\s\S]*?\}, \[\]\);/);
   assert.ok(startFnMatch, 'handleVoiceSessionStarting must exist');
   assert.ok(!startFnMatch[0].includes('playLockUntilRef.current ='), 'handleVoiceSessionStarting must NOT pre-arm playLockUntilRef');
-  assert.match(skinSrc, /if \(!isVoiceSilentCycle\) \{\s*setControlsVisible\(true\);/);
+  assert.match(controlsSrc, /if \(!isVoiceSilentCycle\) \{\s*setControlsVisible\(true\);/);
 
   // 3. Ignora mousemove sintético em dispositivos touch (isTouchDevice) para não despertar os controles sozinho
-  assert.match(skinSrc, /const handleMouseMoveActivity = useCallback/);
-  assert.match(skinSrc, /if \(isTouchDevice\) return;/);
+  assert.match(controlsSrc, /const handleMouseMoveActivity = useCallback/);
+  assert.match(controlsSrc, /if \(isTouchDevice\) return;/);
   assert.match(skinSrc, /onMouseMove=\{handleMouseMoveActivity\}/);
 });
 

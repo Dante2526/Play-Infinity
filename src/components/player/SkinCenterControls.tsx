@@ -1,0 +1,125 @@
+import React from "react";
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  RotateCw,
+  Loader2,
+} from "lucide-react";
+import type { NetflixPlayerStatus } from "../NetflixPlayerSkin";
+
+// Spinner central de seek e controles centrais (retroceder/play/avançar).
+// Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
+// sem mudança de comportamento/visual). Presentacional: estado e lógica
+// (playerStatus/sendCommand/handleMessage) continuam na skin.
+
+interface SkinCenterControlsProps {
+  controlsVisible: boolean;
+  isSeekingTransition: boolean;
+  showMediaLoading: boolean;
+  isLocked: boolean;
+  isEffectiveExternal: boolean;
+  isMiniPlayer: boolean;
+  playerStatus: NetflixPlayerStatus;
+  handleSeekRelative: (seconds: number) => void;
+  handleTogglePlay: () => void;
+}
+
+export const SkinCenterControls: React.FC<SkinCenterControlsProps> = ({
+  controlsVisible,
+  isSeekingTransition,
+  showMediaLoading,
+  isLocked,
+  isEffectiveExternal,
+  isMiniPlayer,
+  playerStatus,
+  handleSeekRelative,
+  handleTogglePlay,
+}) => {
+  return (
+    <>
+  {/* ========================================================
+      3. CONTROLES CENTRAIS (RETROCEDER 10s, PLAY/PAUSE, AVANÇAR 10s)
+      Espaçamento responsivo e confortável
+      ======================================================== */}
+  {/* Spinner Central de Seek quando controles estão ocultos */}
+  {!controlsVisible && (isSeekingTransition || showMediaLoading) && !isLocked && (
+    <div className="absolute inset-0 flex items-center justify-center z-25 pointer-events-none transition-opacity duration-200">
+      <div className="p-3.5 sm:p-4 rounded-full bg-black/60 backdrop-blur-md shadow-2xl border border-white/10">
+        <Loader2 className="w-8 h-8 sm:w-10 sm:h-10 text-[#E50914] animate-spin drop-shadow-md" />
+      </div>
+    </div>
+  )}
+
+  {!isEffectiveExternal && (
+    <div
+      className={`absolute inset-0 flex items-center justify-center gap-5 xs:gap-8 sm:gap-16 md:gap-24 z-20 pointer-events-none transition-all duration-300 ${
+        controlsVisible && !isLocked
+          ? "opacity-100 scale-100"
+          : "opacity-0 scale-95 pointer-events-none"
+      }`}
+    >
+      {/* Retroceder 10 Segundos (oculto no modo mini-player) */}
+      {!isMiniPlayer && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSeekRelative(-10);
+          }}
+          className={`relative p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer group ${
+            controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+          title="Voltar 10s"
+        >
+          <RotateCcw className="w-8 h-8 sm:w-11 sm:h-11 md:w-13 md:h-13 stroke-[1.6]" />
+          <span className="absolute inset-0 flex items-center justify-center text-[9px] sm:text-[11px] md:text-xs font-black pt-0.5 sm:pt-1 pointer-events-none">
+            10
+          </span>
+        </button>
+      )}
+
+      {/* Play / Pause Central ou Spinner Indicador de Seek */}
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          handleTogglePlay();
+        }}
+        data-tv-primary="true"
+        data-tv-focusable="true"
+        className={`p-2 sm:p-4 text-white hover:scale-110 active:scale-95 transition-all cursor-pointer bg-transparent border-0 outline-none focus:outline-none focus:ring-0 shadow-none ${
+          controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
+        }`}
+        title={playerStatus.paused ? "Reproduzir" : "Pausar"}
+      >
+        {isSeekingTransition || showMediaLoading ? (
+          <Loader2 className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} text-[#E50914] animate-spin drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
+        ) : playerStatus.paused ? (
+          <Play className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} fill-white text-white translate-x-0.5 sm:translate-x-1 drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
+        ) : (
+          <Pause className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} fill-white text-white drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
+        )}
+      </button>
+
+      {/* Avançar 10 Segundos (oculto no modo mini-player) */}
+      {!isMiniPlayer && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSeekRelative(10);
+          }}
+          className={`relative p-2 sm:p-3 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-all cursor-pointer group ${
+            controlsVisible && !isLocked && !isEffectiveExternal ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+          title="Avançar 10s"
+        >
+          <RotateCw className="w-8 h-8 sm:w-11 sm:h-11 md:w-13 md:h-13 stroke-[1.6]" />
+          <span className="absolute inset-0 flex items-center justify-center text-[9px] sm:text-[11px] md:text-xs font-black pt-0.5 sm:pt-1 pointer-events-none">
+            10
+          </span>
+        </button>
+      )}
+    </div>
+  )}
+    </>
+  );
+};

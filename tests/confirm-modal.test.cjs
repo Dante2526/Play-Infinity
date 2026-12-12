@@ -64,8 +64,10 @@ test('Tags de servidores no ServerBlocksAdmin informam formato HLS ou MP4 e poss
 });
 
 test('Cards de métricas do AdminPage possuem números e skeletons alinhados ao centro do ícone (48px)', () => {
-  const adminPage = path.join(__dirname, '../src/pages/AdminPage.tsx');
-  const content = fs.readFileSync(adminPage, 'utf8');
+  // Fase 1 da refatoração: cards de métricas saíram do AdminPage para
+  // src/components/admin/AdminUsersDashboard.tsx.
+  const dashboard = path.join(__dirname, '../src/components/admin/AdminUsersDashboard.tsx');
+  const content = fs.readFileSync(dashboard, 'utf8');
 
   // Verifica que os 4 números possuem min-w-[48px] w-fit text-center whitespace-nowrap
   const metricNumberMatches = content.match(/min-w-\[48px\] w-fit text-center[^>]*whitespace-nowrap/g);

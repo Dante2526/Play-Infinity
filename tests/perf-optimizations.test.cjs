@@ -109,7 +109,7 @@ test('Guardas estruturais: preconnect, Hero <img> LCP, lazy modals, throttle 5s 
   assert.match(appSrc, /const PaywallModal = lazyWithRetry/);
   assert.match(appSrc, /const WhatsNewModal = lazyWithRetry/);
 
-  const encontreiSrc = fs.readFileSync(path.join(ROOT, 'server/routes/encontreiLookup.ts'), 'utf8');
+  const encontreiSrc = fs.readFileSync(path.join(ROOT, 'server/services/catalogueStore.ts'), 'utf8');
   assert.match(encontreiSrc, /CATALOG_STAT_CHECK_INTERVAL_MS = 5000/);
 
   const viteSrc = fs.readFileSync(path.join(ROOT, 'vite.config.ts'), 'utf8');

@@ -1,0 +1,184 @@
+// Checks de disponibilidade VIP Player / WatchPlayer extraídos de
+// encontreiLookup.ts (refatoração Fase 2, sem mudança de comportamento).
+// Caches e deduplicação in-flight vivem aqui como singletons de módulo;
+// encontreiLookup re-exporta as funções para preservar imports existentes.
+
+// Cache de temporadas verificadas no VIP Player (TTL 30 min positivo / 5 min negativo) + deduplicação in-flight
+const vipSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vipSeasonInFlight = new Map<string, Promise<boolean>>();
+const vipMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vipMovieInFlight = new Map<string, Promise<boolean>>();
+const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
+const VIP_SEASON_TTL = 30 * 60 * 1000;
+const VIP_NEGATIVE_TTL = 5 * 60 * 1000;
+
+export async function checkVipSeason(
+  tmdb: string | number,
+  season: string | number
+): Promise<boolean> {
+  const key = `${tmdb}:${season}`;
+  const cached = vipSeasonCache.get(key);
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
+    return cached.ok;
+  }
+  const existing = vipSeasonInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<boolean> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
+        return false;
+      }
+      const html = await res.text();
+      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+      vipSeasonCache.set(key, { ok, timestamp: Date.now() });
+      return ok;
+    } catch {
+      vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
+      return false;
+    } finally {
+      vipSeasonInFlight.delete(key);
+    }
+  })();
+
+  vipSeasonInFlight.set(key, job);
+  return job;
+}
+
+export async function checkVipMovie(
+  tmdb: string | number
+): Promise<boolean> {
+  const key = String(tmdb);
+  const cached = vipMovieCache.get(key);
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
+    return cached.ok;
+  }
+  const existing = vipMovieInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<boolean> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=movie`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
+        return false;
+      }
+      const html = await res.text();
+      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+      vipMovieCache.set(key, { ok, timestamp: Date.now() });
+      return ok;
+    } catch {
+      vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
+      return false;
+    } finally {
+      vipMovieInFlight.delete(key);
+    }
+  })();
+
+  vipMovieInFlight.set(key, job);
+  return job;
+}
+
+/**
+ * Valida se o HTML retornado pelo WatchPlayer (`v2.watchplay.shop`) realmente aponta
+ * para um stream reproduzível (ex.: `.m3u8` respondendo HTTP 200 com `#EXTM3U`).
+ * Evita falso positivo em temporadas/episódios fantasmas onde o WatchPlayer devolve
+ * a casca HTML HTTP 200 (2.6 KB) mas o `playlist.m3u8` na CDN retorna HTTP 404.
+ */
+export async function verifyWatchPlayerHtmlHasLiveStream(
+  html: string,
+  timeoutMs = 2200
+): Promise<boolean> {
+  if (!html || html.length < 300) return false;
+  const lower = html.toLowerCase();
+  if (
+    lower.includes("404") ||
+    lower.includes("login-card") ||
+    lower.includes("login-page") ||
+    lower.includes("não encontrado") ||
+    lower.includes("série não encontrada") ||
+    lower.includes("filme não encontrado")
+  ) {
+    return false;
+  }
+
+  const match = html.match(/url\s*:\s*["'](https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
+  if (!match || !match[1]) return false;
+  const streamUrl = match[1].replace(/\\\//g, "/").trim();
+  if (!/^https?:\/\//i.test(streamUrl)) return false;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const isHls = /\.m3u8(\?|$)/i.test(streamUrl);
+    const res = await fetch(streamUrl, {
+      method: "GET",
+      headers: {
+        "Referer": "https://v2.watchplay.shop/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        ...(isHls ? {} : { Range: "bytes=0-100" }),
+      },
+      signal: controller.signal,
+    });
+    if (isHls) {
+      if (res.status !== 200) return false;
+      const body = await res.text();
+      return body.includes("#EXTM3U");
+    }
+    if (res.status !== 200 && res.status !== 206) return false;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("text/html")) return false;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function checkWatchPlayerMovie(
+  tmdb: string | number
+): Promise<boolean> {
+  const key = String(tmdb);
+  const cached = watchPlayerMovieCache.get(key);
+  if (cached && Date.now() - cached.timestamp < VIP_SEASON_TTL) {
+    return cached.ok;
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    const res = await fetch(`https://v2.watchplay.shop/movie/${tmdb}`, {
+      headers: {
+        "Referer": "https://v2.watchplay.shop/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      },
+      signal: controller.signal,
+      redirect: "follow",
+    });
+    clearTimeout(timeout);
+    if (res.status === 200) {
+      const text = await res.text();
+      const ok = await verifyWatchPlayerHtmlHasLiveStream(text, 2200);
+      watchPlayerMovieCache.set(key, { ok, timestamp: Date.now() });
+      return ok;
+    }
+    watchPlayerMovieCache.set(key, { ok: false, timestamp: Date.now() });
+    return false;
+  } catch {
+    return false;
+  }
+}

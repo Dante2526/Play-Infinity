@@ -1,0 +1,349 @@
+import type { Dispatch, SetStateAction } from "react";
+import { shouldMarkWatchedOnAdvance } from "../utils/playerIntegration";
+import { markEpisodeWatched } from "../services/watchedEpisodes";
+import { getSeasonDetails, type Season, type TMDBDetails } from "../services/tmdb";
+import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
+import { waitForPlayerLookup } from "../utils/playerFrameMessages";
+import type { PlayerServerItem } from "../services/playerServers";
+
+// Navegação de episódio/temporada + skip intro do player VOD.
+// Extraído de VideoPlayerModal.tsx (Fase 4 da refatoração, sem mudança de
+// comportamento): estado, refs e callbacks do núcleo (prepareStartup,
+// resolveStreamIframeUrl) entram por opções; o núcleo de troca de
+// servidor/fallback/watchdogs/postMessage permanece no modal.
+// Guards preservados: episódio além do limite confirmado redireciona pra
+// próxima temporada, marcação de assistido só ao avançar com ~90%+,
+// epoch de seleção descarta respostas tardias.
+
+interface UseEpisodeNavigationOptions {
+  isSeries: boolean;
+  season: number;
+  episode: number;
+  tmdbId?: number;
+  resolvedId: string;
+  selectedServerKey: string;
+  isExternalPlayer: boolean;
+  skipDurationSeconds: number;
+  lastSkippedSeconds: number | null;
+  seasonData: Season | null;
+  episodeAvailabilityInfo: EpisodeAvailabilityInfo | null;
+  seriesDetails: TMDBDetails | null;
+  totalSeasonEpisodes: number;
+  episodeNumbers: number[];
+  availableSeasons: number[];
+  servers: PlayerServerItem[];
+  setSeason: Dispatch<SetStateAction<number>>;
+  setEpisode: Dispatch<SetStateAction<number>>;
+  setActiveIframeUrl: Dispatch<SetStateAction<string | null>>;
+  setIsLoading: Dispatch<SetStateAction<boolean>>;
+  setError: Dispatch<SetStateAction<string | null>>;
+  setIsIntroActive: Dispatch<SetStateAction<boolean>>;
+  setPlayerSkinReady: Dispatch<SetStateAction<boolean>>;
+  setIframeVisible: Dispatch<SetStateAction<boolean>>;
+  setSelectedServerKey: Dispatch<SetStateAction<string>>;
+  setUrlInput: Dispatch<SetStateAction<string>>;
+  setExtractedSource: Dispatch<SetStateAction<string | null>>;
+  setSkipDurationSeconds: Dispatch<SetStateAction<number>>;
+  setSkipNotice: Dispatch<SetStateAction<string | null>>;
+  setLastSkippedSeconds: Dispatch<SetStateAction<number | null>>;
+  iframeRef: { current: HTMLIFrameElement | null };
+  serverSelectionEpochRef: { current: number };
+  transitionEpochRef: { current: number };
+  lastKnownTimeRef: { current: number };
+  lastKnownDurationRef: { current: number };
+  hasPlayedRef: { current: boolean };
+  pausedAtRef: { current: number | null };
+  retrySameServerRef: { current: boolean };
+  forceRetrySameServerRef: { current: boolean };
+  hasSeekedInitialTimeRef: { current: boolean };
+  healthPlaybackStartedRef: { current: boolean };
+  playbackConfirmedRef: { current: boolean };
+  metadataStartedRef: { current: boolean };
+  fallbackAttemptsRef: { current: Set<string> };
+  startupExpandedRef: { current: boolean };
+  startupPlanRef: { current: { urls: Record<string, string> } | null };
+  mixdropFileIdsRef: { current: Record<string, string | null> };
+  prepareStartup: (targetSeason: number, targetEpisode: number, epoch: number, preferred?: string, keys?: string[], refresh?: boolean, userPreferred?: boolean) => Promise<string | null | undefined>;
+  lookupMixdropFileId: (s: number, e: number, refresh?: boolean) => Promise<string | null>;
+  buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
+  buildMixdropFallbackUrl: () => string;
+  resolveStreamIframeUrl: (url: string) => string;
+}
+
+export function useEpisodeNavigation({
+  isSeries,
+  season,
+  episode,
+  tmdbId,
+  resolvedId,
+  selectedServerKey,
+  isExternalPlayer,
+  skipDurationSeconds,
+  lastSkippedSeconds,
+  seasonData,
+  episodeAvailabilityInfo,
+  seriesDetails,
+  totalSeasonEpisodes,
+  episodeNumbers,
+  availableSeasons,
+  servers,
+  setSeason,
+  setEpisode,
+  setActiveIframeUrl,
+  setIsLoading,
+  setError,
+  setIsIntroActive,
+  setPlayerSkinReady,
+  setIframeVisible,
+  setSelectedServerKey,
+  setUrlInput,
+  setExtractedSource,
+  setSkipDurationSeconds,
+  setSkipNotice,
+  setLastSkippedSeconds,
+  iframeRef,
+  serverSelectionEpochRef,
+  transitionEpochRef,
+  lastKnownTimeRef,
+  lastKnownDurationRef,
+  hasPlayedRef,
+  pausedAtRef,
+  retrySameServerRef,
+  forceRetrySameServerRef,
+  hasSeekedInitialTimeRef,
+  healthPlaybackStartedRef,
+  playbackConfirmedRef,
+  metadataStartedRef,
+  fallbackAttemptsRef,
+  startupExpandedRef,
+  startupPlanRef,
+  mixdropFileIdsRef,
+  prepareStartup,
+  lookupMixdropFileId,
+  buildBalancedMixdropUrl,
+  buildMixdropFallbackUrl,
+  resolveStreamIframeUrl,
+}: UseEpisodeNavigationOptions) {
+// Função para Pular Abertura (+75 segundos ou customizado)
+const handleSkipIntro = (customSeconds?: number) => {
+  const sec = customSeconds || skipDurationSeconds;
+  if (iframeRef.current?.contentWindow) {
+    try {
+      iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
+      if (isExternalPlayer) {
+        iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: sec }, "*");
+      }
+    } catch (e) { console.warn("Silenced error:", e); }
+  }
+  window.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
+
+  setLastSkippedSeconds(sec);
+  setSkipNotice(`Abertura pulada (+${sec}s)`);
+  setIsIntroActive(false);
+  setTimeout(() => {
+    setSkipNotice(null);
+  }, 4000);
+};
+
+// Função para desfazer o salto caso tenha passado do ponto
+const handleUndoSkip = () => {
+  const secToRewind = -(lastSkippedSeconds || skipDurationSeconds || 40);
+  if (iframeRef.current?.contentWindow) {
+    try {
+      iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
+      if (isExternalPlayer) {
+        iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: secToRewind }, "*");
+      }
+    } catch (e) { console.warn("Silenced error:", e); }
+  }
+  window.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
+  setLastSkippedSeconds(null);
+  setSkipNotice(`Retornado (${Math.abs(secToRewind)}s)`);
+  setTimeout(() => {
+    setSkipNotice(null);
+  }, 3000);
+};
+
+// Alterar tempo padrão do salto de abertura
+const handleChangeSkipDuration = (newSec: number) => {
+  setSkipDurationSeconds(newSec);
+  try {
+    localStorage.setItem("playinfinity_skip_duration", String(newSec));
+  } catch (e) { console.warn("Silenced error:", e); }
+  if (iframeRef.current?.contentWindow) {
+    try {
+      iframeRef.current.contentWindow.postMessage({
+        type: "SET_SKIP_DURATION",
+        seconds: newSec,
+      }, "*");
+    } catch (e) { console.warn("Silenced error:", e); }
+  }
+};
+
+// Handler to switch episode
+const handleEpisodeChange = async (newEpisode: number) => {
+  if (newEpisode < 1) return;
+  const currentSeasonData = seasonData?.season_number === season ? seasonData : null;
+  const hasConfirmedSeasonLimit = Boolean(
+    currentSeasonData?.catalogEpisodes ||
+    (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) ||
+    (episodeAvailabilityInfo?.verifiedFromCatalog && episodeAvailabilityInfo.episodes?.length) ||
+    seriesDetails?.seasons?.some(s => s.season_number === season && s.episode_count > 0)
+  );
+  if (
+    isSeries &&
+    hasConfirmedSeasonLimit &&
+    totalSeasonEpisodes > 0 &&
+    newEpisode > totalSeasonEpisodes &&
+    !episodeNumbers.includes(newEpisode)
+  ) {
+    const nextSeason = availableSeasons.find(s => s > season);
+    if (nextSeason) {
+      return handleSeasonChange(nextSeason);
+    }
+    return;
+  }
+  if (isSeries && !hasConfirmedSeasonLimit && newEpisode > 1) {
+    const numericId = tmdbId || (resolvedId && !isNaN(Number(resolvedId)) ? Number(resolvedId) : null);
+    if (numericId) {
+      try {
+        const freshSeason = await getSeasonDetails(numericId, season);
+        const freshCount = freshSeason?.episodes?.length || freshSeason?.episode_count || 0;
+        if (freshCount > 0 && newEpisode > freshCount) {
+          const nextSeason = availableSeasons.find(s => s > season) || (season + 1);
+          return handleSeasonChange(nextSeason);
+        }
+      } catch {}
+    }
+  }
+  const selectionEpoch = ++serverSelectionEpochRef.current;
+  // Marca como assistido só ao AVANÇAR já tendo visto ~90%+ (ended já
+  // marca no handler próprio). Navegar/espiar/voltar não marca.
+  if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
+    advancing: newEpisode > episode,
+    currentTime: lastKnownTimeRef.current,
+    duration: lastKnownDurationRef.current,
+  })) {
+    markEpisodeWatched(resolvedId, season, episode, true);
+  }
+  // Pausa imediatamente o áudio do player anterior para evitar ruído residual
+  try {
+    iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
+  } catch (e) { console.warn("Silenced error:", e); }
+
+  transitionEpochRef.current = Date.now();
+  setEpisode(newEpisode);
+  setActiveIframeUrl(null);
+  setIsLoading(true);
+  setError(null);
+  lastKnownTimeRef.current = 0;
+  lastKnownDurationRef.current = 0;
+  hasPlayedRef.current = false;
+  pausedAtRef.current = null;
+  retrySameServerRef.current = false;
+  forceRetrySameServerRef.current = false;
+  hasSeekedInitialTimeRef.current = false;
+  setIsIntroActive(false);
+  setPlayerSkinReady(false); // Reset overlay anti-flash ao trocar episódio
+  healthPlaybackStartedRef.current = false;
+  playbackConfirmedRef.current = false;
+  metadataStartedRef.current = false;
+  setIframeVisible(false);
+  fallbackAttemptsRef.current.clear();
+  startupExpandedRef.current=false;
+
+  let targetKey=selectedServerKey;
+  try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
+  if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
+  // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
+  let fid: string | null = null;
+  if (tmdbId && !startupPlanRef.current) {
+    if (targetKey === "srv_mixdrop") fid = await lookupMixdropFileId(season, newEpisode);
+    else if (targetKey === "srv_streamtape") await waitForPlayerLookup(lookupMixdropFileId(season, newEpisode));
+    else void lookupMixdropFileId(season, newEpisode);
+  }
+
+  const activeServer = servers.find(s => s.key === targetKey) || servers[0];
+  let newUrl: string;
+  if (targetKey === "srv_mixdrop" && tmdbId) {
+    const targetFid = fid || mixdropFileIdsRef.current[`tv:${tmdbId}:${season}:${newEpisode}`];
+    newUrl = targetFid
+      ? buildBalancedMixdropUrl(targetFid, season, newEpisode) || buildMixdropFallbackUrl()
+      : buildMixdropFallbackUrl();
+  } else {
+    newUrl = activeServer.buildUrl(resolvedId, season, newEpisode);
+  }
+  if (selectionEpoch !== serverSelectionEpochRef.current) return;
+  if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
+  setUrlInput(newUrl);
+  setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
+  setExtractedSource(newUrl);
+};
+
+// Handler to switch season
+const handleSeasonChange = async (newSeason: number) => {
+  const selectionEpoch = ++serverSelectionEpochRef.current;
+  // Idem: só marca ao avançar de temporada com ~90%+ assistido.
+  if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
+    advancing: newSeason > season,
+    currentTime: lastKnownTimeRef.current,
+    duration: lastKnownDurationRef.current,
+  })) {
+    markEpisodeWatched(resolvedId, season, episode, true);
+  }
+  try {
+    iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
+  } catch (e) { console.warn("Silenced error:", e); }
+
+  transitionEpochRef.current = Date.now();
+  setSeason(newSeason);
+  setEpisode(1);
+  setActiveIframeUrl(null);
+  setIsLoading(true);
+  setError(null);
+  lastKnownTimeRef.current = 0;
+  lastKnownDurationRef.current = 0;
+  hasPlayedRef.current = false;
+  pausedAtRef.current = null;
+  retrySameServerRef.current = false;
+  forceRetrySameServerRef.current = false;
+  hasSeekedInitialTimeRef.current = false;
+  setIsIntroActive(false);
+  setPlayerSkinReady(false);
+  healthPlaybackStartedRef.current = false;
+  playbackConfirmedRef.current = false;
+  metadataStartedRef.current = false;
+  setIframeVisible(false);
+  fallbackAttemptsRef.current.clear();
+  startupExpandedRef.current=false;
+
+  let targetKey=selectedServerKey;
+  try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
+  if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
+  if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, 1));
+
+  const activeServer = servers.find(s => s.key === targetKey) || servers[0];
+  let newUrl: string;
+  if (targetKey === "srv_mixdrop" && tmdbId && !startupPlanRef.current) {
+    const fid = await lookupMixdropFileId(newSeason, 1);
+    newUrl = fid
+      ? buildBalancedMixdropUrl(fid, newSeason, 1) || buildMixdropFallbackUrl()
+      : buildMixdropFallbackUrl();
+  } else {
+    newUrl = activeServer.buildUrl(resolvedId, newSeason, 1);
+  }
+  if (selectionEpoch !== serverSelectionEpochRef.current) return;
+  if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
+  setUrlInput(newUrl);
+  setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
+  setExtractedSource(newUrl);
+};
+
+  return {
+    handleSkipIntro,
+    handleUndoSkip,
+    handleChangeSkipDuration,
+    handleEpisodeChange,
+    handleSeasonChange,
+  };
+}

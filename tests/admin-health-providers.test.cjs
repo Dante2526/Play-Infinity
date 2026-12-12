@@ -120,7 +120,8 @@ before(async () => {
           [/^ssh2$/, 'export class Client{constructor(){}}'],
           [/adminSentinel$/, 'export const getSentinelStatus=()=>({});export const runSentinelCheck=async()=>({});export const registerAdminPushToken=()=>{};export const sendPushToAdmins=async()=>({});'],
           [/dunningWatcher$/, 'export const isDelinquentUser=async()=>false;'],
-          [/encontreiLookup$/, 'export const getEncontreiResolverStatus=()=>({ok:true});export const getVizerCatalogStatus=()=>({movies:11,episodes:22,series:33});export const getEncontreiCatalogStatus=()=>({movies:44,episodes:55,series:66});'],
+          [/encontreiResolver$/, 'export const getEncontreiResolverStatus=()=>({ok:true});'],
+          [/catalogueSources$/, 'export const getVizerCatalogStatus=()=>({movies:11,episodes:22,series:33});export const getEncontreiCatalogStatus=()=>({movies:44,episodes:55,series:66});'],
         ];
         for (const [filter, contents] of stubs) {
           const namespace = 'stub' + (seq++);

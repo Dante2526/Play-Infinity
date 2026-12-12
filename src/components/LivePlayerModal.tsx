@@ -1,34 +1,30 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import Hls from 'hls.js';
-import { Cast, 
-  X, 
-  Play, 
-  Pause, 
-  Volume1,
-  Volume2, 
-  VolumeX, 
-  Maximize, 
+import {
+  X,
+  Play,
+  Pause,
+  VolumeX,
   Maximize2,
-  Minimize, 
-  PictureInPicture2,
-  RotateCcw, 
-  Tv, 
-  ChevronLeft, 
-  ChevronRight, 
-  Settings, 
-  Radio, 
-  ListFilter,
+  RotateCcw,
+  Tv,
+  Settings,
+  Radio,
   AlertCircle
 } from 'lucide-react';
-import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, classifyDashError, embedProbeStatusFromResult, type EmbedProbeStatus } from '../data/liveChannels';
-import { ChannelLogo } from './ChannelLogo';
+import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery } from '../data/liveChannels';
 import { CastModal } from './CastModal';
 import { detectConnectionQuality } from '../services/networkQuality';
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
+import { deriveLiveStreamUrl } from '../services/liveStreamUrl';
+import { startLiveDashEngine, resetLiveDashPlayer } from '../services/liveDashEngine';
 import { Capacitor } from '@capacitor/core';
-import { PiP } from '../utils/pipPlugin';
-import { ScreenOrientation } from '@capacitor/screen-orientation';
-import { StatusBar } from '../utils/statusBar';
+import { LiveChannelDrawer } from './live/LiveChannelDrawer';
+import { LivePlayerControls } from './live/LivePlayerControls';
+import { useEmbedProbe, type EmbedServerStatus } from '../hooks/useEmbedProbe';
+import { useLiveVolume } from '../hooks/useLiveVolume';
+import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
+import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
 
 interface LivePlayerModalProps {
   channel: LiveChannel;
@@ -54,11 +50,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // é o mesmo stream do 1 disfarçado.
   const servers = useMemo(() => dedupeLiveServers(channel.servers || []), [channel.servers]);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [volume, setVolume] = useState<number>(1);
+  const {
+    isMuted,
+    volume,
+    applyUserVolume,
+    toggleMute,
+    handleVolumeChange,
+    adjustVolume,
+    setIsMuted,
+  } = useLiveVolume(videoRef);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [isNativePiP, setIsNativePiP] = useState<boolean>(false);
-  const [isRotated, setIsRotated] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isBuffering, setIsBuffering] = useState<boolean>(false);
   const [hasError, setHasError] = useState<boolean>(false);
@@ -69,17 +70,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const [showServerMenu, setShowServerMenu] = useState<boolean>(false);
   const [streamHealth, setStreamHealth] = useState<'online' | 'connecting' | 'error'>('connecting');
   const [reloadNonce, setReloadNonce] = useState<number>(0);
-  const volumeRef = useRef(1);
-  const isMutedRef = useRef(false);
   const freezeReloadsRef = useRef(0);
   const lastFreezeReloadAtRef = useRef(0);
-  useEffect(() => { volumeRef.current = volume; }, [volume]);
-  useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
-  /** Aplica volume/mudo DO USUÁRIO — troca de servidor/canal/play nunca reseta. */
-  const applyUserVolume = useCallback((video: HTMLVideoElement) => {
-    video.volume = volumeRef.current;
-    video.muted = isMutedRef.current;
-  }, []);
 
   // Ajuste automático de estabilidade para conexão (sem notificações intrusivas)
   const [isLowBandwidthMode, setIsLowBandwidthMode] = useState<boolean>(false);
@@ -118,7 +110,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   //   'alive'   → probe disse que tem player
   //   'dead'    → probe disse que caiu no stub de fallback
   // ─────────────────────────────────────────────────────────────────────────
-  type EmbedServerStatus = EmbedProbeStatus;
   const [embedStatus, setEmbedStatus] = useState<Record<number, EmbedServerStatus>>({});
 
   // Limpa o timer do aviso no desmonte do modal
@@ -128,256 +119,27 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
   }, []);
 
-  // Mini Player Flutuante (mesmo mecanismo de arrastar/redimensionar usado em filmes e séries)
-  const [isMiniPlayer, setIsMiniPlayer] = useState<boolean>(false);
-  const [miniPosition, setMiniPosition] = useState<{ x: number; y: number } | null>(null);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
-  const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const cardDimensionsRef = useRef<{ width: number; height: number }>({ width: 300, height: 200 });
-  const miniContainerRef = useRef<HTMLDivElement | null>(null);
-
-  const pipRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Escuta Picture-in-Picture nativo do Android (mudança de modo + ações Play/Pause)
-  useEffect(() => {
-    const handlePiPChange = (e: any) => {
-      let isPiP = false;
-      if (e?.detail?.isPiP !== undefined) {
-        isPiP = Boolean(e.detail.isPiP);
-      } else if (e?.isPiP !== undefined) {
-        isPiP = Boolean(e.isPiP);
-      }
-      const isDismissed = Boolean(e?.detail?.dismissed ?? e?.dismissed);
-
-      if (pipRestoreTimerRef.current) {
-        clearTimeout(pipRestoreTimerRef.current);
-        pipRestoreTimerRef.current = null;
-      }
-
-      setIsNativePiP(isPiP);
-      if (isPiP) {
-        setIsMiniPlayer(false);
-        setIsFullscreen(false);
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
-        }
-        if (Capacitor.isNativePlatform()) {
-          ScreenOrientation.unlock().catch(() => {});
-        }
-      } else {
-        if (isDismissed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
-          const video = videoRef.current;
-          if (video && !video.paused) {
-            video.pause();
-            setIsPlaying(false);
-          }
-          return;
-        }
-
-        // Ao expandir de volta do PiP pelo botão de Tela Cheia, restaura paisagem widescreen + barra oculta
-        setIsMiniPlayer(false);
-        if (Capacitor.isNativePlatform()) {
-          StatusBar.hide().catch(() => {});
-          ScreenOrientation.lock({ orientation: 'landscape' }).catch(() => {});
-          pipRestoreTimerRef.current = setTimeout(() => {
-            pipRestoreTimerRef.current = null;
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-              const video = videoRef.current;
-              if (video && !video.paused) {
-                video.pause();
-                setIsPlaying(false);
-              }
-              ScreenOrientation.unlock().catch(() => {});
-              return;
-            }
-            StatusBar.hide().catch(() => {});
-            ScreenOrientation.lock({ orientation: 'landscape' }).catch(() => {});
-          }, 180);
-        }
-      }
-    };
-
-    const handlePiPControlAction = (e: any) => {
-      const action = e?.detail?.action ?? e?.action;
-      const video = videoRef.current;
-      if (!video) return;
-      if (action === 'pause') {
-        video.pause();
-        setIsPlaying(false);
-      } else if (action === 'play') {
-        video.play().then(() => setIsPlaying(true)).catch(() => {});
-      } else if (action === 'toggle') {
-        if (video.paused) {
-          video.play().then(() => setIsPlaying(true)).catch(() => {});
-        } else {
-          video.pause();
-          setIsPlaying(false);
-        }
-      }
-    };
-
-    window.addEventListener('pipModeChanged', handlePiPChange);
-    window.addEventListener('pipControlAction', handlePiPControlAction);
-    return () => {
-      window.removeEventListener('pipModeChanged', handlePiPChange);
-      window.removeEventListener('pipControlAction', handlePiPControlAction);
-      if (pipRestoreTimerRef.current) {
-        clearTimeout(pipRestoreTimerRef.current);
-        pipRestoreTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  // Mantém o mini player contido na tela se a janela for redimensionada
-  useEffect(() => {
-    if (!isMiniPlayer || !miniPosition || !miniContainerRef.current) return;
-
-    const handleResize = () => {
-      const rect = miniContainerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const maxX = Math.max(8, window.innerWidth - rect.width - 8);
-      const maxY = Math.max(8, window.innerHeight - rect.height - 8);
-
-      setMiniPosition((prev) => {
-        if (!prev) return null;
-        const clampedX = Math.max(8, Math.min(maxX, prev.x));
-        const clampedY = Math.max(8, Math.min(maxY, prev.y));
-        if (clampedX === prev.x && clampedY === prev.y) return prev;
-        return { x: clampedX, y: clampedY };
-      });
-    };
-
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, [isMiniPlayer, !miniPosition]);
-
-  const handleMiniHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Apenas botão principal (esquerdo) ou toque
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    if ((e.target as HTMLElement).closest('button')) return;
-    if (!miniContainerRef.current) return;
-
-    const rect = miniContainerRef.current.getBoundingClientRect();
-    dragOffsetRef.current = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    };
-    cardDimensionsRef.current = {
-      width: rect.width,
-      height: rect.height,
-    };
-
-    // Fixa a posição atual em pixels imediatamente para início de arraste suave sem pulos
-    setMiniPosition({ x: rect.left, y: rect.top });
-    setIsDragging(true);
-
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch(_){console.warn("Silenced error:", _);}
-  };
-
-  const handleMiniHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
-
-    const { width, height } = cardDimensionsRef.current;
-    const minX = 8;
-    const maxX = Math.max(minX, window.innerWidth - width - 8);
-    const minY = 8;
-    const maxY = Math.max(minY, window.innerHeight - height - 8);
-
-    const rawX = e.clientX - dragOffsetRef.current.x;
-    const rawY = e.clientY - dragOffsetRef.current.y;
-
-    const clampedX = Math.max(minX, Math.min(maxX, rawX));
-    const clampedY = Math.max(minY, Math.min(maxY, rawY));
-
-    setMiniPosition({ x: clampedX, y: clampedY });
-  };
-
-  const handleMiniHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isDragging) {
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch(_){console.warn("Silenced error:", _);}
-      setIsDragging(false);
-    }
-  };
-
-  // Sincroniza status de reprodução com o plugin nativo Android PiP (para auto-PiP no botão Home)
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    PiP.setPlayingStatus({ isPlaying: Boolean(isPlaying && !hasError) }).catch(() => {});
-  }, [isPlaying, hasError]);
-
-  // Oculta as barras de sistema do Android em tela cheia e restaura no miniplayer / fechamento
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    if (isMiniPlayer) {
-      StatusBar.show().catch(() => {});
-    } else {
-      StatusBar.hide().catch(() => {});
-    }
-    return () => {
-      PiP.setPlayingStatus({ isPlaying: false }).catch(() => {});
-      StatusBar.show().catch(() => {});
-    };
-  }, [isMiniPlayer]);
-
-  const handleClose = () => {
-    if (Capacitor.isNativePlatform()) {
-      PiP.setPlayingStatus({ isPlaying: false }).catch(() => {});
-      StatusBar.show().catch(() => {});
-      ScreenOrientation.unlock().catch(() => {});
-    }
-    onClose();
-  };
-
-  const toggleInAppMiniPlayer = () => {
-    if (isMiniPlayer) {
-      if (Capacitor.isNativePlatform()) {
-        StatusBar.hide().catch(() => {});
-        ScreenOrientation.lock({ orientation: 'landscape' }).catch(() => {});
-      }
-      setIsMiniPlayer(false);
-    } else {
-      if (Capacitor.isNativePlatform()) {
-        StatusBar.show().catch(() => {});
-        ScreenOrientation.unlock().catch(() => {});
-      }
-      // Some da tela cheia nativa antes de encolher, senão o navegador mantém o vídeo preso em tela cheia
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-      }
-      setShowChannelList(false);
-      if (miniPosition) {
-        const width = miniContainerRef.current?.offsetWidth || 300;
-        const height = miniContainerRef.current?.offsetHeight || 200;
-        const maxX = Math.max(8, window.innerWidth - width - 8);
-        const maxY = Math.max(8, window.innerHeight - height - 8);
-        setMiniPosition({
-          x: Math.max(8, Math.min(maxX, miniPosition.x)),
-          y: Math.max(8, Math.min(maxY, miniPosition.y)),
-        });
-      }
-      setIsMiniPlayer(true);
-    }
-  };
-
-  const handleToggleMiniPlayer = () => {
-    if (isMiniPlayer) {
-      toggleInAppMiniPlayer();
-      return;
-    }
-    if (Capacitor.isNativePlatform()) {
-      PiP.enter({ isPlaying: Boolean(isPlaying && !hasError) }).catch(() => {
-        toggleInAppMiniPlayer();
-      });
-      return;
-    }
-    toggleInAppMiniPlayer();
-  };
+  const {
+    isNativePiP,
+    isMiniPlayer,
+    miniPosition,
+    isDragging,
+    miniContainerRef,
+    handleMiniHeaderPointerDown,
+    handleMiniHeaderPointerMove,
+    handleMiniHeaderPointerUp,
+    handleClose,
+    toggleInAppMiniPlayer,
+    handleToggleMiniPlayer,
+  } = useLiveMiniPlayer({
+    videoRef,
+    isPlaying,
+    hasError,
+    setIsPlaying,
+    setIsFullscreen,
+    setShowChannelList,
+    onClose,
+  });
 
   // Limpa histórico de falhas ao trocar de canal
   useEffect(() => {
@@ -480,79 +242,24 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
   // Determina a URL atual baseada no servidor selecionado e status de proxy
   const currentServer = servers[selectedServerIndex] || servers[0];
-  // Web uses its own origin; a build-time localhost must never reach viewers.
-  // Packaged Capacitor clients use the public HTTPS API.
-  const proxyBase = Capacitor.isNativePlatform() ? 'https://play-infinity.stream' : '';
-  const serverUrl = currentServer?.url || '';
-  const rawUrl = serverUrl.startsWith('/api/external-channel?')
-    ? `${serverUrl}&retry=${reloadNonce}&_cb=${reloadNonce}`
-    : serverUrl;
-  const isInternalApi = rawUrl.startsWith('/api/');
-  const cacheBustSuffix = reloadNonce > 0 && rawUrl && !currentServer?.isEmbed && !serverUrl.startsWith('/api/external-channel?')
-    ? `${currentServer?.isProxy || rawUrl.includes('?') ? '&' : '?'}_cb=${reloadNonce}`
-    : '';
-  const streamUrl = currentServer?.isProxy 
-    ? `${proxyBase}/api/live-stream-proxy?url=${encodeURIComponent(rawUrl)}${cacheBustSuffix}`
-    : (isInternalApi ? `${proxyBase}${rawUrl}${cacheBustSuffix}` : rawUrl);
+  const { proxyBase, streamUrl, isDashStream, isEmbedStream } = deriveLiveStreamUrl(
+    currentServer,
+    reloadNonce,
+    Capacitor.isNativePlatform(),
+  );
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Probe de vida dos servidores embed — dispara em paralelo quando o canal
-  // muda. Reusa o cache 5min do proxy sanitizador server-side.
-  // ─────────────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (servers.length === 0) return;
-    const embedIndices: number[] = [];
-    servers.forEach((s, idx) => { if (s.isEmbed && s.url) embedIndices.push(idx); });
-    if (embedIndices.length === 0) {
-      setEmbedStatus({});
-      return;
-    }
-
-    // Reset do mapa ao trocar de canal.
-    const initial: Record<number, EmbedServerStatus> = {};
-    embedIndices.forEach((idx) => { initial[idx] = 'probing'; });
-    setEmbedStatus(initial);
-
-    let cancelled = false;
-    embedIndices.forEach((idx) => {
-      const url = servers[idx].url as string;
-      const probeUrl = `${proxyBase}/api/embed-probe?url=${encodeURIComponent(url)}`;
-      fetch(probeUrl, { headers: { accept: 'application/json' } })
-        .then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) }))
-        .then(({ ok, data }) => {
-          if (cancelled) return;
-          // Só alive===false válido é dead; probe falho é unknown.
-          setEmbedStatus((prev) => ({ ...prev, [idx]: embedProbeStatusFromResult(ok, data) }));
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setEmbedStatus((prev) => ({ ...prev, [idx]: 'unknown' }));
-        });
-    });
-
-    return () => { cancelled = true; };
-  }, [channel.id, servers, proxyBase]);
-
-  // Auto-troca quando o servidor EMBED atual é marcado como morto pelo
-  // probe. Roda só quando o status muda (não a cada render) e respeita o
-  // fluxo existente de failedServersRef (não entra em loop infinito).
-  useEffect(() => {
-    if (!currentServer?.isEmbed) return;
-    const status = embedStatus[selectedServerIndex];
-    if (status !== 'dead') return;
-    if (failedServersRef.current.has(selectedServerIndex)) return;
-    if (servers.length <= 1) {
-      // Servidor único: avisa e segue (não dá pra trocar).
-      showServerNotice('Este servidor não está respondendo agora — transmissão pode estar indisponível.', 12000);
-      return;
-    }
-    showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000);
-    switchToNextServer('embed morto (probe /api/embed-probe)');
-  }, [embedStatus, selectedServerIndex, currentServer, servers, showServerNotice, switchToNextServer]);
-  
-  // Detecta se é stream DASH (bolodechocolate) — usa dash.js em vez de hls.js
-  const isDashStream = currentServer?.url?.includes("/api/bolodechocolate") || false;
-  const isEmbedStream = currentServer?.isEmbed || false;
+  useEmbedProbe({
+    channelId: channel.id,
+    servers,
+    proxyBase,
+    currentServer,
+    selectedServerIndex,
+    embedStatus,
+    setEmbedStatus,
+    failedServersRef,
+    showServerNotice,
+    switchToNextServer,
+  });
 
   // Inicializa e carrega o stream com Hls.js com ABR 100% automático baseado na conexão
   useEffect(() => {
@@ -618,10 +325,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       hlsRef.current = null;
     }
     // Destrói instância dash.js prévia
-    if ((video as any)._dashPlayer) {
-      try { (video as any)._dashPlayer.reset(); } catch (e) { console.warn("Falha ao resetar dashPlayer:", e); }
-      delete (video as any)._dashPlayer;
-    }
+    resetLiveDashPlayer(video);
 
     // Freeze/token expirado: 1 reload no mesmo servidor, depois troca com
     // backoff/teto — nunca reload infinito no servidor morto.
@@ -653,170 +357,30 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
 
     // Se for stream DASH (bolodechocolate), usa dash.js com ClearKey DRM
+    // (motor em services/liveDashEngine; política de freeze/troca fica aqui)
     if (isDashStream) {
-      let dashFailed = false;
-      const triggerDashError = (reason: string, fallbackMsg: string) => {
-        if (!isMounted || dashFailed) return;
-        dashFailed = true;
-        if (servers.length > 1) {
-          switchToNextServer(reason);
-        } else {
-          setHasError(true);
-          setIsLoading(false);
-          setIsBuffering(false);
-          setStreamHealth('error');
-          setErrorMessage(fallbackMsg);
-        }
-      };
-
-      const handleDashWaiting = () => { if (isMounted) setIsBuffering(true); };
-      const handleDashPlaying = () => { if (!isMounted) return; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); noteStableLivePlayback(true); };
-      const handleDashTimeUpdate = () => { if (!isMounted) return; setIsLoading(false); setIsBuffering(false); noteStableLivePlayback(true); };
-      const handleDashCanPlay = () => { if (!isMounted) return; setIsLoading(false); setStreamHealth('online'); };
-
-      const startDash = async (attempt = 0): Promise<void> => {
-        try {
-          // 1. Busca o MPD URL + ClearKey do backend
-          const canal = new URLSearchParams(streamUrl.split('?')[1] || '').get('canal') || 'premiereclubes';
-          const cbSuffix = reloadNonce > 0 || attempt > 0 ? `&_cb=${reloadNonce}-${attempt}-${Date.now()}` : '';
-          const res = await fetch(`${proxyBase}/api/bolodechocolate?canal=${encodeURIComponent(canal)}${cbSuffix}`);
-          if (!res.ok) throw new Error(`Backend retornou ${res.status}`);
-          const data = await res.json();
-          if (!data.mpd_url) throw new Error('MPD URL não encontrado');
-          if (!isMounted) return;
-
-          // 2. Carrega Shaka Player dinamicamente (suporta ClearKey em MPDs CENC da Amazon/Prime
-          // mesmo quando o manifesto só declara Widevine/PlayReady sem urn:uuid:e2719d58)
-          if (!(window as any).shaka) {
-            await new Promise<void>((resolve, reject) => {
-              const script = document.createElement('script');
-              script.src = 'https://cdn.jsdelivr.net/npm/shaka-player@4.11.2/dist/shaka-player.compiled.js';
-              script.onload = () => resolve();
-              script.onerror = () => reject(new Error('Falha ao carregar Shaka Player'));
-              document.head.appendChild(script);
-            });
-          }
-          if (!isMounted) return;
-
-          // 3. Cria player Shaka com ClearKey DRM nativo (aceita KID e KEY em hexadecimal direto)
-          const shaka = (window as any).shaka;
-          if (shaka.polyfill && typeof shaka.polyfill.installAll === 'function') {
-            shaka.polyfill.installAll();
-          }
-          if (!shaka.Player || !shaka.Player.isBrowserSupported()) {
-            throw new Error('Navegador sem suporte a Shaka Player / MPEG-DASH');
-          }
-          const player = new shaka.Player();
-          (video as any)._dashPlayer = player;
-          await player.attach(video);
-          if (!isMounted) return;
-
-          player.addEventListener('error', (e: any) => {
-            if (!isMounted) return;
-            const cls = classifyDashError(e?.detail);
-            console.warn('[LivePlayer] DASH error:', e?.detail || e);
-            if (!cls.critical) return; // recuperável: Shaka se recupera sozinho
-            if (cls.manifestOrToken && attempt === 0) {
-              // Token/manifesto expirado: refetch uma vez antes de trocar.
-              try { void player.destroy(); } catch {}
-              void startDash(1);
-              return;
-            }
-            triggerDashError('erro dash stream', 'Não foi possível reproduzir o stream DASH.');
-          });
-
-          const shakaConfig: any = {
-            streaming: {
-              bufferingGoal: 15,
-              rebufferingGoal: 2,
-              retryParameters: { maxAttempts: 2, baseDelay: 500, backoffFactor: 2 },
-            },
-          };
-          if (data.ck_id && data.ck_key) {
-            const cleanKid = String(data.ck_id).replace(/[^0-9a-f]/gi, '').toLowerCase();
-            const cleanKey = String(data.ck_key).replace(/[^0-9a-f]/gi, '').toLowerCase();
-            if (cleanKid && cleanKey) {
-              shakaConfig.drm = {
-                clearKeys: { [cleanKid]: cleanKey },
-              };
-            }
-          }
-          player.configure(shakaConfig);
-
-          video.addEventListener('waiting', handleDashWaiting);
-          video.addEventListener('playing', handleDashPlaying);
-          video.addEventListener('timeupdate', handleDashTimeUpdate);
-          video.addEventListener('canplay', handleDashCanPlay);
-
-          await player.load(data.mpd_url);
-          if (!isMounted) return;
-          console.log(`[LivePlayer] DASH (Shaka) inicializado: ${data.mpd_url.substring(0, 80)}...`);
-          setStreamHealth('online');
-          setIsLoading(false);
-          setIsBuffering(false);
-          applyUserVolume(video);
-          video.play().catch(() => {
-            video.muted = true;
-            setIsMuted(true);
-            video.play().catch(() => {});
-          });
-        } catch (err: any) {
-          if (!isMounted) return;
-          console.error('[LivePlayer] DASH init error:', err);
-          const msg = String(err?.message || err || '');
-          const unsupported = /Shaka Player|MPEG-DASH|suporte/i.test(msg);
-          const cls = classifyDashError(err);
-          if (!unsupported && attempt === 0 && (cls.manifestOrToken || /Backend retornou|MPD URL/i.test(msg))) {
-            if ((video as any)._dashPlayer) {
-              try { void (video as any)._dashPlayer.destroy(); } catch {}
-              delete (video as any)._dashPlayer;
-            }
-            return startDash(1);
-          }
-          triggerDashError('erro init dash', 'Não foi possível carregar o stream DASH.');
-        }
-      };
-      startDash();
-      // Watchdog DASH: sem frame inicial ou freeze segue a mesma política
-      // do HLS (1 reload, depois troca com backoff/teto).
-      const dashStartedAt = Date.now();
-      let dashLastTime = -1;
-      let dashFrozenTicks = 0;
-      let dashInitialActed = false;
-      const dashWatchdog = setInterval(() => {
-        if (!isMounted) return;
-        const v = videoRef.current;
-        if (!v || v.paused) return;
-        if (!dashInitialActed && Date.now() - dashStartedAt > 18000 && v.currentTime === 0 && v.readyState < 2) {
-          dashInitialActed = true;
-          if (servers.length > 1) switchToNextServer('timeout de sintonia dash');
-          else handleFreezeRecovery('timeout de sintonia dash');
-          return;
-        }
-        if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
-          dashFrozenTicks += 1;
-          if (dashFrozenTicks >= 5) { dashFrozenTicks = 0; handleFreezeRecovery('freeze dash'); }
-        } else {
-          dashFrozenTicks = 0;
-          dashLastTime = v.currentTime;
-          if (v.currentTime > 0) freezeReloadsRef.current = 0;
-        }
-      }, 3000);
+      const disposeDash = startLiveDashEngine({
+        video,
+        videoRef,
+        streamUrl,
+        proxyBase,
+        reloadNonce,
+        hasAlternative: servers.length > 1,
+        freezeReloadsRef,
+        switchToNextServer,
+        handleFreezeRecovery,
+        noteStableLivePlayback,
+        applyUserVolume,
+        setIsBuffering,
+        setIsLoading,
+        setStreamHealth,
+        setHasError,
+        setErrorMessage,
+        setIsMuted,
+      });
       return () => {
         isMounted = false;
-        clearInterval(dashWatchdog);
-        video.removeEventListener('waiting', handleDashWaiting);
-        video.removeEventListener('playing', handleDashPlaying);
-        video.removeEventListener('timeupdate', handleDashTimeUpdate);
-        video.removeEventListener('canplay', handleDashCanPlay);
-        if ((video as any)._dashPlayer) {
-          const dp = (video as any)._dashPlayer;
-          delete (video as any)._dashPlayer;
-          try {
-            if (typeof dp.destroy === 'function') void dp.destroy();
-            else if (typeof dp.reset === 'function') dp.reset();
-          } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
-        }
+        disposeDash();
       };
     }
 
@@ -1449,229 +1013,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
   };
 
-  const lastVolumeRef = useRef<number>(1);
-
-  const toggleMute = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (isMuted || volume === 0) {
-      const restored = lastVolumeRef.current > 0 ? lastVolumeRef.current : 1.0;
-      video.muted = false;
-      video.volume = restored;
-      setVolume(restored);
-      setIsMuted(false);
-      lastVolumeRef.current = restored;
-    } else {
-      lastVolumeRef.current = volume > 0 ? volume : 1.0;
-      video.muted = true;
-      setIsMuted(true);
-    }
-  };
-
-  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Math.max(0, Math.min(1, parseFloat(e.target.value)));
-    setVolume(val);
-    const video = videoRef.current;
-    if (video) {
-      video.volume = val;
-      if (val > 0) {
-        video.muted = false;
-        setIsMuted(false);
-        lastVolumeRef.current = val;
-      } else {
-        video.muted = true;
-        setIsMuted(true);
-      }
-    }
-  };
-
-  const adjustVolume = (delta: number) => {
-    const base = isMuted ? 0 : volume;
-    const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
-    setVolume(next);
-    const video = videoRef.current;
-    if (video) {
-      video.volume = next;
-      if (next > 0) {
-        video.muted = false;
-        setIsMuted(false);
-        lastVolumeRef.current = next;
-      } else {
-        video.muted = true;
-        setIsMuted(true);
-      }
-    }
-  };
-
-  // Sincroniza estado de tela cheia do navegador
-  useEffect(() => {
-    const handleFullscreenStateChange = () => {
-      const isCurrentlyFullscreen = !!(
-        document.fullscreenElement ||
-        (document as any).webkitFullscreenElement ||
-        (document as any).webkitCurrentFullScreenElement ||
-        (document as any).mozFullScreenElement ||
-        (document as any).msFullscreenElement
-      );
-      setIsFullscreen(isCurrentlyFullscreen);
-      if (!isCurrentlyFullscreen && screen.orientation && typeof (screen.orientation as any).unlock === "function") {
-        try {
-          (screen.orientation as any).unlock();
-        } catch(_){console.warn("Silenced error:", _);}
-      }
-    };
-
-    document.addEventListener("fullscreenchange", handleFullscreenStateChange);
-    document.addEventListener("webkitfullscreenchange", handleFullscreenStateChange);
-    document.addEventListener("mozfullscreenchange", handleFullscreenStateChange);
-    document.addEventListener("MSFullscreenChange", handleFullscreenStateChange);
-
-    return () => {
-      document.removeEventListener("fullscreenchange", handleFullscreenStateChange);
-      document.removeEventListener("webkitfullscreenchange", handleFullscreenStateChange);
-      document.removeEventListener("mozfullscreenchange", handleFullscreenStateChange);
-      document.removeEventListener("MSFullscreenChange", handleFullscreenStateChange);
-    };
-  }, []);
-
-  // Ao abrir a TV ao vivo, entra automaticamente em tela cheia e já força a exibição
-  // deitada (paisagem) no celular -- sem depender de nenhuma detecção pontual/condicional
-  // que possa falhar por timing com a troca para tela cheia. Fica escutando a orientação
-  // real do aparelho o tempo todo enquanto o player estiver aberto, então sempre que o
-  // celular estiver na vertical a imagem já aparece girada, e volta ao normal sozinha se
-  // o usuário girar o aparelho de verdade para paisagem.
-  useEffect(() => {
-    const elem = document.documentElement;
-    const requestFS =
-      elem.requestFullscreen ||
-      (elem as any).webkitRequestFullscreen ||
-      (elem as any).mozRequestFullScreen ||
-      (elem as any).msRequestFullscreen;
-
-    if (requestFS && !document.fullscreenElement) {
-      try {
-        const fsPromise = requestFS.call(elem, { navigationUI: "hide" });
-        if (fsPromise && typeof fsPromise.catch === "function") {
-          fsPromise.catch(() => {
-            try {
-              const fallbackPromise = requestFS.call(elem);
-              if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-                fallbackPromise.catch(() => {});
-              }
-            } catch(_){console.warn("Silenced error:", _);}
-          });
-        }
-      } catch (_) {
-        try {
-          const fallbackPromise = requestFS.call(elem);
-          if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-            fallbackPromise.catch(() => {});
-          }
-        } catch(_){console.warn("Silenced error:", _);}
-      }
-    }
-
-    // Trava fisicamente a orientação em paisagem (landscape) no app Android Capacitor
-    if (Capacitor.isNativePlatform()) {
-      ScreenOrientation.lock({ orientation: "landscape" })
-        .then(() => setIsRotated(false))
-        .catch(() => {});
-    } else if (typeof screen !== "undefined" && screen.orientation && typeof (screen.orientation as any).lock === "function") {
-      try {
-        const lockPromise = (screen.orientation as any).lock("landscape");
-        if (lockPromise && typeof lockPromise.catch === "function") {
-          lockPromise.catch(() => {});
-        }
-      } catch (_) {
-        console.warn("Silenced error:", _);
-      }
-    }
-
-    const handleOrientationOrResize = () => {
-      if (typeof window !== "undefined" && window.innerWidth > window.innerHeight) {
-        setIsRotated(false);
-      }
-    };
-    window.addEventListener("resize", handleOrientationOrResize);
-    window.addEventListener("orientationchange", handleOrientationOrResize);
-
-    return () => {
-      window.removeEventListener("resize", handleOrientationOrResize);
-      window.removeEventListener("orientationchange", handleOrientationOrResize);
-      if (Capacitor.isNativePlatform()) {
-        ScreenOrientation.unlock().catch(() => {});
-      } else if (typeof screen !== "undefined" && screen.orientation && typeof (screen.orientation as any).unlock === "function") {
-        try {
-          (screen.orientation as any).unlock();
-        } catch (_) {}
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const toggleFullscreen = async () => {
-    const isCurrentlyFullscreen = !!(
-      document.fullscreenElement ||
-      (document as any).webkitFullscreenElement ||
-      (document as any).mozFullScreenElement ||
-      (document as any).msFullscreenElement
-    );
-
-    if (!isCurrentlyFullscreen) {
-      const elem = containerRef.current || document.documentElement;
-      const requestFS =
-        elem.requestFullscreen ||
-        (elem as any).webkitRequestFullscreen ||
-        (elem as any).mozRequestFullScreen ||
-        (elem as any).msRequestFullscreen;
-
-      if (requestFS) {
-        try {
-          await requestFS.call(elem, { navigationUI: "hide" });
-        } catch {
-          try {
-            await requestFS.call(elem);
-          } catch (_) {
-            console.warn("Silenced error:", _);
-          }
-        }
-      }
-      setIsFullscreen(true);
-      if (Capacitor.isNativePlatform()) {
-        ScreenOrientation.lock({ orientation: "landscape" }).catch(() => {});
-      } else if (screen.orientation && typeof (screen.orientation as any).lock === "function") {
-        try {
-          (screen.orientation as any).lock("landscape").catch(() => {});
-        } catch (_) {
-          console.warn("Silenced error:", _);
-        }
-      }
-    } else {
-      if (Capacitor.isNativePlatform()) {
-        ScreenOrientation.unlock().catch(() => {});
-      } else if (screen.orientation && typeof (screen.orientation as any).unlock === "function") {
-        try {
-          (screen.orientation as any).unlock();
-        } catch (_) {
-          console.warn("Silenced error:", _);
-        }
-      }
-      try {
-        if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if ((document as any).webkitExitFullscreen) {
-          await (document as any).webkitExitFullscreen();
-        } else if ((document as any).mozCancelFullScreen) {
-          await (document as any).mozCancelFullScreen();
-        } else if ((document as any).msExitFullscreen) {
-          await (document as any).msExitFullscreen();
-        }
-      } catch (_) {
-        console.warn("Silenced error:", _);
-      }
-      setIsFullscreen(false);
-    }
-  };
+  const { toggleFullscreen } = useLiveFullscreen({ containerRef, setIsFullscreen });
 
   const reloadStream = () => {
     failedServersRef.current.clear();
@@ -1984,327 +1326,61 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         </div>
       )}
 
-      {/* CONTROLES SUPERIORES (TOP BAR) */}
       {!isMiniPlayer && !isNativePiP && (
-      <div 
-        className={`absolute top-0 left-0 w-full p-3 sm:p-4 md:p-6 flex justify-between items-center bg-gradient-to-b from-black/90 via-black/40 to-transparent transition-opacity duration-300 z-30 pointer-events-auto ${
-          showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
+      <LivePlayerControls
+        channel={channel}
+        showControls={showControls}
+        hasError={hasError}
+        streamHealth={streamHealth}
+        isLoading={isLoading}
+        isPlaying={isPlaying}
+        isBuffering={isBuffering}
+        showChannelList={showChannelList}
+        isMuted={isMuted}
+        volume={volume}
+        isFullscreen={isFullscreen}
+        showCastButton={!isEmbedStream && !isDashStream && Boolean(streamUrl)}
+        serverMenuProps={{
+          servers,
+          currentServer,
+          selectedServerIndex,
+          embedStatus,
+          showServerMenu,
+          onToggleMenu: () => setShowServerMenu(prev => !prev),
+          onSelectServer: (idx, isDead) => {
+            freezeReloadsRef.current = 0;
+            setSelectedServerIndex(idx);
+            setShowServerMenu(false);
+            if (isDead) {
+              showServerNotice(`Servidor ${idx + 1} sem sinal — tentando mesmo assim...`, 6000);
+            }
+          },
+        }}
+        onClose={handleClose}
+        onToggleChannelList={() => setShowChannelList(!showChannelList)}
+        onPrevChannel={handlePrevChannel}
+        onTogglePlay={togglePlay}
+        onNextChannel={handleNextChannel}
+        onToggleMute={toggleMute}
+        onVolumeChange={handleVolumeChange}
+        onReloadStream={reloadStream}
+        onOpenCast={() => setShowCastModal(true)}
+        onToggleMiniPlayer={handleToggleMiniPlayer}
+        onToggleFullscreen={toggleFullscreen}
       >
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-          <button
-            onClick={handleClose}
-            className="p-2 sm:p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white transition-all backdrop-blur-md cursor-pointer border border-white/10 shrink-0"
-            title="Voltar aos canais"
-          >
-            <ChevronLeft className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
-
-          <ChannelLogo
+        {showChannelList && (
+          <LiveChannelDrawer
             channel={channel}
-            size="sm"
-            className="h-7 sm:h-8 min-w-[40px] max-w-[70px] sm:max-w-[90px] bg-black/40 px-1.5 py-1 rounded border border-white/10 shrink-0"
+            allChannels={allChannels}
+            onClose={() => setShowChannelList(false)}
+            onSelectChannel={(c) => {
+              setSelectedServerIndex(0);
+              onSelectChannel(c);
+              setShowChannelList(false);
+            }}
           />
-
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-white font-bold text-sm sm:text-base md:text-lg drop-shadow truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs md:max-w-md">{channel.name}</h2>
-            </div>
-            {(channel.description || channel.currentProgram) && (
-              <p className="text-[11px] sm:text-xs text-neutral-300 truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs md:max-w-md drop-shadow">
-                Descrição do canal: {channel.description || channel.currentProgram}
-              </p>
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {/* Status do stream (Flutuante Centralizado em telas médias+) */}
-          <div className="hidden sm:flex absolute top-16 md:top-6 left-1/2 -translate-x-1/2 items-center gap-1.5 px-3 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/10 text-xs text-neutral-300 pointer-events-none">
-            <span className={`w-2 h-2 rounded-full ${
-              hasError || streamHealth === 'error' ? 'bg-red-500' :
-              (isLoading && !isPlaying) ? 'bg-yellow-500 animate-pulse' :
-              isBuffering ? 'bg-yellow-500 animate-pulse' :
-              'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.8)]'
-            }`}></span>
-            <span>
-              {hasError || streamHealth === 'error' ? 'Sem Sinal' :
-               (isLoading && !isPlaying) ? 'Sintonizando...' :
-               isBuffering ? 'Ajustando Buffer...' :
-               'Sinal Estável'}
-            </span>
-          </div>
-
-          {/* Botão Guia de Canais Rápido */}
-          <button
-            onClick={() => setShowChannelList(!showChannelList)}
-            className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold backdrop-blur-md border transition-all cursor-pointer shrink-0 ${
-              showChannelList ? 'bg-orange-600 text-white border-orange-500' : 'bg-black/60 hover:bg-black/80 text-neutral-200 border-white/10'
-            }`}
-          >
-            <ListFilter className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden md:inline">Guia de Canais</span>
-          </button>
-
-          {/* Botão Fechar */}
-          <button
-            onClick={handleClose}
-            className="p-2 sm:p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white transition-all backdrop-blur-md cursor-pointer border border-white/10 shrink-0"
-            title="Fechar"
-          >
-            <X className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
-        </div>
-      </div>
-      )}
-
-      {/* GAVETA LATERAL DE CANAIS RÁPIDA (QUICK CHANNEL SWITCHER) */}
-      {!isMiniPlayer && !isNativePiP && showChannelList && (
-        <div className="absolute top-16 right-4 md:right-6 bottom-20 w-80 max-w-[85vw] bg-black/90 backdrop-blur-xl border border-white/10 rounded-2xl p-3 z-40 flex flex-col shadow-2xl overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200">
-          <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/10">
-            <h4 className="text-white font-bold text-xs uppercase tracking-wider flex items-center gap-1.5">
-              <Tv className="w-3.5 h-3.5 text-orange-500" /> Trocar de Canal
-            </h4>
-            <button 
-              onClick={() => setShowChannelList(false)}
-              className="text-neutral-400 hover:text-white p-1"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 custom-scrollbar">
-            {allChannels.map((c) => {
-              const isCurrent = c.id === channel.id;
-              return (
-                <button
-                  key={c.id}
-                  onClick={() => {
-                    setSelectedServerIndex(0);
-                    onSelectChannel(c);
-                    setShowChannelList(false);
-                  }}
-                  className={`w-full flex items-center gap-3 p-2 rounded-xl text-left transition-all cursor-pointer ${
-                    isCurrent 
-                      ? 'bg-orange-600/20 border border-orange-500/50 text-orange-400' 
-                      : 'hover:bg-white/5 text-neutral-300 hover:text-white border border-transparent'
-                  }`}
-                >
-                  <div className="w-8 h-8 rounded-lg bg-neutral-900 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden">
-                    {c.logo ? (
-                      <img src={c.logo} alt={c.name} className="w-6 h-6 object-contain" onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }} />
-                    ) : (
-                      <Tv className="w-4 h-4 text-orange-500" />
-                    )}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-xs font-semibold truncate leading-tight">{c.name}</p>
-                    <p className="text-[10px] text-neutral-500 truncate">{c.category}</p>
-                  </div>
-                  {isCurrent && (
-                    <span className="w-2 h-2 rounded-full bg-orange-500 animate-pulse shrink-0"></span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* CONTROLES INFERIORES (BOTTOM BAR) */}
-      {!isMiniPlayer && !isNativePiP && (
-      <div 
-        className={`absolute bottom-0 left-0 w-full px-4 pt-4 md:px-6 md:pt-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-300 z-30 pointer-events-auto ${
-          showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-        style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
-      >
-        <div className="flex items-center justify-between gap-1 sm:gap-4 max-w-5xl mx-auto w-full">
-          {/* Lado Esquerdo: Play, Vol, Próximo/Anterior */}
-          <div className="flex items-center gap-1 sm:gap-2 md:gap-3 shrink min-w-0">
-            <button
-              onClick={handlePrevChannel}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-              title="Canal Anterior (Seta Esquerda)"
-            >
-              <ChevronLeft className="w-4 h-4 sm:w-5 sm:h-5" />
-            </button>
-
-            <button
-              onClick={togglePlay}
-              className="p-2 sm:p-3 rounded-full bg-orange-600 hover:bg-orange-500 text-white transition-all shadow-lg shadow-orange-600/40 hover:scale-105 cursor-pointer shrink-0"
-              title={isPlaying ? 'Pausar' : 'Reproduzir'}
-            >
-              {isPlaying ? <Pause className="w-4 h-4 sm:w-5 sm:h-5 fill-white" /> : <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-white ml-0.5" />}
-            </button>
-
-            <button
-              onClick={handleNextChannel}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-              title="Próximo Canal (Seta Direita)"
-            >
-              <ChevronRight className="w-4 h-4 sm:w-5 sm:h-5" />
-            </button>
-
-            {/* Controle de Volume Aprimorado */}
-            <div className="flex items-center gap-1 sm:gap-2 ml-0.5 sm:ml-2 bg-white/5 hover:bg-white/10 px-1.5 sm:px-2.5 py-1.5 rounded-xl border border-white/5 transition-all shrink-0">
-              <button
-                onClick={toggleMute}
-                className="p-1 rounded-lg hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-                title={isMuted || volume === 0 ? 'Desmutar (M)' : 'Mutar (M)'}
-              >
-                {isMuted || volume === 0 ? (
-                  <VolumeX className="w-4 h-4 sm:w-5 sm:h-5 text-red-400" />
-                ) : volume < 0.5 ? (
-                  <Volume1 className="w-4 h-4 sm:w-5 sm:h-5 text-neutral-200" />
-                ) : (
-                  <Volume2 className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
-                )}
-              </button>
-
-              <div className="hidden sm:flex items-center gap-2">
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={isMuted ? 0 : volume}
-                  onChange={handleVolumeChange}
-                  style={{
-                    background: `linear-gradient(to right, #ea580c ${isMuted ? 0 : Math.round(volume * 100)}%, #404040 ${isMuted ? 0 : Math.round(volume * 100)}%)`
-                  }}
-                  className="w-16 sm:w-20 md:w-32 accent-orange-500 cursor-pointer h-2 rounded-lg appearance-none transition-all"
-                  title={`Volume: ${isMuted ? 0 : Math.round(volume * 100)}% (Use ↑ e ↓ para ajustar)`}
-                />
-
-                <span className="text-xs font-bold text-neutral-300 min-w-[34px] text-right tabular-nums select-none">
-                  {isMuted ? '0%' : `${Math.round(volume * 100)}%`}
-                </span>
-              </div>
-            </div>
-
-            {/* Recarregar Stream */}
-            <button
-              onClick={reloadStream}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-              title="Sincronizar / Recarregar Transmissão Ao Vivo"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-
-            {/* Seletor Manual de Servidores */}
-            {servers && servers.length > 1 && (
-              <div className="relative shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setShowServerMenu(prev => !prev)}
-                  className={`flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border shrink-0 ${
-                    showServerMenu ? 'bg-orange-600 text-white border-orange-500' : 'bg-white/5 hover:bg-white/10 text-neutral-300 border-white/5'
-                  }`}
-                  title="Escolher Servidor de Transmissão"
-                >
-                  <Radio className="w-3.5 h-3.5 text-orange-400 shrink-0" />
-                  <span className="hidden md:inline">Servidor: </span>
-                  <span className="text-orange-400 max-w-[70px] sm:max-w-[110px] truncate">{currentServer?.name || `S${selectedServerIndex + 1}`}</span>
-                </button>
-                {showServerMenu && (
-                  <div className="absolute bottom-11 left-0 z-50 w-56 bg-black/95 backdrop-blur-xl border border-white/10 rounded-2xl p-1.5 shadow-2xl flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2 duration-150">
-                    <div className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider px-2 py-1 border-b border-white/10 flex items-center justify-between">
-                      <span>Opções de Servidor</span>
-                      <span className="text-[9px] text-neutral-500 normal-case tracking-normal font-medium">verde = online</span>
-                    </div>
-                    {servers
-                      .map((s, idx) => ({ s, idx }))
-                      .map(({ s, idx }) => {
-                        const status = embedStatus[idx];
-                        const isDead = status === 'dead';
-                        const isAlive = status === 'alive';
-                        const isProbing = status === 'probing';
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => {
-                              freezeReloadsRef.current = 0;
-                              setSelectedServerIndex(idx);
-                              setShowServerMenu(false);
-                              if (isDead) {
-                                showServerNotice(`Servidor ${idx + 1} sem sinal — tentando mesmo assim...`, 6000);
-                              }
-                            }}
-                            className={`flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-semibold text-left transition-all cursor-pointer ${
-                              selectedServerIndex === idx
-                                ? 'bg-orange-600 text-white'
-                                : isDead
-                                  ? 'hover:bg-white/5 text-neutral-500 hover:text-neutral-400'
-                                  : 'hover:bg-white/10 text-neutral-300 hover:text-white'
-                            }`}
-                            title={isDead ? 'Sem sinal no momento' : isAlive ? 'Online' : isProbing ? 'Verificando...' : ''}
-                          >
-                          <span className={`truncate ${isDead && selectedServerIndex !== idx ? 'line-through opacity-60' : ''}`}>
-                            {s.name || `Servidor ${idx + 1}`}
-                          </span>
-                          <span className="flex items-center gap-1 ml-1.5 shrink-0">
-                            {isAlive && (
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${selectedServerIndex === idx ? 'bg-white' : 'bg-emerald-500'}`}
-                                title="Online"
-                              />
-                            )}
-                            {isProbing && (
-                              <span
-                                className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"
-                                title="Verificando sinal..."
-                              />
-                            )}
-                            {isDead && (
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${selectedServerIndex === idx ? 'bg-white/60' : 'bg-red-500'}`}
-                                title="Sem sinal"
-                              />
-                            )}
-                            {selectedServerIndex === idx && !status && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                            )}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Lado Direito: PiP, Fullscreen */}
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            {!isEmbedStream && !isDashStream && streamUrl && (
-              <button type="button" onClick={() => setShowCastModal(true)}
-                aria-label="Transmitir canal para TV" title="Transmitir canal para TV"
-                className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0">
-                <Cast className="w-4 h-4 sm:w-5 sm:h-5" />
-              </button>
-            )}
-            {/* Mini Player Flutuante (arrastável, continua tocando em qualquer página do app) */}
-            <button
-              onClick={handleToggleMiniPlayer}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-              title="Mini Player Flutuante"
-            >
-              <PictureInPicture2 className="w-4 h-4" />
-            </button>
-
-            {/* Tela Cheia */}
-            <button
-              onClick={toggleFullscreen}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-              title={isFullscreen ? 'Sair da Tela Cheia' : 'Tela Cheia (F)'}
-            >
-              {isFullscreen ? <Minimize className="w-4 h-4 sm:w-5 sm:h-5" /> : <Maximize className="w-4 h-4 sm:w-5 sm:h-5" />}
-            </button>
-          </div>
-        </div>
-      </div>
+        )}
+      </LivePlayerControls>
       )}
       {showCastModal && !isEmbedStream && !isDashStream && (
         <CastModal onClose={() => setShowCastModal(false)} title={channel.name}

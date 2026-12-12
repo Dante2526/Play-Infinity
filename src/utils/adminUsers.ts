@@ -1,0 +1,186 @@
+import type { ClientUser } from "../types/admin";
+
+export type ExpirationFilterType = "all" | "active" | "expiring_soon" | "expired";
+
+export type ClientExpirationStatus = "vitalicio" | "expired" | "expiring_soon" | "active";
+
+// Classifica o estado de vencimento de um cliente
+export function getClientExpirationStatus(client: ClientUser, now: number = Date.now()): ClientExpirationStatus {
+  if (client.accessType === "vitalicio") return "vitalicio";
+
+  if (client.expirationDate) {
+    const d = new Date(client.expirationDate);
+    if (!isNaN(d.getTime())) {
+      if (d.getFullYear() >= 2099) return "vitalicio";
+
+      const diff = d.getTime() - now;
+      if (diff <= 0) {
+        return "expired";
+      }
+      // Vencendo em até 2 dias (48 horas)
+      if (diff <= 2 * 24 * 60 * 60 * 1000) {
+        return "expiring_soon";
+      }
+      return "active";
+    }
+  }
+
+  if (client.subscription !== "ACTIVE") {
+    return "expired";
+  }
+
+  return "active";
+}
+
+// Contadores para os filtros de vencimento
+export function countExpirationFilters(usersList: ClientUser[], now: number = Date.now()) {
+  let active = 0;
+  let expiringSoon = 0;
+  let expired = 0;
+
+  usersList.forEach(u => {
+    const status = getClientExpirationStatus(u, now);
+    if (status === "expired") {
+      expired++;
+    } else if (status === "expiring_soon") {
+      expiringSoon++;
+    } else {
+      active++;
+    }
+  });
+
+  return {
+    all: usersList.length,
+    active,
+    expiringSoon,
+    expired
+  };
+}
+
+// Lista de clientes filtrada (busca, rede de indicação e vencimento)
+export function filterAdminUsers(
+  usersList: ClientUser[],
+  searchTerm: string,
+  selectedNetworkRoot: string,
+  expirationFilter: ExpirationFilterType,
+  now: number = Date.now(),
+): ClientUser[] {
+  const q = searchTerm.toLowerCase();
+
+  return usersList.filter(u => {
+    const matchesSearch = (
+      !q ||
+      (u.name && u.name.toLowerCase().includes(q)) ||
+      (u.email && u.email.toLowerCase().includes(q)) ||
+      (u.accessType && u.accessType.toLowerCase().includes(q)) ||
+      (u.referredByName && u.referredByName.toLowerCase().includes(q)) ||
+      (u.rootReferrerName && u.rootReferrerName.toLowerCase().includes(q)) ||
+      (u.referralCode && u.referralCode.toLowerCase().includes(q)) ||
+      (u.historySummary?.joinedMonthLabel && u.historySummary.joinedMonthLabel.toLowerCase().includes(q)) ||
+      (u.historySummary?.lastPaymentOriginLabel && u.historySummary.lastPaymentOriginLabel.toLowerCase().includes(q)) ||
+      (u.historySummary?.monthsWithoutRenewal?.some(m => m.toLowerCase().includes(q)))
+    );
+    if (!matchesSearch) return false;
+
+    if (selectedNetworkRoot !== "all") {
+      const matchesNetwork = u.rootReferrer === selectedNetworkRoot || u.id === selectedNetworkRoot;
+      if (!matchesNetwork) return false;
+    }
+
+    if (expirationFilter !== "all") {
+      const status = getClientExpirationStatus(u, now);
+      if (expirationFilter === "expired") {
+        return status === "expired";
+      }
+      if (expirationFilter === "expiring_soon") {
+        return status === "expiring_soon";
+      }
+      if (expirationFilter === "active") {
+        return status === "active" || status === "vitalicio";
+      }
+    }
+
+    return true;
+  });
+}
+
+// Mapeia o tamanho das redes de amigos e ancestrais
+export function buildReferralCounts(usersList: ClientUser[]) {
+  const counts = new Map<string, { direct: number; network: number; active: number; trial: number }>();
+  usersList.forEach(u => {
+    if (u.referredBy) {
+      const c = counts.get(u.referredBy) || { direct: 0, network: 0, active: 0, trial: 0 };
+      c.direct += 1;
+      counts.set(u.referredBy, c);
+    }
+    if (Array.isArray(u.referralChain)) {
+      u.referralChain.forEach(ancestorId => {
+        const c = counts.get(ancestorId) || { direct: 0, network: 0, active: 0, trial: 0 };
+        c.network += 1;
+        if (u.subscription === "ACTIVE") c.active += 1;
+        if (u.referralStatus === "trial" || u.accessType === "30min") c.trial += 1;
+        counts.set(ancestorId, c);
+      });
+    }
+  });
+  return counts;
+}
+
+// Lista agregada das redes com amigos originais (raízes)
+export function buildReferralNetworks(usersList: ClientUser[]) {
+  const map = new Map<string, { rootId: string; rootName: string; total: number; active: number; trial: number }>();
+  usersList.forEach(u => {
+    if (u.rootReferrer) {
+      const rootId = u.rootReferrer;
+      const rootName = u.rootReferrerName || "Amigo";
+      const current = map.get(rootId) || { rootId, rootName, total: 0, active: 0, trial: 0 };
+      current.total += 1;
+      if (u.subscription === "ACTIVE") current.active += 1;
+      if (u.referralStatus === "trial" || u.accessType === "30min") current.trial += 1;
+      map.set(rootId, current);
+    }
+  });
+  return Array.from(map.values()).sort((a, b) => b.total - a.total);
+}
+
+export function buildCredentialWhatsAppMessage(user: {name?: string, email: string, password?: string, expirationDate: string, monthlyFee?: string}) {
+  const greeting = user.name ? `Olá, ${user.name}! 👋` : "Olá! 👋";
+  return `${greeting}\n\n` +
+    `Seu acesso ao *Play Infinity* foi liberado com sucesso! 🎉\n\n` +
+    `🌐 *Acesso:* https://play-infinity.stream\n` +
+    `📧 *E-mail:* ${user.email}\n` +
+    `🔑 *Senha:* ${user.password || ""}\n` +
+    (user.monthlyFee ? `💰 *Mensalidade:* ${user.monthlyFee}\n` : "") +
+    `⏰ *Vencimento:* ${user.expirationDate}\n\n` +
+    `Para assistir, basta acessar o link acima e fazer login com seu e-mail e senha. Bom proveito! 🍿✨`;
+}
+
+// Helper para parsing flexivel de moeda (aceita 20, 20,5, 20.5, 100, etc)
+export function parseCurrencyInput(val: string): number {
+  if (!val) return 0;
+  const clean = val.replace(/[^\d.,]/g, '').trim();
+  if (!clean) return 0;
+  if (clean.includes(',')) {
+    const normalized = clean.replace(/\./g, '').replace(',', '.');
+    const n = parseFloat(normalized);
+    return isNaN(n) || n < 0 ? 0 : n;
+  }
+  const n = parseFloat(clean);
+  return isNaN(n) || n < 0 ? 0 : n;
+}
+
+export function formatCurrencyDisplay(num: number): string {
+  return num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+export function formatIsoToLocalInput(isoStr?: string) {
+  if (!isoStr) return "";
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return "";
+  }
+}

@@ -1,0 +1,622 @@
+// Resolver live do Vizer extraído de encontreiLookup.ts (refatoração Fase 4,
+// sem mudança de comportamento). Estado de fresh/known-sets/caches é
+// singleton de módulo deste arquivo; índices de catálogo vêm do
+// catalogueStore (dono único). encontreiLookup re-exporta as funções
+// públicas para preservar imports existentes.
+import fs from "fs";
+import path from "path";
+import { getVizerDomainOrder, rememberVizerDomain } from "./vizerDomains";
+import {
+  loadCatalogs,
+  getEncontreiMovieIndex,
+  getVizerMovieIndex,
+  getVizerEpisodeIndex,
+  getVizerSeriesSeasonsIndex,
+  getVizerCatalog,
+  tmdbToSerieIdMap as _tmdbToSerieIdMap,
+} from "./catalogueStore";
+import { parseEpisodesListSeason, parseVideoboxSearchLinks, pickMixdrop, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
+
+// Mesmo TTL do negative cache do encontrei (ENC_NEG_TTL_MS): o fresh do
+// Vizer reutilizava essa constante para o negative cache de títulos.
+const ENC_NEG_TTL_MS = 3 * 60 * 1000;
+
+// Mapeamento global de TMDB ID -> Movie Video ID do Vizer (pra resolveVizerMovie)
+// Carregado de public/data/vizer-movie-ids.json
+export const _tmdbToVizerMovieIdMap = new Map<number, number>();
+let _vizerMovieIdsLoaded = false;
+let _vizerMovieIdsMtime = 0;
+
+/** Carrega o arquivo de mapeamento TMDB → vizer_movie_id (uma vez, em memória) */
+export function loadVizerMovieIds() {
+  const possiblePaths = [
+    path.join(process.cwd(), "public", "data", "vizer-movie-ids.json"),
+    path.join(process.cwd(), "data", "vizer-movie-ids.json"),
+  ];
+  for (const p of possiblePaths) {
+    if (fs.existsSync(p)) {
+      try {
+        const stat = fs.statSync(p);
+        const mtime = stat.mtimeMs;
+        if (_vizerMovieIdsLoaded && mtime <= _vizerMovieIdsMtime) return;
+        const raw = fs.readFileSync(p, "utf-8");
+        const map: Record<string, number> = JSON.parse(raw);
+        _tmdbToVizerMovieIdMap.clear();
+        for (const [k, v] of Object.entries(map)) {
+          const tmdb = parseInt(k, 10);
+          const vid = parseInt(String(v), 10);
+          if (!isNaN(tmdb) && !isNaN(vid)) {
+            _tmdbToVizerMovieIdMap.set(tmdb, vid);
+          }
+        }
+        _vizerMovieIdsLoaded = true;
+        _vizerMovieIdsMtime = mtime;
+        console.log(`[vizer-movie-ids] ${_tmdbToVizerMovieIdMap.size} mapeamentos TMDB→vizer_movie_id carregados`);
+        return;
+      } catch (err) {
+        console.warn("[vizer-movie-ids] Erro ao carregar:", err);
+        return;
+      }
+    }
+  }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// DOMÍNIOS DO VIZER (histórico de migração: vizer.beauty → vizer.website → vizer.reisen → vizer.host)
+//
+// O vizer.website atualmente responde os endpoints AJAX com HTTP 200 + JSON
+// {"redirect": "https://www.vizer.reisen/..."} (redirect em nível de aplicação)
+// e a homepage com redirect HTTP. O vizerFetchJson persegue esse redirect,
+// memoriza o domínio que funcionou no serviço compartilhado e cai para o próximo
+// domínio da lista em caso de timeout/erro — blindando o resolver contra a
+// migração silenciosa de domínio.
+// ──────────────────────────────────────────────────────────────────────────
+/**
+ * Faz um request AJAX no endpoint videobox do Vizer com fallback duplo de
+ * domínio. Retorna o JSON parseado do primeiro domínio que responder com
+ * dados reais, ou null se todos falharem.
+ * @param doQuery     Querystring após o prefixo (ex: "do=episodesList&id=123&season=1&audio=Dublado")
+ * @param timeoutMs   Timeout por tentativa
+ * @param refererPath Referer opcional (caminho relativo ao domínio base)
+ */
+export async function vizerFetchJson(
+  doQuery: string,
+  timeoutMs: number,
+  refererPath?: string
+): Promise<any | null> {
+  const order = getVizerDomainOrder();
+
+  for (const base of order) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const res = await fetch(`${base}/index.php?app=videobox&module=video&controller=view&${doQuery}`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          "X-Requested-With": "XMLHttpRequest",
+          "Accept": "application/json",
+          ...(refererPath ? { "Referer": `${base}${refererPath}` } : {}),
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => null);
+      if (!data) continue;
+
+      // Domínio velho: HTTP 200 + redirect em nível de aplicação — persegue.
+      if (typeof data.redirect === "string" && data.redirect && !data.episodes && !data.servers_dub) {
+        const redirBase = new URL(data.redirect).origin;
+        try {
+          const r2Controller = new AbortController();
+          const r2Timer = setTimeout(() => r2Controller.abort(), timeoutMs);
+          const r2 = await fetch(data.redirect, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "X-Requested-With": "XMLHttpRequest",
+              "Accept": "application/json",
+            },
+            signal: r2Controller.signal,
+          });
+          clearTimeout(r2Timer);
+          if (r2.ok) {
+            const data2 = await r2.json().catch(() => null);
+            if (data2 && (data2.episodes || data2.servers_dub)) {
+              rememberVizerDomain(redirBase);
+              return data2;
+            }
+          }
+        } catch {}
+        continue; // redirect falhou → tenta o próximo domínio da lista
+      }
+
+      rememberVizerDomain(res.url || base);
+      return data;
+    } catch {
+      continue; // timeout/erro de rede → próximo domínio
+    }
+  }
+  return null;
+}
+
+// Cache de temporadas verificadas no Vizer Live (TTL 30 min)
+const vizerSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
+const VIZER_SEASON_TTL = 30 * 60 * 1000;
+
+export async function checkVizerSeason(
+  tmdb: string | number,
+  season: string | number
+): Promise<boolean> {
+  const numericTmdb = typeof tmdb === "number" ? tmdb : parseInt(String(tmdb), 10);
+  const numericSeason = typeof season === "number" ? season : parseInt(String(season), 10);
+  if (!numericTmdb || isNaN(numericTmdb)) return false;
+
+  loadCatalogs();
+  const serieId = _tmdbToSerieIdMap.get(numericTmdb);
+  if (!serieId) return false;
+
+  const key = `${numericTmdb}:${numericSeason}`;
+  const cached = vizerSeasonCache.get(key);
+  if (cached && Date.now() - cached.timestamp < VIZER_SEASON_TTL) {
+    return cached.ok;
+  }
+
+  const data = await vizerFetchJson(
+    `do=episodesList&id=${serieId}&season=${numericSeason}&audio=Dublado`,
+    3000
+  );
+  // Valida que os episódios retornados pertencem à temporada solicitada (via campo ou padrão NxM na URL).
+  // Se o item não trouxer temporada em nenhum campo nem na URL, confia no filtro ?season= da API.
+  let ok = false;
+  if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+    ok = data.episodes.some((e: any) => {
+      const epSeason = parseEpisodesListSeason(e);
+      return epSeason === null || epSeason === numericSeason;
+    });
+    if (!ok) {
+      console.warn(`[checkVizerSeason] TMDB ${numericTmdb} S${numericSeason}: episódios retornados mas nenhum pertence à temporada ${numericSeason}.`);
+    }
+  }
+  vizerSeasonCache.set(key, { ok, timestamp: Date.now() });
+  return ok;
+}
+
+const _vizerEpisodesListCache = new Map<string, { data: any; expiresAt: number }>();
+const VIZER_EPISODES_LIST_TTL_MS = 5 * 60 * 1000;
+const VIZER_FRESH_MAP_FILE = path.join(process.cwd(), "data", "vizer-fresh-map.json");
+let _vizerFreshMapMtimeMs = 0;
+const _vizerIsTestEnv = process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"));
+
+export function syncSharedVizerFreshMap(): void {
+  if (_vizerIsTestEnv) return;
+  try {
+    if (!fs.existsSync(VIZER_FRESH_MAP_FILE)) return;
+    const stat = fs.statSync(VIZER_FRESH_MAP_FILE);
+    if (stat.mtimeMs <= _vizerFreshMapMtimeMs) return;
+    _vizerFreshMapMtimeMs = stat.mtimeMs;
+    const raw = JSON.parse(fs.readFileSync(VIZER_FRESH_MAP_FILE, "utf8"));
+    if (raw?.series && typeof raw.series === "object") {
+      for (const [k, v] of Object.entries(raw.series)) {
+        const tmdb = Number(k), sid = Number(v);
+        if (tmdb > 0 && sid > 0 && !_tmdbToSerieIdMap.has(tmdb)) _tmdbToSerieIdMap.set(tmdb, sid);
+      }
+    }
+    if (raw?.movies && typeof raw.movies === "object") {
+      for (const [k, v] of Object.entries(raw.movies)) {
+        const tmdb = Number(k), mid = Number(v);
+        if (tmdb > 0 && mid > 0 && !_tmdbToVizerMovieIdMap.has(tmdb)) _tmdbToVizerMovieIdMap.set(tmdb, mid);
+      }
+    }
+  } catch { /* ignora erro transitório */ }
+}
+
+function persistSharedVizerFreshMap(kind: "series" | "movies", tmdb: number, targetId: number): void {
+  if (_vizerIsTestEnv || !(tmdb > 0) || !(targetId > 0)) return;
+  try {
+    let data: { series: Record<string, number>; movies: Record<string, number> } = { series: {}, movies: {} };
+    if (fs.existsSync(VIZER_FRESH_MAP_FILE)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(VIZER_FRESH_MAP_FILE, "utf8"));
+        if (prev?.series && typeof prev.series === "object") data.series = prev.series;
+        if (prev?.movies && typeof prev.movies === "object") data.movies = prev.movies;
+      } catch {}
+    }
+    data[kind][String(tmdb)] = targetId;
+    // Limita tamanho para evitar crescimento infinito
+    for (const bucket of ["series", "movies"] as const) {
+      const keys = Object.keys(data[bucket]);
+      if (keys.length > 2000) {
+        for (const oldKey of keys.slice(0, keys.length - 2000)) delete data[bucket][oldKey];
+      }
+    }
+    fs.mkdirSync(path.dirname(VIZER_FRESH_MAP_FILE), { recursive: true });
+    const tmp = `${VIZER_FRESH_MAP_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, VIZER_FRESH_MAP_FILE);
+    _vizerFreshMapMtimeMs = fs.statSync(VIZER_FRESH_MAP_FILE).mtimeMs;
+  } catch { /* ignora erro de IO */ }
+}
+
+export async function vizerFetchEpisodesList(serieId: number, season: number): Promise<any | null> {
+  const key = `${serieId}:${season}`;
+  const cached = _vizerEpisodesListCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const data = await vizerFetchJson(`do=episodesList&id=${serieId}&season=${season}&audio=Dublado`, 5000);
+  if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+    if (_vizerEpisodesListCache.size >= 200) _vizerEpisodesListCache.delete(_vizerEpisodesListCache.keys().next().value!);
+    _vizerEpisodesListCache.set(key, { data, expiresAt: Date.now() + VIZER_EPISODES_LIST_TTL_MS });
+  }
+  return data;
+}
+
+export async function resolveVizerEpisode(
+  tmdbId: number,
+  season: number,
+  episode: number,
+  name?: string
+) {
+  loadCatalogs();
+  syncSharedVizerFreshMap();
+  let serieId = _tmdbToSerieIdMap.get(tmdbId);
+  if (!serieId) {
+    // Conteúdo NOVO (pós-snapshot): descobre ao vivo nas listagens recentes do
+    // Vizer antes de desistir (mesmo modelo do scan do encontrei.me).
+    await ensureVizerFreshContent("series", name);
+    serieId = _tmdbToSerieIdMap.get(tmdbId);
+  }
+  if (!serieId) return null;
+
+  const data = await vizerFetchEpisodesList(serieId, season);
+  if (!data) return null;
+  const eps = data.episodes || [];
+  if (!eps.length) return null;
+
+  const target = eps.find((e: any) => parseInt(e.number, 10) === episode) || eps[episode - 1];
+  if (!target) return null;
+
+  const vidMatch = String(target.url || "").match(/-(\d+)\/?$/);
+  if (!vidMatch) return null;
+  const vid = vidMatch[1];
+
+  const pData = await vizerFetchJson(`do=playerData&id=${vid}`, 3500);
+  if (!pData) return null;
+  const picked = pickMixdrop(pData);
+  if (!picked) return null;
+  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio } = picked;
+
+  const epObj = {
+    episode_id: parseInt(vid, 10),
+    serie_id: serieId,
+    season,
+    episode,
+    tmdb_id: tmdbId,
+    audio,
+    servers: { mixdrop: mixdrop || "", streamtape: streamtape || "", doodstream: doodstream || "", byse: byse || "" },
+    source_url: target.url,
+    _fetchedAt: Date.now()
+  };
+
+  // CORREÇÃO DE BUG: gravar no _vizerEpisodeIndex (não no _encontreiEpisodeIndex)
+  const key = `${tmdbId}:${season}:${episode}`;
+  getVizerEpisodeIndex().set(key, epObj);
+
+  // Atualiza temporadas conhecidas
+  const curSeasons = getVizerSeriesSeasonsIndex().get(tmdbId) || [];
+  if (!curSeasons.includes(season)) {
+    getVizerSeriesSeasonsIndex().set(tmdbId, [...curSeasons, season].sort((a, b) => a - b));
+  }
+
+  return {
+    mixdrop,
+    streamtape,
+    doodstream,
+    byse,
+    audio: epObj.audio,
+    server_name: "MixDrop",
+    season,
+    episode,
+    source: "vizer-live",
+    mixdrop_vizer: mixdrop,
+    mixdrop_encontrei: null,
+  };
+}
+
+/**
+ * Resolve um FILME on-demand no Vizer (espelho de resolveVizerEpisode
+ * mas pra filmes em vez de episódios).
+ *
+ * Fluxo:
+ * 1. Carrega mapeamento TMDB → vizer_movie_id (de public/data/vizer-movie-ids.json)
+ * 2. AJAX em /do=playerData?id={vizer_movie_id} (fallback duplo de domínio via vizerFetchJson)
+ * 3. Extrai apenas mixdrop de servers_dub + servers_leg
+ * 4. Salva no _vizerMovieIndex em memória (próxima busca é instantânea)
+ *
+ * Use case: filme existe no encontrei-catalog mas mixdrop fileId morreu
+ * (Mixdrop apagou o arquivo). Esse resolver re-busca o fileId atual do Vizer.
+ *
+ * @returns { mixdrop, audio, server_name, source: "vizer-live" } ou null.
+ */
+export async function resolveVizerMovie(tmdbId: number, name?: string) {
+  loadVizerMovieIds();
+  syncSharedVizerFreshMap();
+  let vizerMovieId = _tmdbToVizerMovieIdMap.get(tmdbId);
+  if (!vizerMovieId) {
+    // Filme NOVO (pós-snapshot): descobre ao vivo nas listagens recentes do Vizer.
+    loadCatalogs();
+    await ensureVizerFreshContent("movies", name);
+    vizerMovieId = _tmdbToVizerMovieIdMap.get(tmdbId);
+  }
+  if (!vizerMovieId) return null;
+
+  const pData = await vizerFetchJson(
+    `do=playerData&id=${vizerMovieId}`,
+    5000,
+    `/filmes/online/x-${vizerMovieId}/`
+  );
+  if (!pData) return null;
+  const picked = pickMixdrop(pData);
+  if (!picked) return null;
+  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio } = picked;
+
+  const movieObj = {
+    video_id: vizerMovieId,
+    tmdb_id: tmdbId,
+    audio,
+    servers: { mixdrop: mixdrop || "", streamtape: streamtape || "", doodstream: doodstream || "", byse: byse || "" },
+    _fetchedAt: Date.now()
+  };
+
+  // Cache no índice em memória (próxima busca = instantânea)
+  getVizerMovieIndex().set(tmdbId, movieObj);
+
+  return {
+    mixdrop,
+    streamtape,
+    doodstream,
+    byse,
+    audio: movieObj.audio,
+    server_name: "MixDrop",
+    source: "vizer-live",
+    mixdrop_vizer: mixdrop,
+    mixdrop_encontrei: null,
+  };
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// REFRESH INCREMENTAL — conteúdo NOVO no Vizer (pós-snapshot do catálogo)
+//
+// Mesmo modelo do scan do encontrei.me (ambos são espelhos IPS — os ids de
+// série/vídeo são os mesmos nos dois sites):
+//   1. Varrer as primeiras páginas de listagem (/series/online/, /filmes/online/ e pg/2)
+//   2. Item com id NOVO (ausente dos snapshots) = candidato
+//   3. A página do item expõe data-tmdb-id="<tmdb>" (série e filme — validado ao vivo)
+//   4. Mapeia tmdb → serie_id / vizer_movie_id e segue o fluxo normal
+// Diferenças pro encontrei: Vizer não exige cookie de sessão e usa vizerFetchHtml
+// com o fallback duplo de domínio (VIZER_DOMAINS) — o scan sobrevive à migração
+// .website → .reisen. Valores validados ao vivo em 2026-10-08:
+// série Carrie 288673; filme "Sobrenatural: Agora Entre Nós" 1291595 (id 78472).
+// ──────────────────────────────────────────────────────────────────────────
+
+const VIZER_FRESH_LISTING_TTL_MS = 10 * 60 * 1000; // listagens re-varridas no máx 1x/10min
+const VIZER_FRESH_MAX_CANDIDATES = 12;             // proteção: no máx N páginas por scan
+let _vizerFreshListing: {
+  series: Array<{ slug: string; id: number }>;
+  movies: Array<{ slug: string; id: number }>;
+  at: number;
+} | null = null;
+const _vizerFreshTmdbCache = new Map<string, number | null>(); // "s:slug"/"f:slug" → tmdb
+const _vizerFreshInflight = new Map<string, Promise<void>>();
+const _vizerFreshTitleNeg = new Map<string, number>(); // "s:title"/"f:title" → expiresAt
+const _vizerKnownSerieIds = new Set<number>();
+const _vizerKnownMovieIds = new Set<number>();
+let _vizerKnownSetsLoaded = false;
+
+/** Popula os sets de ids já conhecidos (snapshots vizer + SQLite) — 1x por processo. */
+function vizerKnownSetsLoad(): void {
+  if (_vizerKnownSetsLoaded) return;
+  _vizerKnownSetsLoaded = true;
+  try {
+    loadVizerMovieIds();
+    // séries: serie_ids dos episódios do snapshot JSON ou já hidratados via SQLite
+    for (const ep of getVizerCatalog()?.episodes || []) {
+      const id = Number((ep as any).serie_id);
+      if (id > 0) _vizerKnownSerieIds.add(id);
+    }
+    for (const sid of _tmdbToSerieIdMap.values()) {
+      if (sid > 0) _vizerKnownSerieIds.add(sid);
+    }
+    // filmes: vizer_movie_ids do mapeamento TMDB→vizer (vizer-movie-ids.json)
+    for (const vid of _tmdbToVizerMovieIdMap.values()) {
+      if (vid > 0) _vizerKnownMovieIds.add(vid);
+    }
+  } catch { /* snapshot indisponível — segue com sets vazios */ }
+}
+
+/** Busca textual direta no Vizer (do=buscarContent) para encontrar lançamentos além da página 1. */
+async function vizerSearchLive(
+  kind: "series" | "movies",
+  title: string
+): Promise<Array<{ slug: string; id: number }>> {
+  const cleanTitle = title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
+  if (!cleanTitle || cleanTitle.length < 2) return [];
+
+  const searchType = kind === "series" ? "series" : "filmes";
+  const queries = [cleanTitle];
+  const spacedCamel = cleanTitle.replace(/([a-z0-9])([A-Z])/g, "$1 $2").trim();
+  if (spacedCamel && spacedCamel !== cleanTitle) queries.push(spacedCamel);
+  const compact = cleanTitle.replace(/\s+/g, "").trim();
+  if (compact && compact !== cleanTitle && !queries.includes(compact)) queries.push(compact);
+
+  const order = getVizerDomainOrder();
+  for (const q of queries) {
+    for (const base of order) {
+      try {
+        const url = `${base}/index.php?app=videobox&module=video&controller=index&do=buscarContent&q=${encodeURIComponent(q)}&type=${searchType}`;
+        const res = await fetch(url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Referer": `${base}/buscar/`,
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) continue;
+        const json = await res.json().catch(() => null);
+        const html = String(json?.html || "");
+        if (!html) continue;
+        rememberVizerDomain(res.url || base);
+        const links = parseVideoboxSearchLinks(html, kind).filter((it) => encSlugMatchesTitle(it.slug, title));
+        if (links.length > 0) return links;
+        break; // domínio respondeu JSON válido sem match para essa query -> tenta próxima variação de query
+      } catch {
+        continue;
+      }
+    }
+  }
+  return [];
+}
+
+/** HTML GET no Vizer (listagens/páginas de item) com fallback duplo de domínio. */
+async function vizerFetchHtml(pagePath: string, timeoutMs: number = 8000): Promise<string | null> {
+  const order = getVizerDomainOrder();
+  for (const base of order) {
+    try {
+      const res = await fetch(`${base}${pagePath}`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept": "text/html",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) continue;
+      const html = await res.text().catch(() => null);
+      if (!html || html.length < 500) continue;
+      rememberVizerDomain(res.url || base);
+      return html;
+    } catch {
+      continue; // timeout/erro de rede → próximo domínio
+    }
+  }
+  return null;
+}
+
+/** Varrer listagens recentes de séries e filmes do Vizer (cache de 10min). */
+async function ensureVizerFreshListing(): Promise<void> {
+  if (_vizerFreshListing && Date.now() - _vizerFreshListing.at < VIZER_FRESH_LISTING_TTL_MS) return;
+  const series: Array<{ slug: string; id: number }> = [];
+  const movies: Array<{ slug: string; id: number }> = [];
+  for (const p of ["/series/online/", "/filmes/online/"]) {
+    const html = await vizerFetchHtml(p);
+    if (!html) continue;
+    for (const item of parseVideoboxSearchLinks(html, "series")) {
+      if (!series.some(x => x.id === item.id)) series.push(item);
+    }
+    for (const item of parseVideoboxSearchLinks(html, "movies")) {
+      if (!movies.some(x => x.id === item.id)) movies.push(item);
+    }
+  }
+  _vizerFreshListing = { series, movies, at: Date.now() };
+}
+
+/**
+ * Descobre conteúdo NOVO (pós-snapshot) no Vizer e popula os índices:
+ * séries → _tmdbToSerieIdMap (tmdb → serie_id);
+ * filmes → _tmdbToVizerMovieIdMap (tmdb → vizer_movie_id) + entrada placeholder
+ * em _vizerMovieIndex / _encontreiMovieIndex (espelho IPS).
+ */
+export async function ensureVizerFreshContent(kind: "series" | "movies", title?: string): Promise<void> {
+  const tag = kind === "series" ? "s" : "f";
+  const normKey = `${tag}:${encNormTitle(title || "")}`;
+  const negExp = _vizerFreshTitleNeg.get(normKey);
+  if (title && negExp && Date.now() < negExp) return;
+  const inflight = _vizerFreshInflight.get(normKey);
+  if (inflight) return inflight;
+
+  const work = (async () => {
+    try {
+      loadCatalogs();
+      vizerKnownSetsLoad();
+      const known = kind === "series" ? _vizerKnownSerieIds : _vizerKnownMovieIds;
+
+      let rawItems: Array<{ slug: string; id: number }> = [];
+      if (title && title.trim().length >= 2) {
+        rawItems = await vizerSearchLive(kind, title);
+      }
+      if (rawItems.length === 0) {
+        await ensureVizerFreshListing();
+        rawItems = _vizerFreshListing
+          ? (kind === "series" ? _vizerFreshListing.series : _vizerFreshListing.movies)
+          : [];
+      }
+
+      const candidates = rawItems.filter(it => {
+        if (known.has(it.id)) return false;                               // já no snapshot
+        if (_vizerFreshTmdbCache.has(`${tag}:${it.slug}`)) return false;  // já resolvido antes
+        return encSlugMatchesTitle(it.slug, title);                       // sem título: bounded
+      }).slice(0, VIZER_FRESH_MAX_CANDIDATES);
+
+      let mappedCount = 0;
+      for (const it of candidates) {
+        const cacheKey = `${tag}:${it.slug}`;
+        const pagePath = kind === "series"
+          ? `/series/online/${it.slug}-${it.id}/`
+          : `/filmes/online/${it.slug}-${it.id}/`;
+        const html = await vizerFetchHtml(pagePath);
+        if (!html) {
+          _vizerFreshTmdbCache.set(cacheKey, null);
+          continue;
+        }
+        const tm = html.match(/data-tmdb-id="(\d+)"/);
+        const tmdb = tm ? parseInt(tm[1], 10) : 0;
+        _vizerFreshTmdbCache.set(cacheKey, tmdb || null);
+        if (!tmdb) continue;
+        mappedCount++;
+
+        if (kind === "series") {
+          if (!_tmdbToSerieIdMap.has(tmdb)) {
+            _tmdbToSerieIdMap.set(tmdb, it.id);
+            persistSharedVizerFreshMap("series", tmdb, it.id);
+            console.log(`[vizer-fresh] Série nova mapeada: tmdb=${tmdb} → serie_id=${it.id} (${it.slug})`);
+          }
+        } else {
+          if (!_tmdbToVizerMovieIdMap.has(tmdb)) {
+            _tmdbToVizerMovieIdMap.set(tmdb, it.id);
+            persistSharedVizerFreshMap("movies", tmdb, it.id);
+            console.log(`[vizer-fresh] Filme novo mapeado: tmdb=${tmdb} → vizer_movie_id=${it.id} (${it.slug})`);
+          }
+          if (!getVizerMovieIndex().has(tmdb)) {
+            getVizerMovieIndex().set(tmdb, {
+              video_id: it.id,
+              tmdb_id: tmdb,
+              title: it.slug.replace(/-/g, " "),
+              servers: {},
+              _fetchedAt: Date.now(),
+            } as any);
+          }
+          if (!getEncontreiMovieIndex().has(tmdb)) {
+            getEncontreiMovieIndex().set(tmdb, {
+              video_id: it.id,
+              tmdb_id: tmdb,
+              title: it.slug.replace(/-/g, " "),
+              servers: {},
+              _fetchedAt: Date.now(),
+            } as any);
+          }
+        }
+      }
+
+      if (title && mappedCount === 0 && rawItems.length === 0) {
+        _vizerFreshTitleNeg.set(normKey, Date.now() + ENC_NEG_TTL_MS);
+      }
+    } catch (e: any) {
+      console.warn("[vizer-fresh] Erro no scan incremental:", e?.message || e);
+    } finally {
+      _vizerFreshInflight.delete(normKey);
+    }
+  })();
+
+  _vizerFreshInflight.set(normKey, work);
+  return work;
+}

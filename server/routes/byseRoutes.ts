@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import { resolveByseStream, invalidateByseStream, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
-import { getByseSources } from './encontreiLookup';
+import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
 export function createByseRouter(deps = { resolve: resolveByseStream, sources: getByseSources, tickets: getByseTickets, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }) {
   const router = Router();

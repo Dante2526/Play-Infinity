@@ -368,7 +368,7 @@ test('streamtape proxy-iframe defers autoplay until canplay when MSE attaches, e
     plugins: [{
       name: 'catalog-fixture',
       setup(build) {
-        build.onResolve({ filter: /encontreiLookup$/ }, (args) => ({ path: args.path, namespace: 'fixture' }));
+        build.onResolve({ filter: /catalogueSources$/ }, (args) => ({ path: args.path, namespace: 'fixture' }));
         build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
           contents: `export const getStreamtapeSources = async()=>[];`,
         }));

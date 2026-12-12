@@ -34,7 +34,12 @@ import { startDunningWatcher } from "./server/services/dunningWatcher";
 
 import { subtitlesRouter } from "./server/routes/subtitlesRoutes";
 import paymentsRouter from "./server/routes/payments";
-import videoScrapersRouter from "./server/routes/videoScrapers";
+import watchplayerRouter from "./server/routes/watchplayerRoutes";
+import checkSeasonRouter from "./server/routes/checkSeasonRoutes";
+import myembedRouter from "./server/routes/myembedRoutes";
+import animeStreamRouter from "./server/routes/animeStreamRoutes";
+import liveStreamProxyRouter from "./server/routes/liveStreamProxy";
+import playerRedirectsRouter from "./server/routes/playerRedirects";
 
 import catalogRouter from "./server/routes/catalog";
 import diagnosticsRouter from "./server/routes/diagnostics";
@@ -502,7 +507,12 @@ app.use(userOpsRouter);
 
 // Routers extraídos do server.ts: montados APÓS helmet, express.json e rate limiters
 app.use(paymentsRouter);
-app.use(videoScrapersRouter);
+app.use(animeStreamRouter);
+app.use(watchplayerRouter);
+app.use(checkSeasonRouter);
+app.use(myembedRouter);
+app.use(liveStreamProxyRouter);
+app.use(playerRedirectsRouter);
 app.use(catalogRouter);
 app.use(diagnosticsRouter);
 app.use(mixdropRouter);

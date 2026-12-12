@@ -17,8 +17,8 @@ beforeEach(async () => {
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     define: { 'import.meta.env.VITE_PROXY_URL': '"https://native.test"' },
     plugins: [{ name: 'catalogue-fixture', setup(build) {
-      build.onResolve({ filter: /encontreiLookup$|utils\/helpers$/ }, args => ({ path: args.path, namespace: 'fixture' }));
-      build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('encontreiLookup') ?
+      build.onResolve({ filter: /catalogueSources$|utils\/helpers$/ }, args => ({ path: args.path, namespace: 'fixture' }));
+      build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('catalogueSources') ?
         'export const getMixdropSources=async(id,s,e,name,refresh)=>{globalThis.__mixSourceCalls.push({id,s,e,name,refresh});return refresh&&globalThis.__mixFreshSources||globalThis.__mixSources||[]};' :
         'export const validateSafeUrl=value=>({valid:true,parsedUrl:new URL(value)}); export const isPrivateOrLocalIp=()=>false; export const isPrivateOrLocalHost=()=>false;' }));
     } }],

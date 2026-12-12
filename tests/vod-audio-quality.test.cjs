@@ -156,7 +156,7 @@ test('guards dos 4 pontos de áudio: Android MODE_NORMAL, Artplayer volume:1 e B
   assert.ok(mixdrop.includes('ARTPLAYER_VOLUME_FIX_SNIPPET'), 'MixDrop deve reparar localStorage.artplayer_settings.volume=0.7');
   assert.ok(mixdrop.includes('buildPlayerAudioNormalizerScript'), 'MixDrop deve incluir normalizador seguro de áudio');
 
-  const scrapers = fs.readFileSync(path.join(root, 'server/routes/videoScrapers.ts'), 'utf8');
+  const scrapers = fs.readFileSync(path.join(root, 'server/routes/myembedRoutes.ts'), 'utf8');
   assert.ok(scrapers.includes('ARTPLAYER_VOLUME_FIX_SNIPPET'), 'WatchPlay/VIP devem reparar volume 0.7 salvo no localStorage');
   assert.ok(scrapers.includes('buildPlayerAudioNormalizerScript'), 'WatchPlay/VIP devem incluir normalizador seguro de áudio');
 

@@ -4,13 +4,17 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const ts=require('typescript');
 test('published web player ignores a localhost build variable',()=>{
- const text=fs.readFileSync('src/components/LivePlayerModal.tsx','utf8');
- const expression=text.match(/const proxyBase = ([^;]+);/)[1]
-   .replaceAll('import.meta.env.DEV','false')
-   .replaceAll('import.meta.env.VITE_PROXY_URL','"http://localhost:3000"');
- const result=vm.runInNewContext(expression,{Capacitor:{isNativePlatform:()=>false}});
+ // Fase 1 da refatoração: a derivação do proxyBase saiu do LivePlayerModal
+ // para src/services/liveStreamUrl.ts, como função pura do isNativePlatform.
+ // Invariante preservada: localhost de build nunca chega ao espectador —
+ // a derivação nem lê variável de ambiente.
+ const text=fs.readFileSync('src/services/liveStreamUrl.ts','utf8');
+ assert.ok(!text.includes('VITE_PROXY_URL'),'proxyBase não pode vir de variável de build');
+ assert.ok(!text.includes('//localhost'),'localhost de build nunca chega ao espectador');
+ const expression=text.match(/const proxyBase = ([^;]+);/)[1];
+ const result=vm.runInNewContext(expression,{isNativePlatform:false});
  assert.equal(result,'');
- const native=vm.runInNewContext(expression,{Capacitor:{isNativePlatform:()=>true}});
+ const native=vm.runInNewContext(expression,{isNativePlatform:true});
  assert.equal(native,'https://play-infinity.stream');
 });
 test('Byte accepts a working backup and stops checking after success',async()=>{

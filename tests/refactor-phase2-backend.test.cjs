@@ -1,0 +1,83 @@
+/**
+ * Refatoração Fase 2 (backend): live-stream-proxy, rotas anime e checks
+ * VIP/WatchPlayer extraídos sem mudança de comportamento.
+ */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { stripTypeScriptTypes } = require('node:module');
+
+const ROOT = path.resolve(__dirname, '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+test('rotas anime vivem em animeStreamRoutes.ts e saíram do videoScrapers', () => {
+  const anime = read('server/routes/animeStreamRoutes.ts');
+  const scrapers = read('server/routes/watchplayerRoutes.ts');
+  for (const route of ['/api/anime/hls-proxy', '/api/vixsrc-stream', '/api/anime-stream']) {
+    assert.ok(anime.includes(`router.get("${route}"`), `${route} deve estar em animeStreamRoutes`);
+    assert.ok(!scrapers.includes(`router.get("${route}"`), `${route} não deve restar em videoScrapers`);
+  }
+  // Contrato HTTP preservado: erro do anime-stream redireciona pro watchplayer
+  assert.match(anime, /res\.redirect\(`\/api\/watchplayer-stream\?url=\$\{encodeURIComponent\(wpTarget\)\}`\)/);
+  assert.match(anime, /export default router;/);
+});
+
+test('live-stream-proxy vive em liveStreamProxy.ts e saiu do videoScrapers', () => {
+  const live = read('server/routes/liveStreamProxy.ts');
+  const scrapers = read('server/routes/watchplayerRoutes.ts');
+  assert.ok(live.includes('router.get("/api/live-stream-proxy"'));
+  assert.ok(!scrapers.includes('router.get("/api/live-stream-proxy"'));
+  // Estado só via caches importados (singletons), sem Map local novo
+  assert.match(live, /from "\.\.\/utils\/caches"/);
+  assert.match(live, /export default router;/);
+  // Fase 4: watchplayer saiu do videoScrapers (removido) pra watchplayerRoutes
+  for (const route of ['/api/watchplayer-stream']) {
+    assert.ok(scrapers.includes(`router.get("${route}"`), `${route} deve estar em watchplayerRoutes`);
+  }
+  assert.ok(!fs.existsSync(path.join(ROOT, 'server/routes/videoScrapers.ts')));
+});
+
+test('server.ts monta os routers novos na mesma posição relativa', () => {
+  const server = read('server.ts');
+  const idx = (s) => {
+    const i = server.indexOf(s);
+    assert.ok(i >= 0, `esperado encontrar ${s} em server.ts`);
+    return i;
+  };
+  assert.ok(idx('app.use(paymentsRouter);') < idx('app.use(animeStreamRouter);'));
+  assert.ok(idx('app.use(animeStreamRouter);') < idx('app.use(watchplayerRouter);'));
+  assert.ok(idx('app.use(watchplayerRouter);') < idx('app.use(liveStreamProxyRouter);'));
+  assert.ok(idx('app.use(liveStreamProxyRouter);') < idx('app.use(playerRedirectsRouter);'));
+  assert.ok(idx('app.use(playerRedirectsRouter);') < idx('app.use(catalogRouter);'));
+});
+
+test('checks VIP/WatchPlayer vivem em playbackChecks.ts com re-export do encontreiLookup', () => {
+  const checks = read('server/services/playbackChecks.ts');
+  const enc = read('server/routes/encontreiLookup.ts');
+  for (const fn of ['checkVipSeason', 'checkVipMovie', 'verifyWatchPlayerHtmlHasLiveStream', 'checkWatchPlayerMovie']) {
+    assert.match(checks, new RegExp(`export async function ${fn}\\(`), `${fn} deve estar em playbackChecks`);
+    assert.ok(!new RegExp(`export async function ${fn}\\(`).test(enc), `${fn} não deve ser definido no encontreiLookup`);
+  }
+  assert.match(enc, /export \{ checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie \} from "\.\.\/services\/playbackChecks";/);
+  // Caches/in-flight acompanharam as funções (singleton único)
+  for (const name of ['vipSeasonCache', 'vipSeasonInFlight', 'vipMovieCache', 'vipMovieInFlight', 'watchPlayerMovieCache']) {
+    assert.ok(checks.includes(`const ${name} =`), `${name} deve viver em playbackChecks`);
+    assert.ok(!enc.includes(`const ${name} =`), `${name} não deve restar no encontreiLookup`);
+  }
+});
+
+test('verifyWatchPlayerHtmlHasLiveStream preserva o comportamento', async () => {
+  const src = stripTypeScriptTypes(read('server/services/playbackChecks.ts'))
+    .replace(/^export /gm, '');
+  const fn = new Function(`${src}; return verifyWatchPlayerHtmlHasLiveStream;`)();
+  assert.equal(await fn('<html>sem stream</html>', 1000), false);
+  const html = `<html><body>${' '.repeat(300)}<script>createMyPlayer({url:"https://cdn.exemplo/playlist.m3u8"});</script></body></html>`;
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ status: 200, headers: new Headers(), text: async () => '#EXTM3U\n' });
+  try {
+    assert.equal(await fn(html, 1000), true);
+  } finally {
+    global.fetch = origFetch;
+  }
+});

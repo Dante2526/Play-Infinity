@@ -5,7 +5,7 @@ import { createStreamtapeResolver } from "../services/streamtapeResolver";
 import { createStreamtapeSourcePool } from "../services/streamtapeSources";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
-import { getStreamtapeSources } from "./encontreiLookup";
+import { getStreamtapeSources } from "../services/catalogueSources";
 
 export const streamtapeRouter = Router();
 

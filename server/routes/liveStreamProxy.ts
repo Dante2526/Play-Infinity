@@ -1,0 +1,495 @@
+import { Router } from "express";
+import { isPrivateOrLocalHost, isAllowedLiveStreamingDomain, signProxyUrl, verifyProxySignature } from "../utils/helpers";
+import { readTextWithCap } from "../utils/httpSecurity";
+import { liveChunkCache, liveVariantRefreshCache } from "../utils/caches";
+import { Readable } from "stream";
+import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
+import { filterLivePlaylistLines, extractLiveMasterVariantUrl, resolveLiveSegmentContentType, classifyLiveHlsUriTag } from "../utils/liveHlsPlaylist";
+
+// Proxy HLS de TV ao vivo extraído de videoScrapers.ts (refatoração Fase 2,
+// sem mudança de comportamento): GET /api/live-stream-proxy. Estado somente
+// via caches importados (singletons em ../utils/caches).
+const router = Router();
+
+  // ==========================================
+  // API TV AO VIVO: PROXY HLS ANTI-CORS & CATÁLOGO DE CANAIS
+  // ========================================================
+  // Cache em memória de alta performance para chunks (.ts) de TV ao vivo (TTL de 15 segundos)
+  
+  
+
+  router.get("/api/live-stream-proxy", async (req, res) => {
+    try {
+      // 1. Controle de CORS estrito (impede que sites de terceiros usem nosso proxy para economizar banda)
+      const origin = req.headers.origin as string | undefined;
+      const isAllowedOrigin = !origin ||
+        /^(https?:\/\/)?(localhost(:\d+)?|127\.0\.0\.1(:\d+)?)$/i.test(origin) ||
+        /^capacitor:\/\/localhost$/i.test(origin) ||
+        /^ionic:\/\/localhost$/i.test(origin) ||
+        /^(https?:\/\/)?([a-zA-Z0-9-]+\.)*play-infinity\.stream$/i.test(origin) ||
+
+        /^(https?:\/\/)?play-infinity-[a-zA-Z0-9-]+\.run\.app$/i.test(origin);
+
+      if (origin) {
+        if (isAllowedOrigin) {
+          res.setHeader("Access-Control-Allow-Origin", origin);
+          res.setHeader("Access-Control-Allow-Credentials", "true");
+        } else {
+          return res.status(403).send("Acesso negado: Origem não autorizada.");
+        }
+      } else {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+      }
+
+      res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "*");
+
+      if (req.method === "OPTIONS") {
+        return res.status(204).end();
+      }
+
+      const rawUrl = req.query.url as string;
+      if (!rawUrl) return res.status(400).send("URL ausente");
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl.trim());
+      } catch {
+        return res.status(400).send("Formato de URL inválido");
+      }
+
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return res.status(403).send("Protocolo inválido.");
+      }
+
+      // 2. Proteção Anti-SSRF (Resolução DNS ativa de IPv4/IPv6) e Allowlist de domínios homologados
+      if (await isPrivateOrLocalHost(parsed.hostname)) {
+        return res.status(403).send("Acesso a IP privado, local ou metadados de nuvem bloqueado (Anti-SSRF).");
+      }
+
+      const signature = req.query.sig as string;
+      const isSignatureValid = signature && verifyProxySignature(rawUrl, signature);
+
+      if (!isSignatureValid && !isAllowedLiveStreamingDomain(parsed.hostname)) {
+        return res.status(403).send("Domínio não autorizado para proxy de streaming.");
+      }
+
+      // Verifica cache em memória apenas para manifestos/playlists (.m3u8), sem acumular vídeos pesados na RAM
+      const isExplicitSegment = req.query.is_segment === "true";
+      const agente = typeof req.query.agente === "string" ? req.query.agente : "";
+      const agenteParam = agente ? `&agente=${encodeURIComponent(agente)}` : "";
+      const cacheKey = JSON.stringify([rawUrl, agente, req.query.referer || "", isExplicitSegment]);
+      const isM3U8Request = rawUrl.includes(".m3u8");
+      
+      const cached = isM3U8Request ? liveChunkCache.get(cacheKey) : null;
+      if (cached && cached.expires > Date.now()) {
+        res.setHeader("Content-Type", cached.contentType);
+        // Playlist live é mutável (novos segmentos a cada poucos segundos):
+        // nada de immutable nem no cache hit, senão navegador/CDN servem
+        // manifesto velho e o player trava no fim da janela.
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.setHeader("X-Cache-Status", "HIT-MEMORY");
+        return res.send(cached.buffer);
+      }
+
+      // NOVO: Recuperação de Variante /auth/
+      // Se estamos pedindo uma variante com ?master=... e ela não está no cache ou o request direto der 502,
+      // nós podemos recarregar a URL mestre no backend para pegar a nova variante.
+      const masterUrl = req.query.master as string;
+      const vidx = req.query.vidx as string;
+      const masterSig = req.query.msig as string;
+      
+      if (masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+        const variantKey = `${masterUrl}|${vidx}`;
+        const freshVariantUrl = liveVariantRefreshCache.get(variantKey);
+        // Se a gente já refrescou recentemente e tem o link novo, repassa pra url atual
+        if (freshVariantUrl && freshVariantUrl !== rawUrl) {
+           req.query.url = freshVariantUrl; 
+           // continua com o novo rawUrl... (apenas reescreve localmente)
+        }
+      }
+
+      let currentUrl = (req.query.url as string) || rawUrl; // Definido logo após a possível reescrita do cache
+
+      // 3. Headers seguros: sem forjar IP arbitrário de terceiros
+      const headers: Record<string, string> = {
+        "User-Agent": agente || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+      };
+
+      if (req.query.referer) {
+        headers["Referer"] = req.query.referer as string;
+      }
+
+      let upstreamRes: Response | undefined;
+      let redirects = 0;
+      const MAX_REDIRECTS = 5;
+      let upstreamText: string | null = null;
+
+      while (redirects < MAX_REDIRECTS) {
+        const fetchController = new AbortController();
+        const fetchTimeout = setTimeout(() => fetchController.abort(), 12000);
+        
+        upstreamRes = await fetch(currentUrl, {
+          headers,
+          redirect: "manual",
+          signal: fetchController.signal
+        });
+        clearTimeout(fetchTimeout);
+
+        // Verificação antecipada de manifesto expirado (mesmo com status 200 OK)
+        let isInvalidManifest = false;
+        if (upstreamRes.ok && masterUrl && vidx) {
+           const cType = upstreamRes.headers.get("content-type") || "";
+           const isReqM3U8 = req.query.is_manifest === "true" || currentUrl.includes(".m3u8") || cType.includes("mpegurl");
+           if (isReqM3U8) {
+              const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+              if (exceeded) {
+                 isInvalidManifest = true;
+                 console.log(`[Proxy] Upstream excedeu limite de tamanho para variante ${vidx}`);
+              } else {
+                 upstreamText = text;
+                 if (!text.includes("#EXTM3U")) {
+                    isInvalidManifest = true;
+                    console.log(`[Proxy] Upstream 200 mas manifesto inválido. Tentando renovar mestre para variante ${vidx}`);
+                 }
+              }
+           }
+        }
+
+        // NOVO: Tratamento especial para erro 502/404 em variante associada a um mestre (up.kiwi expire token)
+        if ((!upstreamRes.ok || isInvalidManifest) && masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+           // Tenta buscar o mestre de novo e extrair a nova URL da variante respectiva
+           try {
+             const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.timeout(8000) });
+             if (mRes.ok) {
+               const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024);
+               if (!mExceeded && mTxt.includes("#EXTM3U")) {
+                 // vidx é o índice na playlist FILTRADA que o player recebeu
+                 // (variantes <480p removidas); contar no master cru
+                 // desalinhava e renovava para a variante errada.
+                 const newVariant = extractLiveMasterVariantUrl(mTxt, vidx, mRes.url || masterUrl);
+                 if (newVariant && newVariant !== currentUrl) {
+                    console.log(`[Proxy] Token renovado para a variante ${vidx}: ${newVariant.substring(0, 100)}...`);
+                    // Salva no cache para os próximos requests
+                    liveVariantRefreshCache.set(`${masterUrl}|${vidx}`, newVariant);
+                    currentUrl = newVariant;
+                    upstreamText = null; // limpa para o novo fetch
+                    continue; // Tenta o fetch novamente no while
+                 }
+               }
+             }
+           } catch (e) {} // Se falhar buscar o master, ignora e deixa o upstreamRes devolver erro
+        }
+
+        if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+          const location = upstreamRes.headers.get("location");
+          if (!location) break;
+
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(location, currentUrl);
+          } catch {
+            return res.status(502).send("Location de redirecionamento inválido");
+          }
+
+          if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+            return res.status(403).send("Protocolo inválido no redirect.");
+          }
+
+          if (await isPrivateOrLocalHost(nextUrl.hostname)) {
+            return res.status(403).send("Redirecionamento para IP privado bloqueado (Anti-SSRF).");
+          }
+
+          if (!isSignatureValid && !isAllowedLiveStreamingDomain(nextUrl.hostname)) {
+            return res.status(403).send("Redirecionamento para domínio não autorizado.");
+          }
+
+          if (nextUrl.pathname.toLowerCase().endsWith("/error.txt")) {
+            forceTokenRefresh().catch(() => {});
+            return res.status(502).send("Canal temporariamente indisponível (error.txt)");
+          }
+
+          currentUrl = nextUrl.toString();
+          redirects++;
+        } else {
+          break;
+        }
+      }
+
+      if (redirects >= MAX_REDIRECTS || !upstreamRes) {
+        return res.status(502).send("Muitos redirecionamentos ou falha de proxy");
+      }
+
+      if (currentUrl.toLowerCase().includes("/error.txt")) {
+        forceTokenRefresh().catch(() => {});
+        return res.status(502).send("Canal temporariamente indisponível (error.txt)");
+      }
+
+      if (!upstreamRes.ok) {
+        if (upstreamRes.status === 404 && (currentUrl.includes("s25-cloudfront-net.lat") || currentUrl.includes("error.txt"))) {
+          forceTokenRefresh().catch(() => {});
+        }
+        if ([401, 403, 404, 410].includes(upstreamRes.status)) {
+          // URL/token morto: não deixar manifesto em cache nem variante
+          // "renovada" apontando para o mesmo endereço expirado — o próximo
+          // request precisa buscar/renovar do zero.
+          liveChunkCache.delete(cacheKey);
+          if (masterUrl && vidx) liveVariantRefreshCache.delete(`${masterUrl}|${vidx}`);
+        }
+        return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
+      }
+
+      const finalUrl = upstreamRes.url || currentUrl;
+      const contentType = upstreamRes.headers.get("content-type") || "";
+
+
+      let isM3U8 = !isExplicitSegment && (
+        req.query.is_manifest === "true" ||
+        rawUrl.includes(".m3u8") || 
+        finalUrl.includes(".m3u8") ||
+        contentType.includes("mpegurl") || 
+        contentType.includes("application/x-mpegURL") ||
+        contentType.includes("vnd.apple.mpegurl")
+      );
+
+      let sniffedPassthroughStream: Readable | null = null;
+      const upstreamContentLength = Number(upstreamRes.headers.get("content-length") || "0");
+      const shouldInspectText =
+        !isExplicitSegment &&
+        upstreamText === null &&
+        (!Number.isFinite(upstreamContentLength) || upstreamContentLength <= 2 * 1024 * 1024) &&
+        (isM3U8 ||
+          rawUrl.includes("up.kiwi") ||
+          (!contentType.includes("mp2t") &&
+            !contentType.startsWith("video/") &&
+            !new URL(finalUrl).pathname.toLowerCase().endsWith(".ts")));
+
+      if (shouldInspectText) {
+        if (isM3U8) {
+          const { text: cappedText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+          if (exceeded) {
+            return res.status(502).send("Manifesto excedeu limite máximo");
+          }
+          upstreamText = cappedText;
+        } else if (upstreamRes.body && typeof (upstreamRes.body as any).getReader === "function") {
+          try {
+            const reader = (upstreamRes.body as any).getReader();
+            const chunks: Buffer[] = [];
+            let total = 0;
+            let treatedAsBinary = false;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              const buf = Buffer.from(value);
+              if (chunks.length === 0 && (buf[0] === 0x47 || buf.includes(0x00))) {
+                treatedAsBinary = true;
+                let firstPending: Buffer | null = buf;
+                sniffedPassthroughStream = new Readable({
+                  async read() {
+                    try {
+                      if (firstPending) {
+                        const out = firstPending;
+                        firstPending = null;
+                        this.push(out);
+                        return;
+                      }
+                      const next = await reader.read();
+                      if (next.done) this.push(null);
+                      else this.push(Buffer.from(next.value));
+                    } catch (err) {
+                      this.destroy(err as Error);
+                    }
+                  },
+                  destroy(err, cb) {
+                    reader.cancel().catch(() => {}).finally(() => cb(err));
+                  },
+                });
+                break;
+              }
+              total += buf.byteLength;
+              if (total > 2 * 1024 * 1024) {
+                try { await reader.cancel(); } catch {}
+                return res.status(502).send("Resposta upstream excedeu limite máximo");
+              }
+              chunks.push(buf);
+            }
+            if (!treatedAsBinary) {
+              const peekText = Buffer.concat(chunks).toString("utf-8");
+              if (peekText.includes("#EXTM3U")) {
+                isM3U8 = true;
+              }
+              upstreamText = peekText;
+            }
+          } catch (_) {}
+        } else {
+          try {
+            const { text: peekText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+            if (exceeded) {
+              return res.status(502).send("Resposta upstream excedeu limite máximo");
+            }
+            if (peekText.includes("#EXTM3U")) {
+              isM3U8 = true;
+            }
+            upstreamText = peekText;
+          } catch (_) {}
+        }
+      }
+
+      if (isM3U8) {
+        let text = upstreamText;
+        if (text === null) {
+          const capped = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+          if (capped.exceeded) {
+            return res.status(502).send("Manifesto excedeu limite máximo");
+          }
+          text = capped.text;
+        }
+        if (!text.includes("#EXTM3U")) {
+          return res.status(502).send("Manifesto inválido recebido da fonte original");
+        }
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+
+        let cleanText = text;
+        const m3uIdx = cleanText.indexOf("#EXTM3U");
+        if (m3uIdx !== -1) {
+          cleanText = cleanText.slice(m3uIdx);
+        }
+
+        const lines = cleanText.split("\n");
+        const filteredLines = filterLivePlaylistLines(lines);
+
+        let baseReferer = req.query.referer as string;
+        if (!baseReferer) {
+          try {
+            baseReferer = new URL(finalUrl).origin + "/";
+          } catch {
+            baseReferer = "";
+          }
+        }
+        const refererParam = baseReferer ? `&referer=${encodeURIComponent(baseReferer)}` : "";
+
+        // Se este for um M3U8 Master (contém sub-manifestos #EXT-X-STREAM-INF)
+        const isMasterManifest = filteredLines.some(l => l.startsWith("#EXT-X-STREAM-INF"));
+        const masterParam = isMasterManifest ? `&master=${encodeURIComponent(finalUrl)}&msig=${signProxyUrl(finalUrl)}` : "";
+
+        let lastTag = "";
+        let variantIndex = 0;
+        const rewritten = filteredLines.map(line => {
+          const trimmed = line.trim();
+          if (!trimmed) return line;
+
+          if (trimmed.startsWith("#")) {
+            lastTag = trimmed.split(":")[0];
+            return trimmed.replace(/URI="([^"]+)"/g, (match, uri) => {
+              try {
+                const fullUri = uri.startsWith("http") ? uri : new URL(uri, finalUrl).toString();
+                if (fullUri.includes("plutotv.net")) return `URI="${fullUri}"`;
+                // Por tipo de tag: sub-playlist (EXT-X-MEDIA/I-FRAME/
+                // RENDITION-REPORT) vai is_manifest=true p/ rewrite interno
+                // (senão o HLS.js recebe URL direta e bate CORS); chave AES,
+                // init segment e partial vão is_segment=true (binário, sem
+                // validação #EXTM3U — como manifesto davam 502 e o canal
+                // criptografado/fMP4 nunca abria).
+                const kindParam = classifyLiveHlsUriTag(trimmed, uri) === "manifest"
+                  ? "is_manifest=true"
+                  : "is_segment=true";
+                return `URI="/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullUri)}&${kindParam}"`;
+              } catch {
+                return `URI="${uri}"`;
+              }
+            });
+          }
+
+          try {
+            const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, finalUrl).toString();
+            if (fullSegUrl.includes("plutotv.net")) return fullSegUrl;
+            
+            // É uma URI solta (variante num mestre ou segmento numa variante)
+            const isStreamManifest = lastTag === "#EXT-X-STREAM-INF" || isMasterManifest;
+            const segParam = isStreamManifest ? `&is_manifest=true${masterParam}&vidx=${variantIndex++}` : "&is_segment=true";
+            
+            return `/api/live-stream-proxy?url=${encodeURIComponent(fullSegUrl)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullSegUrl)}${segParam}`;
+          } catch {
+            return trimmed;
+          }
+        }).join("\n");
+        
+        const rewrittenBuffer = Buffer.from(rewritten, "utf-8");
+        // Em live streaming contínuo com fragmentos curtos (2s), o manifesto M3U8 deve ser sempre ultra-fresco
+        liveChunkCache.set(cacheKey, {
+          buffer: rewrittenBuffer,
+          contentType: "application/vnd.apple.mpegurl; charset=utf-8",
+          expires: Date.now() + 500
+        });
+
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        return res.send(rewrittenBuffer);
+      }
+
+      // Se não for M3U8 e for uma requisição direta de canal MPEG-TS (sem ser requisição de segmento interno),
+      // gera uma playlist HLS sob demanda para que reprodutores HLS/Hls.js no navegador possam reproduzir o stream MPEG-TS
+      if (!isExplicitSegment && (rawUrl.includes("up.kiwi") || contentType.includes("mp2t") || new URL(finalUrl).pathname.toLowerCase().endsWith(".ts"))) {
+        // Libera explicitamente o corpo upstream se ainda não foi lido
+        if (sniffedPassthroughStream) {
+          try {
+            sniffedPassthroughStream.destroy();
+          } catch (_) {}
+          sniffedPassthroughStream = null;
+        } else if (upstreamText === null) {
+          try {
+            upstreamRes.body?.cancel().catch(() => {});
+          } catch (_) {}
+        }
+
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        const seq = Math.floor(Date.now() / 4000);
+        const manifest = [
+          "#EXTM3U",
+          "#EXT-X-VERSION:3",
+          "#EXT-X-TARGETDURATION:6",
+          `#EXT-X-MEDIA-SEQUENCE:${seq}`,
+          "#EXTINF:6.0,",
+          `/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}${agenteParam}${typeof req.query.referer === "string" ? `&referer=${encodeURIComponent(req.query.referer)}` : ""}&sig=${signProxyUrl(finalUrl)}&is_segment=true&_ts=${Date.now()}`
+        ].join("\n");
+        return res.send(manifest);
+      }
+
+      let finalContentType = contentType || "video/MP2T";
+      if (isExplicitSegment && !contentType.includes("mpegurl")) {
+        // Segmento TS vira MP2T, mas init segment fMP4 (EXT-X-MAP/.m4s),
+        // faixa AAC, legenda VTT e chave AES (EXT-X-KEY) não podem ser
+        // forçados a MP2T — quebra player nativo/Safari com nosniff. A
+        // extensão decide quando o upstream mascara o Content-Type.
+        finalContentType = resolveLiveSegmentContentType(finalUrl, contentType);
+      }
+      res.setHeader("Content-Type", finalContentType);
+      res.setHeader("Cache-Control", "public, max-age=60, immutable");
+
+      if (upstreamText !== null) {
+        return res.send(Buffer.from(upstreamText, "utf-8"));
+      } else if (sniffedPassthroughStream || upstreamRes.body) {
+        // Transmite o segmento de vídeo de forma contínua e eficiente sem cortes artificiais
+        const stream = sniffedPassthroughStream || Readable.fromWeb(upstreamRes.body as any);
+        
+        res.on("close", () => {
+          try {
+            stream.destroy();
+          } catch (_) {}
+        });
+
+        return stream.pipe(res);
+      } else {
+        return res.end();
+      }
+    } catch (err: any) {
+      console.warn("[Live Stream Proxy Warning]:", err?.message || err, "URL:", req.query?.url);
+      return res.status(502).send("Upstream stream unavailable");
+    }
+  });
+
+export default router;

@@ -13,7 +13,7 @@ before(async () => {
     stdin: { contents: `export * from './server/routes/streamtapeRoutes'; export * from './server/services/streamtapeRecovery'; export * from './server/services/streamtapeMediaProxy'; export * from './src/utils/playerFrameMessages';`, resolveDir: root, loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     plugins: [{ name: 'catalog-fixture', setup(build) {
-      build.onResolve({ filter: /encontreiLookup$/ }, args => ({ path: args.path, namespace: 'fixture' }));
+      build.onResolve({ filter: /catalogueSources$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `export const getStreamtapeSources = async()=>[]; export const resolveEncontreiEpisode = async()=>null; export const resolveVizerEpisode=resolveEncontreiEpisode; export const resolveEncontreiMovie=resolveEncontreiEpisode; export const resolveVizerMovie=resolveEncontreiEpisode;` }));
     } }],
   });

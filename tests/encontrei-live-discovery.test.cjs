@@ -136,7 +136,7 @@ test('cleanCatalogFileId rejects Vizer placeholders across live discovery and VI
   assert.equal(cleanCatalogFileId('dkk47o0ohxl6lp'), 'dkk47o0ohxl6lp');
 
   const root = path.resolve(__dirname, '..');
-  const scrapers = fs.readFileSync(path.join(root, 'server/routes/videoScrapers.ts'), 'utf8');
+  const scrapers = fs.readFileSync(path.join(root, 'server/routes/myembedRoutes.ts'), 'utf8');
   const modal = fs.readFileSync(path.join(root, 'src/components/VideoPlayerModal.tsx'), 'utf8');
   assert.match(scrapers, /vipExhausted:\s*true/);
   assert.match(scrapers, /playerFrameUrl:\s*window\.location\.href/);

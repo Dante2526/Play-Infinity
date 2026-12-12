@@ -9,7 +9,7 @@ import { createMediaSourcePool } from "../services/mediaSourcePool";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
-import { getMixdropSources } from "./encontreiLookup";
+import { getMixdropSources } from "../services/catalogueSources";
 
 const mixdropMemoryCache = new Map<string, { videoUrl: string; posterUrl: string; title: string; expiresAt: number }>();
 // Cache negativo curto (≤60s) só pra falha transitória do embed (429/5xx/

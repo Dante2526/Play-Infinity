@@ -66,9 +66,11 @@ test('Fase 4: GlobalSearchPage usa useDeferredValue + memo; GlobalCatalogPage e 
 
 test('Fase 5: NetflixPlayerSkin coalescência RAF + quantização 1% + isMutedRef no drag de brilho/volume', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
+  // Fase 1 da refatoração: os sliders de brilho/volume (com coalescência
+  // RAF) saíram da skin para o hook único src/hooks/useVerticalSlider.ts.
+  const slider = read('src/hooks/useVerticalSlider.ts');
   assert.match(skin, /const isMutedRef = useRef\(playerStatus\.muted\)/);
-  assert.match(skin, /const scheduleBrightnessUpdate = useCallback/);
-  assert.match(skin, /const scheduleVolumeUpdate = useCallback/);
-  assert.match(skin, /cancelAnimationFrame\(volumeRafRef\.current\)/);
-  assert.match(skin, /cancelAnimationFrame\(brightnessRafRef\.current\)/);
+  assert.match(slider, /const scheduleUpdate = useCallback/);
+  assert.match(slider, /requestAnimationFrame/);
+  assert.match(slider, /cancelAnimationFrame\(rafRef\.current\)/);
 });

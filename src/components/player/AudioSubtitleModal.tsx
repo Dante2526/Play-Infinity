@@ -1,0 +1,291 @@
+import React from "react";
+import {
+  MessageSquareText,
+  Subtitles,
+  X,
+  Check,
+  Volume2,
+} from "lucide-react";
+import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
+import type { useSubtitleCues } from "../../hooks/useSubtitleCues";
+
+// Modal de áudio (servidores) e legendas, com sincronia.
+// Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
+// sem mudança de comportamento/visual). Presentacional: estado e lógica
+// (playerStatus/sendCommand/handleMessage) continuam na skin.
+
+interface AudioSubtitleModalProps {
+  showAudioSubtitleModal: boolean;
+  setShowAudioSubtitleModal: React.Dispatch<React.SetStateAction<boolean>>;
+  displayAudioServers: NonNullable<NetflixPlayerSkinProps['serversList']>;
+  activeServerKey: string;
+  onServerChange: NetflixPlayerSkinProps['onServerChange'];
+  selectedServerBtnRef: React.RefObject<HTMLButtonElement | null>;
+  selectedSubtitle: ReturnType<typeof useSubtitleCues>['selectedSubtitle'];
+  chooseSubtitle: ReturnType<typeof useSubtitleCues>['chooseSubtitle'];
+  subtitleUrl: NetflixPlayerSkinProps['subtitleUrl'];
+  subtitleAlternatives: NetflixPlayerSkinProps['subtitleAlternatives'];
+  activeSubtitleIndex: number;
+  onSelectSubtitleAlternative: NetflixPlayerSkinProps['onSelectSubtitleAlternative'];
+  subtitleStatus: NetflixPlayerSkinProps['subtitleStatus'];
+  onRetrySubtitle: NetflixPlayerSkinProps['onRetrySubtitle'];
+  vttCues: ReturnType<typeof useSubtitleCues>['vttCues'];
+  vttFetching: boolean;
+  vttLoadFailed: boolean;
+  subtitleOffset: number;
+  updateSubtitleOffset: ReturnType<typeof useSubtitleCues>['updateSubtitleOffset'];
+  handleSnapSubtitleToSpeech: ReturnType<typeof useSubtitleCues>['handleSnapSubtitleToSpeech'];
+}
+
+export const AudioSubtitleModal: React.FC<AudioSubtitleModalProps> = ({
+  showAudioSubtitleModal,
+  setShowAudioSubtitleModal,
+  displayAudioServers,
+  activeServerKey,
+  onServerChange,
+  selectedServerBtnRef,
+  selectedSubtitle,
+  chooseSubtitle,
+  subtitleUrl,
+  subtitleAlternatives,
+  activeSubtitleIndex,
+  onSelectSubtitleAlternative,
+  subtitleStatus,
+  onRetrySubtitle,
+  vttCues,
+  vttFetching,
+  vttLoadFailed,
+  subtitleOffset,
+  updateSubtitleOffset,
+  handleSnapSubtitleToSpeech,
+}) => {
+  return (
+    <>
+  {/* ========================================================
+      MODAL: AUDIO & SUBTITLES (NETFLIX STYLE)
+      ======================================================== */}
+  {showAudioSubtitleModal && (
+    <div
+      onClick={(e) => {
+        e.stopPropagation();
+        setShowAudioSubtitleModal(false);
+      }}
+      className="absolute inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200 pointer-events-auto"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-sm sm:max-w-lg bg-[#161616]/95 border border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-2xl text-white space-y-3 sm:space-y-4 animate-in zoom-in-95 duration-200 pointer-events-auto max-h-[90%] overflow-y-auto"
+      >
+        {/* Cabeçalho */}
+        <div className="flex items-center justify-between border-b border-neutral-800 pb-2 sm:pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white">
+              <MessageSquareText className="w-4 h-4 stroke-[2]" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white leading-tight">Áudio + Servidor</h3>
+              <p className="text-xs text-neutral-400">Escolha o servidor e o idioma de reprodução</p>
+            </div>
+          </div>
+          <button
+            onClick={() => setShowAudioSubtitleModal(false)}
+            className="p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer"
+            title="Fechar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+          {/* Coluna de Áudio */}
+          <div className="space-y-2">
+            <h4 className="text-xs uppercase font-bold text-neutral-400 tracking-wider flex items-center gap-1.5 px-0.5">
+              <Volume2 className="w-3.5 h-3.5 text-neutral-400" />
+              Áudio / Servidor
+            </h4>
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              {displayAudioServers.map((srv) => {
+                const isSelected = activeServerKey === srv.key;
+                return (
+                  <button
+                    key={srv.key}
+                    ref={isSelected ? selectedServerBtnRef : null}
+                    onClick={() => onServerChange?.(srv.key)}
+                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border ${
+                      isSelected
+                        ? "bg-white text-black font-bold border-white shadow-lg shadow-white/20"
+                        : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
+                    }`}
+                  >
+                    <div className="flex flex-col pr-2 min-w-0">
+                      <span className="font-medium truncate">{srv.label || srv.name || srv.key}</span>
+                      {srv.badge && (
+                        <span className={`text-[10px] line-clamp-1 ${isSelected ? "text-neutral-700" : "text-neutral-400"}`}>
+                          {srv.badge}
+                        </span>
+                      )}
+                    </div>
+                    {isSelected && <Check className="w-4 h-4 text-black shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Coluna de Legendas */}
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <h4 className="text-xs uppercase font-bold text-neutral-400 tracking-wider flex items-center gap-1.5">
+                <Subtitles className="w-3.5 h-3.5 text-neutral-400" />
+                Legendas
+              </h4>
+              {(subtitleStatus === 'loading' || vttFetching) ? (
+                <span className="text-[10px] text-neutral-400 font-medium">Buscando...</span>
+              ) : vttCues.length > 0 && !vttLoadFailed ? (
+                <span className="text-[10px] text-emerald-400 font-semibold">PT-BR pronta</span>
+              ) : (subtitleStatus === 'unavailable' || vttLoadFailed) ? (
+                <span className="text-[10px] text-amber-400/90 font-medium">Indisponível</span>
+              ) : null}
+            </div>
+            <div className="space-y-1.5">
+              <button
+                onClick={() => chooseSubtitle("on")}
+                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
+                  selectedSubtitle === "on"
+                    ? "bg-gradient-to-r from-emerald-500/10 to-emerald-500/5 text-emerald-400 font-bold border-emerald-500/50 shadow-lg shadow-emerald-500/10"
+                    : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
+                }`}
+              >
+                <span>Ativada</span>
+                {selectedSubtitle === "on" && <Check className="w-4 h-4 shrink-0 text-emerald-400" />}
+              </button>
+
+              <button
+                onClick={() => chooseSubtitle("off")}
+                className={`w-full min-h-[44px] text-left px-4 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer border relative ${
+                  selectedSubtitle === "off"
+                    ? "bg-gradient-to-r from-rose-500/10 to-rose-500/5 text-rose-400 font-bold border-rose-500/50 shadow-lg shadow-rose-500/10"
+                    : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
+                }`}
+              >
+                <span>Desativada</span>
+                {selectedSubtitle === "off" && <Check className="w-4 h-4 shrink-0 text-rose-400" />}
+              </button>
+
+              {selectedSubtitle === "on" && (!subtitleUrl || vttLoadFailed) && subtitleStatus !== 'loading' && !vttFetching && (
+                <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300 space-y-2">
+                  <p className="leading-snug">Legenda PT-BR não encontrada para este título.</p>
+                  {onRetrySubtitle && (
+                    <button
+                      onClick={onRetrySubtitle}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Tentar buscar novamente
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Controles de Sincronia de Legenda */}
+              {selectedSubtitle === "on" && subtitleUrl && !vttLoadFailed && (
+                <div className="mt-4 pt-3 border-t border-white/10 space-y-2.5">
+                  {subtitleAlternatives.length > 1 && onSelectSubtitleAlternative && (
+                    <div>
+                      <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide mb-1.5">
+                        Versão da Legenda ({activeSubtitleIndex + 1}/{subtitleAlternatives.length})
+                      </p>
+                      <div className="flex gap-1.5">
+                        {subtitleAlternatives.map((alt, idx) => (
+                          <button
+                            key={alt.url}
+                            onClick={() => {
+                              updateSubtitleOffset(0);
+                              onSelectSubtitleAlternative(idx);
+                            }}
+                            className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                              idx === activeSubtitleIndex
+                                ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                                : "bg-white/5 hover:bg-white/10 border-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {alt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide">
+                      Sincronizar ({(subtitleOffset > 0 ? "+" : "") + subtitleOffset.toFixed(1)}s)
+                    </p>
+                    {subtitleOffset !== 0 && (
+                      <button
+                        onClick={() => updateSubtitleOffset(0)}
+                        className="text-[10px] text-orange-400 hover:text-orange-300 font-semibold cursor-pointer px-1.5 py-0.5"
+                      >
+                        Zerar
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    onClick={handleSnapSubtitleToSpeech}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold transition-colors cursor-pointer"
+                    title="Alinha automaticamente a fala mais próxima ao instante atual do vídeo"
+                  >
+                    Sincronizar na fala agora
+                  </button>
+
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <button
+                      onClick={() => updateSubtitleOffset(prev => prev - 1)}
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      title="Atrasar Legenda (-1s)"
+                    >
+                      -1s
+                    </button>
+                    <button
+                      onClick={() => updateSubtitleOffset(prev => prev - 0.2)}
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      title="Atrasar Legenda (-0.2s)"
+                    >
+                      -0.2s
+                    </button>
+                    <button
+                      onClick={() => updateSubtitleOffset(prev => prev + 0.2)}
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      title="Adiantar Legenda (+0.2s)"
+                    >
+                      +0.2s
+                    </button>
+                    <button
+                      onClick={() => updateSubtitleOffset(prev => prev + 1)}
+                      className="min-h-[44px] py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-neutral-300 transition-colors cursor-pointer"
+                      title="Adiantar Legenda (+1s)"
+                    >
+                      +1s
+                    </button>
+                  </div>
+                  <div className="text-[9px] text-neutral-500 text-center leading-tight">
+                    Toque em "Sincronizar na fala" quando ouvir a frase começar, ou ajuste fino (±0.2s).
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Botão de Fechar / Concluir */}
+        <button
+          onClick={() => setShowAudioSubtitleModal(false)}
+          className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+        >
+          Concluir
+        </button>
+      </div>
+    </div>
+  )}
+    </>
+  );
+};

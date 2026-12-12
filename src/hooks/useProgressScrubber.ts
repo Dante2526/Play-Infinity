@@ -1,0 +1,257 @@
+import { useState, useEffect, useRef, useCallback } from "react";
+import type React from "react";
+import { getTimelinePreviewImages } from "../services/tmdb";
+
+// Scrubber da timeline da skin: estado de arraste/hover, previews TMDB,
+// seek absoluto ao soltar (com transição e resume) e listeners globais
+// enquanto arrasta. Extraído de NetflixPlayerSkin.tsx (Fase 2 da
+// refatoração, sem mudança de comportamento).
+// sendCommand/handleUserActivity/getCurrentTime/onSeekOptimistic entram por
+// opções: são definidos depois do ponto de chamada na skin e as closures do
+// chamador são recriadas a cada render; o efeito global lê sempre a versão
+// mais recente via latestRef, sem re-registrar listeners a cada render.
+
+interface UseProgressScrubberOptions {
+  isLocked: boolean;
+  isRotated: boolean;
+  duration: number;
+  paused: boolean;
+  tmdbId?: number;
+  mediaId?: string | number;
+  isSeries: boolean;
+  season?: number;
+  episode?: number;
+  sendCommand: (command: Record<string, any>) => void;
+  handleUserActivity: () => void;
+  getCurrentTime: () => number;
+  onSeekOptimistic: (time: number) => void;
+}
+
+export function useProgressScrubber({
+  isLocked,
+  isRotated,
+  duration,
+  paused,
+  tmdbId,
+  mediaId,
+  isSeries,
+  season,
+  episode,
+  sendCommand,
+  handleUserActivity,
+  getCurrentTime,
+  onSeekOptimistic,
+}: UseProgressScrubberOptions) {
+  const latestRef = useRef({ sendCommand, handleUserActivity, getCurrentTime, onSeekOptimistic });
+  latestRef.current = { sendCommand, handleUserActivity, getCurrentTime, onSeekOptimistic };
+
+  // Controle de arraste da barra de progresso (scrubber) com fidelidade absoluta de toque
+  const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
+  const [scrubTime, setScrubTime] = useState<number>(0);
+  const scrubTimeRef = useRef<number>(0);
+  const seekOriginTimeRef = useRef<number>(0);
+  const lastSeekTargetRef = useRef<number>(0);
+  const lastSeekTimeRef = useRef<number>(0);
+  const wasPlayingBeforeScrubRef = useRef<boolean>(false);
+  const [isSeekingTransition, setIsSeekingTransition] = useState<boolean>(false);
+  const isSeekingTransitionRef = useRef<boolean>(false);
+  isSeekingTransitionRef.current = isSeekingTransition;
+  const seekTransitionTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const [hoverTime, setHoverTime] = useState<number | null>(null);
+  const [hoverPosPercent, setHoverPosPercent] = useState<number>(0);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const [timelinePreviews, setTimelinePreviews] = useState<string[]>([]);
+
+  // Carrega lista de miniaturas de cenas reais (TMDB) para prévia na barra de progresso
+  useEffect(() => {
+    let isMounted = true;
+    const fetchPreviews = async () => {
+      const targetId = tmdbId || (mediaId && !String(mediaId).startsWith('tt') ? Number(mediaId) : null);
+      if (!targetId || isNaN(targetId)) {
+        if (isMounted) setTimelinePreviews([]);
+        return;
+      }
+      try {
+        const imgs = await getTimelinePreviewImages(
+          targetId,
+          isSeries ? 'tv' : 'movie',
+          isSeries ? season : undefined,
+          isSeries ? episode : undefined
+        );
+        if (isMounted && imgs.length > 0) {
+          setTimelinePreviews(imgs);
+          // Pré-carrega as 12 primeiras imagens na memória para troca sem delay
+          imgs.slice(0, 12).forEach((url) => {
+            const preImg = new Image();
+            preImg.src = url;
+          });
+        }
+      } catch (err) {
+        console.warn("[NetflixPlayerSkin] Erro ao carregar miniaturas de timeline:", err);
+      }
+    };
+
+    fetchPreviews();
+    return () => { isMounted = false; };
+  }, [tmdbId, mediaId, isSeries, season, episode]);
+
+  // Controle da Barra de Progresso (Scrubber) com Fidelidade de Toque e Suporte a Rotação
+  const getTimeFromEvent = useCallback((clientX: number, clientY: number): number => {
+    if (!progressBarRef.current || duration <= 0) return 0;
+    const rect = progressBarRef.current.getBoundingClientRect();
+    let pos = 0;
+    if (isRotated) {
+      // Quando a tela está rotacionada 90° em modo paisagem, o eixo visual da barra acompanha o eixo Y da tela física
+      const h = rect.height || 1;
+      pos = Math.max(0, Math.min(1, (clientY - rect.top) / h));
+    } else {
+      const w = rect.width || 1;
+      pos = Math.max(0, Math.min(1, (clientX - rect.left) / w));
+    }
+    return pos * duration;
+  }, [isRotated, duration]);
+
+  const handleProgressBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!progressBarRef.current || duration <= 0) return;
+    const time = getTimeFromEvent(e.clientX, e.clientY);
+    const posPercent = (time / duration) * 100;
+    setHoverPosPercent(posPercent);
+    setHoverTime(time);
+
+    if (isScrubbing) {
+      scrubTimeRef.current = time;
+      setScrubTime(time);
+    }
+  };
+
+  const handleProgressBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (isLocked || duration <= 0) return;
+    wasPlayingBeforeScrubRef.current = !paused;
+    const time = getTimeFromEvent(e.clientX, e.clientY);
+    const posPercent = (time / duration) * 100;
+    setHoverPosPercent(posPercent);
+    setHoverTime(time);
+    scrubTimeRef.current = time;
+    setIsScrubbing(true);
+    setScrubTime(time);
+  };
+
+  const handleProgressBarTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (isLocked || duration <= 0) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    wasPlayingBeforeScrubRef.current = !paused;
+    const time = getTimeFromEvent(touch.clientX, touch.clientY);
+    const posPercent = (time / duration) * 100;
+    setHoverPosPercent(posPercent);
+    setHoverTime(time);
+    scrubTimeRef.current = time;
+    setIsScrubbing(true);
+    setScrubTime(time);
+  };
+
+  useEffect(() => {
+    const handleGlobalMouseMove = (e: MouseEvent) => {
+      if (!isScrubbing) return;
+      const time = getTimeFromEvent(e.clientX, e.clientY);
+      const posPercent = (time / duration) * 100;
+      setHoverPosPercent(posPercent);
+      setHoverTime(time);
+      scrubTimeRef.current = time;
+      setScrubTime(time);
+    };
+
+    const handleGlobalTouchMove = (e: TouchEvent) => {
+      if (!isScrubbing) return;
+      if (e.cancelable) e.preventDefault();
+      const touch = e.touches[0];
+      if (!touch) return;
+      const time = getTimeFromEvent(touch.clientX, touch.clientY);
+      const posPercent = (time / duration) * 100;
+      setHoverPosPercent(posPercent);
+      setHoverTime(time);
+      scrubTimeRef.current = time;
+      setScrubTime(time);
+    };
+
+    const handleGlobalMouseUp = (e: MouseEvent) => {
+      if (!isScrubbing) return;
+      const time = scrubTimeRef.current;
+      seekOriginTimeRef.current = latestRef.current.getCurrentTime();
+      lastSeekTargetRef.current = time;
+      lastSeekTimeRef.current = Date.now();
+      const shouldResume = wasPlayingBeforeScrubRef.current;
+
+      latestRef.current.sendCommand({ type: "SEEK_ABSOLUTE", time, resumePlay: shouldResume });
+      latestRef.current.onSeekOptimistic(time);
+      setIsScrubbing(false);
+      setHoverTime(null);
+      setIsSeekingTransition(true);
+
+      if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
+      seekTransitionTimerRef.current = setTimeout(() => {
+        setIsSeekingTransition(false);
+      }, 1400);
+      latestRef.current.handleUserActivity();
+    };
+
+    const handleGlobalTouchEnd = (e: TouchEvent) => {
+      if (!isScrubbing) return;
+      const time = scrubTimeRef.current;
+      seekOriginTimeRef.current = latestRef.current.getCurrentTime();
+      lastSeekTargetRef.current = time;
+      lastSeekTimeRef.current = Date.now();
+      const shouldResume = wasPlayingBeforeScrubRef.current;
+
+      latestRef.current.sendCommand({ type: "SEEK_ABSOLUTE", time, resumePlay: shouldResume });
+      latestRef.current.onSeekOptimistic(time);
+      setIsScrubbing(false);
+      setHoverTime(null);
+      setIsSeekingTransition(true);
+
+      if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
+      seekTransitionTimerRef.current = setTimeout(() => {
+        setIsSeekingTransition(false);
+      }, 1400);
+      latestRef.current.handleUserActivity();
+    };
+
+    if (isScrubbing) {
+      window.addEventListener("mousemove", handleGlobalMouseMove);
+      window.addEventListener("mouseup", handleGlobalMouseUp);
+      window.addEventListener("touchmove", handleGlobalTouchMove, { passive: false });
+      window.addEventListener("touchend", handleGlobalTouchEnd);
+      window.addEventListener("touchcancel", handleGlobalTouchEnd);
+    }
+
+    return () => {
+      window.removeEventListener("mousemove", handleGlobalMouseMove);
+      window.removeEventListener("mouseup", handleGlobalMouseUp);
+      window.removeEventListener("touchmove", handleGlobalTouchMove);
+      window.removeEventListener("touchend", handleGlobalTouchEnd);
+      window.removeEventListener("touchcancel", handleGlobalTouchEnd);
+    };
+  }, [isScrubbing, getTimeFromEvent, duration]);
+
+  return {
+    isScrubbing,
+    scrubTime,
+    isSeekingTransition,
+    setIsSeekingTransition,
+    isSeekingTransitionRef,
+    seekTransitionTimerRef,
+    seekOriginTimeRef,
+    lastSeekTargetRef,
+    lastSeekTimeRef,
+    hoverTime,
+    setHoverTime,
+    hoverPosPercent,
+    progressBarRef,
+    timelinePreviews,
+    handleProgressBarMouseMove,
+    handleProgressBarMouseDown,
+    handleProgressBarTouchStart,
+  };
+}

@@ -282,3 +282,77 @@ export function formatEpisodeAirDate(airDate?: string | null): string | null {
   const [, , month, day] = match;
   return `${day}/${month}`;
 }
+
+export function formatTime(sec: number): string {
+  if (isNaN(sec) || sec < 0) return "00:00";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) {
+    return `${h}:${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
+  }
+  return `${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
+// Extrai o link src caso o usuário ou sistema tenha passado um <iframe> completo
+export function extractSrcFromInput(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed.startsWith("<iframe") || trimmed.includes("<iframe")) {
+    const match = trimmed.match(/src=["']([^"']+)["']/i);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  return trimmed;
+}
+
+export function parseMediaFromUrl(url: string) {
+  if (url.includes("/api/anime-stream")) {
+    try {
+      const parsed = new URL(url, "http://localhost");
+      const type = parsed.searchParams.get("type");
+      const id = parsed.searchParams.get("id") || "";
+      const season = parseInt(parsed.searchParams.get("s") || "1", 10);
+      const episode = parseInt(parsed.searchParams.get("e") || "1", 10);
+      return {
+        isSeries: type !== "movie",
+        id,
+        season: isNaN(season) ? 1 : season,
+        episode: isNaN(episode) ? 1 : episode,
+      };
+    } catch (e) { console.warn("Silenced error:", e); }
+  }
+
+  const isSeries = url.includes("/tv/") || url.includes("/tvshow/") || url.includes("/serie") || url.includes("/series");
+
+  const tvPattern = /\/(?:tv|tvshow|serie|series)\/([a-zA-Z0-9_-]+)(?:\/(\d+)\/(\d+))?/i;
+  const tvMatch = url.match(tvPattern);
+
+  const moviePattern = /\/(?:movie|filme)\/([a-zA-Z0-9_-]+)/i;
+  const movieMatch = url.match(moviePattern);
+
+  if (tvMatch) {
+    return {
+      isSeries: true,
+      id: tvMatch[1],
+      season: tvMatch[2] ? parseInt(tvMatch[2], 10) : 1,
+      episode: tvMatch[3] ? parseInt(tvMatch[3], 10) : 1,
+    };
+  }
+
+  if (movieMatch) {
+    return {
+      isSeries: false,
+      id: movieMatch[1],
+      season: 1,
+      episode: 1,
+    };
+  }
+
+  return {
+    isSeries,
+    id: "",
+    season: 1,
+    episode: 1,
+  };
+}

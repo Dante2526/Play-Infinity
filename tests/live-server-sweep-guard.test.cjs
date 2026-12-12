@@ -123,13 +123,16 @@ test.skip('guard: externalCatalog promove fonte com AAC para Servidor 1 quando S
 });
 
 test('guard: LivePlayerModal mantém servidor dead selecionável e probe falho vira unknown', () => {
+  // Fase 2 da refatoração: menu/probe saíram do modal para LiveServerMenu/useEmbedProbe.
   const modalSrc = read('src/components/LivePlayerModal.tsx');
+  const menuSrc = read('src/components/live/LiveServerMenu.tsx');
+  const probeSrc = read('src/hooks/useEmbedProbe.ts');
   // Contrato batch2: dead NÃO some do menu (probe pode errar) — fica riscado
   // e selecionável manualmente, com aviso; auto-troca só em dead confirmado.
-  assert.ok(modalSrc.includes("const isDead = status === 'dead'"), 'menu marca servidor dead sem removê-lo');
+  assert.ok(menuSrc.includes("const isDead = status === 'dead'"), 'menu marca servidor dead sem removê-lo');
   assert.ok(modalSrc.includes('tentando mesmo assim'), 'seleção manual de dead avisa e tenta');
-  assert.ok(modalSrc.includes("if (status !== 'dead') return;"), 'auto-troca só em dead confirmado');
+  assert.ok(probeSrc.includes("if (status !== 'dead') return;"), 'auto-troca só em dead confirmado');
   // Catch do probe (rede/HTTP inválido) é inconclusivo: unknown, nunca dead.
-  assert.ok(modalSrc.includes("[idx]: 'unknown'"), 'catch do probe define status como unknown');
-  assert.ok(!modalSrc.includes("[idx]: 'dead'"), 'catch do probe nunca marca dead');
+  assert.ok(probeSrc.includes("[idx]: 'unknown'"), 'catch do probe define status como unknown');
+  assert.ok(!probeSrc.includes("[idx]: 'dead'"), 'catch do probe nunca marca dead');
 });

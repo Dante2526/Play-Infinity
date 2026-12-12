@@ -95,7 +95,8 @@ test('Capacitor PiP: PiPPlugin.java expõe setPlayingStatus e setVideoPlaying, M
   const mainJava = read('android/app/src/main/java/com/playinfinity/app/MainActivity.java');
   const playVec = read('android/app/src/main/res/drawable/ic_pip_play.xml');
   const pauseVec = read('android/app/src/main/res/drawable/ic_pip_pause.xml');
-  const liveSrc = read('src/components/LivePlayerModal.tsx');
+  // Fase 2 da refatoração: PiP/mini player saiu do modal para useLiveMiniPlayer.
+  const liveSrc = read('src/hooks/useLiveMiniPlayer.ts');
   const vodSrc = read('src/components/VideoPlayerModal.tsx');
   const skinSrc = read('src/components/NetflixPlayerSkin.tsx');
 

@@ -244,11 +244,13 @@ test('wiring: skin carimba identidade no status e guarda o save; modal usa ref e
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /identity: currentIdentityRef\.current/);
   assert.match(skin, /shouldSaveProgressForIdentity\(playerStatus\.identity, currentIdentity\)/);
-  assert.match(skin, /subtitleManuallyChosenRef/);
+  // Escolha manual de legenda mora em useSubtitleCues (Fase 2 da refatoração)
+  assert.match(read('src/hooks/useSubtitleCues.ts'), /subtitleManuallyChosenRef/);
 
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /activeIframeUrlRef\.current \|\| ""\)/);
   assert.doesNotMatch(modal, /test\(activeIframeUrl \|\| ""\)/);
   assert.match(modal, /extractEpoch !== serverSelectionEpochRef\.current/);
-  assert.match(modal, /maxEpisodeNumber\(filteredSeasonEpisodes\)/);
+  const seasonHook = read('src/hooks/useSeasonEpisodes.ts');
+  assert.match(seasonHook, /maxEpisodeNumber\(filteredSeasonEpisodes\)/);
 });

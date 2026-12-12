@@ -10,7 +10,8 @@ const REPO = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
 
 test('Bug 1: handleSkipIntro/handleUndoSkip não duplicam salto em servidores integrados e sendCommand isola variantes legadas', () => {
-  const modal = read('src/components/VideoPlayerModal.tsx');
+  // Fase 4: skip intro saiu do modal para src/hooks/useEpisodeNavigation.ts.
+  const modal = read('src/hooks/useEpisodeNavigation.ts');
   const skipStart = modal.indexOf('const handleSkipIntro =');
   const skipEnd = modal.indexOf('const handleChangeSkipDuration =');
   assert.ok(skipStart !== -1 && skipEnd > skipStart);

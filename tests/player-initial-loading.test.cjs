@@ -10,7 +10,7 @@ test('skin keeps loading for empty paused status and permits ready paused media'
  }
 });
 test('internal status treats unattached paused video as loading',()=>{
- for(const file of ['server/services/byse/core.ts','server/routes/streamtapeRoutes.ts','server/routes/videoScrapers.ts']) {
+ for(const file of ['server/services/byse/core.ts','server/routes/streamtapeRoutes.ts','server/routes/watchplayerRoutes.ts']) {
  const src=fs.readFileSync(file,'utf8');
  const expression=src.match(/buffering: ([^\n\r]+),/)[1];
  assert.equal(vm.runInNewContext(expression,{v:{readyState:0,duration:0,currentTime:0,paused:true}}),true,file);

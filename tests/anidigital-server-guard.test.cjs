@@ -3,8 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-test('VideoPlayerModal guarda: srv_anidigital só é injetado se isAnimeMedia for true', () => {
-  const modalCode = fs.readFileSync(path.join(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
+test('playerServers guarda: srv_anidigital só é injetado se isAnimeMedia for true', () => {
+  // Fase 4: construção da lista de servidores saiu do modal para
+  // src/services/playerServers.ts (buildPlayerServers).
+  const modalCode = fs.readFileSync(path.join(__dirname, '../src/services/playerServers.ts'), 'utf8');
   // Verifica se a guarda inclui isAnimeMedia
   assert.match(
     modalCode,

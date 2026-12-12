@@ -111,7 +111,8 @@ test('cenário 5: quando não é série (filmes), computeNextEpisode retorna nul
 test('cenário 6: transição de fim de temporada (ex: Você S1E10 -> S2E1) via voz, botão e handleEpisodeChange', () => {
   const fs = require('node:fs');
   const skinSrc = fs.readFileSync(path.join(__dirname, '../src/components/NetflixPlayerSkin.tsx'), 'utf8');
-  const modalSrc = fs.readFileSync(path.join(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
+  // Fase 4: handleEpisodeChange saiu do modal para src/hooks/useEpisodeNavigation.ts.
+  const modalSrc = fs.readFileSync(path.join(__dirname, '../src/hooks/useEpisodeNavigation.ts'), 'utf8');
 
   // 1. Comando de voz NEXT_EPISODE deve delegar para handlePlayNextRef (que respeita nextEpisode.isNextSeason)
   assert.match(skinSrc, /case 'NEXT_EPISODE':[\s\S]*?handlePlayNextRef\.current\(\)/);

@@ -4,33 +4,39 @@ export const __NIXPLAY_TOTAL_EPISODES_VERSION__ = "2.1.0";
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import {
-  X, Play, Loader2, AlertCircle, RefreshCw, ExternalLink,
+  X, Play, AlertCircle, RefreshCw, ExternalLink,
   Check, Sparkles, Radio, ShieldCheck,
-  Tv, Film, ChevronLeft, ChevronRight, ChevronDown, Layers, Maximize2, Minimize2, FastForward,
-  SkipForward, RotateCcw, PictureInPicture2, Pause
+  ChevronDown, Minimize2, PictureInPicture2
 } from "lucide-react";
 import { NetflixPlayerSkin, NextMovieInfo } from "./NetflixPlayerSkin";
+import { ModalMiniHeader } from "./player/ModalMiniHeader";
+import { ModalHeader } from "./player/ModalHeader";
+import { ModalSeasonEpisodePicker } from "./player/ModalSeasonEpisodePicker";
+import { ModalNotices } from "./player/ModalNotices";
+import { ModalLoadingOverlay } from "./player/ModalLoadingOverlay";
 export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, isSeasonEpisodeReleased, normalizeVisibleServerKey, filterVisibleServers, maxEpisodeNumber, nextAvailableEpisodeNumber, shouldMarkWatchedOnAdvance } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterVisibleServers, nextAvailableEpisodeNumber, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
+export { isSuperflixUrl } from "../utils/playerServerKeys";
+import { fetchBlockedServers } from "../services/serverBlocksClient";
+import { useNextMovieInfo } from "../hooks/useNextMovieInfo";
+import { useProviderFileIds } from "../hooks/useProviderFileIds";
+import { useSubtitleLookup } from "../hooks/useSubtitleLookup";
+import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
+import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
+import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import {
-  isEpisodeWatched,
-  markEpisodeWatched,
-  toggleEpisodeWatched,
-  markSeasonWatched,
-  isSeasonFullyWatched,
-  getSeasonWatchedCount
+  markEpisodeWatched
 } from "../services/watchedEpisodes";
 import { isServerBlacklisted } from "../data/serverBlacklist";
-import { getSeasonDetails, getDetails, getCollection, resolveCardIdentity, searchMulti, TMDBDetails, Season } from "../services/tmdb";
-import { sagas } from "../data/sagas";
+import { resolveCardIdentity, searchMulti, TMDBDetails, Season } from "../services/tmdb";
 import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
-import { findMovieByTmdbId, findEpisode, buildMixdropStreamUrl } from "../services/encontreiCatalog";
-import { getAvailableEpisodes, getAvailableSeasonsForSeries } from "../services/episodeAvailability";
-import { getApiBaseUrl } from "../utils/apiBaseUrl";
+import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
+import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../services/playbackHealth";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { Capacitor } from '@capacitor/core';
@@ -38,19 +44,6 @@ import { PiP } from '../utils/pipPlugin';
 import { StatusBar } from '../utils/statusBar';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { Chromecast } from '@caprockapps/capacitor-chromecast';
-
-// Saimo TV VOD tem duas variantes de servidor (srv_saimo_hls = ABR +
-// multi-áudio, srv_saimo_mp4 = início rápido). A chave legada srv_saimo
-// (APKs antigos / URLs salvas) é tratada por todas as verificações.
-const isSaimoServerKey = (key: string | null | undefined): boolean =>
-  key === 'srv_saimo' || key === 'srv_saimo_hls' || key === 'srv_saimo_mp4';
-
-// AnimesDigital: catálogo de anime FHD por HLS direto da CDN
-// (SRV que sempre usa a skin Netflix — wrapper próprio com protocolo WATCHPLAY).
-const isAnidigitalServerKey = (key: string | null | undefined): boolean => key === 'srv_anidigital';
-const isSkinSupportedServerKey = (key: string | null | undefined): boolean =>
-  key === 'srv_watchplay' || key === 'srv_vip' || key === 'srv_mixdrop' ||
-  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidsrc' || key === 'srv_vidmoly' || key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
 
 interface VideoPlayerModalProps {
   isOpen: boolean;
@@ -89,138 +82,6 @@ interface VideoPlayerModalProps {
     isAnime?: boolean,
     serverKey?: string
   ) => void;
-}
-
-function formatTime(sec: number): string {
-  if (isNaN(sec) || sec < 0) return "00:00";
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = Math.floor(sec % 60);
-  if (h > 0) {
-    return `${h}:${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
-  }
-  return `${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
-}
-
-// Extrai o link src caso o usuário ou sistema tenha passado um <iframe> completo
-function extractSrcFromInput(input: string): string {
-  const trimmed = input.trim();
-  if (trimmed.startsWith("<iframe") || trimmed.includes("<iframe")) {
-    const match = trimmed.match(/src=["']([^"']+)["']/i);
-    if (match && match[1]) {
-      return match[1];
-    }
-  }
-  return trimmed;
-}
-
-const SUPERFLIX_REGEX = /superflix[a-z0-9-]*\.(top|net|org|com|shop|site|app|api|online|link|xyz|cc|to|vip|pro)/i;
-
-// Cache em memória dos server blocks por tmdbId (TTL curto + invalidação instantânea)
-const _serverBlocksCache = new Map<number, { timestamp: number; keys: Set<string> }>();
-const SERVER_BLOCKS_CACHE_TTL = 15 * 1000;
-
-if (typeof window !== "undefined") {
-  window.addEventListener("playinfinity:server_blocks_changed", () => {
-    _serverBlocksCache.clear();
-  });
-}
-
-function isBlockedByAdmin(key: string | null | undefined, blockedSet: Set<string>): boolean {
-  if (!key || blockedSet.size === 0) return false;
-  if (blockedSet.has(key)) return true;
-  if (blockedSet.has("srv_saimo") && isSaimoServerKey(key)) return true;
-  return false;
-}
-
-/**
- * Busca lista de server_keys bloqueados para um tmdbId.
- * Retorna Set vazio se não há blocks ou se fetch falha.
- */
-async function fetchBlockedServers(tmdbId: number | string | undefined, forceRefresh = false): Promise<Set<string>> {
-  if (!tmdbId) return new Set();
-  const id = Number(tmdbId);
-  if (isNaN(id)) return new Set();
-
-  const cached = _serverBlocksCache.get(id);
-  if (!forceRefresh && cached && Date.now() - cached.timestamp < SERVER_BLOCKS_CACHE_TTL) {
-    return cached.keys;
-  }
-
-  // Timeout curto fail-open: a escolha do servidor aguarda esta lista, e
-  // um /api/server-blocks pendurado (VPS reiniciando) travava a abertura
-  // para sempre, sem watchdog (ele só existe com iframe montado).
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 2500);
-  try {
-    const res = await fetch(`/api/server-blocks?tmdb_id=${id}&_t=${Date.now()}`, { cache: "no-store", signal: controller.signal });
-    if (!res.ok) return cached?.keys || new Set();
-    const data = await res.json();
-    const keys = new Set<string>(data.blockedServerKeys || []);
-    _serverBlocksCache.set(id, { timestamp: Date.now(), keys });
-    return keys;
-  } catch {
-    return cached?.keys || new Set();
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-export function isSuperflixUrl(url: string): boolean {
-  if (!url) return false;
-  const lower = url.toLowerCase();
-  return SUPERFLIX_REGEX.test(url) || lower.includes("superflix") || lower.includes("sfapi");
-}
-
-function parseMediaFromUrl(url: string) {
-  if (url.includes("/api/anime-stream")) {
-    try {
-      const parsed = new URL(url, "http://localhost");
-      const type = parsed.searchParams.get("type");
-      const id = parsed.searchParams.get("id") || "";
-      const season = parseInt(parsed.searchParams.get("s") || "1", 10);
-      const episode = parseInt(parsed.searchParams.get("e") || "1", 10);
-      return {
-        isSeries: type !== "movie",
-        id,
-        season: isNaN(season) ? 1 : season,
-        episode: isNaN(episode) ? 1 : episode,
-      };
-    } catch (e) { console.warn("Silenced error:", e); }
-  }
-
-  const isSeries = url.includes("/tv/") || url.includes("/tvshow/") || url.includes("/serie") || url.includes("/series");
-
-  const tvPattern = /\/(?:tv|tvshow|serie|series)\/([a-zA-Z0-9_-]+)(?:\/(\d+)\/(\d+))?/i;
-  const tvMatch = url.match(tvPattern);
-
-  const moviePattern = /\/(?:movie|filme)\/([a-zA-Z0-9_-]+)/i;
-  const movieMatch = url.match(moviePattern);
-
-  if (tvMatch) {
-    return {
-      isSeries: true,
-      id: tvMatch[1],
-      season: tvMatch[2] ? parseInt(tvMatch[2], 10) : 1,
-      episode: tvMatch[3] ? parseInt(tvMatch[3], 10) : 1,
-    };
-  }
-
-  if (movieMatch) {
-    return {
-      isSeries: false,
-      id: movieMatch[1],
-      season: 1,
-      episode: 1,
-    };
-  }
-
-  return {
-    isSeries,
-    id: "",
-    season: 1,
-    episode: 1,
-  };
 }
 
 export function VideoPlayerModal({
@@ -282,128 +143,9 @@ export function VideoPlayerModal({
     [resolvedAsMovie, correctedMovieId, tmdbId]
   );
 
-  // === MixDrop: fileId por episódio ===
-  // Mapa (tv:{tmdbId}:{season}:{episode} | movie:{tmdbId}) → fileId.
-  // Evita reutilizar o fileId do episódio ANTERIOR na troca de EPs —
-  // causa raiz do oscilação E6/E5 no console e do EP não avançar.
-  const [mixdropFileIds, setMixdropFileIds] = useState<Record<string, string | null>>({});
-  const mixdropFileIdsRef = useRef(mixdropFileIds);
-  mixdropFileIdsRef.current = mixdropFileIds;
-  const [mixdropVizerFileIds, setMixdropVizerFileIds] = useState<Record<string, string | null>>({});
-  const mixdropVizerFileIdsRef = useRef(mixdropVizerFileIds);
-  mixdropVizerFileIdsRef.current = mixdropVizerFileIds;
-  const [mixdropEncontreiFileIds, setMixdropEncontreiFileIds] = useState<Record<string, string | null>>({});
-  const [streamtapeFileIds, setStreamtapeFileIds] = useState<Record<string, string | null>>({});
-  const streamtapeFileIdsRef = useRef(streamtapeFileIds);
-  streamtapeFileIdsRef.current = streamtapeFileIds;
-  const mixdropLookupInflightRef = useRef<Map<string, Promise<string | null>>>(new Map());
-  const mixdropFileId = useMemo(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!lookupId) return null;
-    const key = mediaType === "series" && !resolvedAsMovie ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-    return key in mixdropFileIds ? mixdropFileIds[key] : null;
-  }, [mixdropFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
-
-  const mixdropVizerFileId = useMemo(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!lookupId) return null;
-    const key = mediaType === "series" && !resolvedAsMovie ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-    return key in mixdropVizerFileIds ? mixdropVizerFileIds[key] : null;
-  }, [mixdropVizerFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
-
-  const mixdropEncontreiFileId = useMemo(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!lookupId) return null;
-    const key = mediaType === "series" && !resolvedAsMovie ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-    return key in mixdropEncontreiFileIds ? mixdropEncontreiFileIds[key] : null;
-  }, [mixdropEncontreiFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
-
-  const streamtapeFileId = useMemo(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!lookupId) return null;
-    const key = mediaType === "series" && !resolvedAsMovie ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-    return key in streamtapeFileIds ? streamtapeFileIds[key] : null;
-  }, [streamtapeFileIds, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie]);
-
-  // Resolve (e cacheia no mapa) o fileId do MixDrop de um episódio específico.
-  // Quando o card chegou marcado como série mas é um filme (resolvedAsMovie),
-  // consulta o catálogo como filme usando o id correto (effectiveMovieId).
-  const lookupMixdropFileId = useCallback(
-    async (s: number, e: number, refresh: boolean = false): Promise<string | null> => {
-      const lookupId = effectiveMovieId || tmdbId;
-      if (!lookupId) return null;
-      const lookupMode = mediaType === "series" && !resolvedAsMovie ? "tv" : "movie";
-      const key = lookupMode === "tv" ? `tv:${lookupId}:${s}:${e}` : `movie:${lookupId}`;
-      if (!refresh && key in mixdropFileIdsRef.current) return mixdropFileIdsRef.current[key];
-      if (mixdropLookupInflightRef.current.has(key)) {
-        return await mixdropLookupInflightRef.current.get(key)!;
-      }
-      const inflightPromise = (async () => {
-        try {
-          const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : undefined;
-          const res = lookupMode === "tv"
-            ? await findEpisode(lookupId, s, e, refresh, cleanTitle || undefined)
-            : await findMovieByTmdbId(lookupId, refresh, cleanTitle || undefined);
-          const result = res?.mixdrop ?? null;
-          const vizerResult = res?.mixdrop_vizer ?? null;
-          const encontreiResult = res?.mixdrop_encontrei ?? null;
-          const stapeResult = res?.streamtape ?? null;
-          const srcLabel = (res?.source || "catálogo local").toUpperCase();
-
-          if (result) {
-            console.log(
-              `%c[MixDrop Rastreio] 🔎 Origem: ${srcLabel} | fileId: ${result} ${lookupMode === "tv" ? `(S${s}E${e})` : ""}`,
-              "background:#0284c7;color:#fff;font-weight:bold;padding:3px 8px;border-radius:4px;"
-            );
-          }
-
-          // Awaiting callers must see the exact episode IDs before React renders.
-          mixdropFileIdsRef.current = { ...mixdropFileIdsRef.current, [key]: result };
-          streamtapeFileIdsRef.current = { ...streamtapeFileIdsRef.current, [key]: stapeResult };
-          setMixdropFileIds(prev => ({ ...prev, [key]: result }));
-          setMixdropVizerFileIds(prev => ({ ...prev, [key]: vizerResult }));
-          setMixdropEncontreiFileIds(prev => ({ ...prev, [key]: encontreiResult }));
-          setStreamtapeFileIds(prev => ({ ...prev, [key]: stapeResult }));
-          return result;
-        } catch {
-          return null;
-        } finally {
-          mixdropLookupInflightRef.current.delete(key);
-        }
-      })();
-      mixdropLookupInflightRef.current.set(key, inflightPromise);
-      return await inflightPromise;
-    },
-    [tmdbId, mediaType, effectiveMovieId, resolvedAsMovie, title]
-  );
-
-  // Busca o fileId do MixDrop do episódio atual no catálogo encontrei.me (HD, sem marca d'água)
-  useEffect(() => {
-    const lookupId = effectiveMovieId || tmdbId;
-    if (!isOpen || !lookupId) return;
-    let cancelled = false;
-
-    const lookupMode = mediaType === "series" && !resolvedAsMovie ? "tv" : "movie";
-    const key = lookupMode === "tv" ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
-
-    // Se o fileId deste episódio já foi resolvido, nada a fazer (evita refetch/spam)
-    if (key in mixdropFileIdsRef.current) return;
-
-    const lookupMixdrop = async () => {
-      const result = await lookupMixdropFileId(season, episode);
-      if (cancelled) return;
-      console.log(
-        result
-          ? `[MixDrop] fileId HD: ${result} ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
-          : `[MixDrop] Sem fileId ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
-      );
-    };
-
-    lookupMixdrop();
-    // CLEANUP: React chama quando deps mudam → cancela este lookup
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie, lookupMixdropFileId]);
+  // Lookups de fileId MixDrop/StreamTape por episódio (hook extraído na Fase 2)
+  const { mixdropFileIdsRef, streamtapeFileIdsRef, mixdropFileId, streamtapeFileId, lookupMixdropFileId } =
+    useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode, effectiveMovieId, resolvedAsMovie, title });
 
   // Info de disponibilidade de episódios (verifiedFromCatalog === true => resposta
   // definitiva do catálogo local; false => sondagem de rede, não ocultar eps do TMDB)
@@ -766,108 +508,7 @@ export function VideoPlayerModal({
     }
   }, [isOpen, resolvedId, error]);
 
-  // ========================================================
-  // RECURSO: DETECÇÃO DE CONTINUAÇÃO DE FILMES (SAGAS / SEQUEL)
-  // ========================================================
-  const [nextMovieInfo, setNextMovieInfo] = useState<NextMovieInfo | null>(null);
-
-  useEffect(() => {
-    if (!isOpen || isSeries) {
-      setNextMovieInfo(null);
-      return;
-    }
-
-    const currentMovieId = tmdbId || (resolvedId && !resolvedId.startsWith('tt') ? Number(resolvedId) : null);
-    if (!currentMovieId) return;
-
-    let isMounted = true;
-    const resolveSequel = async () => {
-      try {
-        // 1º Nível (Oficial TMDB): Coleção oficial da franquia diretamente dos estúdios
-        const movieData = await getDetails(Number(currentMovieId), 'movie');
-        if (movieData && (movieData as any).belongs_to_collection) {
-          const colId = (movieData as any).belongs_to_collection.id;
-          const colData = await getCollection(colId);
-          if (colData && colData.parts) {
-            const parts = (colData.parts || []).sort((a: any, b: any) =>
-              (a.release_date || '').localeCompare(b.release_date || '')
-            );
-            const cIdx = parts.findIndex((p: any) => p.id === Number(currentMovieId));
-            if (cIdx !== -1 && cIdx < parts.length - 1) {
-              const nextPart = parts[cIdx + 1];
-              const nextDetails = await getDetails(nextPart.id, 'movie').catch(() => null);
-              if (isMounted) {
-                setNextMovieInfo({
-                  id: nextPart.id,
-                  title: nextDetails?.title || nextPart.title,
-                  backdrop_path: nextDetails?.backdrop_path || nextPart.backdrop_path || undefined,
-                  poster_path: nextDetails?.poster_path || nextPart.poster_path || undefined,
-                  overview: nextDetails?.overview || nextPart.overview,
-                  release_date: nextDetails?.release_date || nextPart.release_date,
-                  sagaTitle: colData.name || "Coleção da Franquia",
-                  imdb_id: nextDetails?.imdb_id,
-                });
-                return;
-              }
-            }
-          }
-        }
-
-
-
-        // 2º Nível: Catálogo local de sagas.ts como retaguarda
-        const sagaMatch = sagas.find(s => s.movies.includes(Number(currentMovieId)));
-        if (sagaMatch) {
-          const idx = sagaMatch.movies.indexOf(Number(currentMovieId));
-          if (idx !== -1 && idx < sagaMatch.movies.length - 1) {
-            const nextId = sagaMatch.movies[idx + 1];
-            const details = await getDetails(nextId, 'movie');
-            if (isMounted && details) {
-              setNextMovieInfo({
-                id: nextId,
-                title: details.title || `Parte ${idx + 2}`,
-                backdrop_path: details.backdrop_path,
-                poster_path: details.poster_path,
-                overview: details.overview,
-                release_date: details.release_date,
-                sagaTitle: sagaMatch.title,
-              });
-              return;
-            }
-          }
-        }
-      } catch (e) {
-        console.warn("[VideoPlayerModal] Erro ao resolver sequência de filme:", e);
-      }
-      if (isMounted) setNextMovieInfo(null);
-    };
-
-    resolveSequel();
-    return () => { isMounted = false; };
-  }, [isOpen, isSeries, tmdbId, resolvedId]);
-
-  const handlePlayNextMovie = useCallback((movie: NextMovieInfo) => {
-    if (onPlayMovie) {
-      onPlayMovie(
-        movie.title,
-        `https://v1.watchplay.shop/movie/${movie.id}`,
-        'movie',
-        movie.id,
-        movie.imdb_id,
-        undefined,
-        undefined,
-        quality,
-        false,
-        0,
-        false,
-        movie.poster_path ? `https://image.tmdb.org/t/p/w500${movie.poster_path}` : undefined,
-        movie.backdrop_path ? `https://image.tmdb.org/t/p/original${movie.backdrop_path}` : undefined,
-        movie.poster_path ? `https://image.tmdb.org/t/p/w500${movie.poster_path}` : undefined,
-        false,
-        selectedServerKey
-      );
-    }
-  }, [onPlayMovie, quality, selectedServerKey]);
+  const { nextMovieInfo, handlePlayNextMovie } = useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayMovie, quality, selectedServerKey });
 
   const [nixplayAvailable, setNixplayAvailable] = useState<boolean>(false);
   // NOVO: guarda o series_id do Nixplay retornado pelo /api/nixplay-check
@@ -877,94 +518,9 @@ export function VideoPlayerModal({
   // NOVO: total de episódios do Nixplay (pra override do TMDB quando Nixplay tem mais)
   const [nixplayTotalEpisodes, setNixplayTotalEpisodes] = useState<number | null>(null);
 
-  // Legenda PT-BR: URL do arquivo VTT gerado pelo backend, versões alternativas e status para feedback da UI
-  const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
-  const [subtitleAlternatives, setSubtitleAlternatives] = useState<Array<{ url: string; label: string }>>([]);
-  const [activeSubtitleIdx, setActiveSubtitleIdx] = useState(0);
-  const [subtitleStatus, setSubtitleStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
-  const [subtitleRetrySeq, setSubtitleRetrySeq] = useState(0);
-  const subtitleRefreshRef = useRef(false);
-
-  const handleRetrySubtitle = useCallback(() => {
-    subtitleRefreshRef.current = true;
-    setSubtitleRetrySeq((n) => n + 1);
-  }, []);
-
-  const handleSelectSubtitleAlternative = useCallback((idx: number) => {
-    const picked = subtitleAlternatives[idx];
-    if (!picked) return;
-    setActiveSubtitleIdx(idx);
-    setSubtitleUrl(picked.url);
-    setSubtitleStatus('ready');
-  }, [subtitleAlternatives]);
-
-  // Busca legenda PT-BR do backend sempre que o modal abre, o episódio muda ou há retry manual
-  useEffect(() => {
-    const targetTmdbId = effectiveMovieId || tmdbId || (resolvedId && /^\d+$/.test(String(resolvedId)) ? Number(resolvedId) : null);
-    if (!isOpen || !targetTmdbId) {
-      setSubtitleUrl(null);
-      setSubtitleAlternatives([]);
-      setActiveSubtitleIdx(0);
-      setSubtitleStatus('idle');
-      return;
-    }
-
-    const forceRefresh = subtitleRefreshRef.current;
-    subtitleRefreshRef.current = false;
-    const controller = new AbortController();
-    let cancelled = false;
-
-    const apiBase = getApiBaseUrl();
-    const type = isSeries ? "tv" : "movie";
-    const params = new URLSearchParams({
-      tmdb: String(targetTmdbId),
-      type,
-      lang: "pt-BR",
-      ...(isSeries ? { season: String(season), episode: String(episode) } : {}),
-      ...(forceRefresh ? { refresh: "1" } : {})
-    });
-
-    setSubtitleUrl(null);
-    setSubtitleAlternatives([]);
-    setActiveSubtitleIdx(0);
-    setSubtitleStatus('loading');
-
-    fetch(`${apiBase}/api/subtitles?${params}`, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled) return;
-        if (data?.url && typeof data.url === 'string') {
-          const resolveUrl = (u: string) => (u.startsWith('/') ? `${apiBase}${u}` : u);
-          const fullUrl = resolveUrl(data.url);
-          const alts: Array<{ url: string; label: string }> = Array.isArray(data.alternatives) && data.alternatives.length > 0
-            ? data.alternatives
-                .filter((a: any) => a && typeof a.url === 'string')
-                .map((a: any, i: number) => ({ url: resolveUrl(a.url), label: String(a.label || `Versão ${i + 1}`) }))
-            : [{ url: fullUrl, label: 'Versão 1' }];
-          setSubtitleAlternatives(alts);
-          setActiveSubtitleIdx(0);
-          setSubtitleUrl(alts[0]?.url || fullUrl);
-          setSubtitleStatus('ready');
-        } else {
-          setSubtitleUrl(null);
-          setSubtitleAlternatives([]);
-          setActiveSubtitleIdx(0);
-          setSubtitleStatus('unavailable');
-        }
-      })
-      .catch((err) => {
-        if (cancelled || err?.name === 'AbortError') return;
-        setSubtitleUrl(null);
-        setSubtitleAlternatives([]);
-        setActiveSubtitleIdx(0);
-        setSubtitleStatus('unavailable');
-      });
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode, subtitleRetrySeq]);
+  // Busca de legenda PT-BR (hook extraído na Fase 2)
+  const { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative } =
+    useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode });
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1286,206 +842,14 @@ export function VideoPlayerModal({
     };
   }, []);
 
-  const availableSeasons = useMemo(() => {
-    const tmdbList = (seriesDetails?.seasons || [])
-      .filter(s => s.season_number > 0 && s.episode_count > 0)
-      .map(s => s.season_number);
-
-    // Se o usuário abriu uma temporada específica (ex: T4 do Continue Assistindo ou da DetailsPage),
-    // ela deve ser mantida como candidata legítima para evitar reset prematuro para T1
-    const requestedSeasons = [
-      ...(initialSeason && initialSeason > 0 ? [initialSeason] : []),
-      ...(season && season > 0 ? [season] : [])
-    ];
-
-    if (catalogSeasons && catalogSeasons.length > 0) {
-      // Mostra APENAS temporadas verificadas no catálogo (não combina com TMDB)
-      // Mas mantém as solicitadas pelo usuário (initialSeason/season) caso o catálogo ainda não tenha carregado
-      const verifiedOnly = catalogSeasons.length > 0 ? catalogSeasons : [1];
-      const combined = Array.from(new Set([...verifiedOnly, ...requestedSeasons])).sort((a, b) => a - b);
-      return combined.length > 0 ? combined : [1];
-    }
-
-    const baseList = Array.from(new Set([...tmdbList, ...requestedSeasons])).sort((a, b) => a - b);
-    return baseList.length > 0 ? baseList : [1];
-  }, [catalogSeasons, seriesDetails, initialSeason, season]);
-
-  // Ajusta a temporada selecionada caso não exista na lista de temporadas reais
-  useEffect(() => {
-    // Não força downgrade enquanto o catálogo ainda estiver consultando (catalogSeasons === null)
-    // para evitar reset falso de temporadas (como T4) que existem no catálogo mas não no TMDB
-    if (!isOpen || !isSeries || catalogSeasons === null) return;
-
-    if (availableSeasons.length > 0 && !availableSeasons.includes(season)) {
-      if (initialSeason && availableSeasons.includes(initialSeason)) {
-        setSeason(initialSeason);
-      } else {
-        setSeason(availableSeasons[0]);
-      }
-    }
-  }, [availableSeasons, isSeries, initialSeason, season, catalogSeasons, isOpen]);
-
-  // Busca episódios da temporada ativa e valida disponibilidade real nos servidores homologados
-  useEffect(() => {
-    // Só busca depois que loadSeries confirmou a identidade: evita /tv/<id>/season
-    // → 404 quando o item está catalogado como série mas o id é de um filme.
-    if (!isOpen || !isSeries || resolvedAsMovie || (!tmdbId && !seriesDetails)) return;
-    const numericId = tmdbId || (resolvedId && !isNaN(Number(resolvedId)) ? Number(resolvedId) : null);
-    if (!numericId) return;
-
-    let isMounted = true;
-    setLoadingSeason(true);
-    setEpisodeAvailabilityInfo(null);
-    setIsCheckingEpisodes(true);
-
-    getSeasonDetails(numericId, season)
-      .then(data => {
-        if (isMounted && data) {
-          setSeasonData(data);
-          if (data.catalogEpisodes) {
-            setIsCheckingEpisodes(false);
-            return;
-          }
-          const sInfo = seriesDetails?.seasons?.find(s => s.season_number === season);
-          const totalEpCount = data.episodes?.length || sInfo?.episode_count || 24;
-
-          // Consulta em tempo real quais episódios realmente possuem stream ativo no servidor
-          getAvailableEpisodes(numericId, season, totalEpCount)
-            .then(info => {
-              if (isMounted && info && Array.isArray(info.episodes) && info.episodes.length > 0) {
-                setEpisodeAvailabilityInfo(info);
-              }
-            })
-            .catch(e => {
-              console.warn("[VideoPlayerModal] Erro na verificação de stream:", e);
-            })
-            .finally(() => {
-              if (isMounted) setIsCheckingEpisodes(false);
-            });
-        } else {
-          if (isMounted) setIsCheckingEpisodes(false);
-        }
-      })
-      .catch(err => {
-        console.warn("[VideoPlayerModal] Não foi possível carregar episódios da temporada:", err);
-      })
-      .finally(() => {
-        if (isMounted) setLoadingSeason(false);
-      });
-
-    return () => {
-      isMounted = false;
-    };
-  }, [isOpen, isSeries, seriesDetails, tmdbId, resolvedId, season]);
-
-  // Lista filtrada de episódios do TMDB contendo apenas os que realmente estão no servidor.
-  // Só filtra quando a resposta é DEFINITIVA (catálogo local). Sondagens de rede
-  // (verifiedFromCatalog === false) não devem esconder episódios declarados pelo TMDB.
-  const filteredSeasonEpisodes = useMemo(() => {
-    if (!seasonData?.episodes) return [];
-    const eav = episodeAvailabilityInfo;
-    if (eav && eav.verifiedFromCatalog && Array.isArray(eav.episodes)) {
-      return seasonData.episodes.filter(
-        e =>
-          e.episode_number === episode ||
-          eav.episodes.includes(e.episode_number) ||
-          Boolean(seasonData.catalogVerifiedEpisodes?.includes(e.episode_number))
-      );
-    }
-    return seasonData.episodes.filter(e =>
-      isSeasonEpisodeReleased(e?.air_date, e.episode_number, seasonData.catalogVerifiedEpisodes, episode)
-    );
-  }, [seasonData, episodeAvailabilityInfo, episode]);
-
-  // Maior NÚMERO de episódio da temporada (não a contagem): temporada com
-  // buraco [1,2,3,5] tem limite 5 — com contagem (4), o botão Próximo
-  // desabilitava antes do E5 e o prewarm mirava o episódio errado.
-  const totalSeasonEpisodes = useMemo(() => {
-    if (seasonData?.catalogEpisodes) return maxEpisodeNumber(seasonData.episodes);
-    if (filteredSeasonEpisodes.length > 0) {
-      return maxEpisodeNumber(filteredSeasonEpisodes);
-    }
-    if (episodeAvailabilityInfo?.verifiedFromCatalog && episodeAvailabilityInfo.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
-    }
-    if (seasonData?.episodes && seasonData.episodes.length > 0) {
-      return maxEpisodeNumber(seasonData.episodes);
-    }
-    const sInfo = seriesDetails?.seasons?.find(s => s.season_number === season);
-    if (sInfo?.episode_count && sInfo.episode_count > 0) {
-      return sInfo.episode_count;
-    }
-    if (episodeAvailabilityInfo?.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
-    }
-    return 8;
-  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, seriesDetails, season]);
-
-  // Memoriza contagens reais de episódios por temporada descobertas no catálogo/detalhes
-  const [knownSeasonCounts, setKnownSeasonCounts] = useState<Record<number, number>>({});
-
-  useEffect(() => {
-    if (season && totalSeasonEpisodes > 0) {
-      setKnownSeasonCounts(prev => {
-        if (prev[season] === totalSeasonEpisodes) return prev;
-        return { ...prev, [season]: totalSeasonEpisodes };
-      });
-    }
-  }, [season, totalSeasonEpisodes]);
-
-  useEffect(() => {
-    if (!resolvedId || !availableSeasons.length) return;
-    let isMounted = true;
-    availableSeasons.forEach(s => {
-      const tmdbCount = seriesDetails?.seasons?.find(sn => sn.season_number === s)?.episode_count || 0;
-      if (tmdbCount <= 1) {
-        fetch(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${resolvedId}&season=${s}`)
-          .then(r => r.ok ? r.json() : null)
-          .then(data => {
-            if (isMounted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
-              setKnownSeasonCounts(prev => ({
-                ...prev,
-                [s]: Math.max(prev[s] || 0, maxEpisodeNumber(data.episodes))
-              }));
-            }
-          })
-          .catch(() => {});
-      }
+  // Temporadas/episódios: disponibilidade, lista filtrada e totais (hook extraído na Fase 2)
+  const { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers } =
+    useSeasonEpisodes({
+      isOpen, isSeries, resolvedAsMovie, tmdbId, resolvedId, season, episode, initialSeason,
+      seriesDetails, catalogSeasons, seasonData, setSeasonData, setLoadingSeason,
+      episodeAvailabilityInfo, setEpisodeAvailabilityInfo, setIsCheckingEpisodes, setSeason,
+      nixplayAvailable, nixplayTotalEpisodes,
     });
-    return () => { isMounted = false; };
-  }, [resolvedId, availableSeasons, seriesDetails]);
-
-  // Array numérico de episódios para o seletor (apenas episódios disponíveis no servidor)
-  const episodeNumbers = useMemo(() => {
-    if (seasonData?.catalogEpisodes) return seasonData.episodes?.map(e => e.episode_number) || [];
-    // NOVO: PRIORIDADE MÁXIMA — se Nixplay tem mais episódios que qualquer outra fonte,
-    // mostra todos do Nixplay. Isso precisa vir ANTES do filteredSeasonEpisodes porque
-    // a verificação do catálogo (verifiedFromCatalog) só conhece eps do TMDB (62),
-    // mas o Nixplay tem 148. Sem esse check primeiro, a verificação sobrescreve pra 62.
-    if (nixplayAvailable && nixplayTotalEpisodes && nixplayTotalEpisodes > 0) {
-      const allSources = [
-        filteredSeasonEpisodes.length,
-        episodeAvailabilityInfo?.episodes?.length || 0,
-        seasonData?.episodes?.length || 0,
-        totalSeasonEpisodes,
-      ];
-      const maxOther = Math.max(...allSources);
-      if (nixplayTotalEpisodes > maxOther) {
-        return Array.from({ length: nixplayTotalEpisodes }, (_, i) => i + 1);
-      }
-    }
-
-    if (filteredSeasonEpisodes.length > 0) {
-      return filteredSeasonEpisodes.map(e => e.episode_number);
-    }
-    if (episodeAvailabilityInfo?.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return episodeAvailabilityInfo.episodes;
-    }
-    if (seasonData?.episodes && seasonData.episodes.length > 0) {
-      return seasonData.episodes.map(e => e.episode_number);
-    }
-    return Array.from({ length: totalSeasonEpisodes }, (_, i) => i + 1);
-  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, totalSeasonEpisodes, nixplayAvailable, nixplayTotalEpisodes]);
 
   // Auto-scroll do botão do episódio ativo
   useEffect(() => {
@@ -1498,387 +862,15 @@ export function VideoPlayerModal({
     }
   }, [episode]);
 
-  // Servidores oficiais homologados: MixDrop PRIMÁRIO (MP4 direto, mais robusto contra A/V desync)
-  // seguido por WatchPlayer/VIP Player/Nixplay como fallbacks.
-  // v2: trocou ordem — antes era WatchPlayer primeiro (HLS propenso a freeze), agora MixDrop primeiro.
-  type PlayerServerItem = {
-    key: string;
-    label: string;
-    badge?: string;
-    buildUrl: (id: string, s?: number, e?: number) => string;
-    isMatch: (u: string) => boolean;
-    name: string;
-    internalOnly?: boolean;
-  };
-  const servers: PlayerServerItem[] = useMemo((): PlayerServerItem[] => {
-    let list: PlayerServerItem[] = [];
-
-    if (isSeries) {
-      list = [
-        {
-          key: "srv_mixdrop",
-          label: "MixDrop",
-          badge: "MixDrop VIP HD • Áudio Dublado PT-BR • Skin Netflix",
-          buildUrl: (id: string, s?: number, e?: number) => {
-            const epS = s ?? season ?? 1;
-            const epE = e ?? episode ?? 1;
-            const lookupId = effectiveMovieId || tmdbId || id;
-            const targetKey = `tv:${lookupId}:${epS}:${epE}`;
-            const targetFid = mixdropFileIdsRef.current[targetKey] || (epS === season && epE === episode ? mixdropFileId : null);
-            if (effectiveMovieId || tmdbId) return buildBalancedMixdropUrl(targetFid, epS, epE)!;
-            if (targetFid) {
-              return buildBalancedMixdropUrl(targetFid, epS, epE) || `/api/md-stream?url=${encodeURIComponent(`https://mxdrop.top/e/${imdbId || id}`)}`;
-            }
-            if (epS === season && epE === episode && defaultUrl && (defaultUrl.includes("mixdrop") || defaultUrl.includes("mxdrop"))) {
-              return defaultUrl;
-            }
-            return `/api/md-stream?url=${encodeURIComponent(`https://mxdrop.top/e/${imdbId || id}`)}&cb=${Date.now()}`;
-          },
-          isMatch: (u: string) => u.includes('/api/md-stream') || u.includes("mixdrop") || u.includes("mxdrop"),
-          name: "MixDrop"
-        },
-        {
-          key: "srv_watchplay",
-          label: "WatchPlayer",
-          badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-          buildUrl: (id: string, s?: number, e?: number) =>
-            `/api/watchplay-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}`,
-          isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
-          name: "WatchPlayer"
-        },
-        {
-          key: "srv_vip",
-          label: "VIP Player",
-          badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
-          buildUrl: (id: string, s?: number, e?: number) => {
-            // Passa o series_id do Nixplay pro backend: quando o Ajax com tmdb_id só
-            // devolve fontes blacklisted, ele retenta com esse series_id (ou resolve
-            // pelo nome via resolveNixplaySeriesId). Evita VIP_UNAVAILABLE indevido.
-            const nixId = nixplaySeriesId ? encodeURIComponent(String(nixplaySeriesId)) : "";
-            const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
-            const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-            return `/api/vip-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}${nixId ? `&nixId=${nixId}` : ""}${nameParam}`;
-          },
-          isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
-          name: "VIP Player"
-        },
-        {
-          key: "srv_nixplay",
-          label: "Nixplay",
-          badge: "Nixplay Premium • Áudio Dublado PT-BR • Skin Netflix",
-          buildUrl: (id: string, s?: number, e?: number) => {
-            let tmdb = tmdbId || id;
-            if (String(tmdb).startsWith('tt')) {
-              tmdb = !String(id).startsWith('tt') ? id : tmdb;
-            }
-            // NOVO: usa endpoint /api/nixplay-episode-id que resolve o ID correto
-            // fazendo o flatten das temporadas do Nixplay (que podem diferir do TMDB)
-            const nixId = nixplaySeriesId || tmdb;
-            return toNativeBridgeUrl(`https://nixplay.lat/series/testelogado-vods/GwXanZ3Dj/${nixId}${String(s || 1).padStart(3, '0')}${String(e || 1).padStart(3, '0')}.mp4`);
-          },
-          isMatch: (u: string) => u.includes("nixplay.lat"),
-          name: "Nixplay"
-        },
-        {
-          key: "srv_streamtape",
-          label: "StreamTape HD",
-          badge: "StreamTape • MP4 direto • Skin Netflix 100%",
-          buildUrl: (id: string, s?: number, e?: number) => {
-            const epS = s ?? season ?? 1;
-            const epE = e ?? episode ?? 1;
-            const lookupId = effectiveMovieId || tmdbId || id;
-            const targetKey = `tv:${lookupId}:${epS}:${epE}`;
-            const fidVal = streamtapeFileIdsRef.current[targetKey];
-            const isSameEp = epS === season && epE === episode;
-            const fid = (fidVal || (isSameEp ? streamtapeFileId : null)) ? `&fileId=${encodeURIComponent(fidVal || streamtapeFileId || "")}` : "";
-            const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
-            const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-            const tParam = (isSameEp && lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-            return `/api/streamtape-proxy-iframe?id=${id}&s=${epS}&e=${epE}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
-          },
-          isMatch: (u: string) => u.includes("/api/streamtape-proxy-iframe") || u.includes("streamtape"),
-          name: "StreamTape HD",
-          // Servidor de fallback interno: nunca aparece na UI do usuário
-          // (acionado automaticamente quando o servidor primário falha).
-          internalOnly: true
-        }
-      ];
-    } else {
-      list = [
-        {
-          key: "srv_mixdrop",
-          label: "MixDrop",
-          badge: "MixDrop VIP HD • Áudio Dublado PT-BR • Skin Netflix",
-          buildUrl: () => {
-            if (effectiveMovieId || tmdbId) return buildBalancedMixdropUrl(mixdropFileId)!;
-            // Prioridade 1: fileId do catálogo encontrei.me (HD, sem marca d'água)
-            if (mixdropFileId) {
-              return buildBalancedMixdropUrl(mixdropFileId) || buildMixdropFallbackUrl();
-            }
-            // Prioridade 2: defaultUrl se já é uma URL do MixDrop
-            if (defaultUrl && (defaultUrl.includes("mixdrop") || defaultUrl.includes("mxdrop"))) {
-              return defaultUrl;
-            }
-            // Prioridade 3: fallback (pode ser versão cam)
-            return buildMixdropFallbackUrl();
-          },
-          isMatch: (u: string) => u.includes('/api/md-stream') || u.includes("mixdrop") || u.includes("mxdrop"),
-          name: "MixDrop"
-        },
-        {
-          key: "srv_watchplay",
-          label: "WatchPlayer",
-          badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-          buildUrl: (id: string) => `https://v1.watchplay.shop/movie/${imdbId || effectiveMovieId || id}?cb=${Date.now()}`,
-          isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
-          name: "WatchPlayer"
-        },
-        {
-          key: "srv_vip",
-          label: "VIP Player",
-          badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
-          buildUrl: (id: string) =>
-            `/api/myembed-stream?id=${imdbId || effectiveMovieId || id}&type=movie&cb=${Date.now()}`,
-          isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
-          name: "VIP Player"
-        },
-        {
-          key: "srv_nixplay",
-          label: "Nixplay",
-          badge: "Nixplay Premium • Áudio Dublado PT-BR • Skin Netflix",
-          buildUrl: (id: string) => {
-            let tmdb = effectiveMovieId || tmdbId || id;
-            if (String(tmdb).startsWith('tt')) {
-              tmdb = !String(id).startsWith('tt') ? id : tmdb;
-            }
-            return toNativeBridgeUrl(`https://nixplay.lat/movie/testelogado-vods/GwXanZ3Dj/${tmdb}.mp4`);
-          },
-          isMatch: (u: string) => u.includes("nixplay.lat"),
-          name: "Nixplay"
-        },
-        {
-          key: "srv_streamtape",
-          label: "StreamTape HD",
-          badge: "StreamTape • MP4 direto • Skin Netflix 100%",
-          buildUrl: (id: string) => {
-            const fid = streamtapeFileId ? `&fileId=${encodeURIComponent(streamtapeFileId)}` : "";
-            const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
-            const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-            const tParam = (lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-            return `/api/streamtape-proxy-iframe?id=${effectiveMovieId || tmdbId || id}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
-          },
-          isMatch: (u: string) => u.includes("/api/streamtape-proxy-iframe") || u.includes("streamtape"),
-          name: "StreamTape HD",
-          // Servidor de fallback interno: nunca aparece na UI do usuário
-          // (acionado automaticamente quando o servidor primário falha).
-          internalOnly: true
-        }
-      ];
-    }
-
-    // Adiciona Seriesflix HD (vidsrc.sh decrypt + proxy) — usa hls.js + Netflix skin 100%
-    if (isSeries && tmdbId) {
-      list.push({
-        key: "srv_vidsrc",
-        label: "Seriesflix HD (Dublado)",
-        badge: "Seriesflix HD • Stream decifrado • Skin Netflix 100%",
-        buildUrl: (id: string, s?: number, e?: number) => {
-          const epS = s ?? season ?? 1;
-          const epE = e ?? episode ?? 1;
-          const tParam = (epS === season && epE === episode && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-          return `/api/vidsrc-player?tmdb=${tmdbId}&season=${epS}&episode=${epE}${tParam}`;
-        },
-        isMatch: (u: string) => u.includes("/api/vidsrc-player") || u.includes("/api/vidsrc-stream") || u.includes("/api/vidsrc-proxy"),
-        name: "Seriesflix HD (Dublado)"
-      });
-    }
-
-
-    // ── Saimo TV VOD: duas variantes de servidor ──
-    // (a) HLS é o padrão do backend: os manifestos FirePlayer do Saimo têm
-    //     ABR (360p/720p trocam sozinhos quando a rede oscila), faixas de
-    //     áudio por idioma e legendas embutidas — nada disso existe no MP4.
-    // (b) MP4 fica como botão separado "Turbo": início rápido e seek
-    //     instantâneo (Range direto no arquivo).
-    // (c) A ordem AUTO segue a rede do aparelho (Network Information API):
-    //     4G estável (≥5Mbps, sem saveData) → MP4 primeiro; fraca, com
-    //     saveData ou API ausente (iOS/Safari/Firefox) → HLS, porque o ABR
-    //     segura o playback quando a banda oscila.
-    const saimoBuildUrl = (id: string, s?: number, e?: number, prefer: 'hls' | 'mp4' = 'hls') => {
-      const params = new URLSearchParams({
-        id: String(effectiveMovieId || tmdbId || id),
-        type: isSeries ? 'tv' : 'movie',
-        prefer,
-        cb: String(Date.now()),
-      });
-      if (isSeries) {
-        params.set('s', String(s ?? season));
-        params.set('e', String(e ?? episode));
-      }
-      if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 0) {
-        params.set('t', String(lastKnownTimeRef.current));
-      }
-      return `/api/saimo-proxy-iframe?${params}`;
-    };
-    const saimoHlsEntry = {
-      key: 'srv_saimo_hls', label: 'Saimo Play HD', name: 'Saimo Play', badge: 'Auto-qualidade • Multi-áudio',
-      buildUrl: (id: string, s?: number, e?: number) => saimoBuildUrl(id, s, e, 'hls'),
-      isMatch: (u: string) => u.includes('/api/saimo-proxy-iframe') && /prefer=hls/.test(u),
-    };
-    const saimoMp4Entry = {
-      key: 'srv_saimo_mp4', label: 'Saimo Turbo', name: 'Saimo MP4', badge: 'Início rápido • MP4',
-      buildUrl: (id: string, s?: number, e?: number) => saimoBuildUrl(id, s, e, 'mp4'),
-      isMatch: (u: string) => u.includes('/api/saimo-proxy-iframe') && /prefer=mp4/.test(u),
-    };
-    const navConn = (typeof navigator !== 'undefined' && (navigator as any).connection) || null;
-    const saimoStrongNet = !!navConn && navConn.saveData !== true &&
-      String(navConn.effectiveType || '') === '4g' &&
-      (typeof navConn.downlink !== 'number' || navConn.downlink >= 5);
-    if (saimoStrongNet) {
-      list.unshift(saimoHlsEntry);
-      list.unshift(saimoMp4Entry);
-    } else {
-      list.unshift(saimoMp4Entry);
-      list.unshift(saimoHlsEntry);
-    }
-
-    list.unshift({
-      key: 'srv_byse', label: 'BYSE HD', name: 'BYSE', badge: 'HLS • Player integrado',
-      buildUrl: (id: string, s?: number, e?: number) => {
-        const identity = new URLSearchParams({id:String(effectiveMovieId || tmdbId || id),name:title?.split(/\s*-\s*(?:T\d|Temporada)/i)[0].trim()||''});
-        if(isSeries){identity.set('s',String(s??season));identity.set('e',String(e??episode));}
-        if((s===undefined||s===season)&&(e===undefined||e===episode)&&lastKnownTimeRef.current>0)identity.set('t',String(lastKnownTimeRef.current));
-        return '/api/byse-proxy-iframe?'+identity;
-      },
-      isMatch: (url: string) => url.includes('/api/byse-'),
-    });
-
-    // ── AnimesDigital: anime FHD via HLS direto da CDN ──
-    // Catálogo focado em anime (~19k itens): legendado FHD (hardsub PT) e
-    // dublado. O health-probe (/api/anidigital-lookup) só libera o botão
-    // quando a busca por nome acha o título — para conteúdo não-anime o
-    // servidor nunca fica disponível (state: unavailable no startup).
-    // Posição: logo após o BYSE; a skin Netflix cobre 100% (wrapper com
-    // protocolo WATCHPLAY próprio — ADR-0004).
-    const anidigitalName = title?.split(/\s*-\s*(?:T\d|Temporada)/i)[0].trim() || '';
-    if (anidigitalName.length >= 2 && isAnimeMedia) {
-      list.splice(1, 0, {
-        key: 'srv_anidigital',
-        label: 'Anime Digital',
-        name: 'AnimesDigital',
-        badge: 'Anime FHD • Legendado/Dublado',
-        buildUrl: (id: string, s?: number, e?: number) => {
-          const params = new URLSearchParams({
-            name: anidigitalName,
-            type: isSeries ? 'tv' : 'movie',
-            // Prioridade PT-BR (AGENTS.md): pede dub; o resolver cai pra leg
-            // se o dub não estiver no catálogo SQLite.
-            audio: 'dub',
-            cb: String(Date.now()),
-          });
-          // tmdb_id ativa o lookup SQLite-first (instantâneo) no resolver;
-          // sem ele, cai pro live search em /func/listanime.
-          const tid = Number(id);
-          if (Number.isFinite(tid) && tid > 0) params.set('tmdb_id', String(tid));
-          if (isSeries) {
-            params.set('s', String(s ?? season));
-            params.set('e', String(e ?? episode));
-          }
-          if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 0) {
-            params.set('t', String(lastKnownTimeRef.current));
-          }
-          return '/api/anidigital-proxy-iframe?' + params;
-        },
-        isMatch: (u: string) => u.includes('/api/anidigital-proxy-iframe'),
-      });
-    }
-
-    // ── VidMoly HD (FilmeFlix): HLS direto da CDN (CORS *, zero banda na VPS) ──
-    const vidmolyTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
-    if (vidmolyTitle.length >= 2 && !isAnimeMedia) {
-      list.push({
-        key: 'srv_vidmoly',
-        label: 'VidMoly HD',
-        name: 'VidMoly',
-        badge: 'VidMoly HD • Áudio Dublado PT-BR • Sem Anúncios',
-        buildUrl: (id: string, s?: number, e?: number) => {
-          const epS = s ?? season ?? 1;
-          const epE = e ?? episode ?? 1;
-          const params = new URLSearchParams({
-            id: String(effectiveMovieId || tmdbId || id),
-            type: isSeries ? 'tv' : 'movie',
-            name: vidmolyTitle,
-            cb: String(Date.now()),
-          });
-          if (isSeries) {
-            params.set('s', String(epS));
-            params.set('e', String(epE));
-          }
-          if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 2) {
-            params.set('t', String(Math.floor(lastKnownTimeRef.current)));
-          }
-          return `/api/filmeflix-proxy-iframe?${params}`;
-        },
-        isMatch: (u: string) => u.includes('/api/filmeflix-proxy-iframe'),
-      });
-    }
-
-    // ── Streamberry: Vidara HD & Lulu HD (HLS 1080p Dublado PT-BR • Skin Netflix • Sem Anúncios) ──
-    if (vidmolyTitle.length >= 2 && !isAnimeMedia) {
-      const makeStreamberryBuilder = (provider: 'vidara' | 'lulu') => (id: string, s?: number, e?: number) => {
-        const epS = s ?? season ?? 1;
-        const epE = e ?? episode ?? 1;
-        const params = new URLSearchParams({
-          provider,
-          id: String(effectiveMovieId || tmdbId || id),
-          type: isSeries ? 'tv' : 'movie',
-          name: vidmolyTitle,
-          cb: String(Date.now()),
-        });
-        if (isSeries) {
-          params.set('s', String(epS));
-          params.set('e', String(epE));
-        }
-        if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 2) {
-          params.set('t', String(Math.floor(lastKnownTimeRef.current)));
-        }
-        return `/api/streamberry-proxy-iframe?${params}`;
-      };
-      list.push(
-        {
-          key: 'srv_vidara',
-          label: 'Vidara HD',
-          name: 'Vidara',
-          badge: 'Vidara 1080p • Áudio Dublado PT-BR • Sem Anúncios',
-          buildUrl: makeStreamberryBuilder('vidara'),
-          isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=vidara'),
-        },
-        {
-          key: 'srv_lulu',
-          label: 'Lulu HD',
-          name: 'Lulu',
-          badge: 'Lulu 1080p • Áudio Dublado PT-BR • Sem Anúncios',
-          buildUrl: makeStreamberryBuilder('lulu'),
-          isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=lulu'),
-        }
-      );
-    }
-
-    if (!nixplayAvailable) {
-      list = list.filter(s => s.key !== "srv_nixplay");
-    }
-
-    // Aplica blocks dinâmicos vindos do painel admin (Firestore/painel via /api/server-blocks)
-    // O admin pode bloquear qualquer server_key pra esse tmdbId (ex: srv_watchplay pra F1).
-    if (blockedServerKeys.size > 0) {
-      list = list.filter(s => !isBlockedByAdmin(s.key, blockedServerKeys));
-    }
-
-    // Aplica a lista negra permanente (hardcoded em src/data/serverBlacklist.ts)
-    list = list.filter(s => !isServerBlacklisted(s.key));
-
-    return list;
-  }, [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, nixplayAvailable, nixplaySeriesId, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
+  // Servidores oficiais homologados (construção pura em services/playerServers.ts, Fase 4):
+  // MixDrop/WatchPlayer/VIP/Nixplay como fallbacks, BYSE primeiro.
+  const servers: PlayerServerItem[] = useMemo((): PlayerServerItem[] => buildPlayerServers({
+    isSeries, isAnimeMedia, season, episode, title, tmdbId, imdbId, defaultUrl, effectiveMovieId,
+    mixdropFileId, streamtapeFileId, nixplayAvailable, nixplaySeriesId, blockedServerKeys,
+    mixdropFileIdsRef, streamtapeFileIdsRef, lastKnownTimeRef,
+    connection: (typeof navigator !== 'undefined' && (navigator as any).connection) || null,
+    toNativeBridgeUrl, buildBalancedMixdropUrl, buildMixdropFallbackUrl,
+  }), [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, nixplayAvailable, nixplaySeriesId, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
   const healthContentId = String(effectiveMovieId || tmdbId || resolvedId || '');
   const healthIdentity = `${isSeries ? 'tv' : 'movie'}:${healthContentId}:${isSeries ? `${season}:${episode}` : ''}`;
   const healthIdentityRef = useRef(healthIdentity);
@@ -2892,220 +1884,22 @@ export function VideoPlayerModal({
     return () => window.removeEventListener("online", handleOnline);
   }, [error, servers, handleServerSwitch]);
 
-  // Função para Pular Abertura (+75 segundos ou customizado)
-  const handleSkipIntro = (customSeconds?: number) => {
-    const sec = customSeconds || skipDurationSeconds;
-    if (iframeRef.current?.contentWindow) {
-      try {
-        iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
-        if (isExternalPlayer) {
-          iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: sec }, "*");
-        }
-      } catch (e) { console.warn("Silenced error:", e); }
-    }
-    window.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
-
-    setLastSkippedSeconds(sec);
-    setSkipNotice(`Abertura pulada (+${sec}s)`);
-    setIsIntroActive(false);
-    setTimeout(() => {
-      setSkipNotice(null);
-    }, 4000);
-  };
-
-  // Função para desfazer o salto caso tenha passado do ponto
-  const handleUndoSkip = () => {
-    const secToRewind = -(lastSkippedSeconds || skipDurationSeconds || 40);
-    if (iframeRef.current?.contentWindow) {
-      try {
-        iframeRef.current.contentWindow.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
-        if (isExternalPlayer) {
-          iframeRef.current.contentWindow.postMessage({ type: "SEEK_RELATIVE", seconds: secToRewind }, "*");
-        }
-      } catch (e) { console.warn("Silenced error:", e); }
-    }
-    window.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
-    setLastSkippedSeconds(null);
-    setSkipNotice(`Retornado (${Math.abs(secToRewind)}s)`);
-    setTimeout(() => {
-      setSkipNotice(null);
-    }, 3000);
-  };
-
-  // Alterar tempo padrão do salto de abertura
-  const handleChangeSkipDuration = (newSec: number) => {
-    setSkipDurationSeconds(newSec);
-    try {
-      localStorage.setItem("playinfinity_skip_duration", String(newSec));
-    } catch (e) { console.warn("Silenced error:", e); }
-    if (iframeRef.current?.contentWindow) {
-      try {
-        iframeRef.current.contentWindow.postMessage({
-          type: "SET_SKIP_DURATION",
-          seconds: newSec,
-        }, "*");
-      } catch (e) { console.warn("Silenced error:", e); }
-    }
-  };
-
-  // Handler to switch episode
-  const handleEpisodeChange = async (newEpisode: number) => {
-    if (newEpisode < 1) return;
-    const currentSeasonData = seasonData?.season_number === season ? seasonData : null;
-    const hasConfirmedSeasonLimit = Boolean(
-      currentSeasonData?.catalogEpisodes ||
-      (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) ||
-      (episodeAvailabilityInfo?.verifiedFromCatalog && episodeAvailabilityInfo.episodes?.length) ||
-      seriesDetails?.seasons?.some(s => s.season_number === season && s.episode_count > 0)
-    );
-    if (
-      isSeries &&
-      hasConfirmedSeasonLimit &&
-      totalSeasonEpisodes > 0 &&
-      newEpisode > totalSeasonEpisodes &&
-      !episodeNumbers.includes(newEpisode)
-    ) {
-      const nextSeason = availableSeasons.find(s => s > season);
-      if (nextSeason) {
-        return handleSeasonChange(nextSeason);
-      }
-      return;
-    }
-    if (isSeries && !hasConfirmedSeasonLimit && newEpisode > 1) {
-      const numericId = tmdbId || (resolvedId && !isNaN(Number(resolvedId)) ? Number(resolvedId) : null);
-      if (numericId) {
-        try {
-          const freshSeason = await getSeasonDetails(numericId, season);
-          const freshCount = freshSeason?.episodes?.length || freshSeason?.episode_count || 0;
-          if (freshCount > 0 && newEpisode > freshCount) {
-            const nextSeason = availableSeasons.find(s => s > season) || (season + 1);
-            return handleSeasonChange(nextSeason);
-          }
-        } catch {}
-      }
-    }
-    const selectionEpoch = ++serverSelectionEpochRef.current;
-    // Marca como assistido só ao AVANÇAR já tendo visto ~90%+ (ended já
-    // marca no handler próprio). Navegar/espiar/voltar não marca.
-    if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
-      advancing: newEpisode > episode,
-      currentTime: lastKnownTimeRef.current,
-      duration: lastKnownDurationRef.current,
-    })) {
-      markEpisodeWatched(resolvedId, season, episode, true);
-    }
-    // Pausa imediatamente o áudio do player anterior para evitar ruído residual
-    try {
-      iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
-    } catch (e) { console.warn("Silenced error:", e); }
-
-    transitionEpochRef.current = Date.now();
-    setEpisode(newEpisode);
-    setActiveIframeUrl(null);
-    setIsLoading(true);
-    setError(null);
-    lastKnownTimeRef.current = 0;
-    lastKnownDurationRef.current = 0;
-    hasPlayedRef.current = false;
-    pausedAtRef.current = null;
-    retrySameServerRef.current = false;
-    forceRetrySameServerRef.current = false;
-    hasSeekedInitialTimeRef.current = false;
-    setIsIntroActive(false);
-    setPlayerSkinReady(false); // Reset overlay anti-flash ao trocar episódio
-    healthPlaybackStartedRef.current = false;
-    playbackConfirmedRef.current = false;
-    metadataStartedRef.current = false;
-    setIframeVisible(false);
-    fallbackAttemptsRef.current.clear();
-    startupExpandedRef.current=false;
-
-    let targetKey=selectedServerKey;
-    try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
-    if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
-    // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
-    let fid: string | null = null;
-    if (tmdbId && !startupPlanRef.current) {
-      if (targetKey === "srv_mixdrop") fid = await lookupMixdropFileId(season, newEpisode);
-      else if (targetKey === "srv_streamtape") await waitForPlayerLookup(lookupMixdropFileId(season, newEpisode));
-      else void lookupMixdropFileId(season, newEpisode);
-    }
-
-    const activeServer = servers.find(s => s.key === targetKey) || servers[0];
-    let newUrl: string;
-    if (targetKey === "srv_mixdrop" && tmdbId) {
-      const targetFid = fid || mixdropFileIdsRef.current[`tv:${tmdbId}:${season}:${newEpisode}`];
-      newUrl = targetFid
-        ? buildBalancedMixdropUrl(targetFid, season, newEpisode) || buildMixdropFallbackUrl()
-        : buildMixdropFallbackUrl();
-    } else {
-      newUrl = activeServer.buildUrl(resolvedId, season, newEpisode);
-    }
-    if (selectionEpoch !== serverSelectionEpochRef.current) return;
-    if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
-    setUrlInput(newUrl);
-    setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
-    setExtractedSource(newUrl);
-  };
-
-  // Handler to switch season
-  const handleSeasonChange = async (newSeason: number) => {
-    const selectionEpoch = ++serverSelectionEpochRef.current;
-    // Idem: só marca ao avançar de temporada com ~90%+ assistido.
-    if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
-      advancing: newSeason > season,
-      currentTime: lastKnownTimeRef.current,
-      duration: lastKnownDurationRef.current,
-    })) {
-      markEpisodeWatched(resolvedId, season, episode, true);
-    }
-    try {
-      iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
-    } catch (e) { console.warn("Silenced error:", e); }
-
-    transitionEpochRef.current = Date.now();
-    setSeason(newSeason);
-    setEpisode(1);
-    setActiveIframeUrl(null);
-    setIsLoading(true);
-    setError(null);
-    lastKnownTimeRef.current = 0;
-    lastKnownDurationRef.current = 0;
-    hasPlayedRef.current = false;
-    pausedAtRef.current = null;
-    retrySameServerRef.current = false;
-    forceRetrySameServerRef.current = false;
-    hasSeekedInitialTimeRef.current = false;
-    setIsIntroActive(false);
-    setPlayerSkinReady(false);
-    healthPlaybackStartedRef.current = false;
-    playbackConfirmedRef.current = false;
-    metadataStartedRef.current = false;
-    setIframeVisible(false);
-    fallbackAttemptsRef.current.clear();
-    startupExpandedRef.current=false;
-
-    let targetKey=selectedServerKey;
-    try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
-    if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
-    if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, 1));
-
-    const activeServer = servers.find(s => s.key === targetKey) || servers[0];
-    let newUrl: string;
-    if (targetKey === "srv_mixdrop" && tmdbId && !startupPlanRef.current) {
-      const fid = await lookupMixdropFileId(newSeason, 1);
-      newUrl = fid
-        ? buildBalancedMixdropUrl(fid, newSeason, 1) || buildMixdropFallbackUrl()
-        : buildMixdropFallbackUrl();
-    } else {
-      newUrl = activeServer.buildUrl(resolvedId, newSeason, 1);
-    }
-    if (selectionEpoch !== serverSelectionEpochRef.current) return;
-    if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
-    setUrlInput(newUrl);
-    setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
-    setExtractedSource(newUrl);
-  };
+  // Navegação episódio/temporada + skip intro (hook extraído na Fase 4)
+  const { handleSkipIntro, handleUndoSkip, handleChangeSkipDuration, handleEpisodeChange, handleSeasonChange } =
+    useEpisodeNavigation({
+      isSeries, season, episode, tmdbId, resolvedId, selectedServerKey, isExternalPlayer,
+      skipDurationSeconds, lastSkippedSeconds, seasonData, episodeAvailabilityInfo, seriesDetails,
+      totalSeasonEpisodes, episodeNumbers, availableSeasons, servers,
+      setSeason, setEpisode, setActiveIframeUrl, setIsLoading, setError, setIsIntroActive,
+      setPlayerSkinReady, setIframeVisible, setSelectedServerKey, setUrlInput, setExtractedSource,
+      setSkipDurationSeconds, setSkipNotice, setLastSkippedSeconds,
+      iframeRef, serverSelectionEpochRef, transitionEpochRef, lastKnownTimeRef, lastKnownDurationRef,
+      hasPlayedRef, pausedAtRef, retrySameServerRef, forceRetrySameServerRef, hasSeekedInitialTimeRef,
+      healthPlaybackStartedRef, playbackConfirmedRef, metadataStartedRef, fallbackAttemptsRef,
+      startupExpandedRef, startupPlanRef, mixdropFileIdsRef,
+      prepareStartup, lookupMixdropFileId, buildBalancedMixdropUrl, buildMixdropFallbackUrl,
+      resolveStreamIframeUrl,
+    });
 
   // Auto-corrige quando um episódio além do limite da temporada (ex: S1E11 em temporada de 10 eps)
   // foi solicitado antes dos metadados da temporada carregarem ou veio salvo do Continue Assistindo
@@ -3475,247 +2269,48 @@ export function VideoPlayerModal({
                 : "w-full max-w-5xl border border-neutral-800 rounded-2xl md:rounded-3xl shadow-[0_0_60px_rgba(0,0,0,0.9)] max-h-[96vh]"
           }`}
       >
-        {/* Header do Mini-Player Flutuante (Arrastável) */}
-        {isMiniPlayer && !isNativePiP && (
-          <div
-            onPointerDown={handleMiniHeaderPointerDown}
-            onPointerMove={handleMiniHeaderPointerMove}
-            onPointerUp={handleMiniHeaderPointerUp}
-            onPointerCancel={handleMiniHeaderPointerUp}
-            className={`flex items-center justify-between px-3 py-2 bg-[#161616] border-b border-neutral-800 text-xs select-none gap-2 touch-none ${isDragging ? "cursor-grabbing bg-[#1c1c1c]" : "cursor-grab hover:bg-[#1a1a1a]"
-              } transition-colors`}
-          >
-            <div className="flex items-center gap-2 min-w-0 pointer-events-none">
-              <div className="w-5 h-5 rounded-full bg-orange-600/20 text-orange-500 flex items-center justify-center shrink-0">
-                <Play className="w-2.5 h-2.5 fill-current" />
-              </div>
-              <span className="text-white font-medium truncate text-xs">
-                {title || "Reproduzindo..."}
-              </span>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => {
-                  window.dispatchEvent(new CustomEvent("pipControlAction", { detail: { action: "toggle" } }));
-                }}
-                className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
-                title={isMiniPlaybackPaused ? "Reproduzir" : "Pausar"}
-              >
-                {isMiniPlaybackPaused ? (
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                ) : (
-                  <Pause className="w-3.5 h-3.5 fill-current" />
-                )}
-              </button>
-              <button
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={handleToggleMiniPlayer}
-                className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
-                title="Restaurar em Tela Cheia"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={handleCloseModal}
-                className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
-                title="Fechar Vídeo"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
+        <ModalMiniHeader
+          isMiniPlayer={isMiniPlayer}
+          isNativePiP={isNativePiP}
+          isDragging={isDragging}
+          title={title}
+          isMiniPlaybackPaused={isMiniPlaybackPaused}
+          handleMiniHeaderPointerDown={handleMiniHeaderPointerDown}
+          handleMiniHeaderPointerMove={handleMiniHeaderPointerMove}
+          handleMiniHeaderPointerUp={handleMiniHeaderPointerUp}
+          handleToggleMiniPlayer={handleToggleMiniPlayer}
+          handleCloseModal={handleCloseModal}
+        />
 
-        {/* Modal Header Padrão (apenas quando não expandido em tela cheia e nem mini player) */}
-        {!isExpanded && !isMiniPlayer && !isNativePiP && (
-          <div className="flex items-center justify-between px-3 sm:px-5 py-2.5 sm:py-3 border-b border-neutral-800/80 bg-[#161616] gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-orange-600/20 text-orange-500 border border-orange-500/30 flex items-center justify-center shrink-0">
-                {isSeries ? <Tv className="w-4 h-4" /> : <Film className="w-4 h-4" />}
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <h2 className="text-white font-bold text-sm sm:text-base leading-tight truncate max-w-[130px] xs:max-w-[200px] sm:max-w-xs md:max-w-md">
-                    {title || "Reprodutor de Vídeo"}
-                  </h2>
-                  <span className="px-1.5 py-0.5 bg-orange-600/20 text-orange-400 border border-orange-500/30 rounded text-[9px] sm:text-[10px] font-bold uppercase tracking-wider hidden xs:inline">
-                    {isSeries ? `T${season}:E${episode}` : "Filme"}
-                  </span>
-                </div>
-              </div>
-            </div>
+        <ModalHeader
+          isExpanded={isExpanded}
+          isMiniPlayer={isMiniPlayer}
+          isNativePiP={isNativePiP}
+          isSeries={isSeries}
+          title={title}
+          season={season}
+          episode={episode}
+          handleCloseModal={handleCloseModal}
+        />
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {/* Botão Fechar Modal */}
-              <button
-                onClick={handleCloseModal}
-                className="p-1.5 sm:p-2 text-neutral-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
-                title="Fechar (Esc)"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Series Controls: Season & Episode Quick Selector (apenas para séries e quando não expandido e nem mini player) */}
-        {!isExpanded && !isMiniPlayer && !isNativePiP && isSeries && (
-          <div className="px-4 sm:px-6 py-2.5 bg-gradient-to-r from-[#121214] via-[#161618] to-[#121214] border-b border-white/5 flex flex-wrap items-center justify-between gap-3 shadow-inner">
-
-            {/* Bloco de Temporadas */}
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300">
-                <Layers className="w-3.5 h-3.5 text-orange-500" />
-                <span>Temporada:</span>
-              </div>
-
-              <div onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1 bg-black/40 p-1 pb-2 rounded-xl border border-white/5 overflow-x-auto season-scrollbar max-w-full scroll-smooth">
-                {availableSeasons.map((s) => {
-                  const tmdbEpCount = seriesDetails?.seasons?.find(sn => sn.season_number === s)?.episode_count || 0;
-                  const sCount = (s === season && totalSeasonEpisodes > 0)
-                    ? totalSeasonEpisodes
-                    : Math.max(knownSeasonCounts[s] || 0, tmdbEpCount || 0) || 8;
-                  const seasonDone = isSeasonFullyWatched(resolvedId, s, sCount);
-                  const isCurrent = season === s;
-                  return (
-                    <button
-                      key={s}
-                      onClick={() => handleSeasonChange(s)}
-                      className={`relative px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0 ${isCurrent
-                          ? "bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold"
-                          : seasonDone
-                            ? "bg-emerald-950/40 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-900/50"
-                            : "text-neutral-400 hover:text-white hover:bg-white/5"
-                        }`}
-                      title={seasonDone ? `Temporada ${s} (Assistida)` : `Temporada ${s}`}
-                    >
-                      <span>T{s}</span>
-                      {seasonDone && (
-                        <Check className={`w-3 h-3 ${isCurrent ? "text-white" : "text-emerald-400"} stroke-[3]`} />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Botão de Marcar Temporada Inteira como Vista */}
-              {(() => {
-                const isCurrentSeasonDone = isSeasonFullyWatched(resolvedId, season, totalSeasonEpisodes);
-                const watchedCount = getSeasonWatchedCount(resolvedId, season, totalSeasonEpisodes);
-                return (
-                  <button
-                    onClick={() => markSeasonWatched(resolvedId, season, totalSeasonEpisodes, !isCurrentSeasonDone)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all border cursor-pointer shrink-0 ${isCurrentSeasonDone
-                        ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
-                        : "bg-white/5 text-neutral-300 border-white/10 hover:text-white hover:bg-white/10 hover:border-white/20"
-                      }`}
-                    title={
-                      isCurrentSeasonDone
-                        ? `Desmarcar Temporada ${season} inteira como assistida`
-                        : `Marcar Temporada ${season} inteira como assistida (${watchedCount}/${totalSeasonEpisodes} vistos)`
-                    }
-                  >
-                    <Check className={`w-3.5 h-3.5 ${isCurrentSeasonDone ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
-                    <span className="hidden sm:inline">
-                      {isCurrentSeasonDone ? `T${season} Vista` : `Marcar T${season}`}
-                    </span>
-                    <span className="sm:hidden">
-                      {isCurrentSeasonDone ? `T${season} ✓` : `Marcar T${season}`}
-                    </span>
-                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ml-0.5 ${isCurrentSeasonDone ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 text-neutral-400"
-                      }`}>
-                      {watchedCount}/{totalSeasonEpisodes}
-                    </span>
-                  </button>
-                );
-              })()}
-            </div>
-
-            {/* Bloco de Episódios */}
-            {isCheckingEpisodes ? (
-              <div className="flex items-center gap-2 text-sm text-neutral-400 py-1.5 px-3 bg-white/5 rounded-xl border border-white/5">
-                <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
-                <span>Verificando episódios...</span>
-              </div>
-            ) : episodeNumbers.length === 0 ? (
-              <div className="flex items-center gap-2 text-sm text-red-400 py-1.5 px-3 bg-red-950/30 rounded-xl border border-red-500/20">
-                <AlertCircle className="w-4 h-4" />
-                <span>Temporada não disponível no momento.</span>
-              </div>
-            ) : (
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  onClick={() => handleEpisodeChange(episode - 1)}
-                  disabled={episode <= 1}
-                  className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer active:scale-95"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Anterior</span>
-                </button>
-
-                <div onWheel={(e) => { if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY; }} className="flex items-center gap-1.5 overflow-x-auto season-scrollbar py-1 pb-2 px-0.5 max-w-[240px] sm:max-w-[400px] md:max-w-[500px] scroll-smooth">
-                  {episodeNumbers.map((ep) => {
-                    const watched = isEpisodeWatched(resolvedId, season, ep);
-                    const isCurrent = episode === ep;
-                    return (
-                      <button
-                        key={ep}
-                        ref={isCurrent ? activeEpisodeBtnRef : null}
-                        onClick={() => handleEpisodeChange(ep)}
-                        title={watched ? `Episódio ${ep} (Assistido)` : `Episódio ${ep}`}
-                        className={`relative w-8 h-8 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center shrink-0 ${isCurrent
-                            ? "bg-gradient-to-tr from-orange-600 to-amber-500 text-white shadow-lg shadow-orange-600/30 scale-105 border border-orange-400/40"
-                            : watched
-                              ? "bg-emerald-950/40 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-900/60 hover:border-emerald-400/60"
-                              : "bg-[#1a1a1d] text-neutral-300 hover:text-white hover:bg-[#25252a] border border-white/5"
-                          }`}
-                      >
-                        <span>{ep}</span>
-                        {watched && (
-                          <span
-                            className={`absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full flex items-center justify-center shadow-md ${isCurrent ? "bg-emerald-400 text-black" : "bg-emerald-500 text-white"
-                              }`}
-                          >
-                            <Check className="w-2.5 h-2.5 stroke-[3]" />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <button
-                  onClick={() => handleEpisodeChange(nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1)}
-                  disabled={episode >= totalSeasonEpisodes && !availableSeasons.some(s => s > season)}
-                  className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-25 disabled:hover:bg-white/5 text-neutral-300 hover:text-white text-xs font-semibold flex items-center gap-1 border border-white/5 transition-all cursor-pointer active:scale-95"
-                >
-                  <span className="hidden sm:inline">Próximo</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-
-                {/* Botão de Toggle Manual do Episódio Atual */}
-                <button
-                  onClick={() => toggleEpisodeWatched(resolvedId, season, episode)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer backdrop-blur-sm active:scale-95 ${isEpisodeWatched(resolvedId, season, episode)
-                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
-                      : "bg-white/5 text-neutral-300 border-white/10 hover:text-white hover:bg-white/10 hover:border-white/20"
-                    }`}
-                  title={isEpisodeWatched(resolvedId, season, episode) ? "Clique para desmarcar como assistido" : "Clique para marcar como assistido"}
-                >
-                  <Check className={`w-3.5 h-3.5 ${isEpisodeWatched(resolvedId, season, episode) ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
-                  <span className="hidden sm:inline">
-                    {isEpisodeWatched(resolvedId, season, episode) ? "Episódio Visto" : "Marcar Visto"}
-                  </span>
-                  <span className="sm:hidden">
-                    {isEpisodeWatched(resolvedId, season, episode) ? "Visto" : "Marcar"}
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+        <ModalSeasonEpisodePicker
+          isExpanded={isExpanded}
+          isMiniPlayer={isMiniPlayer}
+          isNativePiP={isNativePiP}
+          isSeries={isSeries}
+          availableSeasons={availableSeasons}
+          seriesDetails={seriesDetails}
+          season={season}
+          episode={episode}
+          totalSeasonEpisodes={totalSeasonEpisodes}
+          knownSeasonCounts={knownSeasonCounts}
+          resolvedId={resolvedId}
+          handleSeasonChange={handleSeasonChange}
+          isCheckingEpisodes={isCheckingEpisodes}
+          episodeNumbers={episodeNumbers}
+          handleEpisodeChange={handleEpisodeChange}
+          activeEpisodeBtnRef={activeEpisodeBtnRef}
+        />
 
         {/* Player Video Stage: Mantém tela cheia contínua sem interrupções entre episódios */}
         <div
@@ -3749,55 +2344,25 @@ export function VideoPlayerModal({
             }
             className="flex items-center justify-center bg-black overflow-hidden select-none"
           >
-            {/* Notificação Flutuante de Avanço Automático */}
-            {autoNextNotice && !isMiniPlayer && !isNativePiP && (
-              <div className="absolute top-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 text-white text-xs sm:text-sm font-bold rounded-full shadow-2xl backdrop-blur-md flex items-center gap-2.5 animate-in fade-in slide-in-from-top-4 duration-300 border border-white/25 pointer-events-none">
-                <FastForward className="w-4 h-4 animate-pulse text-white" />
-                <span>Episódio concluído! Reproduzindo Episódio {autoNextNotice.nextEp}...</span>
-              </div>
-            )}
-
-            {/* Notificação Flutuante de Abertura Pulada */}
-            {skipNotice && !isMiniPlayer && !isNativePiP && (
-              <div className="absolute top-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 text-white text-xs sm:text-sm font-bold rounded-full shadow-2xl backdrop-blur-md flex items-center gap-3 animate-in fade-in slide-in-from-top-4 duration-300 border border-white/25">
-                <div className="flex items-center gap-2">
-                  <SkipForward className="w-4 h-4 fill-current text-white" />
-                  <span>{skipNotice}</span>
-                </div>
-                {lastSkippedSeconds && (
-                  <button
-                    onClick={handleUndoSkip}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/40 hover:bg-black/60 text-orange-200 text-xs font-semibold border border-white/20 transition-all active:scale-95 cursor-pointer ml-1"
-                    title="Desfazer e retroceder vídeo"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Desfazer</span>
-                  </button>
-                )}
-              </div>
-            )}
+            <ModalNotices
+              autoNextNotice={autoNextNotice}
+              skipNotice={skipNotice}
+              lastSkippedSeconds={lastSkippedSeconds}
+              isMiniPlayer={isMiniPlayer}
+              isNativePiP={isNativePiP}
+              handleUndoSkip={handleUndoSkip}
+            />
 
             {/* NetflixPlayerSkin movido para o final (z-40) */}
 
             {/* Overlay Anti-Flash e Carregamento Contínuo: cobre a transição inteira até a mídia estar realmente pronta */}
-            {!error && (isLoading || (isSkinSupportedServerKey(selectedServerKey) ? (!playbackConfirmedRef.current || !iframeVisible) : (activeIframeUrl && !playerSkinReady))) && (
-              <div
-                className="absolute inset-0 bg-black z-50 flex flex-col items-center justify-center gap-3.5 select-none"
-                style={{ transition: "opacity 0.3s ease" }}
-              >
-                <button
-                  onClick={handleCloseModal}
-                  className="absolute top-4 right-4 p-2 text-neutral-400 hover:text-white rounded-full bg-white/10 hover:bg-white/20 transition-colors cursor-pointer pointer-events-auto"
-                  title="Fechar"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-                <Loader2 className="w-9 h-9 text-orange-500 animate-spin" />
-                <p className="text-sm font-semibold text-white tracking-wide">
-                  {isSeries ? `Carregando Episódio ${episode}...` : `Carregando ${title || "Vídeo"}...`}
-                </p>
-              </div>
-            )}
+            <ModalLoadingOverlay
+              show={Boolean(!error && (isLoading || (isSkinSupportedServerKey(selectedServerKey) ? (!playbackConfirmedRef.current || !iframeVisible) : (activeIframeUrl && !playerSkinReady))))}
+              isSeries={isSeries}
+              episode={episode}
+              title={title}
+              handleCloseModal={handleCloseModal}
+            />
 
             {activeIframeUrl && !error ? (
               activeIframeUrl.startsWith("blob:") || activeIframeUrl.startsWith("capacitor://") || activeIframeUrl.match(/^https?:\/\/localhost\/_capacitor_file_\//) || activeIframeUrl.startsWith("file://") ? (

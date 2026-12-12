@@ -72,7 +72,7 @@ const caches = loadPureFunctions('server/utils/caches.ts', ['seasonAvailabilityC
   SEASON_AVAILABILITY_PROBED_TTL_MS: 5 * 60 * 1000,
   SEASON_AVAILABILITY_NEGATIVE_TTL_MS: 60 * 1000,
 });
-const live = loadPureFunctions('server/routes/videoScrapers.ts', [
+const live = loadPureFunctions('server/utils/liveHlsPlaylist.ts', [
   'filterLivePlaylistLines', 'extractLiveMasterVariantUrl', 'resolveLiveSegmentContentType',
 ]);
 const subtitles = loadPureFunctions('server/utils/subtitleHelpers.ts', [

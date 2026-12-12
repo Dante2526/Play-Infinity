@@ -1,0 +1,1043 @@
+import { Router } from "express";
+import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { validateSafeUrl } from "../utils/helpers";
+import { readTextWithCap } from "../utils/httpSecurity";
+import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
+import { Readable } from "stream";
+
+// Rotas de anime extraídas de videoScrapers.ts (refatoração Fase 2, sem
+// mudança de comportamento): /api/anime/hls-proxy, /api/vixsrc-stream e
+// /api/anime-stream. O redirect de erro para /api/watchplayer-stream é
+// contrato HTTP e foi preservado.
+const router = Router();
+
+  router.get("/api/anime/hls-proxy", async (req, res) => {
+    try {
+      const rawUrl = req.query.url as string;
+      if (!rawUrl) return res.status(400).send("URL ausente");
+
+      const validation = validateSafeUrl(rawUrl);
+      if (!validation.valid) {
+        let isAllowedException = false;
+        try {
+          const parsedHost = new URL(rawUrl).hostname.toLowerCase();
+          if (
+            parsedHost === "hclod.qzz.io" || parsedHost.endsWith(".hclod.qzz.io") ||
+            parsedHost === "watchplay.shop" || parsedHost.endsWith(".watchplay.shop") ||
+            parsedHost === "vixsrc.to" || parsedHost.endsWith(".vixsrc.to") ||
+            parsedHost === "vixsrc.net" || parsedHost.endsWith(".vixsrc.net") ||
+            parsedHost === "vix-content.net" || parsedHost.endsWith(".vix-content.net")
+          ) {
+            isAllowedException = true;
+          }
+        } catch (e) {
+          // hostname invalido
+        }
+
+        if (!isAllowedException) {
+          return res.status(403).send("URL não permitida");
+        }
+      }
+
+      if (req.method === "OPTIONS") {
+        return res.status(204).end();
+      }
+
+      const referer = (req.query.referer as string) || (rawUrl.includes("vixsrc") || rawUrl.includes("vix-content") ? "https://vixsrc.to/" : "https://v2.watchplay.shop/");
+      let originHeader = "https://v2.watchplay.shop";
+      try {
+        if (referer.startsWith("http")) originHeader = new URL(referer).origin;
+      } catch {}
+
+      const isSegment = req.query.is_segment === "true" || rawUrl.includes(".ts") || rawUrl.includes(".m4s");
+      // Timeout seguro: 8s para manifests m3u8, 15s para chunks/segmentos de vídeo
+      const timeoutMs = isSegment ? 15000 : 8000;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+      // Se o cliente (navegador/player) cancelar ou fechar a conexão, aborta o upstream imediatamente
+      req.on("close", () => {
+        controller.abort();
+      });
+
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await fetch(rawUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": referer,
+            "Origin": originHeader
+          },
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (!upstreamRes.ok) {
+        return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
+      }
+
+      const contentType = upstreamRes.headers.get("content-type") || "";
+      const isM3U8 = rawUrl.includes(".m3u8") || contentType.includes("mpegurl") || contentType.includes("application/x-mpegURL");
+
+      if (isM3U8) {
+        const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+        if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite");
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        const basePath = rawUrl.substring(0, rawUrl.lastIndexOf("/") + 1);
+
+        const rewritten = text.split("\n").map(line => {
+          const trimmed = line.trim();
+          if (!trimmed) return line;
+          if (trimmed.includes('URI="')) {
+            return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
+              const fullUri = uri.startsWith("http") ? uri : new URL(uri, basePath).toString();
+              return `URI="/api/anime/hls-proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(referer)}&is_segment=true"`;
+            });
+          }
+          if (trimmed.startsWith("#")) return trimmed;
+          const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, basePath).toString();
+          return `/api/anime/hls-proxy?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}&is_segment=true`;
+        }).join("\n");
+
+        return res.send(rewritten);
+      }
+
+      let finalContentType = contentType || "video/MP2T";
+      if (req.query.is_segment === "true") {
+        finalContentType = "video/MP2T";
+      }
+      res.setHeader("Content-Type", finalContentType);
+      res.setHeader("Cache-Control", "public, max-age=3600");
+
+      if (upstreamRes.body) {
+        // Stream directly to HTTP response avoiding multi-megabyte RAM allocations
+        return Readable.fromWeb(upstreamRes.body as any).pipe(res);
+      } else {
+        const buffer = Buffer.from(await upstreamRes.arrayBuffer());
+        return res.send(buffer);
+      }
+    } catch (err: any) {
+      if (err.name === "AbortError") {
+        if (!res.headersSent) {
+          return res.status(504).send("Gateway Timeout: CDN upstream demorou para responder");
+        }
+        return;
+      }
+      if (!res.headersSent) {
+        console.error("[HLS Proxy Error]:", err.message);
+        return res.status(500).send("Proxy error");
+      }
+    }
+  });
+
+  // API 4.8: Servidor Nativo Vixsrc com Stream Direto HLS em Artplayer com Skin Netflix
+  router.get("/api/vixsrc-stream", async (req, res) => {
+    const { id, type = "movie", s = "1", e = "1" } = req.query;
+    const tmdbId = String(id || "");
+    const mediaType = type === "tv" ? "tv" : "movie";
+    const seasonNum = parseInt(String(s || "1"), 10) || 1;
+    const episodeNum = parseInt(String(e || "1"), 10) || 1;
+
+    const wpTarget = mediaType === "tv"
+      ? `https://v2.watchplay.shop/tvshow/${tmdbId}/${seasonNum}/${episodeNum}`
+      : `https://v2.watchplay.shop/movie/${tmdbId}`;
+
+    try {
+      const vixData = await resolveVixsrcStream(tmdbId, mediaType, seasonNum, episodeNum);
+      if (vixData?.masterUrl) {
+        const proxiedStreamUrl = `/api/anime/hls-proxy?url=${encodeURIComponent(vixData.masterUrl)}&referer=${encodeURIComponent(vixData.embedUrl)}`;
+
+        return res.send(`
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+            <style>
+              html, body {
+                margin: 0;
+                padding: 0;
+                width: 100%;
+                height: 100%;
+                background: #000;
+                overflow: hidden;
+              }
+              #artplayer-container {
+                position: absolute;
+                top: 0;
+                left: 0;
+                width: 100%;
+                height: 100%;
+                background: #000;
+              }
+              video {
+                object-fit: contain !important;
+                width: 100% !important;
+                height: 100% !important;
+              }
+              .art-mask,
+              .art-top,
+              .art-bottom,
+              .art-controls,
+              .art-controls-left,
+              .art-controls-center,
+              .art-controls-right,
+              .art-state,
+              .art-loading,
+              .art-notice,
+              .art-settings,
+              .art-contextmenu,
+              .art-progress,
+              .btn, .button, a[href*="player"], a[href*="server"], div[class*="player_select"],
+              div[class*="server_select"], div[class*="choose"], .escolher-player,
+              .button-escolher-player, [class*="escolh"], [class*="server_"],
+              .servers-list, .server-buttons, .player-selector,
+              [id*="server"], [id*="player_select"], .btn-player, .player-options,
+              #player > div:first-child, button[onclick*="backOptions"],
+              .alert, .notice, .warning, .message, [class*="msg"], [class*="aviso"],
+              h1, h2, h3, h4, #options h2, #options p {
+                display: none !important;
+                opacity: 0 !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+              }
+            </style>
+            <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+            <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+          </head>
+          <body>
+            <div id="artplayer-container"></div>
+            <script>
+              (function() {
+                var hlsUrl = "${proxiedStreamUrl}";
+
+                ${ARTPLAYER_VOLUME_FIX_SNIPPET}
+                var art = new Artplayer({
+                  container: "#artplayer-container",
+                  url: hlsUrl,
+                  type: "m3u8",
+                  customType: {
+                    m3u8: function(video, url, artInstance) {
+                      if (Hls.isSupported()) {
+                        if (artInstance.hls) artInstance.hls.destroy();
+                        var hls = new Hls({
+                          enableWorker: true,
+                          capLevelToPlayerSize: false,
+                          abrEwmaDefaultEstimate: 4000000,
+                          maxBufferLength: 60,
+                          maxMaxBufferLength: 120,
+                          backBufferLength: 90
+                        });
+                        hls.loadSource(url);
+                        hls.attachMedia(video);
+                        artInstance.hls = hls;
+                      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+                        video.src = url;
+                      }
+                    }
+                  },
+                  autoplay: true,
+                  muted: false,
+                  volume: 1,
+                  playsInline: true,
+                  controls: [],
+                  theme: "#e50914"
+                });
+                try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {}
+                ${buildPlayerAudioNormalizerScript('art.video || document.querySelector("video")')}
+
+                window.artInstance = art;
+
+                function sendStatus() {
+                  var v = art.video || document.querySelector("video");
+                  if (!v) return;
+                  var dur = v.duration || art.duration || 0;
+                  var cur = v.currentTime || 0;
+                  var bufferedEnd = 0;
+                  if (v.buffered && v.buffered.length > 0) {
+                    bufferedEnd = v.buffered.end(v.buffered.length - 1);
+                  }
+
+                  try {
+                    window.parent.postMessage({
+                      type: "WATCHPLAY_STATUS",
+                      currentTime: cur,
+                      duration: dur,
+                      paused: !!v.paused, buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
+                      muted: !!v.muted,
+                      volume: typeof v.volume === "number" ? v.volume : 1,
+                      buffered: bufferedEnd,
+                      playbackRate: v.playbackRate || 1,
+                      readyState: v.readyState || 0
+                    }, "*");
+                  } catch(e) {}
+                }
+
+                function notifyEnded() {
+                  try {
+                    window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*");
+                  } catch(e) {}
+                }
+
+                setInterval(sendStatus, 300);
+
+                // Auto-Healer A/V Sync para Artplayer HLS
+                (function initAVSyncArtHls() {
+                  var lastFrameCallbackTime = Date.now();
+                  var lastCheckedCurrentTime = 0;
+                  var lastTotalFrames = 0;
+                  var stallTicks = 0;
+                  var isHealing = false;
+                  var lastHealAt = 0;
+
+                  function trackFrameRender(v) {
+                    if (!v) return;
+                    if (typeof v.requestVideoFrameCallback === 'function' && !v._rvfcActive) {
+                      v._rvfcActive = true;
+                      function onFrame() {
+                        lastFrameCallbackTime = Date.now();
+                        if (v && !v.paused) {
+                          v.requestVideoFrameCallback(onFrame);
+                        } else if (v) {
+                          v._rvfcActive = false;
+                        }
+                      }
+                      try { v.requestVideoFrameCallback(onFrame); } catch(e) { v._rvfcActive = false; }
+                    }
+                  }
+
+                  setInterval(function() {
+                    var v = art.video || document.querySelector("video");
+                    if (!v) return;
+                    trackFrameRender(v);
+
+                    if (v.paused || v.ended || v.seeking || v.readyState < 2) {
+                      stallTicks = 0;
+                      lastCheckedCurrentTime = v.currentTime || 0;
+                      return;
+                    }
+
+                    var now = Date.now();
+                    var cur = v.currentTime || 0;
+                    var audioMoving = cur > (lastCheckedCurrentTime + 0.35);
+                    lastCheckedCurrentTime = cur;
+
+                    if (audioMoving) {
+                      var frameFresh = false;
+                      if (typeof v.requestVideoFrameCallback === 'function') {
+                        if ((now - lastFrameCallbackTime) < 1800) frameFresh = true;
+                      }
+                      if (typeof v.getVideoPlaybackQuality === 'function') {
+                        try {
+                          var q = v.getVideoPlaybackQuality();
+                          if (q && typeof q.totalVideoFrames === 'number') {
+                            if (q.totalVideoFrames > lastTotalFrames) {
+                              frameFresh = true;
+                              lastTotalFrames = q.totalVideoFrames;
+                            }
+                          }
+                        } catch(e) {}
+                      }
+
+                      if (!frameFresh && (typeof v.requestVideoFrameCallback === 'function' || typeof v.getVideoPlaybackQuality === 'function')) {
+                        stallTicks++;
+                        if (stallTicks >= 2 && (now - lastHealAt > 3500) && !isHealing) {
+                          isHealing = true;
+                          lastHealAt = now;
+                          stallTicks = 0;
+                          try {
+                            if (art && art.hls && typeof art.hls.recoverMediaError === 'function') {
+                              art.hls.recoverMediaError();
+                            }
+                            var nowP = v.currentTime;
+                            v.currentTime = nowP + 0.005;
+                            v._rvfcActive = false;
+                            trackFrameRender(v);
+                          } catch(err) {}
+                          finally { setTimeout(function() { isHealing = false; }, 800); }
+                        }
+                      } else {
+                        stallTicks = 0;
+                      }
+                    }
+                  }, 800);
+                })();
+
+                window.addEventListener("message", function(e) {
+                  if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
+                      var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
+                      if (!vid) vid = document.querySelector('video');
+                      if (vid) {
+                          var oldTrack = document.getElementById('playinfinity-subtitle');
+                          if (oldTrack) { oldTrack.remove(); }
+                          if (e.data.url) {
+                              var track = document.createElement('track');
+                              track.id = 'playinfinity-subtitle';
+                              track.kind = 'captions';
+                              track.label = e.data.label || 'Português (Brasil)';
+                              track.srclang = 'pt-BR';
+                              track.src = e.data.url;
+                              track.default = true;
+                              vid.appendChild(track);
+                              // Espera carregar para forçar o modo showing
+                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                          }
+                      }
+                      return;
+                  }
+                  if (e.data && e.data.type === 'SHOW_SUBTITLE') {
+                      var tr = document.getElementById('playinfinity-subtitle');
+                      if (tr) {
+                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                      }
+                      return;
+                  }
+
+                  if (!e.data) return;
+                  var v = art.video || document.querySelector("video");
+
+                  switch (e.data.type) {
+                    case "PLAY":
+                      if (v) {
+                        var playTarget = (art && typeof art.play === "function") ? art.play() : v.play();
+                        if (playTarget && typeof playTarget.then === "function") {
+                          playTarget.then(sendStatus).catch(function() {
+                            v.muted = true;
+                            v.play().then(function() {
+                              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
+                              sendStatus();
+                            }).catch(function() { sendStatus(); });
+                          });
+                        } else {
+                          sendStatus();
+                        }
+                      }
+                      break;
+                    case "PAUSE":
+                      if (art) art.pause();
+                      else if (v) v.pause();
+                      sendStatus();
+                      break;
+                    case "TOGGLE_PLAY":
+                      if (art) art.toggle();
+                      else if (v) { v.paused ? v.play().catch(function() {}) : v.pause(); }
+                      sendStatus();
+                      break;
+                    case "SEEK":
+                    case "SEEK_ABSOLUTE":
+                      var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
+                      if (typeof t === "number" && !isNaN(t)) {
+                        if (art) art.currentTime = t;
+                        else if (v) v.currentTime = t;
+                        sendStatus();
+                      }
+                      break;
+                    case "SEEK_RELATIVE":
+                      var deltaRel = Number(e.data.seconds);
+                      var curRel = (art ? art.currentTime : (v ? v.currentTime : 0)) || 0;
+                      var maxRel = (v && v.duration > 0 ? v.duration : (art && art.duration > 0 ? art.duration : 99999));
+                      var tRel = typeof e.data.time === "number" && !isNaN(e.data.time)
+                        ? Math.max(0, Math.min(e.data.time, maxRel))
+                        : (Number.isFinite(deltaRel) ? Math.max(0, Math.min(curRel + deltaRel, maxRel)) : NaN);
+                      if (!isNaN(tRel)) {
+                        if (art) art.currentTime = tRel;
+                        else if (v) v.currentTime = tRel;
+                        sendStatus();
+                      }
+                      break;
+                    case "SKIP_INTRO":
+                      var rawSec = Number(e.data.seconds);
+                      var sec = Number.isFinite(rawSec) ? rawSec : 85;
+                      var cur = (v ? v.currentTime : 0) || 0;
+                      var maxD = (v && v.duration > 0 ? v.duration : 99999);
+                      var target = Math.max(0, Math.min(cur + sec, maxD - 5));
+                      if (art) art.currentTime = target;
+                      else if (v) v.currentTime = target;
+                      sendStatus();
+                      break;
+                    case "SET_VOLUME":
+                      if (typeof e.data.volume === "number") {
+                        var volNext = Math.max(0, Math.min(1, e.data.volume));
+                        if (art) { art.volume = volNext; if (volNext > 0) art.muted = false; }
+                        else if (v) { v.volume = volNext; if (volNext > 0) v.muted = false; }
+                        sendStatus();
+                      }
+                      break;
+                    case "SET_MUTED":
+                    case "setMuted":
+                      if (art) art.muted = !!e.data.muted;
+                      else if (v) v.muted = !!e.data.muted;
+                      sendStatus();
+                      break;
+                    case "REQUEST_STATUS":
+                      sendStatus();
+                      break;
+                  }
+                });
+
+                art.on("video:ended", notifyEnded);
+              })();
+            </script>
+          </body>
+          </html>
+        `);
+      }
+
+      // Se Vixsrc não tiver o stream, comuta para o WatchPlayer
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+    } catch (err: any) {
+      console.error("[Vixsrc Stream Route Error]:", err.message);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+    }
+  });
+
+  // API 5: Servidor Nativo de Anime e Alternativas
+  router.get("/api/anime-stream", async (req, res) => {
+    const { provider = "consumet", id, s = "1", e = "1", title = "", type = "tv" } = req.query;
+    const isMovie = type === "movie";
+    const tmdbId = String(id || "");
+    let animeTitle = String(title || "");
+    if (!animeTitle) {
+      if (tmdbId === "46260") animeTitle = "Naruto";
+      else if (tmdbId === "31910") animeTitle = "Naruto Shippuden";
+      else if (tmdbId === "12971") animeTitle = "Dragon Ball";
+      else if (tmdbId === "12609") animeTitle = "Dragon Ball Z";
+      else if (tmdbId === "60625") animeTitle = "Dragon Ball Super";
+    }
+
+    const wpTarget = isMovie
+      ? `https://v2.watchplay.shop/movie/${tmdbId}`
+      : `https://v2.watchplay.shop/tvshow/${tmdbId}/${s}/${e}`;
+
+    try {
+      // 1. Provedor Principal Nativo: Stream HLS .m3u8 em Artplayer Próprio ou Blogger
+      if (provider === "consumet" || provider === "native") {
+        const directStream = await resolveDirectAnimeStream(tmdbId, s as string, e as string, isMovie, animeTitle);
+
+        if (directStream?.isBlogger) {
+          return res.send(`
+            <!DOCTYPE html>
+            <html lang="pt-BR">
+            <head>
+              <meta charset="UTF-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0">
+              <style>
+                * { box-sizing: border-box; }
+                html, body {
+                  margin: 0;
+                  padding: 0;
+                  background: #000;
+                  overflow: hidden;
+                  width: 100vw;
+                  height: 100vh;
+                  position: relative;
+                }
+                #blogger-container {
+                  position: absolute;
+                  inset: 0;
+                  width: 100%;
+                  height: 100%;
+                  overflow: hidden;
+                  background: #000;
+                }
+                iframe {
+                  position: absolute;
+                  top: -2px;
+                  left: 0;
+                  width: 100%;
+                  height: calc(100% + 50px);
+                  border: none;
+                  display: block;
+                }
+              </style>
+            </head>
+            <body>
+              <div id="blogger-container">
+                <iframe id="blogger-frame" src="${directStream.streamUrl}" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe>
+              </div>
+              <script>
+                (function() {
+                  var curTime = 0;
+                  var isPaused = true;
+                  var dur = 1440; // 24 minutos (duração de episódio padrão)
+                  var frame = document.getElementById("blogger-frame");
+
+                  function sendStatus() {
+                    try {
+                      window.parent.postMessage({
+                        type: "WATCHPLAY_STATUS",
+                        currentTime: curTime,
+                        duration: dur,
+                        paused: isPaused,
+                        muted: false,
+                        volume: 1,
+                        buffered: curTime + 60,
+                        playbackRate: 1,
+                        readyState: 4
+                      }, "*");
+                    } catch(e) {}
+                  }
+
+                  // Detecta quando o usuário clica diretamente no player do iframe
+                  window.addEventListener("blur", function() {
+                    if (isPaused) {
+                      isPaused = false;
+                      sendStatus();
+                    }
+                  });
+
+                  // Incrementa o tempo segundo a segundo quando não pausado
+                  setInterval(function() {
+                    if (!isPaused && curTime < dur) {
+                      curTime += 1;
+                    }
+                    sendStatus();
+                  }, 1000);
+
+                  setTimeout(sendStatus, 100);
+                  setTimeout(sendStatus, 400);
+
+                  // Escuta comandos vindos da Skin Netflix
+                  window.addEventListener("message", function(e) {
+                  if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
+                      var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
+                      if (!vid) vid = document.querySelector('video');
+                      if (vid) {
+                          var oldTrack = document.getElementById('playinfinity-subtitle');
+                          if (oldTrack) { oldTrack.remove(); }
+                          if (e.data.url) {
+                              var track = document.createElement('track');
+                              track.id = 'playinfinity-subtitle';
+                              track.kind = 'captions';
+                              track.label = e.data.label || 'Português (Brasil)';
+                              track.srclang = 'pt-BR';
+                              track.src = e.data.url;
+                              track.default = true;
+                              vid.appendChild(track);
+                              // Espera carregar para forçar o modo showing
+                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                          }
+                      }
+                      return;
+                  }
+                  if (e.data && e.data.type === 'SHOW_SUBTITLE') {
+                      var tr = document.getElementById('playinfinity-subtitle');
+                      if (tr) {
+                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                      }
+                      return;
+                  }
+
+                    if (!e.data) return;
+                    switch(e.data.type) {
+                      case "PLAY":
+                        isPaused = false;
+                        sendStatus();
+                        break;
+                      case "PAUSE":
+                        isPaused = true;
+                        sendStatus();
+                        break;
+                      case "TOGGLE_PLAY":
+                        isPaused = !isPaused;
+                        sendStatus();
+                        break;
+                      case "SEEK":
+                      case "SEEK_ABSOLUTE":
+                        var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
+                        if (typeof t === "number" && !isNaN(t)) {
+                          curTime = Math.max(0, Math.min(t, dur));
+                          sendStatus();
+                        }
+                        break;
+                      case "SEEK_RELATIVE":
+                        var deltaRel = Number(e.data.seconds);
+                        var tRel = typeof e.data.time === "number" && !isNaN(e.data.time)
+                          ? e.data.time
+                          : (Number.isFinite(deltaRel) ? curTime + deltaRel : NaN);
+                        if (typeof tRel === "number" && !isNaN(tRel)) {
+                          curTime = Math.max(0, Math.min(tRel, dur));
+                          sendStatus();
+                        }
+                        break;
+                      case "SKIP_INTRO":
+                        var rawSec = Number(e.data.seconds);
+                        var skipSec = Number.isFinite(rawSec) ? rawSec : 85;
+                        curTime = Math.max(0, Math.min(curTime + skipSec, dur - 5));
+                        sendStatus();
+                        break;
+                      case "REQUEST_STATUS":
+                        sendStatus();
+                        break;
+                    }
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+          `);
+        }
+
+        if (directStream?.streamUrl) {
+          const proxiedStreamUrl = `/api/anime/hls-proxy?url=${encodeURIComponent(directStream.streamUrl)}`;
+          const proxiedSubUrl = directStream.subtitleUrl
+            ? `/api/anime/hls-proxy?url=${encodeURIComponent(directStream.subtitleUrl)}`
+            : "";
+
+          return res.send(`
+            <!DOCTYPE html>
+            <html lang="pt-BR">
+            <head>
+              <meta charset="UTF-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+              <style>
+                html, body {
+                  margin: 0;
+                  padding: 0;
+                  width: 100%;
+                  height: 100%;
+                  background: #000;
+                  overflow: hidden;
+                }
+                #artplayer-container {
+                  position: absolute;
+                  top: 0;
+                  left: 0;
+                  width: 100%;
+                  height: 100%;
+                  background: #000;
+                }
+                video {
+                  object-fit: contain !important;
+                  width: 100% !important;
+                  height: 100% !important;
+                }
+                .art-mask,
+                .art-top,
+                .art-bottom,
+                .art-controls,
+                .art-controls-left,
+                .art-controls-center,
+                .art-controls-right,
+                .art-state,
+                .art-loading,
+                .art-notice,
+                .art-settings,
+                .art-contextmenu,
+                .art-progress,
+                .btn, .button, a[href*="player"], a[href*="server"], div[class*="player_select"],
+                div[class*="server_select"], div[class*="choose"], .escolher-player,
+                .button-escolher-player, [class*="escolh"], [class*="server_"],
+                .servers-list, .server-buttons, .player-selector,
+                [id*="server"], [id*="player_select"], .btn-player, .player-options,
+                #player > div:first-child, button[onclick*="backOptions"],
+                .alert, .notice, .warning, .message, [class*="msg"], [class*="aviso"],
+                h1, h2, h3, h4, #options h2, #options p {
+                  display: none !important;
+                  opacity: 0 !important;
+                  visibility: hidden !important;
+                  pointer-events: none !important;
+                }
+              </style>
+              <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+              <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+            </head>
+            <body>
+              <div id="artplayer-container"></div>
+              <script>
+                (function() {
+                  var hlsUrl = "${proxiedStreamUrl}";
+                  var subUrl = "${proxiedSubUrl}";
+                  
+                  var subtitles = [];
+                  if (subUrl) {
+                    subtitles.push({
+                      url: subUrl,
+                      name: "Português",
+                      default: true,
+                      type: "vtt"
+                    });
+                  }
+
+                  ${ARTPLAYER_VOLUME_FIX_SNIPPET}
+                  var art = new Artplayer({
+                    container: "#artplayer-container",
+                    url: hlsUrl,
+                    type: "m3u8",
+                    customType: {
+                      m3u8: function(video, url, artInstance) {
+                        if (Hls.isSupported()) {
+                          if (artInstance.hls) artInstance.hls.destroy();
+                          var hls = new Hls({
+                            enableWorker: true,
+                            capLevelToPlayerSize: false,
+                            abrEwmaDefaultEstimate: 4000000,
+                            maxBufferLength: 60,
+                            maxMaxBufferLength: 120,
+                            backBufferLength: 90
+                          });
+                          hls.loadSource(url);
+                          hls.attachMedia(video);
+                          artInstance.hls = hls;
+                        } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+                          video.src = url;
+                        }
+                      }
+                    },
+                    autoplay: true,
+                    muted: false,
+                    volume: 1,
+                    playsInline: true,
+                    controls: [],
+                    subtitle: subtitles.length > 0 ? subtitles[0] : undefined,
+                    theme: "#e50914"
+                  });
+                  try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {}
+                  ${buildPlayerAudioNormalizerScript('art.video || document.querySelector("video")')}
+
+                  window.artInstance = art;
+
+                  function sendStatus() {
+                    var v = art.video || document.querySelector("video");
+                    if (!v) return;
+                    var dur = v.duration || art.duration || 0;
+                    var cur = v.currentTime || 0;
+                    var bufferedEnd = 0;
+                    if (v.buffered && v.buffered.length > 0) {
+                      bufferedEnd = v.buffered.end(v.buffered.length - 1);
+                    }
+
+                    try {
+                      window.parent.postMessage({
+                        type: "WATCHPLAY_STATUS",
+                        currentTime: cur,
+                        duration: dur,
+                        paused: !!v.paused, buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
+                        muted: !!v.muted,
+                        volume: typeof v.volume === "number" ? v.volume : 1,
+                        buffered: bufferedEnd,
+                        playbackRate: v.playbackRate || 1,
+                        readyState: v.readyState || 0
+                      }, "*");
+                    } catch(e) {}
+                  }
+
+                  function notifyEnded() {
+                    try {
+                      window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*");
+                    } catch(e) {}
+                  }
+
+                  setInterval(sendStatus, 300);
+
+                  // Auto-Healer A/V Sync
+                  (function initAVSyncArt2() {
+                    var lastFrameCallbackTime = Date.now();
+                    var lastCheckedCurrentTime = 0;
+                    var lastTotalFrames = 0;
+                    var stallTicks = 0;
+                    var isHealing = false;
+                    var lastHealAt = 0;
+
+                    function trackFrameRender(v) {
+                      if (!v) return;
+                      if (typeof v.requestVideoFrameCallback === 'function' && !v._rvfcActive) {
+                        v._rvfcActive = true;
+                        function onFrame() {
+                          lastFrameCallbackTime = Date.now();
+                          if (v && !v.paused) {
+                            v.requestVideoFrameCallback(onFrame);
+                          } else if (v) {
+                            v._rvfcActive = false;
+                          }
+                        }
+                        try { v.requestVideoFrameCallback(onFrame); } catch(e) { v._rvfcActive = false; }
+                      }
+                    }
+
+                    setInterval(function() {
+                      var v = art.video || document.querySelector("video");
+                      if (!v) return;
+                      trackFrameRender(v);
+
+                      if (v.paused || v.ended || v.seeking || v.readyState < 2) {
+                        stallTicks = 0;
+                        lastCheckedCurrentTime = v.currentTime || 0;
+                        return;
+                      }
+
+                      var now = Date.now();
+                      var cur = v.currentTime || 0;
+                      var audioMoving = cur > (lastCheckedCurrentTime + 0.35);
+                      lastCheckedCurrentTime = cur;
+
+                      if (audioMoving) {
+                        var frameFresh = false;
+                        if (typeof v.requestVideoFrameCallback === 'function') {
+                          if ((now - lastFrameCallbackTime) < 1800) frameFresh = true;
+                        }
+                        if (typeof v.getVideoPlaybackQuality === 'function') {
+                          try {
+                            var q = v.getVideoPlaybackQuality();
+                            if (q && typeof q.totalVideoFrames === 'number') {
+                              if (q.totalVideoFrames > lastTotalFrames) {
+                                frameFresh = true;
+                                lastTotalFrames = q.totalVideoFrames;
+                              }
+                            }
+                          } catch(e) {}
+                        }
+
+                        if (!frameFresh && (typeof v.requestVideoFrameCallback === 'function' || typeof v.getVideoPlaybackQuality === 'function')) {
+                          stallTicks++;
+                          if (stallTicks >= 2 && (now - lastHealAt > 3500) && !isHealing) {
+                            isHealing = true;
+                            lastHealAt = now;
+                            stallTicks = 0;
+                            try {
+                              if (art && art.hls && typeof art.hls.recoverMediaError === 'function') {
+                                art.hls.recoverMediaError();
+                              }
+                              var nowP = v.currentTime;
+                              v.currentTime = nowP + 0.005;
+                              v._rvfcActive = false;
+                              trackFrameRender(v);
+                            } catch(err) {}
+                            finally { setTimeout(function() { isHealing = false; }, 800); }
+                          }
+                        } else {
+                          stallTicks = 0;
+                        }
+                      }
+                    }, 800);
+                  })();
+
+                  window.addEventListener("message", function(e) {
+                  if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
+                      var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
+                      if (!vid) vid = document.querySelector('video');
+                      if (vid) {
+                          var oldTrack = document.getElementById('playinfinity-subtitle');
+                          if (oldTrack) { oldTrack.remove(); }
+                          if (e.data.url) {
+                              var track = document.createElement('track');
+                              track.id = 'playinfinity-subtitle';
+                              track.kind = 'captions';
+                              track.label = e.data.label || 'Português (Brasil)';
+                              track.srclang = 'pt-BR';
+                              track.src = e.data.url;
+                              track.default = true;
+                              vid.appendChild(track);
+                              // Espera carregar para forçar o modo showing
+                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                          }
+                      }
+                      return;
+                  }
+                  if (e.data && e.data.type === 'SHOW_SUBTITLE') {
+                      var tr = document.getElementById('playinfinity-subtitle');
+                      if (tr) {
+                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                      }
+                      return;
+                  }
+
+                    if (!e.data) return;
+                    var v = art.video || document.querySelector("video");
+
+                    switch (e.data.type) {
+                      case "PLAY":
+                        if (art) art.play().catch(function() {});
+                        else if (v) v.play().catch(function() {});
+                        sendStatus();
+                        break;
+                      case "PAUSE":
+                        if (art) art.pause();
+                        else if (v) v.pause();
+                        sendStatus();
+                        break;
+                      case "TOGGLE_PLAY":
+                        if (art) art.toggle();
+                        else if (v) { v.paused ? v.play().catch(function() {}) : v.pause(); }
+                        sendStatus();
+                        break;
+                      case "SEEK":
+                      case "SEEK_ABSOLUTE":
+                        var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
+                        if (typeof t === "number" && !isNaN(t)) {
+                          if (art) art.currentTime = t;
+                          else if (v) v.currentTime = t;
+                          sendStatus();
+                        }
+                        break;
+                      case "SEEK_RELATIVE":
+                        var deltaRel = Number(e.data.seconds);
+                        var curRel = (art ? art.currentTime : (v ? v.currentTime : 0)) || 0;
+                        var maxRel = (v && v.duration > 0 ? v.duration : 99999);
+                        var tRel = typeof e.data.time === "number" && !isNaN(e.data.time)
+                          ? Math.max(0, Math.min(e.data.time, maxRel))
+                          : (Number.isFinite(deltaRel) ? Math.max(0, Math.min(curRel + deltaRel, maxRel)) : NaN);
+                        if (!isNaN(tRel)) {
+                          if (art) art.currentTime = tRel;
+                          else if (v) v.currentTime = tRel;
+                          sendStatus();
+                        }
+                        break;
+                      case "SKIP_INTRO":
+                        var rawSec = Number(e.data.seconds);
+                        var sec = Number.isFinite(rawSec) ? rawSec : 85;
+                        var cur = (v ? v.currentTime : 0) || 0;
+                        var maxD = (v && v.duration > 0 ? v.duration : 99999);
+                        var target = Math.max(0, Math.min(cur + sec, maxD - 5));
+                        if (art) art.currentTime = target;
+                        else if (v) v.currentTime = target;
+                        sendStatus();
+                        break;
+                      case "SET_VOLUME":
+                        if (typeof e.data.volume === "number") {
+                          if (art) art.volume = e.data.volume;
+                          else if (v) v.volume = e.data.volume;
+                          sendStatus();
+                        }
+                        break;
+                      case "SET_MUTED":
+                        if (art) art.muted = !!e.data.muted;
+                        else if (v) v.muted = !!e.data.muted;
+                        sendStatus();
+                        break;
+                      case "SET_PLAYBACK_RATE":
+                        if (typeof e.data.rate === "number") {
+                          if (art) art.playbackRate = e.data.rate;
+                          else if (v) v.playbackRate = e.data.rate;
+                          sendStatus();
+                        }
+                        break;
+                      case "REQUEST_STATUS":
+                        sendStatus();
+                        break;
+                    }
+                  });
+
+                  art.on("video:ended", notifyEnded);
+                })();
+              </script>
+            </body>
+            </html>
+          `);
+        }
+
+        // Fallback silencioso automático para o WatchPlayer oficial caso a extração direta falhe
+        return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+      }
+
+      // Fallback padrão
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+    } catch (err: any) {
+      console.error("[Anime Stream Error]:", err.message);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+    }
+  });
+
+export default router;

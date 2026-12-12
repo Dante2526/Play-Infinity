@@ -83,13 +83,16 @@ test('episode advancement remains available independently of the removed Vizer p
   nodeTest('VideoPlayerModal e NetflixPlayerSkin mantêm StreamTape após MixDrop e seletor visível', () => {
     const modalSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
     const skinSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/NetflixPlayerSkin.tsx'), 'utf8');
+    // Fase 4: a lista de servidores saiu do modal pra buildPlayerServers.
+    const serversSrc = fs.readFileSync(path.resolve(__dirname, '../src/services/playerServers.ts'), 'utf8');
+    assertStrict.match(modalSrc, /buildPlayerServers\(/);
 
-    const seriesMixdropIdx = modalSrc.indexOf('key: "srv_mixdrop"');
-    const seriesStreamtapeIdx = modalSrc.indexOf('key: "srv_streamtape"');
+    const seriesMixdropIdx = serversSrc.indexOf('key: "srv_mixdrop"');
+    const seriesStreamtapeIdx = serversSrc.indexOf('key: "srv_streamtape"');
     assertStrict.ok(seriesMixdropIdx !== -1 && seriesStreamtapeIdx !== -1 && seriesMixdropIdx < seriesStreamtapeIdx);
 
-    const movieMixdropIdx = modalSrc.indexOf('key: "srv_mixdrop"', seriesMixdropIdx + 1);
-    const movieStreamtapeIdx = modalSrc.indexOf('key: "srv_streamtape"', seriesStreamtapeIdx + 1);
+    const movieMixdropIdx = serversSrc.indexOf('key: "srv_mixdrop"', seriesMixdropIdx + 1);
+    const movieStreamtapeIdx = serversSrc.indexOf('key: "srv_streamtape"', seriesStreamtapeIdx + 1);
     assertStrict.ok(movieMixdropIdx !== -1 && movieStreamtapeIdx !== -1 && movieMixdropIdx < movieStreamtapeIdx);
 
     assertStrict.match(modalSrc, /filterVisibleServers\(servers,\s*selectedServerKey\)/);

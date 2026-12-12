@@ -56,7 +56,7 @@ before(async () => {
     stdin: { contents: "export { default as router } from './server/routes/mixdrop';", resolveDir: root, loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', write: false, packages: 'external',
     plugins: [{ name: 'embed-fixture', setup(build) {
-      build.onResolve({ filter: /encontreiLookup$/ }, args => ({ path: args.path, namespace: 'catalogue-fixture' }));
+      build.onResolve({ filter: /catalogueSources$/ }, args => ({ path: args.path, namespace: 'catalogue-fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'catalogue-fixture' }, () => ({ contents: 'export const getMixdropSources=async()=>[];' }));
       build.onResolve({ filter: /utils\/helpers/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ loader: 'js', contents: `

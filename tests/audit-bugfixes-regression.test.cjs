@@ -312,14 +312,16 @@ describe("Regressões de Contratos Estáticos (VidSrc, VideoScrapers, Server, Li
     assert.match(src, /\/api\/vidsrc-proxy\?url=/);
   });
 
-  test("videoScrapers aplica &sig= no MyEmbed, readTextWithCap em HLS e não sombreia SEEK_RELATIVE", () => {
-    const src = fs.readFileSync(path.join(ROOT, "server/routes/videoScrapers.ts"), "utf-8");
+  test("myembedRoutes aplica &sig= no MyEmbed, readTextWithCap em HLS e não sombreia SEEK_RELATIVE", () => {
+    const src = fs.readFileSync(path.join(ROOT, "server/routes/myembedRoutes.ts"), "utf-8")
+      + fs.readFileSync(path.join(ROOT, "server/routes/watchplayerRoutes.ts"), "utf-8");
     assert.ok(
       !/case\s+"SEEK_ABSOLUTE":\s*case\s+"SEEK_RELATIVE":/m.test(src),
       "SEEK_RELATIVE não pode cair no handler de SEEK_ABSOLUTE"
     );
     assert.ok(src.includes("&sig=${signProxyUrl(m3u8Source)}"), "MyEmbed precisa assinar a URL do proxy");
-    const liveProxySlice = src.slice(src.indexOf('"/api/live-stream-proxy"'), src.indexOf('"/api/myembed-stream"'));
+    const liveSrc = fs.readFileSync(path.join(ROOT, "server/routes/liveStreamProxy.ts"), "utf-8");
+    const liveProxySlice = liveSrc.slice(liveSrc.indexOf('"/api/live-stream-proxy"'));
     assert.ok(liveProxySlice.length > 100);
     assert.ok(!liveProxySlice.includes("await upstreamRes.text()"), "live-stream-proxy não pode chamar upstreamRes.text() sem teto");
   });
@@ -332,8 +334,8 @@ describe("Regressões de Contratos Estáticos (VidSrc, VideoScrapers, Server, Li
     assert.ok(src.includes("!isServerBlacklisted(embedUrl)"));
   });
 
-  test("LivePlayerModal.tsx preserva proxyBase nativo no bolodechocolate, cleanup DASH e cache-buster", () => {
-    const src = fs.readFileSync(path.join(ROOT, "src/components/LivePlayerModal.tsx"), "utf-8");
+  test("liveDashEngine preserva proxyBase nativo no bolodechocolate, cleanup DASH e cache-buster", () => {
+    const src = fs.readFileSync(path.join(ROOT, "src/services/liveDashEngine.ts"), "utf-8");
     assert.ok(src.includes("${proxyBase}/api/bolodechocolate?canal="));
     assert.ok(src.includes("video.removeEventListener('waiting', handleDashWaiting)"));
     assert.ok(src.includes("triggerDashError"));

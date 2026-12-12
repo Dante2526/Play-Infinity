@@ -5,7 +5,8 @@ import { getAdminMessaging, getAdminDb, getAdminFieldValue } from "../firebaseAd
 import { exec as cpExec } from "child_process";
 // @ts-ignore - ssh2 é um pacote CJS sem types instalados no projeto
 import { Client as SshClient } from "ssh2";
-import { getEncontreiResolverStatus, getVizerCatalogStatus, getEncontreiCatalogStatus } from "./encontreiLookup";
+import { getEncontreiResolverStatus } from "../services/encontreiResolver";
+import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "../services/catalogueSources";
 import { getSaimoCatalogStatus } from "../services/saimoSqliteStore";
 import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalSqliteLoadError, findAnidigitalDb } from "../services/anidigitalSqliteStore";
 import { checkVizerHealth } from "../services/vizerDomains";
