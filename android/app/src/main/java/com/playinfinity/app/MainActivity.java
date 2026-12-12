@@ -1,6 +1,8 @@
 package com.playinfinity.app;
 
 import android.os.Bundle;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.os.Build;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
@@ -76,6 +78,24 @@ public class MainActivity extends BridgeActivity {
 
         // Habilita Edge-to-Edge nativo para todas as versões do Android suportadas
         EdgeToEdge.enable(this);
+
+        // Canal de notificacoes push (status bar): IMPORTANCE_HIGH pra aparecer
+        // na bandeja com som/heads-up. O channelId casa com o payload do
+        // servidor (pushPayload.ts) e com o meta-data do AndroidManifest.
+        // Sem canal proprio, o FCM usa o canal fallback de importancia baixa
+        // e a notificacao some da status bar em varios aparelhos.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null && nm.getNotificationChannel("play_infinity_updates") == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        "play_infinity_updates",
+                        "Novidades e episódios",
+                        NotificationManager.IMPORTANCE_HIGH);
+                channel.setDescription("Novos episódios, lançamentos e avisos do Play Infinity");
+                channel.enableVibration(true);
+                nm.createNotificationChannel(channel);
+            }
+        }
 
         registerPlugin(RokuDiscoveryPlugin.class);
         registerPlugin(PiPPlugin.class);

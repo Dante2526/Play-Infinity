@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { getAdminMessaging, getAdminDb } from "../firebaseAdmin";
+import { buildPushPayload } from "./pushPayload";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const CATALOG_PATH = path.join(DATA_DIR, "encontrei-catalog.json");
@@ -196,11 +197,7 @@ async function sendNotificationsForUpdatedSeries(
       const uniqueTokens = [...new Set(tokens)];
       for (let i = 0; i < uniqueTokens.length; i += 500) {
         const chunk = uniqueTokens.slice(i, i + 500);
-        const message = {
-          notification: { title, body },
-          tokens: chunk,
-        };
-        await messaging.sendEachForMulticast(message);
+        await messaging.sendEachForMulticast(buildPushPayload(title, body, chunk) as any);
       }
       console.log(`[CatalogWatcher] Push enviado para ${uniqueTokens.length} dispositivos (TMDB ID: ${tmdbId}, Série: ${seriesLabel}).`);
 

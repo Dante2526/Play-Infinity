@@ -216,16 +216,17 @@ export async function registerFcmToken(userId: string): Promise<boolean> {
   try {
     if (Capacitor.isNativePlatform()) {
       const result = await FirebaseMessaging.requestPermissions();
-      if (result?.receive === "granted") {
-        const tokenResult = await FirebaseMessaging.getToken();
-        const token = tokenResult?.token;
-        if (token) {
-          localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);
-          await saveFcmTokenToCloud(userId, token);
-          return true;
-        }
+      const granted = result?.receive === "granted";
+      // O token FCM existe mesmo sem POST_NOTIFICATIONS concedida: salva
+      // sempre, pra que conceder depois nos Ajustes do Android ja faca o
+      // push aparecer na status bar sem depender de novo registro no app.
+      const tokenResult = await FirebaseMessaging.getToken();
+      const token = tokenResult?.token;
+      if (token) {
+        localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);
+        await saveFcmTokenToCloud(userId, token);
       }
-      return false;
+      return granted && Boolean(token);
     }
 
     // --- Web (navegador) ---

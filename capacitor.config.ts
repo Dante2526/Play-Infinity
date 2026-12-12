@@ -9,6 +9,11 @@ const config: CapacitorConfig = {
     cleartext: true
   },
   plugins: {
+    FirebaseMessaging: {
+      // Foreground: exibe banner/badge/som em vez de so entregar pro JS
+      // (sem isso, push com app aberto nunca aparece na status bar).
+      presentationOptions: ["alert", "badge", "sound"]
+    },
     SplashScreen: {
       launchShowDuration: 1500,
       launchAutoHide: true,

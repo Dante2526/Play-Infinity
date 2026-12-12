@@ -12,6 +12,7 @@ import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalS
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
+import { buildPushPayload } from "../services/pushPayload";
 
 export const adminOpsRouter = Router();
 
@@ -1286,8 +1287,8 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
     const invalidTokens = new Set<string>();
     for (let i = 0; i < allTokens.length; i += 500) {
       const chunk = allTokens.slice(i, i + 500);
-      const message = { notification: { title, body }, tokens: chunk };
-      const response = await messaging.sendEachForMulticast(message);
+      const message = buildPushPayload(title, body, chunk);
+      const response = await messaging.sendEachForMulticast(message as any);
       sent += response.successCount;
       response.responses.forEach((r: any, idx: number) => {
         if (!r.success && r.error) {

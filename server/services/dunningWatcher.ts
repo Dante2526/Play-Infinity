@@ -1,4 +1,5 @@
 import { getAdminDb, getAdminMessaging } from "../firebaseAdmin";
+import { buildPushPayload } from "./pushPayload";
 
 /**
  * Watcher de INADIMPLENTES (retenção) — push de "saudação" convidando o
@@ -140,14 +141,7 @@ export async function checkDunningUsers(): Promise<void> {
     for (const candidate of batch) {
       try {
         const message = buildDunningMessage(candidate.firstName);
-        const payload = {
-          notification: { title: message.title, body: message.body },
-          webpush: {
-            notification: { icon: "/logo.png", badge: "/favicon.png" },
-            fcmOptions: { link: "https://play-infinity.stream" },
-          },
-          tokens: candidate.tokens,
-        };
+        const payload = buildPushPayload(message.title, message.body, candidate.tokens);
         const response = await messaging.sendEachForMulticast(payload as any);
         sent += response.successCount;
         // Registra o envio (cooldown de 3 dias) mesmo que parcial — evita

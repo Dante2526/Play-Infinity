@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
+import { buildPushPayload } from "./pushPayload";
 
 /**
  * Watcher de NOVOS LANÇAMENTOS (filmes e séries) → push para todos os
@@ -234,14 +235,7 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
   const invalidTokens = new Set<string>();
   for (let i = 0; i < allTokens.length; i += 500) {
     const chunk = allTokens.slice(i, i + 500);
-    const payload = {
-      notification: { title: message.title, body: message.body },
-      webpush: {
-        notification: { icon: "/logo.png", badge: "/favicon.png" },
-        fcmOptions: { link: "https://play-infinity.stream" },
-      },
-      tokens: chunk,
-    };
+    const payload = buildPushPayload(message.title, message.body, chunk);
     const response = await messaging.sendEachForMulticast(payload as any);
     sent += response.successCount;
     response.responses.forEach((r: any, idx: number) => {
