@@ -4,7 +4,8 @@ import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPaus
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_COVER_MAX_MS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
-import { fetchCreditsMarker } from "../services/creditsMarker";
+import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
+import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume } from "../services/playbackHistory";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
@@ -207,6 +208,14 @@ export function VideoPlayerModal({
   const creditsMarkerRef = useRef<{ key: string; startSec: number | null; requested: boolean }>({ key: "", startSec: null, requested: false });
   // Espelho em state só p/ a skin antecipar o card no marcador.
   const [creditsStartSec, setCreditsStartSec] = useState<number | null>(null);
+  // Segmentos intro/recap do consenso multi-fonte (TheIntroDB/IntroDB/
+  // SkipDB/PublicMetaDB) + introMarker do provedor como reserva.
+  const [markerSkipSegments, setMarkerSkipSegments] = useState<SkippableSegment[]>([]);
+  const [providerIntro, setProviderIntro] = useState<SkippableSegment | null>(null);
+  const effectiveSkipSegments = useMemo(
+    () => mergeSkipSegments(markerSkipSegments, providerIntro),
+    [markerSkipSegments, providerIntro],
+  );
   const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined) => void>(() => {});
   const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
   const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number) => Promise<void> } | null>(null);
@@ -1266,31 +1275,36 @@ export function VideoPlayerModal({
     const nowMs = Date.now();
     if (tickRemaining !== null && tickRemaining > COUNTDOWN_LEAD_SECONDS + 2 && nowMs - lastNearEndTickRef.current < 1000) return;
     lastNearEndTickRef.current = nowMs;
-    const target = nextEpisodeNavTarget();
-    if (!target) return;
-    // Marcador de créditos (TheIntroDB): 1 consulta assíncrona por
-    // episódio quando a duração real é conhecida; falha silenciosa e
-    // playback nunca espera por ela.
+    // Marcadores intro/recap/créditos (consenso multi-fonte): consulta
+    // assíncrona por episódio quando a duração real é conhecida, mesmo
+    // sem próximo episódio (abertura/recap existem no último também);
+    // falha silenciosa e playback nunca espera por ela.
     const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
     if (creditsMarkerRef.current.key !== markerKey) {
       creditsMarkerRef.current = { key: markerKey, startSec: null, requested: false };
       setCreditsStartSec(null);
+      setMarkerSkipSegments([]);
+      setProviderIntro(null);
+      introMarkerRef.current = null;
     }
     if (!creditsMarkerRef.current.requested && Number.isFinite(duration) && duration >= 60) {
       creditsMarkerRef.current.requested = true;
-      void fetchCreditsMarker({
+      void fetchEpisodeSegments({
         tmdbId: effectiveMovieId || tmdbId || null,
         imdbId: imdbId || null,
         season,
         episode,
         durationSec: duration,
-      }).then(marker => {
+      }).then(segments => {
         if (creditsMarkerRef.current.key === markerKey) {
-          creditsMarkerRef.current.startSec = marker?.startSec ?? null;
-          setCreditsStartSec(marker?.startSec ?? null);
+          creditsMarkerRef.current.startSec = segments.credits?.startSec ?? null;
+          setCreditsStartSec(segments.credits?.startSec ?? null);
+          setMarkerSkipSegments(mergeSkipSegments([segments.recap, segments.intro]));
         }
       }).catch(() => {});
     }
+    const target = nextEpisodeNavTarget();
+    if (!target) return;
     const remaining = remainingSeconds(currentTime, duration);
     if (remaining === null) return;
     // Seek p/ longe do fim: rearma countdown cancelado e descarta plano
@@ -2397,6 +2411,7 @@ export function VideoPlayerModal({
         setIsIntroActive(!!event.data.active);
         const m = event.data.introMarker;
         introMarkerRef.current = m && typeof m.start === "number" && typeof m.end === "number" ? m : null;
+        setProviderIntro(providerIntroSegment(introMarkerRef.current, lastKnownDurationRef.current));
       } else if (event.data.type === "WATCHPLAY_INTRO_SKIPPED") {
         const sec = event.data.seconds || skipDurationSeconds;
         setSkipNotice(`Abertura pulada (+${sec}s)`);
@@ -3478,6 +3493,15 @@ export function VideoPlayerModal({
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
                 nextEpisodePromptSuppressed={Boolean(autoplayCountdown)}
                 creditsStartSec={creditsStartSec}
+                skipSegments={effectiveSkipSegments}
+                autoSkipIntro={playerPrefs.autoSkipIntro}
+                onAutoSkipIntroChange={(enabled) => updatePrefs({ autoSkipIntro: enabled })}
+                onSkipSegment={({ kind, fromSec, toSec }) => {
+                  setLastSkippedSeconds(Math.max(1, Math.round(toSec - fromSec)));
+                  setSkipNotice(kind === "recap" ? "Recap pulado" : "Abertura pulada");
+                  setIsIntroActive(false);
+                  setTimeout(() => setSkipNotice(null), 4000);
+                }}
               />
             </div>
           </div>

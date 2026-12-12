@@ -19,6 +19,10 @@ export interface PlayerPrefs {
   subtitleEnabled: boolean;
   subtitleLanguage: string | null;
   autoplayNext: boolean;
+  /** Pular abertura/recap automaticamente ao entrar no segmento
+   *  (marcador TheIntroDB). DESLIGADO por padrão: padrão Netflix é
+   *  mostrar o botão, não pular sozinho. */
+  autoSkipIntro: boolean;
 }
 
 export const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
@@ -28,6 +32,7 @@ export const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
   subtitleEnabled: true,
   subtitleLanguage: null,
   autoplayNext: true,
+  autoSkipIntro: false,
 };
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
@@ -62,6 +67,7 @@ export function normalizePlayerPrefs(raw: unknown): PlayerPrefs {
     subtitleEnabled: typeof p.subtitleEnabled === "boolean" ? p.subtitleEnabled : DEFAULT_PLAYER_PREFS.subtitleEnabled,
     subtitleLanguage: typeof p.subtitleLanguage === "string" && p.subtitleLanguage ? p.subtitleLanguage : null,
     autoplayNext: typeof p.autoplayNext === "boolean" ? p.autoplayNext : DEFAULT_PLAYER_PREFS.autoplayNext,
+    autoSkipIntro: typeof p.autoSkipIntro === "boolean" ? p.autoSkipIntro : DEFAULT_PLAYER_PREFS.autoSkipIntro,
   };
 }
 

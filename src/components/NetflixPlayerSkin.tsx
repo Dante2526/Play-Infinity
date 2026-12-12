@@ -34,7 +34,17 @@ import { ScrubPreviewCard } from "./player/ScrubPreviewCard";
 import { useSubtitleAppearance } from "../hooks/useSubtitleAppearance";
 import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
 import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
-import { loadPlayerPrefs, normalizePlaybackRate } from "../utils/playerPrefs";
+import { loadPlayerPrefs, normalizePlaybackRate, updatePlayerPrefs } from "../utils/playerPrefs";
+import {
+  createIntroSkipTracker,
+  emitIntroSkipTelemetry,
+  markIntroSkipSettled,
+  observeIntroSkip,
+  resolveSkipIntroAction,
+  skipSegmentLabel,
+  type IntroSkipTracker,
+  type SkippableSegment,
+} from "../services/introSkip";
 import { SkinResumeCover } from "./player/SkinResumeCover";
 import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt } from "../services/nextEpisodeTransition";
 import {
@@ -151,6 +161,23 @@ export interface NetflixPlayerSkinProps {
   /** Início real dos créditos (marcador validado, opcional): antecipa o
    * card discreto "A seguir". Ausente/null = janela por tempo restante. */
   creditsStartSec?: number | null;
+  /** Segmentos intro/recap validados (TheIntroDB/provedor): botão
+   * "Pular abertura/recap" só dentro do segmento, pulo pro end exato.
+   * Ausente/vazio = só o botão genérico atual (+40s). */
+  skipSegments?: SkippableSegment[];
+  /** Pref "pular abertura/recap automaticamente" (desligada por padrão).
+   * Ausente = skin lê/persiste sozinha via playerPrefs (standalone). */
+  autoSkipIntro?: boolean;
+  onAutoSkipIntroChange?: (enabled: boolean) => void;
+  /** Aviso ao modal de pulo por segmento (notice/desfazer). O seek em si
+   * é da skin (SEEK_ABSOLUTE pro end exato). */
+  onSkipSegment?: (detail: {
+    kind: SkippableSegment["kind"];
+    kinds: Array<SkippableSegment["kind"]>;
+    fromSec: number;
+    toSec: number;
+    auto: boolean;
+  }) => void;
 }
 
 export interface NextMovieInfo {
@@ -163,6 +190,8 @@ export interface NextMovieInfo {
   sagaTitle?: string;
   imdb_id?: string;
 }
+
+const EMPTY_SKIP_SEGMENTS: SkippableSegment[] = [];
 
 const isTouchDevice = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0);
 
@@ -223,6 +252,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onPlaybackPausedChange,
   nextEpisodePromptSuppressed,
   creditsStartSec = null,
+  skipSegments = EMPTY_SKIP_SEGMENTS,
+  autoSkipIntro,
+  onAutoSkipIntroChange,
+  onSkipSegment,
   onResumeIntent,
   onResumeTelemetry,
   initialBrightness,
@@ -483,6 +516,24 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Rastreamento se a abertura já foi pulada neste episódio
   const [hasSkippedThisEpisode, setHasSkippedThisEpisode] = useState<boolean>(false);
+
+  // Pular abertura/recap por segmento (introSkip.ts): tracker anti-seek
+  // por episódio + segmento ativo (botão flutuante) e segmento que contém
+  // a posição mesmo assentado (comando manual explícito segue exato).
+  const introSkipTrackerRef = useRef<IntroSkipTracker>(createIntroSkipTracker());
+  const skipSegmentsRef = useRef<SkippableSegment[]>(skipSegments);
+  skipSegmentsRef.current = skipSegments;
+  const [activeSkipSegment, setActiveSkipSegment] = useState<SkippableSegment | null>(null);
+  const [insideSkipSegment, setInsideSkipSegment] = useState<SkippableSegment | null>(null);
+  const [localAutoSkipIntro, setLocalAutoSkipIntro] = useState<boolean>(() => loadPlayerPrefs().autoSkipIntro);
+  const autoSkipIntroEnabled = autoSkipIntro ?? localAutoSkipIntro;
+  const handleAutoSkipIntroChange = useCallback((enabled: boolean) => {
+    if (onAutoSkipIntroChange) onAutoSkipIntroChange(enabled);
+    else {
+      updatePlayerPrefs({ autoSkipIntro: enabled });
+      setLocalAutoSkipIntro(enabled);
+    }
+  }, [onAutoSkipIntroChange]);
 
   // ---------------------------------------------------------------------
   // Confiabilidade da sincronização com o player real (dentro do iframe)
@@ -854,8 +905,43 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
   }, [sendCommand]);
 
+  // Pulo por segmento: seek absoluto pro end EXATO (nunca +40s cego),
+  // assenta o(s) segmento(s) p/ não rearmar neste episódio e avisa o
+  // modal (notice/desfazer). Manual e automático passam por aqui.
+  const performSegmentSkip = useCallback((
+    kinds: Array<SkippableSegment["kind"]>,
+    targetEndSec: number,
+    outcome: "skipped" | "auto",
+  ) => {
+    const fromSec = currentTimeRef.current;
+    markIntroSkipSettled(introSkipTrackerRef.current, kinds);
+    seekOriginTimeRef.current = fromSec;
+    lastSeekTargetRef.current = targetEndSec;
+    lastSeekTimeRef.current = Date.now();
+    sendCommand({ type: "SEEK_ABSOLUTE", time: targetEndSec });
+    setPlayerStatus((prev) => ({ ...prev, currentTime: targetEndSec }));
+    setHasSkippedThisEpisode(true);
+    setActiveSkipSegment(null);
+    for (const kind of kinds) {
+      const segment = skipSegmentsRef.current.find((seg) => seg.kind === kind);
+      emitIntroSkipTelemetry(kind, outcome, segment?.sourcesAgreeing ?? 1);
+    }
+    onSkipSegment?.({ kind: kinds[0], kinds, fromSec, toSec: targetEndSec, auto: outcome === "auto" });
+  }, [sendCommand, onSkipSegment, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
+
   const handleSkipIntroAction = useCallback(() => {
-    const sec = skipDurationSeconds || 40;
+    // Dentro de intro/recap com marcador: end exato. Sem marcador ou
+    // fora do segmento: salto genérico configurado, como sempre foi.
+    const action = resolveSkipIntroAction({
+      segments: skipSegmentsRef.current,
+      currentTime: currentTimeRef.current,
+      fallbackSeconds: skipDurationSeconds || 40,
+    });
+    if (action.type === "segment") {
+      performSegmentSkip([action.segment.kind], action.targetEndSec, "skipped");
+      return;
+    }
+    const sec = action.seconds;
     setPlayerStatus((prev) => {
       const maxDur = prev.duration > 0 ? prev.duration : 99999;
       const target = Math.max(0, Math.min(prev.currentTime + sec, maxDur - 5));
@@ -865,7 +951,42 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       return { ...prev, currentTime: target };
     });
     onSkipIntro();
-  }, [onSkipIntro, skipDurationSeconds]);
+  }, [onSkipIntro, skipDurationSeconds, performSegmentSkip, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
+
+  // Observação do segmento a cada tick de posição: botão só dentro do
+  // segmento não assentado; auto-skip (pref ligada) pula uma vez por
+  // episódio ao entrar, respeitando o anti-seek. Posição ainda não
+  // confirmada (sem sync/duração, ou t=0 antes do seek de retomada
+  // pousar) não oferece nem pula — só alimenta o maxTime anti-seek.
+  useEffect(() => {
+    const positionConfirmed = hasEverSynced && playerStatus.duration > 0 && playerStatus.currentTime > 0;
+    const observation = observeIntroSkip(introSkipTrackerRef.current, {
+      key: currentIdentity,
+      segments: positionConfirmed && isSeries ? skipSegments : [],
+      currentTime: playerStatus.currentTime,
+      autoSkipEnabled: autoSkipIntroEnabled,
+    });
+    for (const kind of observation.dismissedSegments) {
+      const segment = skipSegments.find((seg) => seg.kind === kind);
+      emitIntroSkipTelemetry(kind, "dismissed", segment?.sourcesAgreeing ?? 1);
+    }
+    const sameSegment = (a: SkippableSegment | null, b: SkippableSegment | null) =>
+      a === b || (a !== null && b !== null && a.kind === b.kind && a.startSec === b.startSec && a.endSec === b.endSec);
+    setActiveSkipSegment((prev) => (sameSegment(prev, observation.activeSegment) ? prev : observation.activeSegment));
+    setInsideSkipSegment((prev) => (sameSegment(prev, observation.insideSegment) ? prev : observation.insideSegment));
+    if (observation.shouldAutoSkip && observation.autoSkipTarget) {
+      performSegmentSkip(observation.autoSkipTarget.kinds, observation.autoSkipTarget.targetEndSec, "auto");
+    }
+  }, [
+    playerStatus.currentTime,
+    playerStatus.duration,
+    hasEverSynced,
+    isSeries,
+    skipSegments,
+    currentIdentity,
+    autoSkipIntroEnabled,
+    performSegmentSkip,
+  ]);
 
   const handleVoiceCommand = useCallback((action: PlayerVoiceAction, _label: string, command?: ParsedVoiceCommand) => {
     switch (action) {
@@ -2099,19 +2220,26 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
           {/* 2. Bloquear Tela: movido para o canto superior esquerdo (header) — apenas ícone */}
 
-          {/* 3. Pular Abertura (Apenas para séries em Tela Cheia) */}
-          {isFullscreen && isSeries && (
+          {/* 3. Pular Abertura (Apenas para séries em Tela Cheia).
+              Sem marcador: genérico +40s como sempre. Dentro de
+              intro/recap com marcador, o flutuante abaixo assume e este
+              some p/ não duplicar ação/foco; assentado (anti-seek) ele
+              volta, já com o rótulo/alvo exato do segmento. */}
+          {isFullscreen && isSeries && !(activeSkipSegment && !autoSkipIntroEnabled && !isLocked && !isMiniPlayer) && (
             <button
               onClick={(e) => {
                 e.stopPropagation();
                 handleSkipIntroAction();
               }}
               className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
-              title={`Pular Abertura (+${skipDurationSeconds || 40}s) - Tecla S`}
+              title={insideSkipSegment
+                ? `${skipSegmentLabel(insideSkipSegment.kind)} - Tecla S`
+                : `Pular Abertura (+${skipDurationSeconds || 40}s) - Tecla S`}
+              aria-label={insideSkipSegment ? skipSegmentLabel(insideSkipSegment.kind) : "Pular Abertura"}
             >
               <FastForward className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] group-hover:text-orange-400 transition-colors shrink-0" />
               <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
-                Pular Abertura
+                {insideSkipSegment ? skipSegmentLabel(insideSkipSegment.kind) : "Pular Abertura"}
               </span>
             </button>
           )}
@@ -2162,6 +2290,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setShowSpeedMenu={setShowSpeedMenu}
         playerStatus={playerStatus}
         handlePlaybackRate={handlePlaybackRate}
+        autoSkipIntro={isSeries ? autoSkipIntroEnabled : undefined}
+        onAutoSkipIntroChange={isSeries ? handleAutoSkipIntroChange : undefined}
       />
 
       <EpisodeDrawer
@@ -2214,6 +2344,25 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             <button autoFocus onClick={() => setShowShortcutsHelp(false)} className="mt-5 min-h-[44px] w-full rounded-lg bg-orange-500 text-white font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300">Fechar</button>
           </div>
         </div>
+      )}
+
+      {/* Pular abertura/recap (Netflix): só dentro do segmento real com
+          marcador, some fora dele; com auto-skip ligado nem aparece
+          (pula direto). Não rouba foco; foco TV/hover visíveis. */}
+      {isSeries && activeSkipSegment && !autoSkipIntroEnabled && !isLocked && !isMiniPlayer && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSkipIntroAction();
+          }}
+          aria-label={skipSegmentLabel(activeSkipSegment.kind)}
+          title={`${skipSegmentLabel(activeSkipSegment.kind)} - Tecla S`}
+          className="absolute bottom-28 sm:bottom-32 right-4 sm:right-8 z-40 pointer-events-auto min-h-[44px] px-5 py-2.5 rounded-md border border-white/80 bg-black/85 text-white text-sm font-semibold shadow-2xl hover:bg-white hover:text-black transition-colors cursor-pointer animate-in fade-in slide-in-from-bottom-2 duration-200 motion-reduce:animate-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+          style={{ marginBottom: "env(safe-area-inset-bottom, 0px)", marginRight: "env(safe-area-inset-right, 0px)" }}
+        >
+          {skipSegmentLabel(activeSkipSegment.kind)}
+        </button>
       )}
 
       <NextEpisodePrompt

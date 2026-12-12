@@ -36,7 +36,7 @@ test('prefs persistem rate/volume/brilho/legenda/autoplay normalizados', () => {
   updatePlayerPrefs({ playbackRate: 1.75, volume: 0.4, brightness: 0.6, subtitleLanguage: 'Português', autoplayNext: false }, storage);
   assert.deepEqual(loadPlayerPrefs(storage), {
     playbackRate: 1.75, volume: 0.4, brightness: 0.6,
-    subtitleEnabled: true, subtitleLanguage: 'Português', autoplayNext: false,
+    subtitleEnabled: true, subtitleLanguage: 'Português', autoplayNext: false, autoSkipIntro: false,
   });
   assert.equal(normalizePlayerPrefs({ volume: 9, brightness: 9 }).volume, 1);
   assert.equal(normalizePlayerPrefs({ volume: 9, brightness: 9 }).brightness, 1.2);

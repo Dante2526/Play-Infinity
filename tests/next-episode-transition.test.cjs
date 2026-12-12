@@ -265,7 +265,7 @@ test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem 
   assert.deepEqual(marker, { startSec: 1290, endSec: 1380 });
   const again = await credits.fetchCreditsMarker(query, { fetcher: okFetcher, storage, now: 2000 });
   assert.deepEqual(again, marker);
-  assert.equal(calls, 1, 'segunda leitura vem do cache');
+  assert.equal(calls, 2, 'TMDB consulta theintrodb+publicmetadb em paralelo; segunda leitura vem do cache do consenso');
 
   credits.clearCreditsMarkerMemoryCache();
   let failCalls = 0;
@@ -273,13 +273,13 @@ test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem 
   const q2 = { tmdbId: 43, season: 1, episode: 1, durationSec: 1380 };
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 }), null);
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 2000 }), null);
-  assert.equal(failCalls, 1, 'negativo cacheado: API fora não é martelada');
+  assert.equal(failCalls, 2, 'negativo cacheado: fontes fora não são marteladas');
   // Negativo vence em 7 dias e pode tentar de novo.
   assert.equal(
     await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 + 8 * 24 * 3600 * 1000 }),
     null,
   );
-  assert.equal(failCalls, 2);
+  assert.equal(failCalls, 4, 'negativo vencido tenta as 2 fontes de novo');
 });
 
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────
@@ -292,7 +292,7 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
 
   assert.match(modal, /maybeNearEndRef\.current\(incomingTime, data\.duration, isPaused\)/, 'tick de perto-do-fim no status');
   assert.match(modal, /preparePlaybackStartup\(\s*\{ id, type: 'tv', season: target\.season/, 'probe do próximo em background');
-  assert.match(modal, /fetchCreditsMarker\(/, 'marcador opcional assíncrono');
+  assert.match(modal, /fetchEpisodeSegments\(\{/, 'marcadores por consenso multi-fonte, assíncrono');
   assert.match(modal, /countdownDismissedForRef/, 'cancelar não reabre no ended');
   assert.match(modal, /transitionLabel=\{transitionCover/, 'cobertura A seguir no overlay');
   assert.match(modal, /nextEpisodePromptSuppressed=\{Boolean\(autoplayCountdown\)\}/, 'card da skin não duplica o countdown');

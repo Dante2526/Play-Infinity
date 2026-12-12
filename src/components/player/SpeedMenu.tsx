@@ -15,6 +15,10 @@ interface SpeedMenuProps {
   setShowSpeedMenu: React.Dispatch<React.SetStateAction<boolean>>;
   playerStatus: NetflixPlayerStatus;
   handlePlaybackRate: (rate: number) => void;
+  /** Pref "pular abertura/recap automaticamente" (só séries; ausente
+   * esconde o toggle — filme/standalone sem a pref). */
+  autoSkipIntro?: boolean;
+  onAutoSkipIntroChange?: (enabled: boolean) => void;
 }
 
 export const SpeedMenu = React.memo(function SpeedMenu({
@@ -22,6 +26,8 @@ export const SpeedMenu = React.memo(function SpeedMenu({
   setShowSpeedMenu,
   playerStatus,
   handlePlaybackRate,
+  autoSkipIntro,
+  onAutoSkipIntroChange,
 }: SpeedMenuProps) {
   return (
     <>
@@ -102,6 +108,26 @@ export const SpeedMenu = React.memo(function SpeedMenu({
             </span>
           </div>
         </div>
+
+        {/* Pref: pular abertura/recap automaticamente (desligada por
+            padrão — o normal é o botão "Pular abertura" aparecer). */}
+        {autoSkipIntro !== undefined && onAutoSkipIntroChange && (
+          <label className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-neutral-900 border border-neutral-800 cursor-pointer min-h-[44px]">
+            <span className="text-xs sm:text-sm text-neutral-200 font-medium">
+              Pular abertura/recap automaticamente
+              <span className="block text-[11px] text-neutral-500 font-normal mt-0.5">
+                Quando houver marcador do episódio; desligado, só mostra o botão
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={autoSkipIntro}
+              onChange={(e) => onAutoSkipIntroChange(e.target.checked)}
+              aria-label="Pular abertura/recap automaticamente"
+              className="accent-orange-500 w-5 h-5 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded"
+            />
+          </label>
+        )}
 
         {/* Botão de Fechar / Aplicar */}
         <button
