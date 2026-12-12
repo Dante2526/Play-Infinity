@@ -1,27 +1,37 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const esbuild = require('esbuild');
+const { execFileSync } = require('node:child_process');
 const Module = require('node:module');
 const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 async function compileModule(entry) {
   const root = path.resolve(__dirname, '..');
-  const output = await esbuild.build({
-    stdin: { contents: `export * from './${entry}';`, resolveDir: root, loader: 'ts' },
-    bundle: true,
-    platform: 'node',
-    format: 'cjs',
-    packages: 'external',
-    write: false,
-  });
-  const filename = path.join(root, 'tests/virtual-skin-resume.cjs');
-  const compiled = new Module(filename, module);
-  compiled.filename = filename;
-  compiled.paths = module.paths;
-  compiled._compile(output.outputFiles[0].text, filename);
-  return compiled.exports;
+  try {
+    const esbuild = require('esbuild');
+    const output = await esbuild.build({
+      stdin: { contents: `export * from './${entry}';`, resolveDir: root, loader: 'ts' },
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      packages: 'external',
+      write: false,
+    });
+    const filename = path.join(root, 'tests/virtual-skin-resume.cjs');
+    const compiled = new Module(filename, module);
+    compiled.filename = filename;
+    compiled.paths = module.paths;
+    compiled._compile(output.outputFiles[0].text, filename);
+    return compiled.exports;
+  } catch {
+    // Sem node_modules: bun empacota (mesmo fallback do intro-skip).
+    const tmp = path.join(os.tmpdir(), `playinfinity-${entry.replace(/\W/g, '-')}.cjs`);
+    execFileSync('bun', ['build', path.join(root, entry), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
+    delete require.cache[tmp];
+    return require(tmp);
+  }
 }
 
 test('pausa longa, limiar de spinner e estágio da retomada', async () => {
@@ -93,12 +103,16 @@ test('skin liga cobertura, intent, telemetria e spinner com limiar', () => {
 
 test('controles centrais: sem piscar spinner na retomada, intent no play', () => {
   const center = read('src/components/player/SkinCenterControls.tsx');
-  assert.match(center, /!isResuming && \(isSeekingTransition \|\| showMediaLoading\)/);
+  // Buffering além do limiar vira só pílula discreta no canto (nunca
+  // spinner grande central, nem na retomada nem em seek — ver
+  // tests/optimistic-seek.test.cjs); botão central nunca vira spinner.
+  assert.match(center, /!isResuming && showMediaLoading/);
+  assert.doesNotMatch(center, /isSeekingTransition/);
   assert.match(center, /onResumeIntent\?\.\("hover"\)/);
   assert.match(center, /onResumeIntent\?\.\("touch"\)/);
   assert.match(center, /onResumeIntent\?\.\("focus"\)/);
   const cover = read('src/components/player/SkinResumeCover.tsx');
-  assert.match(cover, /data-resume-cover="true"/);
+  assert.match(cover, /data-resume-cover=\{isSeek \? undefined : "true"\}/);
   assert.match(cover, /pointer-events-none/);
   assert.match(cover, /Retomando em \{positionLabel\}/);
   assert.match(cover, /showSpinner \?/);

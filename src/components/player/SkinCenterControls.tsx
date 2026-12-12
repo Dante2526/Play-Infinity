@@ -9,14 +9,21 @@ import {
 import type { NetflixPlayerStatus } from "../NetflixPlayerSkin";
 import type { ResumeIntentReason } from "./resumeCover";
 
-// Spinner central de seek e controles centrais (retroceder/play/avançar).
-// Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
-// sem mudança de comportamento/visual). Presentacional: estado e lógica
-// (playerStatus/sendCommand/handleMessage) continuam na skin.
+// Controles centrais (retroceder/play/avançar) + indicador discreto de
+// buffering. Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração).
+// Presentacional: estado e lógica (playerStatus/sendCommand/handleMessage)
+// continuam na skin.
+//
+// Seek (pular abertura, ±10s, scrubber) NUNCA pinta spinner grande nem
+// substitui o botão central: a transição de seek é estado interno da
+// skin, e buffering real além do limiar (showMediaLoading, já com delay
+// na skin) mostra só uma pílula pequena no canto. Cobertura leve de
+// seek com buffering prolongado é do SkinResumeCover (coverKind="seek").
 
 interface SkinCenterControlsProps {
   controlsVisible: boolean;
-  isSeekingTransition: boolean;
+  /** Buffering real além do limiar (delay aplicado na skin): indicador
+   * discreto no canto, nunca spinner central gigante. */
   showMediaLoading: boolean;
   isLocked: boolean;
   isEffectiveExternal: boolean;
@@ -34,7 +41,6 @@ interface SkinCenterControlsProps {
 
 export const SkinCenterControls = React.memo(function SkinCenterControls({
   controlsVisible,
-  isSeekingTransition,
   showMediaLoading,
   isLocked,
   isEffectiveExternal,
@@ -51,12 +57,16 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
       3. CONTROLES CENTRAIS (RETROCEDER 10s, PLAY/PAUSE, AVANÇAR 10s)
       Espaçamento responsivo e confortável
       ======================================================== */}
-  {/* Spinner Central de Seek quando controles estão ocultos */}
-  {!controlsVisible && !isResuming && (isSeekingTransition || showMediaLoading) && !isLocked && (
+  {/* Indicador discreto de buffering (só após o limiar, aplicado na
+      skin): pílula pequena no canto inferior, sem cobrir a tela nem o
+      centro. Seek rápido não mostra nada; seek com buffering longo tem
+      a cobertura leve própria (SkinResumeCover coverKind="seek"). */}
+  {!isResuming && showMediaLoading && !isLocked && !isMiniPlayer && (
     <div role="status" aria-label="Carregando"
-      className="absolute inset-0 flex items-center justify-center z-25 pointer-events-none transition-opacity duration-200">
-      <div className="p-3.5 sm:p-4 rounded-full bg-black/80 shadow-2xl border border-white/10">
-        <Loader2 className="w-8 h-8 sm:w-10 sm:h-10 text-[#E50914] animate-spin drop-shadow-md" />
+      className="absolute bottom-20 sm:bottom-24 left-4 sm:left-6 z-25 pointer-events-none transition-opacity duration-200">
+      <div className="flex items-center gap-2 px-3 py-2 rounded-full bg-black/80 shadow-2xl border border-white/10">
+        <Loader2 aria-hidden="true" className="w-4 h-4 text-[#E50914] animate-spin motion-reduce:animate-[spin_2.5s_linear_infinite]" />
+        <span className="text-[11px] font-semibold text-white/90">Carregando…</span>
       </div>
     </div>
   )}
@@ -89,7 +99,8 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
         </button>
       )}
 
-      {/* Play / Pause Central ou Spinner Indicador de Seek */}
+      {/* Play / Pause Central (nunca vira spinner: seek/buffering têm
+          indicador discreto próprio, sem trocar o botão) */}
       <button
         onClick={(e) => {
           e.stopPropagation();
@@ -107,9 +118,7 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
         aria-label={playerStatus.paused ? "Reproduzir" : "Pausar"}
         aria-pressed={!playerStatus.paused}
       >
-        {!isResuming && (isSeekingTransition || showMediaLoading) ? (
-          <Loader2 className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} text-[#E50914] animate-spin drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
-        ) : playerStatus.paused ? (
+        {playerStatus.paused ? (
           <Play className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} fill-white text-white translate-x-0.5 sm:translate-x-1 drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
         ) : (
           <Pause className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} fill-white text-white drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />

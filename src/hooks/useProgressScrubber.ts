@@ -58,6 +58,9 @@ export function useProgressScrubber({
   const lastSeekTargetRef = useRef<number>(0);
   const lastSeekTimeRef = useRef<number>(0);
   const wasPlayingBeforeScrubRef = useRef<boolean>(false);
+  // Transição de seek é só estado interno (lock de posição/render guard
+  // na skin): nunca pinta spinner — cobertura/indicador de buffering são
+  // do seek otimista (player/optimisticSeek.ts), só após o limiar.
   const [isSeekingTransition, setIsSeekingTransition] = useState<boolean>(false);
   const isSeekingTransitionRef = useRef<boolean>(false);
   isSeekingTransitionRef.current = isSeekingTransition;

@@ -133,7 +133,9 @@ test('Bug 4: NetflixPlayerSkin bloqueia iframe same-origin desmontado e reseta f
   // inicial dentro do efeito de activeServerKey (resets novos da retomada
   // após pausa longa podem ficar entre elas, mas nenhum pode sumir).
   const resetStart = skin.indexOf('// Ao alternar de servidor no mesmo conteúdo');
-  const resetEnd = skin.indexOf('}, [activeServerKey]);', resetStart);
+  // Deps podem incluir callbacks estáveis do seek otimista
+  // (cancelOptimisticSeek); o gatilho continua sendo activeServerKey.
+  const resetEnd = skin.indexOf('}, [activeServerKey', resetStart);
   assert.ok(resetStart !== -1 && resetEnd > resetStart);
   const resetBlock = skin.slice(resetStart, resetEnd);
   assert.match(resetBlock, /setAutoplayMutedBanner\(false\);/);
@@ -142,6 +144,8 @@ test('Bug 4: NetflixPlayerSkin bloqueia iframe same-origin desmontado e reseta f
   assert.match(resetBlock, /resumeRef\.current = null;/);
   assert.match(resetBlock, /setResumeCover\(null\);/);
   assert.match(resetBlock, /pausedSinceRef\.current = 0;/);
+  // Seek otimista pendente também é cancelado ao trocar de servidor.
+  assert.match(resetBlock, /cancelOptimisticSeek\(\);/);
 });
 
 test('Bug 5: ponte local de vídeo offline passa source: window, aplica resume seek e trata autoplay bloqueado', () => {

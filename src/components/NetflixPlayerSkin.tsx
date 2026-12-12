@@ -46,6 +46,15 @@ import {
   type SkippableSegment,
 } from "../services/introSkip";
 import { SkinResumeCover } from "./player/SkinResumeCover";
+import {
+  checkOptimisticSeekWatchdog,
+  createOptimisticSeek,
+  observeOptimisticSeek,
+  preserveSeekPosition,
+  shouldShowSeekCover,
+  type OptimisticSeekKind,
+  type OptimisticSeekState,
+} from "./player/optimisticSeek";
 import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt } from "../services/nextEpisodeTransition";
 import {
   RESUME_COVER_MAX_MS,
@@ -381,7 +390,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const {
     isScrubbing,
     scrubTime,
-    isSeekingTransition,
+    // isSeekingTransition é só estado interno (lock/render guard): seek
+    // nunca pinta spinner grande — ver player/optimisticSeek.ts.
     setIsSeekingTransition,
     isSeekingTransitionRef,
     seekTransitionTimerRef,
@@ -409,8 +419,68 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     sendCommand: (command) => sendCommand(command),
     handleUserActivity: () => handleUserActivity(),
     getCurrentTime: () => currentTimeRef.current,
-    onSeekOptimistic: (time) => setPlayerStatus((p) => ({ ...p, currentTime: time })),
+    onSeekOptimistic: (time) => {
+      beginOptimisticSeek("scrub", currentTimeRef.current, time, !playerStatus.paused);
+      setPlayerStatus((p) => ({ ...p, currentTime: time }));
+    },
   });
+
+  // --- Seek otimista sem loading (ver player/optimisticSeek.ts) ---
+  // Caminho comum de pular abertura/recap (flutuante, genérico, voz,
+  // tecla S, auto-skip), ±10s, scrubber e seek absoluto: posição salta
+  // ao destino, nada aparece em seek rápido, buffering real além do
+  // limiar ganha cobertura leve (backdrop + destino) e o watchdog faz
+  // no máximo um re-SEEK + PLAY no mesmo servidor. Nunca toca overlay
+  // de carregamento do modal, iframeVisible ou transitionCover.
+  const [seekCover, setSeekCover] = useState<{
+    targetSec: number;
+    startedAtMs: number;
+    elapsedMs: number;
+  } | null>(null);
+  const optimisticSeekRef = useRef<OptimisticSeekState | null>(null);
+  const [seekWatchNonce, setSeekWatchNonce] = useState(0);
+
+  const syncSeekCover = useCallback((state: OptimisticSeekState | null) => {
+    const now = Date.now();
+    if (state && shouldShowSeekCover(state, now)) {
+      const elapsedMs = now - state.startedAtMs;
+      setSeekCover((prev) =>
+        prev &&
+        prev.targetSec === state.targetSec &&
+        prev.startedAtMs === state.startedAtMs &&
+        Math.abs(prev.elapsedMs - elapsedMs) < 200
+          ? prev
+          : { targetSec: state.targetSec, startedAtMs: state.startedAtMs, elapsedMs },
+      );
+    } else {
+      setSeekCover((prev) => (prev ? null : prev));
+    }
+  }, []);
+
+  const cancelOptimisticSeek = useCallback(() => {
+    optimisticSeekRef.current = null;
+    setSeekCover((prev) => (prev ? null : prev));
+  }, []);
+
+  const beginOptimisticSeek = useCallback((
+    kind: OptimisticSeekKind,
+    originSec: number,
+    targetSec: number,
+    wasPlaying: boolean,
+  ) => {
+    seekOriginTimeRef.current = originSec;
+    lastSeekTargetRef.current = targetSec;
+    lastSeekTimeRef.current = Date.now();
+    // Cobertura nunca é imediata: só buffering real além do limiar liga
+    // (syncSeekCover via observação/watchdog). Retomada longa já cobre a
+    // tela e player externo não tem skin: sem segunda cobertura.
+    setSeekCover(null);
+    optimisticSeekRef.current =
+      resumeRef.current || isEffectiveExternal
+        ? null
+        : createOptimisticSeek({ kind, originSec, targetSec, startedAtMs: Date.now(), wasPlaying });
+    if (optimisticSeekRef.current) setSeekWatchNonce((n) => n + 1);
+  }, [isEffectiveExternal, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
 
   // Popups auxiliares (Velocidade, Episódios, Áudio & Legendas)
   const [showSpeedMenu, setShowSpeedMenu] = useState<boolean>(false);
@@ -615,10 +685,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     setHasEverSynced(false);
     resumeRef.current = null;
     setResumeCover(null);
+    cancelOptimisticSeek();
     pausedSinceRef.current = 0;
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
-  }, [episode, season, mediaId]);
+  }, [episode, season, mediaId, cancelOptimisticSeek]);
 
   // Ao alternar de servidor no mesmo conteúdo, limpa flags transitórias sem zerar a posição da timeline
   useEffect(() => {
@@ -626,12 +697,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     setIsSyncStale(false);
     resumeRef.current = null;
     setResumeCover(null);
+    cancelOptimisticSeek();
     pausedSinceRef.current = 0;
     setIsSeekingTransition(false);
     lastSeekTimeRef.current = 0;
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
-  }, [activeServerKey]);
+  }, [activeServerKey, cancelOptimisticSeek]);
 
   useEffect(() => {
     const currentlyPlaying = isEffectiveExternal ? true : !playerStatus.paused;
@@ -850,6 +922,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const applyPiPPause = () => {
       const now = Date.now();
       pausedByWakeRef.current = false;
+      cancelOptimisticSeek();
       manualPauseAtRef.current = now;
       playLockUntilRef.current = 0;
       lastVoicePlayAtRef.current = 0;
@@ -890,7 +963,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         }
       } catch {}
     };
-  }, [sendCommand]);
+  }, [sendCommand, cancelOptimisticSeek]);
 
   const resumeIfPausedByWake = useCallback(() => {
     if (pausedByWakeRef.current) {
@@ -905,6 +978,62 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
   }, [sendCommand]);
 
+  // Recuperação leve do watchdog de seek: re-SEEK ao destino + PLAY uma
+  // única vez, no mesmo servidor. Nunca troca de servidor nem marca
+  // indisponível — seek travado não é prova de servidor morto.
+  const performSeekRecovery = useCallback((state: OptimisticSeekState) => {
+    const now = Date.now();
+    seekOriginTimeRef.current = state.originSec;
+    lastSeekTargetRef.current = state.targetSec;
+    lastSeekTimeRef.current = now;
+    playLockUntilRef.current = now + 1800;
+    lastPlayRetryAtRef.current = now;
+    sendCommand({ type: "SEEK_ABSOLUTE", time: state.targetSec });
+    sendCommand({ type: "PLAY" });
+    setPlayerStatus((prev) => ({ ...prev, currentTime: state.targetSec, paused: false }));
+  }, [sendCommand, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
+
+  // Watchdog/cobertura do seek otimista por relógio: cobre o caso sem
+  // status novo (iframe mudo) e liga a cobertura ao cruzar o limiar de
+  // buffering mesmo entre ticks. Observação de status (handleMessage)
+  // confirma/cancela antes, quando há sinal.
+  useEffect(() => {
+    if (!seekWatchNonce || !optimisticSeekRef.current) return;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const stop = () => {
+      if (interval) clearInterval(interval);
+    };
+    const tick = () => {
+      const state = optimisticSeekRef.current;
+      if (!state) {
+        setSeekCover((prev) => (prev ? null : prev));
+        stop();
+        return;
+      }
+      if (isPausedRef.current) {
+        cancelOptimisticSeek();
+        stop();
+        return;
+      }
+      const { state: next, action } = checkOptimisticSeekWatchdog(state, Date.now());
+      if (action === "recover") {
+        optimisticSeekRef.current = next;
+        performSeekRecovery(next);
+        syncSeekCover(next);
+      } else if (action === "expired" || action === "cancelled") {
+        optimisticSeekRef.current = null;
+        setSeekCover(null);
+        setIsSeekingTransition(false);
+        stop();
+      } else {
+        optimisticSeekRef.current = next;
+        syncSeekCover(next);
+      }
+    };
+    interval = setInterval(tick, 250);
+    return stop;
+  }, [seekWatchNonce, performSeekRecovery, syncSeekCover, cancelOptimisticSeek, setIsSeekingTransition]);
+
   // Pulo por segmento: seek absoluto pro end EXATO (nunca +40s cego),
   // assenta o(s) segmento(s) p/ não rearmar neste episódio e avisa o
   // modal (notice/desfazer). Manual e automático passam por aqui.
@@ -915,9 +1044,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   ) => {
     const fromSec = currentTimeRef.current;
     markIntroSkipSettled(introSkipTrackerRef.current, kinds);
-    seekOriginTimeRef.current = fromSec;
-    lastSeekTargetRef.current = targetEndSec;
-    lastSeekTimeRef.current = Date.now();
+    beginOptimisticSeek("skip", fromSec, targetEndSec, !isPausedRef.current);
     sendCommand({ type: "SEEK_ABSOLUTE", time: targetEndSec });
     setPlayerStatus((prev) => ({ ...prev, currentTime: targetEndSec }));
     setHasSkippedThisEpisode(true);
@@ -927,7 +1054,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       emitIntroSkipTelemetry(kind, outcome, segment?.sourcesAgreeing ?? 1);
     }
     onSkipSegment?.({ kind: kinds[0], kinds, fromSec, toSec: targetEndSec, auto: outcome === "auto" });
-  }, [sendCommand, onSkipSegment, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
+  }, [sendCommand, onSkipSegment, beginOptimisticSeek]);
 
   const handleSkipIntroAction = useCallback(() => {
     // Dentro de intro/recap com marcador: end exato. Sem marcador ou
@@ -942,16 +1069,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       return;
     }
     const sec = action.seconds;
-    setPlayerStatus((prev) => {
-      const maxDur = prev.duration > 0 ? prev.duration : 99999;
-      const target = Math.max(0, Math.min(prev.currentTime + sec, maxDur - 5));
-      seekOriginTimeRef.current = prev.currentTime;
-      lastSeekTargetRef.current = target;
-      lastSeekTimeRef.current = Date.now();
-      return { ...prev, currentTime: target };
-    });
+    const maxDur = durationRef.current > 0 ? durationRef.current : 99999;
+    const target = Math.max(0, Math.min(currentTimeRef.current + sec, maxDur - 5));
+    beginOptimisticSeek("skip", currentTimeRef.current, target, !isPausedRef.current);
+    setPlayerStatus((prev) => ({ ...prev, currentTime: target }));
     onSkipIntro();
-  }, [onSkipIntro, skipDurationSeconds, performSegmentSkip, seekOriginTimeRef, lastSeekTargetRef, lastSeekTimeRef]);
+  }, [onSkipIntro, skipDurationSeconds, performSegmentSkip, beginOptimisticSeek]);
 
   // Observação do segmento a cada tick de posição: botão só dentro do
   // segmento não assentado; auto-skip (pref ligada) pula uma vez por
@@ -1005,6 +1128,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         playLockUntilRef.current = 0;
         lastVoicePlayAtRef.current = 0;
         pausedByWakeRef.current = false;
+        cancelOptimisticSeek();
         sendCommand({ type: "PAUSE" });
         setPlayerStatus(p => ({ ...p, paused: true }));
         return;
@@ -1071,18 +1195,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setPlayerStatus(prev => ({ ...prev, muted: false }));
         break;
       case 'SEEK_FORWARD':
-        sendCommand({ type: "SEEK_RELATIVE", seconds: command?.seekSeconds ?? 10 });
+      case 'SEEK_REWIND': {
+        const seconds = (command?.seekSeconds ?? 10) * (action === 'SEEK_FORWARD' ? 1 : -1);
+        const maxDur = durationRef.current > 0 ? durationRef.current : 99999;
+        const target = Math.max(0, Math.min(currentTimeRef.current + seconds, maxDur - 0.5));
+        beginOptimisticSeek("relative", currentTimeRef.current, target, !isPausedRef.current);
+        sendCommand({ type: "SEEK_RELATIVE", seconds, time: target, resumePlay: !isPausedRef.current });
+        setPlayerStatus(prev => ({ ...prev, currentTime: target }));
         break;
-      case 'SEEK_REWIND':
-        sendCommand({ type: "SEEK_RELATIVE", seconds: -(command?.seekSeconds ?? 10) });
-        break;
+      }
       case 'SEEK_TO_FRACTION': {
         const duration = durationRef.current;
         if (duration > 0 && typeof command?.seekFraction === 'number') {
           const target = Math.max(0, Math.min(duration * command.seekFraction, duration - 0.5));
-          seekOriginTimeRef.current = currentTimeRef.current;
-          lastSeekTargetRef.current = target;
-          lastSeekTimeRef.current = Date.now();
+          beginOptimisticSeek("absolute", currentTimeRef.current, target, !isPausedRef.current);
           sendCommand({ type: "SEEK_ABSOLUTE", time: target });
           setPlayerStatus(prev => ({ ...prev, currentTime: target }));
         }
@@ -1158,7 +1284,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek]);
 
   const handleWakeWord = useCallback(() => {
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)
@@ -1169,10 +1295,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       playLockUntilRef.current = 0;
       pausedByWakeRef.current = true;
       suppressControlsUntilRef.current = Date.now() + 6500;
+      cancelOptimisticSeek();
       sendCommand({ type: "PAUSE" });
       setPlayerStatus(p => ({ ...p, paused: true }));
     }
-  }, [sendCommand]);
+  }, [sendCommand, cancelOptimisticSeek]);
 
   const handleVoiceSessionStarting = useCallback(() => {
     const now = Date.now();
@@ -1323,6 +1450,37 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           endResumeRef.current("playing");
         }
 
+        // Seek otimista: confirma no destino (derruba cobertura), pausa
+        // cancela, buffering além do limiar liga a cobertura leve e o
+        // watchdog recupera uma vez no mesmo servidor. Sem overlay de
+        // loading/spinner grande em nenhum desfecho.
+        if (optimisticSeekRef.current) {
+          const { state: nextSeek, action: seekAction } = observeOptimisticSeek(
+            optimisticSeekRef.current,
+            {
+              nowMs: Date.now(),
+              paused: data.paused,
+              buffering:
+                typeof data.buffering === "boolean"
+                  ? data.buffering
+                  : typeof data.readyState === "number" && data.readyState < 3 && data.paused === false
+                    ? true
+                    : undefined,
+              readyState: data.readyState,
+              incomingTime,
+            },
+          );
+          if (seekAction === "confirmed" || seekAction === "cancelled" || seekAction === "expired") {
+            optimisticSeekRef.current = null;
+            setSeekCover(null);
+            if (seekAction !== "confirmed") setIsSeekingTransition(false);
+          } else {
+            optimisticSeekRef.current = nextSeek;
+            if (seekAction === "recover") performSeekRecovery(nextSeek);
+            syncSeekCover(nextSeek);
+          }
+        }
+
         // Se o player voltou a reproduzir normalmente no novo ponto após um seek (frente ou trás), encerra a transição imediatamente
         const seekTarget = lastSeekTargetRef.current;
         const seekOrigin = seekOriginTimeRef.current;
@@ -1360,8 +1518,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               }
             } else {
               // Na janela de retomada, status reiniciado (ex.: 0 ao
-              // recarregar a fonte) não arrasta a posição exibida.
-              updatedTime = preserveResumePosition(prev.currentTime, incomingTime, !!resumeRef.current);
+              // recarregar a fonte) não arrasta a posição exibida; no
+              // seek otimista, a posição fica no destino até confirmar.
+              updatedTime = preserveSeekPosition(
+                preserveResumePosition(prev.currentTime, incomingTime, !!resumeRef.current),
+                incomingTime,
+                optimisticSeekRef.current,
+              );
             }
           }
 
@@ -1427,7 +1590,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     return () => {
       window.removeEventListener("message", handleMessage);
     };
-  }, [sendCommand, isTrustedMessageOrigin]);
+  }, [sendCommand, isTrustedMessageOrigin, performSeekRecovery, syncSeekCover, setIsSeekingTransition]);
 
   // Ao trocar de episódio/temporada, reinicia o aviso de som bloqueado E reseta muted
   useEffect(() => {
@@ -1532,8 +1695,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const timer = setTimeout(() => setBufferingSpinnerVisible(true), RESUME_SPINNER_DELAY_MS);
     return () => clearTimeout(timer);
   }, [playerStatus.buffering, hasEverSynced, playerStatus.duration]);
+  // Indicador discreto (pílula no canto, SkinCenterControls): buffering
+  // real além do limiar, fora das coberturas (retomada/seek têm a sua).
   const showMediaLoading =
-    awaitingMetadata || (!!playerStatus.buffering && bufferingSpinnerVisible && !resumeCover);
+    awaitingMetadata || (!!playerStatus.buffering && bufferingSpinnerVisible && !resumeCover && !seekCover);
 
   // Durante a retomada os controles não somem/piscam: ficam visíveis e o
   // auto-hide só recomeça quando o playing confirma (ou a cobertura cai).
@@ -1610,6 +1775,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       manualPauseAtRef.current = now;
       playLockUntilRef.current = 0;
       lastVoicePlayAtRef.current = 0;
+      cancelOptimisticSeek();
       sendCommand({ type: "PAUSE" });
       setPlayerStatus((p) => ({ ...p, paused: true }));
     }
@@ -1623,9 +1789,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const shouldResume = !playerStatus.paused;
     const maxDur = playerStatus.duration > 0 ? playerStatus.duration : 99999;
     const newTarget = Math.max(0, Math.min(playerStatus.currentTime + seconds, maxDur - 0.5));
-    seekOriginTimeRef.current = playerStatus.currentTime;
-    lastSeekTargetRef.current = newTarget;
-    lastSeekTimeRef.current = Date.now();
+    beginOptimisticSeek("relative", playerStatus.currentTime, newTarget, shouldResume);
     sendCommand({ type: "SEEK_RELATIVE", seconds, time: newTarget, resumePlay: shouldResume });
     // Seek durante a cobertura: a posição congelada acompanha o alvo.
     if (resumeRef.current) {
@@ -1633,6 +1797,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       setResumeCover(resumeRef.current);
     }
     setPlayerStatus((p) => ({ ...p, currentTime: newTarget }));
+    // Transição só interna (lock/render guard): nada de spinner imediato.
     setIsSeekingTransition(true);
     if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
     seekTransitionTimerRef.current = setTimeout(() => {
@@ -1779,7 +1944,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     ? scrubTime
     : resumeCover
       ? resumeCover.frozenTime
-      : playerStatus.currentTime;
+      : seekCover
+        ? seekCover.targetSec
+        : playerStatus.currentTime;
   const duration = hasValidDuration ? playerStatus.duration : 0;
   const remainingTime = hasValidDuration ? Math.max(0, duration - displayCurrentTime) : 0;
   const playedPercent = hasValidDuration && duration > 0 ? Math.min(100, Math.max(0, (displayCurrentTime / duration) * 100)) : 0;
@@ -1936,6 +2103,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           positionLabel={formatTime(resumeCover.frozenTime)}
           showSpinner={resumeCover.showSpinner}
           elapsedMs={resumeCover.elapsedMs}
+        />
+      )}
+
+      {/* Cobertura leve de seek (pular abertura/±10s/scrubber): só com
+          buffering real além do limiar — backdrop/poster + posição
+          destino no lugar da tela preta; seek rápido nunca cobre. */}
+      {seekCover && !resumeCover && (
+        <SkinResumeCover
+          coverKind="seek"
+          imageUrl={backdropUrl || posterUrl || imageUrl}
+          title={title}
+          positionLabel={formatTime(seekCover.targetSec)}
+          showSpinner
+          elapsedMs={seekCover.elapsedMs}
         />
       )}
 
@@ -2101,7 +2282,6 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
       <SkinCenterControls
         controlsVisible={controlsVisible}
-        isSeekingTransition={isSeekingTransition}
         showMediaLoading={showMediaLoading}
         isLocked={isLocked}
         isEffectiveExternal={isEffectiveExternal}

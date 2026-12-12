@@ -279,7 +279,11 @@ test('guards estruturais de performance, memoização e anti-leak nas telas prin
   assert.ok(skinSrc.includes('isSeekingTransitionRef'), 'NetflixPlayerSkin deve ler isSeekingTransition via ref no handleMessage');
   assert.ok(skinSrc.includes('controlsVisibleRef'), 'NetflixPlayerSkin deve ler controlsVisible via ref para throttle adaptativo');
   assert.ok(skinSrc.includes('hasActiveSubtitlesRef'), 'NetflixPlayerSkin deve ler estado de legendas via ref');
-  assert.ok(skinSrc.includes('}, [sendCommand, isTrustedMessageOrigin]);'), 'Listener message do NetflixPlayerSkin não deve reiniciar em cada seek');
+  // Deps do listener: só callbacks estáveis (useCallback/refs/setState),
+  // incluindo os do seek otimista — nenhum estado que muda a cada tick/seek.
+  assert.ok(skinSrc.includes('}, [sendCommand, isTrustedMessageOrigin, performSeekRecovery, syncSeekCover, setIsSeekingTransition]);'), 'Listener message do NetflixPlayerSkin não deve reiniciar em cada seek');
+  assert.ok(skinSrc.includes('const syncSeekCover = useCallback('), 'syncSeekCover deve ser callback estável');
+  assert.ok(skinSrc.includes('const performSeekRecovery = useCallback('), 'performSeekRecovery deve ser callback estável');
   assert.ok(skinSrc.includes('setIsSyncStale((prev) => (prev ? false : prev));'), 'setIsSyncStale deve evitar update redundante');
   assert.ok(skinSrc.includes('setAutoplayMutedBanner((prev) => (prev ? false : prev));'), 'setAutoplayMutedBanner deve evitar update redundante');
   assert.match(skinSrc, /if \(isUnchanged\) \{\r?\n\s+return prev;/, 'setPlayerStatus deve retornar prev quando nada relevante mudou');
