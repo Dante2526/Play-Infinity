@@ -22,6 +22,22 @@ export type SkipSegmentKind = SkippableSegment["kind"];
 
 /** Botão some neste trecho final do segmento (pular 1s não ajuda e pisca). */
 export const SKIP_SEGMENT_END_GRACE_SEC = 1;
+/**
+ * Abertura/recap mais curto que isto não ganha botão flutuante nem
+ * auto-skip: título de poucos segundos (Supernatural, You) acaba antes
+ * de o usuário ler/clicar, e pular sozinho só gera seek à toa — a
+ * Netflix também esconde o botão em aberturas curtas. 20s cobre esses
+ * title cards com folga sem esconder abertura de verdade (a mais curta
+ * comum, ~30s, continua oferecida). Comando manual explícito (voz/
+ * tecla/botão genérico) dentro do segmento curto continua pulando pro
+ * end exato: o limiar suprime oferta/auto, não a ordem do usuário.
+ */
+export const MIN_SKIP_OFFER_SEGMENT_SEC = 20;
+
+/** Segmento longo o bastante p/ oferecer botão/auto-skip (ver limiar). */
+export function isSkipSegmentOfferable(segment: SkippableSegment): boolean {
+  return segment.endSec - segment.startSec >= MIN_SKIP_OFFER_SEGMENT_SEC;
+}
 /** Auto-skip encadeia recap->intro contíguos com esta folga entre eles. */
 export const SKIP_CHAIN_GAP_SEC = 2;
 
@@ -197,8 +213,14 @@ export function observeIntroSkip(
       tracker.settled[segment.kind] = true;
     }
     if (t >= segment.startSec && t < segment.endSec) {
+      // inside sempre (comando manual exato, mesmo em segmento curto);
+      // active (botão/auto) só se longo o bastante p/ valer a oferta.
       inside.push(segment);
-      if (!tracker.settled[segment.kind] && t < segment.endSec - SKIP_SEGMENT_END_GRACE_SEC) {
+      if (
+        isSkipSegmentOfferable(segment) &&
+        !tracker.settled[segment.kind] &&
+        t < segment.endSec - SKIP_SEGMENT_END_GRACE_SEC
+      ) {
         active.push(segment);
         // Com auto-skip ligado o botão nem aparece (pula direto), então
         // não conta como oferta p/ telemetria de dismissed.
@@ -222,6 +244,9 @@ export function observeIntroSkip(
       chained = false;
       for (const segment of input.segments) {
         if (kinds.includes(segment.kind)) continue;
+        // Segmento curto contíguo não é arrastado pelo auto-skip: ele
+        // toca (acaba em segundos) em vez de virar seek automático.
+        if (!isSkipSegmentOfferable(segment)) continue;
         if (segment.startSec <= targetEndSec + SKIP_CHAIN_GAP_SEC && segment.endSec > targetEndSec) {
           targetEndSec = segment.endSec;
           kinds.push(segment.kind);

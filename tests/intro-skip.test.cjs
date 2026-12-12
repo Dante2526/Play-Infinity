@@ -381,6 +381,51 @@ test('auto-skip: desligado por padrão; ligado pula uma vez e encadeia recap->in
   assert.equal(again.shouldAutoSkip, false, 'uma vez por episódio');
 });
 
+test('abertura/recap curto (<20s): sem botão nem auto; manual exato continua', () => {
+  assert.equal(skip.MIN_SKIP_OFFER_SEGMENT_SEC, 20);
+  // Title card de poucos segundos (Supernatural/You) e recap curto.
+  const shortIntro = { kind: 'intro', startSec: 30, endSec: 38 };
+  const shortRecap = { kind: 'recap', startSec: 0, endSec: 19.9 };
+  assert.equal(skip.isSkipSegmentOfferable(shortIntro), false);
+  assert.equal(skip.isSkipSegmentOfferable(shortRecap), false);
+  assert.equal(skip.isSkipSegmentOfferable({ kind: 'intro', startSec: 0, endSec: 20 }), true, 'exatamente 20s oferece');
+  assert.equal(skip.isSkipSegmentOfferable(introSeg), true);
+
+  const observeShort = (tracker, currentTime, extra = {}) => skip.observeIntroSkip(tracker, {
+    key: 'ep1', segments: [shortRecap, shortIntro], currentTime, autoSkipEnabled: false, ...extra,
+  });
+  const tracker = skip.createIntroSkipTracker();
+  const insideShort = observeShort(tracker, 34);
+  assert.equal(insideShort.activeSegment, null, 'abertura curta: sem botão flutuante');
+  assert.equal(insideShort.insideSegment.kind, 'intro', 'mas está dentro p/ comando manual');
+  assert.equal(observeShort(tracker, 10).activeSegment, null, 'recap curto idem');
+
+  // Auto-skip ligado também não pula segmento curto.
+  const autoTracker = skip.createIntroSkipTracker();
+  const autoObs = observeShort(autoTracker, 34, { autoSkipEnabled: true });
+  assert.equal(autoObs.shouldAutoSkip, false, 'curto não pula sozinho');
+  assert.equal(autoObs.autoSkipTarget, null);
+
+  // Nem conta como oferta/dismissed ao passar direto.
+  assert.deepEqual(observeShort(tracker, 100).dismissedSegments, []);
+
+  // Comando manual explícito (voz/tecla/genérico) dentro do curto: end exato.
+  assert.deepEqual(
+    skip.resolveSkipIntroAction({ segments: [shortIntro], currentTime: 34, fallbackSeconds: 40 }),
+    { type: 'segment', segment: shortIntro, targetEndSec: 38 },
+  );
+
+  // Auto-skip de segmento longo não arrasta o curto contíguo junto.
+  const mixed = [
+    { kind: 'recap', startSec: 0, endSec: 45 },
+    { kind: 'intro', startSec: 45, endSec: 53 },
+  ];
+  const mixedObs = skip.observeIntroSkip(skip.createIntroSkipTracker(), {
+    key: 'ep1', segments: mixed, currentTime: 10, autoSkipEnabled: true,
+  });
+  assert.deepEqual(mixedObs.autoSkipTarget, { targetEndSec: 45, kinds: ['recap'] }, 'para no fim do recap; title card toca');
+});
+
 test('telemetria só buckets: segment/outcome/markerUsed/sourcesAgreeing', () => {
   assert.deepEqual(skip.buildIntroSkipTelemetry('intro', 'skipped', 3), {
     segment: 'intro', outcome: 'skipped', markerUsed: true, sourcesAgreeing: 3,
