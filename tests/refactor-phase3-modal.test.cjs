@@ -85,7 +85,8 @@ test('ModalLoadingOverlay: condição show calculada no modal com refs, cobertur
   // A leitura de playbackConfirmedRef no render continua no modal.
   assert.match(modal, /show=\{Boolean\(!error && \(isLoading \|\| \(isSkinSupportedServerKey\(selectedServerKey\) \? \(!playbackConfirmedRef\.current \|\| !iframeVisible\) : \(activeIframeUrl && !playerSkinReady\)\)\)\)\}/);
   assert.match(overlay, /if \(!show\) return null;/);
-  assert.match(overlay, /isSeries \? `Carregando Episódio \$\{episode\}\.\.\.` : `Carregando \$\{title \|\| "Vídeo"\}\.\.\.`/);
+  assert.match(overlay, /`Carregando Episódio \$\{episode\}\.\.\.`/);
+  assert.match(overlay, /`Carregando \$\{title \|\| "Vídeo"\}\.\.\.`/);
   assert.ok(!modal.includes('Carregando Episódio'), 'JSX do overlay não pode duplicar no modal');
 });
 

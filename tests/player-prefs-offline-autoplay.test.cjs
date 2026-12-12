@@ -89,7 +89,8 @@ test('modal: countdown cancelável, tela de fim e prefs aplicadas sem quebrar co
   assert.match(modal, /Fim do filme/);
   assert.match(modal, /SET_PLAYBACK_RATE", rate: prefs\.playbackRate/);
   assert.match(modal, /onBrightnessChange=\{\(brightness\) => updatePrefs/);
-  assert.match(modal, /loadingStageLabel\(loadingElapsedMs/);
+  assert.match(modal, /verifyingServers=\{startupVerifiedIdentity !== healthIdentity\}/, 'estágio no overlay sobre a imagem');
+  assert.doesNotMatch(modal, /loadingStageLabel\(loadingElapsedMs/, 'sem estágio duplicado sobre preto');
   assert.match(modal, /Conexão lenta/);
   // Skeleton só-com-conteúdo intacto
   assert.match(modal, /serversLoading=\{startupVerifiedIdentity !== healthIdentity\}/);

@@ -70,11 +70,11 @@ test('create: pausado, salto ínfimo e alvo inválido não ganham cobertura/watc
   assert.equal(s.settled, false);
 });
 
-test('limiares: buffering 600ms (mesmo da retomada), recuperação 7s, teto de cobertura', () => {
+test('limiares: buffering 600ms (mesmo da retomada), recuperação 7s, sem teto de cobertura', () => {
   assert.equal(seek.SEEK_BUFFERING_DELAY_MS, 600);
   assert.equal(seek.SEEK_BUFFERING_DELAY_MS, resume.RESUME_SPINNER_DELAY_MS);
   assert.equal(seek.SEEK_RECOVERY_MS, 7_000);
-  assert.ok(seek.SEEK_COVER_MAX_MS >= seek.SEEK_RECOVERY_MS * 2);
+  assert.equal(seek.SEEK_COVER_MAX_MS, undefined, 'cobertura não expira por tempo bufferizando');
 });
 
 // ── Cobertura: nunca imediata, só buffering real além do limiar ─────────
@@ -102,10 +102,10 @@ test('cobertura: seek rápido sem buffering nunca cobre; buffering >600ms cobre'
   assert.equal(ready.bufferingSinceMs, null);
 });
 
-test('cobertura: teto failsafe e estado encerrado nunca cobrem', () => {
-  const s = { ...mk(), bufferingSinceMs: T0 };
-  assert.equal(seek.shouldShowSeekCover(s, T0 + seek.SEEK_COVER_MAX_MS - 1), true);
-  assert.equal(seek.shouldShowSeekCover(s, T0 + seek.SEEK_COVER_MAX_MS), false, 'teto: nunca presa');
+test('cobertura: sem teto bufferizando (conexão lenta); encerrado nunca cobre', () => {
+  const s = { ...mk(), bufferingSinceMs: T0, buffering: true };
+  assert.equal(seek.shouldShowSeekCover(s, T0 + 15_000), true, 'antigo teto de 15s não derruba mais');
+  assert.equal(seek.shouldShowSeekCover(s, T0 + 120_000), true, 'imagem segura até confirmar');
   assert.equal(seek.shouldShowSeekCover({ ...s, settled: true }, T0 + 1_000), false);
   assert.equal(seek.shouldShowSeekCover(null, T0 + 1_000), false);
 });
@@ -150,9 +150,9 @@ test('pausa cancela: nunca PLAY por cima do usuário', () => {
   assert.equal(seek.checkOptimisticSeekWatchdog(state, T0 + 60_000).action, 'none');
 });
 
-// ── Watchdog: uma recuperação leve, depois expira em silêncio ────────────
+// ── Watchdog: uma recuperação leve; expira só sem buffering ─────────────
 
-test('watchdog: re-SEEK+PLAY uma vez aos 7s; sem confirmar, expira sem trocar servidor', () => {
+test('watchdog: re-SEEK+PLAY uma vez aos 7s; sem confirmar e sem buffering, expira sem trocar servidor', () => {
   let s = mk();
   assert.equal(seek.checkOptimisticSeekWatchdog(s, T0 + 6_999).action, 'none');
   const first = seek.checkOptimisticSeekWatchdog(s, T0 + 7_000);
@@ -164,6 +164,25 @@ test('watchdog: re-SEEK+PLAY uma vez aos 7s; sem confirmar, expira sem trocar se
   const expired = seek.checkOptimisticSeekWatchdog(s, T0 + 14_000);
   assert.equal(expired.action, 'expired');
   assert.equal(expired.state.settled, true);
+});
+
+test('watchdog: bufferizando, nunca expira — nem observação, nem relógio sem status', () => {
+  let s = mk();
+  s = seek.observeOptimisticSeek(s, {
+    nowMs: T0 + 100, paused: false, buffering: true, readyState: 1, incomingTime: 60,
+  }).state;
+  const rec = seek.checkOptimisticSeekWatchdog(s, T0 + 7_000);
+  assert.equal(rec.action, 'recover');
+  s = rec.state;
+  // Relógio sem status novo: último buffering conhecido segura a máquina.
+  assert.equal(seek.checkOptimisticSeekWatchdog(s, T0 + 60_000).action, 'none');
+  assert.equal(seek.shouldShowSeekCover(s, T0 + 60_000), true, 'cobertura segue sobre a imagem');
+  // Buffering resolve mas não confirma no destino: aí sim expira (vídeo, não preto).
+  const done = seek.observeOptimisticSeek(s, {
+    nowMs: T0 + 61_000, paused: false, buffering: false, readyState: 4, incomingTime: 60,
+  });
+  assert.equal(done.action, 'expired');
+  assert.equal(done.state.settled, true);
 });
 
 test('watchdog: confirmação antes do prazo dispensa recuperação; observação também dispara', () => {

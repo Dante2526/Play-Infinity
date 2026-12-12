@@ -12,8 +12,11 @@
 //     spinner gigante central nem tela preta nua;
 //  3. watchdog: sem confirmação de playing no destino no prazo, UMA
 //     recuperação leve no mesmo servidor (re-SEEK ao destino + PLAY);
-//     sem confirmar de novo, expira em silêncio — nunca troca de
-//     servidor nem marca indisponível por causa de um seek.
+//     nunca troca de servidor nem marca indisponível por causa de um
+//     seek. A cobertura NÃO expira por tempo enquanto houver buffering
+//     (conexão lenta: imagem segura até confirmar); a máquina só
+//     encerra sem confirmação quando o player já não está bufferizando
+//     (revelar aí mostra vídeo, não preto).
 //
 // Este módulo é puro (sem React/DOM) para ser testável em
 // tests/optimistic-seek*. A skin só liga estado/timers/postMessage.
@@ -24,8 +27,6 @@ import { RESUME_SPINNER_DELAY_MS } from "./resumeCover";
 export const SEEK_BUFFERING_DELAY_MS = RESUME_SPINNER_DELAY_MS;
 /** Sem playing confirmado no destino neste prazo: re-SEEK + PLAY (1x). */
 export const SEEK_RECOVERY_MS = 7_000;
-/** Failsafe: a cobertura de seek nunca fica presa além deste teto. */
-export const SEEK_COVER_MAX_MS = 15_000;
 
 export type OptimisticSeekKind = "skip" | "relative" | "scrub" | "absolute";
 
@@ -39,6 +40,9 @@ export interface OptimisticSeekState {
   wasPlaying: boolean;
   /** Início do buffering contínuo observado após o seek (null = sem). */
   bufferingSinceMs: number | null;
+  /** Último buffering conhecido: o watchdog por relógio (sem status
+   *  novo) usa isto p/ não expirar a cobertura no meio do buffering. */
+  buffering: boolean;
   recoveryAttempted: boolean;
   recoveryAtMs: number | null;
   /** Confirmado/cancelado/expirado: máquina encerrada. */
@@ -82,6 +86,7 @@ export function createOptimisticSeek(input: {
     startedAtMs: input.startedAtMs,
     wasPlaying: true,
     bufferingSinceMs: null,
+    buffering: false,
     recoveryAttempted: false,
     recoveryAtMs: null,
     settled: false,
@@ -148,14 +153,23 @@ export function observeOptimisticSeek(
     return { state: { ...state, settled: true, bufferingSinceMs: null }, action: "confirmed" };
   }
 
+  // Buffering efetivo: observação nova manda; sem observação (watchdog
+  // por relógio), vale o último conhecido — expirar no escuro revelaria
+  // o iframe preto em conexão lenta.
+  const buffering =
+    obs.buffering === true
+      ? true
+      : obs.buffering === false || (typeof obs.readyState === "number" && obs.readyState >= 3)
+        ? false
+        : state.buffering;
   let bufferingSinceMs = state.bufferingSinceMs;
-  if (obs.buffering === true) {
+  if (buffering) {
     if (bufferingSinceMs === null) bufferingSinceMs = obs.nowMs;
-  } else if (obs.buffering === false || (typeof obs.readyState === "number" && obs.readyState >= 3)) {
+  } else {
     bufferingSinceMs = null;
   }
 
-  const next: OptimisticSeekState = { ...state, bufferingSinceMs };
+  const next: OptimisticSeekState = { ...state, bufferingSinceMs, buffering };
 
   if (!next.recoveryAttempted && obs.nowMs - next.startedAtMs >= SEEK_RECOVERY_MS) {
     return {
@@ -166,8 +180,12 @@ export function observeOptimisticSeek(
   if (
     next.recoveryAttempted &&
     next.recoveryAtMs !== null &&
-    obs.nowMs - next.recoveryAtMs >= SEEK_RECOVERY_MS
+    obs.nowMs - next.recoveryAtMs >= SEEK_RECOVERY_MS &&
+    !buffering
   ) {
+    // Sem confirmação E sem buffering: o player está tocando outra
+    // coisa (seek não pousou) — encerrar revela vídeo, não preto.
+    // Bufferizando, a cobertura segura até confirmar/pausar/trocar.
     return { state: { ...next, settled: true }, action: "expired" };
   }
   return { state: next, action: "none" };
@@ -182,9 +200,10 @@ export function checkOptimisticSeekWatchdog(
 }
 
 /**
- * Cobertura leve só com buffering real além do limiar e dentro do teto.
- * Seek rápido (< limiar, ou sem buffering) nunca cobre — flash de
- * backdrop é pior que o frame congelado por 200ms.
+ * Cobertura leve só com buffering real além do limiar, sem teto de
+ * tempo: enquanto bufferizar, a imagem segura (nunca preto). Seek
+ * rápido (< limiar, ou sem buffering) nunca cobre — flash de backdrop
+ * é pior que o frame congelado por 200ms.
  */
 export function shouldShowSeekCover(
   state: OptimisticSeekState | null,
@@ -193,7 +212,6 @@ export function shouldShowSeekCover(
   if (!state || state.settled || !state.wasPlaying) return false;
   if (state.bufferingSinceMs === null) return false;
   if (nowMs - state.bufferingSinceMs < SEEK_BUFFERING_DELAY_MS) return false;
-  if (nowMs - state.startedAtMs >= SEEK_COVER_MAX_MS) return false;
   return true;
 }
 
@@ -218,5 +236,6 @@ export function preserveSeekPosition(
 export function seekStageLabel(elapsedMs: number): string {
   if (elapsedMs < 2_500) return "Carregando…";
   if (elapsedMs < 6_000) return "Buscando o trecho…";
-  return "Ainda carregando…";
+  if (elapsedMs < 12_000) return "Ainda carregando…";
+  return "A conexão está demorando mais que o normal…";
 }

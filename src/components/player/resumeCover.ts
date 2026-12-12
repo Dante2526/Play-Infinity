@@ -16,8 +16,10 @@ export const RESUME_SPINNER_DELAY_MS = 600;
 export const RESUME_INTENT_MIN_PAUSE_MS = 3_000;
 /** Intervalo mínimo entre dois resume-intent (hover/toque/visível). */
 export const RESUME_INTENT_THROTTLE_MS = 5_000;
-/** Failsafe: a cobertura nunca fica presa escondendo vídeo/UI de erro. */
-export const RESUME_COVER_MAX_MS = 15_000;
+// Sem teto de tempo p/ a cobertura: ela só sai com playing confirmado,
+// pausa nova ou troca de servidor/episódio (watchdog do modal faz o
+// fallback por baixo). O failsafe de 15s revelava o iframe preto em
+// conexão lenta.
 
 export type ResumeIntentReason = "hover" | "touch" | "focus" | "visible";
 
@@ -68,7 +70,8 @@ export function shouldShowResumeSpinner(elapsedMs: number, stillBuffering: boole
 export function resumeStageLabel(elapsedMs: number): string {
   if (elapsedMs < 2_500) return "Retomando…";
   if (elapsedMs < 6_000) return "Reconectando ao servidor…";
-  return "Ainda carregando…";
+  if (elapsedMs < 12_000) return "Ainda carregando…";
+  return "A conexão está demorando mais que o normal…";
 }
 
 export function pauseBucket(pauseMs: number): string {

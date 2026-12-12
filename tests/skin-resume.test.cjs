@@ -46,6 +46,7 @@ test('pausa longa, limiar de spinner e estágio da retomada', async () => {
   assert.match(m.resumeStageLabel(700), /Retomando/);
   assert.match(m.resumeStageLabel(3_000), /Reconectando/);
   assert.match(m.resumeStageLabel(9_000), /carregando/i);
+  assert.match(m.resumeStageLabel(30_000), /demorando/);
   assert.equal(m.pauseBucket(5_000), '<10s');
   assert.equal(m.pauseBucket(30_000), '10-60s');
   assert.equal(m.pauseBucket(120_000), '1-5m');
@@ -87,11 +88,11 @@ test('playing confirmado exige frame/avanço, não eco do PLAY', async () => {
 test('skin liga cobertura, intent, telemetria e spinner com limiar', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /SkinResumeCover/);
-  assert.match(skin, /imageUrl=\{backdropUrl \|\| posterUrl \|\| imageUrl\}/);
+  assert.match(skin, /imageUrls=\{\[backdropUrl, posterUrl, imageUrl\]\}/);
   assert.match(skin, /resumeCover\.frozenTime/);
   assert.match(skin, /bufferingSpinnerVisible/);
   assert.match(skin, /RESUME_SPINNER_DELAY_MS/);
-  assert.match(skin, /RESUME_COVER_MAX_MS/);
+  assert.doesNotMatch(skin, /RESUME_COVER_MAX_MS/, 'retomada sem failsafe que revele preto');
   assert.match(skin, /new CustomEvent\(RESUME_INTENT_EVENT/);
   assert.match(skin, /new CustomEvent\(RESUME_TELEMETRY_EVENT/);
   assert.match(skin, /visibilitychange/);

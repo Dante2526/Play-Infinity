@@ -171,13 +171,15 @@ test('plano preparado: fresco consome, vencido/alvo errado volta ao startup comp
   assert.equal(transition.canConsumePrepared({ ...plan, selected: 'srv_vip' }, { season: 1, episode: 2 }, 1_010_000), false);
 });
 
-test('cobertura: spinner só após 600ms, failsafe e rótulo A seguir', () => {
+test('cobertura: spinner só após 600ms, sem failsafe de tempo e rótulo A seguir', () => {
   assert.equal(transition.shouldShowTransitionSpinner(0, true), false);
   assert.equal(transition.shouldShowTransitionSpinner(599, true), false);
   assert.equal(transition.shouldShowTransitionSpinner(600, true), true);
   assert.equal(transition.shouldShowTransitionSpinner(5000, false), false);
-  assert.equal(transition.transitionCoverExpired(24_999), false);
-  assert.equal(transition.transitionCoverExpired(25_000), true);
+  // Sem expiração: em conexão lenta a imagem segura até playing/erro.
+  assert.equal(transition.transitionCoverExpired, undefined);
+  assert.equal(transition.TRANSITION_COVER_MAX_MS, undefined);
+  assert.match(transition.transitionStageLabel(30_000), /demorando/);
   assert.equal(transition.transitionCoverLabel(2, 3, 'O Começo'), 'A seguir: S2E3 — O Começo');
   assert.equal(transition.transitionCoverLabel(1, 2), 'A seguir: S1E2');
 });
@@ -301,7 +303,8 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(nav, /beginEpisodeTransition\?\.\(season, newEpisode\)/, 'drawer/manual também cobre');
   assert.match(nav, /resolveEpisodeResumeTime\?\.\(season, newEpisode\)/, 'posição do alvo, não do anterior');
   assert.match(overlay, /shouldShowTransitionSpinner/, 'spinner só após o limiar');
-  assert.match(overlay, /transitionCoverExpired/, 'failsafe da cobertura');
+  assert.doesNotMatch(overlay, /transitionCoverExpired|COVER_MAX/, 'cobertura sem failsafe que revele preto');
+  assert.match(overlay, /CoverBackdrop/, 'imagem com cadeia de fallback sobre gradiente');
   assert.match(overlay, /aria-live="polite"/);
   assert.match(skin, /nextEpisodePromptSuppressed\?: boolean/, 'prop opcional, contrato preservado');
   assert.match(modal, /shouldAttemptPrepare\(/, 'renovação com cooldown no wiring');

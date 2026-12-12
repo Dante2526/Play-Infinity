@@ -38,8 +38,9 @@ import type { ServerHealthMap } from "./playbackHealth";
 
 /** Spinner da cobertura só após este limiar (mesmo da retomada). */
 export const TRANSITION_SPINNER_DELAY_MS = 600;
-/** Failsafe: a cobertura nunca fica presa escondendo vídeo/erro/controles. */
-export const TRANSITION_COVER_MAX_MS = 25_000;
+// Sem teto de tempo p/ a cobertura: em conexão lenta a imagem segura
+// até playing confirmado/erro/fechar (pedido do dono — o failsafe de
+// 25s derrubava p/ tela preta "Conectando ao servidor...").
 /** Plano preparado só é consumido fresco: ticket health→iframe dura 90s. */
 export const PREPARED_NEXT_TTL_MS = 75_000;
 /** Renovação do plano preparado na janela final (ticket dura 90s). */
@@ -275,10 +276,6 @@ export function canConsumePrepared(
 /** Spinner só após o limiar, nunca no primeiro tick da transição. */
 export function shouldShowTransitionSpinner(elapsedMs: number, stillLoading: boolean): boolean {
   return stillLoading && elapsedMs >= TRANSITION_SPINNER_DELAY_MS;
-}
-
-export function transitionCoverExpired(elapsedMs: number): boolean {
-  return elapsedMs >= TRANSITION_COVER_MAX_MS;
 }
 
 export function transitionStageLabel(elapsedMs: number): string {

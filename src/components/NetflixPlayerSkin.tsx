@@ -60,7 +60,6 @@ import {
 } from "./player/optimisticSeek";
 import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt } from "../services/nextEpisodeTransition";
 import {
-  RESUME_COVER_MAX_MS,
   RESUME_INTENT_EVENT,
   RESUME_SPINNER_DELAY_MS,
   RESUME_TELEMETRY_EVENT,
@@ -359,8 +358,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const endResumeRef = useRef(endResume);
   endResumeRef.current = endResume;
 
-  // Timers da cobertura: spinner após o limiar, relógio do estágio e
-  // failsafe para nunca esconder vídeo/UI de erro por tempo indeterminado.
+  // Timers da cobertura: spinner após o limiar e relógio do estágio.
+  // Sem failsafe de tempo: em conexão lenta a imagem segura até playing
+  // confirmado/pausa nova/troca de servidor ou episódio — derrubar por
+  // relógio revelava o iframe preto (pedido do dono).
   const resumeStartedAt = resumeCover?.startedAt ?? 0;
   useEffect(() => {
     if (!resumeStartedAt) return;
@@ -370,11 +371,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const stageTimer = setInterval(() => {
       setResumeCover((r) => (r && r.startedAt === resumeStartedAt ? { ...r, elapsedMs: Date.now() - r.startedAt } : r));
     }, 500);
-    const failsafeTimer = setTimeout(() => endResumeRef.current("timeout"), RESUME_COVER_MAX_MS);
     return () => {
       clearTimeout(spinnerTimer);
       clearInterval(stageTimer);
-      clearTimeout(failsafeTimer);
     };
   }, [resumeStartedAt]);
 
@@ -2195,7 +2194,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           congelada) no lugar da tela preta; spinner só após o limiar. */}
       {resumeCover && (
         <SkinResumeCover
-          imageUrl={backdropUrl || posterUrl || imageUrl}
+          imageUrls={[backdropUrl, posterUrl, imageUrl]}
           title={title}
           positionLabel={formatTime(resumeCover.frozenTime)}
           showSpinner={resumeCover.showSpinner}
@@ -2209,7 +2208,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       {seekCover && !resumeCover && (
         <SkinResumeCover
           coverKind="seek"
-          imageUrl={backdropUrl || posterUrl || imageUrl}
+          imageUrls={[backdropUrl, posterUrl, imageUrl]}
           title={title}
           positionLabel={formatTime(seekCover.targetSec)}
           showSpinner

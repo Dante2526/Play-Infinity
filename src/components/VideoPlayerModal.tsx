@@ -3,7 +3,7 @@ import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_COVER_MAX_MS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume } from "../services/playbackHistory";
@@ -20,6 +20,7 @@ import { ModalHeader } from "./player/ModalHeader";
 import { ModalSeasonEpisodePicker } from "./player/ModalSeasonEpisodePicker";
 import { ModalNotices } from "./player/ModalNotices";
 import { ModalLoadingOverlay } from "./player/ModalLoadingOverlay";
+import { CoverBackdrop } from "./player/CoverBackdrop";
 export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
@@ -35,7 +36,7 @@ import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
-import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, loadingStageLabel, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
+import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
 import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
@@ -186,7 +187,6 @@ export function VideoPlayerModal({
   const [slowConnection, setSlowConnection] = useState(false);
   const slowConnectionRef = useRef(false);
   const setSlow = useCallback((v: boolean) => { if (slowConnectionRef.current !== v) { slowConnectionRef.current = v; setSlowConnection(v); } }, []);
-  const [loadingElapsedMs, setLoadingElapsedMs] = useState(0);
   const [autoplayCountdown, setAutoplayCountdown] = useState<{ season: number; episode: number; isNextSeason: boolean; secondsLeft: number } | null>(null);
   const [showEndScreen, setShowEndScreen] = useState(false);
   const autoplayCountdownRef = useRef<typeof autoplayCountdown>(null);
@@ -1396,8 +1396,10 @@ export function VideoPlayerModal({
   maybeNearEndRef.current = maybeNearEnd;
   prepareNextEpisodeRef.current = prepareNextEpisodeStartup;
 
-  // Failsafe/encerramento da cobertura: erro, fechamento ou teto de tempo
-  // retiram a cobertura e fecham a telemetria (watchdog segue sozinho).
+  // Encerramento da cobertura: só playing confirmado, erro ou fechamento
+  // retiram a cobertura e fecham a telemetria. Sem teto de tempo — em
+  // conexão lenta a imagem segura e o watchdog/fallback segue por baixo
+  // (o teto de 25s derrubava p/ tela preta "Conectando ao servidor...").
   useEffect(() => {
     if (error && transitionRef.current) finishTransitionRef.current("error");
   }, [error]);
@@ -1414,15 +1416,15 @@ export function VideoPlayerModal({
     // Espera a troca assentar: no início da transição o iframe anterior
     // ainda está visível por um tick e não pode fechar a cobertura.
     const timer = setTimeout(() => {
-      if (transitionRef.current && playbackConfirmedRef.current) finishTransitionRef.current("playing");
+      // Servidor sem skin é revelado pelo onLoad (player externo visível):
+      // isso também encerra a cobertura, sem esperar confirmação que
+      // esse caminho nunca emite.
+      if (transitionRef.current && (playbackConfirmedRef.current || !isSkinSupportedServerKey(selectedServerKey))) {
+        finishTransitionRef.current("playing");
+      }
     }, 1500);
     return () => clearTimeout(timer);
-  }, [transitionCover, iframeVisible, isLoading]);
-  useEffect(() => {
-    if (!transitionCover) return;
-    const timer = setTimeout(() => finishTransitionRef.current("timeout"), TRANSITION_COVER_MAX_MS);
-    return () => clearTimeout(timer);
-  }, [transitionCover]);
+  }, [transitionCover, iframeVisible, isLoading, selectedServerKey]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
@@ -2703,12 +2705,11 @@ export function VideoPlayerModal({
     };
   }, [isOpen, error, slowConnection, servers, selectedServerKey, tmdbId, handleServerSwitch]);
 
-  // Frente C: estágios de loading + detecção de stall prolongado.
+  // Frente C: detecção de stall prolongado (o texto de estágio do
+  // loading vive no ModalLoadingOverlay, sobre a imagem de fundo).
   useEffect(() => {
     if (!isOpen) return;
-    const loadingSince = Date.now();
     const tick = setInterval(() => {
-      if (isLoading || !iframeVisible) setLoadingElapsedMs(Date.now() - loadingSince);
       const adv = lastAdvanceRef.current;
       if (!isOffline && playbackConfirmedRef.current && adv.playing && isSlowConnectionStall(Date.now() - adv.at)) {
         setSlow(true);
@@ -3233,12 +3234,6 @@ export function VideoPlayerModal({
                 {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Conexão lenta — o vídeo está carregando…" : "Conexão restaurada"}
               </div>
             )}
-            {!error && !transitionCover && (isLoading || !iframeVisible) && (
-              <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[60] pointer-events-none text-center">
-                <p className="text-xs font-medium text-neutral-300">{loadingStageLabel(loadingElapsedMs, { verifyingServers: startupVerifiedIdentity !== healthIdentity })}</p>
-                {isOffline && <p className="text-[11px] text-red-300 mt-1">Você está offline.</p>}
-              </div>
-            )}
             {autoplayCountdown && (
               <div role="region" aria-label="Próximo episódio" className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 backdrop-blur-xl border border-white/15 rounded-2xl p-4 shadow-2xl text-white animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none">
                 {countdownImageUrl ? <img src={countdownImageUrl} alt="" aria-hidden="true" draggable={false} className="w-full h-28 object-cover rounded-xl mb-3 border border-white/10" /> : null}
@@ -3284,7 +3279,8 @@ export function VideoPlayerModal({
               episode={episode}
               title={title}
               handleCloseModal={handleCloseModal}
-              imageUrl={transitionCover ? transitionImageUrl : (backdropUrl || posterUrl || imageUrl)}
+              imageUrls={transitionCover ? [transitionImageUrl, backdropUrl, posterUrl, imageUrl] : [backdropUrl, posterUrl, imageUrl]}
+              verifyingServers={startupVerifiedIdentity !== healthIdentity}
               transitionLabel={transitionCover && transitionCover.season === season && transitionCover.episode === episode ? transitionCoverLabel(transitionCover.season, transitionCover.episode, transitionTargetEp?.name) : undefined}
             />
 
@@ -3389,12 +3385,14 @@ export function VideoPlayerModal({
                 />
               )
             ) : error ? (
-              <div className="flex flex-col items-center max-w-lg p-6 text-center text-neutral-300 space-y-4">
+              <div className="absolute inset-0 overflow-hidden flex flex-col items-center justify-center p-6 text-center text-neutral-300 space-y-4">
+                <CoverBackdrop imageUrls={[transitionImageUrl, backdropUrl, posterUrl, imageUrl]} />
+                <div className="relative z-[1] flex flex-col items-center space-y-4">
                 <div className="w-14 h-14 rounded-full bg-orange-500/10 border border-orange-500/20 flex items-center justify-center text-orange-500">
                   <AlertCircle className="w-7 h-7" />
                 </div>
                 <h3 className="font-bold text-white text-base">Conteúdo Indisponível</h3>
-                <p className="text-xs text-neutral-400 leading-relaxed max-w-md">{error}</p>
+                <p className="text-xs text-neutral-200 leading-relaxed max-w-md drop-shadow">{error}</p>
                 <div className="pt-2 flex gap-3 flex-wrap justify-center">
                   <button
                     onClick={() => {
@@ -3425,11 +3423,13 @@ export function VideoPlayerModal({
                     Voltar ao Catálogo
                   </button>
                 </div>
+                </div>
               </div>
             ) : (
-              <div className="flex flex-col items-center text-neutral-500 space-y-2">
-                <Play className="w-12 h-12 opacity-30" />
-                <p className="text-sm">Clique em "Reproduzir" para iniciar</p>
+              <div className="absolute inset-0 overflow-hidden flex flex-col items-center justify-center text-neutral-300 space-y-2">
+                <CoverBackdrop imageUrls={[backdropUrl, posterUrl, imageUrl]} />
+                <Play className="relative z-[1] w-12 h-12 opacity-60" />
+                <p className="relative z-[1] text-sm drop-shadow">Clique em "Reproduzir" para iniciar</p>
               </div>
             )}
 
