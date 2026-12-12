@@ -3,6 +3,9 @@ import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_COVER_MAX_MS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { fetchCreditsMarker } from "../services/creditsMarker";
+import { getSavedEpisodeResume } from "../services/playbackHistory";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import {
@@ -20,7 +23,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, nextAvailableEpisodeNumber, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -187,6 +190,24 @@ export function VideoPlayerModal({
   const [showEndScreen, setShowEndScreen] = useState(false);
   const autoplayCountdownRef = useRef<typeof autoplayCountdown>(null);
   autoplayCountdownRef.current = autoplayCountdown;
+  // Transição de próximo episódio: cobertura "A seguir", plano preparado
+  // (probe/ticket quentes antes do swap), marcador de créditos opcional e
+  // telemetria por buckets. Refs p/ o handler de postMessage (deps enxutas)
+  // enxergar sempre o estado atual sem recriar o listener.
+  const [transitionCover, setTransitionCover] = useState<{ season: number; episode: number; prepared: boolean } | null>(null);
+  const transitionRef = useRef<{ season: number; episode: number; startedAt: number; prepared: boolean; trigger: TransitionTrigger; markerUsed: boolean } | null>(null);
+  const nextTransitionTriggerRef = useRef<TransitionTrigger>("manual");
+  const preparedNextRef = useRef<PreparedNextStartup | null>(null);
+  const prepareNextInFlightRef = useRef<{ key: string; controller: AbortController } | null>(null);
+  const nearEndWarmKeyRef = useRef<string>("");
+  const nearEndPrepareKeyRef = useRef<string>("");
+  const countdownDismissedForRef = useRef<string>("");
+  const creditsMarkerRef = useRef<{ key: string; startSec: number | null; requested: boolean }>({ key: "", startSec: null, requested: false });
+  const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined) => void>(() => {});
+  const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
+  const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number) => Promise<void> } | null>(null);
+  const prepareNextEpisodeRef = useRef<(target: { season: number; episode: number }) => void>(() => {});
+  const lastNearEndTickRef = useRef(0);
   const prefsAppliedForRef = useRef<string>("");
   const prefsAppliedAtRef = useRef(0);
   const lastAdvanceRef = useRef<{ time: number; at: number; playing: boolean }>({ time: 0, at: Date.now(), playing: false });
@@ -1031,10 +1052,14 @@ export function VideoPlayerModal({
     if (isAnimeMedia && provider !== 'anidigital') return;
     const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
     if (!Number.isInteger(targetId) || targetId < 1) return;
-    if (totalSeasonEpisodes <= 0 || episode >= totalSeasonEpisodes) return;
-    // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente)
-    const nextEp = nextAvailableEpisodeNumber(episodeNumbers, episode) ?? episode + 1;
-    const nextKey = `${provider || 'byse'}:${targetId}:${season}:${nextEp}`;
+    // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente;
+    // fim de temporada -> E1 da próxima, que antes não era pré-aquecido)
+    const warmTarget = episodeNumbers.length
+      ? nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })
+      : (totalSeasonEpisodes > episode ? { season, episode: episode + 1, isNextSeason: false } : null);
+    if (!warmTarget) return;
+    const nextEp = warmTarget.episode;
+    const nextKey = `${provider || 'byse'}:${targetId}:${warmTarget.season}:${nextEp}`;
     if (prewarmedNextEpKeyRef.current === nextKey) return;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     const timer = setTimeout(() => {
@@ -1044,7 +1069,7 @@ export function VideoPlayerModal({
         triggerNextEpisodePrewarm({
           provider,
           id: targetId,
-          season,
+          season: warmTarget.season,
           episode: nextEp,
           name: cleanName,
           priority: 'high',
@@ -1053,7 +1078,7 @@ export function VideoPlayerModal({
         triggerBysePrewarm({
           id: targetId,
           type: 'tv',
-          season,
+          season: warmTarget.season,
           episode: nextEp,
           name: cleanName,
           priority: 'high',
@@ -1061,7 +1086,295 @@ export function VideoPlayerModal({
       }
     }, 8000);
     return () => clearTimeout(timer);
-  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, title, selectedServerKey]);
+  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, availableSeasons, title, selectedServerKey]);
+
+
+  // ── Transição de próximo episódio (padrão Netflix) ─────────────────────
+  // Sem iframe oculto pré-carregado: o ticket health→iframe é single-use
+  // (TTL 90s) e seria consumido pelo frame oculto; watchdog/postMessage
+  // assumem UM frame (isTrustedPlayerEvent compara com iframeRef); um
+  // segundo player decodificando no mobile vaza áudio/bateria e provedores
+  // com sessão/rate-limit (Vidara) contariam duas sessões. Em vez disso:
+  // fonte resolvida (warm) + startup probe/ticket preparados perto do fim
+  // (prepare) + cobertura "A seguir" — swap direto sem re-probe, com
+  // fallback completo se a fonte preparada falhar (startupPlanRef).
+  const selectedServerKeyRef = useRef(selectedServerKey);
+  selectedServerKeyRef.current = selectedServerKey;
+
+  const finishTransition = (outcome: TransitionOutcome) => {
+    const active = transitionRef.current;
+    if (!active) return;
+    transitionRef.current = null;
+    setTransitionCover(null);
+    const detail = buildTransitionTelemetry({
+      serverKey: selectedServerKeyRef.current,
+      transitionMs: Date.now() - active.startedAt,
+      outcome,
+      prepared: active.prepared,
+      trigger: active.trigger,
+      markerUsed: active.markerUsed,
+    });
+    console.info("[VideoPlayerModal] Transição de episódio", detail);
+    try { window.dispatchEvent(new CustomEvent(TRANSITION_TELEMETRY_EVENT, { detail })); } catch {}
+  };
+  finishTransitionRef.current = finishTransition;
+
+  const beginEpisodeTransition = (targetSeason: number, targetEpisode: number) => {
+    if (!isSeries || (targetSeason === season && targetEpisode === episode)) return;
+    const active = transitionRef.current;
+    if (active && active.season === targetSeason && active.episode === targetEpisode) return;
+    // Troca manual p/ outro alvo: plano preparado do alvo antigo é lixo.
+    if (preparedNextRef.current && (preparedNextRef.current.season !== targetSeason || preparedNextRef.current.episode !== targetEpisode)) {
+      preparedNextRef.current = null;
+    }
+    transitionRef.current = {
+      season: targetSeason,
+      episode: targetEpisode,
+      startedAt: Date.now(),
+      prepared: false,
+      trigger: nextTransitionTriggerRef.current,
+      markerUsed: creditsMarkerRef.current.startSec !== null,
+    };
+    nextTransitionTriggerRef.current = "manual";
+    setTransitionCover({ season: targetSeason, episode: targetEpisode, prepared: false });
+  };
+
+  const consumePreparedStartup = (targetSeason: number, targetEpisode: number): PreparedNextStartup | null => {
+    const plan = preparedNextRef.current;
+    preparedNextRef.current = null;
+    if (!canConsumePrepared(plan, { season: targetSeason, episode: targetEpisode }, Date.now())) return null;
+    // Usuário trocou de servidor depois do prepare: o próximo episódio
+    // segue o servidor novo (startup completo), não o plano antigo.
+    if (plan.preferredServerKey !== selectedServerKeyRef.current) return null;
+    // Publica hints/health do alvo: seletor só-com-conteúdo e fallback
+    // enxergam a mesma evidência de um startup normal, sem re-probe.
+    setStartupHints({ identity: plan.identity, hints: plan.hints });
+    setStartupVerifiedIdentity(plan.identity);
+    if (plan.health) {
+      healthRef.current = { identity: plan.identity, servers: plan.health };
+      setServerHealth({ identity: plan.identity, servers: plan.health });
+    }
+    if (transitionRef.current) {
+      transitionRef.current.prepared = true;
+      setTransitionCover({ season: targetSeason, episode: targetEpisode, prepared: true });
+    }
+    return plan;
+  };
+
+  const resolveEpisodeResumeTime = (targetSeason: number, targetEpisode: number): number => {
+    // Clicar no episódio atual no drawer continua reiniciando do início.
+    if (targetSeason === season && targetEpisode === episode) return 0;
+    try {
+      const saved = getSavedEpisodeResume(
+        { id: resolvedId, tmdbId: effectiveMovieId || tmdbId, imdbId },
+        targetSeason,
+        targetEpisode,
+      );
+      return resolveTransitionResumeSeconds(saved?.currentTime);
+    } catch {
+      return 0;
+    }
+  };
+
+  const nextEpisodeNavTarget = () => {
+    const nav = episodeNavRef.current;
+    if (nav.episodeNumbers.length) {
+      return nextEpisodeTarget({ season, episode, episodeNumbers: nav.episodeNumbers, availableSeasons: nav.availableSeasons });
+    }
+    // Sem lista confirmada ainda: próximo número na mesma temporada
+    // (mesmo fallback do card da skin); o guard da navegação corrige
+    // p/ próxima temporada se passar do limite confirmado.
+    return { season, episode: episode + 1, isNextSeason: false };
+  };
+
+  const warmNextEpisodeSource = (target: { season: number; episode: number }) => {
+    const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
+    if (!Number.isInteger(targetId) || targetId < 1) return;
+    const provider = prewarmProviderForServerKey(selectedServerKey);
+    if (isAnimeMedia && provider !== 'anidigital') return;
+    const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
+    if (provider) {
+      void triggerNextEpisodePrewarm({ provider, id: targetId, season: target.season, episode: target.episode, name: cleanName, priority: 'high' });
+    } else {
+      void triggerBysePrewarm({ id: targetId, type: 'tv', season: target.season, episode: target.episode, name: cleanName, priority: 'high' });
+    }
+  };
+
+  // Startup probe do PRÓXIMO episódio em background, sem tocar no estado
+  // do episódio atual (health/hints/verified só são publicados no swap,
+  // em consumePreparedStartup). Mesmo servidor preferido e mesma ordem
+  // PT-BR do prepareStartup normal.
+  const prepareNextEpisodeStartup = (target: { season: number; episode: number }) => {
+    const id = String(effectiveMovieId || tmdbId || resolvedId);
+    if (!id || id === 'undefined' || id === 'null') return;
+    const identity = `tv:${id}:${target.season}:${target.episode}`;
+    const key = `${identity}:${selectedServerKey}`;
+    if (preparedNextRef.current && canConsumePrepared(preparedNextRef.current, target, Date.now())) return;
+    if (prepareNextInFlightRef.current?.key === key) return;
+    prepareNextInFlightRef.current?.controller.abort();
+    const controller = new AbortController();
+    prepareNextInFlightRef.current = { key, controller };
+    const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
+    let capturedHealth: ServerHealthMap | undefined;
+    preparePlaybackStartup(
+      { id, type: 'tv', season: target.season, episode: target.episode, keys: serversRef.current.map(srv => srv.key), preferred: selectedServerKey, userPreferred: true, name: cleanName },
+      controller.signal,
+      health => { capturedHealth = health; },
+    ).then(result => {
+      if (controller.signal.aborted) return;
+      if (prepareNextInFlightRef.current?.key === key) prepareNextInFlightRef.current = null;
+      if (!result.selected) {
+        // Sem fonte confirmada agora: rearma p/ tentar de novo no
+        // countdown/swap (startup completo continua sendo o caminho).
+        nearEndPrepareKeyRef.current = "";
+        return;
+      }
+      preparedNextRef.current = {
+        identity,
+        season: target.season,
+        episode: target.episode,
+        selected: result.selected,
+        candidates: result.candidates,
+        urls: result.urls,
+        hints: result.hints,
+        health: capturedHealth,
+        preferredServerKey: selectedServerKey,
+        preparedAt: Date.now(),
+      };
+    }).catch(() => {
+      if (prepareNextInFlightRef.current?.key === key) prepareNextInFlightRef.current = null;
+      if (!controller.signal.aborted) nearEndPrepareKeyRef.current = "";
+    });
+  };
+
+  // Tick de perto-do-fim (status do player): marcador de créditos opcional,
+  // warm/prepare adaptativos por tempo restante real e countdown só nos
+  // últimos segundos reais (ou no início real dos créditos, com marcador).
+  const maybeNearEnd = (currentTime: number, duration: number, isPaused: boolean | undefined) => {
+    if (!isOpen || !isSeries || error || isOfflineMediaRef.current) return;
+    const tickRemaining = remainingSeconds(currentTime, duration);
+    const nowMs = Date.now();
+    if (tickRemaining !== null && tickRemaining > COUNTDOWN_LEAD_SECONDS + 2 && nowMs - lastNearEndTickRef.current < 1000) return;
+    lastNearEndTickRef.current = nowMs;
+    const target = nextEpisodeNavTarget();
+    if (!target) return;
+    // Marcador de créditos (TheIntroDB): 1 consulta assíncrona por
+    // episódio quando a duração real é conhecida; falha silenciosa e
+    // playback nunca espera por ela.
+    const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
+    if (creditsMarkerRef.current.key !== markerKey) {
+      creditsMarkerRef.current = { key: markerKey, startSec: null, requested: false };
+    }
+    if (!creditsMarkerRef.current.requested && Number.isFinite(duration) && duration >= 60) {
+      creditsMarkerRef.current.requested = true;
+      void fetchCreditsMarker({
+        tmdbId: effectiveMovieId || tmdbId || null,
+        imdbId: imdbId || null,
+        season,
+        episode,
+        durationSec: duration,
+      }).then(marker => {
+        if (creditsMarkerRef.current.key === markerKey) {
+          creditsMarkerRef.current.startSec = marker?.startSec ?? null;
+        }
+      }).catch(() => {});
+    }
+    const remaining = remainingSeconds(currentTime, duration);
+    if (remaining === null) return;
+    // Seek p/ longe do fim: rearma countdown cancelado e descarta plano
+    // preparado (ticket venceria antes do novo fim).
+    if (remaining > REARM_REMAINING_SECONDS) {
+      if (countdownDismissedForRef.current === `${season}:${episode}`) countdownDismissedForRef.current = "";
+      if (autoplayCountdownRef.current) setAutoplayCountdown(null);
+    }
+    if (shouldDiscardPrepared({ currentTime, duration, hasPrepared: Boolean(preparedNextRef.current) })) {
+      preparedNextRef.current = null;
+      nearEndPrepareKeyRef.current = "";
+      nearEndWarmKeyRef.current = "";
+    }
+    const connection = (typeof navigator !== 'undefined' && (navigator as any).connection) || null;
+    const decision = decideNextEpisodePreload({
+      currentTime,
+      duration,
+      paused: isPaused === true,
+      visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+      saveData: connection?.saveData === true,
+      effectiveType: connection?.effectiveType,
+      hasTarget: true,
+      autoplayNext: playerPrefsRef.current.autoplayNext,
+      creditsStartSec: creditsMarkerRef.current.startSec,
+    });
+    const targetKey = `${target.season}:${target.episode}:${selectedServerKey}`;
+    if (decision === 'warm' && nearEndWarmKeyRef.current !== targetKey) {
+      nearEndWarmKeyRef.current = targetKey;
+      warmNextEpisodeSource(target);
+    }
+    if (decision === 'prepare') {
+      if (nearEndWarmKeyRef.current !== targetKey) {
+        nearEndWarmKeyRef.current = targetKey;
+        warmNextEpisodeSource(target);
+      }
+      if (nearEndPrepareKeyRef.current !== targetKey) {
+        nearEndPrepareKeyRef.current = targetKey;
+        prepareNextEpisodeStartup(target);
+      }
+    }
+    // Pausar nos últimos segundos congela o autoplay: countdown some e
+    // rearma ao retomar (sem marcar como cancelado pelo usuário).
+    if (isPaused === true && autoplayCountdownRef.current) setAutoplayCountdown(null);
+    if (shouldStartCountdown({
+      currentTime,
+      duration,
+      autoplayNext: playerPrefsRef.current.autoplayNext,
+      alreadyCounting: Boolean(autoplayCountdownRef.current),
+      dismissed: countdownDismissedForRef.current === `${season}:${episode}`,
+      paused: isPaused === true,
+      hasTarget: true,
+      creditsStartSec: creditsMarkerRef.current.startSec,
+    })) {
+      const secondsLeft = remaining <= COUNTDOWN_LEAD_SECONDS
+        ? Math.max(1, Math.ceil(remaining))
+        : COUNTDOWN_LEAD_SECONDS;
+      setAutoplayCountdown({ ...target, secondsLeft });
+      setShowEndScreen(false);
+      // Garante fonte preparada mesmo se a janela de prepare foi pulada
+      // (seek direto p/ o fim, marcador tardio, plano vencido).
+      if (nearEndPrepareKeyRef.current !== targetKey) {
+        nearEndPrepareKeyRef.current = targetKey;
+        prepareNextEpisodeStartup(target);
+      }
+    }
+  };
+  maybeNearEndRef.current = maybeNearEnd;
+  prepareNextEpisodeRef.current = prepareNextEpisodeStartup;
+
+  // Failsafe/encerramento da cobertura: erro, fechamento ou teto de tempo
+  // retiram a cobertura e fecham a telemetria (watchdog segue sozinho).
+  useEffect(() => {
+    if (error && transitionRef.current) finishTransitionRef.current("error");
+  }, [error]);
+  useEffect(() => {
+    if (!isOpen) {
+      prepareNextInFlightRef.current?.controller.abort();
+      prepareNextInFlightRef.current = null;
+      preparedNextRef.current = null;
+      if (transitionRef.current) finishTransitionRef.current("cancelled");
+    }
+  }, [isOpen]);
+  useEffect(() => {
+    if (!transitionCover || !iframeVisible || isLoading) return;
+    // Espera a troca assentar: no início da transição o iframe anterior
+    // ainda está visível por um tick e não pode fechar a cobertura.
+    const timer = setTimeout(() => {
+      if (transitionRef.current && playbackConfirmedRef.current) finishTransitionRef.current("playing");
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [transitionCover, iframeVisible, isLoading]);
+  useEffect(() => {
+    if (!transitionCover) return;
+    const timer = setTimeout(() => finishTransitionRef.current("timeout"), TRANSITION_COVER_MAX_MS);
+    return () => clearTimeout(timer);
+  }, [transitionCover]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
@@ -1875,6 +2188,12 @@ export function VideoPlayerModal({
         if (typeof data.duration === "number" && data.duration > 0) {
           lastKnownDurationRef.current = data.duration;
         }
+        // Perto do fim (tempo restante real): warm/prepare do próximo
+        // episódio + countdown nos últimos segundos. Deduplicado por alvo
+        // dentro do helper; duration inválida degrada p/ nada.
+        if (typeof data.duration === "number") {
+          maybeNearEndRef.current(incomingTime, data.duration, isPaused);
+        }
         // Frente C: avanço real do relógio alimenta o aviso de conexão
         // lenta; rate/volume só persistem DEPOIS de aplicar as prefs salvas
         // (status inicial 1x/100% não apaga a preferência do usuário).
@@ -1966,6 +2285,7 @@ export function VideoPlayerModal({
             setPlayerSkinReady(true);
             setIsLoading(false);
             setIframeVisible(true);
+            finishTransitionRef.current("playing");
             retrySameServerRef.current = false;
             const wasFallback = fallbackAttemptsRef.current.size > 0;
             // Keep exhausted sources for this content session. A short-lived
@@ -2016,9 +2336,20 @@ export function VideoPlayerModal({
         // Frente C: próximo episódio com countdown cancelável (respeita a
         // preferência); sem autoplay/sem próximo ou filme => tela de fim.
         const target = isSeries ? nextEpisodeTarget({ season, episode, ...episodeNavRef.current }) : null;
-        if (target && playerPrefsRef.current.autoplayNext) {
+        if (target && autoplayCountdownRef.current) {
+          // Countdown já estava contando nos últimos segundos reais e o
+          // episódio acabou: swap imediato, sem esperar o resto da conta.
+          const counting = autoplayCountdownRef.current;
+          setAutoplayCountdown(null);
+          nextTransitionTriggerRef.current = "autoplay";
+          if (counting.isNextSeason) void episodeNavHandlersRef.current?.handleSeasonChange(counting.season);
+          else void episodeNavHandlersRef.current?.handleEpisodeChange(counting.episode);
+        } else if (target && playerPrefsRef.current.autoplayNext && countdownDismissedForRef.current !== `${season}:${episode}`) {
+          // Sem countdown prévio (duration desconhecida/status esparso):
+          // conta a partir do ended, cancelável, como antes.
           setAutoplayCountdown({ ...target, secondsLeft: AUTOPLAY_COUNTDOWN_SECONDS });
           setShowEndScreen(false);
+          prepareNextEpisodeRef.current(target);
         } else {
           setAutoplayCountdown(null);
           setShowEndScreen(true);
@@ -2358,13 +2689,17 @@ export function VideoPlayerModal({
       startupExpandedRef, startupPlanRef, mixdropFileIdsRef,
       prepareStartup, lookupMixdropFileId, buildBalancedMixdropUrl, buildMixdropFallbackUrl,
       resolveStreamIframeUrl,
+      beginEpisodeTransition, consumePreparedStartup, resolveEpisodeResumeTime,
+      applyResumeTimeParam: withResumeTimeParam,
     });
+  episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
   // Frente C: countdown do autoplay (cancelável nos botões do card).
   useEffect(() => {
     if (!autoplayCountdown) return;
     if (autoplayCountdown.secondsLeft <= 0) {
       const target = autoplayCountdown;
       setAutoplayCountdown(null);
+      nextTransitionTriggerRef.current = "autoplay";
       if (target.isNextSeason) void handleSeasonChange(target.season);
       else void handleEpisodeChange(target.episode);
       return;
@@ -2689,6 +3024,21 @@ export function VideoPlayerModal({
 
   if (!isOpen) return null;
 
+  // Still/título do episódio-alvo p/ countdown e cobertura de transição
+  // (mesma temporada: still do TMDB; próxima temporada/sem still: backdrop).
+  const transitionTargetEp = transitionCover && seasonData?.season_number === transitionCover.season
+    ? seasonData.episodes?.find(ep => ep.episode_number === transitionCover.episode)
+    : undefined;
+  const transitionImageUrl = transitionTargetEp?.still_path
+    ? `https://image.tmdb.org/t/p/w780${transitionTargetEp.still_path}`
+    : (backdropUrl || posterUrl || imageUrl);
+  const countdownTargetEp = autoplayCountdown && seasonData?.season_number === autoplayCountdown.season
+    ? seasonData.episodes?.find(ep => ep.episode_number === autoplayCountdown.episode)
+    : undefined;
+  const countdownImageUrl = countdownTargetEp?.still_path
+    ? `https://image.tmdb.org/t/p/w300${countdownTargetEp.still_path}`
+    : (backdropUrl || posterUrl || imageUrl);
+
   const isSmartTV = typeof navigator !== 'undefined' && /Tizen|Web0S|WebOS|SmartTV|SMART-TV|Roku|AOSP|BRAVIA|Vizio|NetCast|TCL|BrowseHere|Android TV|GoogleTV|AppleTV|Vidaa|Hisense|Philips/i.test(navigator.userAgent);
 
   return (
@@ -2832,22 +3182,23 @@ export function VideoPlayerModal({
                 {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Conexão lenta — o vídeo está carregando…" : "Conexão restaurada"}
               </div>
             )}
-            {!error && (isLoading || !iframeVisible) && (
+            {!error && !transitionCover && (isLoading || !iframeVisible) && (
               <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[60] pointer-events-none text-center">
                 <p className="text-xs font-medium text-neutral-300">{loadingStageLabel(loadingElapsedMs, { verifyingServers: startupVerifiedIdentity !== healthIdentity })}</p>
                 {isOffline && <p className="text-[11px] text-red-300 mt-1">Você está offline.</p>}
               </div>
             )}
             {autoplayCountdown && (
-              <div className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 backdrop-blur-xl border border-white/15 rounded-2xl p-4 shadow-2xl text-white">
-                <p className="text-[11px] font-black uppercase tracking-wider text-neutral-300">Próximo episódio em {autoplayCountdown.secondsLeft}s</p>
-                <p className="text-sm font-bold mt-1">Temporada {autoplayCountdown.season} • Episódio {autoplayCountdown.episode}</p>
-                <div className="h-1 bg-white/10 rounded-full mt-3 overflow-hidden"><div className="h-full bg-orange-500 transition-all duration-1000" style={{ width: `${(autoplayCountdown.secondsLeft / AUTOPLAY_COUNTDOWN_SECONDS) * 100}%` }} /></div>
+              <div role="region" aria-label="Próximo episódio" className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 backdrop-blur-xl border border-white/15 rounded-2xl p-4 shadow-2xl text-white animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none">
+                {countdownImageUrl ? <img src={countdownImageUrl} alt="" aria-hidden="true" draggable={false} className="w-full h-28 object-cover rounded-xl mb-3 border border-white/10" /> : null}
+                <p aria-live="polite" className="text-[11px] font-black uppercase tracking-wider text-neutral-300">Próximo episódio em {autoplayCountdown.secondsLeft}s</p>
+                <p className="text-sm font-bold mt-1">Temporada {autoplayCountdown.season} • Episódio {autoplayCountdown.episode}{countdownTargetEp?.name ? ` — ${countdownTargetEp.name}` : ""}</p>
+                <div className="h-1 bg-white/10 rounded-full mt-3 overflow-hidden"><div className="h-full bg-orange-500 transition-all duration-1000" style={{ width: `${Math.min(100, (autoplayCountdown.secondsLeft / AUTOPLAY_COUNTDOWN_SECONDS) * 100)}%` }} /></div>
                 <div className="flex gap-2 mt-3">
                   <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
-                  <button onClick={() => setAutoplayCountdown(null)} className="flex-1 py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
+                  <button onClick={() => { countdownDismissedForRef.current = `${season}:${episode}`; setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
                 </div>
-                <button onClick={() => { updatePrefs({ autoplayNext: false }); setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
+                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = `${season}:${episode}`; setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
               </div>
             )}
             {showEndScreen && !autoplayCountdown && (
@@ -2882,6 +3233,8 @@ export function VideoPlayerModal({
               episode={episode}
               title={title}
               handleCloseModal={handleCloseModal}
+              imageUrl={transitionCover ? transitionImageUrl : (backdropUrl || posterUrl || imageUrl)}
+              transitionLabel={transitionCover && transitionCover.season === season && transitionCover.episode === episode ? transitionCoverLabel(transitionCover.season, transitionCover.episode, transitionTargetEp?.name) : undefined}
             />
 
             {activeIframeUrl && !error ? (
@@ -3089,6 +3442,7 @@ export function VideoPlayerModal({
                 nextMovieInfo={nextMovieInfo}
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
+                nextEpisodePromptSuppressed={Boolean(autoplayCountdown)}
               />
             </div>
           </div>

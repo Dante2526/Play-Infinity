@@ -34,9 +34,15 @@ test('modal renderiza os cinco componentes Modal* na ordem original do JSX', () 
 });
 
 test('componentes Modal* são presentacionais: sem estado, efeitos ou postMessage', () => {
-  for (const [name, src] of Object.entries({ miniHeader, header, picker, notices, overlay })) {
+  for (const [name, src] of Object.entries({ miniHeader, header, picker, notices })) {
     assert.ok(!/useState|useEffect|useRef|postMessage|fetch\(/.test(src), `${name} não pode ter estado/efeito/postMessage/fetch`);
   }
+  // Exceção legítima (transição de próximo episódio): o overlay tem só
+  // estado local de apresentação (relógio da espera p/ limiar do spinner/
+  // failsafe e erro de imagem da cobertura) — continua sem postMessage,
+  // fetch ou qualquer lógica de player/servidor.
+  assert.ok(!/postMessage|fetch\(/.test(overlay), 'overlay não pode ter postMessage/fetch');
+  assert.match(overlay, /shouldShowTransitionSpinner/);
 });
 
 test('ModalMiniHeader: arraste, toggle play via pipControlAction e fechar preservados', () => {
@@ -75,7 +81,7 @@ test('ModalNotices: avanço automático e abertura pulada com desfazer preservad
   assert.match(notices, /onClick=\{handleUndoSkip\}/);
 });
 
-test('ModalLoadingOverlay: condição show calculada no modal com refs, JSX idêntico', () => {
+test('ModalLoadingOverlay: condição show calculada no modal com refs, cobertura de transição', () => {
   // A leitura de playbackConfirmedRef no render continua no modal.
   assert.match(modal, /show=\{Boolean\(!error && \(isLoading \|\| \(isSkinSupportedServerKey\(selectedServerKey\) \? \(!playbackConfirmedRef\.current \|\| !iframeVisible\) : \(activeIframeUrl && !playerSkinReady\)\)\)\)\}/);
   assert.match(overlay, /if \(!show\) return null;/);

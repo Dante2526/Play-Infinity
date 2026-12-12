@@ -82,5 +82,9 @@ test('mini/PiP fora do FLIP e cleanup em fechar/resize/desmontar', () => {
 
 test('backdrop-blur sai durante a animação de expansão', () => {
   assert.match(modal, /!isSmartTV && !isExpandAnimating \? "backdrop-blur-xl"/);
-  assert.ok(!/animate-in fade-in/.test(modal));
+  // O overlay raiz não anima entrada (fade-in brigaria com o FLIP); o
+  // único animate-in fade-in permitido é o card "Próximo episódio".
+  const fadeIns = modal.split('\n').filter((line) => /animate-in fade-in/.test(line));
+  assert.equal(fadeIns.length, 1);
+  assert.match(fadeIns[0], /aria-label="Próximo episódio"/);
 });

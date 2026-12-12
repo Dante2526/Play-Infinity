@@ -143,6 +143,10 @@ export interface NetflixPlayerSkinProps {
    * Sem esta prop, emite 'playinfinity:resume-telemetry' em window. */
   onResumeTelemetry?: (detail: ResumeTelemetryDetail) => void;
   initialBrightness?: number;
+  /** Modal está mostrando o countdown de autoplay: suprime o card de
+   * próximo episódio p/ não duplicar. Ausente = comportamento histórico
+   * (card nos créditos, clique manual). */
+  nextEpisodePromptSuppressed?: boolean;
 }
 
 export interface NextMovieInfo {
@@ -213,6 +217,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
+  nextEpisodePromptSuppressed,
   onResumeIntent,
   onResumeTelemetry,
   initialBrightness,
@@ -2200,7 +2205,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       )}
 
       <NextEpisodePrompt
-        showNextEpisodePrompt={showNextEpisodePrompt}
+        showNextEpisodePrompt={showNextEpisodePrompt && !nextEpisodePromptSuppressed}
         isSeries={isSeries}
         isMovieContinuation={isMovieContinuation}
         nextEpisode={nextEpisode}

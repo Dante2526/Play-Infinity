@@ -5,6 +5,8 @@ import { getSeasonDetails, type Season, type TMDBDetails } from "../services/tmd
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { waitForPlayerLookup } from "../utils/playerFrameMessages";
 import type { PlayerServerItem } from "../services/playerServers";
+import type { PreparedNextStartup } from "../services/nextEpisodeTransition";
+import type { CatalogueHint } from "../services/playbackStartup";
 
 // Navegação de episódio/temporada + skip intro do player VOD.
 // Extraído de VideoPlayerModal.tsx (Fase 4 da refatoração, sem mudança de
@@ -61,13 +63,22 @@ interface UseEpisodeNavigationOptions {
   metadataStartedRef: { current: boolean };
   fallbackAttemptsRef: { current: Set<string> };
   startupExpandedRef: { current: boolean };
-  startupPlanRef: { current: { urls: Record<string, string> } | null };
+  startupPlanRef: { current: { identity: string; candidates: string[]; urls: Record<string, string>; hints?: Record<string, CatalogueHint> } | null };
   mixdropFileIdsRef: { current: Record<string, string | null> };
   prepareStartup: (targetSeason: number, targetEpisode: number, epoch: number, preferred?: string, keys?: string[], refresh?: boolean, userPreferred?: boolean) => Promise<string | null | undefined>;
   lookupMixdropFileId: (s: number, e: number, refresh?: boolean) => Promise<string | null>;
   buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
   buildMixdropFallbackUrl: () => string;
   resolveStreamIframeUrl: (url: string) => string;
+  /** Transição Netflix (opcionais; ausentes = comportamento histórico):
+   *  begin anuncia a troca (cobertura "A seguir"), consume devolve o
+   *  plano já preparado p/ o alvo (probe/ticket quentes) ou null p/
+   *  startup completo, resume devolve a posição salva do episódio-alvo
+   *  (0 = do início, nunca a posição do episódio anterior). */
+  beginEpisodeTransition?: (targetSeason: number, targetEpisode: number) => void;
+  consumePreparedStartup?: (targetSeason: number, targetEpisode: number) => PreparedNextStartup | null;
+  resolveEpisodeResumeTime?: (targetSeason: number, targetEpisode: number) => number;
+  applyResumeTimeParam?: (url: string, seconds: number) => string;
 }
 
 export function useEpisodeNavigation({
@@ -123,6 +134,10 @@ export function useEpisodeNavigation({
   buildBalancedMixdropUrl,
   buildMixdropFallbackUrl,
   resolveStreamIframeUrl,
+  beginEpisodeTransition,
+  consumePreparedStartup,
+  resolveEpisodeResumeTime,
+  applyResumeTimeParam,
 }: UseEpisodeNavigationOptions) {
 // Função para Pular Abertura (+75 segundos ou customizado)
 const handleSkipIntro = (customSeconds?: number) => {
@@ -232,11 +247,14 @@ const handleEpisodeChange = async (newEpisode: number) => {
   } catch (e) { console.warn("Silenced error:", e); }
 
   transitionEpochRef.current = Date.now();
+  beginEpisodeTransition?.(season, newEpisode);
   setEpisode(newEpisode);
   setActiveIframeUrl(null);
   setIsLoading(true);
   setError(null);
-  lastKnownTimeRef.current = 0;
+  // Posição do episódio-ALVO (retomada se já assistido parcialmente);
+  // nunca herda a posição do episódio anterior.
+  lastKnownTimeRef.current = resolveEpisodeResumeTime?.(season, newEpisode) ?? 0;
   lastKnownDurationRef.current = 0;
   hasPlayedRef.current = false;
   pausedAtRef.current = null;
@@ -253,7 +271,12 @@ const handleEpisodeChange = async (newEpisode: number) => {
   startupExpandedRef.current=false;
 
   let targetKey=selectedServerKey;
-  try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
+  // Fonte já preparada perto do fim (probe/ticket quentes): swap direto,
+  // sem re-probe. Plano ausente/vencido => startup completo, com o
+  // fallback inteiro preservado via startupPlanRef abaixo.
+  const preparedEp=consumePreparedStartup?.(season,newEpisode) ?? null;
+  if(preparedEp){startupPlanRef.current={identity:preparedEp.identity,candidates:preparedEp.candidates,urls:preparedEp.urls,hints:preparedEp.hints};targetKey=preparedEp.selected;}
+  else{try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
   let fid: string | null = null;
@@ -275,6 +298,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   }
   if (selectionEpoch !== serverSelectionEpochRef.current) return;
   if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
+  if(applyResumeTimeParam&&lastKnownTimeRef.current>2)newUrl=applyResumeTimeParam(newUrl,lastKnownTimeRef.current);
   setUrlInput(newUrl);
   setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
   setExtractedSource(newUrl);
@@ -296,12 +320,13 @@ const handleSeasonChange = async (newSeason: number) => {
   } catch (e) { console.warn("Silenced error:", e); }
 
   transitionEpochRef.current = Date.now();
+  beginEpisodeTransition?.(newSeason, 1);
   setSeason(newSeason);
   setEpisode(1);
   setActiveIframeUrl(null);
   setIsLoading(true);
   setError(null);
-  lastKnownTimeRef.current = 0;
+  lastKnownTimeRef.current = resolveEpisodeResumeTime?.(newSeason, 1) ?? 0;
   lastKnownDurationRef.current = 0;
   hasPlayedRef.current = false;
   pausedAtRef.current = null;
@@ -318,7 +343,9 @@ const handleSeasonChange = async (newSeason: number) => {
   startupExpandedRef.current=false;
 
   let targetKey=selectedServerKey;
-  try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}
+  const preparedSeason=consumePreparedStartup?.(newSeason,1) ?? null;
+  if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
+  else{try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, 1));
 
@@ -334,6 +361,7 @@ const handleSeasonChange = async (newSeason: number) => {
   }
   if (selectionEpoch !== serverSelectionEpochRef.current) return;
   if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];
+  if(applyResumeTimeParam&&lastKnownTimeRef.current>2)newUrl=applyResumeTimeParam(newUrl,lastKnownTimeRef.current);
   setUrlInput(newUrl);
   setActiveIframeUrl(resolveStreamIframeUrl(newUrl));
   setExtractedSource(newUrl);
