@@ -1,7 +1,8 @@
 /**
  * Blindagem do POST /api/voice-stt (comando de voz):
- * - chave do provedor STT somente via env GOOGLE_SPEECH_API_KEY, sem
- *   fallback embutido no repositório (sem env = 503 limpo);
+ * - chave do provedor STT via env GOOGLE_SPEECH_API_KEY com prioridade;
+ *   sem env, usa a chave fallback histórica (decisão do dono: manter
+ *   como estava); 503 limpo só se nem env nem fallback existirem;
  * - autenticação obrigatória no padrão dos endpoints de usuário
  *   (Firebase ID token em Authorization: Bearer; sem/inválido = 401);
  * - rate-limit por usuário (fallback IP) = 429 com Retry-After;
@@ -58,7 +59,15 @@ async function startApp(guard, deps) {
       ? guard.voiceSttAudioRejection(req.body.length, Number(req.query.rate || 16000))
       : 400;
     if (rejection) return res.status(rejection).json({ success: false, alternatives: [] });
-    return res.json({ success: true, alternatives: [], uid: req.voiceSttUid });
+    return res.json({
+      success: true,
+      alternatives: [],
+      uid: req.voiceSttUid,
+      // Só booleanos: o valor da chave nunca aparece em resposta/log.
+      hasApiKey: Boolean(req.voiceSttApiKey),
+      usesEnvKey: Boolean(process.env.GOOGLE_SPEECH_API_KEY)
+        && req.voiceSttApiKey === process.env.GOOGLE_SPEECH_API_KEY,
+    });
   });
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
@@ -101,10 +110,11 @@ test('token inválido responde 401', async t => {
   assert.equal(res.status, 401);
 });
 
-test('sem GOOGLE_SPEECH_API_KEY responde 503 limpo (autenticado)', async t => {
+test('sem env nem fallback responde 503 limpo (autenticado)', async t => {
   const guard = await loadGuard();
   const { server, base } = await startApp(guard, {
     verifyToken: okVerifier,
+    // Injeta vazio para simular nem env nem fallback disponíveis.
     getApiKey: () => '',
   });
   t.after(() => server.close());
@@ -114,6 +124,43 @@ test('sem GOOGLE_SPEECH_API_KEY responde 503 limpo (autenticado)', async t => {
   const data = await res.json();
   assert.equal(data.success, false);
   assert.deepEqual(data.alternatives, []);
+});
+
+test('sem env usa a chave fallback histórica e passa pelo guard', async t => {
+  const guard = await loadGuard();
+  const previous = process.env.GOOGLE_SPEECH_API_KEY;
+  delete process.env.GOOGLE_SPEECH_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GOOGLE_SPEECH_API_KEY;
+    else process.env.GOOGLE_SPEECH_API_KEY = previous;
+  });
+  // Sem getApiKey injetado: vale a resolução real env → fallback.
+  const { server, base } = await startApp(guard, { verifyToken: okVerifier });
+  t.after(() => server.close());
+
+  const res = await post(base, { token: 'token-valido' });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.hasApiKey, true);
+  assert.equal(data.usesEnvKey, false);
+});
+
+test('env GOOGLE_SPEECH_API_KEY tem prioridade sobre o fallback', async t => {
+  const guard = await loadGuard();
+  const previous = process.env.GOOGLE_SPEECH_API_KEY;
+  process.env.GOOGLE_SPEECH_API_KEY = 'chave-de-teste-env';
+  t.after(() => {
+    if (previous === undefined) delete process.env.GOOGLE_SPEECH_API_KEY;
+    else process.env.GOOGLE_SPEECH_API_KEY = previous;
+  });
+  const { server, base } = await startApp(guard, { verifyToken: okVerifier });
+  t.after(() => server.close());
+
+  const res = await post(base, { token: 'token-valido' });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.hasApiKey, true);
+  assert.equal(data.usesEnvKey, true);
 });
 
 test('autenticado com env configurada passa pelo guard', async t => {
@@ -175,7 +222,7 @@ test('áudio acima da duração máxima na taxa declarada responde 413', async t
   assert.equal(res.status, 413);
 });
 
-test('rota real usa o guard com verifyFirebaseUserToken e sem chave embutida', () => {
+test('rota real usa o guard com verifyFirebaseUserToken; fallback vive no guard', () => {
   const routes = read('server/routes/subtitlesRoutes.ts');
   assert.match(routes, /createVoiceSttGuard\(\{\s*verifyToken: verifyFirebaseUserToken\s*\}\)/);
   assert.doesNotMatch(routes, /DEFAULT_CHROMIUM_STT_KEY/);
@@ -183,6 +230,9 @@ test('rota real usa o guard com verifyFirebaseUserToken e sem chave embutida', (
 
   const guardSrc = read('server/utils/voiceSttGuard.ts');
   assert.match(guardSrc, /process\.env\.GOOGLE_SPEECH_API_KEY/);
+  // Fallback histórico restaurado e env com prioridade sobre ele.
+  assert.match(guardSrc, /const DEFAULT_CHROMIUM_STT_KEY = /);
+  assert.match(guardSrc, /GOOGLE_SPEECH_API_KEY \|\| ""\)\.trim\(\) \|\| DEFAULT_CHROMIUM_STT_KEY/);
 
   const envExample = read('.env.example');
   assert.match(envExample, /^GOOGLE_SPEECH_API_KEY=$/m);

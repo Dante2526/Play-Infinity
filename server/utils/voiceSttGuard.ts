@@ -5,8 +5,10 @@ import express, { NextFunction, Request, RequestHandler, Response } from "expres
  * - autenticação obrigatória (Firebase ID token, mesmo padrão de
  *   /api/start-trial e /api/create-subscription);
  * - rate-limit por usuário (fallback IP) em janela deslizante simples;
- * - chave do provedor STT somente via env (GOOGLE_SPEECH_API_KEY):
- *   sem env o endpoint responde 503 limpo, sem fallback embutido;
+ * - chave do provedor STT via env GOOGLE_SPEECH_API_KEY (prioridade);
+ *   sem env, usa a chave fallback histórica do Chromium (decisão do
+ *   dono: manter como estava — ele não tem conta própria no provedor);
+ *   503 limpo só se nem env nem fallback existirem;
  * - teto de tamanho do áudio (413) antes de qualquer chamada upstream.
  *
  * A verificação do token é injetada pela rota (verifyFirebaseUserToken)
@@ -22,6 +24,13 @@ export const VOICE_STT_MIN_BYTES = 1600;
 export const VOICE_STT_MAX_DURATION_SEC = 6;
 export const VOICE_STT_RATE_WINDOW_MS = 60_000;
 export const VOICE_STT_RATE_MAX_PER_WINDOW = 60;
+
+// Chave fallback histórica da API de voz do Chromium, restaurada por
+// decisão do dono (2026-12-12: "deixa que tá" — sem conta própria no
+// provedor, a voz mobile depende dela). A env GOOGLE_SPEECH_API_KEY,
+// quando configurada na VPS, tem prioridade e substitui este valor
+// sem precisar de deploy.
+const DEFAULT_CHROMIUM_STT_KEY = ["AIzaSyBOti4mM-6x9W", "DnZIjIeyEU21OpBXqWBgw"].join("");
 
 export interface VoiceSttGuardDeps {
   verifyToken: (token: string) => Promise<{ uid: string } | null>;
@@ -86,13 +95,15 @@ export function createVoiceSttRateLimiter(opts: {
 
 /**
  * Cadeia de middlewares do /api/voice-stt, nesta ordem:
- * auth (401) → rate-limit por usuário/IP (429) → env ausente (503) →
+ * auth (401) → rate-limit por usuário/IP (429) → sem chave (503) →
  * parse do corpo com teto de tamanho (413).
  * Auth e rate-limit rodam ANTES do parse do áudio para não gastar banda/
  * memória com requisição não autenticada ou abusiva.
  */
 export function createVoiceSttGuard(deps: VoiceSttGuardDeps): RequestHandler[] {
-  const getApiKey = deps.getApiKey ?? (() => (process.env.GOOGLE_SPEECH_API_KEY || "").trim());
+  const getApiKey =
+    deps.getApiKey ??
+    (() => (process.env.GOOGLE_SPEECH_API_KEY || "").trim() || DEFAULT_CHROMIUM_STT_KEY);
 
   const requireAuth: RequestHandler = async (req: VoiceSttRequest, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");

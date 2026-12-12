@@ -417,8 +417,9 @@ subtitlesRouter.get("/api/subtitle-file", (req, res) => {
  * Blindagem (server/utils/voiceSttGuard.ts): Firebase ID token obrigatório
  * (Authorization: Bearer, mesmo padrão de /api/start-trial), rate-limit por
  * usuário/IP, teto de tamanho/duração do áudio (413) e chave do provedor
- * somente via env GOOGLE_SPEECH_API_KEY — sem env, 503 limpo e o cliente
- * degrada para o reconhecimento nativo/cooldown. Sem fallback embutido.
+ * via env GOOGLE_SPEECH_API_KEY com prioridade; sem env, usa a chave
+ * fallback histórica do Chromium (decisão do dono: manter como estava).
+ * 503 limpo só se nem env nem fallback existirem.
  */
 const voiceSttIpLimiter = rateLimit({
   windowMs: 60 * 1000,
