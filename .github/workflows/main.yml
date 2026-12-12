@@ -41,14 +41,10 @@ jobs:
       - name: 📦 Instalar Dependências
         run: npm ci --no-audit --no-fund
 
-      - name: Validar tipos, pagamentos e reprodução
+      - name: Validar tipos e suíte completa de testes
         run: |
           npm run lint
-          node --test tests/admin-new-server-blocks.test.cjs
-          node --test tests/playback-startup.test.cjs tests/playback-health.test.cjs
-          node --test tests/catalog-season.test.cjs tests/tmdb-season-remap.test.cjs
-          node --test tests/playback-startup.test.cjs tests/byse-sources.test.cjs tests/player-integration.test.cjs tests/byse-simulation.test.cjs tests/byse-routes.test.cjs tests/byse-shared-cache.test.cjs tests/referral.test.cjs tests/payments.test.cjs tests/mixdrop.test.cjs tests/mixdrop-routing.test.cjs tests/streamtape.test.cjs tests/streamtape-resolver.test.cjs tests/streamtape-sources.test.cjs tests/playback-health.test.cjs tests/home-releases.test.cjs tests/catalog-search.test.cjs tests/vizer.test.cjs
-          node --test tests/public-frontend.test.cjs
+          npm test
 
       - name: 🔨 Compilar Aplicação (Vite Build)
         run: npm run build
@@ -58,14 +54,31 @@ jobs:
           tar -czf /tmp/deploy-payload.tar.gz dist server.ts server package.json package-lock.json scripts data/encontrei-catalog.json ecosystem.config.cjs
 
       - name: 🔑 Configurar Chave SSH
+        env:
+          ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
+          ORACLE_SSH_KEY_VAL: ${{ secrets.ORACLE_SSH_KEY }}
         run: |
+          if [ -z "$ORACLE_HOST" ]; then
+            echo "::error::Secret ORACLE_HOST não configurado. Configure o host da VPS em Settings > Secrets and variables > Actions antes do deploy."
+            exit 1
+          fi
+          if [ -z "$ORACLE_SSH_KEY_VAL" ]; then
+            echo "::error::Secret ORACLE_SSH_KEY não configurado. Configure a chave SSH de deploy em Settings > Secrets and variables > Actions antes do deploy."
+            exit 1
+          fi
           mkdir -p ~/.ssh
-          printf "%s\n" "${{ secrets.ORACLE_SSH_KEY }}" > ~/.ssh/oracle_key
+          chmod 700 ~/.ssh
+          printf "%s\n" "$ORACLE_SSH_KEY_VAL" > ~/.ssh/oracle_key
           chmod 600 ~/.ssh/oracle_key
           cp ~/.ssh/oracle_key ~/.ssh/id_ed25519
           cp ~/.ssh/oracle_key ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_ed25519 ~/.ssh/id_rsa
-          ssh-keyscan -H ${{ secrets.ORACLE_HOST || '147.15.57.146' }} >> ~/.ssh/known_hosts || true
+          # Host key verification: known_hosts populado via keyscan e exigido
+          # nas conexões (StrictHostKeyChecking=yes). Se o keyscan falhar ou
+          # vier vazio, o deploy para aqui em vez de conectar sem verificar.
+          ssh-keyscan -T 15 -H "$ORACLE_HOST" > ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
       - name: 🚀 Enviar Payload e Atualizar VPS
         env:
@@ -74,11 +87,15 @@ jobs:
           MIGRATE_LEGACY_FORK: ${{ (inputs.migrate_legacy_fork || startsWith(github.event.head_commit.message, '[migrate-legacy-fork] ')) && '1' || '0' }}
           UPGRADE_NODE24: ${{ (inputs.upgrade_node24 || startsWith(github.event.head_commit.message, '[upgrade-node24] ')) && '1' || '0' }}
         run: |
-          HOST="${{ secrets.ORACLE_HOST || '147.15.57.146' }}"
+          HOST="${{ secrets.ORACLE_HOST }}"
+          if [ -z "$HOST" ]; then
+            echo "::error::Secret ORACLE_HOST não configurado; deploy abortado."
+            exit 1
+          fi
           USER="${{ secrets.ORACLE_USER || 'ubuntu' }}"
           # npm ci can remain silent for minutes. Keep the SSH transport active;
           # ConnectTimeout only covers connection establishment.
-          SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o TCPKeepAlive=yes -i "$HOME/.ssh/oracle_key")
+          SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o TCPKeepAlive=yes -i "$HOME/.ssh/oracle_key")
           
           RELEASE_ID="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [[ $UPGRADE_NODE24 == 1 ]]; then
