@@ -1051,7 +1051,7 @@ export function VideoPlayerModal({
     const resolvedNewUrl = resolveStreamIframeUrl(newUrl);
     // Só recarrega se a URL mudou de verdade (evita recargas desnecessárias)
     if (resolvedNewUrl && resolvedNewUrl !== activeIframeUrl) {
-      console.log(`[MixDrop] Recarregando iframe com fileId HD: ${mixdropFileId}`);
+      console.log("[MixDrop] Recarregando iframe com fileId HD resolvido");
       transitionEpochRef.current = Date.now();
       setIsLoading(true);
       setPlayerSkinReady(true);
@@ -1236,7 +1236,8 @@ export function VideoPlayerModal({
   // Watchdog inteligente de segurança: se o player demorar sem iniciar,
   // comuta automaticamente e silenciosamente para o próximo player disponível sem travar a experiência.
   // Tolerância: startupMediaLimit() por provedor/alternativa (BYSE frio solo
-  // 45s, StreamTape/MixDrop solo 18s, com alternativa/preparado 12s).
+  // 45s, StreamTape solo 20s (8s MSE + nativo) / 14s com alternativa,
+  // MixDrop solo 18s, demais com alternativa/preparado 12s).
   useEffect(() => {
     if (!activeIframeUrl || error) return;
     if (selectedServerKey === 'srv_consumet' || activeIframeUrl.includes('anime-stream')) return;
@@ -1252,7 +1253,7 @@ export function VideoPlayerModal({
     const isWatchplay = selectedServerKey === 'srv_watchplay' || activeIframeUrl.includes('watchplay');
     const isMixdrop = selectedServerKey === 'srv_mixdrop' || activeIframeUrl.includes('md-stream') || activeIframeUrl.includes('mixdrop') || activeIframeUrl.includes('mxdrop');
     // Allow bounded source selection, token renewal and one alternate file (and 1.3MB–3.1MB faststart moov headers on 1h episodes).
-    const providerTimeout = selectedServerKey === "srv_byse" ? 14500 : selectedServerKey === "srv_streamtape" ? 11000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
+    const providerTimeout = selectedServerKey === "srv_byse" ? 14500 : selectedServerKey === "srv_streamtape" ? 14000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
     const plan=startupPlanRef.current;
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
@@ -1727,6 +1728,11 @@ export function VideoPlayerModal({
           markEpisodeWatched(resolvedId, season, episode, true);
           console.log(`[Player Video Ended] Episódio ${episode} finalizado. Marcado como assistido. Aguardando ação do usuário.`);
         }
+      } else if (event.data.type === "WATCHPLAY_DIAGNOSTIC") {
+        // Diagnóstico interno do iframe (ex.: mse_timeout/mse_codec/
+        // mse_fatal/native_error do StreamTape): só registro. Não é
+        // indisponibilidade — não aciona fallback nem esconde o servidor.
+        console.info(`[VideoPlayerModal] Diagnóstico do player (${event.data.provider || selectedServerKey}): ${event.data.reason || "desconhecido"}`);
       } else if (event.data.type === "WATCHPLAY_INTRO_ACTIVE") {
         setIsIntroActive(!!event.data.active);
       } else if (event.data.type === "WATCHPLAY_INTRO_SKIPPED") {

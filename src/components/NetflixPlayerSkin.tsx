@@ -650,7 +650,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             iframeRef.current.contentWindow.postMessage({ type: "setMuted", muted: command.muted }, "*");
           }
         } catch (e) {
-          console.error("Erro ao enviar comando para o player:", e);
+          // AbortError aqui é cancelamento esperado (play interrompido por
+          // troca de servidor/episódio), não falha: só debug.
+          if ((e as any)?.name === "AbortError") console.debug("[Skin] Comando abortado (cancelamento esperado)");
+          else console.error("Erro ao enviar comando para o player:", e);
         }
       }
       window.postMessage(command, "*");

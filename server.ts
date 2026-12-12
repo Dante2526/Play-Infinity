@@ -85,6 +85,9 @@ process.on("uncaughtException", (err) => {
 
   // Immediate healthcheck endpoint
   app.get("/api/health", (_req, res) => {
+    // Release é o sinal de deploy novo para o frontend (WebUpdateBanner):
+    // nunca pode vir de cache heurístico de navegador/WebView/proxy.
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.json({ status: "ok", release: process.env.APP_RELEASE_ID || "development",
       codeRelease: process.env.NODE_ENV === 'production' && typeof __dirname !== 'undefined'
         ? path.basename(path.resolve(__dirname, '..')) : 'development',
@@ -382,6 +385,12 @@ process.on("uncaughtException", (err) => {
           } else if (filePath.includes("/assets/")) {
             // Assets do Vite com hash de versão (ex: index-CCLh_Jfm.js) têm cache longo e imutável
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else if (/\.(js|json|webmanifest)$/i.test(filePath)) {
+            // Arquivos públicos SEM hash (firebase-messaging-sw.js,
+            // manifest.json, mp4-mse-engine.js, worklets): o maxAge de 30d
+            // do express.static segurava o service worker e scripts por um
+            // mês após o deploy. no-cache = revalida via ETag a cada uso.
+            res.setHeader("Cache-Control", "no-cache, must-revalidate");
           }
         }
       }));

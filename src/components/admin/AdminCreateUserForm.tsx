@@ -11,7 +11,6 @@ import {
   isShortTrialPlan,
   type SubscriptionHistoryEntry,
 } from "../../utils/subscriptionHistory";
-import type { AcquisitionSource } from "../../services/referralService";
 import type { LastCreatedUser } from "./AdminLastClientCard";
 
 interface AdminCreateUserFormProps {
@@ -31,8 +30,6 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [accessType, setAccessType] = useState<"mensal" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias">("mensal");
   const [monthlyPrice, setMonthlyPrice] = useState<"9.90" | "13.00">("13.00");
-  // Canal de aquisição no cadastro manual: "none" = outro/não definido.
-  const [newAcquisitionSource, setNewAcquisitionSource] = useState<"none" | AcquisitionSource>("none");
   const [createLoading, setCreateLoading] = useState(false);
   const [createSuccess, setCreateSuccess] = useState("");
   const [createError, setCreateError] = useState("");
@@ -198,7 +195,6 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         valor: accessType === "mensal" ? valorTxt : null,
         senha: newPassword,
         criadoEm: createdNowIso,
-        acquisitionSource: newAcquisitionSource === "none" ? null : newAcquisitionSource,
         firstSubscribedAt: isTrialCreate ? null : payDate.toISOString(),
         lastRenewalAt: payDate.toISOString(),
         lastPaymentOrigin: "manual_admin",
@@ -219,7 +215,6 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
       setNewEmail("");
       setNewPassword("");
       setMonthlyPrice("13.00");
-      setNewAcquisitionSource("none");
       await onCreated(createdUser);
     } catch (err: any) {
       setCreateError(getFriendlyErrorMessage(err, "Não foi possível criar o acesso do cliente."));

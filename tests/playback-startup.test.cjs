@@ -49,11 +49,16 @@ test('content-routed MixDrop is never reloaded by a late catalogue file ID',()=>
 test('media budget follows the documented contract per provider/alternative/prepared',()=>{
  // BYSE frio solo (sem alternativa, sem ticket): seleção pode levar 45s.
  assert.equal(api.startupMediaLimit('srv_byse',false,false),45000);
- // StreamTape/MixDrop solo: seleção entre cópias dos catálogos = 18s.
- assert.equal(api.startupMediaLimit('srv_streamtape',false,false),18000);
+ // StreamTape solo: 8s prazo MSE + 12s nativo/recovery = 20s.
+ assert.equal(api.startupMediaLimit('srv_streamtape',false,false),20000);
+ // MixDrop solo: seleção entre cópias dos catálogos = 18s.
  assert.equal(api.startupMediaLimit('srv_mixdrop',false,false),18000);
+ // StreamTape com alternativa/preparado: 8s MSE + 6s nativo = 14s.
+ assert.equal(api.startupMediaLimit('srv_streamtape',true,false),14000);
+ assert.equal(api.startupMediaLimit('srv_streamtape',false,true),14000);
+ assert.equal(api.startupMediaLimit('srv_streamtape',true,true),14000);
  // Com alternativa restante ou fonte preparada, teto de 12s (fallback rápido).
- for(const key of ['srv_byse','srv_mixdrop','srv_streamtape']) {
+ for(const key of ['srv_byse','srv_mixdrop']) {
   assert.equal(api.startupMediaLimit(key,true,false),12000);
   assert.equal(api.startupMediaLimit(key,false,true),12000);
   assert.equal(api.startupMediaLimit(key,true,true),12000);

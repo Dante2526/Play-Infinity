@@ -455,6 +455,48 @@ async function updateSharedField(
 // STATUS (leitura pura — nunca dispara bateria)
 // =========================================================================
 
+/**
+ * Backfill de metadata.source/sourceLabel em alertas de canal gravados
+ * antes do agrupamento por fonte (snapshot legado restaurado do Firestore
+ * só tinha channelId/channelName/statusCode): sem isto o grupo caía em
+ * "outra" até cada canal ser re-sondado e re-confirmado — e canal
+ * inconclusivo nunca saía de "outra". A fonte é derivada dos servidores
+ * atuais do canal, a mesma regra de channelSourceInfo da bateria.
+ */
+let channelSourceCache: { at: number; byId: Map<string, { key: string; label: string; name: string }> } | null = null;
+
+function enrichChannelAlertMetadata(alerts: SentinelAlert[]): void {
+  const missing = alerts.filter(
+    (a) => a.category === "tv" && a.id.startsWith("channel:") && !a.metadata?.source
+  );
+  if (missing.length === 0) return;
+  const now = Date.now();
+  if (!channelSourceCache || now - channelSourceCache.at > 60_000) {
+    const byId = new Map<string, { key: string; label: string; name: string }>();
+    try {
+      for (const ch of getPublicLiveChannels()) {
+        const info = channelSourceInfo(ch.servers);
+        byId.set(ch.id, { key: info.key, label: info.label, name: ch.name });
+      }
+    } catch (err: any) {
+      console.warn("[AdminSentinel] Falha ao mapear fontes dos canais p/ backfill:", err?.message || err);
+    }
+    channelSourceCache = { at: now, byId };
+  }
+  for (const alert of missing) {
+    const channelId = alert.id.substring("channel:".length);
+    const info = channelSourceCache.byId.get(channelId);
+    if (!info) continue;
+    alert.metadata = {
+      ...(alert.metadata || {}),
+      channelId: alert.metadata?.channelId || channelId,
+      channelName: alert.metadata?.channelName || info.name,
+      source: info.key,
+      sourceLabel: info.label,
+    };
+  }
+}
+
 function buildStatus(
   alerts: SentinelAlert[],
   suspectList: SentinelSuspect[],
@@ -466,6 +508,7 @@ function buildStatus(
   config: PruneConfig
 ): SentinelStatus {
   const now = Date.now();
+  enrichChannelAlertMetadata(alerts);
   const fresh = alerts.filter((a) => !isAlertExpired(a, now, ALERT_TTL_MS));
   const visible = fresh.filter((a) => !isDismissalActive(dismissalMap.get(a.id), a, now));
   const dismissedDown = fresh.length - visible.length;
@@ -902,7 +945,7 @@ function applyChannelOutcome(
       // contar como nova prova de morte nem estender o downSince.
       const existing = activeAlerts.get(alertId);
       if (existing) {
-        existing.metadata = { ...(existing.metadata || {}), lastSeenAt: now, breakerWindow: true };
+        existing.metadata = { ...(existing.metadata || {}), source: existing.metadata?.source || source.key, sourceLabel: existing.metadata?.sourceLabel || source.label, lastSeenAt: now, breakerWindow: true };
       }
       console.log(`[AdminSentinel] Canal ${ch.name}: resolver ainda na janela do breaker da fonte (inconclusivo, sem perpetuar).`);
       return;
@@ -913,7 +956,7 @@ function applyChannelOutcome(
     if (mode === "auto") inconclusiveStreak.set(alertId, streak);
     const existing = activeAlerts.get(alertId);
     if (existing) {
-      existing.metadata = { ...(existing.metadata || {}), lastSeenAt: now };
+      existing.metadata = { ...(existing.metadata || {}), source: existing.metadata?.source || source.key, sourceLabel: existing.metadata?.sourceLabel || source.label, lastSeenAt: now };
     }
     if (streak >= INCONCLUSIVE_EXPIRE_STREAK) {
       console.log(`[AdminSentinel] Canal ${ch.name}: ${streak} baterias inconclusivas seguidas — episódio expirado (anti-fantasma).`);
@@ -1618,8 +1661,12 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
 
     const adminTokens = await getAdminPushTokens();
     lastMonitoredCounts.activeAdmins = adminTokens.length;
-    if (!manual) lastCheckTime = now;
-    else if (!lastCheckTime) lastCheckTime = now;
+    // "Última verificação" do painel é a hora em que a bateria TERMINOU,
+    // manual ou automática: antes a manual não atualizava o relógio e o
+    // "Testar Agora" parecia não ter feito nada (horário congelado). Quem
+    // não conta para o ciclo de 20 min é o streak/dupla verificação
+    // (applyChannelOutcome), não o timestamp exibido.
+    lastCheckTime = Date.now();
   } catch (err: any) {
     console.error("[AdminSentinel] Erro inesperado durante verificação do Sentinela:", err);
   } finally {
@@ -1633,11 +1680,15 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
 
 // =========================================================================
 // CHECK-NOW ENTRE INSTÂNCIAS (letra D)
-// Na primária roda na hora (manual, sem push salvo forcePush). Na secundária
-// grava a solicitação no doc do ciclo; a primária a executa no poll de 15s
-// e grava o snapshot. A secundária espera até 45s pelo cumprimento e, se
-// não vier, responde honestamente "solicitado, pendente" com o snapshot
-// compartilhado atual — nunca inventa um resultado local divergente.
+// NÃO-BLOQUEANTE nas duas instâncias: a bateria sonda centenas de canais
+// (concorrência 3) e leva bem mais que o timeout de socket do Node (30s),
+// o proxy_read_timeout padrão do nginx (60s) e a antiga espera de 45s da
+// secundária — segurar a requisição aberta fazia o "Testar Agora" morrer
+// no caminho e o painel ficar com o status/horário velhos. Agora a rota
+// dispara/solicita e responde na hora com pending=true; o painel acompanha
+// pelo polling de status até lastCheckTime avançar (snapshot gravado no
+// fim da bateria). Na secundária a solicitação vai no doc do ciclo e a
+// primária a executa no poll de 15s — nunca inventa resultado local.
 // =========================================================================
 
 export interface SentinelCheckRequestResult {
@@ -1653,13 +1704,22 @@ export interface SentinelCheckRequestResult {
 
 export async function requestSentinelCheck(forcePush = false): Promise<SentinelCheckRequestResult> {
   if (isPrimaryInstance()) {
-    const status = await runSentinelCheck(forcePush, !forcePush, true);
+    const alreadyProbing = probingActive();
+    if (!alreadyProbing) {
+      // Dispara sem aguardar: runSentinelCheck marca isProbing de forma
+      // síncrona no início, então o status abaixo já reflete a bateria.
+      runSentinelCheck(forcePush, !forcePush, true).catch((err) =>
+        console.warn("[AdminSentinel] Falha na verificação manual:", err)
+      );
+    }
     return {
-      status,
+      status: getSentinelStatus(),
       checkNow: {
         accepted: true,
-        pending: false,
-        message: "Verificação manual executada na instância primária.",
+        pending: true,
+        message: alreadyProbing
+          ? "Já há uma verificação em andamento; o painel atualiza ao concluir."
+          : "Verificação manual iniciada; o painel atualiza ao concluir.",
         instance: sentinelInstanceId(),
         isPrimary: true,
       },
@@ -1688,30 +1748,14 @@ export async function requestSentinelCheck(forcePush = false): Promise<SentinelC
     requestedByInstance: sentinelInstanceId(),
   }));
 
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    const data = await readCycleDoc();
-    const fulfilledAt = data?.checkRequest?.fulfilledAt;
-    if (typeof fulfilledAt === "number" && fulfilledAt >= requestedAt) {
-      return {
-        status: await getSentinelStatusShared(),
-        checkNow: {
-          accepted: true,
-          pending: false,
-          message: "Verificação manual executada pela instância primária.",
-          instance: sentinelInstanceId(),
-          isPrimary: false,
-        },
-      };
-    }
-  }
+  // Sem espera bloqueante: a primária executa no poll de 15s e grava o
+  // snapshot ao fim da bateria; o painel acompanha pelo status.
   return {
     status: await getSentinelStatusShared(),
     checkNow: {
       accepted: true,
       pending: true,
-      message: "Verificação solicitada à instância primária e ainda pendente; o painel atualiza no próximo ciclo de leitura.",
+      message: "Verificação solicitada à instância primária; o painel atualiza ao concluir.",
       instance: sentinelInstanceId(),
       isPrimary: false,
     },

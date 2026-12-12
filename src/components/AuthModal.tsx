@@ -181,8 +181,8 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
 
           clearStoredReferralCode();
           // O canal de aquisição é mantido em storage por 30 dias para preservar
-          // a origem em cadastros futuros no mesmo aparelho. O admin pode
-          // reatribuir ou limpar via painel (Editar Cliente).
+          // a origem em cadastros futuros no mesmo aparelho. Não é exibido nem
+          // editável na UI admin; o dado gravado fica preservado no documento.
         }
       }
 

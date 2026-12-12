@@ -4,6 +4,8 @@ export function createStreamtapeRecovery(video: HTMLVideoElement, options: {
   context?: { id: number; season?: number; episode?: number; name?: string } | null;
   getTime: () => number;
   onFatal: (reason: string) => void;
+  /** MSE ativo falhou/travou: caller força o caminho nativo (uma vez). */
+  onMseFailure?: (reason: string) => void;
   timeoutMs?: number;
 }) {
   let fileId = options.fileId;
@@ -26,8 +28,20 @@ export function createStreamtapeRecovery(video: HTMLVideoElement, options: {
     clearTimeout(timer); clearTimeout(stallTimer); controller?.abort();
     options.onFatal('StreamTape: falha persistente no vídeo (código ' + (video.error?.code || 0) + ')');
   }
+  let mseFailureReported = false;
+  function reportMseFailure(reason: string) {
+    if (mseFailureReported) return;
+    mseFailureReported = true;
+    try { options.onMseFailure?.(reason); } catch (e) {}
+  }
   async function recover(alternate = false) {
-    if (isMseActive() || failed || resolving) return;
+    if (failed || resolving) return;
+    if (isMseActive()) {
+      // Não ficar cego sob MSE: força nativo (guardado, uma vez) e deixa o
+      // erro/stall do caminho nativo acionar renovação/troca de cópia aqui.
+      reportMseFailure(alternate ? 'mse_stall' : 'mse_error');
+      return;
+    }
     clearTimeout(stallTimer);
     if (!recovering) {
       target = options.getTime();
@@ -75,13 +89,14 @@ export function createStreamtapeRecovery(video: HTMLVideoElement, options: {
     } catch { if (current()) fatal(); }
   }
   video.addEventListener('error', () => {
+    if (isMseActive()) { reportMseFailure('mse_error'); return; }
     if (!options.context && (renewed.has(fileId) || video.error?.code === 3)) { fatal(); return; }
     void recover();
   });
   // Long buffer exhaustion can occur without a media error. Allow a short
   // network dip, then try another file, preserving position and pause intent.
   const stalled = () => {
-    if (isMseActive() || !options.context || failed || video.paused || recovering || stallTimer) return;
+    if (!options.context || failed || video.paused || recovering || stallTimer) return;
     const position = options.getTime();
     stallTimer = setTimeout(() => {
       stallTimer = undefined;

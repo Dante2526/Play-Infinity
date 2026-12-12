@@ -204,12 +204,28 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         }
       }
 
+      // Diagnóstico pro modal (só registro; nunca esconde o servidor):
+      // mse_timeout | mse_codec | mse_fatal | native_error.
+      var reportDiagnostic = function (reason) {
+        try { window.parent.postMessage({ type: "WATCHPLAY_DIAGNOSTIC", provider: "srv_streamtape", reason: reason }, "*"); } catch(e) {}
+      };
+      var diagnosticReason = function (reason) {
+        var r = String(reason || "");
+        if (r === "mse_timeout") return "mse_timeout";
+        if (r.indexOf("codec_unsupported") === 0) return "mse_codec";
+        return "mse_fatal";
+      };
+
       // Opção A: transmuxing MP4 → fMP4 via MSE (janelas de ~6s com fetch Range).
       // Fallback gracioso pro <video> nativo em qualquer falha do engine.
       var engineAttached = false;
+      var mseNativeFn = null;
+      var mseDeadlineTimer = null;
       if (window.PlayInfinityMp4Mse && window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function') {
         var mseNative = function (reason) {
           try { console.log('[st-mse] fallback nativo:', reason); } catch (e) {}
+          if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
+          if (!window.__piMseNative) reportDiagnostic(diagnosticReason(reason));
           if (window.__piMseEngine) {
             try { window.__piMseEngine.destroy(); } catch (e) {}
             window.__piMseEngine = null;
@@ -235,6 +251,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
             startPlayback();
           }
         };
+        mseNativeFn = mseNative;
         try {
           var engine = window.PlayInfinityMp4Mse.attach(v, streamUrl, {
             initialTime: initialSeek > 2 ? initialSeek : 0,
@@ -245,6 +262,18 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           engineAttached = !!engine;
         } catch (e) {
           engineAttached = false;
+        }
+        if (engineAttached && !window.__piMseNative) {
+          // Prazo do MSE: sem primeiro frame/playing em 8s (arquivo frio,
+          // moov grande, CDN lenta), força o nativo uma vez em vez de
+          // estourar o watchdog do modal sem nunca reportar erro.
+          mseDeadlineTimer = setTimeout(function () {
+            mseDeadlineTimer = null;
+            if (!hasEverPlayed && !window.__piMseNative) mseNative("mse_timeout");
+          }, 8000);
+          v.addEventListener("playing", function () {
+            if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
+          }, { once: true });
         }
       }
       if (!engineAttached) v.src = streamUrl;
@@ -310,11 +339,16 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
       });
 
+      v.addEventListener("error", function() {
+        if (!window.__piMseEngine || window.__piMseNative) reportDiagnostic("native_error");
+      });
+
       // Retry even when the first media request fails before any playback.
       var recovery = (${createStreamtapeRecovery.toString()})(v, {
         fileId: ${safeScriptJson(fileId)},
         context: ${safeScriptJson(identity)},
         getTime: function() { return v.currentTime || initialSeek || 0; },
+        onMseFailure: function(reason) { if (mseNativeFn) mseNativeFn(reason); },
         onFatal: function(reason) {
           try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, streamtapeExhausted: true, playerFrameUrl: window.location.href }, "*"); } catch(e) {}
         }

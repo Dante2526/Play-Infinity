@@ -415,26 +415,6 @@ export function AdminUsersList({
                               {isActive ? 'Ativo' : isExpiredClient ? 'Expirado' : 'Inativo'}
                             </span>
 
-                            {/* Badge Canal de Aquisição (Saimon / embedTV) */}
-                            {client.acquisitionSource === 'saimon' && (
-                              <span
-                                title="Seguidor trazido pelo streamer Saimon (?src=saimon)"
-                                className="px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-orange-500/20 text-orange-300 border border-orange-500/40 shrink-0 flex items-center gap-1 shadow-[0_0_10px_rgba(249,115,22,0.2)]"
-                              >
-                                <Users className="w-3 h-3 text-orange-400 shrink-0" />
-                                <span>Saimon</span>
-                              </span>
-                            )}
-                            {client.acquisitionSource === 'embedtv' && (
-                              <span
-                                title="Seguidor trazido pelo site embedtv.cc (?src=embedtv ou referrer embedtv.cc)"
-                                className="px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/40 shrink-0 flex items-center gap-1 shadow-[0_0_10px_rgba(59,130,246,0.2)]"
-                              >
-                                <Tv className="w-3 h-3 text-blue-400 shrink-0" />
-                                <span>embedTV</span>
-                              </span>
-                            )}
-
                             {/* Badge de Alerta: Vencendo em até 2 dias */}
                             {isExpiringSoonClient && (
                               <span 

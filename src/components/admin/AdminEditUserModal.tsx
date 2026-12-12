@@ -1,11 +1,10 @@
 import React, { useState } from "react";
-import { Check, DollarSign, Key, Loader2, Percent, Plus, Share2, Timer, Tv, Users, X } from "lucide-react";
+import { Check, DollarSign, Key, Loader2, Percent, Plus, Timer, X } from "lucide-react";
 import { doc, updateDoc } from "firebase/firestore";
 import { getAuth, signInWithEmailAndPassword, updateEmail, updatePassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
 import { getFriendlyErrorMessage } from "../../utils/errorTranslator";
-import type { AcquisitionSource } from "../../services/referralService";
 import {
   createSubscriptionHistoryEntry,
   formatDatePtBr,
@@ -59,8 +58,6 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
   const [editOneTimeDiscount, setEditOneTimeDiscount] = useState<number>(0);
   const [editFixedDiscountStr, setEditFixedDiscountStr] = useState<string>("0,00");
   const [editOneTimeDiscountStr, setEditOneTimeDiscountStr] = useState<string>("0,00");
-  // Canal de aquisição editável pelo admin: "none" = sem canal (limpar).
-  const [editAcquisitionSource, setEditAcquisitionSource] = useState<"none" | AcquisitionSource>("none");
 
   const handleOpenEdit = (user: ClientUser) => {
     setEditingUser(user);
@@ -78,7 +75,6 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
     const oneTime = user.oneTimeDiscount || 0;
     setEditOneTimeDiscount(oneTime);
     setEditOneTimeDiscountStr(oneTime > 0 ? formatCurrencyDisplay(oneTime) : "0,00");
-    setEditAcquisitionSource(user.acquisitionSource === "saimon" || user.acquisitionSource === "embedtv" ? user.acquisitionSource : "none");
     setEditError("");
     setEditSuccess("");
   };
@@ -252,8 +248,6 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         notes: editNotes,
         fixedDiscount: editFixedDiscount,
         oneTimeDiscount: editOneTimeDiscount,
-        // Canal de aquisição: "none" = limpar (null). Caso contrário, usa o selecionado.
-        acquisitionSource: editAcquisitionSource === "none" ? null : editAcquisitionSource,
       };
       if (trimmedName !== undefined) {
         updates.nome = trimmedName;
@@ -425,7 +419,6 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
     editOneTimeDiscount, setEditOneTimeDiscount,
     editFixedDiscountStr, setEditFixedDiscountStr,
     editOneTimeDiscountStr, setEditOneTimeDiscountStr,
-    editAcquisitionSource, setEditAcquisitionSource,
     handleOpenEdit,
     applyQuickEditDuration,
     applyFromNow,
@@ -454,7 +447,6 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
     editOneTimeDiscount, setEditOneTimeDiscount,
     editFixedDiscountStr, setEditFixedDiscountStr,
     editOneTimeDiscountStr, setEditOneTimeDiscountStr,
-    editAcquisitionSource, setEditAcquisitionSource,
     applyQuickEditDuration,
     applyFromNow,
     handleSaveEdit,
@@ -540,54 +532,6 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                   className="w-full bg-white/5 border border-white/10 py-1.5 px-2.5 text-white rounded-lg focus:outline-none focus:ring-1 focus:ring-orange-500 text-xs font-mono"
                   placeholder="Digite nova senha ou mantenha atual"
                 />
-              </div>
-
-              {/* Canal de Aquisição (Saimon / embedTV) */}
-              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10 space-y-2">
-                <label className="text-white/80 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <Share2 className="w-3.5 h-3.5 text-orange-400" />
-                  Canal de Aquisição
-                </label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setEditAcquisitionSource("none")}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-bold transition-all text-center truncate ${
-                      editAcquisitionSource === "none"
-                        ? "bg-white/20 text-white shadow-sm"
-                        : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
-                    }`}
-                    title="Limpar canal (cadastro direto)"
-                  >
-                    Outro / Direto
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditAcquisitionSource("saimon")}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-bold transition-all text-center truncate flex items-center justify-center gap-1 ${
-                      editAcquisitionSource === "saimon"
-                        ? "bg-orange-500 text-white shadow-sm"
-                        : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
-                    }`}
-                    title="Seguidor do streamer Saimon"
-                  >
-                    <Users className="w-3 h-3" />
-                    Saimon
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditAcquisitionSource("embedtv")}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-bold transition-all text-center truncate flex items-center justify-center gap-1 ${
-                      editAcquisitionSource === "embedtv"
-                        ? "bg-blue-500 text-white shadow-sm"
-                        : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
-                    }`}
-                    title="Seguidor do site embedtv.cc"
-                  >
-                    <Tv className="w-3 h-3" />
-                    embedTV
-                  </button>
-                </div>
               </div>
 
               {/* Programação de Tempo & Duração do Teste / Acesso */}

@@ -277,7 +277,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
   };
 
   // Busca status do sentinela
-  const fetchStatus = useCallback(async (showLoading = false) => {
+  const fetchStatus = useCallback(async (showLoading = false): Promise<SentinelStatusData | null> => {
     if (showLoading) setLoading(true);
     try {
       const res = await adminFetch("/api/admin/sentinel/status");
@@ -285,6 +285,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
         const data = await res.json();
         if (data.success && data.status) {
           setStatus(data.status);
+          return data.status as SentinelStatusData;
         }
       }
     } catch (err) {
@@ -292,28 +293,41 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
     } finally {
       if (showLoading) setLoading(false);
     }
+    return null;
   }, []);
 
-  // Força checagem imediata
+  // Força checagem imediata. A bateria é assíncrona no servidor (leva mais
+  // que os timeouts de socket/proxy): a resposta vem pending=true e aqui
+  // acompanhamos pelo status até lastCheckTime avançar — sem isso o painel
+  // ficava com horário/alertas velhos e parecia que nada tinha acontecido.
   const handleCheckNow = async () => {
     if (probingNow) return;
     setProbingNow(true);
+    const prevCheckTime = status?.lastCheckTime || 0;
     try {
       const res = await adminFetch("/api/admin/sentinel/check-now", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ forcePush: false })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.status) {
-          setStatus(data.status);
+      const data = res.ok ? await res.json().catch(() => null) : null;
+      if (data?.success && data.status) setStatus(data.status);
+      if (data?.checkNow?.message) setActionMsg(data.checkNow.message);
+      if (!data?.checkNow?.pending) return;
+      // Polling rápido (5s, até ~4 min: poll da primária + bateria) até a
+      // bateria nova concluir; o polling normal de 30s segue como rede.
+      for (let attempt = 0; attempt < 48; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        const fresh = await fetchStatus(false);
+        if (fresh && fresh.lastCheckTime > prevCheckTime && !fresh.isProbing) {
+          setActionMsg("Verificação concluída.");
+          return;
         }
-        // Resposta honesta da instância: pendente na primária etc.
-        if (data.checkNow?.message) setActionMsg(data.checkNow.message);
       }
+      setActionMsg("Verificação ainda em andamento; o painel atualiza no próximo ciclo de leitura.");
     } catch (err) {
       console.warn("[AdminMascotWidget] Erro ao forçar checagem:", err);
+      setActionMsg("Não foi possível iniciar a verificação. Tente de novo.");
     } finally {
       setProbingNow(false);
     }

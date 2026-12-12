@@ -65,9 +65,12 @@ test('status pausado ou sem mídia não conta como reprodução iniciada', () =>
 
 test('startupMediaLimit: contrato documentado sem spinner eterno com alternativa', () => {
   assert.equal(api.startupMediaLimit('srv_byse', false, false), 45000);
-  assert.equal(api.startupMediaLimit('srv_streamtape', false, false), 18000);
+  // StreamTape: 8s de prazo MSE + abertura nativa (20s solo, 14s com alternativa).
+  assert.equal(api.startupMediaLimit('srv_streamtape', false, false), 20000);
+  assert.equal(api.startupMediaLimit('srv_streamtape', true, false), 14000);
+  assert.equal(api.startupMediaLimit('srv_streamtape', false, true), 14000);
   assert.equal(api.startupMediaLimit('srv_mixdrop', false, false), 18000);
-  for (const key of ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vip']) {
+  for (const key of ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vip']) {
     assert.equal(api.startupMediaLimit(key, true, false), 12000, `${key} com alternativa`);
     assert.equal(api.startupMediaLimit(key, false, true), 12000, `${key} preparado`);
   }

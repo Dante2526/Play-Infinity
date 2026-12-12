@@ -87,7 +87,7 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
 
           if (result) {
             console.log(
-              `%c[MixDrop Rastreio] 🔎 Origem: ${srcLabel} | fileId: ${result} ${lookupMode === "tv" ? `(S${s}E${e})` : ""}`,
+              `%c[MixDrop Rastreio] 🔎 Origem: ${srcLabel} ${lookupMode === "tv" ? `(S${s}E${e})` : ""}`,
               "background:#0284c7;color:#fff;font-weight:bold;padding:3px 8px;border-radius:4px;"
             );
           }
@@ -129,7 +129,7 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
       if (cancelled) return;
       console.log(
         result
-          ? `[MixDrop] fileId HD: ${result} ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
+          ? `[MixDrop] fileId HD resolvido ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
           : `[MixDrop] Sem fileId ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
       );
     };

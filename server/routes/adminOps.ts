@@ -1327,6 +1327,13 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
 });
 
 
+// Status do Byte nunca pode vir de cache (navegador/WebView/proxy): sem
+// isto o painel podia exibir snapshot velho mesmo após bateria nova.
+adminOpsRouter.use("/sentinel", (_req: Request, res: Response, next: any) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  next();
+});
+
 /**
  * GET /api/admin/sentinel/status
  * Retorna o estado atual do Guardião (Byte), alertas ativos e contadores.
@@ -1344,11 +1351,13 @@ adminOpsRouter.get("/sentinel/status", async (_req: Request, res: Response) => {
 
 /**
  * POST /api/admin/sentinel/check-now
- * Força uma verificação imediata de todos os canais, bugs e serviços.
- * Checagem MANUAL ("Testar Agora" do painel): atualiza o painel na hora, mas
- * NÃO conta como rodada para o ciclo de 20 min (a dupla verificação só vale
- * entre baterias automáticas) e NÃO dispara push — abrir ou recarregar a
- * página do painel nunca gera verificação nenhuma, apenas leitura de status.
+ * Dispara uma verificação imediata de todos os canais, bugs e serviços.
+ * Checagem MANUAL ("Testar Agora" do painel): NÃO-BLOQUEANTE (a bateria
+ * leva mais que os timeouts de socket/proxy; responde pending=true e o
+ * painel acompanha pelo status até lastCheckTime avançar), NÃO conta como
+ * rodada para o ciclo de 20 min (a dupla verificação só vale entre
+ * baterias automáticas) e NÃO dispara push — abrir ou recarregar a página
+ * do painel nunca gera verificação nenhuma, apenas leitura de status.
  */
 adminOpsRouter.post("/sentinel/check-now", async (req: Request, res: Response) => {
   try {

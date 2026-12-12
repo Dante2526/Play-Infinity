@@ -337,18 +337,22 @@ export function createStartupMediaClock() {
  * iframe (ver VOD_ARCHITECTURE.md):
  * - BYSE frio, sem ticket preparado e sem alternativa restante: 45s, pois a
  *   seleção da rota (PoW + sondagem) pode legitimamente levar esse tempo.
- * - StreamTape/MixDrop sem alternativa: 18s, o prazo de seleção entre cópias
- *   dos catálogos.
- * - Com alternativa restante ou fonte já preparada (ticket/URL pronta), o
- *   teto volta a 12s: não faz sentido segurar o spinner pelo prazo cheio de
- *   seleção quando outro servidor pode abrir antes — o fallback rápido do
- *   modal (10,5s sem metadados) continua valendo nesses casos.
+ * - MixDrop sem alternativa: 18s, o prazo de seleção entre cópias.
+ * - StreamTape: o iframe dá 8s pro MSE entregar o primeiro frame e então
+ *   força o nativo; o orçamento precisa cobrir os dois caminhos. Sozinho:
+ *   20s (8s MSE + 12s nativo/recovery). Com alternativa ou preparado: 14s
+ *   (8s MSE + 6s nativo) — fallback continua rápido, sem matar o nativo
+ *   recém-acionado; o fallback rápido do modal (10,5s sem metadados)
+ *   continua valendo com alternativa.
+ * - Com alternativa restante ou fonte já preparada (ticket/URL pronta), os
+ *   demais voltam a 12s.
  * - Demais provedores: 12s.
  */
 export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean) {
+  if (key === 'srv_streamtape') return !hasAlternative && !prepared ? 20000 : 14000;
   if (!hasAlternative && !prepared) {
     if (key === 'srv_byse') return 45000;
-    if (key === 'srv_streamtape' || key === 'srv_mixdrop') return 18000;
+    if (key === 'srv_mixdrop') return 18000;
   }
   return 12000;
 }
