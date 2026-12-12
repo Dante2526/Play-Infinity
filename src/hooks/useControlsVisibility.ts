@@ -7,6 +7,9 @@ import type React from "react";
 // O estado controlsVisible continua na skin (handleLockScreen e o JSX usam);
 // este hook é dono apenas da lógica de atividade/timers.
 
+/** Inatividade tocando até esconder (padrão Netflix/YouTube: ~3,5–4s). */
+export const CONTROLS_AUTO_HIDE_MS = 4000;
+
 interface UseControlsVisibilityOptions {
   isLocked: boolean;
   setShowUnlockPrompt: Dispatch<SetStateAction<boolean>>;
@@ -21,6 +24,8 @@ interface UseControlsVisibilityOptions {
   showSpeedMenu: boolean;
   showEpisodeDrawer: boolean;
   showAudioSubtitleModal: boolean;
+  /** Buffering/cobertura/ajuda abertos: controles não somem. */
+  keepControlsVisible?: boolean;
   suppressControlsUntilRef: MutableRefObject<number>;
   playLockUntilRef: MutableRefObject<number>;
   pausedByWakeRef: MutableRefObject<boolean>;
@@ -41,11 +46,20 @@ export function useControlsVisibility({
   showSpeedMenu,
   showEpisodeDrawer,
   showAudioSubtitleModal,
+  keepControlsVisible = false,
   suppressControlsUntilRef,
   playLockUntilRef,
   pausedByWakeRef,
   isTouchDevice,
 }: UseControlsVisibilityOptions) {
+  const autoHideBlocked =
+    isScrubbing ||
+    isDraggingBrightness ||
+    isDraggingVolume ||
+    showSpeedMenu ||
+    showEpisodeDrawer ||
+    showAudioSubtitleModal ||
+    keepControlsVisible;
   // Reseta o timer de auto-hide ao mover o mouse ou tocar
   const handleUserActivity = useCallback(() => {
     if (isLocked) {
@@ -63,30 +77,12 @@ export function useControlsVisibility({
       clearTimeout(hideTimerRef.current);
     }
 
-    if (
-      (!paused || isEffectiveExternal) &&
-      !isScrubbing &&
-      !isDraggingBrightness &&
-      !isDraggingVolume &&
-      !showSpeedMenu &&
-      !showEpisodeDrawer &&
-      !showAudioSubtitleModal
-    ) {
+    if ((!paused || isEffectiveExternal) && !autoHideBlocked) {
       hideTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
-      }, isEffectiveExternal ? 3500 : 2800);
+      }, CONTROLS_AUTO_HIDE_MS);
     }
-  }, [
-    isLocked,
-    paused,
-    isEffectiveExternal,
-    isScrubbing,
-    isDraggingBrightness,
-    isDraggingVolume,
-    showSpeedMenu,
-    showEpisodeDrawer,
-    showAudioSubtitleModal,
-  ]);
+  }, [isLocked, paused, isEffectiveExternal, autoHideBlocked]);
 
   useEffect(() => {
     if (isEffectiveExternal) {
@@ -104,33 +100,20 @@ export function useControlsVisibility({
         setControlsVisible(true);
         if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
       }
+    } else if (autoHideBlocked) {
+      // Menu/modal/slider/scrubbing/buffering: visível e sem timer.
+      // Ao fechar, este efeito roda de novo e agenda os 4s completos.
+      if (!isVoiceSilentCycle) setControlsVisible(true);
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     } else {
       // Quando o vídeo está em reprodução, agenda apenas o auto-hide dos controles
       // sem forçar setControlsVisible(true) ao recuperar AudioFocus do microfone no celular.
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      if (
-        !isScrubbing &&
-        !isDraggingBrightness &&
-        !isDraggingVolume &&
-        !showSpeedMenu &&
-        !showEpisodeDrawer &&
-        !showAudioSubtitleModal
-      ) {
-        hideTimerRef.current = setTimeout(() => {
-          setControlsVisible(false);
-        }, 2800);
-      }
+      hideTimerRef.current = setTimeout(() => {
+        setControlsVisible(false);
+      }, CONTROLS_AUTO_HIDE_MS);
     }
-  }, [
-    paused,
-    isEffectiveExternal,
-    isScrubbing,
-    isDraggingBrightness,
-    isDraggingVolume,
-    showSpeedMenu,
-    showEpisodeDrawer,
-    showAudioSubtitleModal,
-  ]);
+  }, [paused, isEffectiveExternal, autoHideBlocked]);
 
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const handleMouseMoveActivity = useCallback((e: MouseEvent | React.MouseEvent) => {
@@ -150,13 +133,15 @@ export function useControlsVisibility({
 
   useEffect(() => {
     const handleWindowTouch = (e: TouchEvent) => {
-      const touch = e.touches[0];
-      if (touch) {
-        const h = window.innerHeight || 500;
-        // Se tocar perto do topo (header) ou da base, acorda os controles do skin
-        if (touch.clientY < h * 0.25 || touch.clientY > h * 0.75) {
-          handleUserActivity();
-        }
+      // Toque na superfície é do gesto (toque simples alterna mostrar/
+      // esconder a partir do estado no pointerdown). Acordar aqui também
+      // fazia o mesmo toque mostrar no touchstart/click e o toque simples
+      // confirmado ~300ms depois esconder de novo: controles piscavam
+      // por ~1s e não dava tempo de pausar. Aqui só interação com um
+      // controle de verdade reinicia o timer.
+      const target = e.target as Element | null;
+      if (target?.closest?.('button, a, input, select, textarea, [role="button"], [role="slider"]')) {
+        handleUserActivity();
       }
     };
     if (!isTouchDevice) {

@@ -378,11 +378,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     };
   }, [resumeStartedAt]);
 
-  // Visibilidade dos controles (auto-hide após 2.8s)
+  // Visibilidade dos controles (auto-hide após 4s de inatividade)
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const controlsVisibleRef = useRef<boolean>(true);
   controlsVisibleRef.current = controlsVisible;
   const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
+  // Estado dos controles no pointerdown da superfície: o toque simples só
+  // confirma ~300ms depois (janela do duplo toque) e até lá o click do
+  // mesmo toque já pode ter mostrado os controles. Decidir pelo estado
+  // atual fazia mostrar-e-esconder no mesmo toque (~1s de controles).
+  const controlsVisibleAtSurfaceTapRef = useRef<boolean | null>(null);
+  // Foco de teclado/controle (TV) dentro dos controles: não esconder
+  // embaixo do foco. Clique de mouse/toque não conta (focus-visible).
+  const [controlsKeyboardFocused, setControlsKeyboardFocused] = useState<boolean>(false);
 
   // Autoplay mudo pelo navegador (política de autoplay) — sugere um clique para ativar o som
   const [autoplayMutedBanner, setAutoplayMutedBanner] = useState<boolean>(false);
@@ -791,8 +799,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       },
       onSeekRelative: (seconds) => handleSeekRelative(seconds),
       onSingleTap: () => {
-        if (controlsVisibleRef.current) setControlsVisible(false);
-        else handleUserActivity();
+        const wasVisible = controlsVisibleAtSurfaceTapRef.current ?? controlsVisibleRef.current;
+        controlsVisibleAtSurfaceTapRef.current = null;
+        if (wasVisible) {
+          if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+          setControlsVisible(false);
+        } else {
+          handleUserActivity();
+        }
       },
     });
 
@@ -1699,6 +1713,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     showSpeedMenu,
     showEpisodeDrawer,
     showAudioSubtitleModal,
+    keepControlsVisible:
+      controlsKeyboardFocused || showShortcutsHelp || !!resumeCover || !!seekCover || (!!playerStatus.buffering && hasEverSynced),
     suppressControlsUntilRef,
     playLockUntilRef,
     pausedByWakeRef,
@@ -2132,7 +2148,30 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       ref={skinRootRef}
       data-player-open="true"
       onMouseMove={handleMouseMoveActivity}
-      onClick={handleUserActivity}
+      onFocusCapture={(e) => {
+        try {
+          if ((e.target as Element).matches?.(":focus-visible")) setControlsKeyboardFocused(true);
+        } catch {}
+        handleUserActivity();
+      }}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setControlsKeyboardFocused(false);
+        }
+      }}
+      onClick={(e) => {
+        // Clique num controle reinicia o timer; clique na superfície só
+        // acorda se estava escondido (quem alterna é o toque simples do
+        // gesto, pelo snapshot do pointerdown — senão o mesmo toque
+        // mostrava aqui e escondia 300ms depois).
+        const target = e.target as Element | null;
+        if (
+          target?.closest?.('button, a, input, select, textarea, [role="button"], [role="slider"]') ||
+          !controlsVisibleRef.current
+        ) {
+          handleUserActivity();
+        }
+      }}
       className={`absolute inset-0 z-30 select-none overflow-hidden transition-all duration-300 pointer-events-none ${
         controlsVisible && !isLocked ? "cursor-default" : "cursor-none"
       }`}
@@ -2181,6 +2220,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       {/* Clique simples no fundo para Play/Pause e Gestos Touch Mobile */}
       <div
         {...(isEffectiveExternal ? {} : gestureHandlers)}
+        onPointerDown={(e) => {
+          controlsVisibleAtSurfaceTapRef.current = controlsVisibleRef.current;
+          if (!isEffectiveExternal) gestureHandlers.onPointerDown(e);
+        }}
         className={`absolute inset-0 z-0 touch-none ${
           isEffectiveExternal ? "pointer-events-none" : "cursor-default pointer-events-auto"
         }`}
@@ -2367,7 +2410,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             paddingLeft: "max(0.75rem, env(safe-area-inset-left, 0px))",
             paddingRight: "max(0.75rem, env(safe-area-inset-right, 0px))"
           }}
-          onClick={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleUserActivity();
+          }}
         >
         {/* LINHA DA TIMELINE (SCRUBBER) - apenas para players integrados */}
         {!isEffectiveExternal && (
