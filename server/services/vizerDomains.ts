@@ -1,5 +1,7 @@
 // One domain list for catalogue resolution and the admin health monitor.
-export const VIZER_DOMAINS = ['https://www.vizer.center', 'https://vizer.center'];
+// vizer.center passou a redirecionar (301) pra vizer.dog em dez/2026;
+// domínio novo primeiro, antigos como fallback.
+export const VIZER_DOMAINS = ['https://www.vizer.dog', 'https://vizer.dog', 'https://www.vizer.center', 'https://vizer.center'];
 let workingDomain: string | null = null;
 export const getVizerWorkingDomain = () => workingDomain;
 export const getVizerDomainOrder = () => workingDomain ? [workingDomain, ...VIZER_DOMAINS.filter(base => base !== workingDomain)] : [...VIZER_DOMAINS];

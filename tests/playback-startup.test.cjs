@@ -6,21 +6,21 @@ const hint=(listed,warm=true)=>({listed,warm});
 function fixture(hints,responses){const calls=[];return {calls,fetch:async(raw,{signal})=>{const url=new URL(raw,'https://test');calls.push(url);if(url.pathname.endsWith('candidates'))return Response.json({identity,servers:hints});const key=url.searchParams.get('servers');const item=responses[key];if(item?.wait)await new Promise((r,j)=>{const t=setTimeout(r,item.wait);signal.addEventListener('abort',()=>{clearTimeout(t);j(Error('aborted'))},{once:true})});return Response.json({identity,servers:{[key]:{state:item?.state||'available',checkedAt:Date.now(),reason:'fixture'}}})}}}
 
 test('content exists on 3 and 4: skip 1 and 2, probe only listed and open fastest',async()=>{
- const f=fixture({srv_byse:hint(false,false),srv_streamtape:hint(false),srv_mixdrop:hint(true),srv_watchplay:hint(true)},{srv_mixdrop:{wait:30},srv_watchplay:{wait:1}});const results=[];
+ const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:false,warm:true,audioPriority:2},srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_watchplay:{listed:true,warm:true,audioPriority:0}},{srv_mixdrop:{wait:30},srv_watchplay:{wait:1}});const results=[];
  const plan=await api.preparePlaybackStartup(input,new AbortController().signal,h=>results.push(h),f.fetch);
  assert.equal(plan.selected,'srv_watchplay');assert.deepEqual(new Set(plan.candidates),new Set(['srv_mixdrop','srv_watchplay']));assert.equal(f.calls.length,3);assert.ok(f.calls.slice(1).every(x=>['srv_mixdrop','srv_watchplay'].includes(x.searchParams.get('servers'))));
  await new Promise(r=>setTimeout(r,40));assert.equal(results.at(-1).srv_mixdrop,undefined,'probe tardio é abortado após a seleção e não publica saúde depois');
 });
 test('cold BYSE never blocks startup: other dubbed hosts first, BYSE kept as fallback; warm BYSE stays #1',async()=>{
  const cold=fixture({srv_byse:hint(true,false),srv_streamtape:hint(true),srv_mixdrop:hint(true)},{});
- const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},cold.fetch);assert.notEqual(p.selected,'srv_byse');assert.notEqual(p.candidates[0],'srv_byse');assert.equal(p.candidates.at(-1),'srv_byse');assert.ok(!cold.calls.slice(1).some(x=>x.searchParams.get('servers')==='srv_byse'));
+ const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},cold.fetch);assert.notEqual(p.selected,'srv_byse');assert.notEqual(p.candidates[0],'srv_byse');assert.equal(p.candidates.at(-1),'srv_byse');assert.ok(p.candidates.includes('srv_watchplay'),'reserva não-listada entra nos candidatos');assert.ok(!cold.calls.slice(1).some(x=>x.searchParams.get('servers')==='srv_byse'));assert.ok(cold.calls.slice(1).some(x=>x.searchParams.get('servers')==='srv_watchplay'),'reserva é sondada já na abertura');
  const warm=fixture({srv_byse:hint(true,true),srv_streamtape:hint(true)},{});assert.equal((await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},warm.fetch)).selected,'srv_byse');
 });
 test('empty stale catalogue remains eligible, failures are not proof of missing content',async()=>{
  const f=fixture({}, {srv_streamtape:{state:'unknown'},srv_mixdrop:{state:'unknown'}});const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},f.fetch);assert.ok(p.candidates.length);assert.ok(f.calls.length<=3);
 });
 test('cancelled old episode never publishes health or selects an old source',async()=>{
- const c=new AbortController(),f=fixture({srv_mixdrop:hint(true)}, {srv_mixdrop:{wait:30}});let published=0;const pending=api.preparePlaybackStartup(input,c.signal,()=>published++,f.fetch);setTimeout(()=>c.abort(),3);await assert.rejects(pending,{name:'AbortError'});assert.equal(published,0);
+ const c=new AbortController(),f=fixture({srv_mixdrop:hint(true)}, {srv_mixdrop:{wait:30},srv_byse:{wait:30},srv_streamtape:{wait:30},srv_watchplay:{wait:30}});let published=0;const pending=api.preparePlaybackStartup(input,c.signal,()=>published++,f.fetch);setTimeout(()=>c.abort(),3);await assert.rejects(pending,{name:'AbortError'});assert.equal(published,0);
 });
 test('wrong episode identity cannot confirm media for this episode',async()=>{
  const f=fixture({srv_mixdrop:hint(true)},{});const fetcher=async(...args)=>{const r=await f.fetch(...args),d=await r.json();d.identity='tv:84958:1:3';return Response.json(d)};let valid=false;await api.preparePlaybackStartup(input,new AbortController().signal,()=>valid=true,fetcher);assert.equal(valid,false);
@@ -36,7 +36,7 @@ test('a ready subtitled copy does not outrank an available dubbed provider',()=>
 });
 
 test('definitive probe failures never open an already unavailable provider',async()=>{
- const f=fixture({srv_streamtape:hint(true),srv_mixdrop:hint(true)},{srv_streamtape:{state:'unavailable'},srv_mixdrop:{state:'unavailable'}});
+ const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:true,warm:true,audioPriority:0},srv_mixdrop:{listed:true,warm:true,audioPriority:0}},{srv_streamtape:{state:'unavailable'},srv_mixdrop:{state:'unavailable'},srv_watchplay:{state:'unavailable'}});
  const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},f.fetch);assert.equal(p.selected,undefined);
 });
 
@@ -112,7 +112,7 @@ test('cold BYSE (warm=false) skips 10.5s wait when fast dubbed hosts exist, even
   resumeInput,
   new AbortController().signal,
   ()=>{},
-  fixture({srv_byse:hint(true,false),srv_saimo_hls:hint(false),srv_saimo_mp4:hint(false),srv_mixdrop:hint(false)},{}).fetch
+  fixture({srv_byse:{listed:true,warm:false,audioPriority:0},srv_saimo_hls:hint(false),srv_saimo_mp4:hint(false),srv_mixdrop:hint(false)},{srv_saimo_hls:{state:'unavailable'},srv_saimo_mp4:{state:'unavailable'}}).fetch
  );
  assert.equal(coldSolo.selected,'srv_byse','Cold BYSE must still be selected when it is the only listed dubbed host');
 
@@ -126,4 +126,82 @@ test('cold BYSE (warm=false) skips 10.5s wait when fast dubbed hosts exist, even
   ),
   ['srv_saimo_hls']
  );
+});
+
+// --- Live-check dos recentes: reserva sondada já na abertura ---------------
+
+test('reserva: startupOrder mantém listados primeiro e reservas na ordem original de keys',()=>{
+ // streamtape não-listado com audioPriority 2 sai quando há dublado listado;
+ // vidara/vidmoly (sem hint) entram depois do primário, na ordem de keys.
+ assert.deepEqual(
+  api.startupOrder(
+   ['srv_vidara','srv_mixdrop','srv_vidmoly','srv_streamtape'],
+   {srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_streamtape:{listed:false,warm:true,audioPriority:2}}
+  ),
+  ['srv_mixdrop','srv_vidara','srv_vidmoly']
+ );
+});
+
+test('reserva sondada em paralelo: listado dublado unavailable + reserva available seleciona a reserva na abertura',async()=>{
+ const reserveInput={...input,keys:['srv_mixdrop','srv_streamtape','srv_vidmoly','srv_vidara','srv_lulu']};
+ const f=fixture(
+  {srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_streamtape:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{state:'unavailable'},srv_streamtape:{state:'unavailable'},srv_vidmoly:{state:'available'},srv_vidara:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(reserveInput,new AbortController().signal,()=>{},f.fetch);
+ const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
+ assert.deepEqual(probed,['srv_mixdrop','srv_streamtape','srv_vidmoly','srv_vidara'],'2 primários + 2 reservas em paralelo; a 3ª reserva não é sondada');
+ assert.equal(p.selected,'srv_vidmoly','reserva available assume sem esperar watchdog');
+ assert.ok(p.candidates.includes('srv_lulu'),'candidates incluem a reserva não sondada pro fallback');
+});
+
+test('listado dublado unknown vence reserva available (PT-BR primeiro)',async()=>{
+ const reserveInput={...input,keys:['srv_mixdrop','srv_vidmoly']};
+ const f=fixture(
+  {srv_mixdrop:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{wait:30,state:'available'},srv_vidmoly:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(reserveInput,new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_mixdrop','dublado ainda não confirmado não perde pra reserva available');
+ assert.deepEqual(p.candidates,['srv_mixdrop','srv_vidmoly']);
+});
+
+test('sem reserva: probe continua sendo só os 2 primeiros primários',async()=>{
+ const allListed={...input,keys:['srv_mixdrop','srv_streamtape','srv_watchplay']};
+ const f=fixture(
+  {srv_mixdrop:hint(true),srv_streamtape:hint(true),srv_watchplay:hint(true)},
+  {srv_mixdrop:{state:'available'},srv_streamtape:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(allListed,new AbortController().signal,()=>{},f.fetch);
+ assert.equal(f.calls.length,3,'1 candidates + 2 probes, como antes');
+ assert.deepEqual(f.calls.slice(1).map(x=>x.searchParams.get('servers')),['srv_mixdrop','srv_streamtape']);
+ assert.equal(p.selected,'srv_mixdrop');
+});
+
+test('userPreferred continua primário e selecionado mesmo sem hint de catálogo',async()=>{
+ const userInput={...input,keys:['srv_mixdrop','srv_vidmoly'],preferred:'srv_vidmoly',userPreferred:true};
+ assert.deepEqual(
+  api.startupOrder(userInput.keys,{srv_mixdrop:{listed:true,warm:true,audioPriority:0}},'srv_vidmoly',true),
+  ['srv_vidmoly','srv_mixdrop']
+ );
+ const f=fixture(
+  {srv_mixdrop:{listed:true,warm:true,audioPriority:1}},
+  {srv_mixdrop:{state:'available'},srv_vidmoly:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(userInput,new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_vidmoly');
+ assert.equal(f.calls[0].searchParams.get('preferred'),'srv_vidmoly');
+});
+
+test('BYSE frio continua fora do probe mesmo com reserva sondável',async()=>{
+ const coldInput={...input,keys:['srv_byse','srv_mixdrop','srv_vidmoly']};
+ const f=fixture(
+  {srv_byse:{listed:true,warm:false,audioPriority:0},srv_mixdrop:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{state:'available'},srv_vidmoly:{state:'available'}}
+ );
+ const p=await api.preparePlaybackStartup(coldInput,new AbortController().signal,()=>{},f.fetch);
+ const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
+ assert.deepEqual(probed,['srv_mixdrop','srv_vidmoly'],'BYSE frio não entra no probe; reserva entra');
+ assert.equal(p.selected,'srv_mixdrop');
+ assert.ok(p.candidates.includes('srv_byse'),'BYSE frio segue no fallback');
 });

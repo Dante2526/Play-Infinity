@@ -419,8 +419,9 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // Usam TMDB ID numérico + nome real para evitar 400/403.
   const baseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
   const playbackTargets: Array<{ name: string; url: string; category: "playback"; serverKey: string }> = [
-    // Saimo: usa /api/saimo-lookup com tmdb_id numérico (The Shawshank Redemption = 278)
-    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&tmdb_id=278`, category: "playback", serverKey: "srv_saimo_hls" },
+    // Saimo: usa /api/saimo-lookup com id numérico (The Shawshank Redemption = 278);
+    // o endpoint lê req.query.id — tmdb_id retornava 400 e marcava OFFLINE à toa.
+    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&id=278`, category: "playback", serverKey: "srv_saimo_hls" },
     // AnimesDigital: usa /api/anidigital-lookup com tmdb_id (Attack on Titan = 1399)
     { name: "AnimesDigital (lookup)", url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=1399&s=1&e=1`, category: "playback", serverKey: "srv_anidigital" },
     // VidMoly: precisa do parâmetro 'name' obrigatório

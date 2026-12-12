@@ -27,21 +27,21 @@ test('health and resolver share the current configured domain order', async () =
   const calls = [];
   global.fetch = async raw => { calls.push(raw); return new Response(listing); };
   const result = await api.checkVizerHealth();
-  assert.equal(calls[0], 'https://www.vizer.center/series/online/');
+  assert.equal(calls[0], 'https://www.vizer.dog/series/online/');
   assert.equal(result.url, api.VIZER_DOMAINS[0]); assert.equal(result.status, 'ONLINE');
   assert.equal(api.getVizerWorkingDomain(), result.url);
 });
 test('a failed primary falls back and the working domain becomes preferred by later resolver calls', async () => {
-  global.fetch = async raw => raw.includes('www.vizer.center') ? new Response('', { status: 503 }) : new Response(listing);
+  global.fetch = async raw => raw.includes('www.vizer.dog') ? new Response('', { status: 503 }) : new Response(listing);
   const result = await api.checkVizerHealth();
-  assert.equal(result.status, 'ONLINE'); assert.equal(result.url, 'https://vizer.center');
+  assert.equal(result.status, 'ONLINE'); assert.equal(result.url, 'https://vizer.dog');
   assert.equal(api.getVizerDomainOrder()[0], result.url);
 });
 test('migration redirects report the actual validated domain rather than the old configured URL', async () => {
-  api.rememberVizerDomain('https://vizer.center');
-  global.fetch = async raw => raw.startsWith('https://vizer.center/') ? new Response(null, { status: 302, headers: { location: 'https://www.vizer.center/series/online/' } }) : new Response(listing);
+  api.rememberVizerDomain('https://www.vizer.center');
+  global.fetch = async raw => raw.startsWith('https://www.vizer.center/') ? new Response(null, { status: 301, headers: { location: 'https://www.vizer.dog/series/online/' } }) : new Response(listing);
   const result = await api.checkVizerHealth();
-  assert.equal(result.url, 'https://www.vizer.center'); assert.equal(result.redirectedFrom, 'https://vizer.center');
+  assert.equal(result.url, 'https://www.vizer.dog'); assert.equal(result.redirectedFrom, 'https://www.vizer.center');
 });
 test('HTTP 200 login, challenge or parked pages do not count as an available catalogue', async () => {
   for (const html of ['<title>Log In</title>' + listing, '<title>Just a moment...</title>' + listing, '<title>Domain for sale</title>']) {

@@ -16,7 +16,7 @@ export type StartupInput = {
 
 export type CatalogueHint = { listed: boolean; warm: boolean; audioPriority?: number };
 
-export function startupOrder(
+function computeStartupOrder(
   keys: string[],
   hints: Record<string, CatalogueHint>,
   preferred?: string,
@@ -30,17 +30,29 @@ export function startupOrder(
   }
   const isUserTarget = (k: string) => Boolean(userPreferred && preferred && k === preferred);
   const listed = keys.filter(k => hints[k]?.listed || isUserTarget(k));
-  const eligible = listed.length ? listed : keys;
+  // Sem nenhum listado, todos são candidatos primários (comportamento
+  // histórico, sem reserva). Com listado, os não-listados presentes em
+  // keys entram depois como reserva, na ordem original de keys: são os
+  // servidores sem hint de catálogo (VidMoly/Vidara/Lulu/AnimesDigital/
+  // WatchPlay/VIP/Nixplay), que passam a ser sondados já na abertura em
+  // vez de só aparecerem após o ciclo de falha/watchdog. Reserva nunca
+  // passa na frente de listado na ordem inicial.
+  const primary = listed.length ? listed : keys;
+  const reserve = listed.length ? keys.filter(k => !listed.includes(k)) : [];
   const effectiveAudioPriority = (k: string) =>
     isUserTarget(k) && !hints[k]?.listed ? 0 : (hints[k]?.audioPriority ?? 1);
-  const usable = eligible.some(k => effectiveAudioPriority(k) === 0)
-    ? eligible.filter(k => effectiveAudioPriority(k) !== 2)
-    : eligible;
+  const hasDubbed = [...primary, ...reserve].some(k => effectiveAudioPriority(k) === 0);
+  const usablePrimary = hasDubbed
+    ? primary.filter(k => effectiveAudioPriority(k) !== 2)
+    : primary;
+  const usableReserve = hasDubbed
+    ? reserve.filter(k => effectiveAudioPriority(k) !== 2)
+    : reserve;
   const byseWarm = !!hints.srv_byse?.warm;
-  const hasFastDubbedAlternative = usable.some(
+  const hasFastDubbedAlternative = usablePrimary.some(
     other => other !== 'srv_byse' && hints[other]?.listed && effectiveAudioPriority(other) === 0
   );
-  return [...usable].sort((a, b) => {
+  const orderedPrimary = [...usablePrimary].sort((a, b) => {
     // BYSE frio (warm=false) nunca deve travar a abertura por 10.5s quando já existe
     // outro servidor dublado listado e rápido (Saimo / MixDrop / StreamTape) — mesmo
     // quando srv_byse veio salvo como preferência. BYSE continua no fallback e é
@@ -57,6 +69,20 @@ export function startupOrder(
     const score = (k: string) => effectiveAudioPriority(k) * 100 + providerWeight(k);
     return score(a) - score(b);
   });
+  return {
+    primary: orderedPrimary,
+    reserve: usableReserve,
+    ordered: [...orderedPrimary, ...usableReserve],
+  };
+}
+
+export function startupOrder(
+  keys: string[],
+  hints: Record<string, CatalogueHint>,
+  preferred?: string,
+  userPreferred = false
+) {
+  return computeStartupOrder(keys, hints, preferred, userPreferred).ordered;
 }
 
 /**
@@ -123,7 +149,8 @@ export async function preparePlaybackStartup(
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-  const candidates = startupOrder(input.keys, hints, input.preferred, !!input.userPreferred);
+  const { primary, reserve, ordered: candidates } =
+    computeStartupOrder(input.keys, hints, input.preferred, !!input.userPreferred);
 
   // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros
   if (
@@ -134,9 +161,20 @@ export async function preparePlaybackStartup(
   }
 
   // Cold BYSE resolves directly inside its iframe (12s budget) without spawning a duplicate PoW in health probe.
-  const probeKeys = candidates
-    .filter(k => ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'].includes(k) && (k !== 'srv_byse' || hints[k]?.warm))
-    .slice(0, 2);
+  // Sonda até 4 chaves em paralelo no mesmo deadline: os 2 primeiros
+  // primários sondáveis (como antes) + até 2 reservas sondáveis. Sem
+  // reserva, o conjunto sondado é idêntico ao comportamento anterior.
+  // A seleção continua sendo orderStartupCandidates sobre todos os
+  // candidatos: listado dublado "unknown" vence reserva "available"
+  // (PT-BR primeiro); listado "unavailable" confirmado perde pra reserva
+  // "available", que é selecionada já na abertura.
+  const isProbeable = (k: string) =>
+    ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_nixplay', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'].includes(k) &&
+    (k !== 'srv_byse' || hints[k]?.warm);
+  const probeKeys = [
+    ...primary.filter(isProbeable).slice(0, 2),
+    ...reserve.filter(isProbeable).slice(0, 2),
+  ].slice(0, 4);
 
   const health: ServerHealthMap = {};
   const urls: Record<string, string> = {};

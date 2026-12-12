@@ -121,6 +121,7 @@ export const ALLOWED_LIVE_STREAMING_DOMAINS: string[] = [
   "venom.00000410.xyz",
   "fshd.link",
   "vizer.center",
+  "vizer.dog",
   "cdn8embed.xyz",
   "playerembedcanais.site",
   "cdn10embed.xyz",
