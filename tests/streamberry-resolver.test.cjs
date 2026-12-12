@@ -87,9 +87,10 @@ test('resolveStreamberryProviderStream resolve Vidara via POST /api/stream prior
     if (u === 'https://czzbgnw.com/api/stream' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body || '{}'));
       assert.equal(body.filecode, 'WNSL2q0fvzJf');
-      // Payload igual ao embed atual: sem device/codecs a API responde 429.
+      // Payload igual ao embed no navegador: detectCodecs() só devolve
+      // subconjunto de ['av1','h265'] — geralmente [].
       assert.equal(body.device, 'web');
-      assert.deepEqual(body.codecs, ['avc1', 'mp4a']);
+      assert.deepEqual(body.codecs, []);
       return new Response(JSON.stringify({
         streaming_url: 'https://s10-s251300.s1q2105.com/hls/abc/master.m3u8?token=xyz',
       }), { status: 200 });
@@ -183,4 +184,59 @@ test('Vidara extrai candidatos em série e para no 429 (rate-limit por IP)', () 
   assert.match(src, /rateLimited: true/);
   const vidaraBranch = src.slice(src.indexOf('if (opts.provider === "vidara")'), src.indexOf('} else {', src.indexOf('if (opts.provider === "vidara")')));
   assert.ok(!vidaraBranch.includes('Promise.any'), 'Vidara não pode extrair em paralelo (429 em todos)');
+});
+
+test('Vidara segue o host espelho anunciado no embed (host antigo = 429 sempre)', async () => {
+  const calls = [];
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('/api/v1/series/rauls-336108')) {
+      return new Response(JSON.stringify({
+        title: 'Rauls', tmdbId: 336108,
+        seasons: [{ seasonNumber: 1, episodes: [{ episodeNumber: 1, players: [
+          { serverName: 'VIDARA DUB', embedUrl: 'https://czzbgnw.com/e/ABC123xyz', audioType: 'DUBLADO', isActive: true },
+        ] }] }],
+      }), { status: 200 });
+    }
+    if (u === 'https://czzbgnw.com/e/ABC123xyz') {
+      return new Response(
+        "<script>var MIRROR = 'https://espelho-exemplo.com/e/ABC123xyz';</script>",
+        { status: 200, headers: { 'set-cookie': 'sess=1; Path=/' } }
+      );
+    }
+    if (u === 'https://espelho-exemplo.com/e/ABC123xyz') {
+      return new Response('<html>player</html>', { status: 200, headers: { 'set-cookie': 'sess=2; Path=/' } });
+    }
+    if (u === 'https://espelho-exemplo.com/api/stream' && init?.method === 'POST') {
+      assert.match(String(init.headers.Cookie || ''), /sess=2/);
+      return new Response(JSON.stringify({
+        streaming_url: 'https://cdn1.s1q2105.com/hls/abc/master.m3u8',
+      }), { status: 200 });
+    }
+    if (u === 'https://czzbgnw.com/api/stream') {
+      return new Response('Too many requests', { status: 429 });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  const res = await api.resolveStreamberryProviderStream({ id: 336108, type: 'tv', season: 1, episode: 1, name: 'Rauls', provider: 'vidara' });
+  assert.equal(res.available, true);
+  assert.equal(res.audio, 'dub');
+  assert.equal(res.referer, 'https://espelho-exemplo.com/');
+  assert.ok(!calls.includes('https://czzbgnw.com/api/stream'), 'não POSTa no host antigo');
+  // Espelho de outro filecode é descartado.
+  assert.equal(api.parseVidaraMirrorUrl("var MIRROR = 'https://x.com/e/OUTRO';", 'ABC123xyz'), null);
+  assert.equal(api.parseVidaraMirrorUrl("var MIRROR = 'https://x.com/e/ABC123xyz';", 'ABC123xyz'), 'https://x.com/e/ABC123xyz');
+  // Referer do espelho rotativo é aceito no proxy assinado.
+  assert.equal(api.isStreamberryRefererUrl('https://espelho-exemplo.com/'), true);
+});
+
+test('Vidara: fila serial global + backoff de 429 compartilhado entre workers', () => {
+  const src = require('node:fs').readFileSync(path.join(__dirname, '..', 'server/services/streamberryResolver.ts'), 'utf8');
+  assert.match(src, /enqueueVidaraExtraction/);
+  assert.match(src, /VIDARA_RATE_LIMIT_KEY/);
+  assert.match(src, /recordVidaraRateLimited\(\)/);
+  assert.match(src, /vidaraRateLimitedUntil\(\) > Date\.now\(\)/);
+  assert.match(src, /vidaraSessions/);
 });

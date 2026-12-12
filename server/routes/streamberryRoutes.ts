@@ -18,7 +18,7 @@ import {
   buildStreamberryWrapperHtml,
   invalidateStreamberryByMediaUrl,
   isSafeStreamberryMediaUrl,
-  isStreamberryCdnUrl,
+  isStreamberryRefererUrl,
   resolveStreamberryProviderStream,
   rewriteStreamberryPlaylist,
   type StreamberryProvider,
@@ -233,7 +233,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
   if (!isSafeStreamberryMediaUrl(targetUrl)) {
     return res.status(403).send("Host não permitido");
   }
-  if (referer && !isStreamberryCdnUrl(referer)) {
+  if (referer && !isStreamberryRefererUrl(referer)) {
     return res.status(403).send("Referer não permitido");
   }
 

@@ -142,6 +142,7 @@ export function clearStreamberryCache(): void {
   streamCache.clear();
   streamInFlight.clear();
   streamberryBreaker.reset();
+  vidaraSessions.clear();
 }
 
 /**
@@ -317,6 +318,39 @@ export function isStreamberryCdnUrl(url: string): boolean {
     return parsed.protocol === "https:" && STREAMBERRY_CDN_HOST_RE.test(parsed.hostname.toLowerCase());
   } catch {
     return false;
+  }
+}
+
+/**
+ * Referer aceito no proxy HLS assinado. O host espelho do Vidara ROTACIONA
+ * (o embed anuncia `var MIRROR = 'https://<host>/e/<filecode>'` e o
+ * navegador migra pra lá — validado 12/12/2026: POST no host antigo =
+ * 429 sempre, POST no espelho = 200), então allowlist fixa não cobre.
+ * A URL do proxy já é protegida por HMAC (u+r assinados); o referer só
+ * vira header pro CDN. Aceita CDN conhecido ou qualquer host HTTPS
+ * público fora da blacklist (privado é barrado na rota).
+ */
+export function isStreamberryRefererUrl(url: string): boolean {
+  if (isStreamberryCdnUrl(url)) return true;
+  return isSafeStreamberryMediaUrl(url);
+}
+
+/**
+ * Extrai o host espelho anunciado no HTML do embed Vidara. Só aceita
+ * HTTPS, fora da blacklist e com o MESMO filecode no path /e/<filecode>
+ * (espelho de outro título/host arbitrário é descartado).
+ */
+export function parseVidaraMirrorUrl(html: string, filecode: string): string | null {
+  const match = String(html || "").match(/var\s+MIRROR\s*=\s*'([^']+)'/);
+  if (!match) return null;
+  try {
+    const parsed = new URL(match[1]);
+    if (parsed.protocol !== "https:" || isServerBlacklisted(match[1])) return null;
+    const mirrorFilecode = parsed.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/)?.[1];
+    if (!mirrorFilecode || mirrorFilecode !== filecode) return null;
+    return parsed.toString();
+  } catch {
+    return null;
   }
 }
 
@@ -722,64 +756,197 @@ export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]):
 }
 
 /**
- * Extrai master.m3u8 do Vidara via POST /api/stream. O embed atual manda
- * { filecode, device, codecs } e visita a página antes (cookies) — sem
- * isso a API responde 429 "Too many requests" (validado 12/12/2026:
- * payload do embed + cookies = 200 com streaming_url; só {filecode} = 429).
- * 429 é sinalizado via `rateLimited` p/ negativo mais longo no chamador.
+ * Sessão Vidara reutilizada entre extrações (por origem do embed):
+ * host espelho descoberto + cookie. Sem reuso, cada título fazia
+ * visita+POST com sessão nova — padrão de bot que o upstream limita.
+ */
+interface VidaraSession {
+  mirrorOrigin: string;
+  cookie: string;
+  at: number;
+}
+const vidaraSessions = new Map<string, VidaraSession>();
+const VIDARA_SESSION_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Backoff de 429 COMPARTILHADO entre workers PM2 (arquivo do cache
+ * compartilhado): um 429 num worker cala o Vidara nos dois pelo TTL do
+ * negativo. Antes o negativo era por título e o breaker por processo —
+ * título novo no outro worker martelava de novo e renovava a janela.
+ */
+const VIDARA_RATE_LIMIT_KEY = "__vidara_rate_limited__";
+function vidaraRateLimitedUntil(): number {
+  const hit = streamShared.get(VIDARA_RATE_LIMIT_KEY);
+  if (!hit?.rateLimited) return 0;
+  return hit.resolvedAt + (hit.negativeTtlMs ?? STREAM_TTL_FAIL_RATE_LIMITED);
+}
+function recordVidaraRateLimited(): void {
+  const now = Date.now();
+  streamShared.set(
+    VIDARA_RATE_LIMIT_KEY,
+    {
+      available: false,
+      provider: "vidara",
+      audio: "leg",
+      audioUnknown: true,
+      resolvedAt: now,
+      failureKind: "transient",
+      negativeTtlMs: STREAM_TTL_FAIL_RATE_LIMITED,
+      rateLimited: true,
+    },
+    now + STREAM_TTL_FAIL_RATE_LIMITED
+  );
+}
+
+/**
+ * Fila serial GLOBAL de extração Vidara (1 por vez neste processo):
+ * startup/probe/prewarm de títulos diferentes não disparam POSTs
+ * simultâneos no mesmo IP. Quem espera além do deadline desiste sem
+ * tocar o upstream.
+ */
+let vidaraQueue: Promise<unknown> = Promise.resolve();
+function enqueueVidaraExtraction<T>(job: () => Promise<T>): Promise<T> {
+  const run = vidaraQueue.then(job, job);
+  vidaraQueue = run.catch(() => undefined);
+  return run;
+}
+
+type VidaraExtractResult = { m3u8: string; origin: string; referer: string; rateLimited?: boolean } | null;
+
+async function postVidaraStream(
+  origin: string,
+  referer: string,
+  filecode: string,
+  cookie: string,
+  signal: AbortSignal | undefined,
+  deadlineAt: number
+): Promise<VidaraExtractResult> {
+  const res = await fetchWithTimeout(`${origin}/api/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/plain, */*",
+      Origin: origin,
+      Referer: referer,
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    // Igual ao embed no navegador: detectCodecs() só devolve subconjunto
+    // de ["av1","h265"] (geralmente []); avc1/mp4a nunca é enviado.
+    body: JSON.stringify({ filecode, device: "web", codecs: [] }),
+    timeoutMs: Math.max(1, Math.min(5000, deadlineAt - Date.now())),
+    signal,
+  });
+  if (!res.ok) {
+    const rateLimited = res.status === 429;
+    try { await res.body?.cancel?.(); } catch {}
+    if (rateLimited) recordVidaraRateLimited();
+    return rateLimited ? { m3u8: "", origin, referer: `${origin}/`, rateLimited } : null;
+  }
+  const data: any = await res.json().catch(() => null);
+  const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
+  if (!rawUrl || !isSafeStreamberryMediaUrl(rawUrl)) return null;
+  const cdnHost = new URL(rawUrl).hostname;
+  if (await isPrivateOrLocalHost(cdnHost)) return null;
+  return { m3u8: rawUrl, origin, referer: `${origin}/` };
+}
+
+async function visitVidaraPage(
+  url: string,
+  signal: AbortSignal | undefined,
+  deadlineAt: number
+): Promise<{ cookie: string; html: string }> {
+  const page = await fetchWithTimeout(url, {
+    timeoutMs: Math.max(1, Math.min(4000, deadlineAt - Date.now())),
+    signal,
+  });
+  const setCookies = (page.headers as any).getSetCookie?.() as string[] | undefined;
+  const cookie = setCookies?.length ? setCookies.map((c) => c.split(";")[0]).join("; ") : "";
+  const html = await page.text().catch(() => "");
+  return { cookie, html: html.slice(0, 512 * 1024) };
+}
+
+/**
+ * Extrai master.m3u8 do Vidara via POST /api/stream SEGUINDO O ESPELHO.
+ *
+ * Causa do 429 crônico (validado 12/12/2026 de IP novo, fora da VPS):
+ * o embed anuncia `var MIRROR = 'https://<host-rotativo>/e/<filecode>'`
+ * e o navegador migra pra lá antes de chamar a API. POST no host antigo
+ * (czzbgnw.com) responde 429 "Too many requests" SEMPRE — não era só
+ * janela de IP nem payload; POST no espelho, com visita+cookie, = 200
+ * com streaming_url. Serializar/backoff no host antigo nunca destravava.
+ *
+ * Agora: descobre o espelho no HTML do embed (mesmo filecode), visita o
+ * espelho (cookie), POSTa lá. Sessão (espelho+cookie) é reutilizada por
+ * 10min — extração seguinte vai direto ao POST. Fila serial global +
+ * backoff compartilhado entre workers impedem re-disparar o limite.
  */
 export async function extractVidaraM3u8(
   embedUrl: string,
   signal?: AbortSignal,
   deadlineAt = Date.now() + 5000
-): Promise<{ m3u8: string; origin: string; referer: string; rateLimited?: boolean } | null> {
+): Promise<VidaraExtractResult> {
   if (!isVidaraEmbedUrl(embedUrl) || isServerBlacklisted(embedUrl)) return null;
-  try {
-    const parsed = new URL(embedUrl);
-    if (await isPrivateOrLocalHost(parsed.hostname)) return null;
-    const filecode = parsed.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/)?.[1];
-    if (!filecode) return null;
-
-    // Visita o embed antes (como o navegador): coleta cookies da sessão.
-    let cookie = "";
+  return enqueueVidaraExtraction(async (): Promise<VidaraExtractResult> => {
     try {
-      const page = await fetchWithTimeout(embedUrl, {
-        timeoutMs: Math.max(1, Math.min(4000, deadlineAt - Date.now())),
-        signal,
-      });
-      const setCookies = (page.headers as any).getSetCookie?.() as string[] | undefined;
-      if (setCookies?.length) cookie = setCookies.map((c) => c.split(";")[0]).join("; ");
-      try { await page.body?.cancel?.(); } catch {}
-    } catch { /* sem cookie a API pode ainda responder */ }
+      const parsed = new URL(embedUrl);
+      if (await isPrivateOrLocalHost(parsed.hostname)) return null;
+      const filecode = parsed.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/)?.[1];
+      if (!filecode) return null;
 
-    const apiUrl = `${parsed.origin}/api/stream`;
-    const res = await fetchWithTimeout(apiUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/plain, */*",
-        Origin: parsed.origin,
-        Referer: embedUrl,
-        ...(cookie ? { Cookie: cookie } : {}),
-      },
-      body: JSON.stringify({ filecode, device: "web", codecs: ["avc1", "mp4a"] }),
-      timeoutMs: Math.max(1, Math.min(5000, deadlineAt - Date.now())),
-      signal,
-    });
-    if (!res.ok) {
-      const rateLimited = res.status === 429;
-      try { await res.body?.cancel?.(); } catch {}
-      return rateLimited ? { m3u8: "", origin: parsed.origin, referer: `${parsed.origin}/`, rateLimited } : null;
+      // Backoff compartilhado ativo: nem visita o upstream.
+      if (vidaraRateLimitedUntil() > Date.now()) {
+        return { m3u8: "", origin: parsed.origin, referer: `${parsed.origin}/`, rateLimited: true };
+      }
+      // Esperou na fila além do deadline: desiste sem tocar o upstream.
+      if (deadlineAt - Date.now() <= 0 || signal?.aborted) return null;
+
+      // Sessão quente: POST direto no espelho com o cookie guardado.
+      const session = vidaraSessions.get(parsed.origin);
+      if (session && Date.now() - session.at < VIDARA_SESSION_TTL_MS) {
+        const direct = await postVidaraStream(
+          session.mirrorOrigin,
+          `${session.mirrorOrigin}/e/${filecode}`,
+          filecode,
+          session.cookie,
+          signal,
+          deadlineAt
+        ).catch(() => null);
+        if (direct?.m3u8 || direct?.rateLimited) return direct;
+        // Sessão/espeho morreu: descarta e redescobre abaixo.
+        vidaraSessions.delete(parsed.origin);
+        if (deadlineAt - Date.now() <= 0 || signal?.aborted) return null;
+      }
+
+      // Descoberta: visita o embed, lê o espelho anunciado.
+      const embedPage = await visitVidaraPage(embedUrl, signal, deadlineAt).catch(
+        () => ({ cookie: "", html: "" })
+      );
+      const mirrorUrl = parseVidaraMirrorUrl(embedPage.html, filecode);
+      let targetOrigin = parsed.origin;
+      let targetReferer = embedUrl;
+      let cookie = embedPage.cookie;
+      if (mirrorUrl) {
+        const mirror = new URL(mirrorUrl);
+        if (mirror.origin !== parsed.origin) {
+          if (await isPrivateOrLocalHost(mirror.hostname)) return null;
+          const mirrorPage = await visitVidaraPage(mirrorUrl, signal, deadlineAt).catch(
+            () => ({ cookie: "", html: "" })
+          );
+          targetOrigin = mirror.origin;
+          targetReferer = mirrorUrl;
+          cookie = mirrorPage.cookie || cookie;
+        }
+      }
+
+      const result = await postVidaraStream(targetOrigin, targetReferer, filecode, cookie, signal, deadlineAt);
+      if (result?.m3u8) {
+        vidaraSessions.set(parsed.origin, { mirrorOrigin: targetOrigin, cookie, at: Date.now() });
+      }
+      return result;
+    } catch {
+      return null;
     }
-    const data: any = await res.json().catch(() => null);
-    const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
-    if (!rawUrl || !isSafeStreamberryMediaUrl(rawUrl)) return null;
-    const cdnHost = new URL(rawUrl).hostname;
-    if (await isPrivateOrLocalHost(cdnHost)) return null;
-    return { m3u8: rawUrl, origin: parsed.origin, referer: `${parsed.origin}/` };
-  } catch {
-    return null;
-  }
+  });
 }
 
 /**
