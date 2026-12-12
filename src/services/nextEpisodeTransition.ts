@@ -8,24 +8,26 @@
 // nenhuma pré-carga por tempo; o evento `ended` continua sendo o sinal de
 // fallback (countdown a partir dele, como antes).
 //
-// Limiares adaptativos (o que vier antes: segundos restantes OU fração
-// final, com teto p/ não pré-carregar cedo demais em episódio longo):
+// Pedido do dono (créditos longos sem marcador): quando o episódio acaba
+// e começa a tela preta dos créditos, ele manda passar pro próximo por
+// comando de voz — nesse momento a fonte JÁ tem que estar pronta. Por
+// isso a preparação é bem mais cedo que o fim, com renovação periódica:
 // - warm (resolver fonte no provedor atual, cache quente): faltando
-//   min(180s, max(15% da duração, piso)) — anime/sitcom ~23min => 180s
-//   (~13% final, tempo de sobra p/ resolução fria de ~10s + retry);
-//   episódio de 60min+ => teto de 180s (5% final, não desperdiça
-//   resolução/ticket meia hora antes); episódio curto de 10min => 90s;
-//   de 5min => 60s (piso, senão a resolução fria não caberia).
+//   min(480s, max(25% da duração, piso)) — 23min => 345s; 32min+ => teto
+//   de 480s (8min); 10min => 150s; 5min => 120s (piso).
 // - prepare (startup probe completo + ticket health→iframe quente):
-//   faltando min(60s, max(5% da duração, piso de 30s)) — o ticket tem TTL
-//   de 90s single-use, então preparar antes de ~60s do fim expiraria antes
-//   do swap; 60s cobre probe de até ~7,5s + margem e mantém o plano
-//   fresco (TTL de consumo de 75s abaixo). Episódio de 10min => 30s.
-// - countdown: só nos últimos 10s REAIS (zero ≈ ended), nunca sobre
-//   créditos presumidos — não interrompe cena final longa nem chega tarde
-//   em créditos curtos. Se um marcador de créditos confiável existir um
-//   dia, `creditsStartSec` antecipa warm/prepare/countdown como bônus;
-//   sem marcador, vale só o tempo restante.
+//   faltando min(300s, max(15% da duração, piso de 60s)) — 23min => 207s;
+//   33min+ => teto de 300s (5min); 10min => 90s; 5min => 60s. O ticket
+//   tem TTL de 90s single-use, então o plano é RENOVADO a cada 60s
+//   enquanto estiver na janela final (dedupe/cooldown; pausado ou aba
+//   oculta não renova; saveData/2G só prepara nos últimos 60s, sem
+//   renovações especulativas). Assim, a qualquer momento da janela —
+//   voz, tecla N ou card — há plano fresco (≤75s) p/ consumir no swap.
+// - card "A seguir" discreto (sem countdown): faltando
+//   min(120s, max(10% da duração, piso de 45s)) ou no marcador de
+//   créditos. Só convida; nunca pula cena sozinho sem marcador.
+// - countdown automático: só nos últimos 10s REAIS (zero ≈ ended) ou no
+//   início real dos créditos com marcador validado (TheIntroDB).
 //
 // Este módulo é puro (sem React/DOM/rede) p/ ser testável em
 // tests/next-episode-transition.test.cjs. O wiring (fetch, estado, timers)
@@ -40,6 +42,10 @@ export const TRANSITION_SPINNER_DELAY_MS = 600;
 export const TRANSITION_COVER_MAX_MS = 25_000;
 /** Plano preparado só é consumido fresco: ticket health→iframe dura 90s. */
 export const PREPARED_NEXT_TTL_MS = 75_000;
+/** Renovação do plano preparado na janela final (ticket dura 90s). */
+export const PREPARE_RENEW_MS = 60_000;
+/** SaveData/2G: prepare só neste trecho final, sem renovar especulativo. */
+export const SLOW_CONNECTION_PREPARE_SECONDS = 60;
 /** Countdown começa faltando isto (segundos reais) e zera ≈ no ended. */
 export const COUNTDOWN_LEAD_SECONDS = 10;
 /** Seek p/ trás além disto rearma countdown cancelado e descarta o plano. */
@@ -77,15 +83,39 @@ export function remainingSeconds(currentTime: unknown, duration: unknown): numbe
 /** Janela de warm (resolução da fonte) em segundos restantes. */
 export function warmWindowSeconds(duration: number): number {
   if (!isValidDuration(duration)) return 0;
-  const floor = Math.min(60, duration * 0.4);
-  return Math.min(180, Math.max(floor, duration * 0.15));
+  const floor = Math.min(120, duration * 0.4);
+  return Math.min(480, Math.max(floor, duration * 0.25));
 }
 
-/** Janela de prepare (probe + ticket quente) em segundos restantes. */
+/** Janela de prepare (probe + ticket quente, renovado) em segundos restantes. */
 export function prepareWindowSeconds(duration: number): number {
   if (!isValidDuration(duration)) return 0;
-  const floor = Math.min(30, duration * 0.25);
-  return Math.min(60, Math.max(floor, duration * 0.05));
+  const floor = Math.min(60, duration * 0.25);
+  return Math.min(300, Math.max(floor, duration * 0.15));
+}
+
+/** Janela do card discreto "A seguir" (sem countdown) em segundos restantes. */
+export function nextEpisodePromptWindowSeconds(duration: number): number {
+  if (!isValidDuration(duration)) return 0;
+  const floor = Math.min(45, duration * 0.25);
+  return Math.min(120, Math.max(floor, duration * 0.1));
+}
+
+/** Card aparece na janela final ou no início real dos créditos (marcador). */
+export function shouldShowNextEpisodePrompt(input: {
+  currentTime: number;
+  duration: number;
+  creditsStartSec?: number | null;
+}): boolean {
+  const remaining = remainingSeconds(input.currentTime, input.duration);
+  if (remaining === null) return false;
+  if (remaining <= nextEpisodePromptWindowSeconds(input.duration)) return true;
+  return (
+    typeof input.creditsStartSec === "number" &&
+    Number.isFinite(input.creditsStartSec) &&
+    input.creditsStartSec > 0 &&
+    input.currentTime >= input.creditsStartSec
+  );
 }
 
 export type NextEpisodePreloadDecision = "none" | "warm" | "prepare";
@@ -100,19 +130,21 @@ export interface NextEpisodePreloadInput {
   /** navigator.connection.effectiveType ("2g"/"slow-2g" seguram o warm). */
   effectiveType?: string;
   hasTarget: boolean;
-  /** Autoplay ligado: marcador de créditos pode antecipar o prepare. */
+  /** Autoplay ligado (countdown); prepare/renovação não dependem dele. */
   autoplayNext?: boolean;
+  /** Idade do plano preparado atual (ms); null/ausente = sem plano. */
+  preparedAgeMs?: number | null;
+  /** Prepare já em voo p/ o alvo (não duplicar nem martelar). */
+  prepareInFlight?: boolean;
   /** Bônus: início dos créditos (TheIntroDB), já validado por sanidade. */
   creditsStartSec?: number | null;
 }
 
 /**
- * O que pré-carregar neste tick. Quem chama deduplica por episódio-alvo
- * (uma vez por alvo/janela; rearma após seek p/ longe do fim — ver
- * shouldDiscardPrepared). Pausado não prepara (ticket expiraria pausado);
- * prepara no tick em que retomar dentro da janela. SaveData/2G: sem warm
- * especulativo, mas o prepare nos últimos segundos continua (o probe
- * aconteceria no swap de qualquer forma; antecipar não gasta a mais).
+ * O que pré-carregar neste tick. Warm é deduplicado por alvo no wiring;
+ * prepare renova a cada PREPARE_RENEW_MS na janela final (ver acima).
+ * Pausado/aba oculta não prepara nem renova (ticket expiraria parado);
+ * prepara/renova no tick em que retomar dentro da janela.
  */
 export function decideNextEpisodePreload(input: NextEpisodePreloadInput): NextEpisodePreloadDecision {
   if (!input.hasTarget || input.visible === false) return "none";
@@ -124,14 +156,23 @@ export function decideNextEpisodePreload(input: NextEpisodePreloadInput): NextEp
     input.creditsStartSec > 0 &&
     input.currentTime >= input.creditsStartSec;
   const slowConnection = input.saveData === true || input.effectiveType === "2g" || input.effectiveType === "slow-2g";
-  // Marcador de créditos antecipa o prepare só com autoplay (swap ~10s
-  // depois do início dos créditos; sem autoplay o ticket expiraria
-  // esperando clique manual — aí o marcador só aquece a fonte).
-  const inPrepareWindow =
-    remaining <= prepareWindowSeconds(input.duration) ||
-    (inCredits && input.autoplayNext === true);
-  if (inPrepareWindow && !input.paused && (!slowConnection || remaining <= COUNTDOWN_LEAD_SECONDS)) {
-    return "prepare";
+  // Prepare bem mais cedo + renovação: na janela final (ou já nos
+  // créditos, com/sem autoplay — voz/N/card usam o plano), prepara se
+  // não há plano ou se ele envelheceu PREPARE_RENEW_MS. Plano fresco
+  // (<60s) não re-prepara: é o cooldown anti-martelada. SaveData/2G:
+  // só nos últimos 60s e sem renovação especulativa (renova só se o
+  // plano já venceu o consumo e o fim está iminente).
+  const inPrepareWindow = remaining <= prepareWindowSeconds(input.duration) || inCredits;
+  const planAge = typeof input.preparedAgeMs === "number" && Number.isFinite(input.preparedAgeMs)
+    ? input.preparedAgeMs
+    : null;
+  const needsPrepare = planAge === null || planAge >= PREPARE_RENEW_MS;
+  if (inPrepareWindow && needsPrepare && !input.paused && !input.prepareInFlight) {
+    if (!slowConnection) return "prepare";
+    if (remaining <= SLOW_CONNECTION_PREPARE_SECONDS &&
+        (planAge === null || remaining <= COUNTDOWN_LEAD_SECONDS)) {
+      return "prepare";
+    }
   }
   if (inCredits || remaining <= warmWindowSeconds(input.duration)) {
     return slowConnection ? "none" : "warm";
@@ -140,9 +181,27 @@ export function decideNextEpisodePreload(input: NextEpisodePreloadInput): NextEp
 }
 
 /**
- * Seek p/ longe do fim: o plano preparado (ticket de 90s) não sobrevive
- * até o novo fim — descartar e rearmar as janelas p/ preparar de novo,
- * fresco, quando voltar a ficar perto do fim.
+ * Cooldown de tentativas de prepare no wiring: sucesso renova a cada
+ * PREPARE_RENEW_MS; falha não martela a cada tick (60s), mas perto do
+ * fim o retry encurta p/ ainda caber antes do swap.
+ */
+export function shouldAttemptPrepare(input: {
+  nowMs: number;
+  lastAttemptAtMs: number;
+  lastAttemptKey: string;
+  targetKey: string;
+  remainingSeconds: number;
+}): boolean {
+  if (input.lastAttemptKey !== input.targetKey || !input.lastAttemptAtMs) return true;
+  const cooldownMs = input.remainingSeconds <= 20 ? 15_000 : PREPARE_RENEW_MS;
+  return input.nowMs - input.lastAttemptAtMs >= cooldownMs;
+}
+
+/**
+ * Seek p/ longe do fim (fora da janela de warm): o plano preparado não
+ * sobrevive até o novo fim — descartar e rearmar as janelas p/ preparar
+ * de novo, fresco, quando voltar à janela final. Dentro da janela de
+ * warm o plano fica e a renovação periódica mantém o ticket fresco.
  */
 export function shouldDiscardPrepared(input: {
   currentTime: number;
@@ -152,7 +211,7 @@ export function shouldDiscardPrepared(input: {
   if (!input.hasPrepared) return false;
   const remaining = remainingSeconds(input.currentTime, input.duration);
   if (remaining === null) return false;
-  return remaining > prepareWindowSeconds(input.duration) + 120;
+  return remaining > warmWindowSeconds(input.duration) + 60;
 }
 
 export interface CountdownStartInput {

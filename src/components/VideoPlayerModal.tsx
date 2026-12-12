@@ -3,7 +3,7 @@ import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_COVER_MAX_MS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_COVER_MAX_MS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchCreditsMarker } from "../services/creditsMarker";
 import { getSavedEpisodeResume } from "../services/playbackHistory";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
@@ -200,9 +200,13 @@ export function VideoPlayerModal({
   const preparedNextRef = useRef<PreparedNextStartup | null>(null);
   const prepareNextInFlightRef = useRef<{ key: string; controller: AbortController } | null>(null);
   const nearEndWarmKeyRef = useRef<string>("");
-  const nearEndPrepareKeyRef = useRef<string>("");
+  // Última tentativa de prepare (alvo+servidor, quando): cooldown de
+  // renovação/retry sem martelar — ver shouldAttemptPrepare.
+  const nearEndPrepareAttemptRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
   const countdownDismissedForRef = useRef<string>("");
   const creditsMarkerRef = useRef<{ key: string; startSec: number | null; requested: boolean }>({ key: "", startSec: null, requested: false });
+  // Espelho em state só p/ a skin antecipar o card no marcador.
+  const [creditsStartSec, setCreditsStartSec] = useState<number | null>(null);
   const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined) => void>(() => {});
   const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
   const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number) => Promise<void> } | null>(null);
@@ -1209,7 +1213,13 @@ export function VideoPlayerModal({
     if (!id || id === 'undefined' || id === 'null') return;
     const identity = `tv:${id}:${target.season}:${target.episode}`;
     const key = `${identity}:${selectedServerKey}`;
-    if (preparedNextRef.current && canConsumePrepared(preparedNextRef.current, target, Date.now())) return;
+    // Plano fresco (< PREPARE_RENEW_MS) não re-prepara; envelhecido na
+    // janela final, renova por cima (o plano antigo fica consumível até
+    // o novo chegar — ticket de 90s, consumo até 75s).
+    const existingPlan = preparedNextRef.current;
+    if (existingPlan && existingPlan.season === target.season && existingPlan.episode === target.episode &&
+        existingPlan.preferredServerKey === selectedServerKey &&
+        Date.now() - existingPlan.preparedAt < PREPARE_RENEW_MS) return;
     if (prepareNextInFlightRef.current?.key === key) return;
     prepareNextInFlightRef.current?.controller.abort();
     const controller = new AbortController();
@@ -1224,9 +1234,9 @@ export function VideoPlayerModal({
       if (controller.signal.aborted) return;
       if (prepareNextInFlightRef.current?.key === key) prepareNextInFlightRef.current = null;
       if (!result.selected) {
-        // Sem fonte confirmada agora: rearma p/ tentar de novo no
-        // countdown/swap (startup completo continua sendo o caminho).
-        nearEndPrepareKeyRef.current = "";
+        // Sem fonte confirmada agora: o cooldown de tentativa agenda o
+        // retry (encurtado perto do fim); startup completo no swap
+        // continua sendo o caminho.
         return;
       }
       preparedNextRef.current = {
@@ -1243,7 +1253,7 @@ export function VideoPlayerModal({
       };
     }).catch(() => {
       if (prepareNextInFlightRef.current?.key === key) prepareNextInFlightRef.current = null;
-      if (!controller.signal.aborted) nearEndPrepareKeyRef.current = "";
+      // Falha: cooldown de tentativa agenda o retry, sem martelar.
     });
   };
 
@@ -1264,6 +1274,7 @@ export function VideoPlayerModal({
     const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
     if (creditsMarkerRef.current.key !== markerKey) {
       creditsMarkerRef.current = { key: markerKey, startSec: null, requested: false };
+      setCreditsStartSec(null);
     }
     if (!creditsMarkerRef.current.requested && Number.isFinite(duration) && duration >= 60) {
       creditsMarkerRef.current.requested = true;
@@ -1276,6 +1287,7 @@ export function VideoPlayerModal({
       }).then(marker => {
         if (creditsMarkerRef.current.key === markerKey) {
           creditsMarkerRef.current.startSec = marker?.startSec ?? null;
+          setCreditsStartSec(marker?.startSec ?? null);
         }
       }).catch(() => {});
     }
@@ -1289,8 +1301,16 @@ export function VideoPlayerModal({
     }
     if (shouldDiscardPrepared({ currentTime, duration, hasPrepared: Boolean(preparedNextRef.current) })) {
       preparedNextRef.current = null;
-      nearEndPrepareKeyRef.current = "";
+      nearEndPrepareAttemptRef.current = { key: "", at: 0 };
       nearEndWarmKeyRef.current = "";
+    }
+    // Plano de outro alvo/servidor não serve p/ este tick (troca manual,
+    // troca de servidor): descarta p/ preparar o alvo certo já nesta janela.
+    if (preparedNextRef.current &&
+        (preparedNextRef.current.season !== target.season ||
+         preparedNextRef.current.episode !== target.episode ||
+         preparedNextRef.current.preferredServerKey !== selectedServerKey)) {
+      preparedNextRef.current = null;
     }
     const connection = (typeof navigator !== 'undefined' && (navigator as any).connection) || null;
     const decision = decideNextEpisodePreload({
@@ -1303,6 +1323,8 @@ export function VideoPlayerModal({
       hasTarget: true,
       autoplayNext: playerPrefsRef.current.autoplayNext,
       creditsStartSec: creditsMarkerRef.current.startSec,
+      preparedAgeMs: preparedNextRef.current ? nowMs - preparedNextRef.current.preparedAt : null,
+      prepareInFlight: Boolean(prepareNextInFlightRef.current),
     });
     const targetKey = `${target.season}:${target.episode}:${selectedServerKey}`;
     if (decision === 'warm' && nearEndWarmKeyRef.current !== targetKey) {
@@ -1314,8 +1336,14 @@ export function VideoPlayerModal({
         nearEndWarmKeyRef.current = targetKey;
         warmNextEpisodeSource(target);
       }
-      if (nearEndPrepareKeyRef.current !== targetKey) {
-        nearEndPrepareKeyRef.current = targetKey;
+      if (shouldAttemptPrepare({
+        nowMs,
+        lastAttemptAtMs: nearEndPrepareAttemptRef.current.at,
+        lastAttemptKey: nearEndPrepareAttemptRef.current.key,
+        targetKey,
+        remainingSeconds: remaining,
+      })) {
+        nearEndPrepareAttemptRef.current = { key: targetKey, at: nowMs };
         prepareNextEpisodeStartup(target);
       }
     }
@@ -1339,8 +1367,14 @@ export function VideoPlayerModal({
       setShowEndScreen(false);
       // Garante fonte preparada mesmo se a janela de prepare foi pulada
       // (seek direto p/ o fim, marcador tardio, plano vencido).
-      if (nearEndPrepareKeyRef.current !== targetKey) {
-        nearEndPrepareKeyRef.current = targetKey;
+      if (shouldAttemptPrepare({
+        nowMs,
+        lastAttemptAtMs: nearEndPrepareAttemptRef.current.at,
+        lastAttemptKey: nearEndPrepareAttemptRef.current.key,
+        targetKey,
+        remainingSeconds: remaining,
+      })) {
+        nearEndPrepareAttemptRef.current = { key: targetKey, at: nowMs };
         prepareNextEpisodeStartup(target);
       }
     }
@@ -3443,6 +3477,7 @@ export function VideoPlayerModal({
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
                 nextEpisodePromptSuppressed={Boolean(autoplayCountdown)}
+                creditsStartSec={creditsStartSec}
               />
             </div>
           </div>

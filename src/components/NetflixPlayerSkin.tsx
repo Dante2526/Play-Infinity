@@ -36,6 +36,7 @@ import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
 import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
 import { loadPlayerPrefs, normalizePlaybackRate } from "../utils/playerPrefs";
 import { SkinResumeCover } from "./player/SkinResumeCover";
+import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt } from "../services/nextEpisodeTransition";
 import {
   RESUME_COVER_MAX_MS,
   RESUME_INTENT_EVENT,
@@ -147,6 +148,9 @@ export interface NetflixPlayerSkinProps {
    * próximo episódio p/ não duplicar. Ausente = comportamento histórico
    * (card nos créditos, clique manual). */
   nextEpisodePromptSuppressed?: boolean;
+  /** Início real dos créditos (marcador validado, opcional): antecipa o
+   * card discreto "A seguir". Ausente/null = janela por tempo restante. */
+  creditsStartSec?: number | null;
 }
 
 export interface NextMovieInfo {
@@ -218,6 +222,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onPlayNextMovie,
   onPlaybackPausedChange,
   nextEpisodePromptSuppressed,
+  creditsStartSec = null,
   onResumeIntent,
   onResumeTelemetry,
   initialBrightness,
@@ -1741,13 +1746,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (isPromptDismissed || !hasValidDuration) return;
 
     if (isSeries && nextEpisode) {
-      // Séries: créditos finais nos últimos 120 segundos ou quando o vídeo chega ao fim
-      const isNearEnd = (duration >= 120 && remainingTime <= 80 && playedPercent >= 80) || (remainingTime <= 5 && duration > 0);
+      // Card discreto bem mais cedo (sem countdown automático): janela
+      // adaptativa faltando ~2min ou no início real dos créditos
+      // (marcador). A fonte já está preparada/renovada pelo modal, então
+      // clique, tecla N ou comando de voz passam na hora.
+      const isNearEnd = shouldShowNextEpisodePrompt({
+        currentTime: displayCurrentTime,
+        duration,
+        creditsStartSec,
+      }) || (remainingTime <= 5 && duration > 0);
       if (isNearEnd) {
         if (!showNextEpisodePrompt) {
           setShowNextEpisodePrompt(true);
         }
-      } else if (remainingTime > 95 && showNextEpisodePrompt) {
+      } else if (remainingTime > nextEpisodePromptWindowSeconds(duration) + 15 && showNextEpisodePrompt) {
         setShowNextEpisodePrompt(false);
       }
     } else if (isMovieContinuation && nextMovieInfo) {
@@ -1760,7 +1772,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setShowNextEpisodePrompt(false);
       }
     }
-  }, [remainingTime, playedPercent, hasValidDuration, duration, isSeries, nextEpisode, isMovieContinuation, nextMovieInfo, isPromptDismissed, showNextEpisodePrompt]);
+  }, [remainingTime, playedPercent, hasValidDuration, duration, displayCurrentTime, creditsStartSec, isSeries, nextEpisode, isMovieContinuation, nextMovieInfo, isPromptDismissed, showNextEpisodePrompt]);
 
   // Formato do título central da Netflix: S1:E1 ou Nome do Filme
   const topTitleText = isSeries

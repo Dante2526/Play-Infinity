@@ -36,29 +36,44 @@ const near = (duration, remaining, extra = {}) => ({
   currentTime: duration - remaining, duration, hasTarget: true, autoplayNext: true, ...extra,
 });
 
-test('janelas adaptativas: curto vs longo, com teto e piso', () => {
-  // Anime/sitcom ~23min: warm faltando 180s, prepare faltando 60s.
-  assert.equal(transition.warmWindowSeconds(23 * 60), 180);
-  assert.equal(transition.prepareWindowSeconds(23 * 60), 60);
-  // Longo 60min+: teto não deixa pré-carregar cedo demais.
-  assert.equal(transition.warmWindowSeconds(65 * 60), 180);
-  assert.equal(transition.prepareWindowSeconds(65 * 60), 60);
-  // Curto 10min: proporcional, sem esperar demais.
-  assert.equal(transition.warmWindowSeconds(600), 90);
-  assert.equal(transition.prepareWindowSeconds(600), 30);
-  // Curtíssimo 5min: piso p/ resolução fria caber.
-  assert.equal(transition.warmWindowSeconds(300), 60);
-  assert.equal(transition.prepareWindowSeconds(300), 30);
+test('janelas adaptativas bem mais cedo: curto vs longo, com teto e piso', () => {
+  // Anime/sitcom ~23min: warm faltando 345s, prepare faltando 207s,
+  // card discreto faltando 120s (créditos de 2min já cobertos).
+  assert.equal(transition.warmWindowSeconds(23 * 60), 345);
+  assert.equal(transition.prepareWindowSeconds(23 * 60), 207);
+  assert.equal(transition.nextEpisodePromptWindowSeconds(23 * 60), 120);
+  // Longo 60min+: tetos warm 8min / prepare 5min / card 2min.
+  assert.equal(transition.warmWindowSeconds(65 * 60), 480);
+  assert.equal(transition.prepareWindowSeconds(65 * 60), 300);
+  assert.equal(transition.nextEpisodePromptWindowSeconds(65 * 60), 120);
+  // Curto 10min: proporcional.
+  assert.equal(transition.warmWindowSeconds(600), 150);
+  assert.equal(transition.prepareWindowSeconds(600), 90);
+  assert.equal(transition.nextEpisodePromptWindowSeconds(600), 60);
+  // Curtíssimo 5min: pisos p/ resolução fria caber.
+  assert.equal(transition.warmWindowSeconds(300), 120);
+  assert.equal(transition.prepareWindowSeconds(300), 60);
+  assert.equal(transition.nextEpisodePromptWindowSeconds(300), 45);
   assert.equal(transition.warmWindowSeconds(0), 0);
   assert.equal(transition.warmWindowSeconds(NaN), 0);
+  assert.equal(transition.nextEpisodePromptWindowSeconds(NaN), 0);
 });
 
 test('decisão de pré-carga por tempo restante real; duration inválida degrada', () => {
   const d = 23 * 60;
   assert.equal(transition.decideNextEpisodePreload(near(d, 600)), 'none');
-  assert.equal(transition.decideNextEpisodePreload(near(d, 179)), 'warm');
-  assert.equal(transition.decideNextEpisodePreload(near(d, 59)), 'prepare');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 344)), 'warm');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 206)), 'prepare', 'prepare bem antes dos créditos');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 120)), 'prepare', 'créditos de 2min: fonte já preparando/pronta');
   assert.equal(transition.decideNextEpisodePreload(near(d, 5)), 'prepare');
+  // Renovação: plano fresco não re-prepara; envelhecido 60s renova.
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 30_000 })), 'warm');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 59_999 })), 'warm');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 60_000 })), 'prepare', 'renova p/ ticket seguir fresco');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 120_000, prepareInFlight: true })), 'warm', 'em voo não duplica');
+  // Pausado/oculto não renova.
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 120_000, paused: true })), 'warm');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 150, { preparedAgeMs: 120_000, visible: false })), 'none');
   for (const bad of [0, NaN, Infinity, -10]) {
     assert.equal(
       transition.decideNextEpisodePreload({ currentTime: 100, duration: bad, hasTarget: true }),
@@ -69,16 +84,20 @@ test('decisão de pré-carga por tempo restante real; duration inválida degrada
   assert.equal(transition.decideNextEpisodePreload(near(d, 30, { visible: false })), 'none');
   // Pausado não prepara (ticket expiraria); só aquece.
   assert.equal(transition.decideNextEpisodePreload(near(d, 30, { paused: true })), 'warm');
-  // SaveData/2G: sem warm especulativo; prepare só nos últimos segundos.
+  // SaveData/2G conservador: sem warm especulativo, prepare só nos
+  // últimos 60s e sem renovação especulativa.
   assert.equal(transition.decideNextEpisodePreload(near(d, 120, { saveData: true })), 'none');
-  assert.equal(transition.decideNextEpisodePreload(near(d, 30, { saveData: true })), 'none');
-  assert.equal(transition.decideNextEpisodePreload(near(d, 8, { saveData: true })), 'prepare');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 59, { saveData: true })), 'prepare');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 30, { saveData: true, preparedAgeMs: 90_000 })), 'none', 'não renova especulativo');
+  assert.equal(transition.decideNextEpisodePreload(near(d, 8, { saveData: true, preparedAgeMs: 90_000 })), 'prepare', 'fim iminente renova');
   assert.equal(transition.decideNextEpisodePreload(near(d, 120, { effectiveType: '2g' })), 'none');
 });
 
-test('seek p/ longe do fim descarta plano e rearma; perto mantém', () => {
+test('seek p/ longe do fim descarta plano e rearma; dentro da janela mantém', () => {
   const d = 23 * 60;
   assert.equal(transition.shouldDiscardPrepared({ currentTime: d - 30, duration: d, hasPrepared: true }), false);
+  assert.equal(transition.shouldDiscardPrepared({ currentTime: d - 300, duration: d, hasPrepared: true }), false, 'dentro do warm: renovação mantém fresco');
+  assert.equal(transition.shouldDiscardPrepared({ currentTime: d - 500, duration: d, hasPrepared: true }), true, 'fora do warm+60 descarta');
   assert.equal(transition.shouldDiscardPrepared({ currentTime: 300, duration: d, hasPrepared: true }), true);
   assert.equal(transition.shouldDiscardPrepared({ currentTime: 300, duration: d, hasPrepared: false }), false);
   assert.equal(transition.shouldDiscardPrepared({ currentTime: 300, duration: NaN, hasPrepared: true }), false);
@@ -97,7 +116,7 @@ test('countdown só nos últimos segundos reais, respeitando autoplay/cancelamen
   assert.equal(transition.shouldStartCountdown({ ...base, currentTime: 100, duration: Infinity }), false);
 });
 
-test('marcador de créditos validado antecipa; sem autoplay só aquece', () => {
+test('marcador de créditos validado antecipa; prepare mesmo sem autoplay (voz/N)', () => {
   const d = 23 * 60;
   const creditsStartSec = d - 90; // créditos reais de 90s
   assert.equal(
@@ -113,8 +132,30 @@ test('marcador de créditos validado antecipa; sem autoplay só aquece', () => {
   );
   assert.equal(
     transition.decideNextEpisodePreload(near(d, 90, { creditsStartSec, autoplayNext: false })),
-    'warm', 'sem autoplay: ticket não expira esperando clique',
+    'prepare', 'sem autoplay prepara igual: renovação mantém fresco p/ voz/N/card',
   );
+});
+
+test('card discreto mais cedo: ~2min ou marcador, sem countdown', () => {
+  const d = 23 * 60;
+  assert.equal(transition.shouldShowNextEpisodePrompt({ currentTime: d - 121, duration: d }), false);
+  assert.equal(transition.shouldShowNextEpisodePrompt({ currentTime: d - 120, duration: d }), true);
+  assert.equal(transition.shouldShowNextEpisodePrompt({ currentTime: d - 200, duration: d, creditsStartSec: d - 200 }), true, 'marcador antecipa o card');
+  assert.equal(transition.shouldShowNextEpisodePrompt({ currentTime: 100, duration: NaN }), false);
+  // Countdown automático continua só últimos 10s/marcador.
+  assert.equal(transition.shouldStartCountdown({
+    currentTime: d - 120, duration: d, autoplayNext: true,
+    alreadyCounting: false, dismissed: false, hasTarget: true,
+  }), false, 'card aos 2min não pula cena sozinho');
+});
+
+test('cooldown de tentativa: renovação/retry sem martelar, retry curto no fim', () => {
+  const base = { lastAttemptAtMs: 100_000, lastAttemptKey: '1:2:srv_byse', targetKey: '1:2:srv_byse' };
+  assert.equal(transition.shouldAttemptPrepare({ ...base, nowMs: 130_000, remainingSeconds: 150 }), false);
+  assert.equal(transition.shouldAttemptPrepare({ ...base, nowMs: 160_000, remainingSeconds: 150 }), true, 'renova a cada 60s');
+  assert.equal(transition.shouldAttemptPrepare({ ...base, nowMs: 116_000, remainingSeconds: 15 }), true, 'perto do fim retry em 15s');
+  assert.equal(transition.shouldAttemptPrepare({ ...base, nowMs: 101_000, remainingSeconds: 150, targetKey: '1:3:srv_byse' }), true, 'alvo novo tenta já');
+  assert.equal(transition.shouldAttemptPrepare({ nowMs: 1, lastAttemptAtMs: 0, lastAttemptKey: '', targetKey: 'x', remainingSeconds: 150 }), true);
 });
 
 test('plano preparado: fresco consome, vencido/alvo errado volta ao startup completo', () => {
@@ -263,6 +304,12 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(overlay, /transitionCoverExpired/, 'failsafe da cobertura');
   assert.match(overlay, /aria-live="polite"/);
   assert.match(skin, /nextEpisodePromptSuppressed\?: boolean/, 'prop opcional, contrato preservado');
+  assert.match(modal, /shouldAttemptPrepare\(/, 'renovação com cooldown no wiring');
+  assert.match(modal, /preparedAgeMs:/, 'decisão enxerga idade do plano');
+  assert.match(modal, /creditsStartSec=\{creditsStartSec\}/, 'marcador chega à skin p/ card');
+  assert.match(skin, /shouldShowNextEpisodePrompt\(/, 'card discreto na janela nova');
+  assert.match(skin, /case "next-episode": handlePlayNextRef\.current/, 'tecla N usa o mesmo caminho (plano preparado)');
+  assert.match(skin, /case 'NEXT_EPISODE':[\s\S]{0,120}handlePlayNextRef\.current\(\)/, 'voz próximo episódio usa o plano preparado');
   // Sem iframe oculto: nenhum segundo <iframe> de pré-carga no modal.
   assert.equal((modal.match(/<iframe/g) || []).length, 1, 'um único iframe (sem pré-carga oculta)');
 });
