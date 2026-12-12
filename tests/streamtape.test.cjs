@@ -27,6 +27,13 @@ before(async () => {
     url: String(req.query.url || 'https://video.tapecontent.net/old.mp4'), fileId: 'episode4',
     timeoutMs: 60, refresh: async () => 'https://video.tapecontent.net/fresh.mp4',
   }));
+  // Fixture com deadline longo: o teste de cancelamento do cliente não pode
+  // depender do timer de header (60ms) disparando antes do servidor notar a
+  // desconexão sob carga da suíte completa — o abort tem que vir do cliente.
+  app.get('/proxy-fixture-slow', (req, res) => api.proxyStreamtapeMedia(req, res, {
+    url: 'https://video.tapecontent.net/old.mp4', fileId: 'episode4',
+    timeoutMs: 5000, refresh: async () => 'https://video.tapecontent.net/fresh.mp4',
+  }));
   app.use(api.streamtapeRouter);
   server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
@@ -172,18 +179,26 @@ test('header deadlines retry once and return 502 instead of empty successful vid
   } finally { global.fetch = nativeFetch; }
 });
 test('client cancellation stops the latest fetch without starting a renewal', async () => {
-  let aborted = false, started;
+  let aborted = false, started, fetchCalls = 0;
   const ready = new Promise(r => { started = r; });
   global.fetch = (url, { signal }) => new Promise((resolve, reject) => {
+    fetchCalls++;
     started();
     signal.addEventListener('abort', () => { aborted = true; reject(new DOMException('Closed', 'AbortError')); }, { once: true });
   });
   try {
     const controller = new AbortController();
-    const request = nativeFetch(base + '/proxy-fixture', { signal: controller.signal }).catch(() => {});
+    const request = nativeFetch(base + '/proxy-fixture-slow', { signal: controller.signal }).catch(() => {});
     await ready; controller.abort(); await request;
-    await new Promise(r => setTimeout(r, 20));
+    // O servidor nota a desconexão de forma assíncrona (res 'close'); sob
+    // carga isso pode passar de 20ms. Espera com teto em vez de prazo fixo:
+    // o invariante é abortar o fetch vigente e nunca iniciar a renovação.
+    const deadline = Date.now() + 2000;
+    while (!aborted && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
     assert.equal(aborted, true);
+    assert.equal(fetchCalls, 1, 'cancelamento do cliente não pode iniciar renovação');
   } finally { global.fetch = nativeFetch; }
 });
 test('media proxy rejects an unrelated host containing a provider name in the query', async () => {

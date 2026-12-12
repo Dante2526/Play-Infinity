@@ -129,7 +129,19 @@ test('Bug 4: NetflixPlayerSkin bloqueia iframe same-origin desmontado e reseta f
 
   assert.match(trustBlock, /if \(!currentFrameWindow && source === window && origin === window\.location\.origin\)/);
   assert.match(trustBlock, /if \(origin === window\.location\.origin\)\s*\{\s*return false;\s*\}/);
-  assert.match(skin, /setAutoplayMutedBanner\(false\);\s*setIsSyncStale\(false\);\s*setIsSeekingTransition\(false\);[\s\S]*?\}, \[activeServerKey\]\);/);
+  // Reset ao trocar de servidor: as flags transitórias voltam ao estado
+  // inicial dentro do efeito de activeServerKey (resets novos da retomada
+  // após pausa longa podem ficar entre elas, mas nenhum pode sumir).
+  const resetStart = skin.indexOf('// Ao alternar de servidor no mesmo conteúdo');
+  const resetEnd = skin.indexOf('}, [activeServerKey]);', resetStart);
+  assert.ok(resetStart !== -1 && resetEnd > resetStart);
+  const resetBlock = skin.slice(resetStart, resetEnd);
+  assert.match(resetBlock, /setAutoplayMutedBanner\(false\);/);
+  assert.match(resetBlock, /setIsSyncStale\(false\);/);
+  assert.match(resetBlock, /setIsSeekingTransition\(false\);/);
+  assert.match(resetBlock, /resumeRef\.current = null;/);
+  assert.match(resetBlock, /setResumeCover\(null\);/);
+  assert.match(resetBlock, /pausedSinceRef\.current = 0;/);
 });
 
 test('Bug 5: ponte local de vídeo offline passa source: window, aplica resume seek e trata autoplay bloqueado', () => {

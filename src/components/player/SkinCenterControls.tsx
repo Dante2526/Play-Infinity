@@ -7,6 +7,7 @@ import {
   Loader2,
 } from "lucide-react";
 import type { NetflixPlayerStatus } from "../NetflixPlayerSkin";
+import type { ResumeIntentReason } from "./resumeCover";
 
 // Spinner central de seek e controles centrais (retroceder/play/avançar).
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -23,6 +24,12 @@ interface SkinCenterControlsProps {
   playerStatus: NetflixPlayerStatus;
   handleSeekRelative: (seconds: number) => void;
   handleTogglePlay: () => void;
+  /** Retomada após pausa longa em curso: a cobertura (SkinResumeCover) é
+   * quem mostra spinner/estágio; aqui o botão mantém o ícone otimista
+   * (Pause, tocável p/ cancelar) em vez de piscar para spinner. */
+  isResuming?: boolean;
+  /** Pré-aquecimento ao hover/toque/foco no play durante a pausa. */
+  onResumeIntent?: (reason: ResumeIntentReason) => void;
 }
 
 export const SkinCenterControls = React.memo(function SkinCenterControls({
@@ -35,6 +42,8 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
   playerStatus,
   handleSeekRelative,
   handleTogglePlay,
+  isResuming = false,
+  onResumeIntent,
 }: SkinCenterControlsProps) {
   return (
     <>
@@ -43,7 +52,7 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
       Espaçamento responsivo e confortável
       ======================================================== */}
   {/* Spinner Central de Seek quando controles estão ocultos */}
-  {!controlsVisible && (isSeekingTransition || showMediaLoading) && !isLocked && (
+  {!controlsVisible && !isResuming && (isSeekingTransition || showMediaLoading) && !isLocked && (
     <div role="status" aria-label="Carregando"
       className="absolute inset-0 flex items-center justify-center z-25 pointer-events-none transition-opacity duration-200">
       <div className="p-3.5 sm:p-4 rounded-full bg-black/80 shadow-2xl border border-white/10">
@@ -86,6 +95,9 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
           e.stopPropagation();
           handleTogglePlay();
         }}
+        onMouseEnter={playerStatus.paused ? () => onResumeIntent?.("hover") : undefined}
+        onTouchStart={playerStatus.paused ? () => onResumeIntent?.("touch") : undefined}
+        onFocus={playerStatus.paused ? () => onResumeIntent?.("focus") : undefined}
         data-tv-primary="true"
         data-tv-focusable="true"
         className={`p-2 sm:p-4 text-white hover:scale-110 active:scale-95 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black bg-transparent border-0 shadow-none rounded-full min-h-[44px] min-w-[44px] ${
@@ -95,7 +107,7 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
         aria-label={playerStatus.paused ? "Reproduzir" : "Pausar"}
         aria-pressed={!playerStatus.paused}
       >
-        {isSeekingTransition || showMediaLoading ? (
+        {!isResuming && (isSeekingTransition || showMediaLoading) ? (
           <Loader2 className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} text-[#E50914] animate-spin drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />
         ) : playerStatus.paused ? (
           <Play className={`${isMiniPlayer ? "w-10 h-10" : "w-11 h-11 sm:w-16 sm:h-16 md:w-20 md:h-20"} fill-white text-white translate-x-0.5 sm:translate-x-1 drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]`} />

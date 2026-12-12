@@ -579,6 +579,18 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var fatalReported = false;
       var statusInterval = null;
       var hls = null;
+      var pausedAtMs = null;
+      /* Retomada após pausa longa: manifesto/segmentos assinados envelhecem
+         pausados. Recarregar o manifesto na posição atual (startLoad) antes
+         do erro de fragmento evita tela preta; resetar _netRecoveredOnce
+         devolve o orçamento de recuperação que a pausa consumiu. */
+      function resumeAfterLongPause() {
+        if (pausedAtMs && Date.now() - pausedAtMs > 120000 && hls) {
+          hls._netRecoveredOnce = false;
+          try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch(e) {}
+        }
+        pausedAtMs = null;
+      }
       ${buildPlayerAudioNormalizerScript("v")}
 
       function reportFatal(reason) {
@@ -766,6 +778,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
       });
       v.addEventListener("pause", function() {
+        if (!pausedAtMs) pausedAtMs = Date.now();
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
       });
       v.addEventListener("ended", function() {
@@ -808,8 +821,9 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       window.addEventListener("message", function(event) {
         if (event.source !== window.parent || !event.data) return;
         var d = event.data;
-        if (d.type === "PAUSE" && v) { v.pause(); sendStatus(); }
+        if (d.type === "PAUSE" && v) { pausedAtMs = Date.now(); v.pause(); sendStatus(); }
         if (d.type === "PLAY" && v) {
+          resumeAfterLongPause();
           v.play().then(sendStatus).catch(function(err) {
             if (err && err.name === "NotAllowedError") {
               v.muted = true;
@@ -822,6 +836,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         }
         if (d.type === "TOGGLE_PLAY" && v) {
           if (v.paused) {
+            resumeAfterLongPause();
             v.play().then(sendStatus).catch(function(err) {
               if (err && err.name === "NotAllowedError") {
                 v.muted = true;
@@ -832,6 +847,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               }
             });
           } else {
+            pausedAtMs = Date.now();
             v.pause();
             sendStatus();
           }

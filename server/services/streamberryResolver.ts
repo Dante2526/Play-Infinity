@@ -1231,6 +1231,17 @@ export function buildStreamberryWrapperHtml(
   var userPaused = false;
   var statusInterval = null;
   var hls = null;
+  var pausedAtMs = null;
+  /* Retomada após pausa longa: manifesto/segmentos assinados envelhecem
+     pausados. startLoad na posição recarrega o manifesto antes do erro de
+     fragmento; resetar _netRecoveredOnce devolve o orçamento de recuperação. */
+  function resumeAfterLongPause() {
+    if (pausedAtMs && Date.now() - pausedAtMs > 120000 && hls) {
+      hls._netRecoveredOnce = false;
+      try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch(e) {}
+    }
+    pausedAtMs = null;
+  }
 
   function reportFatal(reason) {
     if (fatalReported) return;
@@ -1315,6 +1326,7 @@ export function buildStreamberryWrapperHtml(
     try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
   });
   v.addEventListener("pause", function() {
+    if (!pausedAtMs) pausedAtMs = Date.now();
     try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
   });
   v.addEventListener("ended", function() {
@@ -1328,9 +1340,10 @@ export function buildStreamberryWrapperHtml(
   window.addEventListener("message", function(event) {
     if (event.source !== window.parent || !event.data) return;
     var d = event.data;
-    if (d.type === "PAUSE" && v) { userPaused = true; v.pause(); sendStatus(); }
+    if (d.type === "PAUSE" && v) { userPaused = true; pausedAtMs = Date.now(); v.pause(); sendStatus(); }
     if (d.type === "PLAY" && v) {
       userPaused = false;
+      resumeAfterLongPause();
       v.play().then(sendStatus).catch(function(err) {
         if (err && err.name === "NotAllowedError") {
           v.muted = true;
@@ -1344,6 +1357,7 @@ export function buildStreamberryWrapperHtml(
     if (d.type === "TOGGLE_PLAY" && v) {
       if (v.paused) {
         userPaused = false;
+        resumeAfterLongPause();
         v.play().then(sendStatus).catch(function(err) {
           if (err && err.name === "NotAllowedError") {
             v.muted = true;
@@ -1355,6 +1369,7 @@ export function buildStreamberryWrapperHtml(
         });
       } else {
         userPaused = true;
+        pausedAtMs = Date.now();
         v.pause();
         sendStatus();
       }

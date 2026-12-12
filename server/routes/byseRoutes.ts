@@ -99,7 +99,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               reportFatal(reason, resume);
             },15000);
             v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
-          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) v.play().catch(function(){}); } else { reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; v.play().catch(function(){}); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) reportFatal(reason); },6000); } } else { reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);

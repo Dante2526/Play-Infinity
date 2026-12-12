@@ -35,6 +35,22 @@ import { useSubtitleAppearance } from "../hooks/useSubtitleAppearance";
 import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
 import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
 import { loadPlayerPrefs, normalizePlaybackRate } from "../utils/playerPrefs";
+import { SkinResumeCover } from "./player/SkinResumeCover";
+import {
+  RESUME_COVER_MAX_MS,
+  RESUME_INTENT_EVENT,
+  RESUME_SPINNER_DELAY_MS,
+  RESUME_TELEMETRY_EVENT,
+  isLongPause,
+  isResumeConfirmedPlaying,
+  pauseBucket,
+  preserveResumePosition,
+  shouldFireResumeIntent,
+  type ResumeIntentDetail,
+  type ResumeIntentReason,
+  type ResumeOutcome,
+  type ResumeTelemetryDetail,
+} from "./player/resumeCover";
 
 export interface NetflixPlayerStatus {
   currentTime: number;
@@ -119,6 +135,13 @@ export interface NetflixPlayerSkinProps {
   nextMovieInfo?: NextMovieInfo | null;
   onPlayNextMovie?: (movie: NextMovieInfo) => void;
   onPlaybackPausedChange?: (paused: boolean) => void;
+  /** Pré-aquecimento opcional: hover/toque/foco no play ou volta visível
+   * durante pausa. Sem esta prop, a skin emite o CustomEvent
+   * 'playinfinity:resume-intent' em window para o modal ligar. */
+  onResumeIntent?: (detail: ResumeIntentDetail) => void;
+  /** Telemetria leve da retomada (faixa de pausa + tempo até playing).
+   * Sem esta prop, emite 'playinfinity:resume-telemetry' em window. */
+  onResumeTelemetry?: (detail: ResumeTelemetryDetail) => void;
   initialBrightness?: number;
 }
 
@@ -190,6 +213,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
+  onResumeIntent,
+  onResumeTelemetry,
   initialBrightness,
 }) => {
   const isEffectiveExternal = Boolean(isExternalPlayer || passThroughClicks);
@@ -214,7 +239,60 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   currentIdentityRef.current = currentIdentity;
 
   const awaitingMetadata = !isEffectiveExternal && playerStatus.duration <= 0 && playerStatus.currentTime <= 0 && playerStatus.readyState < 2;
-  const showMediaLoading = awaitingMetadata || !!playerStatus.buffering;
+
+  // --- Retomada otimista após pausa longa (ver player/resumeCover.ts) ---
+  // Sem acesso ao último frame (iframe cross-origin): a cobertura é
+  // backdrop/poster + posição congelada, spinner só após buffering real
+  // passar do limiar. Estado/refs aqui; início/fim ligados mais abaixo
+  // (transição paused, confirmação via postMessage, timers).
+  const [resumeCover, setResumeCover] = useState<{
+    startedAt: number;
+    pauseMs: number;
+    frozenTime: number;
+    showSpinner: boolean;
+    elapsedMs: number;
+  } | null>(null);
+  const resumeRef = useRef<typeof resumeCover>(null);
+  const pausedSinceRef = useRef(0);
+  const lastResumeIntentAtRef = useRef(0);
+  const endResume = useCallback((outcome: ResumeOutcome, silent = false) => {
+    const resume = resumeRef.current;
+    if (!resume) return;
+    resumeRef.current = null;
+    setResumeCover(null);
+    if (silent) return;
+    const detail: ResumeTelemetryDetail = {
+      pauseBucket: pauseBucket(resume.pauseMs),
+      resumeMs: Math.max(0, Date.now() - resume.startedAt),
+      outcome,
+      serverKey: activeServerKey,
+    };
+    try {
+      window.dispatchEvent(new CustomEvent(RESUME_TELEMETRY_EVENT, { detail }));
+    } catch {}
+    onResumeTelemetry?.(detail);
+  }, [activeServerKey, onResumeTelemetry]);
+  const endResumeRef = useRef(endResume);
+  endResumeRef.current = endResume;
+
+  // Timers da cobertura: spinner após o limiar, relógio do estágio e
+  // failsafe para nunca esconder vídeo/UI de erro por tempo indeterminado.
+  const resumeStartedAt = resumeCover?.startedAt ?? 0;
+  useEffect(() => {
+    if (!resumeStartedAt) return;
+    const spinnerTimer = setTimeout(() => {
+      setResumeCover((r) => (r && r.startedAt === resumeStartedAt ? { ...r, showSpinner: true, elapsedMs: Date.now() - r.startedAt } : r));
+    }, RESUME_SPINNER_DELAY_MS);
+    const stageTimer = setInterval(() => {
+      setResumeCover((r) => (r && r.startedAt === resumeStartedAt ? { ...r, elapsedMs: Date.now() - r.startedAt } : r));
+    }, 500);
+    const failsafeTimer = setTimeout(() => endResumeRef.current("timeout"), RESUME_COVER_MAX_MS);
+    return () => {
+      clearTimeout(spinnerTimer);
+      clearInterval(stageTimer);
+      clearTimeout(failsafeTimer);
+    };
+  }, [resumeStartedAt]);
 
   // Visibilidade dos controles (auto-hide após 2.8s)
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
@@ -474,6 +552,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     });
     setIsSyncStale(false);
     setHasEverSynced(false);
+    resumeRef.current = null;
+    setResumeCover(null);
+    pausedSinceRef.current = 0;
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
   }, [episode, season, mediaId]);
@@ -482,6 +563,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     setAutoplayMutedBanner(false);
     setIsSyncStale(false);
+    resumeRef.current = null;
+    setResumeCover(null);
+    pausedSinceRef.current = 0;
     setIsSeekingTransition(false);
     lastSeekTimeRef.current = 0;
     firstSyncAtRef.current = 0;
@@ -1096,6 +1180,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
         const incomingTime = typeof data.currentTime === "number" ? data.currentTime : null;
 
+        // Retomada confirmada de verdade (frame/avanço, sem buffering):
+        // derruba a cobertura. Eco do PLAY sem frame não confirma.
+        if (resumeRef.current && isResumeConfirmedPlaying({
+          paused: data.paused,
+          buffering: data.buffering,
+          readyState: data.readyState,
+          incomingTime,
+          frozenTime: resumeRef.current.frozenTime,
+        })) {
+          endResumeRef.current("playing");
+        }
+
         // Se o player voltou a reproduzir normalmente no novo ponto após um seek (frente ou trás), encerra a transição imediatamente
         const seekTarget = lastSeekTargetRef.current;
         const seekOrigin = seekOriginTimeRef.current;
@@ -1132,7 +1228,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                 updatedTime = seekTarget;
               }
             } else {
-              updatedTime = incomingTime;
+              // Na janela de retomada, status reiniciado (ex.: 0 ao
+              // recarregar a fonte) não arrasta a posição exibida.
+              updatedTime = preserveResumePosition(prev.currentTime, incomingTime, !!resumeRef.current);
             }
           }
 
@@ -1263,6 +1361,92 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     isTouchDevice,
   });
 
+  // --- Retomada otimista: início/fim pela transição de `paused` ---
+  // Centraliza todos os caminhos de play/pause (botão, voz, PiP,
+  // MediaSession, gesto): o estado otimista já vira no mesmo tick do PLAY.
+  useEffect(() => {
+    if (isEffectiveExternal) return;
+    const now = Date.now();
+    if (playerStatus.paused) {
+      if (resumeRef.current) endResumeRef.current("paused-again");
+      // Só conta como pausa real depois do primeiro sync: a espera inicial
+      // de carregamento é do overlay do modal, não desta cobertura.
+      if (hasEverSynced && pausedSinceRef.current === 0) pausedSinceRef.current = now;
+      return;
+    }
+    const pauseMs = pausedSinceRef.current ? now - pausedSinceRef.current : 0;
+    pausedSinceRef.current = 0;
+    if (hasEverSynced && isLongPause(pauseMs) && !resumeRef.current) {
+      const resume = {
+        startedAt: now,
+        pauseMs,
+        frozenTime: currentTimeRef.current,
+        showSpinner: false,
+        elapsedMs: 0,
+      };
+      resumeRef.current = resume;
+      setResumeCover(resume);
+    }
+  }, [playerStatus.paused, hasEverSynced, isEffectiveExternal]);
+
+  // Spinner de buffering com limiar: pausa curta/stall breve não pisca
+  // spinner; só buffering real além de RESUME_SPINNER_DELAY_MS mostra.
+  // (awaitingMetadata inicial continua imediato, como antes.)
+  const [bufferingSpinnerVisible, setBufferingSpinnerVisible] = useState(false);
+  useEffect(() => {
+    if (!playerStatus.buffering || !hasEverSynced || playerStatus.duration <= 0) {
+      setBufferingSpinnerVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => setBufferingSpinnerVisible(true), RESUME_SPINNER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [playerStatus.buffering, hasEverSynced, playerStatus.duration]);
+  const showMediaLoading =
+    awaitingMetadata || (!!playerStatus.buffering && bufferingSpinnerVisible && !resumeCover);
+
+  // Durante a retomada os controles não somem/piscam: ficam visíveis e o
+  // auto-hide só recomeça quando o playing confirma (ou a cobertura cai).
+  const wasResumingRef = useRef(false);
+  useEffect(() => {
+    if (resumeCover) {
+      wasResumingRef.current = true;
+      setControlsVisible(true);
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    } else if (wasResumingRef.current) {
+      wasResumingRef.current = false;
+      if (!playerStatus.paused) handleUserActivity();
+    }
+  }, [resumeCover, playerStatus.paused, handleUserActivity]);
+
+  // Pré-aquecimento: intenção de retomar (hover/toque/foco no play, volta
+  // visível) sem dar play. A frente A/modal escuta a prop ou o CustomEvent
+  // para renovar URL/prefetch do servidor antes do clique.
+  const fireResumeIntent = useCallback((reason: ResumeIntentReason) => {
+    if (isEffectiveExternal || !playerStatus.paused || !hasEverSynced || !pausedSinceRef.current) return;
+    const now = Date.now();
+    const pauseMs = now - pausedSinceRef.current;
+    if (!shouldFireResumeIntent(pauseMs, now - lastResumeIntentAtRef.current)) return;
+    lastResumeIntentAtRef.current = now;
+    const detail: ResumeIntentDetail = {
+      reason,
+      pauseMs,
+      position: currentTimeRef.current,
+      serverKey: activeServerKey,
+    };
+    try {
+      window.dispatchEvent(new CustomEvent(RESUME_INTENT_EVENT, { detail }));
+    } catch {}
+    onResumeIntent?.(detail);
+  }, [isEffectiveExternal, playerStatus.paused, hasEverSynced, activeServerKey, onResumeIntent]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") fireResumeIntent("visible");
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [fireResumeIntent]);
+
   // Play / Pause
   // Atualiza o estado local de forma otimista (resposta instantânea na UI),
   // mas isso é só um "palpite" até o iframe confirmar via postMessage.
@@ -1312,6 +1496,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     lastSeekTargetRef.current = newTarget;
     lastSeekTimeRef.current = Date.now();
     sendCommand({ type: "SEEK_RELATIVE", seconds, time: newTarget, resumePlay: shouldResume });
+    // Seek durante a cobertura: a posição congelada acompanha o alvo.
+    if (resumeRef.current) {
+      resumeRef.current = { ...resumeRef.current, frozenTime: newTarget };
+      setResumeCover(resumeRef.current);
+    }
     setPlayerStatus((p) => ({ ...p, currentTime: newTarget }));
     setIsSeekingTransition(true);
     if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
@@ -1455,7 +1644,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Cálculos da timeline
   const hasValidDuration = playerStatus.duration > 0 && !isNaN(playerStatus.duration) && playerStatus.duration !== Infinity;
-  const displayCurrentTime = isScrubbing ? scrubTime : playerStatus.currentTime;
+  const displayCurrentTime = isScrubbing
+    ? scrubTime
+    : resumeCover
+      ? resumeCover.frozenTime
+      : playerStatus.currentTime;
   const duration = hasValidDuration ? playerStatus.duration : 0;
   const remainingTime = hasValidDuration ? Math.max(0, duration - displayCurrentTime) : 0;
   const playedPercent = hasValidDuration && duration > 0 ? Math.min(100, Math.max(0, (displayCurrentTime / duration) * 100)) : 0;
@@ -1595,6 +1788,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               : "transparent",
         }}
       />
+
+      {/* Cobertura de retomada após pausa longa (backdrop/poster + posição
+          congelada) no lugar da tela preta; spinner só após o limiar. */}
+      {resumeCover && (
+        <SkinResumeCover
+          imageUrl={backdropUrl || posterUrl || imageUrl}
+          title={title}
+          positionLabel={formatTime(resumeCover.frozenTime)}
+          showSpinner={resumeCover.showSpinner}
+          elapsedMs={resumeCover.elapsedMs}
+        />
+      )}
 
       {/* Clique simples no fundo para Play/Pause e Gestos Touch Mobile */}
       <div
@@ -1766,6 +1971,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         playerStatus={playerStatus}
         handleSeekRelative={handleSeekRelative}
         handleTogglePlay={handleTogglePlay}
+        isResuming={!!resumeCover}
+        onResumeIntent={fireResumeIntent}
       />
 
       {/* ========================================================

@@ -1,5 +1,7 @@
 import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
+import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
+import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
@@ -1231,6 +1233,225 @@ export function VideoPlayerModal({
   const silentFallbackRef = useRef(handleSilentFallback);
   silentFallbackRef.current = handleSilentFallback;
 
+  // ── Retomada após pausa longa (Frente A) ──────────────────────────────
+  // Pausa intencional não é stall: enquanto pausado, renovamos/aquecemos a
+  // fonte em background (endpoint leve, sem tocar áudio/vídeo e sem trocar
+  // de servidor); ao dar PLAY após pausa longa, um watchdog curto confirma
+  // que o relógio avançou — senão, fallback rápido preservando a posição.
+  // `isResuming` é exposto à skin via evento `playinfinity:resume-state`
+  // (detail: { isResuming, serverKey }); a frente da skin pode consumi-lo
+  // ou declarar a prop opcional `isResuming?: boolean` — o modal passa a
+  // enviá-la assim que ela existir no contrato (hoje passá-la quebraria o
+  // tsc, pois NetflixPlayerSkinProps não a declara).
+  const [isResuming, setIsResuming] = useState(false);
+  const resumeRef = useRef<{
+    lastRenewAt: number | null;
+    renewedOk: boolean;
+    renewInFlight: boolean;
+    episodeRetried: boolean;
+    intentAt: number | null;
+    pausedMsAtIntent: number;
+    positionAtIntent: number;
+    serverKeyAtIntent: string;
+    timer: ReturnType<typeof setInterval> | null;
+  }>({ lastRenewAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", timer: null });
+  const resumeIdentityRef = useRef({ isOpen, error, selectedServerKey, id: 0, type: "movie" as "movie" | "tv", season, episode, name: "" });
+  resumeIdentityRef.current = {
+    isOpen,
+    error,
+    selectedServerKey,
+    id: Number(effectiveMovieId || tmdbId || resolvedId) || 0,
+    type: isSeries ? "tv" : "movie",
+    season,
+    episode,
+    name: title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "",
+  };
+
+  const publishResumeState = useCallback((resuming: boolean, serverKey: string) => {
+    setIsResuming(resuming);
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:resume-state", { detail: { isResuming: resuming, serverKey } }));
+    } catch { /* evento é só p/ a skin; ausência não quebra a retomada */ }
+  }, []);
+
+  const reportResumeTelemetry = useCallback((outcome: ResumeOutcome) => {
+    const r = resumeRef.current;
+    if (!r.intentAt) return;
+    const telemetry = buildResumeTelemetry({
+      serverKey: r.serverKeyAtIntent || resumeIdentityRef.current.selectedServerKey,
+      pausedMs: r.pausedMsAtIntent,
+      resumeMs: Date.now() - r.intentAt,
+      outcome,
+      renewedWhilePaused: r.renewedOk,
+    });
+    console.info("[resume-telemetry]", telemetry);
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:resume-telemetry", { detail: telemetry }));
+    } catch { /* telemetria local, sem dado sensível */ }
+  }, []);
+
+  const stopResumeWatchdog = useCallback(() => {
+    const r = resumeRef.current;
+    if (r.timer) { clearInterval(r.timer); r.timer = null; }
+    r.intentAt = null;
+    publishResumeState(false, resumeIdentityRef.current.selectedServerKey);
+  }, [publishResumeState]);
+
+  // Renovação/aquecimento em background enquanto pausado. Nunca troca de
+  // servidor nem mexe no iframe: só mantém token/manifesto/resolução quentes
+  // no backend p/ o PLAY não pagar a renovação fria (tela preta + spinner).
+  const renewWhilePaused = useCallback(async (force = false) => {
+    const r = resumeRef.current;
+    const identity = resumeIdentityRef.current;
+    if (!identity.isOpen || identity.error || r.renewInFlight || isOfflineMediaRef.current) return;
+    if (!pausedAtRef.current || !hasPlayedRef.current) return;
+    const now = Date.now();
+    // force = intenção de retomar (hover/toque/foco no play, via evento da
+    // skin): pré-aquece mesmo antes do limiar de pausa longa, respeitando
+    // um cooldown curto p/ não martelar o endpoint a cada hover.
+    const forceCooldownOk = !r.lastRenewAt || now - r.lastRenewAt >= 60_000;
+    if (force ? !forceCooldownOk : !shouldRenewWhilePaused({
+      serverKey: identity.selectedServerKey,
+      pausedMs: now - pausedAtRef.current,
+      lastRenewAt: r.lastRenewAt,
+      now,
+      visible: typeof document === "undefined" || document.visibilityState === "visible",
+    })) return;
+    const url = buildRenewalUrl(identity.selectedServerKey, identity);
+    if (!url) return;
+    r.renewInFlight = true;
+    r.lastRenewAt = now;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}${url}`, {
+        signal: controller.signal,
+        cache: "no-store",
+        headers: resumeProfileFor(identity.selectedServerKey).strategy === "manifest"
+          ? { Range: "bytes=0-0" }
+          : { Accept: "application/json" },
+      });
+      // Manifesto/Range: só os headers importam; abortar o corpo evita
+      // baixar mídia em background.
+      try { await res.body?.cancel(); } catch { /* corpo já encerrado */ }
+      if (res.ok || res.status === 206) r.renewedOk = true;
+    } catch {
+      // Falha de aquecimento não é erro do player: o watchdog de retomada
+      // decide no PLAY. Não marcar servidor como indisponível por isto.
+    } finally {
+      clearTimeout(deadline);
+      r.renewInFlight = false;
+    }
+  }, []);
+
+  // Arma o watchdog quando o usuário pede PLAY após pausa longa (intenção
+  // via skin ou status paused=false). Só confirma avanço real do relógio.
+  const armResumeWatchdog = useCallback((pausedMs: number) => {
+    const r = resumeRef.current;
+    const serverKey = resumeIdentityRef.current.selectedServerKey;
+    if (r.timer || !isLongPause(serverKey, pausedMs)) return;
+    r.intentAt = Date.now();
+    r.pausedMsAtIntent = pausedMs;
+    r.positionAtIntent = lastKnownTimeRef.current;
+    r.serverKeyAtIntent = serverKey;
+    const renewedRecently = r.renewedOk && !!r.lastRenewAt && Date.now() - r.lastRenewAt < resumeProfileFor(serverKey).renewalCooldownMs;
+    const deadlineMs = resumeDeadlineMs(serverKey, renewedRecently);
+    publishResumeState(true, serverKey);
+    r.timer = setInterval(() => {
+      if (!r.intentAt) return;
+      const decision = decideResumeWatchdog({
+        elapsedMs: Date.now() - r.intentAt,
+        deadlineMs,
+        advancedSec: lastKnownTimeRef.current - r.positionAtIntent,
+        // Pausou de novo = intenção do usuário, nunca stall/fallback.
+        userPausedAgain: !!pausedAtRef.current && pausedAtRef.current > (r.intentAt || 0),
+      });
+      if (decision === "wait") return;
+      if (decision === "resumed") {
+        reportResumeTelemetry("resumed");
+        r.episodeRetried = false;
+        r.renewedOk = false;
+        stopResumeWatchdog();
+        return;
+      }
+      if (decision === "cancelled") {
+        reportResumeTelemetry("cancelled");
+        stopResumeWatchdog();
+        return;
+      }
+      // Fallback rápido: fonte atual não retomou no prazo. Um reload do
+      // mesmo servidor (renovação completa) quando ainda não tentado neste
+      // episódio de pausa; depois, alternativa preparada — posição via
+      // handleSilentFallback/handleServerSwitch (?t=/seek), como já era.
+      reportResumeTelemetry("fallback");
+      const shouldRetrySame = !r.episodeRetried && resumeProfileFor(serverKey).strategy !== "none";
+      r.episodeRetried = true;
+      stopResumeWatchdog();
+      if (shouldRetrySame) {
+        retrySameServerRef.current = false;
+        forceRetrySameServerRef.current = true;
+      }
+      console.warn(`[VideoPlayerModal] Retomada após pausa longa não avançou em ${deadlineMs}ms (${serverKey}). Fallback rápido preservando posição.`);
+      void silentFallbackRef.current();
+    }, 500);
+  }, [publishResumeState, reportResumeTelemetry, stopResumeWatchdog]);
+  const armResumeWatchdogRef = useRef(armResumeWatchdog);
+  armResumeWatchdogRef.current = armResumeWatchdog;
+
+  // Tick de renovação enquanto pausado + pré-aquecimento ao voltar
+  // aba/app visível (timers em background são estrangulados pelo SO).
+  useEffect(() => {
+    if (!isOpen) return;
+    const tick = setInterval(() => { void renewWhilePaused(); }, 15_000);
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!pausedAtRef.current) return;
+      // Fonte pode ter expirado com a aba oculta: renova já (cooldown do
+      // perfil continua valendo) e pede status fresco ao iframe.
+      void renewWhilePaused();
+      try { iframeRef.current?.contentWindow?.postMessage({ type: "REQUEST_STATUS" }, "*"); } catch { /* iframe pode estar trocando */ }
+    };
+    // Intenção de retomar publicada pela skin (hover/toque/foco no play ou
+    // voltar visível, pausado há >=3s): pré-aquece a fonte antes do PLAY.
+    const onResumeIntent = () => { if (pausedAtRef.current) void renewWhilePaused(true); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    window.addEventListener("pageshow", onVisible);
+    window.addEventListener("playinfinity:resume-intent", onResumeIntent);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("pageshow", onVisible);
+      window.removeEventListener("playinfinity:resume-intent", onResumeIntent);
+    };
+  }, [isOpen, renewWhilePaused]);
+
+  // Intenção de PLAY publicada pela skin na window (sendCommand também faz
+  // window.postMessage): arma o watchdog antes mesmo do status confirmar.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onIntent = (event: MessageEvent) => {
+      if (event.source !== window || isOfflineMediaRef.current) return;
+      const type = event.data?.type;
+      if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
+        armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
+      }
+    };
+    window.addEventListener("message", onIntent);
+    return () => window.removeEventListener("message", onIntent);
+  }, [isOpen]);
+
+  // Fechar/trocar de conteúdo encerra o episódio de pausa sem fallback.
+  useEffect(() => {
+    if (!isOpen) {
+      stopResumeWatchdog();
+      resumeRef.current.lastRenewAt = null;
+      resumeRef.current.renewedOk = false;
+      resumeRef.current.episodeRetried = false;
+    }
+  }, [isOpen, stopResumeWatchdog]);
+
   // Guarda reativa: se blockedServerKeys atualizar e o servidor ativo estiver bloqueado,
   // troca imediatamente para o primeiro servidor elegível válido.
   useEffect(() => {
@@ -1636,9 +1857,18 @@ export function VideoPlayerModal({
         // 3. Aplica o cronômetro (nunca mata um player que retomou reprodução normalmente após pausa;
         // se o token realmente tiver expirado, o próprio player/watchdog reage ao erro/travamento real)
         if (isPaused === true) {
-          if (!pausedAtRef.current) pausedAtRef.current = Date.now();
+          if (!pausedAtRef.current) {
+            pausedAtRef.current = Date.now();
+            // Novo episódio de pausa: um reload de renovação volta a ser
+            // permitido se a retomada falhar.
+            resumeRef.current.episodeRetried = false;
+            resumeRef.current.renewedOk = false;
+          }
         } else if (isPaused === false) {
           hasPlayedRef.current = true;
+          // PLAY direto no embed (sem intenção via skin): arma o watchdog
+          // de retomada com a duração da pausa antes de limpar o relógio.
+          if (pausedAtRef.current) armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
           pausedAtRef.current = null;
         }
 
@@ -1869,7 +2099,24 @@ export function VideoPlayerModal({
           forceRetrySameServerRef.current = false;
         }
 
-        if (fallbackAttemptsRef.current.has(selectedServerKey)) {
+        // Erro logo após PLAY de pausa longa: mesmo com a renovação interna
+        // do iframe esgotada, um reload completo do MESMO servidor (sessão/
+        // token novos, posição preservada) costuma retomar — uma vez por
+        // episódio de pausa, antes de trocar de servidor.
+        if (
+          resumeRef.current.intentAt &&
+          Date.now() - resumeRef.current.intentAt < 20_000 &&
+          !resumeRef.current.episodeRetried &&
+          resumeProfileFor(selectedServerKey).strategy !== "none"
+        ) {
+          resumeRef.current.episodeRetried = true;
+          retrySameServerRef.current = false;
+          forceRetrySameServerRef.current = true;
+          reportResumeTelemetry("error");
+          stopResumeWatchdog();
+        }
+
+        if (fallbackAttemptsRef.current.has(selectedServerKey) && !forceRetrySameServerRef.current) {
           // Beco sem saída silencioso vira tela de erro com retry: sem
           // isso, nada acontecia — sem fallback e sem mensagem.
           setActiveIframeUrl(null);
@@ -2544,6 +2791,7 @@ export function VideoPlayerModal({
         >
           {/* Inner Viewport Rotacionável para modo Paisagem (Widescreen Deitado) no Celular */}
           <div
+            data-resuming={isResuming || undefined}
             style={
               (isRotated && !isNativePiP)
                 ? {
