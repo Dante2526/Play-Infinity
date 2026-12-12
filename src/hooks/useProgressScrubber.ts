@@ -5,9 +5,11 @@ import { getTimelinePreviewImages } from "../services/tmdb";
 // Scrubber da timeline da skin: estado de arraste/hover, previews TMDB
 // LAZY (só busca no primeiro hover/toque na timeline, sem pré-carregar
 // imagens: a maioria nunca faz scrub e não deve pagar rede/GPU por isso).
-// Honestidade: os stills do TMDB são ilustrativos — podem ser de outro
-// episódio/backdrop da série, NÃO o frame exato do segundo apontado.
-// Quem renderiza deve rotular (ScrubPreviewCard isIllustrative).
+// Honestidade: os stills do TMDB são ilustrativos — série só traz stills
+// do episódio específico e filme só backdrops do título, mas nenhum tem
+// timestamp, então NÃO é o frame exato do segundo apontado. Quem
+// renderiza deve rotular (ScrubPreviewCard isIllustrative + badge de
+// origem). Frame real exige storyboard (player/storyboard.ts).
 // seek absoluto ao soltar (com transição e resume) e listeners globais
 // enquanto arrasta. Extraído de NetflixPlayerSkin.tsx (Fase 2 da
 // refatoração, sem mudança de comportamento).
@@ -269,7 +271,7 @@ export function useProgressScrubber({
     hoverPosPercent,
     progressBarRef,
     timelinePreviews,
-    // Stills TMDB não são o frame do segundo: rotular como ilustrativo.
+    // Stills TMDB (do episódio/filme) não são o frame do segundo.
     timelinePreviewsAreIllustrative: true as const,
     requestTimelinePreviews,
     handleProgressBarMouseMove,

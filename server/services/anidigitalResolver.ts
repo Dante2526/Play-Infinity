@@ -28,6 +28,7 @@
  */
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import {
   classifyHttpFailureStatus,
   negativeCacheTtlMs,
@@ -1301,6 +1302,8 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   var v = document.getElementById("video");
   ${buildPlayerAudioNormalizerScript("v")}
   var streamUrl = ${JSON.stringify(streamUrl)};
+  window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
+  ${SCRUB_CAPTURE_SCRIPT}
   var initialSeek = ${Number(initialTime) || 0};
   var audioMode = ${JSON.stringify(audio)};
   var fatalReported = false;

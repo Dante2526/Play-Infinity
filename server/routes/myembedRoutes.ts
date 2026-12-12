@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { signProxyUrl } from "../utils/helpers";
 import {
   isManualPlayerflixBlock,
@@ -280,6 +281,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       window.confirm = function() { return false; };
 
       var hlsUrl = "${proxiedStreamUrl}";
+      window.__PI_SCRUB_SOURCE__ = { url: hlsUrl, kind: "hls" };
+      ${SCRUB_CAPTURE_SCRIPT}
 
       ${ARTPLAYER_VOLUME_FIX_SNIPPET}
       var art = new Artplayer({

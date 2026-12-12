@@ -4,6 +4,7 @@ import { createStreamtapeRecovery } from "../services/streamtapeRecovery";
 import { createStreamtapeResolver } from "../services/streamtapeResolver";
 import { createStreamtapeSourcePool } from "../services/streamtapeSources";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getStreamtapeSources } from "../services/catalogueSources";
 
@@ -190,6 +191,8 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       var readySent = false;
       var initialSeek = ${initialTime};
       var streamUrl = ${JSON.stringify(streamUrl)};
+      window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
+      ${SCRUB_CAPTURE_SCRIPT}
 
       function tryAutoPlay() {
         if (!v || userPaused || hasEverPlayed || !(v.currentSrc || v.src)) return;

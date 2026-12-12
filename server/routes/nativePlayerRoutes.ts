@@ -5,6 +5,7 @@
  * de Continuar Assistindo ainda podem apontar para ela.
  */
 import { Router } from "express";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 
 const router = Router();
 
@@ -73,6 +74,8 @@ router.get("/api/native-player", async (req, res) => {
     }
 
     var rawUrl = decodeURIComponent('${encodedUrl}');
+    window.__PI_SCRUB_SOURCE__ = { url: rawUrl, kind: /\\.m3u8(\\?|$)/i.test(rawUrl) ? 'hls' : 'mp4' };
+    ${SCRUB_CAPTURE_SCRIPT}
     initVideo(rawUrl);
     window.addEventListener('message', function(e) {
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {

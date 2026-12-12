@@ -20,6 +20,8 @@ import { useVerticalSlider } from "../hooks/useVerticalSlider";
 import { useSubtitleCues } from "../hooks/useSubtitleCues";
 import { usePlayerGestures } from "../hooks/usePlayerGestures";
 import { useProgressScrubber } from "../hooks/useProgressScrubber";
+import { useScrubThumbnails } from "../hooks/useScrubThumbnails";
+import { resolveScrubPreview } from "./player/scrubThumbnails";
 import { PiP } from "../utils/pipPlugin";
 import { SkinLockOverlay } from "./player/SkinLockOverlay";
 import { SkinTopBar } from "./player/SkinTopBar";
@@ -453,6 +455,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       beginOptimisticSeek("scrub", currentTimeRef.current, time, !playerStatus.paused);
       setPlayerStatus((p) => ({ ...p, currentTime: time }));
     },
+  });
+
+  // Frame REAL da prévia do scrub: pedido ao wrapper same-origin com
+  // dwell por bucket de 10s (ver hooks/useScrubThumbnails). WatchPlay
+  // (mídia cross-origin) e player externo ficam fora: só o still
+  // ilustrativo do episódio. Reset ao trocar título/episódio/servidor.
+  const { realThumbnail } = useScrubThumbnails({
+    iframeRef,
+    targetTime: hoverTime ?? (isScrubbing ? scrubTime : null),
+    duration: playerStatus.duration,
+    identityKey: `${currentIdentity}:${activeServerKey}`,
+    enabled: !isEffectiveExternal && activeServerKey !== "srv_watchplay",
   });
 
   // --- Seek otimista sem loading (ver player/optimisticSeek.ts) ---
@@ -2006,8 +2020,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Miniatura da cena correspondente ao ponto da timeline (hover ou touch)
   const previewThumbnail = useMemo(() => {
-    // Só stills da timeline (ilustrativos, rotulados no card); nunca still
-    // de outro episódio/backdrop como se fosse a cena do segundo.
+    // Stills ilustrativos do episódio específico (série) ou backdrops do
+    // filme, rotulados no card. Sem timestamp no TMDB, o índice
+    // proporcional NÃO é a cena daquele segundo — é só ilustração do
+    // título/episódio. Com 1 still, ele aparece em toda a timeline.
     if (timelinePreviews.length > 0 && hoverPosPercent !== null && hoverPosPercent !== undefined) {
       const idx = Math.min(
         timelinePreviews.length - 1,
@@ -2017,6 +2033,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
     return null;
   }, [timelinePreviews, hoverPosPercent]);
+
+  // Frame real do bucket exato tem prioridade e não é ilustrativo;
+  // sem ele ainda (capturando/falhou/servidor fora), still do episódio
+  // rotulado como ilustrativo.
+  const scrubPreview = resolveScrubPreview(realThumbnail, previewThumbnail);
 
   // Posição horizontal do card com clamp nas laterais para nunca vazar da tela
   const clampedPosPercent = useMemo(() => {
@@ -2383,7 +2404,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
                   className="absolute -top-28 sm:-top-36 -translate-x-1/2 z-50 pointer-events-none flex flex-col items-center animate-in fade-in zoom-in-95 duration-150 origin-bottom"
                   style={{ left: `${clampedPosPercent}%` }}
                 >
-                  <ScrubPreviewCard thumbnailUrl={previewThumbnail} timeLabel={formatTime(hoverTime ?? scrubTime)} isIllustrative />
+                  <ScrubPreviewCard thumbnailUrl={scrubPreview.url} timeLabel={formatTime(hoverTime ?? scrubTime)} badgeLabel={scrubPreview.url ? (scrubPreview.isIllustrative ? (isSeries ? "Deste episódio" : "Do filme") : "Frame real") : undefined} isIllustrative={scrubPreview.isIllustrative} />
                   {/* Triângulo Indicador da Agulha */}
                   <div className="w-2 h-2 bg-neutral-950 border-r border-b border-white/20 rotate-45 -mt-1 shadow-md" />
                 </div>

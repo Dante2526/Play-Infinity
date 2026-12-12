@@ -1,5 +1,6 @@
 import { solveBysePowAsync } from "./pow";
 import { buildSilentPlayerErrorPage } from "../playerErrorPage";
+import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
 
 /**
@@ -1248,7 +1249,9 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
     var v = document.getElementById("video");
     ${buildPlayerAudioNormalizerScript("v")}
 
-    var streamUrl = ${JSON.stringify(streamUrl)};
+    var streamUrl = ${JSON.stringify(streamUrl)};
+    window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
+    ${SCRUB_CAPTURE_SCRIPT}
 
     var initialSeek = ${Number(initialTime) || 0};
 

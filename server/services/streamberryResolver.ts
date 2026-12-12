@@ -26,6 +26,7 @@ import {
   type HttpFailureKind,
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
 
@@ -1223,6 +1224,8 @@ export function buildStreamberryWrapperHtml(
   var v = document.getElementById("video");
   ${buildPlayerAudioNormalizerScript("v")}
   var streamUrl = ${safeStreamUrl};
+  window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
+  ${SCRUB_CAPTURE_SCRIPT}
   var initialSeek = ${safeSeek};
   var audioMode = ${safeAudio};
   var fatalReported = false;

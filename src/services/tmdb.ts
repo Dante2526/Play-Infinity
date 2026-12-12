@@ -1200,7 +1200,25 @@ export const getTrailer = async (id: number, type: 'movie' | 'tv'): Promise<Trai
 };
 
 /**
- * Retorna lista de miniaturas de cenas reais (stills ou backdrops) para a barra de progresso (scrubber)
+ * Miniaturas ILUSTRATIVAS para a barra de progresso (scrubber).
+ *
+ * Honestidade (reclamação do dono: "não é do episódio específico"):
+ * - Série: SOMENTE stills do episódio específico (temporada resolvida
+ *   fonte→TMDB + episódio). NUNCA completa com stills de outros episódios
+ *   da temporada nem com backdrops da série — antes, com <8 stills, a
+ *   lista misturava outros episódios/backdrops e a prévia mostrava cena
+ *   de outro episódio como se fosse deste. Sem still do episódio (ou sem
+ *   temporada/episódio), retorna [] e o card mostra só o tempo.
+ * - Filme: backdrops são cenas do próprio título (sem risco de outro
+ *   título/episódio), então são mantidos — mas também sem timestamp.
+ * - Nenhuma imagem do TMDB tem timestamp: a ordem devolvida é a do TMDB
+ *   (sem significado temporal) e o mapeamento proporcional na skin é
+ *   apenas ilustrativo. Quem renderiza DEVE rotular (ScrubPreviewCard
+ *   isIllustrative + badge "Deste episódio"/"Do filme"). Prévia real do
+ *   segundo exige storyboard do arquivo (ver player/storyboard.ts).
+ * - 1 still só: retorna esse still; a skin o mostra em toda a timeline
+ *   rotulado como imagem ilustrativa deste episódio — não finge frames
+ *   diferentes por posição.
  */
 export const getTimelinePreviewImages = async (
   tmdbId: number,
@@ -1212,70 +1230,39 @@ export const getTimelinePreviewImages = async (
     if (!tmdbId || isNaN(Number(tmdbId))) return [];
     const isTv = mediaType === 'tv' || mediaType === 'series';
     const collected: string[] = [];
+    const pushUnique = (filePath: unknown) => {
+      if (typeof filePath !== 'string' || !filePath) return;
+      const fullUrl = `https://image.tmdb.org/t/p/w300${filePath.startsWith('/') ? filePath : `/${filePath}`}`;
+      if (!collected.includes(fullUrl)) collected.push(fullUrl);
+    };
 
-    if (isTv && season && episode) {
+    if (isTv) {
+      // Série sem temporada/episódio válidos: nenhuma prévia. (Antes caía
+      // no ramo de filme e buscava /movie/{id}/images — outro título.)
+      // Temporada/episódio 0 (especiais) são válidos no TMDB.
+      if (!Number.isInteger(season) || !Number.isInteger(episode) || (season as number) < 0 || (episode as number) < 0) {
+        return [];
+      }
       // A numeração da fonte pode diferir do TMDB (ex.: Lupin fonte S4 = T3) —
-      // resolve a temporada real antes de montar as URLs de still.
-      const tmdbSeason = await resolveTmdbSeasonNumber(tmdbId, season);
-
-      // 1. Tenta stills reais do episódio específico
+      // resolve a temporada real antes de montar a URL de stills. O número
+      // do episódio vai como está: não há mapeamento de episódio fonte→TMDB
+      // disponível aqui (limitação conhecida quando a fonte funde partes).
+      const tmdbSeason = await resolveTmdbSeasonNumber(tmdbId, season as number);
       const epUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}/episode/${episode}/images`;
       const epOutcome = await fetchTmdbRaw<any>(epUrl);
-      if (epOutcome.ok && epOutcome.data?.stills && epOutcome.data.stills.length > 0) {
-        epOutcome.data.stills.forEach((img: any) => {
-          if (img && img.file_path) {
-            collected.push(`https://image.tmdb.org/t/p/w300${img.file_path}`);
-          }
-        });
+      if (epOutcome.ok && Array.isArray(epOutcome.data?.stills)) {
+        epOutcome.data.stills.forEach((img: any) => pushUnique(img?.file_path));
       }
-
-      // 2. Se tiver menos de 8 imagens, busca os stills dos episódios da temporada
-      if (collected.length < 8) {
-        const seasonUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}`;
-        const seasonOutcome = await fetchTmdbRaw<any>(seasonUrl);
-        if (seasonOutcome.ok && seasonOutcome.data?.episodes && seasonOutcome.data.episodes.length > 0) {
-          seasonOutcome.data.episodes.forEach((ep: any) => {
-            if (ep && ep.still_path) {
-              const fullUrl = `https://image.tmdb.org/t/p/w300${ep.still_path}`;
-              if (!collected.includes(fullUrl)) {
-                collected.push(fullUrl);
-              }
-            }
-          });
-        }
-      }
-
-      // 3. Se ainda tiver poucas imagens, enriquece com os backdrops de cenas da série
-      if (collected.length < 8) {
-        const tvUrl = `/api/tmdb/tv/${tmdbId}/images`;
-        const tvOutcome = await fetchTmdbRaw<any>(tvUrl);
-        if (tvOutcome.ok && tvOutcome.data?.backdrops && tvOutcome.data.backdrops.length > 0) {
-          tvOutcome.data.backdrops.slice(0, 20).forEach((img: any) => {
-            if (img && img.file_path) {
-              const fullUrl = `https://image.tmdb.org/t/p/w300${img.file_path}`;
-              if (!collected.includes(fullUrl)) {
-                collected.push(fullUrl);
-              }
-            }
-          });
-        }
-      }
-    } else {
-      // Filmes: backdrops de cenas reais do filme
-      const movieUrl = `/api/tmdb/movie/${tmdbId}/images`;
-      const movieOutcome = await fetchTmdbRaw<any>(movieUrl);
-      if (movieOutcome.ok && movieOutcome.data?.backdrops && movieOutcome.data.backdrops.length > 0) {
-        movieOutcome.data.backdrops.slice(0, 30).forEach((img: any) => {
-          if (img && img.file_path) {
-            collected.push(`https://image.tmdb.org/t/p/w300${img.file_path}`);
-          }
-        });
-      }
-    }
-
-    if (collected.length > 0) {
       return collected;
     }
+
+    // Filme: backdrops do próprio filme (ilustrativos, sem timestamp).
+    const movieUrl = `/api/tmdb/movie/${tmdbId}/images`;
+    const movieOutcome = await fetchTmdbRaw<any>(movieUrl);
+    if (movieOutcome.ok && Array.isArray(movieOutcome.data?.backdrops)) {
+      movieOutcome.data.backdrops.slice(0, 30).forEach((img: any) => pushUnique(img?.file_path));
+    }
+    return collected;
   } catch (err) {
     console.warn(`[getTimelinePreviewImages] Erro ao carregar imagens de prévia:`, err);
   }

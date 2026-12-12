@@ -7,6 +7,7 @@ import { proxyMixdropVideo, isMixdropMediaUrl } from "../services/mixdropProxy";
 import { createMixdropRecovery } from "../services/mixdropRecovery";
 import { createMediaSourcePool } from "../services/mediaSourcePool";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getMixdropSources } from "../services/catalogueSources";
@@ -360,6 +361,8 @@ const router = Router();
             (function() {
               window.parent.postMessage({ type: 'WATCHPLAY_SOURCE', provider: 'mixdrop', fileId: ${scriptJson(fileId)}, source: ${scriptJson(selected?.source || 'direct')}, playerFrameUrl: window.location.href }, '*');
               var videoUrl = ${JSON.stringify(streamUrl)};
+              window.__PI_SCRUB_SOURCE__ = { url: videoUrl, kind: "mp4" };
+              ${SCRUB_CAPTURE_SCRIPT}
               var posterUrl = ${JSON.stringify(posterUrl)};
               var initialResumeAt = ${Math.max(0, Number(req.query.t) || 0)};
               var resumeAt = ${Math.max(0, Number(req.query.t) || 0)};

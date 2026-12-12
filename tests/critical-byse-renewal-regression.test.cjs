@@ -55,6 +55,9 @@ function makePlayer() {
   };
   const sandbox = {
     v, posted,
+    // Browser global the wrapper script runs with; renewal now also
+    // publishes the fresh source for scrub capture on window.
+    window: {},
     renewing: false, pausedAt: null, pausedPosition: 100, initialSeek: 0,
     desiredPaused: false, appliedInitial: true, streamUrl: '',
     Date: { now: () => now },
@@ -82,7 +85,7 @@ function makePlayer() {
     listeners[k] = events.filter(e => !e.once);
     for (const e of events) e.fn();
   };
-  return { api, v, posted, flush, advance, emit, fetches: () => fetchCalls };
+  return { api, v, posted, flush, advance, emit, fetches: () => fetchCalls, window: sandbox.window };
 }
 
 test('source no longer gates renewal on a single per-session attempt', () => {
@@ -117,6 +120,10 @@ test('metadata arriving before the guard completes renewal with no fatal', async
   const p = makePlayer();
   p.api.reportFatal('manifest expired');
   await p.flush();
+  // Field-wise: the object is created inside the vm realm.
+  assert.equal(p.window.__PI_SCRUB_SOURCE__?.url, '/api/byse-stream?ticket=1',
+    'renewal publishes the fresh source for scrub capture');
+  assert.equal(p.window.__PI_SCRUB_SOURCE__?.kind, 'hls');
   p.v.currentTime = 0;
   p.emit('loadedmetadata');
   assert.equal(p.api.state().renewing, false);

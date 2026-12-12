@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { validateSafeUrl } from "../utils/helpers";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
@@ -212,6 +213,8 @@ const router = Router();
             <script>
               (function() {
                 var hlsUrl = "${proxiedStreamUrl}";
+                window.__PI_SCRUB_SOURCE__ = { url: hlsUrl, kind: "hls" };
+                ${SCRUB_CAPTURE_SCRIPT}
 
                 ${ARTPLAYER_VOLUME_FIX_SNIPPET}
                 var art = new Artplayer({
@@ -751,6 +754,8 @@ const router = Router();
               <script>
                 (function() {
                   var hlsUrl = "${proxiedStreamUrl}";
+                  window.__PI_SCRUB_SOURCE__ = { url: hlsUrl, kind: "hls" };
+                  ${SCRUB_CAPTURE_SCRIPT}
                   var subUrl = "${proxiedSubUrl}";
                   
                   var subtitles = [];

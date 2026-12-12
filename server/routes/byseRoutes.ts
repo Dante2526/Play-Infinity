@@ -79,7 +79,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
           var ctl=new AbortController();var deadline=setTimeout(function(){ctl.abort()},45000);
           var guardCleanup=null;
           fetch(${JSON.stringify(renewal)}+'&refresh=1&fileId='+encodeURIComponent(currentFileId)+(resume?'':'&exclude='+encodeURIComponent(currentFileId)),{signal:ctl.signal,cache:'no-store'}).then(function(r){if(!r.ok)throw Error('resolve');return r.json()}).then(function(data){
-            if(!data.proxyUrl)throw Error('source'); streamUrl=data.proxyUrl;if(data.fileId)currentFileId=data.fileId;
+            if(!data.proxyUrl)throw Error('source'); streamUrl=data.proxyUrl;window.__PI_SCRUB_SOURCE__={url:streamUrl,kind:'hls'};if(data.fileId)currentFileId=data.fileId;
             initialSeek=position;appliedInitial=false;
             var settled=false;
             var onMeta=function(){

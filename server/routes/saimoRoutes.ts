@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { getSaimoStore } from "../services/saimoSqliteStore";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
+import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
@@ -570,6 +571,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var audioParam = "${audio}";
       var initialSeek = ${initialTime};
       var isHls = ${isHlsCandidate ? "true" : "false"};
+      window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: isHls ? "hls" : "mp4" };
+      ${SCRUB_CAPTURE_SCRIPT}
       /* Escada de retry: cada modo (hls.js / <video> nativo) é tentado uma
          vez. O /api/saimo-stream ordena as fontes pelo prefer, mas pode
          cair na outra família se as preferidas morrerem — os retries
@@ -703,7 +706,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               var savedPos = v.currentTime || initialSeek || 0;
               if (savedPos > 0) { initialSeek = savedPos; appliedInitial = false; }
               try { hls.destroy(); } catch(e) {} hls = null;
-              streamUrl = swapPrefer(streamUrl, "mp4");
+              streamUrl = swapPrefer(streamUrl, "mp4"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
               v.src = streamUrl;
               v.load();
               autoPlay();
@@ -798,7 +801,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (!triedHls && window.Hls && window.Hls.isSupported()) {
           triedHls = true;
           try { v.removeAttribute("src"); v.load(); } catch(e) {}
-          streamUrl = swapPrefer(streamUrl, "hls");
+          streamUrl = swapPrefer(streamUrl, "hls"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
           startHls();
           return;
         }
