@@ -1,28 +1,79 @@
 /**
  * Interpretador de comandos de voz em português para o player (Play Infinity).
  * Suporta o wake-word "Infinity" ou comandos diretos.
+ *
+ * Vocabulário: play/pause, próximo episódio, episódio N, pular abertura,
+ * volume, mudo direcional (mutar ≠ desmutar), seek livre ("volta 30
+ * segundos", "avança dois minutos", números por extenso), "vai pra metade",
+ * tela cheia, mini-player, proporção, legenda on/off, áudio
+ * dublado/legendado, velocidade (0.5/1/1.5/2x) e fechar o player.
  */
 
 export type PlayerVoiceAction =
   | 'PLAY'
   | 'PAUSE'
   | 'NEXT_EPISODE'
+  | 'GO_TO_EPISODE'
   | 'SKIP_INTRO'
   | 'VOLUME_UP'
   | 'VOLUME_DOWN'
   | 'MUTE'
+  | 'UNMUTE'
   | 'SEEK_FORWARD'
   | 'SEEK_REWIND'
+  | 'SEEK_TO_FRACTION'
   | 'FULLSCREEN'
   | 'EXIT_FULLSCREEN'
   | 'MINI_PLAYER'
   | 'EXIT_MINI_PLAYER'
-  | 'ASPECT_RATIO';
+  | 'ASPECT_RATIO'
+  | 'SUBTITLES_ON'
+  | 'SUBTITLES_OFF'
+  | 'AUDIO_DUBBED'
+  | 'AUDIO_SUBTITLED'
+  | 'SET_SPEED'
+  | 'CLOSE_PLAYER';
 
 export interface ParsedVoiceCommand {
   action: PlayerVoiceAction;
   label: string;
   matchedText: string;
+  /** SEEK_FORWARD/SEEK_REWIND: magnitude em segundos (sempre positiva). */
+  seekSeconds?: number;
+  /** SEEK_TO_FRACTION: fração da duração (0 = começo, 0.5 = metade). */
+  seekFraction?: number;
+  /** GO_TO_EPISODE: número do episódio pedido. */
+  episode?: number;
+  /** SET_SPEED: taxa de reprodução (0.5 | 1 | 1.5 | 2). */
+  playbackRate?: number;
+  /** Confiança da hipótese do STT que gerou o comando, quando conhecida. */
+  confidence?: number;
+}
+
+/**
+ * Limiar mínimo de confiança do STT por ação. Ações destrutivas/que trocam
+ * o conteúdo (fechar, próximo episódio, ir para episódio N) exigem mais;
+ * as demais aceitam hipóteses mais fracas. Confiança ausente ou 0 (comum
+ * no Android/interim, onde o motor não reporta) é tratada como
+ * desconhecida e NÃO bloqueia — só rejeita quando há um valor conhecido
+ * abaixo do limiar.
+ */
+export const VOICE_CONFIDENCE_THRESHOLDS: Partial<Record<PlayerVoiceAction, number>> = {
+  CLOSE_PLAYER: 0.65,
+  NEXT_EPISODE: 0.6,
+  GO_TO_EPISODE: 0.6,
+  AUDIO_DUBBED: 0.5,
+  AUDIO_SUBTITLED: 0.5,
+};
+export const DEFAULT_VOICE_CONFIDENCE_THRESHOLD = 0.35;
+
+export function minConfidenceForAction(action: PlayerVoiceAction): number {
+  return VOICE_CONFIDENCE_THRESHOLDS[action] ?? DEFAULT_VOICE_CONFIDENCE_THRESHOLD;
+}
+
+export function meetsConfidenceThreshold(action: PlayerVoiceAction, confidence?: number): boolean {
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence <= 0) return true;
+  return confidence >= minConfidenceForAction(action);
 }
 
 const STRICT_WAKE_PATTERN =
@@ -35,14 +86,18 @@ const STANDALONE_STRICT_WAKE_REGEX = new RegExp(
 );
 
 // Palavras existentes em português ("infinito", "infinita", "infinidade") ou quase-homófonas ("finito", "finita", "finite")
-// só acordam o assistente quando seguidas diretamente por um comando curto (<= 4 palavras).
+// só acordam o assistente quando seguidas diretamente por um comando curto.
 // Palavras isoladas só acordam se forem "infinito/infinita/infinitos/infinitas/infinidade".
 const PT_TRANSLATED_WAKE_REGEX = /\b(infinito|infinita|infinitos|infinitas|infinidade|finito|finita|finite)\b/gi;
 const PT_ALONE_WAKE_REGEX = /^(?:(?:ei|oi|hey|ok|ola)\s+)?(infinito|infinita|infinitos|infinitas|infinidade)$/i;
-const MAX_COMMAND_WORDS = 5;
+// "vai para o episódio vinte e cinco" = 7 palavras após o wake-word.
+const MAX_COMMAND_WORDS = 8;
+const MAX_PT_WAKE_COMMAND_WORDS = 6;
 
 /**
  * Remove acentuação e pontuação para comparação fonética resiliente.
+ * Decimais ("1.5", "1,5") viram dois tokens ("1 5") para o parser de
+ * velocidade reconhecer.
  */
 export function normalizeVoiceText(text: string): string {
   return (text || '')
@@ -52,6 +107,48 @@ export function normalizeVoiceText(text: string): string {
     .replace(/[^a-z0-9\s]/g, ' ')   // remove pontuação
     .replace(/\s+/g, ' ')           // normaliza múltiplos espaços
     .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Números por extenso (pt-BR): zero..noventa e nove, cem/cento e …, mil.
+// ---------------------------------------------------------------------------
+const NUMBER_WORDS: Record<string, number> = {
+  zero: 0, um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4, cinco: 5,
+  seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, onze: 11, doze: 12,
+  treze: 13, quatorze: 14, catorze: 14, quinze: 15, dezesseis: 16,
+  dezessete: 17, dezoito: 18, dezenove: 19, vinte: 20, trinta: 30,
+  quarenta: 40, cinquenta: 50, sessenta: 60, setenta: 70, oitenta: 80,
+  noventa: 90, cem: 100, cento: 100, duzentos: 200, trezentos: 300,
+  quatrocentos: 400, quinhentos: 500, seiscentos: 600, setecentos: 700,
+  oitocentos: 800, novecentos: 900, mil: 1000,
+};
+
+/** Lê um número (dígitos ou extenso, com "e" composto) a partir de tokens[i]. */
+function readNumberAt(tokens: string[], i: number): { value: number; next: number } | null {
+  const tok = tokens[i];
+  if (tok === undefined) return null;
+  if (/^\d+$/.test(tok)) return { value: parseInt(tok, 10), next: i + 1 };
+  if (!(tok in NUMBER_WORDS)) return null;
+  let value = NUMBER_WORDS[tok];
+  let next = i + 1;
+  // Compostos: "vinte e cinco", "cento e vinte e tres", "mil e duzentos".
+  while (tokens[next] === 'e' && tokens[next + 1] !== undefined && tokens[next + 1] in NUMBER_WORDS) {
+    const part = NUMBER_WORDS[tokens[next + 1]];
+    // "mil e duzentos": soma; qualquer composto pt-BR válido também soma.
+    if (part >= value && value !== 1000) break;
+    value += part;
+    next += 2;
+  }
+  return { value, next };
+}
+
+/** Primeiro número encontrado nos tokens (dígitos ou extenso). */
+function findNumber(tokens: string[]): number | null {
+  for (let i = 0; i < tokens.length; i++) {
+    const read = readNumberAt(tokens, i);
+    if (read) return read.value;
+  }
+  return null;
 }
 
 function getLastPtWakeMatch(normalized: string): { matched: boolean; afterText: string } {
@@ -68,7 +165,16 @@ function getLastPtWakeMatch(normalized: string): { matched: boolean; afterText: 
 function isValidPtWakeAfterText(afterText: string): boolean {
   if (!afterText) return false;
   const wordCount = afterText.split(' ').filter(Boolean).length;
-  return wordCount >= 1 && wordCount <= 4 && matchVoiceCommandRules(afterText) !== null;
+  if (wordCount < 1 || wordCount > MAX_PT_WAKE_COMMAND_WORDS) return false;
+  const matched = matchVoiceCommandRules(afterText);
+  if (!matched) return false;
+  // Acima de 4 palavras só comandos parametrizados ("vai pro episódio
+  // vinte e cinco", "volta trinta e cinco segundos"): diálogo de filme
+  // ("ao infinito e alem vamos continuar correndo") não acorda.
+  if (wordCount > 4) {
+    return ['GO_TO_EPISODE', 'SEEK_FORWARD', 'SEEK_REWIND', 'SEEK_TO_FRACTION', 'SET_SPEED'].includes(matched.action);
+  }
+  return true;
 }
 
 export function hasWakeWord(text: string): boolean {
@@ -106,123 +212,267 @@ export function extractCommandAfterWakeWord(normalizedText: string): string {
     return '';
   }
   const ptMatch = getLastPtWakeMatch(normalizedText);
-  if (ptMatch.matched && isValidPtWakeAfterText(ptMatch.afterText)) {
-    return ptMatch.afterText;
+  if (ptMatch.matched) {
+    // Wake PT presente: só o trecho posterior conta. Se não é um comando
+    // curto válido, é diálogo ("ao infinito e alem…"), não comando solto.
+    return isValidPtWakeAfterText(ptMatch.afterText) ? ptMatch.afterText : '';
   }
   return normalizedText;
 }
 
+type VoiceRuleMatch = Omit<ParsedVoiceCommand, 'matchedText' | 'confidence'>;
+
 interface VoiceCommandRule {
-  action: PlayerVoiceAction;
-  label: string;
-  matches: (normalizedTarget: string) => boolean;
+  /** Retorna o comando (com parâmetros) ou null se a frase não casa. */
+  match: (normalizedTarget: string, tokens: string[]) => VoiceRuleMatch | null;
+}
+
+const rule = (
+  action: PlayerVoiceAction,
+  label: string,
+  pattern: RegExp
+): VoiceCommandRule => ({
+  match: (t) => (pattern.test(t) ? { action, label } : null),
+});
+
+function formatSeekLabel(direction: 'forward' | 'rewind', seconds: number): string {
+  const verb = direction === 'forward' ? 'Avançar' : 'Voltar';
+  if (seconds >= 60 && seconds % 60 === 0) {
+    const min = seconds / 60;
+    return `${verb} ${min} min`;
+  }
+  return `${verb} ${seconds}s`;
+}
+
+/**
+ * Seek livre: verbo de direção + quantidade opcional (dígitos ou extenso)
+ * + unidade opcional (segundos/minutos/horas). Sem quantidade, 10s.
+ * "meio minuto" = 30s; "um minuto e meio" = 90s.
+ */
+function matchSeek(direction: 'forward' | 'rewind'): VoiceCommandRule {
+  const forwardVerbs =
+    /\b(avancar|avanca|adiantar|adianta|pular|pula|pule|passar|passa|mais)\b/;
+  const rewindVerbs =
+    /\b(voltar|volta|retroceder|retrocede|recuar|recua|menos)\b/;
+  return {
+    match: (t, tokens) => {
+      const hasVerb = (direction === 'forward' ? forwardVerbs : rewindVerbs).test(t);
+      const bareAmount =
+        direction === 'forward' &&
+        /^(10 segundos|dez segundos)$/.test(t);
+      if (!hasVerb && !bareAmount) return null;
+      // Não rouba comandos vizinhos: abertura/intro e episódio são de outras regras.
+      if (/\b(abertura|intro|episodio|ep)\b/.test(t)) return null;
+      if (direction === 'forward' && /\b(pra frente|para frente|frente)\b/.test(t) && !/\d/.test(t) && findNumber(tokens) === null) {
+        return { action: 'SEEK_FORWARD', label: formatSeekLabel('forward', 10), seekSeconds: 10 };
+      }
+
+      let seconds: number | null = null;
+      if (/\bmeio minuto\b/.test(t)) {
+        seconds = 30;
+      } else {
+        // Procura "<número> <unidade>" ou número solto após o verbo.
+        for (let i = 0; i < tokens.length; i++) {
+          const read = readNumberAt(tokens, i);
+          if (!read) continue;
+          const unit = tokens[read.next] || '';
+          if (/^(segundo|segundos|seg|segs|s)$/.test(unit)) seconds = read.value;
+          else if (/^(minuto|minutos|min|mins)$/.test(unit)) seconds = read.value * 60;
+          else if (/^(hora|horas|h)$/.test(unit)) seconds = read.value * 3600;
+          else if (seconds === null) seconds = read.value; // "pula 30", "volta trinta"
+          if (seconds !== null && unit) break;
+        }
+        if (seconds !== null && /\be meio\b/.test(t) && /\bminutos?\b/.test(t)) seconds += 30;
+      }
+      if (seconds === null) {
+        // Verbos sem quantidade só valem nas formas clássicas de 10s;
+        // "mais"/"menos" soltos são de volume, não de seek.
+        if (/\b(mais|menos)\b/.test(t)) return null;
+        if (direction === 'rewind' && !/\b(voltar|volta|retroceder|retrocede|recuar|recua)\b/.test(t)) return null;
+        if (direction === 'forward' && /\b(pular|pula|pule|passar|passa)\b/.test(t) && !/\b(frente)\b/.test(t)) return null;
+        seconds = 10;
+      }
+      seconds = Math.max(1, Math.min(seconds, 3600));
+      return {
+        action: direction === 'forward' ? 'SEEK_FORWARD' : 'SEEK_REWIND',
+        label: formatSeekLabel(direction, seconds),
+        seekSeconds: seconds,
+      };
+    },
+  };
 }
 
 const VOICE_COMMAND_RULES: VoiceCommandRule[] = [
+  rule(
+    'PAUSE',
+    'Pausar reprodução',
+    /\b(pause|pausar|pausa|pauso|pausado|pare|parar|parar o video|parar video|para o video|para o filme|parar o filme|para tudo|para ai|para agora|da uma pausa|dar uma pausa|faz uma pausa|segura|aguarda|espera)\b/
+  ),
+  // Avaliado antes de MINI_PLAYER e SEEK_REWIND para "sair do mini player" / "voltar do mini player" restaurarem corretamente
+  rule(
+    'EXIT_MINI_PLAYER',
+    'Sair do mini-player',
+    /\b(sair do mini player|sair do miniplayer|sair do pip|fechar mini player|fechar o mini player|fechar miniplayer|restaurar player|voltar do mini player|voltar do miniplayer|tirar do mini player|tirar mini player)\b/
+  ),
+  // Avaliado antes de PLAY para "mini play" / "mini player" / "mine play" nunca caírem em PLAY
+  rule(
+    'MINI_PLAYER',
+    'Mini-player',
+    /\b(mini player|miniplayer|mini play|minha player|mine player|modo mini player|modo miniplayer|abrir mini player|colocar em mini player|coloca em mini player|picture in picture|pip|janela flutuante|player flutuante|player pequeno|mini tela|telinha|tela pequena)\b/
+  ),
+  // Episódio N antes de NEXT_EPISODE/PLAY/SEEK ("vai pro episódio 5",
+  // "coloca o episódio cinco"). Sem número, não casa.
   {
-    action: 'PAUSE',
-    label: 'Pausar reprodução',
-    matches: (t) =>
-      /\b(pause|pausar|pausa|pauso|pausado|pare|parar|parar o video|parar video|para o video|para o filme|parar o filme|para tudo|para ai|para agora|da uma pausa|dar uma pausa|faz uma pausa|segura|aguarda|espera)\b/.test(t) ||
-      t === 'para'
+    match: (t, tokens) => {
+      if (!/\b(episodio|ep)\b/.test(t)) return null;
+      if (/\b(proximo|proxima)\b/.test(t)) return null;
+      const epIndex = tokens.findIndex((tok) => tok === 'episodio' || tok === 'ep');
+      const after = epIndex >= 0 ? tokens.slice(epIndex + 1) : tokens;
+      const episode = findNumber(after);
+      if (episode === null || episode < 1 || episode > 999) return null;
+      return { action: 'GO_TO_EPISODE', label: `Episódio ${episode}`, episode };
+    },
   },
+  rule(
+    'NEXT_EPISODE',
+    'Próximo episódio',
+    /\b(proximo|proximo episodio|proximo ep|avancar episodio|passar episodio|proxima)\b/
+  ),
+  // Áudio dublado/legendado antes de legenda on/off e de PLAY ("coloca
+  // dublado" troca de servidor; "quero legendado" idem + legenda ligada).
+  rule(
+    'AUDIO_DUBBED',
+    'Áudio dublado',
+    /\b(audio dublado|dublado|dublada|dublagem|audio em portugues|em portugues|audio portugues)\b/
+  ),
+  rule(
+    'AUDIO_SUBTITLED',
+    'Áudio legendado',
+    /\b(audio legendado|legendado|legendada|audio original|original com legenda|audio em ingles|em ingles)\b/
+  ),
+  // Legenda on/off (antes de VOLUME/SEEK: "tira a legenda" não é seek).
+  rule(
+    'SUBTITLES_OFF',
+    'Desligar legenda',
+    /\b(desliga|desligar|tira|tirar|remove|remover|esconde|esconder|sem|desativa|desativar)\b[^]*\blegendas?\b|\blegendas? (off|desligada|desligadas)\b/
+  ),
+  rule(
+    'SUBTITLES_ON',
+    'Ligar legenda',
+    /\b(liga|ligar|ativa|ativar|coloca|colocar|mostra|mostrar|poe|por|quero|com)\b[^]*\blegendas?\b|\blegendas? (on|ligada|ligadas)\b|^legendas?$/
+  ),
+  // Velocidade: 0.5 / 1 / 1.5 / 2x ("velocidade dois", "1 e meio",
+  // "meia velocidade", "velocidade normal", "dobro", "duas vezes").
   {
-    // Avaliado antes de MINI_PLAYER e SEEK_REWIND para "sair do mini player" / "voltar do mini player" restaurarem corretamente
-    action: 'EXIT_MINI_PLAYER',
-    label: 'Sair do mini-player',
-    matches: (t) =>
-      /\b(sair do mini player|sair do miniplayer|sair do pip|fechar mini player|fechar o mini player|fechar miniplayer|restaurar player|voltar do mini player|voltar do miniplayer|tirar do mini player|tirar mini player)\b/.test(t)
+    match: (t, tokens) => {
+      const mentionsSpeed = /\b(velocidade|velocidad|rapidez)\b/.test(t);
+      let rate: number | null = null;
+      if (/\b(meia velocidade|metade da velocidade)\b/.test(t)) rate = 0.5;
+      else if (/\b(velocidade normal|normal)\b/.test(t) && mentionsSpeed) rate = 1;
+      else if (/\b(dobro|duas vezes|2 vezes|2x|dois x|dois vezes)\b/.test(t)) rate = 2;
+      else if (/\b(um e meio|uma e meia|1 e meio|1 5x?|um virgula cinco|1 ponto 5)\b/.test(t)) rate = 1.5;
+      else if (/\b(zero e meio|0 e meio|0 5x?|zero virgula cinco|meio x)\b/.test(t)) rate = 0.5;
+      else if (mentionsSpeed || /\b(vezes|x)\b/.test(t)) {
+        const n = findNumber(tokens);
+        if (n === 1 || n === 2) rate = n;
+        else if (n === 15) rate = 1.5;
+        else if (n === 5 && /\b0\b/.test(t)) rate = 0.5;
+      }
+      if (rate === null) return null;
+      // "normal"/número solto sem contexto de velocidade não casa.
+      if (!mentionsSpeed && !/(vezes|x|dobro|meia velocidade)/.test(t) && !/\b(um e meio|uma e meia|1 5x?|0 5x?)\b/.test(t)) return null;
+      const label = `Velocidade ${String(rate).replace('.', ',')}x`;
+      return { action: 'SET_SPEED', label, playbackRate: rate };
+    },
   },
+  // "vai pra metade" / "pula pro meio" / "volta pro começo": fração da duração.
   {
-    // Avaliado antes de PLAY para "mini play" / "mini player" / "mine play" nunca caírem em PLAY
-    action: 'MINI_PLAYER',
-    label: 'Mini-player',
-    matches: (t) =>
-      /\b(mini player|miniplayer|mini play|minha player|mine player|modo mini player|modo miniplayer|abrir mini player|colocar em mini player|coloca em mini player|picture in picture|pip|janela flutuante|player flutuante|player pequeno|mini tela|telinha|tela pequena)\b/.test(t)
+    match: (t) => {
+      // "meio minuto" / "um minuto e meio" é seek relativo, não fração.
+      if (/\bminutos?\b/.test(t)) return null;
+      if (/\b(metade|meio)\b/.test(t) && /\b(vai|ir|pula|pular|avanca|avancar|volta|voltar|coloca|colocar|pra|para|pro)\b/.test(t)) {
+        return { action: 'SEEK_TO_FRACTION', label: 'Ir para a metade', seekFraction: 0.5 };
+      }
+      if (/\b(comeco|inicio)\b/.test(t) && /\b(vai|ir|volta|voltar|coloca|colocar|pra|para|pro)\b/.test(t) && !/\b(episodio|abertura)\b/.test(t)) {
+        return { action: 'SEEK_TO_FRACTION', label: 'Voltar ao começo', seekFraction: 0 };
+      }
+      return null;
+    },
   },
-  {
-    action: 'PLAY',
-    label: 'Continuar reprodução',
-    matches: (t) =>
-      /\b(play|reproduzir|reproduz|reproduza|reproduzindo|continuar|continua|continue|continuando|pode continuar|despausar|despausa|roda|rodar|dar play|da play|de play|voltar a passar|volta o filme|volta o video|voltar o video|tocar|toca|solta o play|solta o filme|solta o video|solta|iniciar|inicia|comecar|comeca|assistir|volta ai)\b/.test(t)
-  },
-  {
-    action: 'NEXT_EPISODE',
-    label: 'Próximo episódio',
-    matches: (t) =>
-      /\b(proximo|proximo episodio|proximo ep|avancar episodio|passar episodio|proxima)\b/.test(t)
-  },
-  {
-    // Avaliado antes de SKIP_INTRO para que "pula 10" / "pula 10 segundos" avance 10s em vez de pular a abertura
-    action: 'SEEK_FORWARD',
-    label: 'Avançar 10s',
-    matches: (t) =>
-      /\b(avancar|avanca|avanca 10|avancar 10 segundos|avanca um pouco|avancar um pouco|adiantar|adianta|pular 10|pula 10|pular dez|pula dez|mais 10|mais dez|passa 10|passar 10|pula pra frente|pular pra frente|pular para frente|pula para frente|ir para frente|pra frente)\b/.test(t) ||
-      t === '10 segundos' ||
-      t === 'dez segundos'
-  },
-  {
-    action: 'SKIP_INTRO',
-    label: 'Pular abertura',
-    matches: (t) =>
-      /\b(pular abertura|pula abertura|pular a abertura|pula a abertura|tira a abertura|tirar abertura|tirar a abertura|passa a abertura|passar abertura|pula essa parte|pular intro|pula intro|skip intro|pular|pula|pule|abertura)\b/.test(t)
-  },
-  {
-    // Avaliado antes de FULLSCREEN, VOLUME_DOWN e SEEK_REWIND para "sair da tela cheia", "diminuir a tela" e "voltar para o cartao" não colidirem
-    action: 'EXIT_FULLSCREEN',
-    label: 'Sair da tela cheia',
-    matches: (t) =>
-      /\b(sair da tela cheia|sair de tela cheia|sair do fullscreen|sair da tela inteira|fechar tela cheia|tirar tela cheia|tirar da tela cheia|desativar tela cheia|minimizar|tela normal|modo normal|modo cartao|voltar ao normal|voltar para o cartao|voltar pro cartao|volta pro cartao|volta ao normal|diminuir tela|diminuir a tela|reduzir tela|reduzir a tela|encolher|sair do modo cinema)\b/.test(t)
-  },
-  {
-    // Avaliado antes de VOLUME_UP para "aumentar tela" / "aumentar a tela" ir para tela cheia do player em vez de subir volume
-    action: 'FULLSCREEN',
-    label: 'Tela cheia',
-    matches: (t) =>
-      /\b(tela cheia|tela cheio|telas cheias|maximizar|fullscreen|expandir tela|expandir a tela|expandir player|expandir o player|tela inteira|tela grande|modo tela cheia|modo cinema|ir para tela cheia|ir pra tela cheia|ir para a tela cheia|ir pra a tela cheia|entrar em tela cheia|entrar na tela cheia|colocar em tela cheia|coloca em tela cheia|abrir tela cheia|abrir em tela cheia|aumentar tela|aumentar a tela|aumenta tela|aumenta a tela|ampliar tela|ampliar a tela|expandir)\b/.test(t)
-  },
-  {
-    action: 'VOLUME_UP',
-    label: 'Volume +10%',
-    matches: (t) =>
-      /\b(aumentar volume|aumenta o volume|aumenta volume|aumentando|aumentar o som|aumenta o som|aumentar som|aumenta som|subir volume|sobe o volume|subir som|sobe o som|mais alto|mais volume|volume mais|mais som|som mais alto|volume alto|ta baixo|muito baixo|ta muito baixo|sobe|subir|aumentar|aumenta)\b/.test(t)
-  },
-  {
-    action: 'VOLUME_DOWN',
-    label: 'Volume -10%',
-    matches: (t) =>
-      /\b(diminuir volume|diminui o volume|diminui volume|diminuindo|diminuir o som|diminui o som|diminuir som|diminui som|abaixar volume|abaixa o volume|abaixa volume|abaixando|abaixar o som|abaixa o som|abaixar som|abaixa som|baixar volume|baixa o volume|baixar som|baixa o som|menos som|som mais baixo|mais baixo|menos volume|volume baixo|ta alto|muito alto|ta muito alto|diminuir|diminui|abaixar|abaixa|baixa)\b/.test(t)
-  },
-  {
-    // Avaliado antes de SEEK_REWIND para "voltar o som" alternar mudo sem voltar 10s
-    action: 'MUTE',
-    label: 'Silenciar / Mudo',
-    matches: (t) =>
-      /\b(mudo|mutar|silenciar|silencio|sem som|tirar o som|tira o som|desativar som|cortar o som|desmutar|tirar do mudo|tira do mudo|ativar som|ativa o som|colocar som|coloca o som|voltar o som)\b/.test(t)
-  },
-  {
-    action: 'SEEK_REWIND',
-    label: 'Voltar 10s',
-    matches: (t) =>
-      /\b(voltar 10|volta 10|voltar dez|volta dez|menos 10|menos dez|voltar 10 segundos|retroceder|retrocede|recuar|recua|voltar um pouco|volta um pouco|voltar um pouquinho|volta um pouquinho|voltar atras|10 segundos atras|repetir cena|voltar|volta)\b/.test(t)
-  },
-  {
-    action: 'ASPECT_RATIO',
-    label: 'Ajustar proporção da tela',
-    matches: (t) =>
-      /\b(ajustar tela|ajustar|ajusta tela|esticar|ajuste|proporcao|formato)\b/.test(t)
-  }
+  // Seek livre antes de SKIP_INTRO ("pula 30 segundos" avança 30s).
+  matchSeek('forward'),
+  rule(
+    'SKIP_INTRO',
+    'Pular abertura',
+    /\b(pular abertura|pula abertura|pular a abertura|pula a abertura|tira a abertura|tirar abertura|tirar a abertura|passa a abertura|passar abertura|pula essa parte|pular intro|pula intro|skip intro|pular|pula|pule|abertura)\b/
+  ),
+  // Avaliado antes de FULLSCREEN, VOLUME_DOWN, SEEK_REWIND e CLOSE_PLAYER
+  // para "sair da tela cheia", "fechar tela cheia" etc. não fecharem o player.
+  rule(
+    'EXIT_FULLSCREEN',
+    'Sair da tela cheia',
+    /\b(sair da tela cheia|sair de tela cheia|sair do fullscreen|sair da tela inteira|fechar tela cheia|tirar tela cheia|tirar da tela cheia|desativar tela cheia|minimizar|tela normal|modo normal|modo cartao|voltar ao normal|voltar para o cartao|voltar pro cartao|volta pro cartao|volta ao normal|diminuir tela|diminuir a tela|reduzir tela|reduzir a tela|encolher|sair do modo cinema)\b/
+  ),
+  // Avaliado antes de VOLUME_UP para "aumentar tela" ir para tela cheia
+  rule(
+    'FULLSCREEN',
+    'Tela cheia',
+    /\b(tela cheia|tela cheio|telas cheias|maximizar|fullscreen|expandir tela|expandir a tela|expandir player|expandir o player|tela inteira|tela grande|modo tela cheia|modo cinema|ir para tela cheia|ir pra tela cheia|ir para a tela cheia|ir pra a tela cheia|entrar em tela cheia|entrar na tela cheia|colocar em tela cheia|coloca em tela cheia|abrir tela cheia|abrir em tela cheia|aumentar tela|aumentar a tela|aumenta tela|aumenta a tela|ampliar tela|ampliar a tela|expandir)\b/
+  ),
+  // Fechar o player (depois de EXIT_FULLSCREEN/EXIT_MINI_PLAYER).
+  rule(
+    'CLOSE_PLAYER',
+    'Fechar player',
+    /\b(fecha|fechar|encerra|encerrar|sair|fecha isso|fechar isso)\b[^]*\b(player|filme|video|serie|episodio)\b|\b(fechar o player|fecha o player|sair do filme|sair do player|fechar tudo|fecha tudo|encerrar reproducao)\b|^fechar$|^fecha$/
+  ),
+  rule(
+    'PLAY',
+    'Continuar reprodução',
+    /\b(play|reproduzir|reproduz|reproduza|reproduzindo|continuar|continua|continue|continuando|pode continuar|despausar|despausa|roda|rodar|dar play|da play|de play|voltar a passar|volta o filme|volta o video|voltar o video|tocar|toca|solta o play|solta o filme|solta o video|solta|iniciar|inicia|comecar|comeca|assistir|volta ai)\b/
+  ),
+  rule(
+    'VOLUME_UP',
+    'Volume +10%',
+    /\b(aumentar volume|aumenta o volume|aumenta volume|aumentando|aumentar o som|aumenta o som|aumentar som|aumenta som|subir volume|sobe o volume|subir som|sobe o som|mais alto|mais volume|volume mais|mais som|som mais alto|volume alto|ta baixo|muito baixo|ta muito baixo|sobe|subir|aumentar|aumenta)\b/
+  ),
+  rule(
+    'VOLUME_DOWN',
+    'Volume -10%',
+    /\b(diminuir volume|diminui o volume|diminui volume|diminuindo|diminuir o som|diminui o som|diminuir som|diminui som|abaixar volume|abaixa o volume|abaixa volume|abaixando|abaixar o som|abaixa o som|abaixar som|abaixa som|baixar volume|baixa o volume|baixar som|baixa o som|menos som|som mais baixo|mais baixo|menos volume|volume baixo|ta alto|muito alto|ta muito alto|diminuir|diminui|abaixar|abaixa|baixa)\b/
+  ),
+  // Mudo DIRECIONAL: desmutar nunca muta e vice-versa. UNMUTE primeiro
+  // ("tira do mudo" contém "mudo", mas é o oposto de mutar).
+  rule(
+    'UNMUTE',
+    'Tirar do mudo',
+    /\b(desmuta|desmutar|desmutado|tira do mudo|tirar do mudo|tirar o mudo|tira o mudo|sair do mudo|ativar som|ativa o som|ativar o som|colocar som|coloca o som|voltar o som|volta o som|ligar o som|liga o som|com som)\b/
+  ),
+  rule(
+    'MUTE',
+    'Silenciar / Mudo',
+    /\b(mudo|mutar|muta|silencia|silenciar|silencio|sem som|tirar o som|tira o som|desativar som|desativa o som|cortar o som|corta o som|desligar o som|desliga o som)\b/
+  ),
+  // Seek de volta por último entre os verbos "volta*" (PLAY/UNMUTE já
+  // capturaram "volta o filme"/"volta o som").
+  matchSeek('rewind'),
+  rule(
+    'ASPECT_RATIO',
+    'Ajustar proporção da tela',
+    /\b(ajustar tela|ajustar|ajusta tela|esticar|ajuste|proporcao|formato)\b/
+  ),
 ];
 
-function matchVoiceCommandRules(normalizedTarget: string): Omit<ParsedVoiceCommand, 'matchedText'> | null {
-  const wordCount = normalizedTarget.split(' ').filter(Boolean).length;
-  if (wordCount === 0 || wordCount > MAX_COMMAND_WORDS) {
+function matchVoiceCommandRules(normalizedTarget: string): VoiceRuleMatch | null {
+  const tokens = normalizedTarget.split(' ').filter(Boolean);
+  if (tokens.length === 0 || tokens.length > MAX_COMMAND_WORDS) {
     return null;
   }
-  for (const rule of VOICE_COMMAND_RULES) {
-    if (rule.matches(normalizedTarget)) {
-      return { action: rule.action, label: rule.label };
-    }
+  // "para" isolado é PAUSE (a regra de PAUSE usa \bpara\b via alternativas
+  // compostas; o token solto é tratado aqui para não casar "para frente").
+  if (normalizedTarget === 'para') return { action: 'PAUSE', label: 'Pausar reprodução' };
+  for (const voiceRule of VOICE_COMMAND_RULES) {
+    const matched = voiceRule.match(normalizedTarget, tokens);
+    if (matched) return matched;
   }
   return null;
 }
@@ -242,33 +492,55 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceCommand | null {
   return matched ? { ...matched, matchedText: rawText } : null;
 }
 
+export interface VoiceAlternative {
+  transcript: string;
+  confidence?: number;
+}
+
 export interface BestVoiceAlternativeResult {
   wakeDetected: boolean;
   bestTranscript: string;
   command: ParsedVoiceCommand | null;
+  /** Comando reconhecido mas rejeitado pelo limiar de confiança da ação. */
+  lowConfidenceCommand: ParsedVoiceCommand | null;
 }
 
 /**
  * Avalia todas as hipóteses retornadas pelo SpeechRecognition (maxAlternatives)
  * para capturar a wake-word e comandos mesmo em voz grave, aguda, baixa ou distante.
+ * Aceita strings (motor WebAudio/STT) ou {transcript, confidence} (Web Speech):
+ * hipóteses com confiança conhecida abaixo do limiar da ação são rejeitadas
+ * em favor de outra hipótese que passe; se nenhuma passa, o comando volta
+ * em `lowConfidenceCommand` para o feedback "não entendi bem".
  */
-export function parseBestVoiceAlternative(alternatives: string[]): BestVoiceAlternativeResult {
+export function parseBestVoiceAlternative(
+  alternatives: Array<string | VoiceAlternative>
+): BestVoiceAlternativeResult {
   let wakeDetected = false;
   let wakeTranscript = '';
   let fallbackCommand: ParsedVoiceCommand | null = null;
   let fallbackTranscript = '';
+  let lowConfidenceCommand: ParsedVoiceCommand | null = null;
+  let lowConfidenceTranscript = '';
 
-  const primaryNormalized = normalizeVoiceText(alternatives[0] || '');
+  const normalizedAlternatives: VoiceAlternative[] = (alternatives || []).map((alt) =>
+    typeof alt === 'string' ? { transcript: alt } : alt
+  );
+  const primaryNormalized = normalizeVoiceText(normalizedAlternatives[0]?.transcript || '');
   const primaryWordCount = primaryNormalized ? primaryNormalized.split(' ').filter(Boolean).length : 0;
 
-  for (let i = 0; i < alternatives.length; i++) {
-    const raw = alternatives[i];
+  for (let i = 0; i < normalizedAlternatives.length; i++) {
+    const { transcript: raw, confidence } = normalizedAlternatives[i];
     const trimmed = (raw || '').trim();
     if (!trimmed) continue;
     const isPrimary = i === 0;
 
     const hasWake = hasWakeWord(trimmed);
-    const cmd = parseVoiceCommand(trimmed);
+    const parsed = parseVoiceCommand(trimmed);
+    const cmd: ParsedVoiceCommand | null = parsed
+      ? { ...parsed, confidence: typeof confidence === 'number' ? confidence : undefined }
+      : null;
+    const passesConfidence = cmd ? meetsConfidenceThreshold(cmd.action, confidence) : false;
 
     // Na hipótese primária (i === 0), hasWake acorda sozinho ou com comando.
     // Em hipóteses secundárias (i > 0), acorda se houver comando OU se a fala capturada
@@ -282,9 +554,17 @@ export function parseBestVoiceAlternative(alternatives: string[]): BestVoiceAlte
       if (!wakeTranscript) wakeTranscript = trimmed;
     }
 
+    if (cmd && !passesConfidence) {
+      if (!lowConfidenceCommand) {
+        lowConfidenceCommand = cmd;
+        lowConfidenceTranscript = trimmed;
+      }
+      continue;
+    }
+
     if (cmd) {
       if (hasWake) {
-        return { wakeDetected: true, bestTranscript: trimmed, command: cmd };
+        return { wakeDetected: true, bestTranscript: trimmed, command: cmd, lowConfidenceCommand: null };
       }
       if (!fallbackCommand) {
         fallbackCommand = cmd;
@@ -294,12 +574,49 @@ export function parseBestVoiceAlternative(alternatives: string[]): BestVoiceAlte
   }
 
   if (fallbackCommand) {
-    return { wakeDetected, bestTranscript: fallbackTranscript, command: fallbackCommand };
+    return { wakeDetected, bestTranscript: fallbackTranscript, command: fallbackCommand, lowConfidenceCommand: null };
   }
 
   return {
     wakeDetected,
-    bestTranscript: wakeTranscript || (alternatives[0] || '').trim(),
-    command: null
+    bestTranscript: wakeTranscript || lowConfidenceTranscript || (normalizedAlternatives[0]?.transcript || '').trim(),
+    command: null,
+    lowConfidenceCommand,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Telemetria local de sucesso/falha por comando — NUNCA guarda transcrição.
+// Contadores agregados em storage (localStorage no hook), no padrão das
+// demais preferências locais do player.
+// ---------------------------------------------------------------------------
+export const VOICE_TELEMETRY_STORAGE_KEY = 'playinfinity_voice_telemetry_v1';
+
+export interface VoiceTelemetryEntry {
+  success: number;
+  failure: number;
+}
+export type VoiceTelemetry = Record<string, VoiceTelemetryEntry>;
+
+export function recordVoiceTelemetry(
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined,
+  action: PlayerVoiceAction | 'UNMATCHED',
+  outcome: 'success' | 'failure'
+): VoiceTelemetry | null {
+  if (!storage) return null;
+  try {
+    let telemetry: VoiceTelemetry = {};
+    const raw = storage.getItem(VOICE_TELEMETRY_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') telemetry = parsed;
+    }
+    const entry = telemetry[action] || { success: 0, failure: 0 };
+    entry[outcome] = (Number(entry[outcome]) || 0) + 1;
+    telemetry[action] = entry;
+    storage.setItem(VOICE_TELEMETRY_STORAGE_KEY, JSON.stringify(telemetry));
+    return telemetry;
+  } catch {
+    return null;
+  }
 }

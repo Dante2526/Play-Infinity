@@ -10,7 +10,8 @@ import {
   Tv,
   Settings,
   Radio,
-  AlertCircle
+  AlertCircle,
+  Mic
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery } from '../data/liveChannels';
 import { CastModal } from './CastModal';
@@ -25,6 +26,9 @@ import { useEmbedProbe, type EmbedServerStatus } from '../hooks/useEmbedProbe';
 import { useLiveVolume } from '../hooks/useLiveVolume';
 import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
 import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
+import { startVoiceCapture, isVoiceCaptureSupported, VoiceCaptureError, type VoiceCaptureHandle } from '../utils/voiceCapture';
+import { parseBestLiveVoiceAlternative, type ParsedLiveVoiceCommand } from '../utils/liveVoiceCommands';
+import { isMicrophonePermissionGranted, requestMicrophonePermission } from '../services/voicePermissionService';
 
 interface LivePlayerModalProps {
   channel: LiveChannel;
@@ -1044,6 +1048,133 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     onSelectChannel(allChannels[nextIdx]);
   };
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Voz no Live (one-shot pelo botão mic; NÃO remonta o elemento de vídeo: overlay
+  // irmão dos controles, comandos reusam os handlers existentes).
+  // Captura: Web Speech c/ alternativas ou WebAudio+/api/voice-stt
+  // (mobile prefere WebAudio p/ não disputar AudioFocus) — voiceCapture.ts.
+  // Parser próprio: utils/liveVoiceCommands.ts.
+  // ─────────────────────────────────────────────────────────────────────────
+  const [isVoiceListening, setIsVoiceListening] = useState<boolean>(false);
+  const [voiceFeedback, setVoiceFeedback] = useState<{ text: string; type: 'listening' | 'success' | 'error' } | null>(null);
+  const voiceCaptureRef = useRef<VoiceCaptureHandle | null>(null);
+  const voiceFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showVoiceFeedback = useCallback((text: string, type: 'listening' | 'success' | 'error', ms = 2800) => {
+    setVoiceFeedback({ text, type });
+    if (voiceFeedbackTimer.current) clearTimeout(voiceFeedbackTimer.current);
+    if (type !== 'listening') {
+      voiceFeedbackTimer.current = setTimeout(() => setVoiceFeedback(null), ms);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      voiceCaptureRef.current?.stop();
+      if (voiceFeedbackTimer.current) clearTimeout(voiceFeedbackTimer.current);
+    };
+  }, []);
+
+  const executeLiveVoiceCommand = (cmd: ParsedLiveVoiceCommand) => {
+    switch (cmd.action) {
+      case 'NEXT_CHANNEL':
+        handleNextChannel();
+        break;
+      case 'PREV_CHANNEL':
+        handlePrevChannel();
+        break;
+      case 'CHANNEL_BY_NAME': {
+        const target = allChannels.find((c) => c.id === cmd.channelId);
+        if (!target) return;
+        if (target.id === channel.id) {
+          showVoiceFeedback(`Já está no canal ${target.name}`, 'success');
+          return;
+        }
+        setSelectedServerIndex(0);
+        onSelectChannel(target);
+        break;
+      }
+      case 'MUTE_ON':
+        // Direcional: só silencia se ainda não estiver mudo (não é toggle)
+        if (!isMuted) toggleMute();
+        break;
+      case 'MUTE_OFF':
+        if (isMuted) toggleMute();
+        break;
+      case 'FULLSCREEN':
+        if (!isFullscreen) void toggleFullscreen();
+        break;
+      case 'EXIT_FULLSCREEN':
+        if (isFullscreen) void toggleFullscreen();
+        break;
+      case 'BACK':
+        if (isFullscreen) void toggleFullscreen();
+        else handleClose();
+        break;
+      case 'CLOSE':
+        handleClose();
+        break;
+      case 'VOLUME_UP':
+        adjustVolume(0.1);
+        break;
+      case 'VOLUME_DOWN':
+        adjustVolume(-0.1);
+        break;
+      case 'PLAY':
+        if (!isPlaying) togglePlay();
+        break;
+      case 'PAUSE':
+        if (isPlaying) togglePlay();
+        break;
+    }
+    showVoiceFeedback(cmd.label, 'success');
+    resetControlsTimeout();
+  };
+
+  const toggleLiveVoice = async () => {
+    if (isVoiceListening) {
+      voiceCaptureRef.current?.stop();
+      return;
+    }
+    if (!isVoiceCaptureSupported()) {
+      showVoiceFeedback('Voz não suportada neste aparelho.', 'error');
+      return;
+    }
+    if (!isMicrophonePermissionGranted()) {
+      const granted = await requestMicrophonePermission();
+      if (!granted && !isMicrophonePermissionGranted()) {
+        showVoiceFeedback('Permissão de microfone negada.', 'error');
+        return;
+      }
+    }
+    setIsVoiceListening(true);
+    showVoiceFeedback('Ouvindo… diga "próximo canal", o nome do canal, "mudo" ou "fechar"', 'listening');
+    const capture = startVoiceCapture({ lang: 'pt-BR', maxAlternatives: 5, timeoutMs: 8000 });
+    voiceCaptureRef.current = capture;
+    try {
+      const alternatives = await capture.promise;
+      const cmd = parseBestLiveVoiceAlternative(alternatives, allChannels);
+      if (cmd) {
+        executeLiveVoiceCommand(cmd);
+      } else {
+        showVoiceFeedback(`Não entendi: "${alternatives[0] || ''}"`, 'error');
+      }
+    } catch (err) {
+      if (err instanceof VoiceCaptureError && err.code === 'aborted') {
+        setVoiceFeedback(null);
+      } else if (err instanceof VoiceCaptureError && err.code === 'not-allowed') {
+        showVoiceFeedback('Permissão de microfone negada.', 'error');
+      } else if (err instanceof VoiceCaptureError && err.code === 'no-speech') {
+        showVoiceFeedback('Nenhuma voz detectada. Toque no microfone e fale o comando.', 'error');
+      } else {
+        showVoiceFeedback('Não foi possível reconhecer o áudio. Tente novamente.', 'error');
+      }
+    } finally {
+      if (voiceCaptureRef.current === capture) voiceCaptureRef.current = null;
+      setIsVoiceListening(false);
+    }
+  };
+
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1381,6 +1512,41 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           />
         )}
       </LivePlayerControls>
+      )}
+      {/* Voz no Live: botão mic + feedback (overlay; o elemento de vídeo não remonta) */}
+      {!isMiniPlayer && !isNativePiP && (showControls || isVoiceListening || voiceFeedback) && (
+        <>
+          {voiceFeedback && (
+            <div className={`absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 z-40 max-w-[92%] flex items-center gap-2 rounded-full px-4 py-2 text-xs sm:text-sm shadow-lg pointer-events-none backdrop-blur-sm border ${
+              voiceFeedback.type === 'error'
+                ? 'bg-red-950/85 border-red-500/50 text-red-200'
+                : voiceFeedback.type === 'listening'
+                  ? 'bg-black/85 border-orange-500/50 text-white'
+                  : 'bg-black/85 border-white/15 text-white/90'
+            }`}>
+              <Mic className={`w-4 h-4 shrink-0 ${voiceFeedback.type === 'listening' ? 'text-orange-500 animate-pulse' : ''}`} />
+              <span className="truncate">{voiceFeedback.text}</span>
+            </div>
+          )}
+          {isVoiceCaptureSupported() && (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); void toggleLiveVoice(); }}
+              className={`absolute right-4 bottom-24 sm:bottom-28 z-40 p-3 rounded-full backdrop-blur-md border transition-all cursor-pointer shadow-xl ${
+                isVoiceListening
+                  ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_18px_rgba(239,68,68,0.7)] scale-105'
+                  : 'bg-white/10 hover:bg-orange-500/20 text-white border-white/15 hover:border-orange-500/50'
+              }`}
+              title={isVoiceListening ? 'Parar de ouvir' : 'Comando de voz: próximo canal, nome do canal, mudo, tela cheia, fechar'}
+              aria-label={isVoiceListening ? 'Parar de ouvir' : 'Comando de voz do canal ao vivo'}
+            >
+              {isVoiceListening && (
+                <span className="absolute inset-0 rounded-full bg-red-500/40 animate-ping pointer-events-none" />
+              )}
+              <Mic className={`w-5 h-5 relative z-10 ${isVoiceListening ? 'animate-pulse' : ''}`} />
+            </button>
+          )}
+        </>
       )}
       {showCastModal && !isEmbedStream && !isDashStream && (
         <CastModal onClose={() => setShowCastModal(false)} title={channel.name}

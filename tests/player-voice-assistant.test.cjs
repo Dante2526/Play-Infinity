@@ -111,9 +111,9 @@ test('handles PT-BR natural variations, "pula 10" vs "pular abertura", and wake-
   // Play e Mudo naturais
   assert.equal(parseVoiceCommand('continua')?.action, 'PLAY');
   assert.equal(parseVoiceCommand('toca')?.action, 'PLAY');
-  assert.equal(parseVoiceCommand('tirar do mudo')?.action, 'MUTE');
-  assert.equal(parseVoiceCommand('ativar som')?.action, 'MUTE');
-  assert.equal(parseVoiceCommand('voltar o som')?.action, 'MUTE');
+  assert.equal(parseVoiceCommand('tirar do mudo')?.action, 'UNMUTE');
+  assert.equal(parseVoiceCommand('ativar som')?.action, 'UNMUTE');
+  assert.equal(parseVoiceCommand('voltar o som')?.action, 'UNMUTE');
 
   const root = path.resolve(__dirname, '..');
   const skinSrc = fs.readFileSync(path.join(root, 'src/components/NetflixPlayerSkin.tsx'), 'utf8');

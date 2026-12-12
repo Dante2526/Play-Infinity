@@ -3,8 +3,10 @@ import {
   parseBestVoiceAlternative,
   extractCommandAfterWakeWord,
   normalizeVoiceText,
+  recordVoiceTelemetry,
   ParsedVoiceCommand,
-  PlayerVoiceAction
+  PlayerVoiceAction,
+  VoiceAlternative
 } from '../utils/voiceCommandParser';
 import {
   isContinuousVoiceEnabledByDefault,
@@ -14,9 +16,12 @@ import {
   checkMicrophonePermissionStatus,
   syncMicrophonePermission
 } from '../services/voicePermissionService';
+import { getVoiceIdToken, setVoiceIdTokenProvider } from '../services/voiceAuthToken';
+
+export { setVoiceIdTokenProvider };
 
 export interface UsePlayerVoiceAssistantOptions {
-  onCommand: (action: PlayerVoiceAction, label: string) => void;
+  onCommand: (action: PlayerVoiceAction, label: string, command?: ParsedVoiceCommand) => void;
   onWakeWordDetected?: () => void;
   onWakeExpired?: () => void;
   onAudioFocusConflict?: () => void;
@@ -91,50 +96,50 @@ export function downsampleTo16kPcm(input: Float32Array, inputRate: number): Int1
   return out;
 }
 
-function describeVoiceUnmatchedReason(
-  wakeDetected: boolean,
-  alreadyAwake: boolean,
-  afterWake: string
-): string {
-  if (!wakeDetected && !alreadyAwake) return 'sem wake-word "Infinity"';
-  if (!afterWake) return 'apenas wake-word "Infinity" (aguardando comando)';
-  const words = afterWake.split(' ').filter(Boolean).length;
-  if (words > 5) return `trecho após "Infinity" tem ${words} palavras (máx 5)`;
-  return `trecho "${afterWake}" não casou com nenhum comando`;
+/**
+ * Telemetria agregada sucesso/falha por comando (contadores locais, sem
+ * transcrição — ver recordVoiceTelemetry no parser).
+ */
+function trackVoiceOutcome(action: PlayerVoiceAction | 'UNMATCHED', outcome: 'success' | 'failure'): void {
+  try {
+    recordVoiceTelemetry(typeof localStorage !== 'undefined' ? localStorage : null, action, outcome);
+  } catch {}
 }
 
-function logVoiceTranscriptDiagnostic(params: {
-  engine: 'WebSpeech' | 'WebAudio/STT';
-  isFinal: boolean;
-  alternatives: string[];
-  bestTranscript: string;
-  wakeDetected: boolean;
-  alreadyAwake: boolean;
-  command: ParsedVoiceCommand | null;
-}): void {
-  const { engine, isFinal, alternatives, bestTranscript, wakeDetected, alreadyAwake, command } = params;
-  const sample = bestTranscript || alternatives[0] || '';
-  const normalized = normalizeVoiceText(sample);
-  const afterWake = normalized ? extractCommandAfterWakeWord(normalized) : '';
-  const reason = command ? 'ok' : describeVoiceUnmatchedReason(wakeDetected, alreadyAwake, afterWake);
-  const wakeLabel = wakeDetected ? 'SIM' : alreadyAwake ? 'JÁ ACORDADO' : 'NÃO';
-  const understoodLabel = command ? `${command.action} ("${command.label}")` : `nenhum (${reason})`;
+let voiceCueCtx: AudioContext | null = null;
 
-  console.log(
-    `%c[VoiceAssistant] 🎙️ ${engine} (${isFinal ? 'final' : 'parcial'})%c Ouviu: "${alternatives[0] || ''}" | Wake "Infinity": ${wakeLabel} | Entendeu: ${understoodLabel}`,
-    'background:#ea580c;color:#fff;font-weight:bold;padding:1px 6px;border-radius:3px;',
-    'color:inherit;',
-    {
-      ouviu: alternatives[0] || '',
-      hipoteses: alternatives,
-      normalizado: normalized,
-      trechoAposInfinity: afterWake,
-      wakeDetectado: wakeDetected,
-      jaEstavaAcordado: alreadyAwake,
-      entendeu: command ? { acao: command.action, label: command.label } : null,
-      motivo: reason,
+/**
+ * Feedback discreto ao acordar/executar/não entender: vibração curta no
+ * celular e bip suave (WebAudio, ganho baixo). Best-effort: sem gesto do
+ * usuário o AudioContext pode ficar suspenso e só a vibração/visual vale.
+ */
+function playVoiceCue(kind: 'wake' | 'success' | 'error'): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(kind === 'wake' ? 30 : kind === 'success' ? 15 : [20, 40, 20]);
     }
-  );
+  } catch {}
+  try {
+    if (typeof window === 'undefined') return;
+    const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!voiceCueCtx || voiceCueCtx.state === 'closed') voiceCueCtx = new AudioCtx();
+    const ctx = voiceCueCtx;
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+    if (ctx.state !== 'running') return;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const now = ctx.currentTime;
+    osc.type = 'sine';
+    osc.frequency.value = kind === 'wake' ? 880 : kind === 'success' ? 1174 : 392;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.04, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + (kind === 'error' ? 0.18 : 0.12));
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.2);
+  } catch {}
 }
 
 /** Calcula backoff exponencial (1s, 2s, 4s... máx 30s) para falhas consecutivas. */
@@ -175,7 +180,7 @@ export function usePlayerVoiceAssistant({
   const lastConsumedTranscriptRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const finalizedIndicesRef = useRef<Set<number>>(new Set());
   const pendingInterimRef = useRef<{ command: ParsedVoiceCommand; resultIndex: number } | null>(null);
-  const lastLoggedInterimRef = useRef('');
+  const unmatchedRenewalsRef = useRef(0);
   const sessionStartedAtRef = useRef(0);
   const lastResultAtRef = useRef(0);
   const lastAbortAtRef = useRef(0);
@@ -188,6 +193,10 @@ export function usePlayerVoiceAssistant({
   const useWebAudioFallbackRef = useRef(isMobileAudioFocusSensitive() && hasWebAudioSttSupport());
   const networkErrorStreakRef = useRef(0);
   const sttErrorStreakRef = useRef(0);
+  // Cooldown do /api/voice-stt quando o servidor responde 503 (STT sem
+  // chave configurada), 401 ou 429: para de enviar por um tempo em vez de
+  // martelar o endpoint a cada utterance. Degrada sem quebrar a escuta.
+  const sttCooldownUntilRef = useRef(0);
   const webAudioSessionRef = useRef<{ stop: () => void } | null>(null);
   const webAudioCtxRef = useRef<AudioContext | null>(null);
   const webAudioStreamRef = useRef<MediaStream | null>(null);
@@ -290,28 +299,23 @@ export function usePlayerVoiceAssistant({
 
   const executeVoiceCommand = useCallback((command: ParsedVoiceCommand): boolean => {
     const now = Date.now();
-    if (lastExecutedRef.current.action === command.action && now - lastExecutedRef.current.at < 1500) {
-      console.info('[VoiceAssistant] ⏭️ Comando ignorado (cooldown anti-eco <1.5s):', command.action);
+    const dedupeKey = `${command.action}:${command.seekSeconds ?? ''}:${command.episode ?? ''}:${command.playbackRate ?? ''}:${command.seekFraction ?? ''}`;
+    if (lastExecutedRef.current.action === dedupeKey && now - lastExecutedRef.current.at < 1500) {
       deactivateAwake(0);
       return false;
     }
     pendingInterimRef.current = null;
-    lastExecutedRef.current = { action: command.action, at: now };
+    lastExecutedRef.current = { action: dedupeKey, at: now };
     lastCommandExecutedAtRef.current = now;
-
-    console.log(
-      `%c[VoiceAssistant] ✅ Executado%c ${command.action} — ${command.label}`,
-      'background:#16a34a;color:#fff;font-weight:bold;padding:1px 6px;border-radius:3px;',
-      'color:inherit;',
-      { frase: command.matchedText }
-    );
+    trackVoiceOutcome(command.action, 'success');
+    playVoiceCue('success');
 
     if (command.action === 'PLAY' && isMobileAudioFocusSensitive() && !useWebAudioFallbackRef.current) {
       nextRetryAtRef.current = Math.max(nextRetryAtRef.current, now + MOBILE_PLAY_AUDIO_FOCUS_GUARD_MS);
       clearRestartTimer();
       safeStopCurrentRecognition();
       showFeedback(`✓ ${command.label}`, 'success', 2200);
-      onCommandRef.current(command.action, command.label);
+      onCommandRef.current(command.action, command.label, command);
       deactivateAwake(0);
       if (isContinuousRef.current) {
         scheduleSessionStart(MOBILE_PLAY_AUDIO_FOCUS_GUARD_MS);
@@ -320,7 +324,7 @@ export function usePlayerVoiceAssistant({
     }
 
     showFeedback(`✓ ${command.label}`, 'success', 2200);
-    onCommandRef.current(command.action, command.label);
+    onCommandRef.current(command.action, command.label, command);
     deactivateAwake(0);
     // Se o microfone ativo for um fone Bluetooth (HFP 8kHz mono), libera a faixa ao voltar a tocar
     // para o fone retornar imediatamente ao perfil A2DP Estéreo Hi-Fi!
@@ -377,7 +381,7 @@ export function usePlayerVoiceAssistant({
       wasPlaying &&
       !isPlaying &&
       !isAwakeRef.current &&
-      lastExecutedRef.current.action !== 'PAUSE' &&
+      !lastExecutedRef.current.action.startsWith('PAUSE') &&
       sessionStartedAtRef.current > 0 &&
       now - sessionStartedAtRef.current < 1800 &&
       now - lastAudioFocusResumeAtRef.current > 3000
@@ -403,20 +407,24 @@ export function usePlayerVoiceAssistant({
     }
   }, [showFeedback, scheduleSessionStart]);
 
-  const handleTranscript = useCallback((rawInput: string | string[], isFinal = true, resultIndex = -1) => {
-    const alternatives = (Array.isArray(rawInput) ? rawInput : [rawInput])
-      .map(s => (typeof s === 'string' ? s.trim() : ''))
-      .filter(Boolean);
+  const handleTranscript = useCallback((rawInput: string | Array<string | VoiceAlternative>, isFinal = true, resultIndex = -1) => {
+    const alternatives: VoiceAlternative[] = (Array.isArray(rawInput) ? rawInput : [rawInput])
+      .map((alt) =>
+        typeof alt === 'string'
+          ? { transcript: alt.trim() }
+          : { transcript: (alt?.transcript || '').trim(), confidence: alt?.confidence }
+      )
+      .filter((alt) => Boolean(alt.transcript));
     if (alternatives.length === 0) return;
 
-    const primaryNorm = alternatives[0].toLowerCase().trim();
+    const primaryNorm = alternatives[0].transcript.toLowerCase().trim();
     const now = Date.now();
 
     if (pendingInterimRef.current && pendingInterimRef.current.resultIndex !== resultIndex) {
       flushPendingInterim();
     }
 
-    const { wakeDetected, bestTranscript, command } = parseBestVoiceAlternative(alternatives);
+    const { wakeDetected, bestTranscript, command, lowConfidenceCommand } = parseBestVoiceAlternative(alternatives);
 
     // Deduplica apenas eco imediato da mesma frase de comando em < 1500ms
     if (
@@ -429,35 +437,10 @@ export function usePlayerVoiceAssistant({
       return;
     }
 
-    const engine = useWebAudioFallbackRef.current ? 'WebAudio/STT' : 'WebSpeech';
     const wasAlreadyAwake = isAwakeRef.current;
 
-    if (isFinal) {
-      lastLoggedInterimRef.current = '';
-      logVoiceTranscriptDiagnostic({
-        engine,
-        isFinal: true,
-        alternatives,
-        bestTranscript,
-        wakeDetected,
-        alreadyAwake: wasAlreadyAwake,
-        command,
-      });
-    } else if ((wakeDetected || wasAlreadyAwake) && alternatives[0] && lastLoggedInterimRef.current !== alternatives[0]) {
-      lastLoggedInterimRef.current = alternatives[0];
-      logVoiceTranscriptDiagnostic({
-        engine,
-        isFinal: false,
-        alternatives,
-        bestTranscript,
-        wakeDetected,
-        alreadyAwake: wasAlreadyAwake,
-        command,
-      });
-    }
-
     const inPostPlayCooldown =
-      lastExecutedRef.current.action === 'PLAY' &&
+      lastExecutedRef.current.action.startsWith('PLAY') &&
       now - lastCommandExecutedAtRef.current < POST_COMMAND_WAKE_COOLDOWN_MS;
 
     let wakeJustActivated = false;
@@ -467,6 +450,8 @@ export function usePlayerVoiceAssistant({
     if (wakeDetected && !inPostPlayCooldown) {
       if (!isAwakeRef.current) {
         wakeJustActivated = true;
+        unmatchedRenewalsRef.current = 0;
+        playVoiceCue('wake');
         activateAwake(awakeWindowMs);
         // Não pausa o filme se a mesma transcrição já contém o comando PLAY!
         if (isPlayingRef.current && command?.action !== 'PLAY') {
@@ -503,6 +488,36 @@ export function usePlayerVoiceAssistant({
         lastConsumedTranscriptRef.current = { text: primaryNorm, at: now };
       }
       executeVoiceCommand(command);
+      return;
+    }
+
+    // Não entendi: acordado (wake nesta fala ou janela aberta) e a fala não
+    // casou com nenhum comando — ou casou com confiança abaixo do limiar da
+    // ação. Mostra o que foi ouvido (só na tela, nunca em log/telemetria),
+    // renova a janela uma vez para repetir e registra a falha agregada.
+    const heardAfterWake = extractCommandAfterWakeWord(normalizeVoiceText(bestTranscript));
+    const heardWords = heardAfterWake ? heardAfterWake.split(' ').filter(Boolean).length : 0;
+    if ((wakeDetected || wasAlreadyAwake) && heardWords >= 1 && heardWords <= 8) {
+      const heardDisplay = bestTranscript.trim().slice(0, 60);
+      const dedupeKey = `unmatched:${normalizeVoiceText(heardDisplay)}`;
+      if (lastConsumedTranscriptRef.current.text !== dedupeKey || now - lastConsumedTranscriptRef.current.at >= 2000) {
+        lastConsumedTranscriptRef.current = { text: dedupeKey, at: now };
+        trackVoiceOutcome(lowConfidenceCommand ? lowConfidenceCommand.action : 'UNMATCHED', 'failure');
+        playVoiceCue('error');
+        showFeedback(
+          lowConfidenceCommand
+            ? `Não entendi bem: "${heardDisplay}" — pode repetir?`
+            : `Não entendi: "${heardDisplay}"`,
+          'error',
+          3400
+        );
+        // Renova a janela uma única vez para repetir; diálogo do filme
+        // transcrito em sequência não mantém o assistente acordado.
+        if (unmatchedRenewalsRef.current < 1) {
+          unmatchedRenewalsRef.current += 1;
+          activateAwake(awakeWindowMs);
+        }
+      }
     }
   }, [showFeedback, activateAwake, executeVoiceCommand, flushPendingInterim]);
 
@@ -548,16 +563,19 @@ export function usePlayerVoiceAssistant({
           if (isFinal) {
             finalizedIndicesRef.current.add(i);
           }
-          const alternatives: string[] = [];
+          const alternatives: VoiceAlternative[] = [];
           const len = typeof res?.length === 'number' ? res.length : 1;
           for (let k = 0; k < len; k++) {
             const text = res[k]?.transcript;
             if (typeof text === 'string' && text.trim()) {
-              alternatives.push(text.trim());
+              alternatives.push({
+                transcript: text.trim(),
+                confidence: typeof res[k]?.confidence === 'number' ? res[k].confidence : undefined,
+              });
             }
           }
           if (alternatives.length === 0 && res?.[0]?.transcript) {
-            alternatives.push(res[0].transcript);
+            alternatives.push({ transcript: res[0].transcript });
           }
           handleTranscript(alternatives, isFinal, i);
         }
@@ -636,7 +654,7 @@ export function usePlayerVoiceAssistant({
             : PLAY_AUDIO_FOCUS_GUARD_MS;
           // Dá folga para o áudio do player inicializar sem que o SpeechRecognition dispute AudioFocus
           const sincePlay = now - lastCommandExecutedAtRef.current;
-          if (lastExecutedRef.current.action === 'PLAY' && sincePlay < playGuardMs) {
+          if (lastExecutedRef.current.action.startsWith('PLAY') && sincePlay < playGuardMs) {
             waitMs = Math.max(waitMs, playGuardMs - sincePlay);
           }
           scheduleSessionStart(waitMs);
@@ -766,6 +784,7 @@ export function usePlayerVoiceAssistant({
 
       const sendUtterance = (chunks: Int16Array[]) => {
         if (stopped || chunks.length === 0 || inFlightRequests >= 2) return;
+        if (Date.now() < sttCooldownUntilRef.current) return;
         let totalSamples = 0;
         for (const c of chunks) totalSamples += c.length;
         if (totalSamples < 2400) return; // < 150ms a 16kHz
@@ -777,12 +796,43 @@ export function usePlayerVoiceAssistant({
         }
         inFlightRequests++;
         const fetchFn = (window as any).fetch || fetch;
-        fetchFn(`${apiBase}/api/voice-stt?lang=${encodeURIComponent(lang)}&rate=16000`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'audio/l16; rate=16000' },
-          body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
-        })
+        // /api/voice-stt exige Firebase ID token (mesmo padrão dos demais
+        // endpoints de usuário). Sem usuário logado, nem envia: entra em
+        // cooldown curto e a escuta segue sem quebrar.
+        Promise.resolve()
+          .then(async () => {
+            const idToken = await getVoiceIdToken();
+            if (!idToken) {
+              sttCooldownUntilRef.current = Date.now() + 30_000;
+              const err:any=new Error('STT sem autenticação'); err.sttCooldown=true; throw err;
+            }
+            return fetchFn(`${apiBase}/api/voice-stt?lang=${encodeURIComponent(lang)}&rate=16000`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'audio/l16; rate=16000',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+            });
+          })
           .then((r: Response) => {
+            if (r.status === 503) {
+              // STT indisponível no servidor (sem chave configurada):
+              // cooldown longo e, no desktop, o catch abaixo troca para o
+              // SpeechRecognition nativo de uma vez (streak forçado).
+              sttCooldownUntilRef.current = Date.now() + 5 * 60_000;
+              sttErrorStreakRef.current = Math.max(sttErrorStreakRef.current, 4);
+              throw new Error('HTTP 503');
+            }
+            if (r.status === 401) {
+              sttCooldownUntilRef.current = Date.now() + 5 * 60_000;
+              const err: any = new Error('HTTP 401'); err.sttCooldown = true; throw err;
+            }
+            if (r.status === 429) {
+              const retryAfterSec = Number(r.headers?.get?.('Retry-After')) || 60;
+              sttCooldownUntilRef.current = Date.now() + retryAfterSec * 1000;
+              const err: any = new Error('HTTP 429'); err.sttCooldown = true; throw err;
+            }
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             sttErrorStreakRef.current = 0;
             return r.json();
@@ -793,8 +843,10 @@ export function usePlayerVoiceAssistant({
             consecutiveFailuresRef.current = 0;
             handleTranscript(data.alternatives, true, 0);
           })
-          .catch(() => {
+          .catch((err: any) => {
             if (stopped) return;
+            // 401/429 já entraram em cooldown: não contam pra troca de motor.
+            if (err?.sttCooldown) return;
             sttErrorStreakRef.current += 1;
             // NUNCA desliga o motor WebAudio no celular: voltar para SpeechRecognition no Android
             // disputa AudioFocus com o <video> e mata a escuta permanentemente após 3 oscilações de rede/rate-limit!
@@ -1155,7 +1207,7 @@ export function usePlayerVoiceAssistant({
       const playGuardMs = isMobileAudioFocusSensitive()
         ? MOBILE_PLAY_AUDIO_FOCUS_GUARD_MS
         : PLAY_AUDIO_FOCUS_GUARD_MS;
-      if (lastExecutedRef.current.action === 'PLAY' && now - lastCommandExecutedAtRef.current < playGuardMs) {
+      if (lastExecutedRef.current.action.startsWith('PLAY') && now - lastCommandExecutedAtRef.current < playGuardMs) {
         return;
       }
       if (now < nextRetryAtRef.current) return;
@@ -1252,7 +1304,7 @@ export function usePlayerVoiceAssistant({
 
       if (isMobileAudioFocusSensitive()) {
         if (
-          lastExecutedRef.current.action === 'PLAY' &&
+          lastExecutedRef.current.action.startsWith('PLAY') &&
           Date.now() - lastCommandExecutedAtRef.current < MOBILE_PLAY_AUDIO_FOCUS_GUARD_MS
         ) {
           return;

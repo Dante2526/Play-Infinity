@@ -8,6 +8,22 @@ const Module = require('node:module');
 
 const root = path.resolve(__dirname, '..');
 
+// O hook obtém o ID token via voiceAuthToken (dynamic import do Firebase).
+// No harness, qualquer require de firebase/* ou do serviço firebase devolve
+// este stub leve — inicializar o Firebase real exigiria fetch/Headers/etc.
+// no sandbox VM (FetchProvider) e não é o objeto destes testes.
+const firebaseAuthStub = {
+  auth: { currentUser: { getIdToken: async () => 'test-id-token' } },
+  db: {},
+  storage: {},
+  app: {},
+  firebaseConfig: {}
+};
+function harnessRequire(id) {
+  if (id.startsWith('firebase/') || id.endsWith('services/firebase')) return firebaseAuthStub;
+  return require(id);
+}
+
 let cachedVoiceBundleText = null;
 async function getVoiceBundleText() {
   if (cachedVoiceBundleText) return cachedVoiceBundleText;
@@ -126,7 +142,7 @@ async function createVoiceHookHarness(options = {}) {
       if (!this.onresult) return;
       const results = [];
       const alts = Array.isArray(transcript)
-        ? transcript.map(t => ({ transcript: t }))
+        ? transcript.map(t => (typeof t === 'string' ? { transcript: t } : t))
         : [{ transcript }];
       results[resultIndex] = Object.assign(alts, { isFinal });
       this.onresult({ resultIndex, results });
@@ -271,8 +287,16 @@ async function createVoiceHookHarness(options = {}) {
     exports: sandboxModule.exports,
     require: (id) => {
       if (id === 'react') return reactShim;
-      return require(id);
+      return harnessRequire(id);
     },
+    fetch: options.fetch || globalThis.fetch,
+    Headers: globalThis.Headers,
+    Response: globalThis.Response,
+    Request: globalThis.Request,
+    URL: globalThis.URL,
+    TextEncoder: globalThis.TextEncoder,
+    TextDecoder: globalThis.TextDecoder,
+    queueMicrotask,
     window: mockWindow,
     document: mockDocument,
     navigator: mockNavigator,
@@ -290,6 +314,10 @@ async function createVoiceHookHarness(options = {}) {
 
   vm.runInNewContext(bundleCode, sandbox);
   const exportsObj = sandboxModule.exports;
+  // STT autenticado: token de teste via injeção, sem Firebase real.
+  if (typeof exportsObj.setVoiceIdTokenProvider === 'function') {
+    exportsObj.setVoiceIdTokenProvider(async () => 'test-id-token');
+  }
 
   function render() {
     cursor = { state: 0, ref: 0, cb: 0, effect: 0 };
@@ -332,7 +360,7 @@ async function createVoiceHookHarness(options = {}) {
 test('computeVoiceBackoffMs scales exponentially up to 30s', async () => {
   const code = await getVoiceBundleText();
   const fakeMod = { exports: {} };
-  new Function('module', 'exports', 'require', code)(fakeMod, fakeMod.exports, (id) => (id === 'react' ? {} : require(id)));
+  new Function('module', 'exports', 'require', code)(fakeMod, fakeMod.exports, (id) => (id === 'react' ? {} : harnessRequire(id)));
   const { computeVoiceBackoffMs } = fakeMod.exports;
 
   assert.equal(computeVoiceBackoffMs(0), 0);
@@ -1021,7 +1049,7 @@ test('Microsoft Edge simulation: network error switches to WebAudio /api/voice-s
     feedFrames(0.002, 3);
     feedFrames(0.08, 4);
     feedFrames(0.002, 5);
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
 
     assert.equal(sttRequests.length, 1, 'VAD must send 1st utterance to /api/voice-stt');
     assert.ok(sttRequests[0].byteLength > 4800, 'Sent PCM 16kHz buffer must include pre-roll + speech');
@@ -1031,7 +1059,7 @@ test('Microsoft Edge simulation: network error switches to WebAudio /api/voice-s
     // 3. Simula usuário falando "pausar" (4 quadros) + silêncio (5 quadros)
     feedFrames(0.08, 4);
     feedFrames(0.002, 5);
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
 
     assert.equal(sttRequests.length, 2, 'VAD must send 2nd utterance to /api/voice-stt');
     assert.equal(harness.getHook().isAwake, false);
@@ -1041,7 +1069,7 @@ test('Microsoft Edge simulation: network error switches to WebAudio /api/voice-s
   }
 });
 
-test('logs heard speech, wake status, understood action and rejection reason to F12 console', async () => {
+test('never logs transcripts to console; shows nao-entendi feedback and records aggregate telemetry', async () => {
   const logs = [];
   const origLog = console.log;
   console.log = (...args) => logs.push(args);
@@ -1059,18 +1087,31 @@ test('logs heard speech, wake status, understood action and rejection reason to 
 
   try {
     const rec = harness.instances[0];
-    // 1. Fala sem wake-word válido -> registra no F12 o que ouviu + motivo da rejeição
+    // 1. Fala sem wake-word válido -> sem feedback, sem log da transcrição
     rec.emitResult('enfinite nada', true, 0);
-    // 2. Fala "Infinity" seguido de comando não mapeado -> registra trecho após wake
+    // 2. Wake + comando não mapeado -> feedback visual "Não entendi" com o ouvido
     rec.emitResult('Infinity abre menu secreto', true, 1);
-    // 3. Fala reconhecida -> registra comando entendido e execução
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(harness.getHook().feedback.visible, true);
+    assert.match(harness.getHook().feedback.text, /Não entendi: "Infinity abre menu secreto"/);
+    // 3. Comando reconhecido executa normalmente
     rec.emitResult(['Infinity tela cheia', 'infiniti tela cheia'], true, 2);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.match(harness.getHook().feedback.text, /Tela cheia/);
 
-    const flat = logs.map((entry) => String(entry[0] || ''));
-    assert.ok(flat.some((s) => s.includes('Ouviu: "enfinite nada"') && s.includes('Wake "Infinity": NÃO')));
-    assert.ok(flat.some((s) => s.includes('Ouviu: "Infinity abre menu secreto"') && s.includes('não casou')));
-    assert.ok(flat.some((s) => s.includes('Ouviu: "Infinity tela cheia"') && s.includes('Entendeu: FULLSCREEN')));
-    assert.ok(flat.some((s) => s.includes('Executado') && s.includes('FULLSCREEN')));
+    const flat = logs.map((entry) => entry.map((a) => String(a)).join(' ')).join('\n');
+    assert.ok(!flat.includes('enfinite nada'), 'transcript must not reach console');
+    assert.ok(!flat.includes('abre menu secreto'), 'transcript must not reach console');
+    assert.ok(!flat.includes('Infinity tela cheia'), 'transcript must not reach console');
+
+    // Telemetria agregada sucesso/falha por comando, sem transcrição
+    const telemetryRaw = harness.storage.getItem('playinfinity_voice_telemetry_v1') || '';
+    const telemetry = JSON.parse(telemetryRaw);
+    assert.equal(telemetry.UNMATCHED.failure, 1);
+    assert.equal(telemetry.FULLSCREEN.success, 1);
+    assert.ok(!telemetryRaw.includes('secreto'));
   } finally {
     console.log = origLog;
     harness.unmount();
@@ -1180,7 +1221,7 @@ test('Android mobile (APK/Chrome): uses zero-AudioFocus WebAudio engine, resumes
     feedFrames16k(0.001, 4); // silêncio
     feedFrames16k(0.009, 6); // ~384ms dizendo "Infinity"
     feedFrames16k(0.001, 7); // ~448ms de silêncio -> dispara envio
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
 
     assert.equal(sttRequests.length, 1, 'Soft mobile AEC voice (rms=0.009) must trigger /api/voice-stt');
     assert.equal(harness.getHook().isAwake, true, 'Assistant must wake up and respond visually');
@@ -1190,7 +1231,7 @@ test('Android mobile (APK/Chrome): uses zero-AudioFocus WebAudio engine, resumes
     // 3. Comando subsequente "pular abertura" dentro da janela de 6s
     feedFrames16k(0.011, 6);
     feedFrames16k(0.001, 7);
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
 
     assert.equal(sttRequests.length, 2);
     assert.equal(harness.getHook().isAwake, false);

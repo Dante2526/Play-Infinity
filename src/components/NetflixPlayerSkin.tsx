@@ -11,7 +11,7 @@ import {
   Film,
 } from "lucide-react";
 import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
-import type { PlayerVoiceAction } from "../utils/voiceCommandParser";
+import type { ParsedVoiceCommand, PlayerVoiceAction } from "../utils/voiceCommandParser";
 import { savePlaybackProgress, playbackIdentityKey, shouldSaveProgressForIdentity } from "../services/playbackHistory";
 import { Capacitor } from "@capacitor/core";
 import { computeNextEpisode, formatTime } from "../utils/playerIntegration";
@@ -604,6 +604,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   const currentTimeRef = useRef(playerStatus.currentTime);
   currentTimeRef.current = playerStatus.currentTime;
+  const durationRef = useRef(playerStatus.duration);
+  durationRef.current = playerStatus.duration;
 
   // Envia comandos universais para o iframe (compatível com WatchPlayer, EmbedSU e players HTML5)
   const sendCommand = useCallback(
@@ -757,7 +759,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     onSkipIntro();
   }, [onSkipIntro, skipDurationSeconds]);
 
-  const handleVoiceCommand = useCallback((action: PlayerVoiceAction, _label: string) => {
+  const handleVoiceCommand = useCallback((action: PlayerVoiceAction, _label: string, command?: ParsedVoiceCommand) => {
     switch (action) {
       case 'PLAY': {
         const now = Date.now();
@@ -782,6 +784,24 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         if (isSeries) {
           handlePlayNextRef.current();
         }
+        return;
+      case 'GO_TO_EPISODE': {
+        pausedByWakeRef.current = false;
+        const targetEpisode = command?.episode;
+        if (
+          isSeries &&
+          typeof targetEpisode === 'number' &&
+          targetEpisode >= 1 &&
+          targetEpisode !== episode &&
+          (!totalEpisodes || targetEpisode <= totalEpisodes)
+        ) {
+          onEpisodeChange?.(targetEpisode);
+        }
+        return;
+      }
+      case 'CLOSE_PLAYER':
+        pausedByWakeRef.current = false;
+        onClose();
         return;
       case 'SKIP_INTRO':
         handleSkipIntroAction();
@@ -811,18 +831,78 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         });
         break;
       case 'MUTE':
-        setPlayerStatus(prev => {
-          const nextMuted = !prev.muted;
-          sendCommand({ type: "SET_MUTED", muted: nextMuted });
-          return { ...prev, muted: nextMuted };
-        });
+        // Direcional: "mudo"/"silencia" sempre muta (nunca alterna).
+        sendCommand({ type: "SET_MUTED", muted: true });
+        setPlayerStatus(prev => ({ ...prev, muted: true }));
+        break;
+      case 'UNMUTE':
+        // Direcional: "tira do mudo"/"desmuta" sempre desmuta.
+        sendCommand({ type: "SET_MUTED", muted: false });
+        setAutoplayMutedBanner(false);
+        setPlayerStatus(prev => ({ ...prev, muted: false }));
         break;
       case 'SEEK_FORWARD':
-        sendCommand({ type: "SEEK_RELATIVE", seconds: 10 });
+        sendCommand({ type: "SEEK_RELATIVE", seconds: command?.seekSeconds ?? 10 });
         break;
       case 'SEEK_REWIND':
-        sendCommand({ type: "SEEK_RELATIVE", seconds: -10 });
+        sendCommand({ type: "SEEK_RELATIVE", seconds: -(command?.seekSeconds ?? 10) });
         break;
+      case 'SEEK_TO_FRACTION': {
+        const duration = durationRef.current;
+        if (duration > 0 && typeof command?.seekFraction === 'number') {
+          const target = Math.max(0, Math.min(duration * command.seekFraction, duration - 0.5));
+          seekOriginTimeRef.current = currentTimeRef.current;
+          lastSeekTargetRef.current = target;
+          lastSeekTimeRef.current = Date.now();
+          sendCommand({ type: "SEEK_ABSOLUTE", time: target });
+          setPlayerStatus(prev => ({ ...prev, currentTime: target }));
+        }
+        break;
+      }
+      case 'SUBTITLES_ON':
+        chooseSubtitle("on");
+        break;
+      case 'SUBTITLES_OFF':
+        chooseSubtitle("off");
+        break;
+      case 'AUDIO_DUBBED':
+      case 'AUDIO_SUBTITLED': {
+        // Mesmo caminho do modal Áudio/Servidor: troca via onServerChange
+        // para um servidor já verificado com o áudio pedido (badge/label).
+        // Sem servidor compatível na lista, abre o modal para escolha manual.
+        const wantDubbed = action === 'AUDIO_DUBBED';
+        const describe = (srv: { label?: string; name?: string; badge?: string }) =>
+          `${srv.label || ''} ${srv.name || ''} ${srv.badge || ''}`.toLowerCase();
+        const isDubbed = (srv: { label?: string; name?: string; badge?: string }) => /dublado|dublada/.test(describe(srv));
+        const isSubtitled = (srv: { label?: string; name?: string; badge?: string }) => /legendado|legendada|original/.test(describe(srv));
+        const candidates = displayAudioServers.filter(srv => srv.key !== activeServerKey);
+        const target =
+          candidates.find(srv => (wantDubbed ? isDubbed(srv) && !isSubtitled(srv) : isSubtitled(srv) && !isDubbed(srv))) ||
+          candidates.find(srv => (wantDubbed ? isDubbed(srv) : isSubtitled(srv)));
+        const current = displayAudioServers.find(srv => srv.key === activeServerKey);
+        const alreadyMatches = current
+          ? wantDubbed
+            ? isDubbed(current) && !isSubtitled(current)
+            : isSubtitled(current) && !isDubbed(current)
+          : false;
+        if (!wantDubbed) chooseSubtitle("on");
+        if (target && onServerChange) {
+          onServerChange(target.key);
+          return; // troca de servidor recarrega a fonte; não retoma a antiga
+        }
+        if (!alreadyMatches) {
+          setShowAudioSubtitleModal(true);
+        }
+        break;
+      }
+      case 'SET_SPEED': {
+        const rate = command?.playbackRate;
+        if (typeof rate === 'number' && rate > 0) {
+          sendCommand({ type: "SET_PLAYBACK_RATE", rate });
+          setPlayerStatus(prev => ({ ...prev, playbackRate: rate }));
+        }
+        break;
+      }
       case 'FULLSCREEN':
         if (onSetFullscreen) {
           onSetFullscreen(true);
@@ -849,7 +929,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake]);
 
   const handleWakeWord = useCallback(() => {
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)

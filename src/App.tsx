@@ -663,6 +663,24 @@ export default function App() {
     }
   }, [currentUser, isDevEnvironment, navigateTo]);
 
+  // Busca por voz da home (botão mic no header): fala → termo → página de
+  // busca já preenchida e disparada. Motor com fallback WebAudio/STT onde
+  // não há Web Speech (ver hooks/useVoiceSearch + utils/voiceCapture).
+  const [voiceSearch, setVoiceSearch] = useState({ query: '', nonce: 0 });
+  const {
+    isListening: isVoiceSearchListening,
+    interimTranscript: voiceSearchInterim,
+    error: voiceSearchError,
+    isSupported: isVoiceSearchSupported,
+    toggleListening: toggleVoiceSearch,
+    clearError: clearVoiceSearchError
+  } = useVoiceSearch({
+    onResult: (spokenText) => {
+      setVoiceSearch((prev) => ({ query: spokenText, nonce: prev.nonce + 1 }));
+      navigateTo({ type: 'search' });
+    }
+  });
+
   const navigateToDetails = useCallback((id: number, itemData?: CatalogItem) => {
     navigateTo({ type: 'details', id: id.toString(), itemData, previous: viewStateRef.current });
   }, [navigateTo]);
@@ -943,6 +961,42 @@ export default function App() {
             <Search className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
           </button>
 
+          {/* BUSCA POR VOZ (home/header): fala o título → busca disparada */}
+          {isVoiceSearchSupported && viewState.type !== 'search' && (
+            <button
+              onClick={toggleVoiceSearch}
+              className={`relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer ${isVoiceSearchListening ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_15px_rgba(239,68,68,0.7)]' : 'text-neutral-300 hover:text-orange-400 bg-white/5 hover:bg-orange-500/10 border-white/10'}`}
+              title={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
+              aria-label={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
+            >
+              {isVoiceSearchListening && (
+                <span className="absolute inset-0 rounded-full bg-red-500/40 animate-ping pointer-events-none" />
+              )}
+              <Mic className={`w-3.5 h-3.5 lg:w-4 lg:h-4 relative z-10 ${isVoiceSearchListening ? 'animate-pulse' : ''}`} />
+            </button>
+          )}
+          {isVoiceSearchListening && (
+            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-black/90 border border-orange-500/50 shadow-2xl text-white text-xs sm:text-sm pointer-events-none">
+              <span className="relative flex items-center justify-center w-6 h-6 rounded-full bg-orange-600/20 text-orange-500 shrink-0">
+                <span className="absolute inset-0 rounded-full bg-orange-500/30 animate-ping" />
+                <Mic className="w-3.5 h-3.5 relative z-10 animate-pulse" />
+              </span>
+              <span className="font-semibold">Ouvindo…</span>
+              <span className="text-neutral-400 truncate max-w-[50vw]">
+                {voiceSearchInterim ? `"${voiceSearchInterim}"` : 'Fale o filme, série ou canal'}
+              </span>
+            </div>
+          )}
+          {voiceSearchError && !isVoiceSearchListening && (
+            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2 px-4 py-2.5 rounded-full bg-red-950/90 border border-red-500/50 shadow-2xl text-red-200 text-xs sm:text-sm">
+              <MicOff className="w-4 h-4 text-red-400 shrink-0" />
+              <span className="truncate max-w-[70vw]">{voiceSearchError}</span>
+              <button onClick={clearVoiceSearchError} className="p-0.5 hover:text-white shrink-0 cursor-pointer" title="Fechar aviso">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {/* BOTÃO DE NOTIFICAÇÕES (DESKTOP) */}
           <button 
             onClick={() => {
@@ -1082,7 +1136,7 @@ export default function App() {
           <ReleaseCalendarPage onItemClick={navigateToDetails} onPlay={openPlayer} onNavigateToSeries={handleNavigateToSeries} />
         
       ) : viewState.type === 'search' ? (
-        <GlobalSearchPage onItemClick={navigateToDetails} onPlay={openPlayer} />
+        <GlobalSearchPage onItemClick={navigateToDetails} onPlay={openPlayer} initialQuery={voiceSearch.query} initialQueryNonce={voiceSearch.nonce} />
       ) : viewState.type === 'profile' ? (
         <UserProfilePage onNavigate={handleNavigateByType} onItemClick={navigateToDetails} onPlay={openPlayer} />
       ) : viewState.type === 'favorites' ? (

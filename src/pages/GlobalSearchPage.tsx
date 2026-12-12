@@ -207,14 +207,24 @@ const SearchResultCard = React.memo(function SearchResultCard({
   );
 });
 
-export function GlobalSearchPage({ 
-  onItemClick, 
-  onPlay 
-}: { 
+export function GlobalSearchPage({
+  onItemClick,
+  onPlay,
+  initialQuery = '',
+  initialQueryNonce = 0
+}: {
   onItemClick: (id: number, item?: CatalogItem) => void,
-  onPlay?: OnPlayHandler
+  onPlay?: OnPlayHandler,
+  /** Termo vindo da busca por voz da home: preenche e dispara a busca. */
+  initialQuery?: string,
+  initialQueryNonce?: number
 }) {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(initialQuery);
+
+  // Nova fala na home com a página já montada: atualiza o termo (dispara a busca)
+  React.useEffect(() => {
+    if (initialQuery) setSearchQuery(initialQuery);
+  }, [initialQuery, initialQueryNonce]);
   const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv'>('all');
   const deferredQuery = React.useDeferredValue(searchQuery);
   const deferredFilter = React.useDeferredValue(activeFilter);
