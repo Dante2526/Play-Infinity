@@ -2,7 +2,7 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 /**
  * Pré-aquecimento do PRÓXIMO episódio quando o servidor atual é MixDrop,
- * StreamTape ou um dos recentes (VidMoly/Vidara/Lulu/AnimesDigital) —
+ * StreamTape ou um dos recentes (Vidara/Lulu/AnimesDigital) —
  * equivalente ao bysePrewarm pra esses provedores: enquanto o usuário
  * assiste o episódio atual, resolve o próximo no servidor (cache de
  * resolução compartilhado + ticket preparado health→iframe), pra troca de
@@ -15,7 +15,6 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 export type NextEpisodePrewarmProvider =
   | 'mixdrop'
   | 'streamtape'
-  | 'vidmoly'
   | 'vidara'
   | 'lulu'
   | 'anidigital';
@@ -40,7 +39,6 @@ export function prewarmProviderForServerKey(
   switch (serverKey) {
     case 'srv_mixdrop': return 'mixdrop';
     case 'srv_streamtape': return 'streamtape';
-    case 'srv_vidmoly': return 'vidmoly';
     case 'srv_vidara': return 'vidara';
     case 'srv_lulu': return 'lulu';
     case 'srv_anidigital': return 'anidigital';
@@ -53,7 +51,6 @@ export function prewarmProviderForServerKey(
 const WARMED_TTL_MS: Record<NextEpisodePrewarmProvider, number> = {
   mixdrop: 8 * 60 * 1000,
   streamtape: 15 * 60 * 1000,
-  vidmoly: 60 * 60 * 1000,
   vidara: 60 * 60 * 1000,
   lulu: 60 * 60 * 1000,
   anidigital: 60 * 60 * 1000,
@@ -104,9 +101,6 @@ export function buildNextEpisodePrewarmUrl(input: NextEpisodePrewarmInput): stri
       return `/api/md-stream?${params.toString()}`;
     case 'streamtape':
       return `/api/streamtape-resolve?${params.toString()}`;
-    case 'vidmoly':
-      params.set('type', 'tv');
-      return `/api/filmeflix-lookup?${params.toString()}`;
     case 'vidara':
     case 'lulu':
       params.set('provider', input.provider);

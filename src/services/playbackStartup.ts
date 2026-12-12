@@ -32,7 +32,7 @@ function computeStartupOrder(
   // Sem nenhum listado, todos são candidatos primários (comportamento
   // histórico, sem reserva). Com listado, os não-listados presentes em
   // keys entram depois como reserva, na ordem original de keys: são os
-  // servidores sem hint de catálogo (VidMoly/Vidara/Lulu/AnimesDigital/
+  // servidores sem hint de catálogo (Vidara/Lulu/AnimesDigital/
   // WatchPlay/VIP), que passam a ser sondados já na abertura em
   // vez de só aparecerem após o ciclo de falha/watchdog. Reserva nunca
   // passa na frente de listado na ordem inicial.
@@ -114,10 +114,10 @@ export function orderStartupCandidates(
   });
 }
 
-const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'];
+const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu'];
 // Recentes/sem catálogo clássico: quem os hints novos listam e que antes só
 // entravam como reserva — precisam de slot de probe garantido na abertura.
-const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu', 'srv_watchplay', 'srv_vip']);
+const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_lulu', 'srv_watchplay', 'srv_vip']);
 
 /**
  * Quem é sondado na abertura (máx. 4 em paralelo, mesmo deadline):
@@ -276,12 +276,6 @@ export async function preparePlaybackStartup(
       try {
         const url = new URL(value.iframeUrl, 'https://local');
         if (url.origin === 'https://local' && url.pathname === '/api/anidigital-proxy-iframe') urls[key] = url.pathname + url.search;
-      } catch {}
-    }
-    if (key === 'srv_vidmoly' && value.iframeUrl) {
-      try {
-        const url = new URL(value.iframeUrl, 'https://local');
-        if (url.origin === 'https://local' && url.pathname === '/api/filmeflix-proxy-iframe') urls[key] = url.pathname + url.search;
       } catch {}
     }
     if ((key === 'srv_vidara' || key === 'srv_lulu') && value.iframeUrl) {

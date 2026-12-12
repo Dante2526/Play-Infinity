@@ -28,7 +28,6 @@ export function isExternalIframePlayer(activeIframeUrl: string, urlInput = ""): 
       activeLower.includes("/api/anidigital-stream") ||
       activeLower.includes("/api/streamtape-proxy-iframe") ||
       activeLower.includes("/api/streamtape-stream") ||
-      activeLower.includes("/api/filmeflix-proxy-iframe") ||
       activeLower.includes("/api/streamberry-proxy-iframe");
 
     return !isIntegrated;

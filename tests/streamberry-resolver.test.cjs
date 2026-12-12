@@ -87,6 +87,9 @@ test('resolveStreamberryProviderStream resolve Vidara via POST /api/stream prior
     if (u === 'https://czzbgnw.com/api/stream' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body || '{}'));
       assert.equal(body.filecode, 'WNSL2q0fvzJf');
+      // Payload igual ao embed atual: sem device/codecs a API responde 429.
+      assert.equal(body.device, 'web');
+      assert.deepEqual(body.codecs, ['avc1', 'mp4a']);
       return new Response(JSON.stringify({
         streaming_url: 'https://s10-s251300.s1q2105.com/hls/abc/master.m3u8?token=xyz',
       }), { status: 200 });
@@ -113,7 +116,11 @@ test('resolveStreamberryProviderStream resolve Lulu via unpack Dean Edwards e bl
         ],
       }), { status: 200 });
     }
+    // lplaygo.com redireciona p/ luplaylu.com (host atual do embed Lulu).
     if (u === 'https://lplaygo.com/e/ikrqsi76sua5') {
+      return new Response(null, { status: 302, headers: { location: 'https://luplaylu.com/e/ikrqsi76sua5' } });
+    }
+    if (u === 'https://luplaylu.com/e/ikrqsi76sua5') {
       return new Response(`<script>${packed}</script>`, { status: 200 });
     }
     return new Response('Not Found', { status: 404 });

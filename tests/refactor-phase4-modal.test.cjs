@@ -66,8 +66,7 @@ test('buildPlayerServers série não-anime: ordem e prioridade originais', () =>
   // Seriesflix/vidsrc (blacklist) fora da lista.
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop', 'srv_watchplay',
-    'srv_vip', 'srv_streamtape', 'srv_vidmoly',
-    'srv_vidara', 'srv_lulu',
+    'srv_vip', 'srv_streamtape', 'srv_vidara', 'srv_lulu',
   ]);
   assert.equal(byKey(list, 'srv_streamtape').internalOnly, true);
   assert.equal(byKey(list, 'srv_byse').internalOnly, undefined);
@@ -90,10 +89,9 @@ test('buildPlayerServers: rede forte põe Saimo MP4 antes do HLS; fraca/saveData
   assert.deepEqual(keysOf(slow).slice(0, 3), ['srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4']);
 });
 
-test('buildPlayerServers anime: AnimesDigital logo após BYSE, sem VidMoly/Streamberry', () => {
+test('buildPlayerServers anime: AnimesDigital logo após BYSE, sem Streamberry', () => {
   const list = buildPlayerServers(baseOptions({ isAnimeMedia: true }).options);
   assert.deepEqual(keysOf(list).slice(0, 2), ['srv_byse', 'srv_anidigital']);
-  assert.ok(!keysOf(list).includes('srv_vidmoly'));
   assert.ok(!keysOf(list).includes('srv_vidara'));
   assert.ok(!keysOf(list).includes('srv_lulu'));
   const url = byKey(list, 'srv_anidigital').buildUrl('12345', 2, 3);
@@ -107,7 +105,7 @@ test('buildPlayerServers filme: sem Seriesflix, ordem original', () => {
   const list = buildPlayerServers(baseOptions({ isSeries: false }).options);
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop', 'srv_watchplay',
-    'srv_vip', 'srv_streamtape', 'srv_vidmoly', 'srv_vidara', 'srv_lulu',
+    'srv_vip', 'srv_streamtape', 'srv_vidara', 'srv_lulu',
   ]);
   // Filme: v2 sanitizado (consistente com o probe), não mais v1 direto.
   const watchMovie = byKey(list, 'srv_watchplay').buildUrl('12345');
@@ -127,11 +125,12 @@ test('buildPlayerServers: vidsrc fora da lista; blocks do admin filtram (incl. s
   assert.equal(keysOf(blocked)[0], 'srv_mixdrop');
 });
 
-test('buildPlayerServers: título curto não injeta VidMoly/Streamberry/AnimesDigital', () => {
+test('buildPlayerServers: título curto não injeta Streamberry/AnimesDigital', () => {
   const list = buildPlayerServers(baseOptions({ title: 'A', isAnimeMedia: true }).options);
   assert.ok(!keysOf(list).includes('srv_anidigital'));
   const list2 = buildPlayerServers(baseOptions({ title: 'A' }).options);
-  assert.ok(!keysOf(list2).includes('srv_vidmoly'));
+  assert.ok(!keysOf(list2).includes('srv_vidara'));
+  assert.ok(!keysOf(list2).includes('srv_lulu'));
 });
 
 test('buildUrl: byse/vip/watchplay sanitizado/saimo/mixdrop/streamtape', () => {

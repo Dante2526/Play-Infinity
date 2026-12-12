@@ -29,17 +29,17 @@ before(async () => {
   api = compiled.exports;
 });
 
-test('presença registrada vira hint listed (VidMoly/Watch/VIP via probe) sem rede', () => {
-  api.recordPlaybackPresence(990001, 1, 2, 'srv_vidmoly', { audioPriority: 0, warm: true });
+test('presença registrada vira hint listed (Lulu/Watch/VIP via probe) sem rede', () => {
+  api.recordPlaybackPresence(990001, 1, 2, 'srv_lulu', { audioPriority: 0, warm: true });
   api.recordPlaybackPresence(990001, 1, 2, 'srv_watchplay', { audioPriority: 0 });
   const hints = api.getPlaybackCataloguePresence(990001, 1, 2);
-  assert.equal(hints.srv_vidmoly.listed, true);
-  assert.equal(hints.srv_vidmoly.audioPriority, 0, 'dublado PT-BR');
-  assert.equal(hints.srv_vidmoly.warm, true, 'mídia verificada por probe é warm de verdade');
+  assert.equal(hints.srv_lulu.listed, true);
+  assert.equal(hints.srv_lulu.audioPriority, 0, 'dublado PT-BR');
+  assert.equal(hints.srv_lulu.warm, true, 'mídia verificada por probe é warm de verdade');
   assert.equal(hints.srv_watchplay.listed, true);
   assert.equal(hints.srv_watchplay.warm, false, 'presença sem mídia verificada não é warm');
   // Outro episódio não herda a presença.
-  assert.equal(api.getPlaybackCataloguePresence(990001, 1, 3).srv_vidmoly, undefined);
+  assert.equal(api.getPlaybackCataloguePresence(990001, 1, 3).srv_lulu, undefined);
   // Chave fora da allowlist/blacklist nunca registra.
   api.recordPlaybackPresence(990001, 1, 2, 'srv_superflix', { audioPriority: 0 });
   assert.equal(api.getPlaybackCataloguePresence(990001, 1, 2).srv_superflix, undefined);
@@ -130,7 +130,7 @@ test('peek integra hints de 1ª abertura: Streamberry/VIP cacheados listam sem r
     assert.equal(hints.srv_vidara.warm, false, 'player em catálogo não é stream resolvido');
     assert.equal(hints.srv_vip.listed, true, 'VIP verificado lista sem probe novo');
     assert.equal(hints.srv_vip.audioPriority, 0);
-    // Sem nome, peek FilmeFlix/Streamberry não roda (chave inclui título).
+    // Sem nome, peek Streamberry não roda (chave inclui título).
     assert.equal(api.getPlaybackCataloguePresence(990010, 1, 1).srv_vidara, undefined);
     // Episódio sem player no catálogo não herda o hint.
     assert.equal(api.getPlaybackCataloguePresence(990010, 1, 2, 'Serie Peek').srv_vidara, undefined);

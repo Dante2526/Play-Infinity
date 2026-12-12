@@ -28,6 +28,11 @@ const RETIRED_KEY = `srv_${RETIRED}`;
 const RETIRED2 = 'vid' + 'src';
 const RETIRED2_RE = new RegExp(`${RETIRED2}|series${'flix'}`, 'i');
 const RETIRED2_KEY = `srv_${RETIRED2}`;
+// Terceiro aposentado (upstream atrás de challenge Cloudflare, decisão do
+// dono em 2026-12-12): idem, trava na blacklist como o segundo.
+const RETIRED3 = 'vid' + 'moly';
+const RETIRED3_RE = new RegExp(`${RETIRED3}|filme${'flix'}`, 'i');
+const RETIRED3_KEY = `srv_${RETIRED3}`;
 const BLACKLIST_FILE = path.join('src', 'data', 'serverBlacklist.ts');
 
 function loadTsModule(entryContents) {
@@ -100,10 +105,34 @@ test('ausência total do segundo provedor aposentado, exceto a trava na blacklis
   assert.match(read(BLACKLIST_FILE), RETIRED2_RE);
 });
 
+test('ausência total do terceiro provedor aposentado, exceto a trava na blacklist', () => {
+  const files = [
+    ...collectFiles(path.join(ROOT, 'src')),
+    ...collectFiles(path.join(ROOT, 'server')),
+    path.join(ROOT, 'server.ts'),
+  ];
+  const offenders = [];
+  for (const file of files) {
+    const rel = path.relative(ROOT, file);
+    if (rel === BLACKLIST_FILE) continue; // exceção deliberada (trava)
+    if (RETIRED3_RE.test(rel)) {
+      offenders.push(`${rel} (nome de arquivo)`);
+      continue;
+    }
+    const content = fs.readFileSync(file, 'utf8');
+    if (content.includes('\0')) continue; // binário
+    if (RETIRED3_RE.test(content)) offenders.push(rel);
+  }
+  assert.deepEqual(offenders, [], `referências restantes: ${offenders.join(', ')}`);
+  assert.match(read(BLACKLIST_FILE), RETIRED3_RE);
+});
+
 test('arquivos dos provedores aposentados removidos; bridge genérica permanece', () => {
   assert.ok(!fs.existsSync(path.join(ROOT, `server/routes/${RETIRED}Routes.ts`)));
   assert.ok(!fs.existsSync(path.join(ROOT, `server/services/${RETIRED}Catalog.ts`)));
   assert.ok(!fs.existsSync(path.join(ROOT, `server/routes/${RETIRED2}Routes.ts`)));
+  assert.ok(!fs.existsSync(path.join(ROOT, `server/routes/filme${'flix'}Routes.ts`)));
+  assert.ok(!fs.existsSync(path.join(ROOT, `server/services/filme${'flix'}Resolver.ts`)));
   const server = read('server.ts');
   assert.doesNotMatch(server, RETIRED2_RE);
   assert.match(server, /nativePlayerRoutes/);
@@ -122,7 +151,7 @@ test('preferência salva com a chave antiga cai para servidor válido', () => {
   ];
   const keys = servers.map((s) => s.key);
   // Chaves antigas não são mais selecionáveis nem persistíveis.
-  for (const oldKey of [RETIRED_KEY, RETIRED2_KEY]) {
+  for (const oldKey of [RETIRED_KEY, RETIRED2_KEY, RETIRED3_KEY]) {
     assert.equal(normalizeVisibleServerKey(oldKey, servers), undefined);
     // Startup com preferência salva/explícita antiga escolhe um válido.
     assert.equal(preferredPlaybackServer(keys, null, oldKey), 'srv_byse');
@@ -148,7 +177,7 @@ test('health com a chave antiga responde 400 limpo, sem sondar upstream', async 
     let upstreamCalls = 0;
     global.fetch = () => { upstreamCalls++; throw new Error('upstream não deve ser chamado'); };
     const base = `http://127.0.0.1:${server.address().port}`;
-    for (const oldKey of [RETIRED_KEY, RETIRED2_KEY]) {
+    for (const oldKey of [RETIRED_KEY, RETIRED2_KEY, RETIRED3_KEY]) {
       const res = await nativeFetch(
         `${base}/api/playback-health?id=10&type=tv&s=1&e=2&servers=${oldKey}`,
       );

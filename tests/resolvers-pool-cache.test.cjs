@@ -24,7 +24,6 @@ before(async () => {
         "export * from './server/services/sharedFileCache';",
         "export * from './server/services/providerCircuitBreaker';",
         "export * from './server/services/streamtapeResolver';",
-        "export * from './server/services/filmeflixResolver';",
         "export * from './server/services/streamberryResolver';",
         "export * from './server/services/anidigitalResolver';",
         "export * from './server/services/playbackChecks';",
@@ -37,7 +36,7 @@ before(async () => {
     },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     plugins: [{ name: 'helpers-stub', setup(build) {
-      // Sem DNS real nos testes (mesmo stub dos testes FilmeFlix/Streamberry).
+      // Sem DNS real nos testes (mesmo stub dos testes Streamberry).
       build.onResolve({ filter: /utils\/helpers$/ }, (args) => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
         export const isPrivateOrLocalHost = async (h) => h === '127.0.0.1' || h === 'localhost';
@@ -194,63 +193,6 @@ test('MixDrop: negativo de arquivo deletado é longo, transitório é curto', ()
   assert.equal(api.mixdropNegativeCacheTtlMs(403), 0);
 });
 
-test('FilmeFlix: Promise.any na camada, invalidação por m3u8 e deadline total', async () => {
-  api.clearFilmeFlixCache();
-  const epHtml = `
-    <li id='player-option-1' class='dooplay_player_option' data-type='tv' data-post='1' data-nume='1'><span class='title'>Opção 1 - Dublado</span></li>
-    <li id='player-option-2' class='dooplay_player_option' data-type='tv' data-post='1' data-nume='2'><span class='title'>Opção 2 - Dublado</span></li>`;
-  let pageCalls = 0;
-  global.fetch = async (url, init) => {
-    const u = String(url);
-    if (u.includes('/episodios/serie-teste-1x1/')) { pageCalls++; return new Response(epHtml, { status: 200 }); }
-    if (u.includes('admin-ajax.php')) {
-      const body = String(init?.body || '');
-      if (body.includes('nume=1')) {
-        await wait(250);
-        return new Response(JSON.stringify({ embed_url: 'https://vidmoly.org/embed-slow.html' }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ embed_url: 'https://vidmoly.org/embed-fast.html' }), { status: 200 });
-    }
-    if (u.includes('embed-fast')) {
-      return new Response('<script>sources: [{file:"https://prx-1.vmpx.online/hls/abc/master.m3u8?t=1"}]</script>', { status: 200 });
-    }
-    if (u.includes('embed-slow')) {
-      return new Response('<script>sources: [{file:"https://prx-2.vmpx.online/hls/def/master.m3u8?t=2"}]</script>', { status: 200 });
-    }
-    return new Response('Not Found', { status: 404 });
-  };
-  try {
-    const started = Date.now();
-    const res = await api.resolveFilmeFlixStream({ id: 1, type: 'tv', season: 1, episode: 1, name: 'Serie Teste' });
-    assert.equal(res.available, true);
-    assert.match(res.m3u8, /prx-1/);
-    assert.ok(Date.now() - started < 220, 'Promise.any não esperou a opção lenta');
-
-    // Peek somente-leitura: hit fresco sem fetch novo; episódio diverso = null.
-    const peeked = api.peekFilmeFlixResolution({ id: 1, type: 'tv', season: 1, episode: 1, name: 'Serie Teste' });
-    assert.equal(peeked?.m3u8, res.m3u8, 'peek enxerga a resolução cacheada');
-    assert.equal(api.peekFilmeFlixResolution({ id: 1, type: 'tv', season: 1, episode: 2, name: 'Serie Teste' }), null);
-    assert.equal(api.invalidateFilmeFlixByM3u8(res.m3u8), 1, 'token morto derruba a resolução');
-    assert.equal(api.peekFilmeFlixResolution({ id: 1, type: 'tv', season: 1, episode: 1, name: 'Serie Teste' }), null, 'peek não ressuscita token invalidado');
-    const again = await api.resolveFilmeFlixStream({ id: 1, type: 'tv', season: 1, episode: 1, name: 'Serie Teste' });
-    assert.equal(again.available, true);
-    assert.equal(pageCalls, 2, 'após invalidar, re-resolve de verdade');
-
-    // Deadline total: upstream pendurado não segura a resolução.
-    api.clearFilmeFlixCache();
-    global.fetch = (url, init) => new Promise((resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-    });
-    const t0 = Date.now();
-    const timed = await api.resolveFilmeFlixStream({
-      id: 2, type: 'tv', season: 1, episode: 1, name: 'Serie Pendurada', deadlineMs: 120,
-    });
-    assert.equal(timed.available, false);
-    assert.equal(timed.failureKind, 'transient');
-    assert.ok(Date.now() - t0 < 1500, 'deadline total respeitado');
-  } finally { global.fetch = nativeFetch; api.clearFilmeFlixCache(); }
-});
-
 test('Streamberry: catálogo por série (1 consulta p/ vários episódios) e invalidação cirúrgica', async () => {
   api.clearStreamberryCache();
   let catalogCalls = 0;
@@ -346,7 +288,7 @@ test('prewarm próximo episódio: URLs por provedor, 1 inflight e memória', asy
     api.buildNextEpisodePrewarmUrl({ provider: 'lulu', id: 10, season: 1, episode: 2, name: 'Serie' }),
     /^\/api\/streamberry-lookup\?.*provider=lulu/
   );
-  assert.equal(api.prewarmProviderForServerKey('srv_vidmoly'), 'vidmoly');
+  assert.equal(api.prewarmProviderForServerKey('srv_vidara'), 'vidara');
   assert.equal(api.prewarmProviderForServerKey('srv_byse'), null);
   assert.equal(api.prewarmProviderForServerKey('srv_watchplay'), null);
 

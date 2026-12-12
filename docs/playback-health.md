@@ -2,7 +2,7 @@
 
 `GET /api/playback-health?id=<TMDB>&type=movie|tv&s=1&e=2&servers=srv_streamtape,srv_mixdrop,...`
 
-A consulta aceita somente os provedores existentes e permitidos: BYSE (quente/preparado), Saimo (HLS/MP4), Anidigital, VidMoly, Vidara, Lulu, StreamTape, MixDrop, WatchPlayer e VIP. A lista negra continua obrigatória. O cliente envia somente os servidores presentes no seletor após os bloqueios administrativos.
+A consulta aceita somente os provedores existentes e permitidos: BYSE (quente/preparado), Saimo (HLS/MP4), Anidigital, Vidara, Lulu, StreamTape, MixDrop, WatchPlayer e VIP. A lista negra continua obrigatória. O cliente envia somente os servidores presentes no seletor após os bloqueios administrativos.
 
 Cada resultado informa `state`, `reason` e `checkedAt`, sem expor URLs assinadas. `available` exige uma amostra reconhecível de MP4 ou um manifesto HLS; HTTP 200 com HTML, catálogo sem arquivo confirmado, 403, 429, falha de resolução e timeout retornam `unknown`. Um 404/410 explícito do resolvedor/player ou da mídia pode retornar `unavailable`. Fontes que dependem de JavaScript no navegador podem permanecer sem confirmação.
 

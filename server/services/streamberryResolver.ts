@@ -35,9 +35,11 @@ const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const VIDARA_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:czzbgnw\.com|vidara\.(?:to|so|org|net))$/i;
-const LULU_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:lplaygo\.com|luluvdo\.com|lulustream\.com|luluvid\.com)$/i;
+// luplaylu.com: destino atual do redirect de lplaygo.com/e/<id> (12/12/2026);
+// sem ele o hop do redirect era rejeitado e o Lulu nunca resolvia.
+const LULU_EMBED_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:lplaygo\.com|luplaylu\.com|luluvdo\.com|lulustream\.com|luluvid\.com)$/i;
 const STREAMBERRY_CDN_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:s1q2105\.com|97bf1\.com|cdn-tnmr\.org|tnmr\.org|czzbgnw\.com|lplaygo\.com|vidara\.(?:to|so|org|net)|luluvdo\.com|lulustream\.com)$/i;
+  /^(?:[a-z0-9-]+\.)*(?:s1q2105\.com|97bf1\.com|cdn-tnmr\.org|tnmr\.org|czzbgnw\.com|lplaygo\.com|luplaylu\.com|vidara\.(?:to|so|org|net)|luluvdo\.com|lulustream\.com)$/i;
 
 export type StreamberryProvider = "vidara" | "lulu";
 
@@ -70,6 +72,8 @@ export interface StreamberryStreamResolution {
   audioUnknown?: boolean;
   resolvedAt: number;
   failureKind?: StreamberryFailureKind;
+  /** Negativo mais longo que o padrão (ex.: 429 rate-limit do upstream). */
+  negativeTtlMs?: number;
 }
 
 const CATALOG_TTL_OK = 6 * 60 * 60 * 1000; // 6h
@@ -77,6 +81,7 @@ const CATALOG_TTL_FAIL = 2 * 60 * 1000; // 2min só p/ falha definitiva (título
 const CATALOG_TTL_FAIL_TRANSIENT = 60 * 1000; // transitória: no máx. 60s
 const STREAM_TTL_OK = 2 * 60 * 60 * 1000; // 2h
 const STREAM_TTL_FAIL = 45 * 1000; // 45s (recuperação rápida após timeout pontual)
+const STREAM_TTL_FAIL_RATE_LIMITED = 5 * 60 * 1000; // 429: não martelar o upstream
 
 /** TTL do cache negativo do catálogo conforme o tipo de falha (pura, testável). */
 export function streamberryNegativeCacheTtlMs(kind: StreamberryFailureKind | undefined): number {
@@ -714,12 +719,18 @@ export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]):
   return pickForAudio("dub") || pickForAudio("unknown") || pickForAudio("leg");
 }
 
-/** Extrai master.m3u8 do Vidara via POST /api/stream { filecode }. */
+/**
+ * Extrai master.m3u8 do Vidara via POST /api/stream. O embed atual manda
+ * { filecode, device, codecs } e visita a página antes (cookies) — sem
+ * isso a API responde 429 "Too many requests" (validado 12/12/2026:
+ * payload do embed + cookies = 200 com streaming_url; só {filecode} = 429).
+ * 429 é sinalizado via `rateLimited` p/ negativo mais longo no chamador.
+ */
 export async function extractVidaraM3u8(
   embedUrl: string,
   signal?: AbortSignal,
   deadlineAt = Date.now() + 5000
-): Promise<{ m3u8: string; origin: string; referer: string } | null> {
+): Promise<{ m3u8: string; origin: string; referer: string; rateLimited?: boolean } | null> {
   if (!isVidaraEmbedUrl(embedUrl) || isServerBlacklisted(embedUrl)) return null;
   try {
     const parsed = new URL(embedUrl);
@@ -727,21 +738,36 @@ export async function extractVidaraM3u8(
     const filecode = parsed.pathname.match(/\/e\/([a-zA-Z0-9_-]+)/)?.[1];
     if (!filecode) return null;
 
+    // Visita o embed antes (como o navegador): coleta cookies da sessão.
+    let cookie = "";
+    try {
+      const page = await fetchWithTimeout(embedUrl, {
+        timeoutMs: Math.max(1, Math.min(4000, deadlineAt - Date.now())),
+        signal,
+      });
+      const setCookies = (page.headers as any).getSetCookie?.() as string[] | undefined;
+      if (setCookies?.length) cookie = setCookies.map((c) => c.split(";")[0]).join("; ");
+      try { await page.body?.cancel?.(); } catch {}
+    } catch { /* sem cookie a API pode ainda responder */ }
+
     const apiUrl = `${parsed.origin}/api/stream`;
     const res = await fetchWithTimeout(apiUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Accept: "application/json, text/plain, */*",
         Origin: parsed.origin,
         Referer: embedUrl,
+        ...(cookie ? { Cookie: cookie } : {}),
       },
-      body: JSON.stringify({ filecode }),
+      body: JSON.stringify({ filecode, device: "web", codecs: ["avc1", "mp4a"] }),
       timeoutMs: Math.max(1, Math.min(5000, deadlineAt - Date.now())),
       signal,
     });
     if (!res.ok) {
+      const rateLimited = res.status === 429;
       try { await res.body?.cancel?.(); } catch {}
-      return null;
+      return rateLimited ? { m3u8: "", origin: parsed.origin, referer: `${parsed.origin}/`, rateLimited } : null;
     }
     const data: any = await res.json().catch(() => null);
     const rawUrl = String(data?.streaming_url || data?.file || "").replace(/\\\//g, "/").trim();
@@ -833,7 +859,7 @@ export async function resolveStreamberryProviderStream(opts: {
   if (!opts.force) {
     const cached = streamCache.get(key);
     if (cached) {
-      const ttl = cached.available ? STREAM_TTL_OK : STREAM_TTL_FAIL;
+      const ttl = cached.available ? STREAM_TTL_OK : (cached.negativeTtlMs ?? STREAM_TTL_FAIL);
       if (Date.now() - cached.resolvedAt < ttl) return cached;
     }
   }
@@ -895,6 +921,7 @@ export async function resolveStreamberryProviderStream(opts: {
         candidates.filter((c) => c.audio === "unknown").slice(0, 3),
         candidates.filter((c) => c.audio === "leg").slice(0, 3),
       ];
+      let sawRateLimited = false;
       for (const batch of batches) {
         if (!batch.length || deadlineAt - Date.now() <= 0) continue;
         const controllers = batch.map(() => new AbortController());
@@ -912,7 +939,8 @@ export async function resolveStreamberryProviderStream(opts: {
               opts.provider === "vidara"
                 ? await extractVidaraM3u8(cand.embedUrl, controllers[index].signal, candidateDeadline)
                 : await extractLuluM3u8(cand.embedUrl, controllers[index].signal, candidateDeadline);
-            if (!extracted) throw new Error("candidato sem m3u8");
+            if (extracted && "rateLimited" in extracted && extracted.rateLimited) sawRateLimited = true;
+            if (!extracted?.m3u8) throw new Error("candidato sem m3u8");
             return { cand, extracted };
           })
         ).catch(() => null);
@@ -938,10 +966,14 @@ export async function resolveStreamberryProviderStream(opts: {
 
       // Extração falhou (embed/token rotativo, 401/403/404/410): transitório,
       // cache negativo de 45s e invalidação de hit positivo anterior.
+      // 429 (rate-limit): negativo de 5min pra não martelar o upstream.
       streamberryBreaker.recordTransientFailure(opts.provider);
+      const finalFail = sawRateLimited
+        ? { ...fail, negativeTtlMs: STREAM_TTL_FAIL_RATE_LIMITED }
+        : fail;
       streamCache.delete(key);
-      setBounded(streamCache, key, fail);
-      return fail;
+      setBounded(streamCache, key, finalFail);
+      return finalFail;
     } finally {
       clearTimeout(timer);
     }

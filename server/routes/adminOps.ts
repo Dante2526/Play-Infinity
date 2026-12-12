@@ -399,7 +399,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   };
 
 
-  const staticTargets: Array<{ name: string; url: string; type: string; category: "server" | "api"; accept403?: boolean; userAgent?: string; antiBotNote?: string; lookupServerKey?: string }> = [
+  const staticTargets: Array<{ name: string; url: string; type: string; category: "server" | "api"; accept403?: boolean; userAgent?: string; antiBotNote?: string }> = [
     { name: "MixDrop", url: "https://mxdrop.top", type: "html", category: "server" },
     { name: "Streamtape", url: "https://streamtape.com", type: "html", category: "server" },
     // Byse (bysebuho.com — entrypoint oficial que resolve embed_frame_url rotativo)
@@ -410,12 +410,6 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server" },
     { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server" },
-    // VidMoly/FilmeFlix também fica atrás de anti-bot: o probe HTML leva 403
-    // com o host vivo. Só conta como ONLINE se o lookup interno respondeu
-    // saudável (ONLINE ou SEM_FONTE); lookup em erro de verdade = OFFLINE.
-    { name: "VidMoly (FilmeFlix)", url: "https://filmeflix.boats", type: "html", category: "server", accept403: true,
-      lookupServerKey: "srv_vidmoly",
-      antiBotNote: "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe HTML — o lookup interno respondeu e a reprodução segue pelo resolver." },
     { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server" },
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
@@ -432,8 +426,6 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // dublado em produção em 2026-12-12. (O id antigo, 1399, é Game of
     // Thrones, não Attack on Titan — nunca teve fonte de anime.)
     { name: "AnimesDigital (lookup)", url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=37854&s=1&e=1&name=One%20Piece`, category: "playback", serverKey: "srv_anidigital" },
-    // VidMoly: precisa do parâmetro 'name' obrigatório
-    { name: "VidMoly (lookup)", url: `${baseUrl}/api/filmeflix-lookup?type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_vidmoly" },
     // Streamberry Vidara: precisa do parâmetro 'name' obrigatório
     { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=movie&id=278&name=The%20Shawshank%20Redemption`, category: "playback", serverKey: "srv_vidara" },
     // Streamberry Lulu: precisa do parâmetro 'name' obrigatório
@@ -452,7 +444,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // HTTP 200 com {available:false} NÃO é OFFLINE: o lookup respondeu
   // saudável, só não tem fonte pro título de teste — estado distinto
   // SEM_FONTE (âmbar). OFFLINE fica pra erro/timeout/5xx/corpo inválido e
-  // available=true sem mídia. (VidMoly/Vidara/Lulu: nenhum título popular
+  // available=true sem mídia. (Vidara/Lulu: nenhum título popular
   // testado em produção em 2026-12-12 confirmou available=true, então o
   // SEM_FONTE é o estado principal deles até um título confiável existir.)
   const playbackResults = await Promise.all(
@@ -527,15 +519,9 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         });
         const latency = Date.now() - start;
         const speedKbps = await measureDownloadSpeed(response);
-        // Anti-bot (Byse/VidMoly): 403 é a resposta esperada de um probe
-        // simples — o host está no ar e respondendo. Quando há lookup
-        // interno associado (VidMoly), o 403 só vira ONLINE se o lookup
-        // respondeu saudável (ONLINE/SEM_FONTE); lookup em erro = OFFLINE.
-        const lookupResult = target.lookupServerKey
-          ? playbackResults.find((r) => r.serverKey === target.lookupServerKey)
-          : undefined;
-        const lookupHealthy = !target.lookupServerKey || lookupResult?.status === "ONLINE" || lookupResult?.status === "SEM_FONTE";
-        const protected403 = !!target.accept403 && response.status === 403 && lookupHealthy;
+        // Anti-bot (Byse): 403 é a resposta esperada de um probe simples —
+        // o host está no ar e respondendo atrás do challenge.
+        const protected403 = !!target.accept403 && response.status === 403;
         const online = (response.status >= 200 && response.status < 400) || protected403;
         return {
           name: target.name,
@@ -546,9 +532,6 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
           ...(protected403 ? { note: target.antiBotNote || "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe." } : {}),
-          ...(!online && response.status === 403 && target.lookupServerKey && !lookupHealthy
-            ? { error: "HTTP 403 no probe HTML e lookup interno também falhou" }
-            : {})
         };
       } catch (error: any) {
         return {

@@ -83,7 +83,7 @@ test('episode advancement remains available independently of the removed Vizer p
   nodeTest('filterServersWithContent: seletor só com quem tem o conteúdo (caso Rauls)', () => {
     const servers = [
       { key: 'srv_byse' }, { key: 'srv_mixdrop' }, { key: 'srv_streamtape', internalOnly: true },
-      { key: 'srv_saimo_hls' }, { key: 'srv_vidmoly' }, { key: 'srv_vidara' }, { key: 'srv_lulu' },
+      { key: 'srv_saimo_hls' }, { key: 'srv_vidara' }, { key: 'srv_lulu' },
     ];
     const hints = {
       srv_byse: { listed: true }, srv_mixdrop: { listed: true }, srv_streamtape: { listed: true },
@@ -95,8 +95,8 @@ test('episode advancement remains available independently of the removed Vizer p
     );
     // Reserva sondada available aparece mesmo sem hint de catálogo.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', hints, { srv_vidmoly: { state: 'available' } }).map((s) => s.key),
-      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidmoly'],
+      filterServersWithContent(servers, 'srv_byse', hints, { srv_lulu: { state: 'available' } }).map((s) => s.key),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_lulu'],
     );
     // Unavailable confirmado sai mesmo listado; ativo sempre fica.
     assertStrict.deepEqual(
@@ -120,7 +120,7 @@ test('episode advancement remains available independently of the removed Vizer p
     // Sem evidência nenhuma (falha de rede): comportamento histórico.
     assertStrict.deepEqual(
       filterServersWithContent(servers, 'srv_byse', {}, {}).map((s) => s.key),
-      ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidmoly', 'srv_vidara', 'srv_lulu'],
+      ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_lulu'],
     );
     // Evidência mas filtro vazio (ativo fora da lista): nunca seletor vazio.
     assertStrict.ok(filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {}).length > 0);

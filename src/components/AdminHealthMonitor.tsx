@@ -44,7 +44,7 @@ const CATEGORY_META: Record<string, { title: string; icon: React.ReactNode; hint
   playback: {
     title: "Endpoints de Playback (Homologados)",
     icon: <Cloud className="w-4 h-4" />,
-    hint: "Rotas locais que servem HLS/MP4/iframe para os 6 servidores homologados (Saimo, Anidigital, VidMoly, Vidara, Lulu).",
+    hint: "Rotas locais que servem HLS/MP4/iframe para os servidores homologados (Saimo, Anidigital, Vidara, Lulu).",
   },
   api: {
     title: "APIs e Infraestrutura",

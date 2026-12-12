@@ -185,6 +185,17 @@ export const SERVER_BLACKLIST: BlacklistedServerEntry[] = [
     blockedAt: "2026-09"
   },
   {
+    id: "filmeflix_vidmoly",
+    name: "VidMoly HD (FilmeFlix)",
+    keys: ["srv_vidmoly", "vidmoly", "filmeflix"],
+    patterns: [
+      /vidmoly/i,
+      /filmeflix/i
+    ],
+    reason: "Aposentado por decisão do dono em 2026-12-12: o upstream FilmeFlix migrou de domínio e ativou challenge Cloudflare bloqueando o resolver server-side (403), sem correção viável. Não reintroduzir.",
+    blockedAt: "2026-12"
+  },
+  {
     id: "pomfy",
     name: "Pomfy Stream",
     keys: ["srv_pomfy", "pomfy"],

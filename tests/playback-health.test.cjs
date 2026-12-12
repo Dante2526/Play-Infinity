@@ -172,45 +172,45 @@ test('startup candidates expose exact identity and hints without returning file 
 test('lookup transitório (502) vira unknown, não unavailable; available=false definitivo é unavailable', async () => {
   global.fetch = async raw => {
     const url = new URL(raw);
-    if (url.pathname === '/api/filmeflix-lookup') {
-      if (url.searchParams.get('id') === '990102') return Response.json({ available: false, error: 'Erro ao consultar VidMoly' }, { status: 502 });
-      return Response.json({ available: false, audio: 'leg' });
+    if (url.pathname === '/api/streamberry-lookup') {
+      if (url.searchParams.get('id') === '990102') return Response.json({ available: false, error: 'Erro ao consultar Lulu' }, { status: 502 });
+      return Response.json({ available: false, provider: 'lulu', audio: 'leg' });
     }
     throw new Error('unexpected ' + url.pathname);
   };
   try {
-    const transient = await (await nativeFetch(base + '/api/playback-health?id=990102&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
-    assert.equal(transient.servers.srv_vidmoly.state, 'unknown');
-    assert.equal(transient.servers.srv_vidmoly.reason, 'upstream_502');
-    const absent = await (await nativeFetch(base + '/api/playback-health?id=990103&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
-    assert.equal(absent.servers.srv_vidmoly.state, 'unavailable');
-    // Transitório não registra presença nem limpa: candidates segue sem VidMoly listado.
+    const transient = await (await nativeFetch(base + '/api/playback-health?id=990102&type=movie&name=Filme%20Teste&servers=srv_lulu')).json();
+    assert.equal(transient.servers.srv_lulu.state, 'unknown');
+    assert.equal(transient.servers.srv_lulu.reason, 'upstream_502');
+    const absent = await (await nativeFetch(base + '/api/playback-health?id=990103&type=movie&name=Filme%20Teste&servers=srv_lulu')).json();
+    assert.equal(absent.servers.srv_lulu.state, 'unavailable');
+    // Transitório não registra presença nem limpa: candidates segue sem Lulu listado.
     const candidates = await (await nativeFetch(base + '/api/playback-candidates?id=990102&type=movie')).json();
-    assert.equal(candidates.servers.srv_vidmoly, undefined);
+    assert.equal(candidates.servers.srv_lulu, undefined);
   } finally { global.fetch = nativeFetch; }
 });
 
-test('probe available devolve audio e registra presença: candidates lista VidMoly warm sem rede nova', async () => {
+test('probe available devolve audio e registra presença: candidates lista Lulu warm sem rede nova', async () => {
   let vidaraLookupAvailable = true;
   global.fetch = async raw => {
     const url = new URL(raw);
-    if (url.pathname === '/api/filmeflix-lookup') return Response.json({ available: true, audio: 'dub', streamUrl: 'https://cdn.example.com/vidmoly.m3u8' });
     if (url.pathname === '/api/streamberry-lookup') {
+      if (url.searchParams.get('provider') === 'lulu') return Response.json({ available: true, provider: 'lulu', audio: 'dub', streamUrl: '/api/streamberry-stream?fixture=lulu' });
       return vidaraLookupAvailable
         ? Response.json({ available: true, provider: 'vidara', audio: 'dub', streamUrl: '/api/streamberry-stream?fixture=1' })
         : Response.json({ available: false, provider: 'vidara', audio: 'leg' });
     }
-    if (url.pathname === '/api/streamberry-stream' || url.hostname === 'cdn.example.com') {
+    if (url.pathname === '/api/streamberry-stream') {
       return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts');
     }
     throw new Error('unexpected ' + url.pathname);
   };
   try {
-    const health = await (await nativeFetch(base + '/api/playback-health?id=990101&type=movie&name=Filme%20Teste&servers=srv_vidmoly')).json();
-    assert.equal(health.servers.srv_vidmoly.state, 'available');
-    assert.equal(health.servers.srv_vidmoly.audio, 'dub');
+    const health = await (await nativeFetch(base + '/api/playback-health?id=990101&type=movie&name=Filme%20Teste&servers=srv_lulu')).json();
+    assert.equal(health.servers.srv_lulu.state, 'available');
+    assert.equal(health.servers.srv_lulu.audio, 'dub');
     const candidates = await (await nativeFetch(base + '/api/playback-candidates?id=990101&type=movie')).json();
-    assert.deepEqual(candidates.servers.srv_vidmoly, { listed: true, audioPriority: 0, warm: true });
+    assert.deepEqual(candidates.servers.srv_lulu, { listed: true, audioPriority: 0, warm: true });
     // Lookup posterior available=false contradizendo presença registrada =
     // transitório/stale (unknown), não esconde o servidor do seletor.
     const vidara = await (await nativeFetch(base + '/api/playback-health?id=990104&type=movie&name=Filme%20Teste&servers=srv_vidara')).json();

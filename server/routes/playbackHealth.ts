@@ -7,7 +7,7 @@ import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, type PlaybackHealthAudio } from '../services/playbackHealth';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
 const check = createPlaybackHealthCache();
 const router = Router();
 
@@ -194,25 +194,6 @@ router.get('/api/playback-health' , async (req, res) => {
       recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
       return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
-    }
-    if (key === 'srv_vidmoly') {
-      const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
-      if (!cleanName) return { state: 'unknown', reason: 'missing_title' };
-      const ffParams = new URLSearchParams({ id, type, name: cleanName });
-      if (type === 'tv') {
-        ffParams.set('s', String(season));
-        ffParams.set('e', String(episode));
-      }
-      let lookup;
-      try { lookup = await json(origin + '/api/filmeflix-lookup?' + ffParams, signal); }
-      catch (error: any) { return lookupFailureHealth(error?.status); }
-      if (!lookup?.available || !lookup.streamUrl) {
-        return lookupAbsentHealth(key, 'not_in_filmeflix');
-      }
-      const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : 'leg';
-      recordLookupPresence(key, audio);
-      const result = await probeHealthMedia(lookup.streamUrl, signal);
-      return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/filmeflix-proxy-iframe?${ffParams}` } : {}) };
     }
     if (key === 'srv_vidara' || key === 'srv_lulu') {
       const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();

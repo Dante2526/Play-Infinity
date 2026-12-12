@@ -1085,7 +1085,7 @@ export function VideoPlayerModal({
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
     // Para o MixDrop liberamos a skin imediatamente; para outros servidores aguardamos evento do stream real
-    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidmoly" || serverKey === "srv_vidara" || serverKey === "srv_lulu" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
+    setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidara" || serverKey === "srv_lulu" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
     healthPlaybackStartedRef.current = false;
     playbackConfirmedRef.current = false;
     metadataStartedRef.current = false;
@@ -2063,7 +2063,6 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/saimo-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-stream") ||
-      cleanUrl.startsWith("/api/filmeflix-proxy-iframe") ||
       cleanUrl.startsWith("/api/streamberry-proxy-iframe") ||
       cleanUrl.includes("watchplay.shop") ||
       cleanUrl.includes("myembed.biz") ||

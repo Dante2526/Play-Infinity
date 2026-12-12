@@ -7,7 +7,6 @@
 // existentes.
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { extractStreamberryCatalogIds, fetchStreamberryPlayers, isLuluEmbedUrl, isVidaraEmbedUrl, peekStreamberryPlayers, peekStreamberryStream, type StreamberryPlayerEntry } from "./streamberryResolver";
-import { peekFilmeFlixResolution } from "./filmeflixResolver";
 import { peekVipMovieCheck, peekVipSeasonCheck, peekWatchPlayerMovieCheck } from "./playbackChecks";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 import {
@@ -96,21 +95,21 @@ const _liveDiscoveredServers = new Map<string, { servers: Record<string, string>
  * Presença registrada sem rede nova: evidência de conteúdo que o backend já
  * obteve em outro caminho (discovery Streamberry já consultada no
  * getByseSources, lookup/health-probe já executado na rota de playback) e
- * que antes era descartada — Vidara/Lulu da discovery, VidMoly/Watch/VIP
+ * que antes era descartada — Vidara/Lulu da discovery, Watch/VIP
  * confirmados por probe. getPlaybackCataloguePresence só LÊ este cache
  * (candidates nunca dispara fetch por causa dele); quem já pagou a consulta
  * registra aqui pra próxima abertura/seletor enxergarem o servidor.
  *
- * Peeks somente-leitura (integração): filmeflixResolver, streamberryResolver
+ * Peeks somente-leitura (integração): streamberryResolver
  * e playbackChecks expõem peek* que só leem os caches já pagos (resolução
  * compartilhada entre workers / catálogo / checks VIP-Watch) — nunca fetch.
  * getPlaybackCataloguePresence(id, s, e, name) usa os peeks quando o título
- * é informado (chaves FilmeFlix/Streamberry incluem o nome), então
- * VidMoly/Vidara/Lulu/Watch/VIP já listam na 1ª abertura se algum caminho
+ * é informado (chaves Streamberry incluem o nome), então
+ * Vidara/Lulu/Watch/VIP já listam na 1ª abertura se algum caminho
  * anterior resolveu/verificou o título. Negativo/expirado = sem hint
  * (ausência de hint nunca é prova de ausência de conteúdo).
  */
-const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidmoly', 'srv_vidara', 'srv_lulu']);
+const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
 interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number }
 const _recordedPresence = new Map<string, Map<string, RecordedPresence>>();
 const presenceLiveKey = (id: number, season?: number, episode?: number) =>
@@ -387,8 +386,6 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
     const type = tv ? "tv" as const : "movie" as const;
     const cleanName = String(name || "").trim();
     if (cleanName) {
-      const ff = peekFilmeFlixResolution({ id, type, season, episode, name: cleanName });
-      if (ff) mergePeek("srv_vidmoly", ff.audio === "dub" ? 0 : ff.audioUnknown ? 1 : 2, true);
       const sbPlayers = peekStreamberryPlayers({ id, type, season, episode, name: cleanName });
       if (sbPlayers) {
         for (const [serverKey, hint] of Object.entries(streamberryPresenceHints(sbPlayers.players))) {
@@ -407,7 +404,7 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
     if (!tv && peekWatchPlayerMovieCheck(id) === true) mergePeek("srv_watchplay", 0, false);
   } catch { /* peek é oportunista: nunca derruba os demais hints */ }
   // Presença registrada (discovery/probes já pagos): completa quem o
-  // catálogo não lista (Vidara/Lulu/VidMoly/Watch/VIP...) sem sobrescrever
+  // catálogo não lista (Vidara/Lulu/Watch/VIP...) sem sobrescrever
   // fileIds de catálogo; áudio melhor (PT-BR) e warm de mídia verificada
   // só melhoram o hint existente.
   const recorded = _recordedPresence.get(presenceLiveKey(id, season, episode));

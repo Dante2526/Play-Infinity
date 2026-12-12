@@ -9,7 +9,7 @@ import { isServerBlacklisted } from "../data/serverBlacklist";
 // Ordem/prioridade PT-BR e blacklist preservadas: BYSE primeiro,
 // AnimesDigital (só anime) logo após, Saimo HLS/MP4 conforme a rede,
 // MixDrop/WatchPlayer/VIP/StreamTape (interno),
-// VidMoly e Streamberry (só não-anime);
+// Streamberry Vidara/Lulu (só não-anime);
 // blocks do admin e lista negra permanente filtram no fim.
 
 export interface PlayerServerItem {
@@ -312,38 +312,10 @@ export function buildPlayerServers({
     });
   }
 
-  // ── VidMoly HD (FilmeFlix): HLS direto da CDN (CORS *, zero banda na VPS) ──
-  const vidmolyTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
-  if (vidmolyTitle.length >= 2 && !isAnimeMedia) {
-    list.push({
-      key: 'srv_vidmoly',
-      label: 'VidMoly HD',
-      name: 'VidMoly',
-      badge: 'VidMoly HD • Áudio Dublado PT-BR • Sem Anúncios',
-      buildUrl: (id: string, s?: number, e?: number) => {
-        const epS = s ?? season ?? 1;
-        const epE = e ?? episode ?? 1;
-        const params = new URLSearchParams({
-          id: String(effectiveMovieId || tmdbId || id),
-          type: isSeries ? 'tv' : 'movie',
-          name: vidmolyTitle,
-          cb: String(Date.now()),
-        });
-        if (isSeries) {
-          params.set('s', String(epS));
-          params.set('e', String(epE));
-        }
-        if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 2) {
-          params.set('t', String(Math.floor(lastKnownTimeRef.current)));
-        }
-        return `/api/filmeflix-proxy-iframe?${params}`;
-      },
-      isMatch: (u: string) => u.includes('/api/filmeflix-proxy-iframe'),
-    });
-  }
+  const streamberryTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
 
   // ── Streamberry: Vidara HD & Lulu HD (HLS 1080p Dublado PT-BR • Skin Netflix • Sem Anúncios) ──
-  if (vidmolyTitle.length >= 2 && !isAnimeMedia) {
+  if (streamberryTitle.length >= 2 && !isAnimeMedia) {
     const makeStreamberryBuilder = (provider: 'vidara' | 'lulu') => (id: string, s?: number, e?: number) => {
       const epS = s ?? season ?? 1;
       const epE = e ?? episode ?? 1;
@@ -351,7 +323,7 @@ export function buildPlayerServers({
         provider,
         id: String(effectiveMovieId || tmdbId || id),
         type: isSeries ? 'tv' : 'movie',
-        name: vidmolyTitle,
+        name: streamberryTitle,
         cb: String(Date.now()),
       });
       if (isSeries) {
