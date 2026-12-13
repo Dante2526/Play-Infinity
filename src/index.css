@@ -14,6 +14,13 @@
   --pi-safe-bottom: env(safe-area-inset-bottom, 0px);
   --pi-safe-left: max(env(safe-area-inset-left, 0px), var(--pi-native-left));
   --pi-safe-right: max(env(safe-area-inset-right, 0px), var(--pi-native-right));
+  /* Overscan de TV: 0 fora de TV; controles do player somam isto ao
+     padding p/ não serem cortados pela moldura/overscan do aparelho. */
+  --pi-overscan: 0px;
+}
+
+body.is-smart-tv {
+  --pi-overscan: clamp(12px, 2.5vw, 48px);
 }
 
 /* Prevenção de overflow horizontal indesejado mantendo scroll vertical livre e fluido */

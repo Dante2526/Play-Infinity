@@ -110,9 +110,9 @@ test('decideLiveFreezeRecovery: 1 reload, depois troca com backoff/teto', () => 
 });
 
 test('classifyDashError: recuperável não troca; manifesto/token refetch', () => {
-  assert.deepEqual(data.classifyDashError({ severity: 1, category: 1, code: 1001, data: ['', 503] }), { critical: false, manifestOrToken: false });
-  assert.deepEqual(data.classifyDashError({ severity: 2, category: 4, code: 4002 }), { critical: true, manifestOrToken: true });
-  assert.deepEqual(data.classifyDashError({ severity: 2, category: 1, code: 1001, data: ['', 403] }), { critical: true, manifestOrToken: true });
+  assert.deepEqual(data.classifyDashError({ severity: 1, category: 1, code: 1001, data: ['', 503] }), { critical: false, manifestOrToken: false, drm: false, codecUnsupported: false });
+  assert.deepEqual(data.classifyDashError({ severity: 2, category: 4, code: 4002 }), { critical: true, manifestOrToken: true, drm: false, codecUnsupported: false });
+  assert.deepEqual(data.classifyDashError({ severity: 2, category: 1, code: 1001, data: ['', 403] }), { critical: true, manifestOrToken: true, drm: false, codecUnsupported: false });
 });
 
 test('embedProbeStatusFromResult: falha do probe é unknown, não dead', () => {

@@ -601,9 +601,11 @@ export function isEpisodeWatched(seriesId: number | string, season: number, epis
   return !!getStore().values[makeEpisodeKey(seriesId, season, episode)];
 }
 
-export function markEpisodeWatched(seriesId: number | string, season: number, episode: number, watched: boolean = true): void {
+export function markEpisodeWatched(seriesId: number | string, season: number, episode: number, watched: boolean = true, sessionProfileId?: string): void {
   if (!seriesId || !isValidSeasonEpisode(season, episode)) return;
-  const profileId = readActiveProfileId();
+  // sessionProfileId: perfil dono da sessão de reprodução; sem ele,
+  // o ativo no instante da marcação (uso fora do player).
+  const profileId = sanitizeProfileId(sessionProfileId ?? readActiveProfileId());
   const store = getStore(profileId);
   const key = makeEpisodeKey(seriesId, season, episode);
   const uid = auth?.currentUser?.uid;

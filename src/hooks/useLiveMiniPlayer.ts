@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type React from 'react';
 import { Capacitor } from '@capacitor/core';
-import { PiP } from '../utils/pipPlugin';
+import { PiP, reportPlaying, clearPlayingSource } from '../utils/pipPlugin';
+import { decidePipRestore, setPlayerShellState, shouldPauseOnBackground } from '../utils/playerShellState';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { StatusBar } from '../utils/statusBar';
 
@@ -18,6 +19,8 @@ interface UseLiveMiniPlayerOptions {
   setIsFullscreen: Dispatch<SetStateAction<boolean>>;
   setShowChannelList: Dispatch<SetStateAction<boolean>>;
   onClose: () => void;
+  /** Nome do canal p/ MediaSession (notificação/fone). */
+  channelTitle?: string;
 }
 
 export function useLiveMiniPlayer({
@@ -28,6 +31,7 @@ export function useLiveMiniPlayer({
   setIsFullscreen,
   setShowChannelList,
   onClose,
+  channelTitle,
 }: UseLiveMiniPlayerOptions) {
   const [isNativePiP, setIsNativePiP] = useState<boolean>(false);
   // Mini Player Flutuante (mesmo mecanismo de arrastar/redimensionar usado em filmes e séries)
@@ -39,6 +43,9 @@ export function useLiveMiniPlayer({
   const miniContainerRef = useRef<HTMLDivElement | null>(null);
 
   const pipRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasMiniBeforePiPRef = useRef<boolean>(false);
+  const isMiniPlayerRef = useRef<boolean>(false);
+  isMiniPlayerRef.current = isMiniPlayer;
 
   // Escuta Picture-in-Picture nativo do Android (mudança de modo + ações Play/Pause)
   useEffect(() => {
@@ -58,6 +65,7 @@ export function useLiveMiniPlayer({
 
       setIsNativePiP(isPiP);
       if (isPiP) {
+        wasMiniBeforePiPRef.current = isMiniPlayerRef.current;
         setIsMiniPlayer(false);
         setIsFullscreen(false);
         if (document.fullscreenElement) {
@@ -67,11 +75,31 @@ export function useLiveMiniPlayer({
           ScreenOrientation.unlock().catch(() => {});
         }
       } else {
-        if (isDismissed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        const restoreMode = decidePipRestore({
+          dismissed: isDismissed,
+          documentHidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+          wasExpanded: !wasMiniBeforePiPRef.current,
+          wasMini: wasMiniBeforePiPRef.current,
+        });
+        if (restoreMode === 'pause-dismissed') {
           const video = videoRef.current;
           if (video && !video.paused) {
             video.pause();
             setIsPlaying(false);
+          }
+          // Sem isto, reabrir o app mostrava live pausado em retrato
+          // com status bar escondida (estado vazado do PiP).
+          if (Capacitor.isNativePlatform()) {
+            StatusBar.show().catch(() => {});
+            ScreenOrientation.unlock().catch(() => {});
+          }
+          return;
+        }
+        if (restoreMode === 'mini') {
+          setIsMiniPlayer(true);
+          if (Capacitor.isNativePlatform()) {
+            StatusBar.show().catch(() => {});
+            ScreenOrientation.unlock().catch(() => {});
           }
           return;
         }
@@ -118,11 +146,25 @@ export function useLiveMiniPlayer({
       }
     };
 
+    // Background sem PiP (bloqueio/Home sem PiP) e fone desconectado:
+    // pausa o ao vivo em vez de áudio descontrolado sem controles.
+    const pauseForBackground = (e: Event) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const inPip = Boolean((e as CustomEvent).detail?.isPiP);
+      if (!shouldPauseOnBackground({ playing: !video.paused, inPip })) return;
+      video.pause();
+      setIsPlaying(false);
+    };
     window.addEventListener('pipModeChanged', handlePiPChange);
     window.addEventListener('pipControlAction', handlePiPControlAction);
+    window.addEventListener('playinfinity:app_stopped', pauseForBackground);
+    window.addEventListener('playinfinity:audio_noisy', pauseForBackground);
     return () => {
       window.removeEventListener('pipModeChanged', handlePiPChange);
       window.removeEventListener('pipControlAction', handlePiPControlAction);
+      window.removeEventListener('playinfinity:app_stopped', pauseForBackground);
+      window.removeEventListener('playinfinity:audio_noisy', pauseForBackground);
       if (pipRestoreTimerRef.current) {
         clearTimeout(pipRestoreTimerRef.current);
         pipRestoreTimerRef.current = null;
@@ -210,8 +252,40 @@ export function useLiveMiniPlayer({
   // Sincroniza status de reprodução com o plugin nativo Android PiP (para auto-PiP no botão Home)
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-    PiP.setPlayingStatus({ isPlaying: Boolean(isPlaying && !hasError) }).catch(() => {});
+    reportPlaying('live', Boolean(isPlaying && !hasError));
   }, [isPlaying, hasError]);
+
+  useEffect(() => {
+    setPlayerShellState({ liveMini: isMiniPlayer && !isNativePiP });
+    return () => setPlayerShellState({ liveMini: false });
+  }, [isMiniPlayer, isNativePiP]);
+
+  // MediaSession do ao vivo: play/pause por fone/notificação + título.
+  useEffect(() => {
+    try {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) return;
+      const ms = navigator.mediaSession;
+      ms.metadata = new MediaMetadata({ title: channelTitle || 'TV ao vivo', artist: 'Play Infinity' });
+      ms.playbackState = isPlaying && !hasError ? 'playing' : 'paused';
+      ms.setActionHandler('play', () => {
+        videoRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
+      });
+      ms.setActionHandler('pause', () => {
+        videoRef.current?.pause();
+        setIsPlaying(false);
+      });
+    } catch {}
+  }, [channelTitle, isPlaying, hasError, setIsPlaying, videoRef]);
+  useEffect(() => () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+        navigator.mediaSession.playbackState = 'none';
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.setActionHandler('play', null);
+        navigator.mediaSession.setActionHandler('pause', null);
+      }
+    } catch {}
+  }, []);
 
   // Oculta as barras de sistema do Android em tela cheia e restaura no miniplayer / fechamento
   useEffect(() => {
@@ -221,15 +295,20 @@ export function useLiveMiniPlayer({
     } else {
       StatusBar.hide().catch(() => {});
     }
+    // Cleanup SEM clearPlayingSource: ele roda a cada toggle de mini
+    // e matava o auto-PiP com o ao vivo tocando (nada re-reportava).
     return () => {
-      PiP.setPlayingStatus({ isPlaying: false }).catch(() => {});
       StatusBar.show().catch(() => {});
     };
   }, [isMiniPlayer]);
 
+  useEffect(() => () => {
+    if (Capacitor.isNativePlatform()) clearPlayingSource('live');
+  }, []);
+
   const handleClose = () => {
     if (Capacitor.isNativePlatform()) {
-      PiP.setPlayingStatus({ isPlaying: false }).catch(() => {});
+      clearPlayingSource('live');
       StatusBar.show().catch(() => {});
       ScreenOrientation.unlock().catch(() => {});
     }

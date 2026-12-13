@@ -9,6 +9,15 @@ import { animeDirectStreamCache, vixsrcStreamCache } from "../utils/caches";
 
 const router = Router();
 
+/** Deadline TOTAL do /api/extract-player (página + Ajax sequenciais):
+ * antes cada etapa tinha 15s próprios e o lookup somava 30s sem teto. */
+export const EXTRACT_PLAYER_DEADLINE_MS = 20000;
+
+/** Timeout de uma etapa dentro do deadline total do lookup (≥1ms). */
+export function lookupStageTimeoutMs(deadlineAt: number, capMs: number, nowMs: number = Date.now()): number {
+  return Math.max(1, Math.min(capMs, deadlineAt - nowMs));
+}
+
 const speedtestLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,
   max: 15, // Max 15 req/min por IP
@@ -31,8 +40,9 @@ const speedtestLimiter = rateLimit({
 
     try {
       console.log(`[Extrator] Buscando player de: ${targetUrl}`);
+      const extractDeadlineAt = Date.now() + EXTRACT_PLAYER_DEADLINE_MS;
 
-      const response = await fetch(targetUrl, { signal: AbortSignal.timeout(15000),
+      const response = await fetch(targetUrl, { signal: AbortSignal.timeout(lookupStageTimeoutMs(extractDeadlineAt, 15000)),
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -122,7 +132,7 @@ const speedtestLimiter = rateLimit({
           }
 
           if (ajaxUrl) {
-            const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(15000),
+            const ajaxRes = await fetch(ajaxUrl, { signal: AbortSignal.timeout(lookupStageTimeoutMs(extractDeadlineAt, 15000)),
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Referer": refererUrl,
@@ -295,9 +305,9 @@ const speedtestLimiter = rateLimit({
         signal: controller.signal,
         headers
       });
-      clearTimeout(timeout);
-      if (!searchRes.ok) return null;
+      if (!searchRes.ok) { clearTimeout(timeout); return null; }
       const searchHtml = await searchRes.text();
+      clearTimeout(timeout);
 
       const animeMatches = [...searchHtml.matchAll(/href=["'](https:\/\/animesonlinecc\.to\/anime\/[^"']+)["']/g)].map(m => m[1]);
       const uniqueAnimes = [...new Set(animeMatches)];
@@ -393,10 +403,9 @@ const speedtestLimiter = rateLimit({
           "Referer": "https://v2.watchplay.shop/"
         }
       });
-      clearTimeout(timeout);
-      
       // Se o WatchPlayer redirecionar para 404 (ex: Naruto clássico, Dragon Ball clássico)
       if (!pageRes.ok || pageRes.url.includes("404")) {
+        clearTimeout(timeout);
         if (animeTitle) {
           const bloggerUrl = await resolveAnimesOnline(animeTitle, episode);
           if (bloggerUrl) {
@@ -409,6 +418,7 @@ const speedtestLimiter = rateLimit({
       }
 
       const html = await pageRes.text();
+      clearTimeout(timeout);
 
       if (isSuperflixDetected(html, pageUrl)) return null;
 
@@ -568,10 +578,9 @@ const speedtestLimiter = rateLimit({
         headers: VIXSRC_HEADERS,
         signal: controller.signal
       });
-      clearTimeout(timeout);
-
-      if (!apiRes.ok) return null;
+      if (!apiRes.ok) { clearTimeout(timeout); return null; }
       const apiData: any = await apiRes.json().catch(() => null);
+      clearTimeout(timeout);
       if (!apiData?.src) return null;
 
       const embedPageRes = await fetch(BASE_URL + apiData.src, { signal: AbortSignal.timeout(15000),

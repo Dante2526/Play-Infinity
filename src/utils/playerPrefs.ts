@@ -56,6 +56,27 @@ export function normalizePlaybackRate(value: unknown): number {
     Math.abs(rate - clamped) < Math.abs(best - clamped) ? rate : best, 1 as number);
 }
 
+/**
+ * Fonte resetou a velocidade sozinha (fallback MSE->nativo, reload
+ * interno: load() volta playbackRate p/ 1)? Reaplica a desejada, com
+ * throttle e graça pós-troca manual (status atrasado não dispara
+ * reenvio em loop). Quem chama é a skin, dona da intenção do usuário.
+ */
+export function shouldReapplyPlaybackRate(input: {
+  desiredRate: number;
+  reportedRate: number;
+  nowMs: number;
+  lastUserChangeAtMs: number;
+  lastReapplyAtMs: number;
+}): boolean {
+  const desired = normalizePlaybackRate(input.desiredRate);
+  if (!Number.isFinite(input.reportedRate) || input.reportedRate <= 0) return false;
+  if (Math.abs(normalizePlaybackRate(input.reportedRate) - desired) <= 0.01) return false;
+  if (input.nowMs - input.lastUserChangeAtMs < 1500) return false;
+  if (input.nowMs - input.lastReapplyAtMs < 4000) return false;
+  return true;
+}
+
 export function normalizePlayerPrefs(raw: unknown): PlayerPrefs {
   const p = (raw && typeof raw === "object" ? raw : {}) as Partial<PlayerPrefs>;
   const volume = Number(p.volume);

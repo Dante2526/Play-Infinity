@@ -64,7 +64,13 @@ export function mixdropNegativeCacheTtlMs(status: number | null, requestedMs = 3
   return transient ? Math.max(0, Math.min(60000, requestedMs)) : 0;
 }
 
-function noteMixdropResolutionFailure(fileId: string, status: number | null) {
+/** Transitório (busy ≠ ausência): rede/timeout, 429 e 5xx. 404/410 é
+ * arquivo deletado (definitivo); 401/403 e demais são definitivos aqui. */
+export function isMixdropTransientStatus(status: number | null): boolean {
+  return status === null || status === 429 || (status >= 500 && status <= 599);
+}
+
+function noteMixdropResolutionFailure(fileId: string, status: number | null): boolean {
   // Embed 404/410 = arquivo removido: a URL em cache não volta a viver.
   // 401/403 do embed pode ser bloqueio transitório — não apaga um token de
   // mídia que talvez ainda funcione (quem invalida é o proxy, na mídia).
@@ -78,6 +84,7 @@ function noteMixdropResolutionFailure(fileId: string, status: number | null) {
   }
   const ttl = mixdropNegativeCacheTtlMs(status);
   if (ttl > 0) mixdropNegativeCache.set(fileId, Date.now() + ttl);
+  return isMixdropTransientStatus(status);
 }
 
 export function isMixdropEmbedHost(host: string): boolean {
@@ -85,8 +92,14 @@ export function isMixdropEmbedHost(host: string): boolean {
   return /^(?:[a-z0-9-]+\.)*(?:mixdrop|mxdrop)\.[a-z]{2,}$/.test(h) && !isServerBlacklisted(h);
 }
 
-async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.top"): Promise<{ videoUrl: string; posterUrl: string; title: string } | null> {
-  if (!isMixdropEmbedHost(host)) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
+type MixdropToken = { videoUrl: string; posterUrl: string; title: string };
+/** Outcome com o sinal transitório: sem ele o pool tratava breaker/429/5xx
+ * como fonte inválida e descia de camada de áudio sob carga. */
+type MixdropOutcome = { token: MixdropToken | null; transient: boolean };
+const mixdropDefinitive: MixdropOutcome = { token: null, transient: false };
+
+async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.top"): Promise<MixdropOutcome> {
+  if (!isMixdropEmbedHost(host)) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
   let embedUrl = `https://${host}/e/${fileId}`;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 12000);
@@ -109,30 +122,29 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
       const location = upstream.headers.get("location") || "";
       try { await upstream.body?.cancel(); } catch {}
       let next: URL;
-      try { next = new URL(location, embedUrl); } catch { noteMixdropResolutionFailure(fileId, 502); return null; }
+      try { next = new URL(location, embedUrl); } catch { return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) }; }
       if (next.protocol !== "https:" || !isMixdropEmbedHost(next.hostname) ||
           await isPrivateOrLocalHost(next.hostname)) {
-        noteMixdropResolutionFailure(fileId, 403);
-        return null;
+        return { token: null, transient: noteMixdropResolutionFailure(fileId, 403) };
       }
       embedUrl = next.toString();
       upstream = null;
     }
-    if (!upstream) { noteMixdropResolutionFailure(fileId, 502); return null; }
-    if (!upstream.ok) { noteMixdropResolutionFailure(fileId, upstream.status); return null; }
+    if (!upstream) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
+    if (!upstream.ok) return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) };
 
     const html = await upstream.text();
     // Parser puro do packer — nunca executar JS do upstream no processo.
     // Sem packer/wurl o upstream RESPONDEU: registra definitivo pra não
     // vazar a sonda half-open (provedor morto no worker até restart).
     const unpacked = unpackDeanEdwards(html);
-    if (!unpacked) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
+    if (!unpacked) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
     const wurlMatch = unpacked.match(/MDCore\.wurl\s*=\s*['"]([^'"]+)['"]/);
-    if (!wurlMatch || !wurlMatch[1]) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
+    if (!wurlMatch || !wurlMatch[1]) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
 
     let videoUrl = wurlMatch[1];
     if (videoUrl.startsWith("//")) videoUrl = "https:" + videoUrl;
-    if (!isMixdropMediaUrl(videoUrl)) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
+    if (!isMixdropMediaUrl(videoUrl)) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
 
     const posterMatch = unpacked.match(/MDCore\.poster\s*=\s*['"]([^'"]+)['"]/);
     const titleMatch = html.match(/<title>MixDrop - Watch ([^<]+)<\/title>/i);
@@ -148,16 +160,15 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
       expiresAt: Date.now() + 10 * 60 * 1000, // 10 minutos (tokens do MixDrop expiram rapidamente)
     });
 
-    return result;
+    return { token: result, transient: false };
   } catch (err) {
-    noteMixdropResolutionFailure(fileId, null);
-    return null;
+    return { token: null, transient: noteMixdropResolutionFailure(fileId, null) };
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
-type MixdropResolution = Awaited<ReturnType<typeof resolveFreshMixdropToken>>;
+type MixdropResolution = MixdropOutcome;
 // Job em voo com a marca de como nasceu: refreshes concorrentes compartilham
 // um job refresh, mas um refresh que chega durante um job comum encadeia uma
 // resolução nova ao fim dele — o job comum pode devolver justamente o token
@@ -173,23 +184,33 @@ function resolveMixdropToken(fileId: string, refresh = false): Promise<MixdropRe
     );
   }
   const cached = mixdropMemoryCache.get(fileId);
-  if (!refresh && cached && cached.expiresAt > Date.now() + 60000) return Promise.resolve(cached);
+  if (!refresh && cached && cached.expiresAt > Date.now() + 60000) return Promise.resolve({ token: cached, transient: false });
   if (!refresh && !(cached && cached.expiresAt > Date.now())) {
     const negativeUntil = mixdropNegativeCache.get(fileId);
-    if (negativeUntil && negativeUntil > Date.now()) return Promise.resolve(null);
+    if (negativeUntil && negativeUntil > Date.now()) {
+      // Negativo transitório dura ≤60s; o de deletado, 15min. Restando
+      // mais de 60s é deletado (definitivo); o resto é busy — na dúvida
+      // (deletado já no fim do TTL) busy é o lado seguro: retry, sem
+      // trocar de camada de áudio.
+      return Promise.resolve({ token: null, transient: negativeUntil - Date.now() <= 60000 });
+    }
     if (negativeUntil) mixdropNegativeCache.delete(fileId);
   }
   // Freio por provedor (refresh do proxy fura: é recuperação do play).
+  // Breaker aberto é busy transitório, nunca ausência.
   if (!mixdropBreaker.allow("mixdrop", { force: refresh })) {
-    return Promise.resolve(cached && cached.expiresAt > Date.now() ? cached : null);
+    return Promise.resolve(cached && cached.expiresAt > Date.now()
+      ? { token: cached, transient: false }
+      : { token: null, transient: true });
   }
-  const request = resolveFreshMixdropToken(fileId).then(result => {
+  const request = resolveFreshMixdropToken(fileId).then(outcome => {
+    const result = outcome.token;
     // Stale-if-error transitório: token anterior ainda válido (só entrou
     // na margem de 60s) vale mais que derrubar o play. Deletado (404/410)
     // apaga o cache em noteMixdropResolutionFailure, então não volta.
     if (!result && !refresh && cached && cached.expiresAt > Date.now() &&
-        (mixdropNegativeCache.get(fileId) || 0) > Date.now()) return cached;
-    return result;
+        (mixdropNegativeCache.get(fileId) || 0) > Date.now()) return { token: cached, transient: false };
+    return outcome;
   }).finally(() => {
     if (mixdropResolutions.get(fileId)?.promise === request) mixdropResolutions.delete(fileId);
   });
@@ -201,13 +222,19 @@ function refreshMixdropUrl(fileId: string, expiredUrl: string): Promise<string |
   if (cached && cached.expiresAt > Date.now() + 60000 && cached.videoUrl !== expiredUrl) {
     return Promise.resolve(cached.videoUrl);
   }
-  return resolveMixdropToken(fileId, true).then(result => result?.videoUrl || null);
+  return resolveMixdropToken(fileId, true).then(outcome => outcome.token?.videoUrl || null);
 }
 const mixdropPool = createMediaSourcePool({
-  resolve: async (fileId, refresh) => (await resolveMixdropToken(fileId, refresh))?.videoUrl || null,
+  resolve: async (fileId, refresh) => {
+    const outcome = await resolveMixdropToken(fileId, refresh);
+    if (outcome.token) return outcome.token.videoUrl;
+    return outcome.transient ? { busy: true as const } : null;
+  },
   probe: async (url, signal) => {
     if (!isMixdropMediaUrl(url)) return false;
     const response = await fetch(url, { signal, headers: { Range: 'bytes=0-1023', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', Referer: 'https://mxdrop.top/', Origin: 'https://mxdrop.top' } });
+    // 429/5xx da CDN = busy transitório, não fonte morta (não desce áudio).
+    if (response.status === 429 || response.status >= 500) { await response.body?.cancel().catch(() => {}); return { busy: true as const }; }
     const bytes = await readHealthPrefix(response, 1024);
     return response.ok && bytes.length >= 12 && new TextDecoder().decode(bytes.subarray(4, 8)) === 'ftyp';
   },
@@ -248,8 +275,8 @@ const router = Router();
         const ticketKey = `${id}:${season ?? '-'}:${episode ?? '-'}`;
         const isJson = req.query.format === 'json';
         if (!isJson && !exclude.length) {
-          const ticket = mixdropPool.takePrepared(ticketKey);
-          if (ticket && (!explicitUrlFileId || ticket.fileId === explicitUrlFileId)) selected = ticket;
+          const peeked = mixdropPool.peekPrepared(ticketKey);
+          if (peeked && (!explicitUrlFileId || peeked.fileId === explicitUrlFileId)) selected = mixdropPool.takePrepared(ticketKey);
         }
         const pick = (list: Awaited<ReturnType<typeof getMixdropSources>>) =>
           isJson && !exclude.length
@@ -314,7 +341,7 @@ const router = Router();
         posterUrl = cached.posterUrl;
         pageTitle = cached.title || pageTitle;
       } else {
-        const fresh = await resolveFreshMixdropToken(fileId, host);
+        const fresh = (await resolveFreshMixdropToken(fileId, host)).token;
         if (!fresh) {
           return sendFallbackHtml(502, "Não foi possível desembalar os dados do player do MixDrop. Arquivo possivelmente deletado.");
         }
@@ -384,7 +411,7 @@ const router = Router();
             }
           </style>
           <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
-          <script src="/mp4-mse-engine.js?v=6"></script>
+          <script src="/mp4-mse-engine.js?v=7"></script>
         </head>
         <body>
           <div id="artplayer-container"></div>
@@ -412,6 +439,10 @@ const router = Router();
                 window.__piMseNative = true;
                 var el = (window.artInstance && window.artInstance.video) || document.querySelector('video');
                 var pos = (el && el.currentTime) || initialResumeAt || 0;
+                // load() reseta playbackRate p/ 1: preserva velocidade/volume.
+                var savedRate = (el && el.playbackRate) || 1;
+                var savedVolume = el && typeof el.volume === 'number' ? el.volume : 1;
+                var savedMuted = !!(el && el.muted);
                 if (el) {
                   el.src = videoUrl;
                   try { el.load(); } catch (e) {}
@@ -425,6 +456,7 @@ const router = Router();
                       }
                       try { el.currentTime = pos; } catch (e) {}
                     }
+                    try { el.playbackRate = savedRate; el.volume = savedVolume; el.muted = savedMuted; } catch (e) {}
                     if (startPaused) {
                       try { el.pause(); } catch (e) {}
                       return;
@@ -1206,7 +1238,7 @@ const router = Router();
       if (cached && cached.expiresAt > Date.now() + 60000) {
         videoUrl = cached.videoUrl;
       } else {
-        const fresh = await resolveFreshMixdropToken(fileId, host);
+        const fresh = (await resolveFreshMixdropToken(fileId, host)).token;
         if (!fresh) {
           return res.status(502).send("Não foi possível desembalar os dados do player do MixDrop. Arquivo possivelmente deletado.");
         }
@@ -1249,7 +1281,7 @@ const router = Router();
         if (upstream.status === 401 || [403, 404, 410].includes(upstream.status)) {
           void upstream.body?.cancel().catch(() => {});
           if (mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) mixdropMemoryCache.delete(fileId);
-          const fresh = await resolveFreshMixdropToken(fileId, host);
+          const fresh = (await resolveFreshMixdropToken(fileId, host)).token;
           if (fresh) {
             videoUrl = fresh.videoUrl;
             upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
@@ -1298,9 +1330,27 @@ const router = Router();
         const { Readable } = await import("stream");
         // @ts-ignore
         const sourceReadable = Readable.fromWeb(upstream.body);
+        // Idle-timeout do corpo: o teto de 60s cobre só os headers
+        // (clearTimeout acima); CDN que para de mandar bytes sem fechar
+        // segurava o download pra sempre. 30s sem chunk = aborta.
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const armIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            controller.abort();
+            try { sourceReadable.destroy(); } catch {}
+            if (!res.writableEnded) res.destroy();
+          }, 30000);
+          if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
+        };
+        armIdle();
+        sourceReadable.on("data", armIdle);
+        sourceReadable.on("end", () => clearTimeout(idleTimer));
+        res.once("close", () => clearTimeout(idleTimer));
         // pipe() não propaga 'error' da origem: um reset da CDN deve finalizar a
         // resposta mesmo sem os bytes prometidos (evita travamento + mismatch).
         sourceReadable.on("error", () => {
+          clearTimeout(idleTimer);
           if (res.writableEnded) return;
           if (upstream.status === 206) res.destroy();
           else res.end();

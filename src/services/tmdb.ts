@@ -387,6 +387,16 @@ export interface CardIdentity {
 
 const _identityCache = new Map<string, CardIdentity & { ts: number }>();
 const IDENTITY_CACHE_TTL = 30 * 60 * 1000;
+// details completos por card: sem teto, navegar a home a sessão
+// inteira retinha centenas de payloads TMDB vencidos pelo TTL.
+const IDENTITY_CACHE_MAX = 150;
+function setIdentityCache(sig: string, entry: CardIdentity & { ts: number }): void {
+  if (_identityCache.has(sig)) _identityCache.delete(sig);
+  while (_identityCache.size >= IDENTITY_CACHE_MAX) {
+    _identityCache.delete(_identityCache.keys().next().value!);
+  }
+  _identityCache.set(sig, entry);
+}
 
 export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 'tv'; title?: string }): Promise<CardIdentity> => {
   const sig = `${opts.type}:${opts.id}:${(opts.title || "").trim().toLowerCase()}`;
@@ -406,7 +416,7 @@ export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 't
   // 1. O id existe no tipo pedido → sem correção.
   if (usableWithSeasons(original.details)) {
     const out: CardIdentity = { id: opts.id, type: opts.type, corrected: false, details: original.details, detailsOk: usableWithSeasons(original.details) };
-    _identityCache.set(sig, { ...out, ts: Date.now() });
+    setIdentityCache(sig, { ...out, ts: Date.now() });
     return out;
   }
 
@@ -416,7 +426,7 @@ export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 't
     const candidateTitle = original.crossDetails!.title || original.crossDetails!.name || "";
     if (titleSimilarity(opts.title, candidateTitle) >= 0.5) {
       const out: CardIdentity = { id: opts.id, type: original.crossType, corrected: true, details: original.crossDetails || DEFAULT_DETAILS, detailsOk: true };
-      _identityCache.set(sig, { ...out, ts: Date.now() });
+      setIdentityCache(sig, { ...out, ts: Date.now() });
       return out;
     }
   }
@@ -449,13 +459,13 @@ export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 't
         details: usableWithSeasons(adopted.details) ? adopted.details : DEFAULT_DETAILS,
         detailsOk: usableWithSeasons(adopted.details),
       };
-      _identityCache.set(sig, { ...out, ts: Date.now() });
+      setIdentityCache(sig, { ...out, ts: Date.now() });
       return out;
     }
   }
 
   // 4. Nada utilizável (timeout/rede ou busca sem resultado forte) → mantém identidade.
-  _identityCache.set(sig, { ...empty, ts: Date.now() });
+  setIdentityCache(sig, { ...empty, ts: Date.now() });
   return empty;
 };
 
@@ -501,6 +511,8 @@ const _failMemo = new Map<string, LookupFailMemo>();
   }
 })();
 function persistFailMemo() {
+  // Teto: memo de 404 por título crescia sem limite na sessão/storage.
+  while (_failMemo.size > 300) _failMemo.delete(_failMemo.keys().next().value!);
   try {
     if (typeof sessionStorage !== "undefined") {
       sessionStorage.setItem(FAIL_MEMO_KEY, JSON.stringify(Object.fromEntries(_failMemo)));
@@ -602,6 +614,7 @@ export const getDetails = async (id: number, type: 'movie' | 'tv'): Promise<TMDB
 // e devolve a maior temporada válida <= à pedida; se a pedida existe, é ela.
 // ---------------------------------------------------------------------------
 const _seasonRemapCache = new Map<string, number>();
+const SEASON_REMAP_CACHE_MAX = 300;
 
 export const resolveTmdbSeasonNumber = async (seriesId: number, seasonNumber: number): Promise<number> => {
   if (!seriesId || !seasonNumber || seasonNumber <= 0) return seasonNumber;
@@ -624,7 +637,12 @@ export const resolveTmdbSeasonNumber = async (seriesId: number, seasonNumber: nu
     const lower = valid.filter(n => n < seasonNumber);
     target = lower.length ? lower[lower.length - 1] : valid[0];
   }
-  if (target !== seasonNumber) _seasonRemapCache.set(memoKey, target);
+  if (target !== seasonNumber) {
+    while (_seasonRemapCache.size >= SEASON_REMAP_CACHE_MAX) {
+      _seasonRemapCache.delete(_seasonRemapCache.keys().next().value!);
+    }
+    _seasonRemapCache.set(memoKey, target);
+  }
   return target;
 };
 

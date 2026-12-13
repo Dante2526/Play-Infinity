@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.media.AudioManager;
 import android.graphics.drawable.Icon;
 import android.util.Rational;
 import com.getcapacitor.BridgeActivity;
@@ -33,6 +34,10 @@ import java.util.Collections;
 
 public class MainActivity extends BridgeActivity {
     public static boolean isVideoPlaying = false;
+    // JS (App.tsx) registrou o dono do botão voltar. Sem isso (WebView
+    // ainda carregando/morto), o voltar cai no comportamento padrão —
+    // nunca prender o usuário num app sem resposta ao voltar.
+    public static volatile boolean jsBackHandlerReady = false;
     public static final String ACTION_PIP_CONTROL = "com.playinfinity.app.PIP_CONTROL";
     public static final String EXTRA_CONTROL_TYPE = "control_type";
     public static final int CONTROL_TYPE_PLAY = 1;
@@ -41,6 +46,24 @@ public class MainActivity extends BridgeActivity {
     private static final int REQUEST_CODE_PAUSE = 1002;
     private static final int RECORD_AUDIO_REQUEST_CODE = 101;
     private boolean pipReceiverRegistered = false;
+    private boolean noisyReceiverRegistered = false;
+    private long lastBackHandledAtMs = 0;
+
+    // Fone/Bluetooth desconectado: sem este receiver o áudio vazava pro
+    // alto-falante (WebView não pausa sozinho de forma confiável).
+    private final BroadcastReceiver audioNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                return;
+            }
+            try {
+                if (bridge != null) {
+                    bridge.triggerWindowJSEvent("playinfinity:audio_noisy", "{}");
+                }
+            } catch (Exception ignored) {}
+        }
+    };
 
     private final BroadcastReceiver pipControlReceiver = new BroadcastReceiver() {
         @Override
@@ -219,6 +242,69 @@ public class MainActivity extends BridgeActivity {
         } catch (Exception e) {
             e.printStackTrace();
         }
+
+        try {
+            // Broadcast protegido do sistema: EXPORTED p/ garantir entrega.
+            ContextCompat.registerReceiver(
+                    this,
+                    audioNoisyReceiver,
+                    new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_EXPORTED
+            );
+            noisyReceiverRegistered = true;
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
+        // Voltar preditivo (Android 13+): sem callback próprio, o gesto
+        // de voltar pode não passar pelo onBackPressed. O dedupe em
+        // handleAndroidBack evita ação dupla se os dois dispararem.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        this::handleAndroidBack);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void handleAndroidBack() {
+        if (!jsBackHandlerReady || bridge == null) {
+            super.onBackPressed();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastBackHandledAtMs < 350) {
+            return;
+        }
+        lastBackHandledAtMs = now;
+        try {
+            // O JS decide a ordem: overlay/fullscreen -> modal -> home
+            // -> minimizar (ver App.tsx + utils/playerShellState).
+            bridge.triggerWindowJSEvent("playinfinity:android_back", "{}");
+        } catch (Exception e) {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        handleAndroidBack();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Tela bloqueada / Home sem PiP / chamada em tela cheia: em PiP o
+        // activity segue started e onStop NÃO dispara. O JS pausa se
+        // estava tocando fora do PiP — sem áudio descontrolado atrás da
+        // tela de bloqueio e sem controles.
+        try {
+            if (bridge != null) {
+                bridge.triggerWindowJSEvent("playinfinity:app_stopped",
+                        "{ \"isPiP\": " + isInPictureInPictureMode() + " }");
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -229,6 +315,14 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception ignored) {}
             pipReceiverRegistered = false;
         }
+        if (noisyReceiverRegistered) {
+            try {
+                unregisterReceiver(audioNoisyReceiver);
+            } catch (Exception ignored) {}
+            noisyReceiverRegistered = false;
+        }
+        jsBackHandlerReady = false;
+        isVideoPlaying = false;
         super.onDestroy();
     }
 

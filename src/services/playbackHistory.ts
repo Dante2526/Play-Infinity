@@ -664,6 +664,39 @@ function markAsDeletedLocally(
   return getDeletedStore(profileId);
 }
 
+/**
+ * Tombstone só na TRANSIÇÃO p/ removido/concluído: se a chave já está
+ * tombstonada, preserva o timestamp original. Renovar a cada save nos
+ * créditos empurrava o tombstone p/ depois de um rewatch começado em
+ * outro aparelho (updatedAt entre o 1º save e o último), e o merge
+ * apagava esse rewatch novo. Retorna true se registrou tombstone novo.
+ */
+function markAsDeletedIfAbsent(
+  id: string | number,
+  type?: 'movie' | 'series',
+  season?: number | null,
+  episode?: number | null,
+  profileId: string = readActiveProfileId(),
+): boolean {
+  if (getDeletedStore(profileId)[makeDeletedKey(id, type, season, episode)]) return false;
+  markAsDeletedLocally(id, type, season, episode, profileId);
+  return true;
+}
+
+/** Maior tombstone de título entre os ids candidatos (canônico/legado). */
+function titleTombstoneAt(
+  ids: Array<string | number>,
+  type: 'movie' | 'series',
+  profileId: string,
+): number {
+  const deleted = getDeletedStore(profileId);
+  let latest = 0;
+  for (const id of ids) {
+    latest = Math.max(latest, deleted[makeDeletedKey(id, type)] || 0, deleted[String(id)] || 0);
+  }
+  return latest;
+}
+
 function unmarkAsDeletedLocally(
   id: string | number,
   type?: 'movie' | 'series',
@@ -1120,15 +1153,6 @@ export function clearLocalPlaybackHistoryState(): void {
   } catch {}
 }
 
-function syncStoreToCloud(
-  _store?: Record<string, PlaybackHistoryItem>,
-  profileId: string = readActiveProfileId(),
-) {
-  // O flush lê o store atual (mais novo que qualquer snapshot); aqui
-  // só marca sujo e agenda pelo throttle de max-wait.
-  markHistoryDirty(auth?.currentUser?.uid, 'throttle', profileId);
-}
-
 // Garante que o progresso final chegue ao Firebase mesmo se o usuário
 // fechar o app/tab dentro da janela do throttle, e que o que ficou
 // sujo offline seja reenviado quando a conexão voltar.
@@ -1281,6 +1305,7 @@ function saveStore(
 
 // Cache por temporada: "última temporada da série" não muda com frequência.
 const seriesLastSeasonCache = new Map<number, Promise<{ season: number; episodeCount: number } | null>>();
+const SERIES_LAST_SEASON_CACHE_MAX = 100;
 
 /** Descobre (via TMDB) se o episódio atual é o último da série — única situação
  *  em que uma série deve sair do "Continue Assistindo" ao ser finalizada. */
@@ -1306,29 +1331,48 @@ function fetchSeriesFinale(tmdbId: number): Promise<{ season: number; episodeCou
     }
   })();
 
+  if (seriesLastSeasonCache.size >= SERIES_LAST_SEASON_CACHE_MAX) {
+    seriesLastSeasonCache.delete(seriesLastSeasonCache.keys().next().value!);
+  }
   seriesLastSeasonCache.set(tmdbId, promise);
   return promise;
 }
 
 /** Remove a série do histórico/Continue Assistindo somente se o episódio finalizado
  *  for o último da última temporada (séries com várias temporadas continuam lá). */
-function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number; season?: number; episode?: number }, key: string, profileId: string = readActiveProfileId()): void {
+function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number; season?: number; episode?: number; triggerUpdatedAt?: number }, key: string, profileId: string = readActiveProfileId()): void {
   const tmdbId = Number(item.tmdbId || item.id);
   const season = Number(item.season);
   const episode = Number(item.episode);
   if (!tmdbId || !season || !episode) return;
+  // Instante do save concluído que disparou a checagem: a resposta do
+  // TMDB é assíncrona e, até ela voltar, o usuário pode começar um
+  // rewatch (neste ou noutro aparelho, via merge). Entrada mais nova
+  // que o gatilho e que não seja o próprio finale concluído é rewatch
+  // — a remoção da série finalizada NÃO pode apagá-lo.
+  const triggerUpdatedAt = Number(item.triggerUpdatedAt) || Date.now();
 
   fetchSeriesFinale(tmdbId)
     .then(finale => {
       if (!finale) return;
       if (season === finale.season && episode >= finale.episodeCount) {
         const store = { ...getStore(profileId) };
+        const matchesTitle = (entry: PlaybackHistoryItem) =>
+          normalizeHistoryMediaType(entry.type || entry.mediaType) === 'series' &&
+          (String(entry.id) === String(item.id) || (!!item.tmdbId && String(entry.tmdbId) === String(item.tmdbId)));
+        const hasNewerRewatch = Object.values(store).some(entry => {
+          if (!entry || !matchesTitle(entry)) return false;
+          if ((entry.updatedAt || 0) <= triggerUpdatedAt) return false;
+          const isSameCompletedFinale = !!entry.completed &&
+            Number(entry.season) === season && Number(entry.episode) === episode;
+          return !isSameCompletedFinale;
+        });
+        if (hasNewerRewatch) return;
         let removed = false;
         for (const entryKey of Object.keys(store)) {
           const entry = store[entryKey];
           if (!entry) continue;
-          if (normalizeHistoryMediaType(entry.type || entry.mediaType) !== 'series') continue;
-          if (String(entry.id) === String(item.id) || (item.tmdbId && String(entry.tmdbId) === String(item.tmdbId))) {
+          if (matchesTitle(entry)) {
             delete store[entryKey];
             removed = true;
           }
@@ -1381,6 +1425,9 @@ export function savePlaybackProgress(item: {
   serverKey?: string;
   explicitSeek?: boolean;
   creditsStartSeconds?: number | null;
+  /** Perfil dono da sessão de reprodução (capturado na abertura do
+   * player). Sem ele, vale o perfil ativo no instante do save. */
+  profileId?: string;
 }): void {
   const canonicalId = item.tmdbId || item.id;
   if (!canonicalId) return;
@@ -1396,9 +1443,10 @@ export function savePlaybackProgress(item: {
   const hasSeasonEpisode = effectiveType === 'series' && isValidSeasonEpisode(item.season, item.episode);
   const season = hasSeasonEpisode ? Number(item.season) : undefined;
   const episode = hasSeasonEpisode ? Number(item.episode) : undefined;
-  // Perfil capturado no save: troca de perfil no meio não grava o
-  // progresso deste título no histórico do outro perfil.
-  const profileId = readActiveProfileId();
+  // Perfil da SESSÃO (capturado na abertura), não o ativo no save:
+  // troca de perfil no meio do play (mini-player) gravava o título do
+  // perfil anterior no histórico/onde-parei do novo (ex.: criança).
+  const profileId = sanitizeProfileId(item.profileId ?? readActiveProfileId());
   const store = { ...getStore(profileId) };
   const key = makeHistoryKey(canonicalId, effectiveType);
   const episodeKey = hasSeasonEpisode
@@ -1417,6 +1465,17 @@ export function savePlaybackProgress(item: {
   //   voltava nos créditos. Só sai da fileira se for o ÚLTIMO
   //   episódio da ÚLTIMA temporada (maybeRemoveFinishedSeries).
   if (isCompleted && effectiveType !== 'series') {
+    // Rewatch mais novo que o tombstone (começado noutro aparelho e já
+    // mesclado aqui) não é apagado por save atrasado nos créditos
+    // deste aparelho: a conclusão é anterior ao rewatch.
+    const tombstoneAt = titleTombstoneAt([canonicalId, item.id], effectiveType, profileId);
+    const hasNewerRewatch = tombstoneAt > 0 && Object.values(store).some(entry =>
+      entry &&
+      normalizeHistoryMediaType(entry.type || entry.mediaType) === effectiveType &&
+      (String(entry.id) === String(canonicalId) || String(entry.id) === String(item.id)) &&
+      !entry.completed &&
+      (entry.updatedAt || 0) > tombstoneAt);
+    if (hasNewerRewatch) return;
     let removed = false;
     for (const entryKey of Object.keys(store)) {
       const entry = store[entryKey];
@@ -1427,20 +1486,48 @@ export function savePlaybackProgress(item: {
         removed = true;
       }
     }
-    markAsDeletedLocally(canonicalId, effectiveType, null, null, profileId);
-    if (String(item.id) !== String(canonicalId)) {
-      markAsDeletedLocally(item.id, effectiveType, null, null, profileId);
-    }
-    if (removed || isPlaybackHistoryCloudDirty()) {
-      saveStore(store, { immediate: true }, profileId);
+    // Tombstone só na transição: save repetido nos créditos NÃO renova
+    // o timestamp (renovar apagava rewatch começado depois da 1ª
+    // conclusão) nem marca a nuvem como suja de novo.
+    let tombstoneChanged = false;
+    if (removed) {
+      markAsDeletedLocally(canonicalId, effectiveType, null, null, profileId);
+      if (String(item.id) !== String(canonicalId)) {
+        markAsDeletedLocally(item.id, effectiveType, null, null, profileId);
+      }
+      tombstoneChanged = true;
     } else {
-      // Já tombstonado e sincronizado: saves repetidos nos créditos
-      // não viram spam de escrita na nuvem, mas o tombstone local
-      // continua registrado para o próximo merge.
-      persistHistoryStore(store, profileId);
-      syncStoreToCloud(store, profileId);
+      tombstoneChanged = markAsDeletedIfAbsent(canonicalId, effectiveType, null, null, profileId);
+      if (String(item.id) !== String(canonicalId)) {
+        tombstoneChanged = markAsDeletedIfAbsent(item.id, effectiveType, null, null, profileId) || tombstoneChanged;
+      }
     }
+    if (removed || tombstoneChanged) {
+      saveStore(store, { immediate: true }, profileId);
+    }
+    // Já concluído/tombstonado: nada mudou — sem escrita local, sem
+    // dirty na nuvem, timestamp do tombstone preservado.
     return;
+  }
+
+  if (isCompleted && effectiveType === 'series') {
+    // Série já removida (finale concluído -> maybeRemoveFinishedSeries
+    // tombstonou o título): save repetido nos créditos NÃO recria a
+    // entrada, NÃO desfaz o tombstone (unmark abaixo) e NÃO renova o
+    // timestamp — era isso que apagava rewatch começado depois da
+    // conclusão noutro aparelho. Entrada mais nova que o tombstone
+    // (rewatch já mesclado aqui) segue o fluxo normal e também não é
+    // sobrescrita por este save atrasado se o pointer já é o rewatch.
+    const tombstoneAt = titleTombstoneAt([canonicalId, item.id], effectiveType, profileId);
+    if (tombstoneAt > 0) {
+      const pointer = store[key];
+      const episodeEntry = episodeKey ? store[episodeKey] : undefined;
+      const newestEntryAt = Math.max(pointer?.updatedAt || 0, episodeEntry?.updatedAt || 0);
+      if (newestEntryAt <= tombstoneAt) return;
+      const pointerIsThisCompleted = !!pointer && !!pointer.completed &&
+        Number(pointer.season) === season && Number(pointer.episode) === episode;
+      if (pointer && !pointerIsThisCompleted && (pointer.updatedAt || 0) > tombstoneAt) return;
+    }
   }
 
   const pointerEntry = store[key];
@@ -1452,6 +1539,18 @@ export function savePlaybackProgress(item: {
       ? pointerEntry
       : undefined
   );
+
+  // Save atrasado nos créditos de episódio JÁ concluído não sobrescreve
+  // pointer mais novo de outro episódio/rewatch (mesclado da nuvem
+  // enquanto este aparelho ainda estava nos créditos).
+  if (
+    isCompleted && effectiveType === 'series' && existingEpisode?.completed &&
+    pointerEntry && (pointerEntry.updatedAt || 0) > (existingEpisode.updatedAt || 0) &&
+    !(pointerEntry.completed &&
+      Number(pointerEntry.season) === season && Number(pointerEntry.episode) === episode)
+  ) {
+    return;
+  }
 
   // Anti-regressão: posição nova muito atrás da salva, sem seek
   // explícito e episódio não concluído, logo após a abertura. Não
@@ -1573,7 +1672,7 @@ export function savePlaybackProgress(item: {
   saveStore(prunedStore, { immediate: isCompleted && !existing?.completed }, profileId);
 
   if (isCompleted && effectiveType === 'series') {
-    maybeRemoveFinishedSeries({ ...item, id: canonicalId, season, episode }, key, profileId);
+    maybeRemoveFinishedSeries({ ...item, id: canonicalId, season, episode, triggerUpdatedAt: newItem.updatedAt }, key, profileId);
   }
 }
 
@@ -1863,7 +1962,7 @@ export function markPlaybackEpisodeCompleted(
   unmarkAsDeletedLocally(canonicalId, 'series', season, episode, profileId);
   saveStore(store, { immediate: true }, profileId);
   maybeRemoveFinishedSeries(
-    { id: canonicalId, tmdbId: entry.tmdbId, season: Number(season), episode: Number(episode) },
+    { id: canonicalId, tmdbId: entry.tmdbId, season: Number(season), episode: Number(episode), triggerUpdatedAt: completedItem.updatedAt },
     titleKey,
     profileId,
   );

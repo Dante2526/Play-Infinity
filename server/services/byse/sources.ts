@@ -1,8 +1,8 @@
-import { createMediaSourcePool } from '../mediaSourcePool';
+import { createMediaSourcePool, type PoolResolveResult } from '../mediaSourcePool';
 import { readHealthPrefix } from '../playbackHealth';
 import { allowedByseMediaUrl, BYSE_USER_AGENT } from './core';
 export function createByseSourcePool(options: {
-  resolve: (id: string, refresh?: boolean) => Promise<string | null>;
+  resolve: (id: string, refresh?: boolean) => Promise<PoolResolveResult>;
   fetch: typeof fetch;
   timeoutMs?: number;
   ttlMs?: number;
@@ -24,6 +24,9 @@ export function createByseSourcePool(options: {
         if (!allowedByseMediaUrl(url)) return false;
         const r = await options.fetch(url, { signal, redirect: 'manual', headers: { 'User-Agent': BYSE_USER_AGENT, 'Accept-Encoding': 'identity' } });
         if (r.status >= 300 && r.status < 400) { const next = r.headers.get('location'); await r.body?.cancel(); if (!next) return false; url = new URL(next, url).href; continue; }
+        // 429/5xx da CDN é transitório (busy), não fonte morta: o pool não
+        // pode penalizar nem descer de camada de áudio por isso.
+        if (r.status === 429 || r.status >= 500) { await r.body?.cancel().catch(() => {}); return { busy: true as const }; }
         const prefix = await readHealthPrefix(r, 1024);
         return r.ok && new TextDecoder().decode(prefix).trimStart().startsWith('#EXTM3U');
       }

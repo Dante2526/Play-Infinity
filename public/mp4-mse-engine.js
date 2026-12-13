@@ -106,7 +106,7 @@
     const track = {
       trackId: 0, timescale: 0, duration: 0, handler: '',
       width: 0, height: 0, volume: 0,
-      sampleEntry: null, sampleEntryType: '', codec: null,
+      sampleEntry: null, sampleEntryType: '', codec: null, language: '',
       samples: [], hasCtts: false, elstMediaTime: 0,
     };
     let elstBox = null, stblBox = null, tkhdBox = null, mdhdBox = null;
@@ -148,11 +148,20 @@
       }
       if (volumeOff + 2 <= tkhdBox.end) track.volume = (bytes[volumeOff] << 8) | bytes[volumeOff + 1]; // 8.8 fixed
     }
-    { // mdhd → timescale/duration
+    { // mdhd → timescale/duration/language (ISO 639-2 empacotado 5 bits/letra)
       const p = mdhdBox.start + mdhdBox.headerSize;
       const version = bytes[p];
       if (version === 1) { track.timescale = u32(bytes, p + 20); track.duration = u64(bytes, p + 24); }
       else { track.timescale = u32(bytes, p + 12); track.duration = u32(bytes, p + 16); }
+      const langOff = version === 1 ? p + 32 : p + 20;
+      if (langOff + 2 <= mdhdBox.end) {
+        const packed = (bytes[langOff] << 8) | bytes[langOff + 1];
+        const letters = [10, 5, 0].map(function (shift) {
+          const v = (packed >> shift) & 0x1f;
+          return v ? String.fromCharCode(v + 0x60) : '';
+        }).join('');
+        if (/^[a-z]{3}$/.test(letters)) track.language = letters;
+      }
     }
     { // elst → media_time do primeiro edit (priming AAC / empty edit)
       if (elstBox) {
@@ -423,10 +432,33 @@
     return w.build();
   }
 
-  /** Seleciona no máximo 1 track de vídeo + 1 de áudio (MSE rejeita >1 track do mesmo tipo). */
+  /**
+   * Seleciona no máximo 1 track de vídeo + 1 de áudio (MSE rejeita >1
+   * track do mesmo tipo). Não é "o primeiro": vídeo prefere avc (único
+   * transmuxável); áudio prefere mp4a em português (dublado pt-BR é
+   * prioridade do produto), depois mp4a qualquer, depois português em
+   * outro codec (buildMime decide o fallback nativo), depois o 1º.
+   * Arquivo dual-audio com inglês primeiro tocava legendado/original
+   * mesmo tendo a faixa dublada, e ac-3 primeiro derrubava p/ nativo
+   * mesmo tendo AAC ao lado.
+   */
+  function pickMseVideoTrack(tracks) {
+    return tracks.find(function (t) { return t.handler === 'vide' && t.sampleEntryType.indexOf('avc') === 0; })
+      || tracks.find(function (t) { return t.handler === 'vide'; })
+      || null;
+  }
+  function pickMseAudioTrack(tracks) {
+    const audios = tracks.filter(function (t) { return t.handler === 'soun'; });
+    const isPt = function (t) { return t.language === 'por' || t.language === 'pob' || t.language === 'ptb'; };
+    return audios.find(function (t) { return t.sampleEntryType === 'mp4a' && isPt(t); })
+      || audios.find(function (t) { return t.sampleEntryType === 'mp4a'; })
+      || audios.find(isPt)
+      || audios[0]
+      || null;
+  }
   function selectedMseTracks(parsed) {
-    const video = parsed.tracks.find(function (t) { return t.handler === 'vide'; });
-    const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
+    const video = pickMseVideoTrack(parsed.tracks);
+    const audio = pickMseAudioTrack(parsed.tracks);
     const list = [];
     if (video) list.push(video);
     if (audio) list.push(audio);
@@ -544,8 +576,8 @@
    * Retorna { videoStartIdx, videoEndDts, audioLo, audioHi, startSec, endSec }.
    */
   function planWindow(parsed, t0Sec, t1Sec) {
-    const video = parsed.tracks.find(function (t) { return t.handler === 'vide'; });
-    const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
+    const video = pickMseVideoTrack(parsed.tracks);
+    const audio = pickMseAudioTrack(parsed.tracks);
     const base = video || audio;
     if (!base) return null;
     if (!video) {
@@ -595,8 +627,8 @@
    * Retorna { data, windowEndSec, samplesVideo, samplesAudio } ou null se vazia.
    */
   function buildFragment(parsed, spanBytes, spanStart, t0Sec, t1Sec, seq) {
-    const video = parsed.tracks.find(function (t) { return t.handler === 'vide'; });
-    const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
+    const video = pickMseVideoTrack(parsed.tracks);
+    const audio = pickMseAudioTrack(parsed.tracks);
 
     const plan = planWindow(parsed, t0Sec, t1Sec);
     if (!plan) return null;
@@ -707,8 +739,8 @@
 
   /** Mime + codec string pra MediaSource.isTypeSupported. */
   function buildMime(parsed) {
-    const video = parsed.tracks.find(function (t) { return t.handler === 'vide'; });
-    const audio = parsed.tracks.find(function (t) { return t.handler === 'soun'; });
+    const video = pickMseVideoTrack(parsed.tracks);
+    const audio = pickMseAudioTrack(parsed.tracks);
     if (video && video.sampleEntryType.indexOf('avc') !== 0) return null; // hev1/etc → sem MSE
     if (video && !video.codec) return null;
     if (audio && audio.sampleEntryType !== 'mp4a') return null; // ac-3/ec-3/mp3 → fallback nativo imediato
@@ -989,8 +1021,8 @@
       // as samples que vão pro fragmento
       const plan = planWindow(parsed, t0, t1);
       if (!plan) return null;
-      const video = parsed.tracks.find(function (tr) { return tr.handler === 'vide'; });
-      const audio = parsed.tracks.find(function (tr) { return tr.handler === 'soun'; });
+      const video = pickMseVideoTrack(parsed.tracks);
+      const audio = pickMseAudioTrack(parsed.tracks);
       let spanStart = Infinity, spanEnd = -1;
       if (video && plan.videoStartIdx >= 0) {
         for (let i = plan.videoStartIdx; i < video.samples.length; i++) {
@@ -1490,6 +1522,7 @@
     buildInitSegment: buildInitSegment,
     buildFragment: buildFragment,
     buildMime: buildMime,
+    selectedMseTracks: selectedMseTracks,
     walkBoxes: walkBoxes,
     firstSampleAtOrAfter: firstSampleAtOrAfter,
     planWindow: planWindow,

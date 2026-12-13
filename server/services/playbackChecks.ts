@@ -61,18 +61,18 @@ export async function checkVipSeason(
       const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, {
         signal: controller.signal,
       });
-      clearTimeout(timeout);
       if (!res.ok) {
-        vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
+        clearTimeout(timeout);
+        if (res.status !== 429 && res.status < 500) vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
         return false;
       }
       const html = await res.text();
+      clearTimeout(timeout);
       const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
       vipSeasonCache.set(key, { ok, timestamp: Date.now() });
       return ok;
     } catch {
-      vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
-      return false;
+      return false; // transitório (timeout/rede): não cacheia ausência
     } finally {
       vipSeasonInFlight.delete(key);
     }
@@ -101,18 +101,18 @@ export async function checkVipMovie(
       const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=movie`, {
         signal: controller.signal,
       });
-      clearTimeout(timeout);
       if (!res.ok) {
-        vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
+        clearTimeout(timeout);
+        if (res.status !== 429 && res.status < 500) vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
         return false;
       }
       const html = await res.text();
+      clearTimeout(timeout);
       const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
       vipMovieCache.set(key, { ok, timestamp: Date.now() });
       return ok;
     } catch {
-      vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
-      return false;
+      return false; // transitório (timeout/rede): não cacheia ausência
     } finally {
       vipMovieInFlight.delete(key);
     }
@@ -128,11 +128,20 @@ export async function checkVipMovie(
  * Evita falso positivo em temporadas/episódios fantasmas onde o WatchPlayer devolve
  * a casca HTML HTTP 200 (2.6 KB) mas o `playlist.m3u8` na CDN retorna HTTP 404.
  */
-export async function verifyWatchPlayerHtmlHasLiveStream(
+export type WatchPlayerStreamVerdict = "live" | "dead" | "unknown";
+
+/**
+ * Veredito tri-state do stream WatchPlayer: "dead" só com prova (página de
+ * ausência, sem URL de stream, playlist 404/410 ou corpo que não é HLS);
+ * timeout/rede/429/5xx da CDN é "unknown" — transitório não prova morte e
+ * não pode apagar presença nem cachear ausência. Verde só provado ("live"
+ * exige #EXTM3U de verdade), mas unknown também não vira unavailable.
+ */
+export async function verifyWatchPlayerHtmlStreamVerdict(
   html: string,
   timeoutMs = 2200
-): Promise<boolean> {
-  if (!html || html.length < 300) return false;
+): Promise<WatchPlayerStreamVerdict> {
+  if (!html || html.length < 300) return "dead";
   const lower = html.toLowerCase();
   if (
     lower.includes("404") ||
@@ -142,13 +151,13 @@ export async function verifyWatchPlayerHtmlHasLiveStream(
     lower.includes("série não encontrada") ||
     lower.includes("filme não encontrado")
   ) {
-    return false;
+    return "dead";
   }
 
   const match = html.match(/url\s*:\s*["'](https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
-  if (!match || !match[1]) return false;
+  if (!match || !match[1]) return "dead";
   const streamUrl = match[1].replace(/\\\//g, "/").trim();
-  if (!/^https?:\/\//i.test(streamUrl)) return false;
+  if (!/^https?:\/\//i.test(streamUrl)) return "dead";
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -163,20 +172,30 @@ export async function verifyWatchPlayerHtmlHasLiveStream(
       },
       signal: controller.signal,
     });
+    if (res.status === 404 || res.status === 410) return "dead";
+    if (res.status === 429 || res.status >= 500) return "unknown";
     if (isHls) {
-      if (res.status !== 200) return false;
+      if (res.status !== 200) return "dead";
       const body = await res.text();
-      return body.includes("#EXTM3U");
+      return body.includes("#EXTM3U") ? "live" : "dead";
     }
-    if (res.status !== 200 && res.status !== 206) return false;
+    if (res.status !== 200 && res.status !== 206) return "dead";
     const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct.includes("text/html")) return false;
-    return true;
+    if (ct.includes("text/html")) return "dead";
+    return "live";
   } catch {
-    return false;
+    // Timeout/rede/abort da CDN: inconclusivo, nunca prova de morte.
+    return "unknown";
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function verifyWatchPlayerHtmlHasLiveStream(
+  html: string,
+  timeoutMs = 2200
+): Promise<boolean> {
+  return (await verifyWatchPlayerHtmlStreamVerdict(html, timeoutMs)) === "live";
 }
 
 export async function checkWatchPlayerMovie(
@@ -198,14 +217,17 @@ export async function checkWatchPlayerMovie(
       signal: controller.signal,
       redirect: "follow",
     });
-    clearTimeout(timeout);
     if (res.status === 200) {
       const text = await res.text();
-      const ok = await verifyWatchPlayerHtmlHasLiveStream(text, 2200);
-      watchPlayerMovieCache.set(key, { ok, timestamp: Date.now() });
+      clearTimeout(timeout);
+      const verdict = await verifyWatchPlayerHtmlStreamVerdict(text, 2200);
+      const ok = verdict === "live";
+      // Unknown (timeout de CDN) não cacheia ausência por 30min.
+      if (verdict !== "unknown") watchPlayerMovieCache.set(key, { ok, timestamp: Date.now() });
       return ok;
     }
-    watchPlayerMovieCache.set(key, { ok: false, timestamp: Date.now() });
+    clearTimeout(timeout);
+    if (res.status !== 429 && res.status < 500) watchPlayerMovieCache.set(key, { ok: false, timestamp: Date.now() });
     return false;
   } catch {
     return false;

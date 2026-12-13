@@ -1,7 +1,47 @@
 export type CatalogueMediaSource = { fileId: string; source: 'encontrei' | 'vizer' | 'direct'; audio: string };
+/** Sinal explícito de transitório das camadas de baixo (breaker aberto,
+ * rate-limit, fila cheia): busy ≠ ausência — nunca autoriza descer de
+ * camada de áudio (dublado → legendado) em silêncio. */
+export type PoolBusy = { busy: true };
+export type PoolResolveResult = string | null | PoolBusy;
+export type PoolProbeResult = boolean | PoolBusy;
+export const isPoolBusy = (value: unknown): value is PoolBusy =>
+  !!value && typeof value === 'object' && (value as PoolBusy).busy === true;
+
+/**
+ * Erro de resolve/probe é transitório (busy) ou definitivo (fonte morta)?
+ * Transitório: fila/breaker/rate-limit (429), 5xx, timeout/abort e rede —
+ * nenhum prova ausência da fonte. Definitivo: 401/403/404/410 e erros de
+ * conteúdo (arquivo removido, sem fonte HLS) seguem inválidos.
+ */
+export function isPoolTransientFailure(err: unknown): boolean {
+  const e = err as { busy?: unknown; transient?: unknown; status?: unknown; code?: unknown;
+    name?: unknown; message?: unknown; cause?: { code?: unknown } } | null;
+  if (!e || typeof e !== 'object') return false;
+  if (e.busy === true || e.transient === true) return true;
+  const status = typeof e.status === 'number' ? e.status : null;
+  if (status !== null) return status === 408 || status === 425 || status === 429 ||
+    (status >= 500 && status <= 599);
+  const code = String(e.cause?.code || e.code || '');
+  if (code === 'circuit_open' || code === 'busy' || code === 'rate_limited') return true;
+  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_)/.test(code)) return true;
+  const name = String(e.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const message = String(e.message || '');
+  if (/ocupado|\bbusy\b|circuit[_ ]open|rate.?limit|PoW não convergiu/i.test(message)) return true;
+  const embedded = message.match(/\((\d{3})\)/) || message.match(/HTTP (\d{3})\b/);
+  if (embedded) {
+    const embeddedStatus = Number(embedded[1]);
+    return embeddedStatus === 408 || embeddedStatus === 425 || embeddedStatus === 429 ||
+      (embeddedStatus >= 500 && embeddedStatus <= 599);
+  }
+  return err instanceof TypeError && /fetch failed|network/i.test(message);
+}
+
 type Measurement = { valid: boolean; latencyMs: number; directUrl: string | null; checkedAt: number;
-  /** Admissão cheia: NÃO é fonte inválida — não penaliza, não cacheia
-   * como negativo e não autoriza trocar de camada de áudio. */
+  /** Transitório (admissão/breaker/429/5xx/timeout/rede): NÃO é fonte
+   * inválida — não penaliza, não cacheia como negativo e não autoriza
+   * trocar de camada de áudio. */
   busy?: boolean };
 type Stats = { active: number; failures: number; cooldown: number; latencyMs: number; touched: number };
 const audioPriority = (audio: string) => /dublad|nacional|portugu|pt[-_ ]?br/i.test(audio) ? 0 : audio ? 2 : 1;
@@ -9,8 +49,8 @@ const audioPriority = (audio: string) => /dublad|nacional|portugu|pt[-_ ]?br/i.t
 /** Measurements and active proxied requests belong to THIS PM2 worker. They
  * estimate our path to a file, never the provider's private/global server load. */
 export function createMediaSourcePool(options: {
-  resolve: (fileId: string, refresh?: boolean) => Promise<string | null>;
-  probe: (url: string, signal: AbortSignal) => Promise<boolean>;
+  resolve: (fileId: string, refresh?: boolean) => Promise<PoolResolveResult>;
+  probe: (url: string, signal: AbortSignal) => Promise<PoolProbeResult>;
   timeoutMs?: number;
   ttlMs?: number;
   now?: () => number;
@@ -31,6 +71,12 @@ export function createMediaSourcePool(options: {
   expensiveColdResolution?: boolean;
   /** Espera curta por slot de admissão antes de declarar busy. Padrão 2,5s. */
   admissionWaitMs?: number;
+  /** Após o timeout da medição, o slot de admissão continua ocupado até o
+   * trabalho órfão (resolve/probe que ignorou o abort) terminar — senão o
+   * teto de concorrência vaza sob carga. Este é o teto dessa espera extra
+   * (trabalho pendurado pra sempre não pode travar a admissão). Padrão:
+   * min(timeoutMs, 15s). */
+  orphanGraceMs?: number;
 }) {
   const now = options.now || Date.now;
   const stats = new Map<string, Stats>();
@@ -103,39 +149,96 @@ export function createMediaSourcePool(options: {
     // (transitório), nunca "fonte inválida" — antes isso penalizava a
     // cópia, cacheava negativo e derrubava a seleção pra camada de
     // áudio errada/502 mesmo com fonte boa na camada certa.
+    let orphanDone: Promise<void> | undefined;
     const request = (async (): Promise<Measurement> => {
       if (!(await acquireAdmission())) {
         return { valid: false, busy: true, directUrl: null, latencyMs: 0, checkedAt: now() };
       }
-      return measureAdmitted(id);
+      const admitted = measureAdmitted(id);
+      orphanDone = admitted.done;
+      return admitted.request;
     })();
     pending.set(id, request);
     try { return await request; } finally {
-      if (pending.get(id) === request) pending.delete(id);
+      // Timeout da medição não apaga o pending enquanto o trabalho órfão
+      // ainda roda: uma nova medição do mesmo id junta-se a este resultado
+      // (busy) em vez de disparar resolve/probe duplicado por cima.
+      const clearPending = () => { if (pending.get(id) === request) pending.delete(id); };
+      if (orphanDone) void orphanDone.then(clearPending, clearPending);
+      else clearPending();
     }
   }
-  async function measureAdmitted(id: string): Promise<Measurement> {
+  function measureAdmitted(id: string): { request: Promise<Measurement>; done: Promise<void> } {
     const started = now(), controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const work = (async () => {
-      let directUrl = await options.resolve(id);
-      if (!directUrl || controller.signal.aborted) return { valid: false, directUrl: null, latencyMs: now() - started, checkedAt: now() };
-      let valid = await probe(directUrl, controller.signal);
+    const timeoutMs = options.timeoutMs ?? 8000;
+    const busyMeasurement = (): Measurement =>
+      ({ valid: false, busy: true, directUrl: null, latencyMs: now() - started, checkedAt: now() });
+    const work = (async (): Promise<Measurement> => {
+      let resolved = await options.resolve(id);
+      if (isPoolBusy(resolved)) return busyMeasurement();
+      let directUrl = resolved;
+      if (!directUrl) return { valid: false, directUrl: null, latencyMs: now() - started, checkedAt: now() };
+      if (controller.signal.aborted) return busyMeasurement();
+      let probed = await probe(directUrl, controller.signal);
+      if (isPoolBusy(probed)) return busyMeasurement();
+      let valid = probed;
       // A cached signed URL may have expired since the last successful probe.
+      // Probe busy/transitório não renova: martelar o upstream em rate-limit
+      // só piora, e busy não prova que o token morreu.
       if (!valid && !controller.signal.aborted) {
-        directUrl = await options.resolve(id, true);
-        if (directUrl && !controller.signal.aborted) valid = await probe(directUrl, controller.signal);
+        resolved = await options.resolve(id, true);
+        if (isPoolBusy(resolved)) return busyMeasurement();
+        directUrl = resolved;
+        if (directUrl && !controller.signal.aborted) {
+          probed = await probe(directUrl, controller.signal);
+          if (isPoolBusy(probed)) return busyMeasurement();
+          valid = probed;
+        } else if (controller.signal.aborted) return busyMeasurement();
       }
       return { valid, directUrl: valid ? directUrl : null, latencyMs: now() - started, checkedAt: now() };
     })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let released = false;
+    let finishDone!: () => void;
+    const done = new Promise<void>(resolve => { finishDone = resolve; });
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      releaseAdmission();
+      finishDone();
+    };
+    // O slot só volta quando o trabalho REAL termina (ou o teto do órfão
+    // vence): liberar no timeout com resolve/probe ainda rodando furava o
+    // teto de concorrência exatamente sob carga.
+    void work.then(releaseOnce, releaseOnce);
     const request = Promise.race([work, new Promise<Measurement>(resolve => {
-      timer = setTimeout(() => { controller.abort(); resolve({ valid: false, directUrl: null, latencyMs: now() - started, checkedAt: now() }); }, options.timeoutMs ?? 8000);
-    })]).catch(() => ({ valid: false, directUrl: null, latencyMs: now() - started, checkedAt: now() })).then(result => {
-      report(id, result.valid, result.latencyMs);
-      if (cache.size >= 1000) cache.delete(cache.keys().next().value!);
-      cache.set(id, result); return result;
-    }).finally(() => { clearTimeout(timer); controller.abort(); releaseAdmission(); });
-    return request;
+      timer = setTimeout(() => {
+        controller.abort();
+        // Timeout é transitório: busy, nunca fonte inválida — não pode
+        // penalizar/cachear negativo nem descer de camada de áudio.
+        resolve(busyMeasurement());
+        if (!released) {
+          const graceMs = Math.max(0, options.orphanGraceMs ?? Math.min(timeoutMs, 15000));
+          graceTimer = setTimeout(releaseOnce, graceMs);
+          if (typeof (graceTimer as any)?.unref === 'function') (graceTimer as any).unref();
+        }
+      }, timeoutMs);
+    })]).catch((err): Measurement =>
+      isPoolTransientFailure(err) || controller.signal.aborted
+        ? busyMeasurement()
+        : { valid: false, directUrl: null, latencyMs: now() - started, checkedAt: now() },
+    ).then(result => {
+      // Busy não penaliza nem cacheia: a próxima seleção re-mede de verdade.
+      if (!result.busy) {
+        report(id, result.valid, result.latencyMs);
+        if (cache.size >= 1000) cache.delete(cache.keys().next().value!);
+        cache.set(id, result);
+      }
+      return result;
+    }).finally(() => { clearTimeout(timer); controller.abort(); });
+    return { request, done };
   }
   async function select(sources: CatalogueMediaSource[], exclude: string[] = []): Promise<Selected | null> {
     const unique = new Map<string, CatalogueMediaSource>();
@@ -286,6 +389,12 @@ export function createMediaSourcePool(options: {
         prepared.set(key, { selected, expiresAt: now() + (options.preparedTtlMs ?? 90000) });
       }
       return selected;
+    },
+    /** Espia o ticket sem consumir (conferir antes de gastar o uso único). */
+    peekPrepared(key: string): Selected | null {
+      const ticket = prepared.get(key);
+      if (!ticket || ticket.expiresAt <= now()) return null;
+      return ticket.selected;
     },
     /** Consome o ticket (uso único); exclude/falha reportada invalidam. */
     takePrepared(key: string, exclude: string[] = []): Selected | null {

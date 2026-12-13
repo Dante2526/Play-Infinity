@@ -282,7 +282,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   // fallback inteiro preservado via startupPlanRef abaixo.
   const preparedEp=consumePreparedStartup?.(season,newEpisode) ?? null;
   if(preparedEp){startupPlanRef.current={identity:preparedEp.identity,candidates:preparedEp.candidates,urls:preparedEp.urls,hints:preparedEp.hints};targetKey=preparedEp.selected;}
-  else{try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
   let fid: string | null = null;
@@ -312,7 +312,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
 };
 
 // Handler to switch season
-const handleSeasonChange = async (newSeason: number) => {
+const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   const selectionEpoch = ++serverSelectionEpochRef.current;
   // Idem: só marca ao avançar de temporada já concluído (limiar unificado).
   if (isSeries && resolvedId && newSeason > season && isCompletedPosition(
@@ -326,13 +326,13 @@ const handleSeasonChange = async (newSeason: number) => {
   } catch (e) { console.warn("Silenced error:", e); }
 
   transitionEpochRef.current = Date.now();
-  beginEpisodeTransition?.(newSeason, 1);
+  beginEpisodeTransition?.(newSeason, targetEpisode);
   setSeason(newSeason);
-  setEpisode(1);
+  setEpisode(targetEpisode);
   setActiveIframeUrl(null);
   setIsLoading(true);
   setError(null);
-  lastKnownTimeRef.current = resolveEpisodeResumeTime?.(newSeason, 1) ?? 0;
+  lastKnownTimeRef.current = resolveEpisodeResumeTime?.(newSeason, targetEpisode) ?? 0;
   lastKnownDurationRef.current = 0;
   hasPlayedRef.current = false;
   pausedAtRef.current = null;
@@ -349,23 +349,23 @@ const handleSeasonChange = async (newSeason: number) => {
   startupExpandedRef.current=false;
 
   let targetKey=selectedServerKey;
-  const preparedSeason=consumePreparedStartup?.(newSeason,1) ?? null;
+  const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
-  else{try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
-  if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, 1));
+  if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, targetEpisode));
   if (selectionEpoch !== serverSelectionEpochRef.current) return;
 
   const activeServer = servers.find(s => s.key === targetKey) || servers[0];
   let newUrl: string;
   if (targetKey === "srv_mixdrop" && tmdbId && !startupPlanRef.current) {
-    const fid = await lookupMixdropFileId(newSeason, 1);
+    const fid = await lookupMixdropFileId(newSeason, targetEpisode);
     if (selectionEpoch !== serverSelectionEpochRef.current) return;
     newUrl = fid
-      ? buildBalancedMixdropUrl(fid, newSeason, 1) || buildMixdropFallbackUrl()
+      ? buildBalancedMixdropUrl(fid, newSeason, targetEpisode) || buildMixdropFallbackUrl()
       : buildMixdropFallbackUrl();
   } else {
-    newUrl = activeServer.buildUrl(resolvedId, newSeason, 1);
+    newUrl = activeServer.buildUrl(resolvedId, newSeason, targetEpisode);
   }
   if (selectionEpoch !== serverSelectionEpochRef.current) return;
   if(startupPlanRef.current?.urls[targetKey])newUrl=startupPlanRef.current.urls[targetKey];

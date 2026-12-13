@@ -207,10 +207,33 @@ function blobToBase64(blob: Blob): Promise<string> {
  *   porque o conteúdo tá no filesystem; o VideoPlayer usa webviewUrl direto
  * - Em web: retorna o registro completo com blob
  */
+/**
+ * Registro íntegro p/ tocar offline? Web: blob presente com o tamanho
+ * gravado (truncado/corrompido não toca). Nativo: arquivo existe com
+ * o tamanho gravado (`nativeFileSize` do stat; null = sumiu). Sem
+ * esta checagem, arquivo apagado pelo SO/usuário ou download parcial
+ * virava webviewUrl morta e o player não caía p/ o fallback online.
+ */
+export function isStoredBlobIntact(
+  record: StoredBlob | null | undefined,
+  nativeFileSize?: number | null,
+): boolean {
+  if (!record) return false;
+  const expected = Number(record.size) || 0;
+  if (record.webviewUrl || record.fileUri) {
+    if (nativeFileSize === undefined) return true; // sem stat: não condena
+    if (nativeFileSize === null || nativeFileSize <= 0) return false;
+    return expected <= 0 || nativeFileSize === expected;
+  }
+  const blobSize = record.blob?.size ?? 0;
+  if (blobSize <= 1024) return false;
+  return expected <= 0 || blobSize === expected;
+}
+
 export async function getBlob(id: string): Promise<StoredBlob | null> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    const record = await new Promise<StoredBlob | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(id);
@@ -218,6 +241,39 @@ export async function getBlob(id: string): Promise<StoredBlob | null> {
       req.onerror = () => reject(req.error);
       tx.oncomplete = () => db.close();
     });
+    if (!record) return null;
+    if ((record.webviewUrl || record.fileUri) && isNative()) {
+      // Confere o arquivo nativo (mesmo caminho determinístico do save):
+      // sumiu/truncou => null p/ o chamador cair no streaming online.
+      const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const safeFileName = (record.fileName || `${safeId}.mp4`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      let nativeFileSize: number | null = null;
+      try {
+        const stat = await Filesystem.stat({
+          path: `downloads/${safeId}_${safeFileName}`,
+          directory: Directory.Data,
+        });
+        nativeFileSize = Number(stat?.size);
+        if (!Number.isFinite(nativeFileSize)) nativeFileSize = null;
+      } catch {
+        nativeFileSize = null;
+      }
+      if (!isStoredBlobIntact(record, nativeFileSize)) {
+        console.warn(`[offlineStorage] Download offline inválido (arquivo ausente/truncado): ${id}`);
+        return null;
+      }
+      return record;
+    }
+    // Registro nativo lido fora do app: blob é placeholder vazio e a
+    // webviewUrl não resolve — inválido aqui, fallback online assume.
+    const intact = (record.webviewUrl || record.fileUri)
+      ? isStoredBlobIntact(record, null)
+      : isStoredBlobIntact(record);
+    if (!intact) {
+      console.warn(`[offlineStorage] Download offline inválido (blob ausente/truncado): ${id}`);
+      return null;
+    }
+    return record;
   } catch (err) {
     console.warn("[offlineStorage] Erro ao ler blob:", err);
     return null;

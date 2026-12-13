@@ -63,7 +63,11 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
       if (!AC) return;
       try {
         if (!audioCtx) {
-        try { audioCtx = new AC({ latencyHint: "playback" }); } catch (e) { audioCtx = new AC(); }
+        // "interactive", nunca "playback": o hint de playback usa
+        // buffer grande (economia de energia) e soma centenas de ms
+        // de atraso A/V — com fone Bluetooth vira lip-sync visível e
+        // legenda adiantada em relação à fala ouvida.
+        try { audioCtx = new AC({ latencyHint: "interactive" }); } catch (e) { audioCtx = new AC(); }
       }
         if (audioCtx.state === "closed") return;
         var connectGraph = function () {

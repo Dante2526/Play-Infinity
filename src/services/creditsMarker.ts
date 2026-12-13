@@ -509,7 +509,9 @@ function consensusForKind(
   if (ends.length) {
     const endMedian = median(ends);
     const concordantEnds = ends.filter((v) => Math.abs(v - endMedian) <= CONSENSUS_TOLERANCE_SEC);
-    endSec = median(concordantEnds.length ? concordantEnds : ends);
+    // Sem end concordante: nenhum end (nunca mediana de divergentes,
+    // que inventa ponto que nenhuma fonte afirmou).
+    endSec = concordantEnds.length ? median(concordantEnds) : null;
   }
   const segment: RawSegment = { startSec, endSec };
 
@@ -580,6 +582,15 @@ interface CacheEntry {
 }
 
 const memoryCache = new Map<string, CacheEntry>();
+// Mesmo teto do storage: memória crescia 1 entrada/episódio na
+// maratona mesmo com o localStorage podado em MAX_STORED_ENTRIES.
+function setMemoryCache(key: string, entry: CacheEntry): void {
+  if (memoryCache.has(key)) memoryCache.delete(key);
+  while (memoryCache.size >= MAX_STORED_ENTRIES) {
+    memoryCache.delete(memoryCache.keys().next().value!);
+  }
+  memoryCache.set(key, entry);
+}
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
@@ -657,9 +668,10 @@ export function readEpisodeSegmentsCache(
   const key = creditsMarkerCacheKey(query);
   if (!key) return emptyEpisodeSegments();
   const mem = usableEntry(memoryCache.get(key), now);
+  if (!mem && memoryCache.has(key)) memoryCache.delete(key); // vencida não fica retida
   const entry = mem ?? usableEntry(readStored(storage)[key], now);
   if (!entry) return undefined;
-  if (!mem) memoryCache.set(key, entry);
+  if (!mem) setMemoryCache(key, entry);
   return validateEpisodeSegments(
     entry.segments,
     query.durationSec,
@@ -685,7 +697,7 @@ export function writeEpisodeSegmentsCache(
     marker: segments?.credits ?? null,
     savedAt: now,
   };
-  memoryCache.set(key, entry);
+  setMemoryCache(key, entry);
   writeStored(storage, key, entry, now);
 }
 

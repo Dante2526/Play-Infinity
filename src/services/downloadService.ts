@@ -340,7 +340,7 @@ export function triggerDirectDownload(
         posterUrl: meta.posterUrl,
         backdropUrl: meta.backdropUrl,
         quality: meta.quality,
-        hasOfflineBlob: true
+        hasOfflineBlob: false // web: download p/ o SO, sem blob offline provado
       });
 
       startActiveDownloadProgress({

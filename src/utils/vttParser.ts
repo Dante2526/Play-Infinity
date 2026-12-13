@@ -12,6 +12,18 @@
  * Source original: src/components/NetflixPlayerSkin.tsx linhas 112-150.
  */
 
+/** Teto do offset de sincronia (s): além disso é erro de toque, não sync. */
+export const MAX_SUBTITLE_OFFSET_SECONDS = 120;
+
+/** Clamp + arredonda o offset; inválido => 0. Nunca devolve valor que
+ *  a restauração rejeitaria (offset "sumia" ao reabrir). */
+export function clampSubtitleOffset(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const clamped = Math.min(MAX_SUBTITLE_OFFSET_SECONDS, Math.max(-MAX_SUBTITLE_OFFSET_SECONDS, n));
+  return Math.round(clamped * 100) / 100;
+}
+
 export interface VttCue {
   start: number;
   end: number;
@@ -69,6 +81,12 @@ export function parseVtt(vttText: string): VttCue[] {
       .replace(/&nbsp;/gi, " ")
       .replace(/&quot;/gi, '"')
       .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&#(\d+);/g, (_m, code) => {
+        const cp = Number(code);
+        return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
       .replace(/&amp;/gi, "&")
       .trim();
     if (!rawText) continue;
@@ -112,10 +130,11 @@ export function findActiveSubtitleText(
   // sobreposta a dezenas de falas curtas sumia com o teto antigo de 20 cues.
   // Teto de contagem alto só como proteção contra arquivo patológico.
   let firstIdx = lastStartIdx;
-  const earliestStart = lookupTime - 900; // cue de até 15 min ainda pode estar ativa
+  // Sem corte por tempo: uma cue longa (placa/música >15min) ativa
+  // atrás de cues curtas já encerradas sumia com o break antigo.
+  // Teto de contagem protege contra arquivo patológico.
   let scanned = 0;
   for (let i = lastStartIdx - 1; i >= 0 && scanned < 1000; i--, scanned++) {
-    if (cues[i].start < earliestStart && cues[i].end < lookupTime) break;
     if (cues[i].end >= lookupTime) firstIdx = i;
   }
 
@@ -156,5 +175,5 @@ export function computeSnapOffsetToSpeech(
   if (!bestCue) return null;
   // Novo offset faz `currentTime + newOffset === bestCue.start`
   const rawOffset = bestCue.start - currentTime;
-  return Math.round(rawOffset * 10) / 10;
+  return clampSubtitleOffset(Math.round(rawOffset * 10) / 10);
 }

@@ -1209,8 +1209,8 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       const resolution: AnidigitalResolution = {
         m3u8: m3u8 || undefined,
         title,
-        audio: wantAudio,
-        dub,
+        audio: target?.audio ?? wantAudio, // áudio do alvo escolhido, nunca o pedido
+        dub: target ? target.audio === "dub" : dub,
         leg,
         resolvedAt: Date.now(),
         // Busca respondeu e não achou a obra/episódio = definitivo (20min);

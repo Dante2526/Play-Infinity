@@ -336,7 +336,7 @@ const VOICE_COMMAND_RULES: VoiceCommandRule[] = [
   rule(
     'NEXT_EPISODE',
     'Próximo episódio',
-    /\b(proximo|proximo episodio|proximo ep|avancar episodio|passar episodio|proxima)\b/
+    /\b(proximo episodio|proximo ep|avancar episodio|passar episodio|proxima temporada|proximo capitulo|proxima parte)\b|^proxim[oa]$|^proxim[oa] (por favor|ai|agora)$/
   ),
   // Áudio dublado/legendado antes de legenda on/off e de PLAY ("coloca
   // dublado" troca de servidor; "quero legendado" idem + legenda ligada).
@@ -470,6 +470,9 @@ function matchVoiceCommandRules(normalizedTarget: string): VoiceRuleMatch | null
   // "para" isolado é PAUSE (a regra de PAUSE usa \bpara\b via alternativas
   // compostas; o token solto é tratado aqui para não casar "para frente").
   if (normalizedTarget === 'para') return { action: 'PAUSE', label: 'Pausar reprodução' };
+  // Negação imediatamente antes do verbo inverte o pedido ("não pausa",
+  // "não fecha", "não pula a abertura"): executar o oposto é o pior erro.
+  if (/\b(nao|nunca|nem)\s+(\w+\s+){0,2}?(pausa|pausar|para|parar|fecha|fechar|pula|pular|avanca|avancar|volta|voltar|troca|trocar|coloca|colocar|tira|tirar|liga|ligar|desliga|desligar|muta|mutar|abre|abrir|sai|sair)\b/.test(normalizedTarget)) return null;
   for (const voiceRule of VOICE_COMMAND_RULES) {
     const matched = voiceRule.match(normalizedTarget, tokens);
     if (matched) return matched;

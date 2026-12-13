@@ -4,6 +4,7 @@
 // Cache em memória dos server blocks por tmdbId (TTL curto + invalidação instantânea)
 const _serverBlocksCache = new Map<number, { timestamp: number; keys: Set<string> }>();
 const SERVER_BLOCKS_CACHE_TTL = 15 * 1000;
+const SERVER_BLOCKS_CACHE_MAX = 100; // TTL não removia: 1 entrada/título p/ sempre
 
 if (typeof window !== "undefined") {
   window.addEventListener("playinfinity:server_blocks_changed", () => {
@@ -35,6 +36,10 @@ export async function fetchBlockedServers(tmdbId: number | string | undefined, f
     if (!res.ok) return cached?.keys || new Set();
     const data = await res.json();
     const keys = new Set<string>(data.blockedServerKeys || []);
+    if (_serverBlocksCache.has(id)) _serverBlocksCache.delete(id);
+    while (_serverBlocksCache.size >= SERVER_BLOCKS_CACHE_MAX) {
+      _serverBlocksCache.delete(_serverBlocksCache.keys().next().value!);
+    }
     _serverBlocksCache.set(id, { timestamp: Date.now(), keys });
     return keys;
   } catch {

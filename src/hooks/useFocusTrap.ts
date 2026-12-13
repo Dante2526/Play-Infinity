@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { createFocusTrap, type FocusTrapOptions } from "../utils/focusTrap";
+import { registerBackInterceptor } from "../utils/playerShellState";
 
 /**
  * Liga um focus-trap ao container do modal enquanto `active`:
@@ -36,7 +37,16 @@ export function useFocusTrap(
     // Capture: o Tab/Escape do trap vence handlers bubble da skin/modal.
     const handler = (e: KeyboardEvent) => trap.handleKeyDown(e);
     window.addEventListener("keydown", handler, { capture: true });
+    // Voltar Android/TV (evento, não tecla): fecha SÓ este overlay,
+    // nunca o player/fullscreen atrás dele — mesmo dono do Escape.
+    const unregisterBack = onEscapeRef.current
+      ? registerBackInterceptor(() => {
+          onEscapeRef.current?.();
+          return true;
+        })
+      : () => {};
     return () => {
+      unregisterBack();
       window.removeEventListener("keydown", handler, { capture: true });
       containerRef.current?.removeAttribute("data-focus-trap-managed");
       trap.deactivate();

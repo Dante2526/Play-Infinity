@@ -64,9 +64,12 @@ import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../services/playbackHealth";
 import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
+import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
+import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, readActiveProfileId } from "../services/profileScope";
 import { Capacitor } from '@capacitor/core';
-import { PiP } from '../utils/pipPlugin';
+import { PiP, reportPlaying, clearPlayingSource } from '../utils/pipPlugin';
+import { decidePipRestore, registerBackInterceptor, setPlayerShellState } from '../utils/playerShellState';
 import { StatusBar } from '../utils/statusBar';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { Chromecast } from '@caprockapps/capacitor-chromecast';
@@ -257,7 +260,7 @@ export function VideoPlayerModal({
   );
   const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined) => void>(() => {});
   const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
-  const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number) => Promise<void> } | null>(null);
+  const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number, ep?: number) => Promise<void> } | null>(null);
   const prepareNextEpisodeRef = useRef<(target: { season: number; episode: number }) => void>(() => {});
   const lastNearEndTickRef = useRef(0);
   const prefsAppliedForRef = useRef<string>("");
@@ -271,6 +274,33 @@ export function VideoPlayerModal({
   const [playerSkinReady, setPlayerSkinReady] = useState<boolean>(false);
   // Ref para confirmar que o vídeo realmente iniciou a reprodução (usado pelo watchdog e seek)
   const playbackConfirmedRef = useRef<boolean>(false);
+  // Autoplay bloqueado (TV/Safari): fonte pronta e pausada aguardando
+  // gesto. Não é falha do servidor — capa ganha botão de play e o
+  // watchdog de startup segura em vez de punir com fallback.
+  const [awaitingGesture, setAwaitingGestureState] = useState<boolean>(false);
+  const awaitingGestureRef = useRef<boolean>(false);
+  const setAwaitingGesture = useCallback((v: boolean) => {
+    awaitingGestureRef.current = v;
+    setAwaitingGestureState(v);
+  }, []);
+  const autoplayCandidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoplayCandidateLastMatchRef = useRef<number>(0);
+  // Perfil dono desta sessão de reprodução, capturado na abertura:
+  // saves/assistido vão p/ ele mesmo se o perfil ativo trocar no meio
+  // (mini-player + troca rápida), e a troca fecha o player (abaixo).
+  const sessionProfileIdRef = useRef<string>(readActiveProfileId());
+  useEffect(() => {
+    if (isOpen) sessionProfileIdRef.current = readActiveProfileId();
+  }, [isOpen]);
+  const gestureGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearAutoplayCandidate = useCallback(() => {
+    if (autoplayCandidateTimerRef.current) clearTimeout(autoplayCandidateTimerRef.current);
+    autoplayCandidateTimerRef.current = null;
+  }, []);
+  // Orçamento de reload do mesmo servidor por janela: tocar ~1s e morrer
+  // não zera mais o retry para sempre (ver playbackRecovery.ts).
+  const reloadBudgetRef = useRef(createReloadBudget());
+  const playbackConfirmedAtRef = useRef<number>(0);
   // Telemetria agregada do Byte (saúde do cliente): só sucesso/falha +
   // servidor + faixa de tempo até tocar. A identidade abaixo é chave
   // LOCAL de dedupe em memória — nunca é enviada nem gravada.
@@ -321,6 +351,7 @@ export function VideoPlayerModal({
   // Controle de Picture-in-Picture nativo do Android
   const [isNativePiP, setIsNativePiP] = useState<boolean>(false);
   const wasExpandedBeforePiPRef = useRef<boolean>(false);
+  const wasMiniBeforePiPRef = useRef<boolean>(false);
   // Marca o timestamp da última troca de mídia/episódio para descartar mensagens residuais
   const transitionEpochRef = useRef<number>(0);
 
@@ -353,6 +384,8 @@ export function VideoPlayerModal({
   const [nativeFsPending, setNativeFsPending] = useState<boolean>(false);
   const [isRotated, setIsRotated] = useState<boolean>(false);
   const isExpanded = isFullscreen || isWidescreen;
+  const isExpandedRef = useRef<boolean>(false);
+  const isNativePiPRef = useRef<boolean>(false);
 
   const isSmartTvDevice =
     typeof navigator !== "undefined" &&
@@ -418,6 +451,7 @@ export function VideoPlayerModal({
     return nativeActive;
   };
   const [isMiniPlayer, setIsMiniPlayer] = useState<boolean>(false);
+  const isMiniPlayerRef = useRef<boolean>(false);
   const [miniPosition, setMiniPosition] = useState<{ x: number; y: number } | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -569,7 +603,7 @@ export function VideoPlayerModal({
       } else {
         StatusBar.show().catch(() => { });
         if (!isOpen) {
-          PiP.setPlayingStatus({ isPlaying: false }).catch(() => { });
+          reportPlaying('vod', false);
         }
       }
     }
@@ -581,7 +615,7 @@ export function VideoPlayerModal({
       if (Capacitor.isNativePlatform()) {
         StatusBar.show().catch(() => { });
         if (!isOpen) {
-          PiP.setPlayingStatus({ isPlaying: false }).catch(() => { });
+          reportPlaying('vod', false);
         }
       }
     };
@@ -670,9 +704,15 @@ export function VideoPlayerModal({
   // Detecta se o aparelho mudou fisicamente para modo paisagem (largura > altura)
   useEffect(() => {
     const handleOrientationOrResize = () => {
-      if (typeof window !== "undefined" && window.innerWidth > window.innerHeight) {
+      if (typeof window === "undefined") return;
+      if (window.innerWidth > window.innerHeight) {
         // Se a tela já está deitada fisicamente, desativa a rotação CSS forçada
         setIsRotated(false);
+      } else if (isExpandedRef.current && !isMiniPlayerRef.current && !isNativePiPRef.current) {
+        // Expandido e aparelho voltou p/ retrato (lock negado/TV/tablet
+        // ou rotação durante o play): gira via CSS de novo — antes só
+        // desligava e o vídeo ficava letterbox minúsculo no retrato.
+        setIsRotated(true);
       }
     };
 
@@ -1016,8 +1056,9 @@ export function VideoPlayerModal({
 
   const isOpenRef = useRef<boolean>(isOpen);
   isOpenRef.current = isOpen;
-  const isExpandedRef = useRef<boolean>(isExpanded);
   isExpandedRef.current = isExpanded;
+  isMiniPlayerRef.current = isMiniPlayer;
+  isNativePiPRef.current = isNativePiP;
   const enterExpandedLandscapeRef = useRef(enterExpandedLandscape);
   enterExpandedLandscapeRef.current = enterExpandedLandscape;
   const pipRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1046,6 +1087,7 @@ export function VideoPlayerModal({
       if (isPiP) {
         // Guarda se estava expandido antes de entrar no PiP nativo (via ref atualizada, sem closure obsoleta)
         wasExpandedBeforePiPRef.current = isExpandedRef.current;
+        wasMiniBeforePiPRef.current = isMiniPlayerRef.current;
         // Se entrou no PiP nativo do Android, desfaz a rotação forçada e tela cheia interna
         // Isso evita que o vídeo fique "cortado" dentro da janela 16:9 do PiP
         setIsMiniPlayer(false);
@@ -1059,14 +1101,38 @@ export function VideoPlayerModal({
           ScreenOrientation.unlock().catch(() => { });
         }
       } else {
-        if (isDismissed || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        // Restaura o que era antes do PiP (antes sempre forçava
+        // paisagem widescreen: card retrato/mini virava fullscreen).
+        const restoreMode = decidePipRestore({
+          dismissed: isDismissed,
+          documentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+          wasExpanded: wasExpandedBeforePiPRef.current,
+          wasMini: wasMiniBeforePiPRef.current,
+        });
+        if (restoreMode === "pause-dismissed") {
           // Quando o usuário fecha a janela PiP no X, pausa a reprodução sem forçar rotação em background
           window.dispatchEvent(new CustomEvent("pipControlAction", { detail: { action: "pause" } }));
           setIsMiniPlaybackPaused(true);
+          setIsWidescreen(false);
+          setIsRotated(false);
+          if (Capacitor.isNativePlatform()) {
+            ScreenOrientation.unlock().catch(() => { });
+            StatusBar.show().catch(() => { });
+          }
+          return;
+        }
+        if (restoreMode === "mini" || restoreMode === "card") {
+          setIsMiniPlayer(restoreMode === "mini");
+          setIsWidescreen(false);
+          setIsRotated(false);
+          if (Capacitor.isNativePlatform()) {
+            ScreenOrientation.unlock().catch(() => { });
+            StatusBar.show().catch(() => { });
+          }
           return;
         }
 
-        // Ao clicar no botão de Tela Cheia (Expandir) do PiP, volta direto para Tela Cheia Widescreen
+        // Expandir do PiP voltando de fullscreen: direto p/ widescreen
         setIsMiniPlayer(false);
         setIsWidescreen(true);
         void enterExpandedLandscapeRef.current();
@@ -1110,6 +1176,53 @@ export function VideoPlayerModal({
         pipRestoreTimerRef.current = null;
       }
     };
+  }, []);
+
+  // Voltar (Android/TV): expandido colapsa p/ card primeiro; o App só
+  // fecha o modal no próximo voltar. Mini publica estado p/ o App
+  // navegar a view antes de fechar o mini.
+  const setPlayerExpandedRef = useRef<((expand: boolean) => Promise<void>) | null>(null);
+  useEffect(() => {
+    setPlayerShellState({ playerMini: isOpen && isMiniPlayer && !isNativePiP });
+  }, [isOpen, isMiniPlayer, isNativePiP]);
+  useEffect(() => {
+    if (!isOpen || !isExpanded || isMiniPlayer || isNativePiP) return;
+    return registerBackInterceptor(() => {
+      void setPlayerExpandedRef.current?.(false);
+      return true;
+    });
+  }, [isOpen, isExpanded, isMiniPlayer, isNativePiP]);
+
+  // Fechamento por QUALQUER caminho (X, voltar, paywall, troca de
+  // conta): sem isto, fechar pelo App vazava fullscreen do documento
+  // + lock de paisagem + PiP "tocando" pra home.
+  useEffect(() => {
+    if (isOpen) return;
+    setIsWidescreen(false);
+    setIsRotated(false);
+    setIsNativePiP(false);
+    setNativeFsPending(false);
+    setPlayerShellState({ playerMini: false });
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => { });
+    }
+    if (Capacitor.isNativePlatform()) {
+      clearPlayingSource('vod');
+      StatusBar.show().catch(() => { });
+      ScreenOrientation.unlock().catch(() => { });
+    } else if (typeof screen !== "undefined" && screen.orientation && typeof (screen.orientation as any).unlock === "function") {
+      try { (screen.orientation as any).unlock(); } catch { /* sem lock */ }
+    }
+  }, [isOpen]);
+  useEffect(() => () => {
+    setPlayerShellState({ playerMini: false });
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => { });
+    }
+    if (Capacitor.isNativePlatform()) {
+      clearPlayingSource('vod');
+      ScreenOrientation.unlock().catch(() => { });
+    }
   }, []);
 
   // Temporadas/episódios: disponibilidade, lista filtrada e totais (hook extraído na Fase 2)
@@ -1655,6 +1768,8 @@ export function VideoPlayerModal({
     if(!automatic){
       startupPlanRef.current=null;
       fallbackAttemptsRef.current.clear();
+      // Escolha manual do servidor: orçamento de reload recomeça.
+      reloadBudgetRef.current = createReloadBudget();
       const persistableKey = normalizeVisibleServerKey(serverKey, servers);
       if (isSeries && tmdbId && persistableKey) {
         try {
@@ -1687,7 +1802,10 @@ export function VideoPlayerModal({
     setPlayerSkinReady(serverKey === "srv_mixdrop" || serverKey === "srv_streamtape" || serverKey === "srv_byse" || serverKey === "srv_vidara" || serverKey === "srv_lulu" || isSaimoServerKey(serverKey) || isAnidigitalServerKey(serverKey));
     healthPlaybackStartedRef.current = false;
     playbackConfirmedRef.current = false;
+    playbackConfirmedAtRef.current = 0;
     metadataStartedRef.current = false;
+    clearAutoplayCandidate();
+    setAwaitingGesture(false);
     setIframeVisible(false);
     setError(null);
 
@@ -1720,7 +1838,7 @@ export function VideoPlayerModal({
     // NÃO definimos setIsLoading(false) aqui. 
     // Para servidores com skin (VIP, Watchplay, Mixdrop), o spinner só some quando houver confirmação real (WATCHPLAY_STATUS).
     // Para outros servidores, o onLoad do iframe vai limpar o isLoading.
-  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity]);
+  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity, clearAutoplayCandidate, setAwaitingGesture]);
 
   // Fallback silencioso automático: comuta para o próximo player sem intervenção ou botões na tela
   const fallbackAttemptsRef = useRef<Set<string>>(new Set());
@@ -1785,15 +1903,28 @@ export function VideoPlayerModal({
       retrySameServerRef.current = true; forceRetrySameServerRef.current = false;
     }
 
-    // 2. Retry do mesmo servidor em caso de timeout de token (pausa longa)
+    // 2. Retry do mesmo servidor em caso de timeout de token (pausa longa),
+    // com orçamento por janela: servidor que toca ~1s e morre em loop não
+    // recarrega para sempre — estourado o orçamento, cai p/ próximo servidor
+    // abaixo (fallbackAttempts + nextStartupKey), preservando a posição.
     const health = healthRef.current.identity === healthIdentityRef.current ? healthRef.current.servers : {};
     if (playbackHealthState(health, selectedServerKey) !== "unavailable" && ((!retrySameServerRef.current && lastKnownTimeRef.current > 2 && hasPlayedRef.current) || forceRetrySameServerRef.current)) {
-      console.warn(`[VideoPlayerModal] Possível expiração de token pós-pausa. Recarregando ${selectedServerKey} de forma transparente...`);
+      const decision = decideSameServerReload(reloadBudgetRef.current, {
+        key: `${healthIdentityRef.current}:${selectedServerKey}`,
+        nowMs: Date.now(),
+      });
+      reloadBudgetRef.current = decision.state;
+      if (decision.allowed) {
+        console.warn(`[VideoPlayerModal] Possível expiração de token pós-pausa. Recarregando ${selectedServerKey} de forma transparente...`);
+        retrySameServerRef.current = true;
+        forceRetrySameServerRef.current = false;
+        hasSeekedInitialTimeRef.current = false;
+        handleServerSwitch(selectedServerKey, true);
+        return;
+      }
+      console.warn(`[VideoPlayerModal] Orçamento de reload de ${selectedServerKey} esgotado na janela. Trocando de servidor...`);
       retrySameServerRef.current = true;
       forceRetrySameServerRef.current = false;
-      hasSeekedInitialTimeRef.current = false;
-      handleServerSwitch(selectedServerKey, true);
-      return;
     }
 
     fallbackAttemptsRef.current.add(selectedServerKey);
@@ -1817,6 +1948,38 @@ export function VideoPlayerModal({
 
   const silentFallbackRef = useRef(handleSilentFallback);
   silentFallbackRef.current = handleSilentFallback;
+
+  // Gesto do usuário sobre a capa (autoplay bloqueado): retoma a MESMA
+  // fonte já carregada — PLAY no frame atual, sem recarregar URL nem
+  // trocar de servidor. Se mesmo com gesto não confirmar no prazo de
+  // graça, aí sim é falha real e o fallback age (se o bloqueio voltar,
+  // o botão reaparece e o fallback não pune).
+  const handleGesturePlay = useCallback(() => {
+    clearAutoplayCandidate();
+    setAwaitingGesture(false);
+    const epoch = transitionEpochRef.current;
+    const localVideo = localVideoRef.current;
+    if (isOfflineMediaRef.current && localVideo) {
+      localVideo.muted = false;
+      const p = localVideo.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => setAwaitingGesture(true));
+      }
+    } else {
+      try {
+        iframeRef.current?.contentWindow?.postMessage({ type: "SET_MUTED", muted: false }, "*");
+        iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
+      } catch { /* frame trocando */ }
+    }
+    if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
+    gestureGraceTimerRef.current = setTimeout(() => {
+      gestureGraceTimerRef.current = null;
+      if (transitionEpochRef.current !== epoch) return;
+      if (playbackConfirmedRef.current || awaitingGestureRef.current) return;
+      console.warn("[VideoPlayerModal] Sem reprodução mesmo após gesto do usuário. Acionando fallback.");
+      void silentFallbackRef.current();
+    }, GESTURE_PLAY_GRACE_MS);
+  }, [clearAutoplayCandidate, setAwaitingGesture]);
 
   // ── Retomada após pausa longa (Frente A) ──────────────────────────────
   // Pausa intencional não é stall: enquanto pausado, renovamos/aquecemos a
@@ -2163,12 +2326,16 @@ export function VideoPlayerModal({
       : watchdogClockRef.current.remaining(frameClockKey,providerTimeout);
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
+      // Aguardando gesto (autoplay bloqueado): fonte saudável, só falta o
+      // toque — não pune com fallback. O gesto arma o prazo de graça.
+      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
       if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
         // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
         if (metadataStartedRef.current) {
           console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
           graceTimer = setTimeout(() => {
+            if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
             if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
               silentFallbackRef.current();
@@ -2189,6 +2356,7 @@ export function VideoPlayerModal({
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
     const fastMetaTimer = alternative && timeoutDuration > noMetaRemaining ? setTimeout(() => {
+      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
         silentFallbackRef.current();
@@ -2505,6 +2673,12 @@ export function VideoPlayerModal({
 
       // Remove overlay preto quando o player estiver pronto (duration > 0)
       const msgType = event.data.type || event.data.event;
+      // Bloqueio de autoplay declarado pelo embed: aguardando gesto,
+      // sem punir o servidor (botão de play sobre a capa).
+      if (isAutoplayBlockedMessage(msgType)) {
+        if (!playbackConfirmedRef.current) setAwaitingGesture(true);
+        return;
+      }
       const isStatusMessage = msgType === "WATCHPLAY_STATUS" ||
         msgType === "PLAYER_STATUS" ||
         msgType === "status" ||
@@ -2580,6 +2754,55 @@ export function VideoPlayerModal({
           // de retomada com a duração da pausa antes de limpar o relógio.
           if (pausedAtRef.current) armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
           pausedAtRef.current = null;
+          clearAutoplayCandidate();
+          if (awaitingGestureRef.current) setAwaitingGesture(false);
+          if (playbackConfirmedRef.current && !playbackConfirmedAtRef.current) {
+            playbackConfirmedAtRef.current = Date.now();
+          }
+        }
+        if (isPaused === true && playbackConfirmedRef.current) {
+          // Pausa quebra a continuidade p/ fins de orçamento de reload.
+          playbackConfirmedAtRef.current = 0;
+        }
+        if (data.buffering === true) clearAutoplayCandidate();
+        // Autoplay bloqueado: pronto (duration/readyState) e pausado antes
+        // de confirmar. Persiste AUTOPLAY_GESTURE_CONFIRM_MS p/ não piscar
+        // botão no tick inicial de quem ainda vai dar play sozinho.
+        const autoplayBlockedStatus = isAutoplayBlockedStatus({
+          paused: isPaused,
+          durationSec: incomingDuration,
+          readyState: isFiniteSec(data.readyState) ? data.readyState : null,
+          buffering: typeof data.buffering === "boolean" ? data.buffering : null,
+          playbackConfirmed: playbackConfirmedRef.current,
+        });
+        if (autoplayBlockedStatus) autoplayCandidateLastMatchRef.current = Date.now();
+        if (!playbackConfirmedRef.current && !awaitingGestureRef.current &&
+            (data.autoplayBlocked === true || autoplayBlockedStatus)) {
+          if (data.autoplayBlocked === true) {
+            setAwaitingGesture(true);
+          } else if (!autoplayCandidateTimerRef.current) {
+            const candidateEpoch = transitionEpochRef.current;
+            // readyState 1 (só metadados, preload sem gesto) confirma
+            // mais devagar que >= 2; sem isso o watchdog punia a fonte.
+            const confirmMs = autoplayGestureConfirmMs(isFiniteSec(data.readyState) ? data.readyState : null);
+            autoplayCandidateTimerRef.current = setTimeout(() => {
+              autoplayCandidateTimerRef.current = null;
+              if (transitionEpochRef.current !== candidateEpoch) return;
+              // Status parou de casar (embed morreu/mudou): não declara
+              // gesto sobre sinal velho — watchdog volta a valer.
+              if (Date.now() - autoplayCandidateLastMatchRef.current > confirmMs + 2500) return;
+              if (!playbackConfirmedRef.current) setAwaitingGesture(true);
+            }, confirmMs);
+          }
+        }
+        // Reprodução sustentada prova fonte saudável: orçamento de reload
+        // do mesmo servidor volta ao zero.
+        if (playbackConfirmedRef.current && playbackConfirmedAtRef.current &&
+            reloadBudgetRef.current.attemptsMs.length > 0) {
+          reloadBudgetRef.current = noteSustainedPlayback(reloadBudgetRef.current, {
+            key: `${healthIdentityRef.current}:${selectedServerKey}`,
+            continuousPlayMs: Date.now() - playbackConfirmedAtRef.current,
+          });
         }
 
         if (incomingDuration !== null) {
@@ -2603,7 +2826,9 @@ export function VideoPlayerModal({
         }
         if (prefsAppliedForRef.current === `${season}:${episode}:${selectedServerKey}` && Date.now() - prefsAppliedAtRef.current > 3000) {
           const patch: Partial<PlayerPrefs> = {};
-          if (isFiniteSec(data.playbackRate) && Math.abs(normalizePlaybackRate(data.playbackRate) - playerPrefsRef.current.playbackRate) > 0.01) patch.playbackRate = data.playbackRate;
+          // Velocidade NÃO persiste via status: reset interno da fonte
+          // (load() volta p/ 1x) apagava a preferência salva. A skin
+          // persiste na troca manual e reaplica se a fonte resetar.
           if (isFiniteSec(data.volume) && data.muted !== true && Math.abs(data.volume - playerPrefsRef.current.volume) > 0.01) patch.volume = data.volume;
           if (Object.keys(patch).length) updatePrefs(patch);
         }
@@ -2711,6 +2936,9 @@ export function VideoPlayerModal({
             }
 
             playbackConfirmedRef.current = true;
+            playbackConfirmedAtRef.current = Date.now();
+            clearAutoplayCandidate();
+            setAwaitingGesture(false);
             if (!isOfflineMediaRef.current) {
               playTelemetryRef.current.noteSuccess(selectedServerKey);
             }
@@ -2789,7 +3017,7 @@ export function VideoPlayerModal({
         })) return;
         handledEndedKeyRef.current = endedKey;
         if (isSeries && resolvedId) {
-          markEpisodeWatched(resolvedId, season, episode, true);
+          markEpisodeWatched(resolvedId, season, episode, true, sessionProfileIdRef.current);
         }
         // Ended grava completed no histórico (duração cheia), mesmo com
         // status esparso antes do fim; pending de seek morre aqui p/
@@ -2821,6 +3049,7 @@ export function VideoPlayerModal({
             quality,
             isAnime: isAnimeMedia,
             serverKey: selectedServerKey,
+            profileId: sessionProfileIdRef.current,
           });
           lastKnownTimeRef.current = endedSaveDuration;
         }
@@ -3171,8 +3400,12 @@ export function VideoPlayerModal({
     lastSeekBackRef.current = null;
     setShowEndScreen(false);
     setSlow(false);
+    clearAutoplayCandidate();
+    setAwaitingGesture(false);
+    if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
+    gestureGraceTimerRef.current = null;
     lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
-  }, [season, episode, isOpen]);
+  }, [season, episode, isOpen, clearAutoplayCandidate, setAwaitingGesture]);
 
   // Navegação episódio/temporada + skip intro (hook extraído na Fase 4)
   const { handleSkipIntro, handleUndoSkip, handleChangeSkipDuration, handleEpisodeChange, handleSeasonChange } =
@@ -3234,7 +3467,7 @@ export function VideoPlayerModal({
       window.postMessage({ type: "PAUSE" }, "*");
     },
     switchEpisode: (targetSeason, targetEpisode) => {
-      if (targetSeason !== season) void handleSeasonChange(targetSeason);
+      if (targetSeason !== season) void handleSeasonChange(targetSeason, targetEpisode);
       else void handleEpisodeChange(targetEpisode);
     },
     switchServer: (serverKey) => {
@@ -3384,8 +3617,11 @@ export function VideoPlayerModal({
       return;
     }
 
+    // Deadline: extract pendurado segurava a capa para sempre (watchdog só
+    // existe com iframe montado). Estourado o prazo, fallback como em erro.
+    const deadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.extract);
     try {
-      const res = await fetch(`/api/extract-player?url=${encodeURIComponent(cleanUrl)}`);
+      const res = await fetch(`/api/extract-player?url=${encodeURIComponent(cleanUrl)}`, { signal: deadline.signal });
       const data = await res.json();
       if (extractEpoch !== serverSelectionEpochRef.current) return;
 
@@ -3401,6 +3637,8 @@ export function VideoPlayerModal({
     } catch {
       if (extractEpoch !== serverSelectionEpochRef.current) return;
       handleSilentFallback();
+    } finally {
+      deadline.clear();
     }
   };
 
@@ -3439,7 +3677,7 @@ export function VideoPlayerModal({
       } catch (e) { console.warn("Silenced error:", e); }
     }
     if (Capacitor.isNativePlatform()) {
-      PiP.setPlayingStatus({ isPlaying: false }).catch(() => { });
+      reportPlaying('vod', false);
       StatusBar.show().catch(() => { });
       ScreenOrientation.unlock().catch(() => { });
     } else if (screen.orientation && typeof (screen.orientation as any).unlock === "function") {
@@ -3455,6 +3693,32 @@ export function VideoPlayerModal({
     setIsDragging(false);
     onClose();
   };
+
+  // Troca de perfil durante o play (mini-player + troca rápida, outra
+  // aba, perfil ativo apagado na nuvem): a sessão pertence ao perfil
+  // anterior — continuar tocando vazaria título/progresso p/ o novo
+  // (criança vendo título adulto) e o próximo episódio retomaria do
+  // onde-parei errado. Fecha como a Netflix; o flush de unmount da
+  // skin grava no perfil da sessão, não no novo.
+  const handleCloseModalRef = useRef(handleCloseModal);
+  handleCloseModalRef.current = handleCloseModal;
+  useEffect(() => {
+    if (!isOpen) return;
+    const onProfileSwitched = () => {
+      if (readActiveProfileId() !== sessionProfileIdRef.current) {
+        handleCloseModalRef.current();
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PROFILES_STORAGE_KEY) onProfileSwitched();
+    };
+    window.addEventListener(PROFILE_SWITCHED_EVENT, onProfileSwitched);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(PROFILE_SWITCHED_EVENT, onProfileSwitched);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -3562,6 +3826,8 @@ export function VideoPlayerModal({
 
     await enterExpandedLandscape();
   };
+
+  setPlayerExpandedRef.current = setPlayerExpanded;
 
   const handleFullScreen = () => {
     const isCurrentlyFull = isExpanded || !!document.fullscreenElement;
@@ -3823,6 +4089,8 @@ export function VideoPlayerModal({
               handleCloseModal={handleCloseModal}
               imageUrls={transitionCover ? [transitionImageUrl, backdropUrl, posterUrl, imageUrl] : [backdropUrl, posterUrl, imageUrl]}
               verifyingServers={startupVerifiedIdentity !== healthIdentity}
+              awaitingGesture={awaitingGesture}
+              onGesturePlay={handleGesturePlay}
               transitionLabel={transitionCover && transitionCover.season === season && transitionCover.episode === episode ? transitionCoverLabel(transitionCover.season, transitionCover.episode, transitionTargetEp?.name) : undefined}
             />
 
@@ -3871,9 +4139,10 @@ export function VideoPlayerModal({
                               window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
                             } catch {}
                           }).catch(() => {
-                            setIsLoading(false);
-                            setIframeVisible(true);
-                            playbackConfirmedRef.current = true;
+                            // Nem mudo o navegador deixou tocar: aguardando
+                            // gesto (botão sobre a capa), sem fingir que
+                            // confirmou reprodução.
+                            setAwaitingGesture(true);
                           });
                         });
                       }

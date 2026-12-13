@@ -160,7 +160,7 @@ test('init ok: busca MPD com proxyBase, ClearKey limpo, handlers e dispose', asy
   const g = installGlobals({
     fetchImpl: async (url) => {
       fetched.push(url);
-      return { ok: true, json: async () => ({ mpd_url: 'https://cdn.exemplo/x.mpd', ck_id: 'AB-CD', ck_key: 'EF:12' }) };
+      return { ok: true, json: async () => ({ mpd_url: 'https://cdn.exemplo/x.mpd', ck_id: '00112233-4455-6677-8899-aabbccddeeff', ck_key: 'ffeeddcc:bbaa:9988:7766:554433221100' }) };
     },
     playerFactory: () => {
       const p = {
@@ -182,7 +182,7 @@ test('init ok: busca MPD com proxyBase, ClearKey limpo, handlers e dispose', asy
 
     assert.deepEqual(fetched, ['https://play-infinity.stream/api/bolodechocolate?canal=premiere1']);
     assert.equal(players.length, 1);
-    assert.deepEqual(players[0].configured.drm, { clearKeys: { abcd: 'ef12' } });
+    assert.deepEqual(players[0].configured.drm, { clearKeys: { '00112233445566778899aabbccddeeff': 'ffeeddccbbaa99887766554433221100' } });
     assert.equal(players[0].loaded, 'https://cdn.exemplo/x.mpd');
     assert.equal(video._dashPlayer, players[0]);
     assert.ok(calls.some(([n, v]) => n === 'setStreamHealth' && v === 'online'));

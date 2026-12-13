@@ -30,6 +30,16 @@ if (!fs.existsSync(CACHE_DIR)) {
 
 // Mínimo de cues para considerar uma legenda válida (evita intertítulos/abertura)
 const MIN_VALID_CUES = 20;
+
+/** Deadline TOTAL do lookup de legenda: cada etapa tinha timeout próprio
+ * (5–10s), mas a soma sequencial (TMDB + até 5 tracks + buscas/resultados
+ * do SubtitleCat) não tinha teto e segurava a requisição por minutos. */
+export const SUBTITLE_LOOKUP_DEADLINE_MS = 30000;
+
+/** Timeout de uma etapa dentro do deadline total (0 = deadline vencido). */
+export function subtitleStageTimeoutMs(deadlineAt: number, capMs: number, nowMs: number = Date.now()): number {
+  return Math.max(0, Math.min(capMs, deadlineAt - nowMs));
+}
 const subtitleMissCache = new Map<string, { expires: number; reason: string }>();
 
 function buildSubtitleKeyUrl(cacheKey: string): string {
@@ -98,7 +108,8 @@ async function tryFetchTracksFromOpenSubtitlesV3(
   season: string,
   episode: string,
   maxTracks = 3,
-  state?: { transientFailure: boolean }
+  state?: { transientFailure: boolean },
+  deadlineAt: number = Date.now() + SUBTITLE_LOOKUP_DEADLINE_MS
 ): Promise<Array<{ vtt: string; label: string; source: string }>> {
   if (!/^tt\d{5,12}$/.test(imdbId)) return [];
   const tracks: Array<{ vtt: string; label: string; source: string }> = [];
@@ -108,8 +119,10 @@ async function tryFetchTracksFromOpenSubtitlesV3(
       mediaType === "movie"
         ? `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`
         : `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${Number(season)}:${Number(episode)}.json`;
+    const listTimeout = subtitleStageTimeoutMs(deadlineAt, 5000);
+    if (!listTimeout) { if (state) state.transientFailure = true; return []; }
     const listRes = await fetch(endpoint, {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(listTimeout),
       headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
     });
     if (!listRes.ok) {
@@ -120,9 +133,11 @@ async function tryFetchTracksFromOpenSubtitlesV3(
     const urls = pickOpenSubtitlesV3Urls(Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 5);
     for (const subUrl of urls) {
       if (tracks.length >= maxTracks) break;
+      const subTimeout = subtitleStageTimeoutMs(deadlineAt, 8000);
+      if (!subTimeout) { if (state) state.transientFailure = true; break; }
       try {
         const subRes = await fetch(subUrl, {
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(subTimeout),
           headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
         });
         if (!subRes.ok) {
@@ -152,12 +167,15 @@ async function tryFetchTracksFromOpenSubtitlesV3(
 // Tenta baixar a legenda PT-BR de um resultado específico do SubtitleCat
 async function tryFetchSubtitleFromResult(
   resultHref: string,
-  state?: { transientFailure: boolean }
+  state?: { transientFailure: boolean },
+  deadlineAt: number = Date.now() + SUBTITLE_LOOKUP_DEADLINE_MS
 ): Promise<string | null> {
   try {
     const cleanHref = resultHref.replace(/^\/+/, "");
     const detailUrl = `https://www.subtitlecat.com/${cleanHref}`;
-    const detailRes = await fetch(detailUrl, { signal: AbortSignal.timeout(8000) });
+    const detailTimeout = subtitleStageTimeoutMs(deadlineAt, 8000);
+    if (!detailTimeout) { if (state) state.transientFailure = true; return null; }
+    const detailRes = await fetch(detailUrl, { signal: AbortSignal.timeout(detailTimeout) });
     if (!detailRes.ok) {
       if (state) state.transientFailure = true;
       return null;
@@ -174,7 +192,9 @@ async function tryFetchSubtitleFromResult(
     const candidateLinks = pickSubtitleCatDownloadLinks(anchors);
     for (const downloadHref of candidateLinks) {
       const downloadUrl = `https://www.subtitlecat.com/${downloadHref}`;
-      const srtRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(10000) });
+      const downloadTimeout = subtitleStageTimeoutMs(deadlineAt, 10000);
+      if (!downloadTimeout) { if (state) state.transientFailure = true; break; }
+      const srtRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(downloadTimeout) });
       if (!srtRes.ok) {
         if (state) state.transientFailure = true;
         continue;
@@ -275,8 +295,9 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
     if (!TMDB_KEY) {
       return res.json({ success: false, found: false, url: null, reason: "Chave TMDB não configurada." });
     }
+    const lookupDeadlineAt = Date.now() + SUBTITLE_LOOKUP_DEADLINE_MS;
     const tmdbUrl = `https://api.themoviedb.org/3/${mediaType === "movie" ? "movie" : "tv"}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US&append_to_response=external_ids`;
-    const tmdbRes = await fetch(tmdbUrl, { signal: AbortSignal.timeout(8000) });
+    const tmdbRes = await fetch(tmdbUrl, { signal: AbortSignal.timeout(subtitleStageTimeoutMs(lookupDeadlineAt, 8000) || 1) });
     if (!tmdbRes.ok) throw new Error(`TMDB failed: ${tmdbRes.status}`);
     const tmdbData = await tmdbRes.json();
 
@@ -292,7 +313,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
     const collectedTracks: Array<{ vtt: string; label: string; source: string }> = [];
     const upstreamState = { transientFailure: false };
     if (imdbId) {
-      const osTracks = await tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3, upstreamState);
+      const osTracks = await tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3, upstreamState, lookupDeadlineAt);
       for (const tr of osTracks) {
         collectedTracks.push(tr);
       }
@@ -304,9 +325,11 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
     // 4. Fonte 2 (fallback): SubtitleCat com filtragem estrita de título + episódio exato
     if (collectedTracks.length === 0) {
       for (const searchTitle of searchQueries) {
+        const searchTimeout = subtitleStageTimeoutMs(lookupDeadlineAt, 10000);
+        if (!searchTimeout) { upstreamState.transientFailure = true; break; }
         console.log(`[Subtitles] Buscando: "${searchTitle}" (TMDB ${tmdbId})`);
         const searchUrl = `https://www.subtitlecat.com/index.php?search=${encodeURIComponent(searchTitle)}`;
-        const searchRes = await fetch(searchUrl, { signal: AbortSignal.timeout(10000) }).catch(() => null);
+        const searchRes = await fetch(searchUrl, { signal: AbortSignal.timeout(searchTimeout) }).catch(() => null);
         if (!searchRes || !searchRes.ok) {
           upstreamState.transientFailure = true;
           continue;
@@ -328,7 +351,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
 
         for (const item of rankedLinks) {
           if (collectedTracks.length >= 3) break;
-          const vtt = await tryFetchSubtitleFromResult(item.href, upstreamState);
+          const vtt = await tryFetchSubtitleFromResult(item.href, upstreamState, lookupDeadlineAt);
           if (vtt) {
             collectedTracks.push({ vtt, label: `SubtitleCat #${collectedTracks.length + 1}`, source: "subtitlecat" });
             console.log(`[Subtitles] Legenda válida (${countVttCues(vtt)} cues): ${item.href}`);

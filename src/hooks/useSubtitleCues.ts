@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, type VttCue } from "../utils/vttParser";
+import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, clampSubtitleOffset, type VttCue } from "../utils/vttParser";
 
 // Legendas da skin: seleção on/off (escolha manual vence o auto de anime),
 // fetch/parse dos cues VTT, relógio interpolado 60fps, offset persistente
@@ -96,7 +96,9 @@ export function useSubtitleCues({
   const updateSubtitleOffset = useCallback((nextVal: number | ((prev: number) => number)) => {
     setSubtitleOffset((prev) => {
       const computed = typeof nextVal === "function" ? nextVal(prev) : nextVal;
-      const rounded = Math.round(computed * 100) / 100;
+      // Clamp no mesmo teto da restauração: sem isso, segurar +1s
+      // passava de ±120s e o offset resetava p/ 0 ao reabrir.
+      const rounded = clampSubtitleOffset(computed);
       try {
         if (subtitleOffsetStorageKey) {
           // Zero EXPLÍCITO ("0"), nunca removeItem: remover fazia a
@@ -146,9 +148,10 @@ export function useSubtitleCues({
     try {
       const rawEp = subtitleOffsetStorageKey ? localStorage.getItem(subtitleOffsetStorageKey) : null;
       const rawSeason = !rawEp && subtitleSeasonOffsetKey ? localStorage.getItem(subtitleSeasonOffsetKey) : null;
-      const parsedVal = Number(rawEp ?? rawSeason);
-      if (Number.isFinite(parsedVal) && Math.abs(parsedVal) <= 120) {
-        restoredOffset = Math.round(parsedVal * 100) / 100;
+      const raw = rawEp ?? rawSeason;
+      // Valor salvo fora do teto (versão antiga) clampa, não zera.
+      if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+        restoredOffset = clampSubtitleOffset(raw);
       }
     } catch {}
     setSubtitleOffset(restoredOffset);

@@ -20,7 +20,7 @@ test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e 
   assert.match(dl, /status:\s*"error"/);
 
   const page = read('src/pages/DownloadsPage.tsx');
-  assert.match(page, /URL\.revokeObjectURL\(activeBlobUrlRef\.current\)/);
+  assert.match(page, /URL\.revokeObjectURL\(activeOfflineBlobUrl\)/); // rodada 3: revoga a anterior ao criar a próxima, nunca no unmount (mini-player pode seguir tocando)
 
   const widget = read('src/components/FloatingDownloadWidget.tsx');
   assert.match(widget, /activeDownload\.status === "error"/);

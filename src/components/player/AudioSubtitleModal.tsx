@@ -258,7 +258,10 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                             aria-pressed={idx === activeSubtitleIndex}
                             aria-label={`Versão da legenda ${alt.label}`}
                             onClick={() => {
-                              updateSubtitleOffset(0);
+                              // Offset é POR VERSÃO: trocar restaura o
+                              // salvo da versão nova (useSubtitleCues).
+                              // Zerar aqui apagava o offset da versão
+                              // atual E o da temporada ao só trocar.
                               onSelectSubtitleAlternative(idx);
                             }}
                             className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black ${

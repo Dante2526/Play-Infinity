@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react";
-import { X, Loader2 } from "lucide-react";
+import { X, Loader2, Play } from "lucide-react";
 import {
   shouldShowTransitionSpinner,
   transitionStageLabel,
@@ -35,6 +35,10 @@ interface ModalLoadingOverlayProps {
   transitionLabel?: string;
   /** Startup ainda verificando quais servidores têm o conteúdo. */
   verifyingServers?: boolean;
+  /** Autoplay bloqueado: fonte pronta aguardando gesto do usuário. */
+  awaitingGesture?: boolean;
+  /** Gesto sobre a capa: retoma a mesma fonte, sem recarregar. */
+  onGesturePlay?: () => void;
 }
 
 export const ModalLoadingOverlay = memo(function ModalLoadingOverlay({
@@ -46,6 +50,8 @@ export const ModalLoadingOverlay = memo(function ModalLoadingOverlay({
   imageUrls,
   transitionLabel,
   verifyingServers = false,
+  awaitingGesture = false,
+  onGesturePlay,
 }: ModalLoadingOverlayProps) {
   const [elapsedMs, setElapsedMs] = useState(0);
 
@@ -67,7 +73,8 @@ export const ModalLoadingOverlay = memo(function ModalLoadingOverlay({
 
   if (!show) return null;
 
-  const showSpinner = shouldShowTransitionSpinner(elapsedMs, true);
+  // Aguardando gesto não é carregamento: sem spinner, botão de play.
+  const showSpinner = !awaitingGesture && shouldShowTransitionSpinner(elapsedMs, true);
   const stageLabel = transitionLabel
     ? transitionStageLabel(elapsedMs)
     : loadingStageLabel(elapsedMs, { verifyingServers });
@@ -100,16 +107,35 @@ export const ModalLoadingOverlay = memo(function ModalLoadingOverlay({
         {showSpinner ? (
           <Loader2 aria-hidden="true" className="w-9 h-9 text-orange-500 animate-spin motion-reduce:animate-[spin_2.5s_linear_infinite] drop-shadow-md" />
         ) : null}
-        <p className="text-sm font-semibold text-white tracking-wide drop-shadow">
-          {transitionLabel
-            ? stageLabel
-            : isSeries
-              ? `Carregando Episódio ${episode}...`
-              : `Carregando ${title || "Vídeo"}...`}
-        </p>
-        {!transitionLabel ? (
-          <p className="text-xs font-medium text-neutral-200 drop-shadow">{stageLabel}</p>
-        ) : null}
+        {awaitingGesture ? (
+          <>
+            <button
+              type="button"
+              autoFocus
+              onClick={onGesturePlay}
+              aria-label="Reproduzir"
+              className="flex h-20 w-20 items-center justify-center rounded-full bg-white/95 text-black shadow-2xl transition-transform cursor-pointer hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-orange-400"
+            >
+              <Play aria-hidden="true" className="ml-1 h-10 w-10 fill-current" />
+            </button>
+            <p className="text-sm font-semibold text-white tracking-wide drop-shadow">
+              Toque para reproduzir
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="text-sm font-semibold text-white tracking-wide drop-shadow">
+              {transitionLabel
+                ? stageLabel
+                : isSeries
+                  ? `Carregando Episódio ${episode}...`
+                  : `Carregando ${title || "Vídeo"}...`}
+            </p>
+            {!transitionLabel ? (
+              <p className="text-xs font-medium text-neutral-200 drop-shadow">{stageLabel}</p>
+            ) : null}
+          </>
+        )}
       </div>
     </div>
   );

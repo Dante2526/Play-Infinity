@@ -107,8 +107,23 @@ export function extractStreamtapeVideoUrl(html: string, fileId: string): string 
 
 export type StreamtapeResolution = {
   directUrl: string | null;
-  failure?: { stage: 'embed' | 'extract' | 'handoff'; code: string; status?: number };
+  failure?: { stage: 'input' | 'embed' | 'extract' | 'handoff'; code: string; status?: number };
 };
+
+/**
+ * Falha transitória (busy ≠ ausência): breaker aberto, 429/5xx, rede e
+ * timeout não provam que o arquivo morreu — quem seleciona fonte (pool)
+ * não pode penalizar a cópia nem descer de camada de áudio por isso.
+ */
+export function isStreamtapeTransientFailure(
+  failure: StreamtapeResolution['failure'],
+): boolean {
+  if (!failure) return false;
+  if (failure.code === 'circuit_open' || failure.code === 'network' || failure.code === 'timeout') return true;
+  const status = failure.status;
+  return status === 408 || status === 425 || status === 429 ||
+    (typeof status === 'number' && status >= 500 && status <= 599);
+}
 
 /** Status que provam token/arquivo morto: a URL em cache nunca deve ser reusada. */
 export function isStreamtapeTokenInvalidStatus(status: number | undefined | null): boolean {

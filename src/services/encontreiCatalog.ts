@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
+import { CLIENT_LOOKUP_DEADLINE_MS, createDeadlineSignal } from './playbackRecovery';
 const getApiBase = getApiBaseUrl;
 
 export interface EncontreiResult {
@@ -14,23 +15,54 @@ export interface EncontreiResult {
   episode?: number;
 }
 
+// Teto LRU: maratona longa cacheava 1 entrada/episódio p/ sempre na
+// sessão (fileIds de centenas de episódios retidos sem uso).
+const ENCONTREI_CACHE_MAX = 120;
 const _cache = new Map<string, EncontreiResult | null>();
+function cacheGet(key: string): EncontreiResult | null | undefined {
+  if (!_cache.has(key)) return undefined;
+  const value = _cache.get(key) ?? null;
+  _cache.delete(key);
+  _cache.set(key, value); // LRU: hit renova a posição
+  return value;
+}
+function cacheSet(key: string, value: EncontreiResult | null): void {
+  if (_cache.has(key)) _cache.delete(key);
+  while (_cache.size >= ENCONTREI_CACHE_MAX) {
+    _cache.delete(_cache.keys().next().value!);
+  }
+  _cache.set(key, value);
+}
 
 // CRITICAL: sempre faz await mesmo no cache hit, pra dar tempo pro
 // React cleanup rodar entre renders. Sem isso, cache retorna sincrónamente
 // e o cancelled=false do cleanup anterior nunca é checado.
 const yieldToEventLoop = () => new Promise(r => setTimeout(r, 0));
 
+// Deadline do lookup: o fileId é aguardado na troca p/ MixDrop segurando
+// a capa — fetch pendurado prendia a troca para sempre. Timeout = null
+// (quem chama segue pelo fallback), sem cachear o null aqui.
+async function fetchLookupJson(url: string): Promise<any | null> {
+  const deadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.catalogue);
+  try {
+    const res = await fetch(url, { signal: deadline.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } finally {
+    deadline.clear();
+  }
+}
+
 export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false, name?: string): Promise<EncontreiResult | null> {
   const cacheKey = `movie:${tmdbId}`;
-  if (!refresh && _cache.has(cacheKey)) {
+  const cached = !refresh ? cacheGet(cacheKey) : undefined;
+  if (cached !== undefined) {
     await yieldToEventLoop();
-    return _cache.get(cacheKey) || null;
+    return cached;
   }
   try {
-    const res = await fetch(`${getApiBase()}/api/encontrei-lookup?tmdb_id=${tmdbId}&type=movie${refresh ? '&refresh=1' : ''}${name ? `&name=${encodeURIComponent(name)}` : ''}`);
-    if (!res.ok) { return null; }
-    const data = await res.json();
+    const data = await fetchLookupJson(`${getApiBase()}/api/encontrei-lookup?tmdb_id=${tmdbId}&type=movie${refresh ? '&refresh=1' : ''}${name ? `&name=${encodeURIComponent(name)}` : ''}`);
+    if (!data) { return null; }
     if (data.error) { return null; }
     const result: EncontreiResult = {
       mixdrop: data.mixdrop || null,
@@ -41,21 +73,21 @@ export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false
       audio: data.audio || 'Dublado', server_name: 'MixDrop',
       source: data.source || 'catálogo local',
     };
-    _cache.set(cacheKey, result);
+    cacheSet(cacheKey, result);
     return result;
   } catch { return null; }
 }
 
 export async function findEpisode(tmdbId: number, season: number, episode: number, refresh: boolean = false, name?: string): Promise<EncontreiResult | null> {
   const cacheKey = `tv:${tmdbId}:${season}:${episode}`;
-  if (!refresh && _cache.has(cacheKey)) {
+  const cached = !refresh ? cacheGet(cacheKey) : undefined;
+  if (cached !== undefined) {
     await yieldToEventLoop();
-    return _cache.get(cacheKey) || null;
+    return cached;
   }
   try {
-    const res = await fetch(`${getApiBase()}/api/encontrei-lookup?tmdb_id=${tmdbId}&type=tv&season=${season}&episode=${episode}${refresh ? '&refresh=1' : ''}${name ? `&name=${encodeURIComponent(name)}` : ''}`);
-    if (!res.ok) { return null; }
-    const data = await res.json();
+    const data = await fetchLookupJson(`${getApiBase()}/api/encontrei-lookup?tmdb_id=${tmdbId}&type=tv&season=${season}&episode=${episode}${refresh ? '&refresh=1' : ''}${name ? `&name=${encodeURIComponent(name)}` : ''}`);
+    if (!data) { return null; }
     if (data.error) { return null; }
     const result: EncontreiResult = {
       mixdrop: data.mixdrop || null,
@@ -67,7 +99,7 @@ export async function findEpisode(tmdbId: number, season: number, episode: numbe
       source: data.source || 'catálogo local',
       season: data.season, episode: data.episode,
     };
-    _cache.set(cacheKey, result);
+    cacheSet(cacheKey, result);
     return result;
   } catch { return null; }
 }

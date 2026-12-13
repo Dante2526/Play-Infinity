@@ -266,7 +266,9 @@ export const COUNTDOWN_SEEK_BACK_CONFIRM_TICKS = 3;
 
 /** Streak de ticks consecutivos longe do fim (remaining > rearme). */
 export function nextSeekBackStreak(previousStreak: number, remaining: number | null): number {
-  if (remaining === null || remaining <= REARM_REMAINING_SECONDS) return 0;
+  // Acima da janela do countdown (+margem) já é seek p/ trás real:
+  // voltar p/ faltando 25s não pode manter a conta correndo.
+  if (remaining === null || remaining <= COUNTDOWN_LEAD_SECONDS + 2) return 0;
   const prev = Number.isFinite(previousStreak) && previousStreak > 0 ? Math.floor(previousStreak) : 0;
   return Math.min(prev + 1, COUNTDOWN_SEEK_BACK_CONFIRM_TICKS);
 }

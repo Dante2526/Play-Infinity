@@ -166,6 +166,41 @@ export function orderSaimoCandidates(
     .map((entry) => entry.url);
 }
 
+/** Reserva mínima do deadline de seleção pra família não-preferida ainda
+ * não tentada: HLS morto/pendurado não pode gastar os 12s inteiros e o
+ * MP4 bom nem ser tentado (e vice-versa com prefer=mp4). */
+export const SAIMO_OTHER_FAMILY_RESERVE_MS = 3000;
+
+/**
+ * Orçamento de UM candidato dentro do deadline total de seleção.
+ * Família preferida: teto próprio (HLS 4s / MP4 8s), mas sem invadir a
+ * reserva da outra família quando ela ainda tem candidato não tentado.
+ * Retorna 0 quando só resta a reserva — hora de trocar de família.
+ */
+export function saimoCandidateBudgetMs(options: {
+  isHls: boolean;
+  remainingMs: number;
+  hasOtherFamilyRemaining: boolean;
+}): number {
+  const familyCap = options.isHls ? 4000 : 8000;
+  const reserve = options.hasOtherFamilyRemaining ? SAIMO_OTHER_FAMILY_RESERVE_MS : 0;
+  return Math.max(0, Math.min(familyCap, options.remainingMs - reserve));
+}
+
+/**
+ * Cap de candidatos sondados garantindo pelo menos um da outra família:
+ * com 8+ HLS na frente, o slice puro cortava o MP4 fora da abertura.
+ */
+export function capSaimoCandidates(ordered: string[], max: number = SAIMO_MAX_CANDIDATES): string[] {
+  const capped = ordered.slice(0, Math.max(1, max));
+  if (capped.length < 2 || ordered.length <= capped.length) return capped;
+  const firstIsHls = isHlsSourceUrl(capped[0]);
+  if (capped.some((url) => isHlsSourceUrl(url) !== firstIsHls)) return capped;
+  const other = ordered.slice(capped.length).find((url) => isHlsSourceUrl(url) !== firstIsHls);
+  if (other) capped[capped.length - 1] = other;
+  return capped;
+}
+
 const SAIMO_PT_AUDIO_LANGS = ["pt-br", "pt", "por", "pob"];
 const SAIMO_EN_AUDIO_LANGS = ["en", "eng"];
 
@@ -999,7 +1034,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   const orderedCandidates = midRangePinned
     ? [pinnedUrl as string]
     : orderSaimoCandidates(allowedCandidates, { prefer, pinnedUrl, failedUntil: saimoFailedUrls });
-  const finalCandidates = orderedCandidates.slice(0, SAIMO_MAX_CANDIDATES);
+  const finalCandidates = capSaimoCandidates(orderedCandidates);
   if (pinnedUrl && !finalCandidates.includes(pinnedUrl)) {
     finalCandidates[finalCandidates.length - 1] = pinnedUrl;
   }
@@ -1037,10 +1072,25 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   // Tenta as fontes em ordem de prioridade, dentro do deadline TOTAL de
   // seleção: cada candidato recebe min(timeout da família, restante).
   const selectionDeadlineAt = Date.now() + SAIMO_SELECTION_DEADLINE_MS;
-  for (const streamUrl of finalCandidates) {
+  for (let candidateIndex = 0; candidateIndex < finalCandidates.length; candidateIndex++) {
+    const streamUrl = finalCandidates[candidateIndex];
     if (clientAborted.signal.aborted) break;
     const selectionRemaining = selectionDeadlineAt - Date.now();
     if (selectionRemaining <= 0) break;
+    // Orçamento deste candidato com reserva pra outra família: sem isso,
+    // 3 HLS pendurados (4s cada) comiam o deadline e o MP4 bom nem era
+    // tentado. Budget 0 = só resta a reserva: pula pra outra família.
+    const candidateIsHls = isHlsSourceUrl(streamUrl);
+    const hasOtherFamilyRemaining = finalCandidates
+      .slice(candidateIndex + 1)
+      .some((url) => isHlsSourceUrl(url) !== candidateIsHls);
+    const candidateBudgetMs = saimoCandidateBudgetMs({
+      isHls: candidateIsHls,
+      remainingMs: selectionRemaining,
+      hasOtherFamilyRemaining,
+    });
+    if (candidateBudgetMs <= 0) continue;
+    const candidateDeadlineAt = Date.now() + candidateBudgetMs;
 
     let parsedHost = "";
     try {
@@ -1055,12 +1105,8 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       continue;
     }
 
-    const isDirectMp4 = /\.mp4(\?|$)/i.test(streamUrl);
     const timeoutCtrl = new AbortController();
-    const timer = setTimeout(
-      () => timeoutCtrl.abort(),
-      Math.max(1, Math.min(isDirectMp4 ? 8000 : 4000, selectionRemaining))
-    );
+    const timer = setTimeout(() => timeoutCtrl.abort(), Math.max(1, candidateBudgetMs));
 
     const onAbort = () => timeoutCtrl.abort();
     clientAborted.signal.addEventListener("abort", onAbort, { once: true });
@@ -1102,9 +1148,12 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       if (withinTextLimit && (isHlsUrl || contentType.includes("mpegurl") || contentType.includes("text/plain"))) {
         // Corpo do manifesto com deadline (antes o timer era limpo nos
         // headers e um corpo pendurado segurava a abertura pra sempre).
+        // Corpo do manifesto dentro do orçamento DESTE candidato (antes
+        // podia gastar todo o restante do deadline, inclusive a reserva
+        // do MP4, pingando bytes abaixo do idle-timeout).
         const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, {
-          timeoutMs: Math.max(1, selectionDeadlineAt - Date.now()),
-          idleTimeoutMs: 4000,
+          timeoutMs: Math.max(1, candidateDeadlineAt - Date.now()),
+          idleTimeoutMs: Math.min(4000, Math.max(1, candidateDeadlineAt - Date.now())),
         });
         if (exceeded) {
           markSourceFailed(streamUrl);

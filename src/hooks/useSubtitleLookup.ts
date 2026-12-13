@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
+import { CLIENT_LOOKUP_DEADLINE_MS, createDeadlineSignal } from "../services/playbackRecovery";
 
 // Busca de legenda PT-BR do backend (alternativas, retry manual e status).
 // Extraído de VideoPlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
@@ -50,6 +51,9 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     const forceRefresh = subtitleRefreshRef.current;
     subtitleRefreshRef.current = false;
     const controller = new AbortController();
+    // Deadline além do cleanup: lookup pendurado deixava o status em
+    // "loading" para sempre (sem retry visível). Timeout = unavailable.
+    const deadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.subtitles, controller.signal);
     let cancelled = false;
 
     const apiBase = getApiBaseUrl();
@@ -67,7 +71,7 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     setActiveSubtitleIdx(0);
     setSubtitleStatus('loading');
 
-    fetch(`${apiBase}/api/subtitles?${params}`, { signal: controller.signal })
+    fetch(`${apiBase}/api/subtitles?${params}`, { signal: deadline.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled) return;
@@ -91,12 +95,15 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
         }
       })
       .catch((err) => {
-        if (cancelled || err?.name === 'AbortError') return;
+        // Abort de cleanup (troca de episódio) é silencioso; abort por
+        // deadline é indisponibilidade com retry manual disponível.
+        if (cancelled || (err?.name === 'AbortError' && !deadline.timedOut())) return;
         setSubtitleUrl(null);
         setSubtitleAlternatives([]);
         setActiveSubtitleIdx(0);
         setSubtitleStatus('unavailable');
-      });
+      })
+      .finally(() => deadline.clear());
 
     return () => {
       cancelled = true;

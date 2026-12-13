@@ -1,6 +1,6 @@
 import { getByseTickets } from '../services/byse/tickets';
 import { getPlaybackCataloguePresence, getByseSources, recordPlaybackPresence, clearPlaybackPresence } from '../services/catalogueSources';
-import { verifyWatchPlayerHtmlHasLiveStream } from './encontreiLookup';
+import { verifyWatchPlayerHtmlStreamVerdict } from './encontreiLookup';
 import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
@@ -253,12 +253,14 @@ router.get('/api/playback-health' , async (req, res) => {
     const source = html.match(/var hlsUrl\s*=\s*["']([^"']+)["']/)?.[1];
     if (!source) {
       if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
-        const liveOk = await verifyWatchPlayerHtmlHasLiveStream(html, 2000);
-        // TODO (frente Watch/VIP): verifyWatchPlayerHtmlHasLiveStream devolve
-        // false tanto pra playlist 404 quanto pra timeout de CDN; sem
-        // distinguir (playbackChecks é de outra frente), false segue
-        // unavailable como hoje.
-        return liveOk ? { state: 'available', reason: 'hls_verified', audio: 'dub' as const } : { state: 'unavailable', reason: 'not_found' };
+        // Tri-state: playlist morta provada = unavailable (apaga presença);
+        // timeout/429/5xx de CDN = unknown transitório (presença fica —
+        // timeout não prova morte, e verde só com #EXTM3U provado).
+        const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2000);
+        if (verdict === 'live') return { state: 'available', reason: 'hls_verified', audio: 'dub' as const };
+        return verdict === 'dead'
+          ? { state: 'unavailable', reason: 'not_found' }
+          : { state: 'unknown', reason: 'cdn_timeout', audio: 'dub' as const };
       }
       return { state: 'unknown', reason: 'requires_player' };
     }

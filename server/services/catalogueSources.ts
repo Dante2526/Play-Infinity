@@ -40,6 +40,37 @@ export function getEncontreiCatalogStatus() {
  * A shared lookup avoids duplicate live scans when viewers start together. */
 const catalogueMediaSourcePending = new Map<string, Promise<Array<{ fileId: string; source: 'encontrei' | 'vizer'; audio: string }>>>();
 const catalogueMediaSourceCache = new Map<string, { expires: number; sources: Array<{ fileId: string; source: 'encontrei' | 'vizer'; audio: string }> }>();
+// Admissão dos lookups live: fila cheia é busy transitório, não "sem
+// fontes" — [] imediato era indistinguível de ausência e derrubava o
+// provedor sob carga. Espera curta por slot (mesmo espírito do pool);
+// o slot é transferido ao próximo da fila, sem estourar o teto.
+let catalogueLookupSlots = 0;
+const catalogueLookupWaiters: Array<() => void> = [];
+function acquireCatalogueLookupSlot(): Promise<boolean> {
+  if (catalogueLookupSlots < 6) { catalogueLookupSlots++; return Promise.resolve(true); }
+  return new Promise<boolean>(resolve => {
+    let settled = false;
+    const waiter = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true); // slot transferido por quem liberou
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const idx = catalogueLookupWaiters.indexOf(waiter);
+      if (idx >= 0) catalogueLookupWaiters.splice(idx, 1);
+      resolve(false);
+    }, 2500);
+    catalogueLookupWaiters.push(waiter);
+  });
+}
+function releaseCatalogueLookupSlot() {
+  const next = catalogueLookupWaiters.shift();
+  if (next) next();
+  else catalogueLookupSlots = Math.max(0, catalogueLookupSlots - 1);
+}
 async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: number, season?: number, episode?: number, name?: string, refresh = false) {
   loadCatalogs();
   const tv = season !== undefined && episode !== undefined;
@@ -53,7 +84,12 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
     if (!hasNew) return cached.sources;
   }
   if (catalogueMediaSourcePending.has(key)) return catalogueMediaSourcePending.get(key)!;
-  if (catalogueMediaSourcePending.size >= 6) return [];
+  if (!(await acquireCatalogueLookupSlot())) return [];
+  // Enquanto esperava o slot, outro viewer pode ter iniciado o mesmo lookup.
+  if (catalogueMediaSourcePending.has(key)) {
+    releaseCatalogueLookupSlot();
+    return catalogueMediaSourcePending.get(key)!;
+  }
   const pending = (async () => {
     const lookups = [
       { source: 'encontrei' as const, entry: tv ? getEncontreiEpisodeIndex().get(epKey) : getEncontreiMovieIndex().get(id),
@@ -80,7 +116,7 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
       catalogueMediaSourceCache.set(key, { expires: Date.now() + 30000, sources });
     }
     return sources;
-  })().finally(() => catalogueMediaSourcePending.delete(key));
+  })().finally(() => { catalogueMediaSourcePending.delete(key); releaseCatalogueLookupSlot(); });
   catalogueMediaSourcePending.set(key, pending);
   return pending;
 }
@@ -152,7 +188,8 @@ export function recordPlaybackPresence(
   }
   const previous = entry.get(serverKey);
   entry.set(serverKey, {
-    audioPriority: previous && previous.expires > now ? Math.min(previous.audioPriority, audioPriority) : audioPriority,
+    // Evidência nova definitiva (legendado=2) rebaixa dub antigo; desconhecido (1) não apaga prova.
+    audioPriority: previous && previous.expires > now && audioPriority === 1 ? previous.audioPriority : audioPriority,
     warmUntil: Math.max(previous?.warmUntil || 0, warmUntil),
     expires: Math.max(previous?.expires || 0, expires),
   });

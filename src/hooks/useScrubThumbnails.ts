@@ -36,6 +36,10 @@ interface UseScrubThumbnailsOptions {
 }
 
 const REQUEST_EXPIRY_MS = 5000;
+/** Teto de frames retidos: bucket de 10s num filme de 2h = 720
+ * dataUrls (até 180k chars cada) se o usuário varrer a timeline.
+ * LRU de 36 (~6min de timeline) cobre o vai-e-volta do scrub. */
+export const SCRUB_THUMBNAIL_CACHE_MAX = 36;
 
 export function useScrubThumbnails({
   iframeRef,
@@ -77,13 +81,21 @@ export function useScrubThumbnails({
         expiryTimersRef.current.delete(response.requestId);
       }
       if (response.ok && response.dataUrl) {
+        if (cacheRef.current.has(response.bucket)) cacheRef.current.delete(response.bucket);
         cacheRef.current.set(response.bucket, response.dataUrl);
+        const evicted: number[] = [];
+        while (cacheRef.current.size > SCRUB_THUMBNAIL_CACHE_MAX) {
+          const oldest = cacheRef.current.keys().next().value as number;
+          cacheRef.current.delete(oldest);
+          evicted.push(oldest);
+        }
         failedAtRef.current.delete(response.bucket);
-        setRealByBucket((prev) =>
-          prev[response.bucket] === response.dataUrl
-            ? prev
-            : { ...prev, [response.bucket]: response.dataUrl as string },
-        );
+        setRealByBucket((prev) => {
+          if (prev[response.bucket] === response.dataUrl && evicted.length === 0) return prev;
+          const next = { ...prev, [response.bucket]: response.dataUrl as string };
+          for (const bucket of evicted) delete next[bucket];
+          return next;
+        });
       } else {
         failedAtRef.current.set(response.bucket, Date.now());
       }

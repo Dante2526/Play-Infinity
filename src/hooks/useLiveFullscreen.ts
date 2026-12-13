@@ -148,7 +148,11 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFull
           }
         }
       }
-      setIsFullscreen(true);
+      // Web: só afirma fullscreen se o documento entrou de verdade
+      // (request negado deixava estado mentindo e o voltar/Escape
+      // "saía" de um fullscreen que não existia). Nativo: expandido
+      // é CSS+landscape, estado vale mesmo sem document fullscreen.
+      setIsFullscreen(Boolean(document.fullscreenElement) || Capacitor.isNativePlatform());
       if (Capacitor.isNativePlatform()) {
         ScreenOrientation.lock({ orientation: "landscape" }).catch(() => {});
       } else if (screen.orientation && typeof (screen.orientation as any).lock === "function") {

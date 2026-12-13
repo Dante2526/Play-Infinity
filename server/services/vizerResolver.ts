@@ -101,8 +101,10 @@ export async function vizerFetchJson(
         signal: controller.signal,
         redirect: "manual",
       });
-      clearTimeout(timer);
+      // clearTimeout só depois de ler o corpo: headers rápidos + corpo
+      // pendurado não podem escapar do deadline do lookup.
       if (res.status >= 300 && res.status < 400) {
+        clearTimeout(timer);
         // Redirect HTTP só dentro dos domínios Vizer configurados.
         const location = res.headers.get("location") || "";
         try { await res.body?.cancel(); } catch {}
@@ -121,16 +123,17 @@ export async function vizerFetchJson(
             signal: r2Controller.signal,
             redirect: "manual",
           });
-          clearTimeout(r2Timer);
-          if (!r2.ok) continue;
+          if (!r2.ok) { clearTimeout(r2Timer); continue; }
           const data2 = await r2.json().catch(() => null);
+          clearTimeout(r2Timer);
           if (!data2) continue;
           rememberVizerDomain(target.origin);
           return data2;
         } catch { clearTimeout(r2Timer); continue; }
       }
-      if (!res.ok) continue;
+      if (!res.ok) { clearTimeout(timer); continue; }
       const data = await res.json().catch(() => null);
+      clearTimeout(timer);
       if (!data) continue;
 
       // Domínio velho: HTTP 200 + redirect em nível de aplicação — persegue.
@@ -155,9 +158,9 @@ export async function vizerFetchJson(
             signal: r2Controller.signal,
             redirect: "manual",
           });
-          clearTimeout(r2Timer);
           if (r2.ok) {
             const data2 = await r2.json().catch(() => null);
+            clearTimeout(r2Timer);
             if (data2 && (data2.episodes || data2.servers_dub)) {
               rememberVizerDomain(redirBase);
               return data2;

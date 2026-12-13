@@ -15,7 +15,11 @@ import {
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
 import { CastModal } from './CastModal';
-import { detectConnectionQuality } from '../services/networkQuality';
+import {
+  liveQualityOptions, resolvePreferredLevelIndex, effectiveQualityHeight,
+  loadLiveQualityPreference, saveLiveQualityPreference, initialAbrEstimateBps,
+  playableLevelVerdict, liveQualityLabel, type LiveQualityOption,
+} from '../services/liveQuality';
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
 import { deriveLiveStreamUrl } from '../services/liveStreamUrl';
 import { startLiveDashEngine, resetLiveDashPlayer } from '../services/liveDashEngine';
@@ -26,6 +30,7 @@ import { useEmbedProbe, type EmbedServerStatus } from '../hooks/useEmbedProbe';
 import { useLiveVolume } from '../hooks/useLiveVolume';
 import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
 import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
+import { registerBackInterceptor } from '../utils/playerShellState';
 import { startVoiceCapture, isVoiceCaptureSupported, VoiceCaptureError, type VoiceCaptureHandle } from '../utils/voiceCapture';
 import { parseBestLiveVoiceAlternative, type ParsedLiveVoiceCommand } from '../utils/liveVoiceCommands';
 import { isMicrophonePermissionGranted, requestMicrophonePermission } from '../services/voicePermissionService';
@@ -85,15 +90,33 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Última posição conhecida na lista (prev/next com canal fora da lista).
   const lastKnownChannelIndexRef = useRef(-1);
 
-  // Ajuste automático de estabilidade para conexão (sem notificações intrusivas)
-  const [isLowBandwidthMode, setIsLowBandwidthMode] = useState<boolean>(false);
-  const [activeResolutionLabel, setActiveResolutionLabel] = useState<string>('Auto');
+  // Qualidade: preferência de altura salva (null = Auto/ABR), opções
+  // reais do manifesto atual e altura em reprodução (rótulo honesto).
+  const [preferredQualityHeight, setPreferredQualityHeight] = useState<number | null>(() => loadLiveQualityPreference());
+  const preferredQualityRef = useRef(preferredQualityHeight);
+  preferredQualityRef.current = preferredQualityHeight;
+  const [qualityOptions, setQualityOptions] = useState<LiveQualityOption[]>([]);
+  const [currentQualityHeight, setCurrentQualityHeight] = useState<number | null>(null);
+  const activeResolutionLabel = liveQualityLabel({
+    preferredHeight: preferredQualityHeight,
+    currentHeight: currentQualityHeight,
+    maxHeight: qualityOptions[0]?.height ?? null,
+  });
+  // Troca manual sem reiniciar: nextLevel vale do próximo fragmento,
+  // sem flush/tela preta (currentLevel flusharia o buffer).
+  const handleSelectQuality = useCallback((height: number | null) => {
+    const saved = saveLiveQualityPreference(height);
+    setPreferredQualityHeight(saved);
+    preferredQualityRef.current = saved;
+    const hls = hlsRef.current;
+    if (hls) {
+      try { hls.nextLevel = resolvePreferredLevelIndex(hls.levels, saved); } catch {}
+    }
+  }, []);
 
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const stallCountRef = useRef<number>(0);
   const lastStallTimeRef = useRef<number>(0);
-  // Espelha isLowBandwidthMode em ref para uso dentro de intervals/closures sem precisar recriar o efeito
-  const isLowBandwidthModeRef = useRef<boolean>(false);
   const failedServersRef = useRef<Set<number>>(new Set());
 
   // Aviso transitório sobre troca automática de servidor (ex.: áudio Dolby
@@ -155,6 +178,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setIsFullscreen,
     setShowChannelList,
     onClose,
+    channelTitle: channel.name,
   });
 
   // Limpa histórico de falhas ao trocar de canal
@@ -325,6 +349,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setIsPlaying(true);
     setShowServerMenu(false);
     setStreamHealth('connecting');
+    setQualityOptions([]);
+    setCurrentQualityHeight(null);
   }
 
   // Determina a URL atual baseada no servidor selecionado e status de proxy
@@ -356,6 +382,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setHasError(false);
     setErrorMessage('');
     setStreamHealth('connecting');
+    // Opções do servidor anterior não vazam: menu só com o manifesto novo.
+    setQualityOptions([]);
+    setCurrentQualityHeight(null);
 
     // Embed primeiro: com iframe montado o elemento de vídeo não existe e o
     // retorno antecipado por video null deixava isLoading=true para
@@ -496,7 +525,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     let hasConfirmedDecodableAudio = false;
 
     const startHls = () => {
-      const currentLowBandwidth = isLowBandwidthMode;
 
       if (Hls.isSupported() && !preferNativeAppleHls) {
         // Configuração de Alta Resiliência Contínua (Anti-Travamento / Continuous Live Streaming)
@@ -507,8 +535,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           liveDurationInfinity: true,
           startLevel: -1,        // ABR automático — nunca forçar nível manualmente
           autoStartLoad: true,
-          capLevelToPlayerSize: true, // Evita baixar qualidade acima do necessário
-          abrEwmaDefaultEstimate: 1500000, // Estimativa inicial de 1.5 Mbps (evita queda abrupta)
+          // Sem cap por tamanho do elemento: miniplayer/janela pequena
+          // prendia o ABR em baixa ao voltar p/ tela cheia (VOD já usa
+          // false em todos os wrappers). Banda manda, não o CSS.
+          capLevelToPlayerSize: false,
+          abrEwmaDefaultEstimate: initialAbrEstimateBps((navigator as any)?.connection?.downlink),
+          abrBandWidthUpFactor: 0.85, // sobe de nível sem esperar o EWMA arrastar
           // Buffers maiores para TV ao vivo (evita stalls em redes instáveis)
           maxBufferLength: 60,
           maxMaxBufferLength: 120,
@@ -634,18 +666,49 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           // Manifesto sozinho não prova reprodução: NÃO limpar as falhas
           // aqui (ver noteStableLivePlayback).
 
-          // ANTI-TELA-PRETA: NUNCA forçar currentLevel manualmente.
-          // Deixar ABR automático escolher. Forçar um nível causa flush de buffer → tela preta.
-          // Apenas loga a resolução disponível para o usuário.
-          if (data && data.levels && data.levels.length > 0) {
-            const highest = data.levels[data.levels.length - 1];
-            if (highest && highest.height) {
-              setActiveResolutionLabel(`Auto (até ${highest.height}p)`);
+          // ANTI-TELA-PRETA: NUNCA forçar currentLevel (flush = tela
+          // preta). Preferência manual entra por nextLevel (próximo
+          // fragmento); Auto deixa o ABR escolher.
+          const levels = data?.levels || [];
+          setQualityOptions(liveQualityOptions(levels));
+          // Codec declarado sem suporte (HEVC/AV1/AC-3 via MSE): teto
+          // do ABR no maior nível decodificável; nenhum decodificável
+          // troca de servidor com aviso verdadeiro em vez de tela
+          // preta em loop de recoverMediaError.
+          const mediaSourceCtor =
+            (window as any).MediaSource || (window as any).ManagedMediaSource || (window as any).WebKitMediaSource;
+          const verdict = playableLevelVerdict(levels, (codec, kind) => {
+            if (kind === 'audio' && /^mp4a\.(40|6[79b])/i.test(codec)) return true;
+            if (typeof mediaSourceCtor?.isTypeSupported !== 'function') return null;
+            try {
+              return !!mediaSourceCtor.isTypeSupported(
+                `${kind === 'video' ? 'video' : 'audio'}/mp4; codecs="${codec}"`,
+              );
+            } catch { return null; }
+          });
+          if (verdict.allUnsupported) {
+            const codecList = verdict.unsupportedCodecs.join(', ');
+            if (servers.length > 1) {
+              showServerNotice(`Este servidor usa codec (${codecList}) que este aparelho não reproduz — mudando de servidor...`);
+              setTimeout(() => {
+                if (isMounted) switchToNextServer(`codec ${codecList} sem suporte neste aparelho`);
+              }, 500);
             } else {
-              setActiveResolutionLabel('Auto');
+              setHasError(true);
+              setIsLoading(false);
+              setIsBuffering(false);
+              setStreamHealth('error');
+              setErrorMessage(`Este canal usa um codec de vídeo/áudio (${codecList}) que este aparelho não reproduz.`);
             }
-          } else {
-            setActiveResolutionLabel('Auto');
+            return;
+          }
+          if (verdict.capIndex >= 0) {
+            try { hls.autoLevelCapping = verdict.capIndex; } catch {}
+          }
+          const preferredIndex = resolvePreferredLevelIndex(levels, preferredQualityRef.current);
+          if (preferredIndex >= 0) {
+            // Preferência acima do teto decodificável não fura o cap.
+            try { hls.nextLevel = verdict.capIndex >= 0 ? Math.min(preferredIndex, verdict.capIndex) : preferredIndex; } catch {}
           }
 
           // Codec declarado no master (quando existe) — veredito imediato.
@@ -694,11 +757,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
           if (!isMounted) return;
           const level = hls.levels[data.level];
-          if (level && level.height) {
-            setActiveResolutionLabel(`${level.height}p`);
-          } else {
-            setActiveResolutionLabel('Auto');
-          }
+          setCurrentQualityHeight(level?.height ? Math.round(level.height) : null);
         });
 
         let networkErrorCount = 0;
@@ -789,6 +848,19 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
               default:
                 switchToNextServer('erro fatal hls');
                 break;
+            }
+          } else if (
+            data.details === Hls.ErrorDetails.BUFFER_APPEND_ERROR ||
+            data.details === (Hls.ErrorDetails as any).BUFFER_APPENDING_ERROR
+          ) {
+            // Erro de decode/append repetido (troca de codec no meio,
+            // segmento corrompido): 1 recover, depois troca — nunca
+            // ignorar p/ sempre com a imagem congelada.
+            mediaErrorCount += 1;
+            if (mediaErrorCount === 1) {
+              try { hls.recoverMediaError(); } catch {}
+            } else if (mediaErrorCount > 3) {
+              switchToNextServer('erro de decode repetido');
             }
           } else {
              if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR || 
@@ -1018,32 +1090,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     video.addEventListener('canplay', handleCanPlay);
     video.addEventListener('loadeddata', handleCanPlay);
 
-    // Watchdog de recuperação de qualidade: desativa o modo de baixa banda e normaliza os buffers
-    // quando a rede estiver estável, deixando o ABR nativo gerenciar os níveis de vídeo suavemente
-    const qualityRecoveryInterval = setInterval(async () => {
-      if (!isMounted) return;
-      const hls = hlsRef.current;
-      if (!hls) return;
-
-      // Evita testar upgrade logo após um travamento recente
-      if (Date.now() - lastStallTimeRef.current < 20000) return;
-
-      const netQuality = await detectConnectionQuality(true); // força nova checagem, ignora cache
-      if (!isMounted || netQuality !== 'fast') return;
-
-      if (isLowBandwidthModeRef.current) {
-        hls.config.maxBufferLength = 30;
-        hls.config.maxMaxBufferLength = 60;
-        hls.config.liveSyncDuration = undefined;
-        isLowBandwidthModeRef.current = false;
-        setIsLowBandwidthMode(false);
-        console.log('[LivePlayer] Conexão estável, buffers normalizados.');
-      }
-    }, 20000);
-
     // Watchdog de detecção de inatividade de playback (sem alterar currentTime artificialmente)
     let lastObservedTime = -1;
     let frozenFrameTicks = 0;
+    let stableTicks = 0;
     const frozenFrameInterval = setInterval(() => {
       if (!isMounted) return;
       const v = videoRef.current;
@@ -1054,6 +1104,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
       if (v.currentTime > 0 && Math.abs(v.currentTime - lastObservedTime) < 0.05) {
         frozenFrameTicks += 1;
+        stableTicks = 0;
         // ANTI-TELA-PRETA: espera 15s de freeze antes de agir (antes eram 9s)
         // Ação prematura causava re-load desnecessário que reiniciava o buffer → tela preta
         if (frozenFrameTicks >= 5) {
@@ -1064,7 +1115,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       } else {
         frozenFrameTicks = 0;
         lastObservedTime = v.currentTime;
-        if (v.currentTime > 0) freezeReloadsRef.current = 0;
+        // Só zera o orçamento após ~60s estáveis: tick isolado entre
+        // freezes não pode eternizar reload no mesmo servidor.
+        stableTicks += 1;
+        if (v.currentTime > 0 && stableTicks >= 20) { freezeReloadsRef.current = 0; stableTicks = 0; }
       }
     }, 3000);
 
@@ -1075,7 +1129,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (bufferingDebounceTimer) clearTimeout(bufferingDebounceTimer);
       if (recoveryAttemptTimer) clearTimeout(recoveryAttemptTimer);
       if (bufferStallTimer) clearTimeout(bufferStallTimer);
-      clearInterval(qualityRecoveryInterval);
       clearInterval(frozenFrameInterval);
       clearRecoveryTimeout();
       video.removeEventListener('waiting', handleWaiting);
@@ -1141,6 +1194,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   };
 
   const { toggleFullscreen } = useLiveFullscreen({ containerRef, setIsFullscreen });
+
+  // Voltar (Android/TV): sai do fullscreen primeiro, fecha no próximo.
+  const toggleFullscreenRef = useRef(toggleFullscreen);
+  toggleFullscreenRef.current = toggleFullscreen;
+  useEffect(() => {
+    if (!isFullscreen || isMiniPlayer || isNativePiP) return;
+    return registerBackInterceptor(() => {
+      void toggleFullscreenRef.current();
+      return true;
+    });
+  }, [isFullscreen, isMiniPlayer, isNativePiP]);
 
   const reloadStream = () => {
     failedServersRef.current.clear();
@@ -1333,7 +1397,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         if (document.fullscreenElement) {
           document.exitFullscreen().catch(() => {});
         } else {
-          onClose();
+          handleClose();
         }
       } else if (e.key === ' ' || e.key === 'k') {
         e.preventDefault();
@@ -1550,7 +1614,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       )}
 
       {/* Spinner de Carregamento Inicial (Sintonizando canal) - Apenas antes do início do vídeo */}
-      {!isMiniPlayer && !isNativePiP && !isEmbedStream && isLoading && !isPlaying && (
+      {!isMiniPlayer && !isNativePiP && !isEmbedStream && isLoading && (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-xs pointer-events-none z-20">
           <div className="relative">
             <div className="w-16 h-16 rounded-full border-4 border-orange-500/20 border-t-orange-500 animate-spin"></div>
@@ -1652,6 +1716,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
               showServerNotice(`Servidor ${idx + 1} sem sinal — tentando mesmo assim...`, 6000, true);
             }
           },
+        }}
+        qualityMenuProps={isEmbedStream || isDashStream ? undefined : {
+          options: qualityOptions,
+          preferredHeight: preferredQualityHeight,
+          effectiveHeight: effectiveQualityHeight(qualityOptions.map((o) => ({ height: o.height })), preferredQualityHeight),
+          label: activeResolutionLabel,
+          onSelectQuality: handleSelectQuality,
         }}
         onClose={handleClose}
         onToggleChannelList={() => setShowChannelList(!showChannelList)}

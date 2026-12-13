@@ -42,7 +42,11 @@ function fetchWithTimeout(
 ): Promise<Response> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
-  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+  if (typeof (t as any)?.unref === "function") (t as any).unref();
+  // Sem clearTimeout nos headers: o deadline cobre também a leitura do
+  // corpo (.json/.text do chamador) — corpo pingando/pendurado segurava
+  // o once() pra sempre e todo lookup igual nascia morto.
+  return fetch(url, { ...opts, signal: ctrl.signal });
 }
 
 /** Dedup de chamadas concorrentes + negative cache 3min para falhas */

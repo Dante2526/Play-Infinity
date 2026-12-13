@@ -1,4 +1,5 @@
 import { classifyDashError } from '../data/liveChannels';
+import { loadLiveQualityPreference, initialAbrEstimateBps } from './liveQuality';
 
 /**
  * Motor DASH do player live (Shaka + ClearKey), extraído do
@@ -138,23 +139,46 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
           void startDash(1);
           return;
         }
-        triggerDashError('erro dash stream', 'Não foi possível reproduzir o stream DASH.');
+        triggerDashError(
+          cls.drm ? 'drm dash recusado' : cls.codecUnsupported ? 'codec dash sem suporte' : 'erro dash stream',
+          cls.drm
+            ? 'A proteção DRM (ClearKey) deste canal foi recusada neste aparelho.'
+            : cls.codecUnsupported
+              ? 'Este canal usa um codec de vídeo/áudio que este aparelho não reproduz.'
+              : 'Não foi possível reproduzir o stream DASH.',
+        );
       });
 
+      const preferredHeight = loadLiveQualityPreference();
       const shakaConfig: any = {
         streaming: {
           bufferingGoal: 15,
           rebufferingGoal: 2,
           retryParameters: { maxAttempts: 2, baseDelay: 500, backoffFactor: 2 },
         },
+        abr: {
+          enabled: true,
+          // Default do Shaka (~1 Mbps) prendia o início em baixa.
+          defaultBandwidthEstimate: initialAbrEstimateBps(
+            typeof navigator !== 'undefined' ? (navigator as any)?.connection?.downlink : null,
+          ),
+          // Preferência manual vira teto; dentro dele o ABR segue
+          // livre (qualidade indisponível cai p/ a maior que cabe).
+          restrictions: preferredHeight ? { maxHeight: preferredHeight } : {},
+        },
       };
       if (data.ck_id && data.ck_key) {
-        const cleanKid = String(data.ck_id).replace(/[^0-9a-f]/gi, '').toLowerCase();
-        const cleanKey = String(data.ck_key).replace(/[^0-9a-f]/gi, '').toLowerCase();
-        if (cleanKid && cleanKey) {
+        // ClearKey do Shaka é hex de 16 bytes (32 chars). Remover
+        // não-hex de outro encoding (base64url/UUID com hífen parcial)
+        // corrompia a chave em silêncio e o erro virava genérico.
+        const cleanKid = String(data.ck_id).trim().replace(/[-:\s]/g, '').toLowerCase();
+        const cleanKey = String(data.ck_key).trim().replace(/[-:\s]/g, '').toLowerCase();
+        if (/^[0-9a-f]{32}$/.test(cleanKid) && /^[0-9a-f]{32}$/.test(cleanKey)) {
           shakaConfig.drm = {
             clearKeys: { [cleanKid]: cleanKey },
           };
+        } else {
+          throw new Error('Chave ClearKey (DRM) em formato inválido para este canal');
         }
       }
       player.configure(shakaConfig);
@@ -189,7 +213,17 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         }
         return startDash(1);
       }
-      triggerDashError('erro init dash', 'Não foi possível carregar o stream DASH.');
+      triggerDashError(
+        cls.drm || /ClearKey|DRM/i.test(msg) ? 'drm dash recusado'
+          : cls.codecUnsupported ? 'codec dash sem suporte' : 'erro init dash',
+        cls.drm || /ClearKey|DRM/i.test(msg)
+          ? 'A proteção DRM (ClearKey) deste canal foi recusada neste aparelho.'
+          : cls.codecUnsupported
+            ? 'Este canal usa um codec de vídeo/áudio que este aparelho não reproduz.'
+            : unsupported
+              ? 'Este aparelho/navegador não suporta reprodução DASH.'
+              : 'Não foi possível carregar o stream DASH.',
+      );
     }
   };
   startDash();

@@ -120,15 +120,15 @@ test('Capacitor PiP: PiPPlugin.java expõe setPlayingStatus e setVideoPlaying, M
     'MainActivity.java configura RemoteAction Play/Pause nativo com PendingIntent imutável e BroadcastReceiver protegido'
   );
   assert.ok(
-    liveSrc.includes('PiP.setPlayingStatus({ isPlaying: Boolean(isPlaying && !hasError) })') &&
-    liveSrc.includes('PiP.setPlayingStatus({ isPlaying: false })') &&
+    liveSrc.includes("reportPlaying('live', Boolean(isPlaying && !hasError))") &&
+    liveSrc.includes("clearPlayingSource('live')") &&
     liveSrc.includes('StatusBar.hide()') &&
     liveSrc.includes('StatusBar.show()') &&
     liveSrc.includes('pipControlAction'),
-    'LivePlayerModal sincroniza PiP.setPlayingStatus, StatusBar.hide/show e escuta pipControlAction no Android'
+    'LivePlayerModal sincroniza PiP via reportPlaying agregado (rodada 3: VOD/Live não desligam o auto-PiP um do outro), StatusBar.hide/show e escuta pipControlAction no Android'
   );
   assert.ok(
-    vodSrc.includes('PiP.setPlayingStatus({ isPlaying: false })') &&
+    vodSrc.includes("reportPlaying('vod', false)") &&
     vodSrc.includes('wasExpandedBeforePiPRef.current = isExpandedRef.current') &&
     vodSrc.includes('void enterExpandedLandscapeRef.current()') &&
     !vodSrc.includes('wasExpandedBeforePiPRef.current = isFullscreen || isWidescreen') &&

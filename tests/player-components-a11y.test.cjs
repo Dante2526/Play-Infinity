@@ -56,9 +56,12 @@ test('alvos táteis >= 44px nos botões antes pequenos', () => {
 });
 
 test('safe-area onde o componente encosta na borda', () => {
-  for (const name of ['SkinTopBar.tsx', 'EpisodeDrawer.tsx', 'AudioSubtitleModal.tsx', 'NextEpisodePrompt.tsx']) {
+  for (const name of ['EpisodeDrawer.tsx', 'AudioSubtitleModal.tsx', 'NextEpisodePrompt.tsx']) {
     assert.match(src[name], /env\(safe-area-inset-/, name);
   }
+  // Rodada 3: SkinTopBar usa insets nativos --pi-safe-* (env() é 0 no WebView) + overscan de TV.
+  assert.match(src['SkinTopBar.tsx'], /--pi-safe-top/);
+  assert.match(src['SkinTopBar.tsx'], /--pi-overscan/);
 });
 
 test('preview do scrub: lazy sob demanda, sem preload, honesto', () => {

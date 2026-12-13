@@ -79,6 +79,8 @@ import { useSmartTV } from "./hooks/useSmartTV";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
+import { PiP } from "./utils/pipPlugin";
+import { decideBackAction, getPlayerShellState, runBackInterceptors } from "./utils/playerShellState";
 import { setupFcmTokenRefreshListener } from "./services/pushNotifications";
 import { captureReferralFromUrl, captureAcquisitionSourceFromUrl } from "./services/referralService";
 import { extrapolatedPosition, parsePartyCodeFromSearch } from "./services/watchPartyLogic";
@@ -423,41 +425,82 @@ export default function App() {
     };
   }, []);
 
-  // Listener do botão "Voltar" do controle remoto de Smart TV
+  // Dono único do "Voltar": controle Smart TV (tv_back), controle
+  // virtual e botão/gesto voltar do Android (android_back, via
+  // MainActivity.onBackPressed). Ordem: overlay/fullscreen expandido
+  // (interceptores: drawer/áudio colapsa fullscreen primeiro) ->
+  // modal do App -> player/live em card -> home (mini segue tocando)
+  // -> minimizar. Marca handled/preventDefault SEMPRE que age: sem
+  // isso o VirtualRemote chamava history.back() junto e o popstate
+  // mexia na view embaixo do player que acabara de fechar.
+  const lastBackAtRef = useRef(0);
   useEffect(() => {
-    const handleTvBack = () => {
-      if (playerModal.isOpen) {
-        setPlayerModal(prev => ({ ...prev, isOpen: false }));
+    if (Capacitor.isNativePlatform()) {
+      PiP.setBackHandlerReady?.().catch(() => {});
+    }
+    const handleBack = (e: Event) => {
+      const now = Date.now();
+      if (now - lastBackAtRef.current < 350) {
+        e.preventDefault();
         return;
       }
-      if (activeLiveChannel) {
-        closeLiveChannel();
+      lastBackAtRef.current = now;
+      const markHandled = () => {
+        e.preventDefault();
+        const detail = (e as CustomEvent).detail;
+        if (detail && typeof detail === 'object') detail.handled = true;
+      };
+      // 1) Overlay com trap (áudio/legendas, drawer, menu) ou player
+      //    expandido: fecha/colapsa SÓ isso, player segue aberto.
+      if (runBackInterceptors()) {
+        markHandled();
         return;
       }
-      if (isAuthModalOpen) {
-        setIsAuthModalOpen(false);
-        return;
-      }
-      if (isPaywallOpen) {
-        setIsPaywallOpen(false);
-        return;
-      }
-      if (notificationModalOpen) {
-        setNotificationModalOpen(false);
-        return;
-      }
-      if (webhookModalOpen) {
-        setWebhookModalOpen(false);
-        return;
-      }
-      if (viewState.type !== 'home') {
-        navigateTo({ type: 'home' });
+      const shell = getPlayerShellState();
+      const action = decideBackAction({
+        appModalOpen: isAuthModalOpen || isPaywallOpen || notificationModalOpen || webhookModalOpen,
+        playerOpen: playerModal.isOpen,
+        playerMini: shell.playerMini,
+        liveOpen: Boolean(activeLiveChannel),
+        liveMini: shell.liveMini,
+        viewType: viewState.type,
+      });
+      markHandled();
+      switch (action) {
+        case 'close-modal':
+          if (isAuthModalOpen) setIsAuthModalOpen(false);
+          else if (isPaywallOpen) setIsPaywallOpen(false);
+          else if (notificationModalOpen) setNotificationModalOpen(false);
+          else if (webhookModalOpen) setWebhookModalOpen(false);
+          break;
+        case 'close-player':
+          // O modal limpa fullscreen/orientação/PiP no efeito de
+          // fechamento (antes vazava fullscreen+landscape pra home).
+          setPlayerModal(prev => ({ ...prev, isOpen: false }));
+          break;
+        case 'close-live':
+          closeLiveChannel();
+          break;
+        case 'navigate-home':
+          navigateTo({ type: 'home' });
+          break;
+        case 'minimize-app':
+          // Raiz: minimiza como o Home (nunca mata o app/posição).
+          // Na web/TV não há o que minimizar: fica na home.
+          if (Capacitor.isNativePlatform()) {
+            PiP.minimizeApp?.().catch(() => {});
+          }
+          break;
       }
     };
 
-    window.addEventListener('playinfinity:tv_back', handleTvBack);
-    return () => window.removeEventListener('playinfinity:tv_back', handleTvBack);
-  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, viewState.type]);
+    window.addEventListener('playinfinity:tv_back', handleBack);
+    window.addEventListener('playinfinity:android_back', handleBack);
+    return () => {
+      window.removeEventListener('playinfinity:tv_back', handleBack);
+      window.removeEventListener('playinfinity:android_back', handleBack);
+    };
+  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, viewState.type, closeLiveChannel]);
 
   useEffect(() => {
     // Fallback de segurança para redes móveis: aguarda até 8s se houver indício de login prévio

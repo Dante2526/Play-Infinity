@@ -10,6 +10,21 @@ import { findMovieByTmdbId, findEpisode } from "../services/encontreiCatalog";
  * arquivo minutos depois. Positivo continua cacheado. */
 export const FILE_ID_NULL_TTL_MS = 60_000;
 
+/** Teto por mapa: maratona longa acumulava fileId de todo episódio já
+ * aberto na sessão do modal. 48 cobre temporada inteira + próximo;
+ * episódio podado re-resolve pelo cache do encontreiCatalog. */
+export const FILE_ID_MAP_MAX = 48;
+export function pruneFileIdRecord<T>(record: Record<string, T>, keepKey: string): Record<string, T> {
+  const keys = Object.keys(record);
+  if (keys.length <= FILE_ID_MAP_MAX) return record;
+  const next = { ...record };
+  for (const key of keys) {
+    if (Object.keys(next).length <= FILE_ID_MAP_MAX) break;
+    if (key !== keepKey) delete next[key];
+  }
+  return next;
+}
+
 interface UseProviderFileIdsOptions {
   isOpen: boolean;
   tmdbId?: number;
@@ -109,12 +124,18 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
           // Awaiting callers must see the exact episode IDs before React renders.
           if (result) nullCachedAtRef.current.delete(key);
           else nullCachedAtRef.current.set(key, Date.now());
-          mixdropFileIdsRef.current = { ...mixdropFileIdsRef.current, [key]: result };
-          streamtapeFileIdsRef.current = { ...streamtapeFileIdsRef.current, [key]: stapeResult };
-          setMixdropFileIds(prev => ({ ...prev, [key]: result }));
-          setMixdropVizerFileIds(prev => ({ ...prev, [key]: vizerResult }));
-          setMixdropEncontreiFileIds(prev => ({ ...prev, [key]: encontreiResult }));
-          setStreamtapeFileIds(prev => ({ ...prev, [key]: stapeResult }));
+          mixdropFileIdsRef.current = pruneFileIdRecord({ ...mixdropFileIdsRef.current, [key]: result }, key);
+          streamtapeFileIdsRef.current = pruneFileIdRecord({ ...streamtapeFileIdsRef.current, [key]: stapeResult }, key);
+          setMixdropFileIds(prev => pruneFileIdRecord({ ...prev, [key]: result }, key));
+          setMixdropVizerFileIds(prev => pruneFileIdRecord({ ...prev, [key]: vizerResult }, key));
+          setMixdropEncontreiFileIds(prev => pruneFileIdRecord({ ...prev, [key]: encontreiResult }, key));
+          setStreamtapeFileIds(prev => pruneFileIdRecord({ ...prev, [key]: stapeResult }, key));
+          if (nullCachedAtRef.current.size > FILE_ID_MAP_MAX) {
+            for (const staleKey of [...nullCachedAtRef.current.keys()]) {
+              if (nullCachedAtRef.current.size <= FILE_ID_MAP_MAX) break;
+              if (staleKey !== key) nullCachedAtRef.current.delete(staleKey);
+            }
+          }
           return result;
         } catch {
           return null;

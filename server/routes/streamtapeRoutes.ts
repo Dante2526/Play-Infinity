@@ -1,7 +1,7 @@
 import { Router, Request, Response } from "express";
 import { proxyStreamtapeMedia } from "../services/streamtapeMediaProxy";
 import { createStreamtapeRecovery } from "../services/streamtapeRecovery";
-import { createStreamtapeResolver } from "../services/streamtapeResolver";
+import { createStreamtapeResolver, isStreamtapeTransientFailure } from "../services/streamtapeResolver";
 import { createStreamtapeSourcePool } from "../services/streamtapeSources";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
@@ -29,7 +29,16 @@ async function resolveStreamTapeDetails(fileId: string, refresh = false) {
   return result;
 }
 
-const sourcePool = createStreamtapeSourcePool({ resolve: (fileId, refresh) => resolveStreamTapeToken(fileId, refresh) });
+// Busy das camadas de baixo (breaker/429/5xx/rede/timeout) chega ao pool
+// como busy — antes virava null = fonte inválida e a seleção descia de
+// camada de áudio (dublado → legendado) sob carga.
+const sourcePool = createStreamtapeSourcePool({
+  resolve: async (fileId, refresh) => {
+    const result = await resolveStreamTapeDetails(fileId, refresh);
+    if (result.directUrl) return result.directUrl;
+    return isStreamtapeTransientFailure(result.failure) ? { busy: true as const } : null;
+  },
+});
 function readIdentity(req: Request) {
   const raw = req.query.tmdbId || req.query.id;
   if (!raw) return null;
@@ -173,7 +182,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <script src="/mp4-mse-engine.js?v=6"></script>
+  <script src="/mp4-mse-engine.js?v=7"></script>
   <style>
     body, html { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
     #container { width: 100%; height: 100%; position: relative; }
@@ -237,6 +246,10 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           if (window.__piMseNative) return;
           window.__piMseNative = true;
           var pos = v.currentTime || initialSeek || 0;
+          // load() reseta playbackRate p/ 1: preserva velocidade/volume.
+          var savedRate = v.playbackRate || 1;
+          var savedVolume = typeof v.volume === "number" ? v.volume : 1;
+          var savedMuted = !!v.muted;
           hasEverPlayed = false;
           v.src = streamUrl;
           try { v.load(); } catch (e) {}
@@ -247,6 +260,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
             if (pos > 1) {
               try { v.currentTime = pos; } catch (e) {}
             }
+            try { v.playbackRate = savedRate; v.volume = savedVolume; v.muted = savedMuted; } catch (e) {}
             tryAutoPlay();
           };
           v.addEventListener('loadedmetadata', startPlayback, { once: true });

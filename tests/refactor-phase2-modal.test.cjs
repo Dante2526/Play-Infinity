@@ -33,14 +33,14 @@ test('useProviderFileIds: chaves tv:/movie:, in-flight e anti-reuso preservados'
   assert.match(provider, /findEpisode\(lookupId, s, e, refresh/);
   assert.match(provider, /findMovieByTmdbId\(lookupId, refresh/);
   // refs atualizados antes do render pros chamadores aguardando
-  assert.match(provider, /mixdropFileIdsRef\.current = \{ \.\.\.mixdropFileIdsRef\.current, \[key\]: result \};/);
+  assert.match(provider, /mixdropFileIdsRef\.current = pruneFileIdRecord\(\{ \.\.\.mixdropFileIdsRef\.current, \[key\]: result \}, key\);/);
   assert.doesNotMatch(modal, /mixdropLookupInflightRef/);
   assert.doesNotMatch(modal, /findEpisode\(/);
 });
 
 test('useSubtitleLookup: busca PT-BR com abort, alternativas e retry', () => {
   assert.match(subtitle, /lang: "pt-BR"/);
-  assert.match(subtitle, /fetch\(`\$\{apiBase\}\/api\/subtitles\?\$\{params\}`, \{ signal: controller\.signal \}\)/);
+  assert.match(subtitle, /fetch\(`\$\{apiBase\}\/api\/subtitles\?\$\{params\}`, \{ signal: deadline\.signal \}\)/);
   assert.match(subtitle, /subtitleRefreshRef\.current = true;/);
   assert.match(subtitle, /handleSelectSubtitleAlternative/);
   assert.match(subtitle, /controller\.abort\(\)/);

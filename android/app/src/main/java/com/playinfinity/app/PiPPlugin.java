@@ -27,6 +27,30 @@ public class PiPPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setBackHandlerReady(PluginCall call) {
+        MainActivity.jsBackHandlerReady = true;
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void minimizeApp(PluginCall call) {
+        // Voltar na raiz: minimiza como o Home (estado/posição vivos),
+        // nunca finish() matando reprodução/posição.
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(() -> {
+                try {
+                    getActivity().moveTaskToBack(true);
+                    call.resolve();
+                } catch (Exception e) {
+                    call.reject("Erro ao minimizar: " + e.getMessage());
+                }
+            });
+        } else {
+            call.reject("Activity indisponível");
+        }
+    }
+
+    @PluginMethod
     public void enter(PluginCall call) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (getActivity() != null) {

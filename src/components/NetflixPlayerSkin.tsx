@@ -13,6 +13,7 @@ import {
 import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
 import type { ParsedVoiceCommand, PlayerVoiceAction } from "../utils/voiceCommandParser";
 import { savePlaybackProgress, getItemPlayback, playbackIdentityKey, shouldSaveProgressForIdentity, flushPlaybackHistoryCloud } from "../services/playbackHistory";
+import { readActiveProfileId } from "../services/profileScope";
 import {
   classifyPendingSeekTick,
   completedSaveTime,
@@ -35,7 +36,8 @@ import { usePlayerGestures } from "../hooks/usePlayerGestures";
 import { useProgressScrubber } from "../hooks/useProgressScrubber";
 import { useScrubThumbnails } from "../hooks/useScrubThumbnails";
 import { resolveScrubPreview } from "./player/scrubThumbnails";
-import { PiP } from "../utils/pipPlugin";
+import { PiP, reportPlaying, clearPlayingSource } from "../utils/pipPlugin";
+import { sanitizeMediaPosition, shouldPauseOnBackground } from "../utils/playerShellState";
 import { SkinLockOverlay } from "./player/SkinLockOverlay";
 import { SkinTopBar } from "./player/SkinTopBar";
 import { SkinVoiceOverlays } from "./player/SkinVoiceOverlays";
@@ -49,7 +51,7 @@ import { ScrubPreviewCard } from "./player/ScrubPreviewCard";
 import { useSubtitleAppearance } from "../hooks/useSubtitleAppearance";
 import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
 import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
-import { loadPlayerPrefs, normalizePlaybackRate, updatePlayerPrefs } from "../utils/playerPrefs";
+import { loadPlayerPrefs, normalizePlaybackRate, updatePlayerPrefs, shouldReapplyPlaybackRate } from "../utils/playerPrefs";
 import {
   createIntroSkipTracker,
   emitIntroSkipTelemetry,
@@ -73,6 +75,7 @@ import {
 } from "./player/optimisticSeek";
 import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt, shouldBlockNextAdvance } from "../services/nextEpisodeTransition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { nextSyncStaleAction } from "../services/playbackRecovery";
 import {
   RESUME_INTENT_EVENT,
   RESUME_SPINNER_DELAY_MS,
@@ -325,6 +328,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // episódio anterior no novo).
   const currentIdentity = playbackIdentityKey(tmdbId || mediaId, season, episode);
   const currentIdentityRef = useRef(currentIdentity);
+  // Velocidade desejada pelo usuário (pref salva): fonte que reseta
+  // sozinha (fallback MSE->nativo/reload interno volta p/ 1x) recebe
+  // reaplicação; troca manual persiste na hora, não via status.
+  const desiredPlaybackRateRef = useRef<number>(loadPlayerPrefs().playbackRate);
+  const lastRateUserChangeAtRef = useRef(0);
+  const lastRateReapplyAtRef = useRef(0);
+  const applyUserPlaybackRate = useCallback((rawRate: number) => {
+    const rate = normalizePlaybackRate(rawRate);
+    desiredPlaybackRateRef.current = rate;
+    lastRateUserChangeAtRef.current = Date.now();
+    updatePlayerPrefs({ playbackRate: rate });
+    return rate;
+  }, []);
   currentIdentityRef.current = currentIdentity;
 
   const awaitingMetadata = !isEffectiveExternal && playerStatus.duration <= 0 && playerStatus.currentTime <= 0 && playerStatus.readyState < 2;
@@ -841,21 +857,24 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [activeServerKey, cancelOptimisticSeek]);
 
   useEffect(() => {
-    const currentlyPlaying = isEffectiveExternal ? true : !playerStatus.paused;
+    // Externo sem status real: assume tocando (auto-PiP). Com sync, a
+    // pausa do iframe externo é respeitada — antes era sempre "tocando"
+    // e o Home abria PiP pausado com ícone de pause.
+    const currentlyPlaying = isEffectiveExternal && !hasEverSynced ? true : !playerStatus.paused;
     if (Capacitor.isNativePlatform()) {
-      PiP.setPlayingStatus({ isPlaying: currentlyPlaying }).catch(() => {});
+      reportPlaying('vod', currentlyPlaying);
     }
     try {
       if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
         navigator.mediaSession.playbackState = currentlyPlaying ? "playing" : "paused";
       }
     } catch {}
-  }, [playerStatus.paused, isEffectiveExternal]);
+  }, [playerStatus.paused, isEffectiveExternal, hasEverSynced]);
 
   useEffect(() => {
     return () => {
       if (Capacitor.isNativePlatform()) {
-        PiP.setPlayingStatus({ isPlaying: false }).catch(() => {});
+        clearPlayingSource('vod');
       }
       try {
         if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
@@ -898,7 +917,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (enable) {
       if (isMiniPlayer) return;
       if (Capacitor.isNativePlatform()) {
-        const currentlyPlaying = isEffectiveExternal ? true : !playerStatus.paused;
+        const currentlyPlaying = isEffectiveExternal && !hasEverSynced ? true : !playerStatus.paused;
         PiP.enter({ isPlaying: currentlyPlaying }).catch(() => {
           if (onSetMiniPlayer) onSetMiniPlayer(true);
           else onTogglePiP?.();
@@ -914,7 +933,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (!isMiniPlayer) return;
     if (onSetMiniPlayer) onSetMiniPlayer(false);
     else onTogglePiP?.();
-  }, [isMiniPlayer, onSetMiniPlayer, onTogglePiP, isEffectiveExternal, playerStatus.paused]);
+  }, [isMiniPlayer, onSetMiniPlayer, onTogglePiP, isEffectiveExternal, playerStatus.paused, hasEverSynced]);
 
   const handleTogglePiP = () => {
     applyMiniPlayerState(!isMiniPlayer);
@@ -942,7 +961,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     posterUrl?: string;
     quality?: string;
     isAnime?: boolean;
+    // Marcador de créditos do episódio (prop do modal): sem ele o save
+    // só marcava concluído aos 95%/<60s e o resume voltava p/ dentro
+    // dos créditos longos em vez de avançar p/ o próximo episódio.
+    creditsStartSec?: number | null;
+    // Perfil dono da sessão (capturado na montagem da skin = abertura
+    // do player): troca de perfil no meio não grava neste título no
+    // histórico do novo perfil, nem no flush de unmount.
+    profileId: string;
   }
+  const sessionProfileIdRef = useRef<string>(readActiveProfileId());
   const lastSavedTimeRef = useRef<number>(0);
   const lastSavedServerKeyRef = useRef<string | undefined>(undefined);
   const lastSavedIdentityRef = useRef<string | undefined>(undefined);
@@ -969,13 +997,17 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     posterUrl,
     quality,
     isAnime,
+    creditsStartSec,
+    profileId: sessionProfileIdRef.current,
   });
   // Grava posição já resolvida (honesta): valida NaN/time>duration,
   // concluído (>=95% ou restam <60s) grava a duração cheia.
   const saveSnapshotPosition = (snap: ProgressSnapshot, timeSec: number, force = false, explicitSeek = false) => {
     if (!snap.mediaId || timeSec < 2) return;
     if (!isValidSavePosition(timeSec, snap.duration)) return;
-    const timeToSave = completedSaveTime(timeSec, snap.duration);
+    const timeToSave = completedSaveTime(timeSec, snap.duration, {
+      creditsStartSeconds: snap.creditsStartSec,
+    });
     if (!force &&
         lastSavedIdentityRef.current === snap.identity &&
         Math.abs(timeToSave - lastSavedTimeRef.current) < 0.5 &&
@@ -996,6 +1028,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       episode: snap.episode,
       episodeTitle: snap.episodeTitle,
       explicitSeek: explicitSeek || undefined,
+      creditsStartSeconds: snap.creditsStartSec,
       currentTime: timeToSave,
       duration: snap.duration,
       imageUrl: snap.imageUrl,
@@ -1004,6 +1037,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       quality: snap.quality,
       isAnime: snap.isAnime,
       serverKey: snap.serverKey,
+      profileId: snap.profileId,
     });
   };
   // Posição honesta do snapshot: pending ativo => origem; pending
@@ -1161,10 +1195,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (!isValidSavePosition(resolved.timeSec, snap.duration)) return;
     if (isRegressiveSave(snap, resolved.timeSec, resolved.usedOrigin)) return;
     const serverChanged = Boolean(activeServerKey && activeServerKey !== lastSavedServerKeyRef.current);
-    if (Math.abs(resolved.timeSec - lastSavedTimeRef.current) >= 4 || serverChanged) {
+    // Entrar nos créditos (marcador) é transição p/ concluído: grava na
+    // hora mesmo sem andar 4s desde o último save (dedupe interno evita
+    // repetir quando já gravou a duração cheia).
+    const completedByMarker = isCompletedPosition(resolved.timeSec, snap.duration, {
+      creditsStartSeconds: snap.creditsStartSec,
+    });
+    if (Math.abs(resolved.timeSec - lastSavedTimeRef.current) >= 4 || serverChanged || completedByMarker) {
       saveSnapshotPosition(snap, resolved.timeSec, false, explicitSeekFor(snap, resolved.usedOrigin));
     }
-  }, [playerStatus.currentTime, playerStatus.duration, playerStatus.identity, currentIdentity, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey]);
+  }, [playerStatus.currentTime, playerStatus.duration, playerStatus.identity, currentIdentity, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey, creditsStartSec]);
 
   // Expor comando de telemetria sob demanda no console principal F12
   useEffect(() => {
@@ -1244,6 +1284,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const pausedByWakeRef = useRef(false);
   const isPausedRef = useRef(playerStatus.paused);
   isPausedRef.current = playerStatus.paused;
+  const isEffectiveExternalRef = useRef(isEffectiveExternal);
+  isEffectiveExternalRef.current = isEffectiveExternal;
+  const hasEverSyncedRef = useRef(hasEverSynced);
+  hasEverSyncedRef.current = hasEverSynced;
   const lastVoicePlayAtRef = useRef(0);
   const playLockUntilRef = useRef(0);
   const suppressControlsUntilRef = useRef(0);
@@ -1253,6 +1297,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     onPlaybackPausedChange?.(isEffectiveExternal ? false : playerStatus.paused);
   }, [playerStatus.paused, isEffectiveExternal, onPlaybackPausedChange]);
+
+  const mediaSeekRelativeRef = useRef<(seconds: number) => void>(() => {});
+  const mediaEpisodeRef = useRef<{ episode: number; totalEpisodes?: number; onEpisodeChange?: (n: number) => void }>({ episode: 1 });
+  mediaEpisodeRef.current = { episode, totalEpisodes, onEpisodeChange };
 
   // Escuta controles nativos Play/Pause do Picture-in-Picture Android (RemoteAction -> pipControlAction)
   // e registra MediaSession para navegadores/fones Bluetooth
@@ -1294,23 +1342,92 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
     window.addEventListener("pipControlAction", handlePiPControlAction);
 
+    // Background sem PiP (tela bloqueada/Home sem PiP/chamada cheia,
+    // via MainActivity.onStop) e fone desconectado (audio_noisy):
+    // pausa preservando posição — sem áudio atrás da tela de bloqueio
+    // sem nenhum controle. Em PiP nunca pausa (guarda no decide).
+    const pauseForBackground = (e: Event) => {
+      const inPip = Boolean((e as CustomEvent).detail?.isPiP);
+      const playing = isEffectiveExternalRef.current && !hasEverSyncedRef.current
+        ? true
+        : !isPausedRef.current;
+      if (!shouldPauseOnBackground({ playing, inPip })) return;
+      flushProgressRef.current();
+      applyPiPPause();
+    };
+    window.addEventListener("playinfinity:app_stopped", pauseForBackground);
+    window.addEventListener("playinfinity:audio_noisy", pauseForBackground);
+
     try {
       if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
-        navigator.mediaSession.setActionHandler("play", applyPiPPlay);
-        navigator.mediaSession.setActionHandler("pause", applyPiPPause);
+        const ms = navigator.mediaSession;
+        ms.setActionHandler("play", applyPiPPlay);
+        ms.setActionHandler("pause", applyPiPPause);
+        // Fone/controle Bluetooth e notificação: seek e episódio.
+        ms.setActionHandler("seekbackward", (d: any) => mediaSeekRelativeRef.current(-(d?.seekOffset || 10)));
+        ms.setActionHandler("seekforward", (d: any) => mediaSeekRelativeRef.current(d?.seekOffset || 10));
+        ms.setActionHandler("seekto", (d: any) => {
+          if (typeof d?.seekTime === "number" && Number.isFinite(d.seekTime)) {
+            mediaSeekRelativeRef.current(d.seekTime - currentTimeRef.current);
+          }
+        });
+        ms.setActionHandler("nexttrack", () => {
+          const ep = mediaEpisodeRef.current;
+          if (ep.onEpisodeChange && (!ep.totalEpisodes || ep.episode < ep.totalEpisodes)) {
+            ep.onEpisodeChange(ep.episode + 1);
+          }
+        });
+        ms.setActionHandler("previoustrack", () => {
+          const ep = mediaEpisodeRef.current;
+          if (ep.onEpisodeChange && ep.episode > 1) ep.onEpisodeChange(ep.episode - 1);
+        });
       }
     } catch {}
 
     return () => {
       window.removeEventListener("pipControlAction", handlePiPControlAction);
+      window.removeEventListener("playinfinity:app_stopped", pauseForBackground);
+      window.removeEventListener("playinfinity:audio_noisy", pauseForBackground);
       try {
         if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
-          navigator.mediaSession.setActionHandler("play", null);
-          navigator.mediaSession.setActionHandler("pause", null);
+          const ms = navigator.mediaSession;
+          ms.setActionHandler("play", null);
+          ms.setActionHandler("pause", null);
+          ms.setActionHandler("seekbackward", null);
+          ms.setActionHandler("seekforward", null);
+          ms.setActionHandler("seekto", null);
+          ms.setActionHandler("nexttrack", null);
+          ms.setActionHandler("previoustrack", null);
+          ms.metadata = null;
         }
       } catch {}
     };
   }, [sendCommand, cancelOptimisticSeek]);
+
+  // Metadata + posição da MediaSession: sem isso a notificação de
+  // mídia (web/PWA/fone) era genérica e sem barra de progresso.
+  useEffect(() => {
+    try {
+      if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
+      const artworkUrl = posterUrl || backdropUrl || imageUrl;
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: isSeries ? `${title} · T${season}:E${episode}` : title,
+        artist: "Play Infinity",
+        artwork: artworkUrl ? [{ src: artworkUrl, sizes: "512x512", type: "image/jpeg" }] : [],
+      });
+    } catch {}
+  }, [title, isSeries, season, episode, posterUrl, backdropUrl, imageUrl]);
+  useEffect(() => {
+    try {
+      if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession?.setPositionState) return;
+      const pos = sanitizeMediaPosition({
+        durationSec: playerStatus.duration,
+        positionSec: playerStatus.currentTime,
+        playbackRate: playerStatus.playbackRate,
+      });
+      if (pos) navigator.mediaSession.setPositionState(pos);
+    } catch {}
+  }, [playerStatus.duration, playerStatus.currentTime, playerStatus.playbackRate, playerStatus.paused]);
 
   const resumeIfPausedByWake = useCallback(() => {
     if (pausedByWakeRef.current) {
@@ -1591,6 +1708,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             : isSubtitled(current) && !isDubbed(current)
           : false;
         if (!wantDubbed) chooseSubtitle("on");
+        if (alreadyMatches) break; // já no áudio pedido: no-op, sem recarregar
         if (target && onServerChange) {
           flushProgressRef.current();
           onServerChange(target.key);
@@ -1602,8 +1720,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         break;
       }
       case 'SET_SPEED': {
-        const rate = command?.playbackRate;
-        if (typeof rate === 'number' && rate > 0) {
+        const rawRate = command?.playbackRate;
+        if (typeof rawRate === 'number' && rawRate > 0) {
+          const rate = applyUserPlaybackRate(rawRate);
           sendCommand({ type: "SET_PLAYBACK_RATE", rate });
           setPlayerStatus(prev => ({ ...prev, playbackRate: rate }));
         }
@@ -1775,9 +1894,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         (msgType === "PLAYER_EVENT" && e.data.data?.event === "ended");
       if (isEndedMessage) {
         const snap = lastProgressSnapshotRef.current;
-        const msSinceChange = Date.now() - sourceChangedAtRef.current.atMs;
-        const nearEnd = !!snap && isCompletedPosition(snap.displayedTime, snap.duration);
-        if (snap && snap.identity === currentIdentityRef.current && (msSinceChange >= 3000 || nearEnd)) {
+        const nearEnd = !!snap && isCompletedPosition(snap.displayedTime, snap.duration, {
+          creditsStartSeconds: snap.creditsStartSec,
+        });
+        if (snap && snap.identity === currentIdentityRef.current && nearEnd) { // ended espúrio longe do fim não marca concluído
           endedIdentityRef.current = snap.identity;
           pendingSeekProgressRef.current = null;
           userSeekSavePendingRef.current = null;
@@ -1796,6 +1916,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               season: snap.season,
               episode: snap.episode,
               episodeTitle: snap.episodeTitle,
+              creditsStartSeconds: snap.creditsStartSec,
               currentTime: snap.duration,
               duration: snap.duration,
               imageUrl: snap.imageUrl,
@@ -1804,6 +1925,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               quality: snap.quality,
               isAnime: snap.isAnime,
               serverKey: snap.serverKey,
+              profileId: snap.profileId,
             });
           }
           setPlayerStatus((prev) => ({
@@ -2104,6 +2226,69 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     return () => clearInterval(watchdog);
   }, [hasEverSynced, playerStatus.paused]);
 
+  // Consumo do isSyncStale (antes calculado e ignorado): stall no meio
+  // sem status vira recuperação com orçamento em etapas — probe de
+  // status, nudge leve (seek+play) e só então fallback de servidor via
+  // WATCHPLAY_ERROR (o modal aplica orçamento de reload/posição/dublado).
+  // Pausa, aba oculta, player externo e coberturas de seek/retomada (com
+  // watchdog próprio) nunca contam como stall punível.
+  const syncStaleRecoveryRef = useRef<{ startedAt: number; actionsTaken: number }>({ startedAt: 0, actionsTaken: 0 });
+  useEffect(() => {
+    if (!isSyncStale) {
+      syncStaleRecoveryRef.current = { startedAt: 0, actionsTaken: 0 };
+      return;
+    }
+    if (!syncStaleRecoveryRef.current.startedAt) {
+      syncStaleRecoveryRef.current = { startedAt: Date.now(), actionsTaken: 0 };
+    }
+    const tick = () => {
+      if (resumeCover || seekCover) return;
+      const recovery = syncStaleRecoveryRef.current;
+      // Reset por volta de aba oculta zera o relógio com stale ainda
+      // ligado: rearma a contagem em vez de cair direto no fallback.
+      if (!recovery.startedAt) {
+        recovery.startedAt = Date.now();
+        recovery.actionsTaken = 0;
+      }
+      const action = nextSyncStaleAction({
+        elapsedMs: Date.now() - recovery.startedAt,
+        actionsTaken: recovery.actionsTaken,
+        paused: playerStatus.paused,
+        documentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+        externalPlayer: isEffectiveExternal,
+      });
+      if (!action) return;
+      recovery.actionsTaken += 1;
+      if (action === "probe") {
+        sendCommand({ type: "REQUEST_STATUS" });
+      } else if (action === "nudge") {
+        console.warn("[NetflixPlayerSkin] Sem status do player: nudge leve (seek+play) antes de trocar de servidor.");
+        sendCommand({ type: "SEEK_RELATIVE", seconds: 0.01 });
+        sendCommand({ type: "PLAY" });
+        sendCommand({ type: "REQUEST_STATUS" });
+      } else {
+        console.warn("[NetflixPlayerSkin] Player parou de reportar mesmo após probe/nudge. Comutando de servidor...");
+        window.postMessage({ type: "WATCHPLAY_ERROR", reason: "sync_stale_unrecoverable", playerFrameUrl: iframeRef.current?.src }, "*");
+      }
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [isSyncStale, playerStatus.paused, isEffectiveExternal, resumeCover, seekCover, sendCommand, iframeRef]);
+
+  // Volta de aba oculta: status estrangulado em background não é stall —
+  // relógio de stale ganha graça e pede status fresco já.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      lastRealStatusAtRef.current = Date.now();
+      syncStaleRecoveryRef.current = { startedAt: 0, actionsTaken: 0 };
+      sendCommand({ type: "REQUEST_STATUS" });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [sendCommand]);
+
   const { handleUserActivity, handleMouseMoveActivity } = useControlsVisibility({
     isLocked,
     setShowUnlockPrompt,
@@ -2277,13 +2462,33 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     handleUserActivity();
   };
 
-  // Alterar taxa de velocidade
-  const handlePlaybackRate = (rate: number) => {
+  mediaSeekRelativeRef.current = handleSeekRelative;
+
+  // Alterar taxa de velocidade (menu/teclado): persiste na hora.
+  const handlePlaybackRate = (rawRate: number) => {
+    const rate = applyUserPlaybackRate(rawRate);
     sendCommand({ type: "SET_PLAYBACK_RATE", rate });
     setPlayerStatus((p) => ({ ...p, playbackRate: rate }));
     setShowSpeedMenu(false);
     handleUserActivity();
   };
+
+  // Fonte resetou a velocidade sem o usuário pedir (load() interno
+  // volta p/ 1x): reaplica a desejada com throttle. Player externo
+  // fica fora — lá a velocidade é do provedor.
+  useEffect(() => {
+    if (isEffectiveExternal || !hasEverSynced) return;
+    const now = Date.now();
+    if (!shouldReapplyPlaybackRate({
+      desiredRate: desiredPlaybackRateRef.current,
+      reportedRate: playerStatus.playbackRate,
+      nowMs: now,
+      lastUserChangeAtMs: lastRateUserChangeAtRef.current,
+      lastReapplyAtMs: lastRateReapplyAtRef.current,
+    })) return;
+    lastRateReapplyAtRef.current = now;
+    sendCommand({ type: "SET_PLAYBACK_RATE", rate: desiredPlaybackRateRef.current });
+  }, [playerStatus.playbackRate, isEffectiveExternal, hasEverSynced, sendCommand]);
 
   // Controle de Brilho da Netflix (Sol à esquerda - Exibido apenas em Tela Cheia)
   const lastBrightnessValRef = useRef<number | null>(null);
@@ -2356,6 +2561,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
       // focus-trap; Enter segue nativo no botão focado.
       if (showAudioSubtitleModal || showEpisodeDrawer || showSpeedMenu || showShortcutsHelp) return;
+      if (isLocked) return; // tela travada: teclado/controle não age
+      if (!!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if (e.key === "Enter") {
         if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
           e.preventDefault();
@@ -2837,9 +3044,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             controlsVisible && !isLocked ? "opacity-100 translate-y-0 pointer-events-auto" : "opacity-0 translate-y-4 pointer-events-none"
           }`}
           style={{ 
-            paddingBottom: "max(1.5rem, env(safe-area-inset-bottom, 1.5rem))",
-            paddingLeft: "max(0.75rem, env(safe-area-inset-left, 0px))",
-            paddingRight: "max(0.75rem, env(safe-area-inset-right, 0px))"
+            paddingBottom: "calc(max(1.5rem, var(--pi-safe-bottom)) + var(--pi-overscan, 0px))",
+            paddingLeft: "calc(max(0.75rem, var(--pi-safe-left)) + var(--pi-overscan, 0px))",
+            paddingRight: "calc(max(0.75rem, var(--pi-safe-right)) + var(--pi-overscan, 0px))"
           }}
           onClick={(e) => {
             e.stopPropagation();
@@ -3013,12 +3220,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         showEpisodeDrawer={showEpisodeDrawer}
         setShowEpisodeDrawer={setShowEpisodeDrawer}
         availableSeasons={availableSeasons}
-        onSeasonChange={onSeasonChange ? (s) => { flushProgressRef.current(); onSeasonChange(s); } : undefined}
+        onSeasonChange={onSeasonChange ? (s) => { setShowEpisodeDrawer(false); flushProgressRef.current(); onSeasonChange(s); } : undefined}
         season={season}
         episode={episode}
         episodesList={episodesList}
         totalEpisodes={totalEpisodes}
-        onEpisodeChange={onEpisodeChange ? (e) => { flushProgressRef.current(); onEpisodeChange(e); } : undefined}
+        onEpisodeChange={onEpisodeChange ? (e) => { setShowEpisodeDrawer(false); flushProgressRef.current(); onEpisodeChange(e); } : undefined}
         activeDrawerEpisodeRef={activeDrawerEpisodeRef}
         watchedSeriesId={tmdbId ?? mediaId}
       />
@@ -3029,7 +3236,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         displayAudioServers={displayAudioServers}
         serversLoading={serversLoading}
         activeServerKey={activeServerKey}
-        onServerChange={onServerChange ? (k) => { flushProgressRef.current(); onServerChange(k); } : undefined}
+        onServerChange={onServerChange ? (k) => { setShowAudioSubtitleModal(false); flushProgressRef.current(); onServerChange(k); } : undefined}
         selectedServerBtnRef={selectedServerBtnRef}
         selectedSubtitle={selectedSubtitle}
         chooseSubtitle={chooseSubtitle}

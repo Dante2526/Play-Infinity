@@ -47,6 +47,11 @@ import {
   TravelQueueItem
 } from "../services/smartDownloads";
 
+// Blob URL offline em reprodução: escopo de módulo (não da página)
+// p/ revogar a anterior mesmo após remontar a página — retenção de
+// no máximo 1 arquivo, sem matar o playback no unmount.
+let activeOfflineBlobUrl: string | null = null;
+
 export function DownloadsPage({
 
   onItemClick,
@@ -179,16 +184,12 @@ export function DownloadsPage({
   // PRIMEIRO tenta tocar do blob offline (IndexedDB) — se existir, é playback 100% offline.
   // Se não tem blob salvo, faz fallback pra streaming do mixdrop do backend.
   const [isPreparingPlay, setIsPreparingPlay] = useState<string | null>(null);
-  const activeBlobUrlRef = React.useRef<string | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (activeBlobUrlRef.current) {
-        try { URL.revokeObjectURL(activeBlobUrlRef.current); } catch {}
-        activeBlobUrlRef.current = null;
-      }
-    };
-  }, []);
+  // Sem revoke no unmount: o modal/mini-player (irmão no App) pode
+  // seguir tocando este blob depois que a página desmonta — revogar
+  // aqui matava o playback offline no meio. Retenção limitada a 1
+  // URL: a anterior é revogada ao criar a próxima (handlePlay) e o
+  // navegador libera no unload.
 
   const handlePlay = async (item: DownloadHistoryItem) => {
     if (!onPlay) {
@@ -212,11 +213,11 @@ export function DownloadsPage({
           console.log(`[DownloadsPage] Reproduzindo offline (mobile, file://): ${stored.size ? (stored.size / 1024 / 1024).toFixed(1) + 'MB' : '?'} de "${item.title}"`);
         } else if (stored.blob && stored.blob.size > 1024) {
           // Web — cria blob URL a partir do blob no IndexedDB
-          if (activeBlobUrlRef.current) {
-            try { URL.revokeObjectURL(activeBlobUrlRef.current); } catch {}
+          if (activeOfflineBlobUrl) {
+            try { URL.revokeObjectURL(activeOfflineBlobUrl); } catch {}
           }
           playUrl = URL.createObjectURL(stored.blob);
-          activeBlobUrlRef.current = playUrl;
+          activeOfflineBlobUrl = playUrl;
           console.log(`[DownloadsPage] Reproduzindo offline (web, blob): ${(stored.blob.size / 1024 / 1024).toFixed(1)}MB de "${item.title}"`);
         }
 

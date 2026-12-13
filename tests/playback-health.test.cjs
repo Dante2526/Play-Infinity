@@ -41,6 +41,8 @@ test('busy admission control has no queue and bounded cache evicts older entries
   const check = api.createPlaybackHealthCache({ concurrency: 1, timeoutMs: 25, maxEntries: 1 });
   const first = check('a', () => new Promise(() => {}));
   assert.equal((await check('b', async () => result('available'))).reason, 'busy'); await first;
+  // Admissão do órfão só volta após a graça (timeoutMs) — sem furar o teto.
+  await new Promise(r => setTimeout(r, 40));
   let calls = 0;
   const probe = async () => { calls++; return result('available'); };
   await check('b', probe); await check('a', probe); assert.equal(calls, 2);

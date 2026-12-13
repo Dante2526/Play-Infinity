@@ -943,19 +943,32 @@ export function decideLiveFreezeRecovery(input: {
   return elapsed >= 30000 * reloadsUsed ? 'reload' : 'wait';
 }
 
-export interface DashErrorClassification { critical: boolean; manifestOrToken: boolean }
+export interface DashErrorClassification {
+  critical: boolean;
+  manifestOrToken: boolean;
+  /** Categoria 6 do Shaka: DRM/ClearKey recusado ou sem suporte. */
+  drm: boolean;
+  /** Categoria 3 (mídia/decode) ou 4012 (conteúdo sem suporte no navegador). */
+  codecUnsupported: boolean;
+}
 
-/** Shaka: severity 2 = CRITICAL, 1 = RECOVERABLE. Manifest = categoria 4/códigos 4xxx; token = HTTP 401/403/404/410. */
+/** Shaka: severity 2 = CRITICAL, 1 = RECOVERABLE. Manifest = categoria 4/códigos 4xxx; token = HTTP 401/403/404/410; DRM = categoria 6; mídia/decode = categoria 3. */
 export function classifyDashError(detail: any): DashErrorClassification {
-  if (!detail || typeof detail !== 'object') return { critical: true, manifestOrToken: false };
+  if (!detail || typeof detail !== 'object') {
+    return { critical: true, manifestOrToken: false, drm: false, codecUnsupported: false };
+  }
   const severity = Number(detail.severity);
   const category = Number(detail.category);
   const code = Number(detail.code);
   const httpStatus = Array.isArray(detail.data) ? Number(detail.data[1]) : NaN;
+  const drm = category === 6 || (code >= 6000 && code < 7000);
+  const codecUnsupported = category === 3 || code === 4012;
   const manifestOrToken =
-    category === 4 || (code >= 4000 && code < 5000) ||
-    [401, 403, 404, 410].includes(httpStatus);
-  return { critical: severity !== 1, manifestOrToken };
+    !drm && !codecUnsupported && (
+      category === 4 || (code >= 4000 && code < 5000) ||
+      [401, 403, 404, 410].includes(httpStatus)
+    );
+  return { critical: severity !== 1, manifestOrToken, drm, codecUnsupported };
 }
 
 /**

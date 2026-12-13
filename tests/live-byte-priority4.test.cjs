@@ -226,7 +226,7 @@ test('wiring: embed sem overlay eterno, controles honestos, override manual', ()
   const probe = read('src/hooks/useEmbedProbe.ts');
   // Embed tratado antes do retorno por video null.
   assert.ok(modal.indexOf('if (isEmbedStream) {') < modal.indexOf('const video = videoRef.current;\n    if (!video || !streamUrl) return;'));
-  assert.match(modal, /!isEmbedStream && isLoading && !isPlaying/);
+  assert.match(modal, /!isEmbedStream && isLoading && \(/);
   assert.match(modal, /embedControlNotice/);
   assert.match(modal, /&_r=\$\{reloadNonce\}/);
   assert.match(controls, /disabled=\{isEmbedStream\}/);

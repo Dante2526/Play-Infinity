@@ -87,8 +87,12 @@ export function isCompletedPosition(
  * Tempo a gravar: posição concluída grava a duração cheia (completed no
  * histórico, qualquer que seja o limiar interno dele); senão, o tempo.
  */
-export function completedSaveTime(timeSec: number, durationSec: number): number {
-  return isCompletedPosition(timeSec, durationSec) ? durationSec : timeSec;
+export function completedSaveTime(
+  timeSec: number,
+  durationSec: number,
+  options?: CompletedPositionOptions,
+): number {
+  return isCompletedPosition(timeSec, durationSec, options) ? durationSec : timeSec;
 }
 
 /** Retomada fria: posição inicial >10s recua 5s; inválida vira 0. */

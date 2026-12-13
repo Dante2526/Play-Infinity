@@ -79,7 +79,7 @@ export const SkinTopBar = React.memo(function SkinTopBar({
       ======================================================== */}
   {!isMiniPlayer && (
     <div
-      className={`absolute top-0 left-0 right-0 z-20 px-3 sm:px-6 pt-[max(0.625rem,env(safe-area-inset-top))] sm:pt-[max(1rem,env(safe-area-inset-top))] [padding-left:max(0.75rem,env(safe-area-inset-left))] [padding-right:max(0.75rem,env(safe-area-inset-right))] flex items-center justify-between gap-2 sm:gap-4 transition-all duration-300 ${
+      className={`absolute top-0 left-0 right-0 z-20 px-3 sm:px-6 pt-[calc(max(0.625rem,var(--pi-safe-top))+var(--pi-overscan,0px))] sm:pt-[calc(max(1rem,var(--pi-safe-top))+var(--pi-overscan,0px))] [padding-left:calc(max(0.75rem,var(--pi-safe-left))+var(--pi-overscan,0px))] [padding-right:calc(max(0.75rem,var(--pi-safe-right))+var(--pi-overscan,0px))] flex items-center justify-between gap-2 sm:gap-4 transition-all duration-300 ${
         controlsVisible && !isLocked ? "opacity-100 translate-y-0 pointer-events-auto" : "opacity-0 -translate-y-4 pointer-events-none"
       }`}
     >

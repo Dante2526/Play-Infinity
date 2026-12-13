@@ -38,16 +38,33 @@ export function createPlaybackHealthCache(options: { timeoutMs?: number; concurr
     active++;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let released = false;
+    let pending: Promise<PlaybackHealthResult>;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      active--;
+      if (inflight.get(key) === pending) inflight.delete(key);
+    };
+    const work = Promise.resolve().then(() => probe(controller.signal))
+      .catch(() => ({ state: 'unknown' as const, reason: 'network' }));
+    // Slot de admissão só volta quando o probe real termina (ou o teto do
+    // órfão vence): liberar no timeout com probe ainda rodando furava o
+    // teto de concorrência sob carga, igual ao pool de fontes.
+    void work.then(release, release);
     const deadline = new Promise<Omit<PlaybackHealthResult, 'checkedAt'>>(resolve => {
       timer = setTimeout(() => {
         controller.abort();
         resolve({ state: 'unknown', reason: 'timeout' });
+        if (!released) {
+          graceTimer = setTimeout(release, options.timeoutMs ?? 7000);
+          if (typeof (graceTimer as any)?.unref === 'function') (graceTimer as any).unref();
+        }
       }, options.timeoutMs ?? 7000);
     });
-    const pending = Promise.race([
-      Promise.resolve().then(() => probe(controller.signal)).catch(() => ({ state: 'unknown' as const, reason: 'network' })),
-      deadline,
-    ]).then(result => {
+    pending = Promise.race([work, deadline]).then(result => {
       const value = { ...result, checkedAt: Date.now() };
       if (cache.size >= (options.maxEntries ?? 2000)) cache.delete(cache.keys().next().value!);
       cache.set(key, { result: value, expires: Date.now() + (result.state === 'available' ? 60000 : 15000) });
@@ -55,8 +72,6 @@ export function createPlaybackHealthCache(options: { timeoutMs?: number; concurr
     }).finally(() => {
       clearTimeout(timer);
       controller.abort();
-      active--;
-      inflight.delete(key);
     });
     inflight.set(key, pending);
     return pending;

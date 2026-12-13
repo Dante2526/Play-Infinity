@@ -1005,7 +1005,15 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
     const m3u8 = validation.m3u8;
     if (!m3u8) {
       if (!isTestEnv && rejectedHosts.length) console.warn("[byse] Fontes HLS rejeitadas pela allowlist:", [...new Set(rejectedHosts)].join(", "));
-      throw new Error('Nenhuma fonte HLS BYSE disponível');
+      // Validação só falhou por transitório (429/5xx/rede): o erro carrega
+      // o sinal pra seleção não tratar como ausência nem descer de áudio.
+      const unavailable = new Error(
+        validation.transient
+          ? 'Nenhuma fonte HLS BYSE disponível (503)'
+          : 'Nenhuma fonte HLS BYSE disponível',
+      ) as Error & { transient?: boolean; status?: number };
+      if (validation.transient) { unavailable.transient = true; unavailable.status = 503; }
+      throw unavailable;
     }
 
     recordByseHostSuccess(N1);
@@ -1086,7 +1094,12 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
     );
   }
 
-  if (byseResolveInflight.size >= 6) throw new Error('BYSE ocupado');
+  if (byseResolveInflight.size >= 6) {
+    // Fila cheia é busy transitório, não ausência: sinal explícito pro pool.
+    const busy = new Error('BYSE ocupado') as Error & { busy?: boolean; status?: number };
+    busy.busy = true; busy.status = 429;
+    throw busy;
+  }
 
   return startByseResolution(cleanId, refresh);
 

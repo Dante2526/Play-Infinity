@@ -34,6 +34,16 @@ function fullRange(count: number): number[] {
 const clientAvailabilityCache = new Map<string, { timestamp: number; episodes: number[]; verifiedFromCatalog: boolean }>();
 const clientSeasonsCache = new Map<string, { timestamp: number; seasons: number[] }>();
 const clientPlayableCache = new Map<string, boolean>();
+// Tetos FIFO: TTL só invalidava a leitura, nunca removia — sessão
+// longa (home + maratona) acumulava entrada por título/temporada.
+const AVAILABILITY_CACHE_MAX = 200;
+const SEASONS_CACHE_MAX = 200;
+const PLAYABLE_CACHE_MAX = 2000;
+function setCapped<K, V>(cache: Map<K, V>, key: K, value: V, max: number): void {
+  if (cache.has(key)) cache.delete(key);
+  while (cache.size >= max) cache.delete(cache.keys().next().value!);
+  cache.set(key, value);
+}
 function getClientPlayableCacheKey(id: number, type?: string): string {
   if (type === 'movie') return `movie:${id}`;
   if (type === 'tv' || type === 'series') return `tv:${id}`;
@@ -98,7 +108,7 @@ export async function checkPlayableBatch(items: PlayableCheckItem[]): Promise<Se
         }
 
         const cacheKey = getClientPlayableCacheKey(item.id, item.type);
-        clientPlayableCache.set(cacheKey, isPlayable);
+        setCapped(clientPlayableCache, cacheKey, isPlayable, PLAYABLE_CACHE_MAX);
         if (isPlayable) {
           result.add(item.id);
         }
@@ -148,10 +158,10 @@ export async function getAvailableSeasonsForSeries(
     if (res.ok) {
       const data = await res.json();
       if (data && data.success && Array.isArray(data.seasons) && data.seasons.length > 0) {
-        clientSeasonsCache.set(cacheKey, {
+        setCapped(clientSeasonsCache, cacheKey, {
           timestamp: Date.now(),
           seasons: data.seasons,
-        });
+        }, SEASONS_CACHE_MAX);
         return data.seasons;
       }
     }
@@ -211,11 +221,11 @@ export async function getAvailableEpisodes(
         requested: totalSeasonEpisodes,
         season,
       };
-      clientAvailabilityCache.set(cacheKey, {
+      setCapped(clientAvailabilityCache, cacheKey, {
         timestamp: Date.now(),
         episodes: info.episodes,
         verifiedFromCatalog: info.verifiedFromCatalog,
-      });
+      }, AVAILABILITY_CACHE_MAX);
       return info;
     }
   } catch (err) {

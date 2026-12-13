@@ -47,6 +47,7 @@ export { parseEpisodesListSeason, parseVideoboxSearchLinks, cleanCatalogFileId, 
 
 import { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie } from "../services/playbackChecks";
 export { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie } from "../services/playbackChecks";
+export { verifyWatchPlayerHtmlStreamVerdict } from "../services/playbackChecks";
 
 // Resolvers live e fontes de catálogo (Fase 4): implementação em
 // server/services/{vizerResolver,encontreiResolver,catalogueSources}.ts;

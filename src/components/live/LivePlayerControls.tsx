@@ -18,6 +18,7 @@ import {
 import type { LiveChannel } from '../../data/liveChannels';
 import { ChannelLogo } from '../ChannelLogo';
 import { LiveServerMenu, type LiveServerMenuProps } from './LiveServerMenu';
+import { LiveQualityMenu, type LiveQualityMenuProps } from './LiveQualityMenu';
 
 // Top/bottom bars do player ao vivo (presentacional: só props/callbacks).
 // A gaveta de canais entra como children entre as duas barras, preservando
@@ -40,6 +41,8 @@ interface LivePlayerControlsProps {
   /** Embed cross-origin: play/mudo/volume não são controláveis daqui. */
   isEmbedStream?: boolean;
   serverMenuProps: LiveServerMenuProps;
+  /** Qualidade manual HLS; ausente/1 nível = menu não aparece. */
+  qualityMenuProps?: LiveQualityMenuProps;
   onClose: () => void;
   onToggleChannelList: () => void;
   onPrevChannel: () => void;
@@ -69,6 +72,7 @@ export const LivePlayerControls: React.FC<LivePlayerControlsProps> = ({
   showCastButton,
   isEmbedStream = false,
   serverMenuProps,
+  qualityMenuProps,
   onClose,
   onToggleChannelList,
   onPrevChannel,
@@ -240,6 +244,7 @@ style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
     </button>
 
     <LiveServerMenu {...serverMenuProps} />
+    {qualityMenuProps && <LiveQualityMenu {...qualityMenuProps} />}
   </div>
 
   {/* Lado Direito: PiP, Fullscreen */}

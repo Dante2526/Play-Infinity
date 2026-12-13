@@ -271,6 +271,7 @@ export function useProgressScrubber({
       window.addEventListener("touchmove", handleGlobalTouchMove, { passive: false });
       window.addEventListener("touchend", handleGlobalTouchEnd);
       window.addEventListener("touchcancel", handleGlobalTouchCancel);
+      window.addEventListener("blur", handleGlobalTouchCancel); // alt-tab/soltar fora cancela, sem seek surpresa
     }
 
     return () => {
@@ -279,6 +280,7 @@ export function useProgressScrubber({
       window.removeEventListener("touchmove", handleGlobalTouchMove);
       window.removeEventListener("touchend", handleGlobalTouchEnd);
       window.removeEventListener("touchcancel", handleGlobalTouchCancel);
+      window.removeEventListener("blur", handleGlobalTouchCancel);
     };
   }, [isScrubbing, getTimeFromEvent, duration]);
 
