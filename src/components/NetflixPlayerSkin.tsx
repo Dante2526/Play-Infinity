@@ -12,7 +12,20 @@ import {
 } from "lucide-react";
 import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
 import type { ParsedVoiceCommand, PlayerVoiceAction } from "../utils/voiceCommandParser";
-import { savePlaybackProgress, playbackIdentityKey, shouldSaveProgressForIdentity } from "../services/playbackHistory";
+import { savePlaybackProgress, getItemPlayback, playbackIdentityKey, shouldSaveProgressForIdentity, flushPlaybackHistoryCloud } from "../services/playbackHistory";
+import {
+  classifyPendingSeekTick,
+  completedSaveTime,
+  hasLandedNearExpected,
+  isCompletedPosition,
+  isFiniteSec,
+  isStaleIdentityTick,
+  isValidSavePosition,
+  nextPendingSeek,
+  resolveSavePosition,
+  shouldBlockRegressiveSave,
+  type PendingSeek,
+} from "../hooks/playerProgressGuards";
 import { Capacitor } from "@capacitor/core";
 import { computeNextEpisode, formatTime } from "../utils/playerIntegration";
 import { useControlsVisibility } from "../hooks/useControlsVisibility";
@@ -201,6 +214,12 @@ export interface NetflixPlayerSkinProps {
     toSec: number;
     auto: boolean;
   }) => void;
+  /** Posição esperada da fonte recém-carregada (retomada fria já com
+   * recuo, troca de servidor/fallback sem recuo): arma o guard
+   * anti-regressão — fonte que ignora o seek e toca do zero não
+   * sobrescreve a posição salva nos primeiros segundos. `key` muda a
+   * cada carga de fonte. Ausente = skin consulta o histórico salvo. */
+  resumeGuard?: { key: string; expectedPositionSec: number };
 }
 
 export interface NextMovieInfo {
@@ -285,6 +304,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onResumeIntent,
   onResumeTelemetry,
   initialBrightness,
+  resumeGuard,
 }) => {
   const isEffectiveExternal = Boolean(isExternalPlayer || passThroughClicks);
 
@@ -508,8 +528,31 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const optimisticSeekRef = useRef<OptimisticSeekState | null>(null);
   // Seek ainda não confirmado pelo player: progresso NUNCA grava o
   // destino otimista (seek que falha + fechar marcava o destino como
-  // assistido); flush usa a origem até confirmar.
-  const pendingSeekProgressRef = useRef<{ originSec: number; targetSec: number; atMs: number } | null>(null);
+  // assistido); flush usa a origem até confirmar. Seeks encadeados
+  // mantêm a origem = última posição confirmada (playerProgressGuards).
+  const pendingSeekProgressRef = useRef<PendingSeek | null>(null);
+  // Seek do usuário aguardando a 1ª gravação pós-confirmação: essa
+  // gravação vai com explicitSeek:true p/ a anti-regressão do histórico
+  // liberar na hora (seek p/ trás intencional não fica 30s bloqueado).
+  const userSeekSavePendingRef = useRef<{ identity: string } | null>(null);
+  // Última posição CONFIRMADA por tick real do player (nunca otimista):
+  // é o que o save grava quando o pending expira sem confirmar.
+  const confirmedPositionRef = useRef<{ identity: string; timeSec: number; atMs: number } | null>(null);
+  // Guard anti-regressão da fonte recém-carregada (retomada/troca de
+  // servidor): tick "tocando do zero" não sobrescreve a posição salva.
+  const antiRegressionRef = useRef<{
+    identity: string;
+    key: string;
+    expectedSec: number;
+    firstTickAtMs: number | null;
+    landed: boolean;
+  } | null>(null);
+  // Troca de identidade/servidor: tick residual da fonte antiga logo
+  // após a troca não grava no conteúdo novo.
+  const sourceChangedAtRef = useRef<{ identity: string; atMs: number }>({ identity: "", atMs: 0 });
+  // Identidade que já gravou completed via ended: flush posterior
+  // (troca de episódio) não sobrescreve com posição anterior.
+  const endedIdentityRef = useRef<string>("");
   const [seekWatchNonce, setSeekWatchNonce] = useState(0);
 
   const syncSeekCover = useCallback((state: OptimisticSeekState | null) => {
@@ -540,10 +583,19 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     targetSec: number,
     wasPlaying: boolean,
   ) => {
+    if (!isFiniteSec(originSec) || !isFiniteSec(targetSec) || targetSec < 0) return;
     seekOriginTimeRef.current = originSec;
     lastSeekTargetRef.current = targetSec;
     lastSeekTimeRef.current = Date.now();
-    pendingSeekProgressRef.current = { originSec, targetSec, atMs: Date.now() };
+    // Encadeado: origem segue a última confirmada, não o destino
+    // otimista intermediário exibido na timeline.
+    pendingSeekProgressRef.current = nextPendingSeek(pendingSeekProgressRef.current, {
+      originSec,
+      targetSec,
+      atMs: Date.now(),
+      identity: currentIdentityRef.current,
+    });
+    userSeekSavePendingRef.current = { identity: currentIdentityRef.current };
     // Cobertura nunca é imediata: só buffering real além do limiar liga
     // (syncSeekCover via observação/watchdog). Retomada longa já cobre a
     // tela e player externo não tem skin: sem segunda cobertura.
@@ -765,7 +817,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     resumeRef.current = null;
     setResumeCover(null);
     cancelOptimisticSeek();
-    pendingSeekProgressRef.current = null;
+    // Pending NÃO limpa aqui: o efeito de transição grava a origem do
+    // episódio anterior antes de descartar o seek não confirmado.
     pausedSinceRef.current = 0;
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
@@ -778,7 +831,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     resumeRef.current = null;
     setResumeCover(null);
     cancelOptimisticSeek();
-    pendingSeekProgressRef.current = null;
+    // Pending atravessa a troca de servidor/fallback: grava a origem,
+    // nunca o destino otimista, até a fonte nova confirmar posição.
     pausedSinceRef.current = 0;
     setIsSeekingTransition(false);
     lastSeekTimeRef.current = 0;
@@ -867,57 +921,224 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   };
 
   // Salvamento contínuo do progresso para a fileira "Continue Assistindo"
+  // Snapshot do conteúdo/fonte: flush de troca de episódio/servidor grava
+  // o registro ANTERIOR (identidade/título/servidor dele), não o novo.
+  interface ProgressSnapshot {
+    identity: string;
+    statusIdentity?: string;
+    mediaId?: string | number;
+    tmdbId?: number;
+    imdbId?: string;
+    title: string;
+    isSeries: boolean;
+    season: number;
+    episode: number;
+    episodeTitle?: string;
+    duration: number;
+    displayedTime: number;
+    serverKey?: string;
+    imageUrl?: string;
+    backdropUrl?: string;
+    posterUrl?: string;
+    quality?: string;
+    isAnime?: boolean;
+  }
   const lastSavedTimeRef = useRef<number>(0);
   const lastSavedServerKeyRef = useRef<string | undefined>(undefined);
   const lastSavedIdentityRef = useRef<string | undefined>(undefined);
-  // Flush imediato (pausar/fechar/ocultar/desmontar): sem ele, os
-  // últimos <4s se perdiam. Com seek não confirmado, grava a ORIGEM,
-  // nunca o destino otimista.
-  const flushProgressRef = useRef<() => void>(() => {});
-  flushProgressRef.current = () => {
-    if (!mediaId || playerStatus.duration <= 0) return;
-    if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
-    const pending = pendingSeekProgressRef.current;
-    const timeToSave = pending ? pending.originSec : playerStatus.currentTime;
-    if (timeToSave < 2) return;
-    if (lastSavedIdentityRef.current === currentIdentity &&
+  const lastProgressSnapshotRef = useRef<ProgressSnapshot | null>(null);
+  const buildProgressSnapshot = (): ProgressSnapshot => ({
+    identity: currentIdentity,
+    statusIdentity: playerStatus.identity,
+    mediaId,
+    tmdbId,
+    imdbId,
+    title,
+    isSeries,
+    season,
+    episode,
+    // Título do episódio atual quando a lista da temporada já chegou.
+    episodeTitle: isSeries
+      ? episodesList?.find((ep) => ep.episode_number === episode)?.name
+      : undefined,
+    duration: playerStatus.duration,
+    displayedTime: playerStatus.currentTime,
+    serverKey: activeServerKey,
+    imageUrl,
+    backdropUrl,
+    posterUrl,
+    quality,
+    isAnime,
+  });
+  // Grava posição já resolvida (honesta): valida NaN/time>duration,
+  // concluído (>=95% ou restam <60s) grava a duração cheia.
+  const saveSnapshotPosition = (snap: ProgressSnapshot, timeSec: number, force = false, explicitSeek = false) => {
+    if (!snap.mediaId || timeSec < 2) return;
+    if (!isValidSavePosition(timeSec, snap.duration)) return;
+    const timeToSave = completedSaveTime(timeSec, snap.duration);
+    if (!force &&
+        lastSavedIdentityRef.current === snap.identity &&
         Math.abs(timeToSave - lastSavedTimeRef.current) < 0.5 &&
-        activeServerKey === lastSavedServerKeyRef.current) return;
-    lastSavedIdentityRef.current = currentIdentity;
+        snap.serverKey === lastSavedServerKeyRef.current) return;
+    lastSavedIdentityRef.current = snap.identity;
     lastSavedTimeRef.current = timeToSave;
-    lastSavedServerKeyRef.current = activeServerKey;
+    lastSavedServerKeyRef.current = snap.serverKey;
+    if (explicitSeek && userSeekSavePendingRef.current?.identity === snap.identity) {
+      userSeekSavePendingRef.current = null;
+    }
     savePlaybackProgress({
-      id: tmdbId || mediaId,
-      tmdbId,
-      imdbId,
-      title,
-      type: isSeries ? "series" : "movie",
-      season,
-      episode,
+      id: snap.tmdbId || snap.mediaId,
+      tmdbId: snap.tmdbId,
+      imdbId: snap.imdbId,
+      title: snap.title,
+      type: snap.isSeries ? "series" : "movie",
+      season: snap.season,
+      episode: snap.episode,
+      episodeTitle: snap.episodeTitle,
+      explicitSeek: explicitSeek || undefined,
       currentTime: timeToSave,
-      duration: playerStatus.duration,
-      imageUrl,
-      backdropUrl,
-      posterUrl,
-      quality,
-      isAnime,
-      serverKey: activeServerKey,
+      duration: snap.duration,
+      imageUrl: snap.imageUrl,
+      backdropUrl: snap.backdropUrl,
+      posterUrl: snap.posterUrl,
+      quality: snap.quality,
+      isAnime: snap.isAnime,
+      serverKey: snap.serverKey,
     });
   };
+  // Posição honesta do snapshot: pending ativo => origem; pending
+  // expirado (~9s) => última confirmada; senão a exibida/confirmada.
+  const resolveSnapshotSave = (snap: ProgressSnapshot) => {
+    const pending = pendingSeekProgressRef.current?.identity === snap.identity
+      ? pendingSeekProgressRef.current
+      : null;
+    const confirmed = confirmedPositionRef.current?.identity === snap.identity
+      ? confirmedPositionRef.current.timeSec
+      : null;
+    return resolveSavePosition({
+      displayedTimeSec: snap.displayedTime,
+      pending,
+      confirmedTimeSec: confirmed,
+      nowMs: Date.now(),
+    });
+  };
+  const isRegressiveSave = (snap: ProgressSnapshot, candidateSec: number, usedOrigin: boolean) => {
+    const guard = antiRegressionRef.current;
+    if (!guard || guard.identity !== snap.identity || usedOrigin) return false;
+    return shouldBlockRegressiveSave({
+      candidateSec,
+      expectedSec: guard.expectedSec,
+      guardFirstTickAtMs: guard.firstTickAtMs,
+      nowMs: Date.now(),
+      landed: guard.landed,
+    });
+  };
+  // Flush imediato (pausar/fechar/ocultar/desmontar/trocar episódio ou
+  // servidor): sem ele, os últimos <4s se perdiam. Com seek não
+  // confirmado, grava a ORIGEM, nunca o destino otimista.
+  // explicitSeek só na gravação da posição pós-seek confirmada (nunca
+  // na origem de seek pendente, que é a posição anterior ao seek).
+  const explicitSeekFor = (snap: ProgressSnapshot, usedOrigin: boolean) =>
+    !usedOrigin && userSeekSavePendingRef.current?.identity === snap.identity;
+  const flushSnapshot = (snap: ProgressSnapshot) => {
+    if (!snap.mediaId) return;
+    if (endedIdentityRef.current === snap.identity) return;
+    if (!shouldSaveProgressForIdentity(snap.statusIdentity, snap.identity)) return;
+    const resolved = resolveSnapshotSave(snap);
+    if (resolved.timeSec === null || resolved.timeSec < 2) return;
+    if (isRegressiveSave(snap, resolved.timeSec, resolved.usedOrigin)) return;
+    saveSnapshotPosition(snap, resolved.timeSec, false, explicitSeekFor(snap, resolved.usedOrigin));
+  };
+  const flushProgressRef = useRef<() => void>(() => {});
+  flushProgressRef.current = () => flushSnapshot(buildProgressSnapshot());
   useEffect(() => {
     if (playerStatus.paused) flushProgressRef.current();
   }, [playerStatus.paused]);
   useEffect(() => {
-    const onHidden = () => { if (document.visibilityState === "hidden") flushProgressRef.current(); };
-    const onPageHide = () => flushProgressRef.current();
+    // Ordem local -> nuvem: primeiro grava a posição no histórico
+    // local (flush), só então dispara o flush da nuvem — o listener
+    // global do serviço pode rodar antes e não enxergar este save;
+    // este segundo flush (imediato/enfileirado) garante o envio.
+    const flushLocalThenCloud = () => {
+      flushProgressRef.current();
+      void flushPlaybackHistoryCloud();
+    };
+    const onHidden = () => { if (document.visibilityState === "hidden") flushLocalThenCloud(); };
+    const onPageHide = () => flushLocalThenCloud();
     document.addEventListener("visibilitychange", onHidden);
     window.addEventListener("pagehide", onPageHide);
     return () => {
       document.removeEventListener("visibilitychange", onHidden);
       window.removeEventListener("pagehide", onPageHide);
-      flushProgressRef.current();
+      flushLocalThenCloud();
     };
   }, []);
+  // Troca de episódio/título/servidor (manual, autoplay, fallback):
+  // flush do snapshot anterior ANTES de qualquer save do novo; pending
+  // de episódio antigo morre depois do flush, pending de troca de
+  // servidor atravessa (origem) até a fonte nova confirmar.
+  useEffect(() => {
+    const snap = buildProgressSnapshot();
+    const prev = lastProgressSnapshotRef.current;
+    if (prev && (prev.identity !== snap.identity || prev.serverKey !== snap.serverKey)) {
+      flushSnapshot(prev);
+      sourceChangedAtRef.current = { identity: snap.identity, atMs: Date.now() };
+      if (prev.identity !== snap.identity) {
+        pendingSeekProgressRef.current = null;
+        userSeekSavePendingRef.current = null;
+        confirmedPositionRef.current = null;
+      } else {
+        const expected = resolveSnapshotSave(prev).timeSec ?? prev.displayedTime;
+        if (isFiniteSec(expected) && expected > 10) {
+          antiRegressionRef.current = {
+            identity: snap.identity,
+            key: `server:${snap.serverKey}:${Date.now()}`,
+            expectedSec: expected,
+            firstTickAtMs: null,
+            landed: false,
+          };
+        }
+      }
+    }
+    lastProgressSnapshotRef.current = snap;
+  });
+  // Arma o anti-regressão da fonte nova: prop do modal (retomada fria
+  // com recuo / troca de servidor sem recuo) ou, standalone, histórico.
+  const resumeGuardKey = resumeGuard?.key;
+  const resumeGuardExpected = resumeGuard?.expectedPositionSec;
+  useEffect(() => {
+    if (resumeGuardKey !== undefined) {
+      antiRegressionRef.current = isFiniteSec(resumeGuardExpected) && resumeGuardExpected > 10
+        ? {
+            identity: currentIdentity,
+            key: resumeGuardKey,
+            expectedSec: resumeGuardExpected,
+            firstTickAtMs: null,
+            landed: false,
+          }
+        : null;
+      return;
+    }
+    try {
+      const item =
+        (tmdbId ? getItemPlayback(tmdbId, isSeries ? "series" : "movie", season, episode) : null) ||
+        (mediaId ? getItemPlayback(mediaId, isSeries ? "series" : "movie", season, episode) : null);
+      const itemMatchesIdentity = !!item && (!isSeries ||
+        item.season === undefined || item.episode === undefined ||
+        (Number(item.season) === season && Number(item.episode) === episode));
+      antiRegressionRef.current = item && itemMatchesIdentity && item.currentTime > 10 && !item.completed
+        ? {
+            identity: currentIdentity,
+            key: `history:${currentIdentity}`,
+            expectedSec: item.currentTime,
+            firstTickAtMs: null,
+            landed: false,
+          }
+        : null;
+    } catch {
+      antiRegressionRef.current = null;
+    }
+  }, [resumeGuardKey, resumeGuardExpected, currentIdentity, tmdbId, mediaId, isSeries, season, episode]);
   useEffect(() => {
     // Troca de episódio/título: zera o marcador de save para o diff de 4s
     // não ser medido contra o tempo do conteúdo anterior.
@@ -926,33 +1147,22 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       lastSavedTimeRef.current = 0;
       lastSavedServerKeyRef.current = activeServerKey;
     }
-    if (!mediaId || playerStatus.duration <= 0 || playerStatus.currentTime < 2) return;
+    if (!mediaId || playerStatus.currentTime < 2) return;
     // Status ainda é do episódio/título anterior (props já trocaram, o
     // iframe novo ainda não reportou): nunca salvar neste registro.
     if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
-    // Destino de seek otimista não confirmado não é progresso real.
-    if (pendingSeekProgressRef.current) return;
+    if (endedIdentityRef.current === currentIdentity) return;
+    const snap = buildProgressSnapshot();
+    const resolved = resolveSnapshotSave(snap);
+    // Destino de seek otimista não confirmado não é progresso real;
+    // expirado o pending (~9s), grava a última posição confirmada.
+    if (resolved.pendingActive) return;
+    if (resolved.timeSec === null || resolved.timeSec < 2) return;
+    if (!isValidSavePosition(resolved.timeSec, snap.duration)) return;
+    if (isRegressiveSave(snap, resolved.timeSec, resolved.usedOrigin)) return;
     const serverChanged = Boolean(activeServerKey && activeServerKey !== lastSavedServerKeyRef.current);
-    if (Math.abs(playerStatus.currentTime - lastSavedTimeRef.current) >= 4 || serverChanged) {
-      lastSavedTimeRef.current = playerStatus.currentTime;
-      lastSavedServerKeyRef.current = activeServerKey;
-      savePlaybackProgress({
-        id: tmdbId || mediaId,
-        tmdbId,
-        imdbId,
-        title,
-        type: isSeries ? "series" : "movie",
-        season,
-        episode,
-        currentTime: playerStatus.currentTime,
-        duration: playerStatus.duration,
-        imageUrl,
-        backdropUrl,
-        posterUrl,
-        quality,
-        isAnime,
-        serverKey: activeServerKey,
-      });
+    if (Math.abs(resolved.timeSec - lastSavedTimeRef.current) >= 4 || serverChanged) {
+      saveSnapshotPosition(snap, resolved.timeSec, false, explicitSeekFor(snap, resolved.usedOrigin));
     }
   }, [playerStatus.currentTime, playerStatus.duration, playerStatus.identity, currentIdentity, mediaId, tmdbId, imdbId, title, isSeries, season, episode, imageUrl, backdropUrl, posterUrl, quality, isAnime, activeServerKey]);
 
@@ -1286,6 +1496,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           targetEpisode !== episode &&
           (!totalEpisodes || targetEpisode <= totalEpisodes)
         ) {
+          flushProgressRef.current();
           onEpisodeChange?.(targetEpisode);
         }
         return;
@@ -1381,6 +1592,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           : false;
         if (!wantDubbed) chooseSubtitle("on");
         if (target && onServerChange) {
+          flushProgressRef.current();
           onServerChange(target.key);
           return; // troca de servidor recarrega a fonte; não retoma a antiga
         }
@@ -1554,6 +1766,54 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         }
         return;
       }
+      // Ended: grava completed (duração cheia) e trava flush posterior
+      // desta identidade — troca de episódio não sobrescreve com a
+      // posição anterior nem com origem de seek pendente. Ended residual
+      // logo após troca rápida (posição longe do fim) é ignorado.
+      const isEndedMessage =
+        msgType === "WATCHPLAY_VIDEO_ENDED" ||
+        (msgType === "PLAYER_EVENT" && e.data.data?.event === "ended");
+      if (isEndedMessage) {
+        const snap = lastProgressSnapshotRef.current;
+        const msSinceChange = Date.now() - sourceChangedAtRef.current.atMs;
+        const nearEnd = !!snap && isCompletedPosition(snap.displayedTime, snap.duration);
+        if (snap && snap.identity === currentIdentityRef.current && (msSinceChange >= 3000 || nearEnd)) {
+          endedIdentityRef.current = snap.identity;
+          pendingSeekProgressRef.current = null;
+          userSeekSavePendingRef.current = null;
+          cancelOptimisticSeek();
+          if (snap.mediaId && isValidSavePosition(snap.duration, snap.duration) && snap.duration >= 2) {
+            confirmedPositionRef.current = { identity: snap.identity, timeSec: snap.duration, atMs: Date.now() };
+            lastSavedIdentityRef.current = snap.identity;
+            lastSavedTimeRef.current = snap.duration;
+            lastSavedServerKeyRef.current = snap.serverKey;
+            savePlaybackProgress({
+              id: snap.tmdbId || snap.mediaId,
+              tmdbId: snap.tmdbId,
+              imdbId: snap.imdbId,
+              title: snap.title,
+              type: snap.isSeries ? "series" : "movie",
+              season: snap.season,
+              episode: snap.episode,
+              episodeTitle: snap.episodeTitle,
+              currentTime: snap.duration,
+              duration: snap.duration,
+              imageUrl: snap.imageUrl,
+              backdropUrl: snap.backdropUrl,
+              posterUrl: snap.posterUrl,
+              quality: snap.quality,
+              isAnime: snap.isAnime,
+              serverKey: snap.serverKey,
+            });
+          }
+          setPlayerStatus((prev) => ({
+            ...prev,
+            paused: true,
+            currentTime: isFiniteSec(prev.duration) && prev.duration > 0 ? prev.duration : prev.currentTime,
+          }));
+        }
+        return;
+      }
       if (
         msgType === "WATCHPLAY_STATUS" ||
         msgType === "PLAYER_STATUS" ||
@@ -1575,7 +1835,53 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           setHasEverSynced((prev) => (prev ? prev : true));
         }
 
-        const incomingTime = typeof data.currentTime === "number" ? data.currentTime : null;
+        // Tick inválido (NaN/Infinity/negativo ou além da duração) não
+        // vira posição: só sinais discretos (paused/duration) seguem.
+        const rawIncomingTime = isFiniteSec(data.currentTime) && data.currentTime >= 0
+          ? data.currentTime
+          : null;
+        const incomingDuration = isFiniteSec(data.duration) && data.duration > 0
+          ? data.duration
+          : null;
+        const incomingTime = rawIncomingTime !== null &&
+            !(incomingDuration !== null && rawIncomingTime > incomingDuration + 1)
+          ? rawIncomingTime
+          : null;
+
+        // Tick residual da identidade/fonte anterior após troca rápida:
+        // posição muito além do esperado não grava no conteúdo novo.
+        if (incomingTime !== null &&
+            sourceChangedAtRef.current.identity === currentIdentityRef.current &&
+            isStaleIdentityTick({
+              incomingSec: incomingTime,
+              expectedSec: antiRegressionRef.current?.identity === currentIdentityRef.current
+                ? antiRegressionRef.current.expectedSec
+                : 0,
+              msSinceChange: Date.now() - sourceChangedAtRef.current.atMs,
+              pendingTargetSec: pendingSeekProgressRef.current?.targetSec ?? null,
+            })) {
+          return;
+        }
+
+        if (incomingTime !== null) {
+          confirmedPositionRef.current = {
+            identity: currentIdentityRef.current,
+            timeSec: incomingTime,
+            atMs: Date.now(),
+          };
+          const guard = antiRegressionRef.current;
+          if (guard && guard.identity === currentIdentityRef.current) {
+            if (guard.firstTickAtMs === null) guard.firstTickAtMs = Date.now();
+            if (hasLandedNearExpected(incomingTime, guard.expectedSec)) guard.landed = true;
+          }
+          // Tocando de novo após ended (seek p/ trás/replay): destrava save.
+          if (endedIdentityRef.current === currentIdentityRef.current &&
+              data.paused === false &&
+              incomingDuration !== null &&
+              !isCompletedPosition(incomingTime, incomingDuration)) {
+            endedIdentityRef.current = "";
+          }
+        }
 
         // Retomada confirmada de verdade (frame/avanço, sem buffering):
         // derruba a cobertura. Eco do PLAY sem frame não confirma.
@@ -1635,13 +1941,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         }
 
         // Seek confirmado no destino (ou falho: status segue na origem
-        // bem depois do lock) libera o salvamento de progresso.
+        // bem depois do lock) libera o salvamento de progresso e o
+        // anti-regressão (posição escolhida pelo usuário é verdade).
         if (pendingSeekProgressRef.current && incomingTime !== null) {
-          const pending = pendingSeekProgressRef.current;
-          if (reachedSeekTarget) {
+          const verdict = classifyPendingSeekTick(
+            pendingSeekProgressRef.current,
+            incomingTime,
+            Date.now(),
+          );
+          if (verdict !== "pending") {
             pendingSeekProgressRef.current = null;
-          } else if (Date.now() - pending.atMs > 3000 && Math.abs(incomingTime - pending.originSec) <= 2) {
-            pendingSeekProgressRef.current = null;
+            if (verdict === "failed-origin") userSeekSavePendingRef.current = null;
+            if (antiRegressionRef.current?.identity === currentIdentityRef.current) {
+              antiRegressionRef.current.landed = true;
+            }
           }
         }
 
@@ -1682,14 +1995,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             ? (data.paused && isPlayLocked ? false : data.paused)
             : prev.paused;
 
-          const nextDuration = typeof data.duration === "number" && data.duration > 0 ? data.duration : prev.duration;
+          const nextDuration = isFiniteSec(data.duration) && data.duration > 0 ? data.duration : prev.duration;
           const nextMuted = typeof data.muted === "boolean" ? data.muted : prev.muted;
-          const nextVolume = typeof data.volume === "number" ? data.volume : prev.volume;
-          const nextBuffered = typeof data.buffered === "number" ? data.buffered : prev.buffered;
-          const nextPlaybackRate = typeof data.playbackRate === "number" ? data.playbackRate : prev.playbackRate;
-          const nextReadyState = typeof data.readyState === "number" ? data.readyState : prev.readyState;
-          const nextVideoWidth = typeof data.videoWidth === "number" && data.videoWidth > 0 ? data.videoWidth : prev.videoWidth;
-          const nextVideoHeight = typeof data.videoHeight === "number" && data.videoHeight > 0 ? data.videoHeight : prev.videoHeight;
+          const nextVolume = isFiniteSec(data.volume) ? data.volume : prev.volume;
+          const nextBuffered = isFiniteSec(data.buffered) ? data.buffered : prev.buffered;
+          const nextPlaybackRate = isFiniteSec(data.playbackRate) ? data.playbackRate : prev.playbackRate;
+          const nextReadyState = isFiniteSec(data.readyState) ? data.readyState : prev.readyState;
+          const nextVideoWidth = isFiniteSec(data.videoWidth) && data.videoWidth > 0 ? data.videoWidth : prev.videoWidth;
+          const nextVideoHeight = isFiniteSec(data.videoHeight) && data.videoHeight > 0 ? data.videoHeight : prev.videoHeight;
           const nextBuffering = data.buffering === true || (!(data.duration > 0 || prev.duration > 0 || data.currentTime > 0 || prev.currentTime > 0) && !(data.readyState >= 2));
 
           // Evita re-renderizar toda a arvore da skin 4x-10x/s quando apenas
@@ -1943,7 +2256,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Salto relativo (-10s / +10s)
   const handleSeekRelative = (seconds: number) => {
-    if (isLocked) return;
+    if (isLocked || !isFiniteSec(playerStatus.currentTime) || !isFiniteSec(seconds)) return;
     const shouldResume = !playerStatus.paused;
     const maxDur = playerStatus.duration > 0 ? playerStatus.duration : 99999;
     const newTarget = Math.max(0, Math.min(playerStatus.currentTime + seconds, maxDur - 0.5));
@@ -2088,7 +2401,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
         case "toggle-help": setShowShortcutsHelp((v) => !v); break;
         case "next-episode": handlePlayNextRef.current?.(); break;
-        case "previous-episode": if (!nextEpisodePromptSuppressed && episode > 1) onEpisodeChange?.(episode - 1); break;
+        case "previous-episode":
+          if (!nextEpisodePromptSuppressed && episode > 1) {
+            flushProgressRef.current();
+            onEpisodeChange?.(episode - 1);
+          }
+          break;
         case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
         case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
         case "frame-step":
@@ -2189,6 +2507,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       nowMs: Date.now(),
     })) return;
     nextAdvanceLatchRef.current = { targetKey, atMs: Date.now() };
+    flushProgressRef.current();
     setShowNextEpisodePrompt(false);
     setIsPromptDismissed(true);
 
@@ -2694,12 +3013,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         showEpisodeDrawer={showEpisodeDrawer}
         setShowEpisodeDrawer={setShowEpisodeDrawer}
         availableSeasons={availableSeasons}
-        onSeasonChange={onSeasonChange}
+        onSeasonChange={onSeasonChange ? (s) => { flushProgressRef.current(); onSeasonChange(s); } : undefined}
         season={season}
         episode={episode}
         episodesList={episodesList}
         totalEpisodes={totalEpisodes}
-        onEpisodeChange={onEpisodeChange}
+        onEpisodeChange={onEpisodeChange ? (e) => { flushProgressRef.current(); onEpisodeChange(e); } : undefined}
         activeDrawerEpisodeRef={activeDrawerEpisodeRef}
         watchedSeriesId={tmdbId ?? mediaId}
       />
@@ -2710,7 +3029,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         displayAudioServers={displayAudioServers}
         serversLoading={serversLoading}
         activeServerKey={activeServerKey}
-        onServerChange={onServerChange}
+        onServerChange={onServerChange ? (k) => { flushProgressRef.current(); onServerChange(k); } : undefined}
         selectedServerBtnRef={selectedServerBtnRef}
         selectedSubtitle={selectedSubtitle}
         chooseSubtitle={chooseSubtitle}

@@ -1,129 +1,539 @@
 import { db, auth } from "./firebase";
-import { doc, getDoc, setDoc } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp } from "firebase/firestore";
+
+/**
+ * Episódios assistidos (Frente A — retrocompatível local + Firestore):
+ *
+ * Formato gravado continua sendo o mapa booleano conhecido
+ * (`{ "123_s1_e2": true }`) em `playinfinity_watched_episodes` /
+ * campo `episodiosAssistidos` — cliente antigo lê igual (inclusive
+ * tombstone `false`, que ele já interpreta como "não assistido").
+ * Ao lado vai o metadado por episódio `{ watched, updatedAt, uid }`:
+ * local embutido na chave especial `__meta__` do mesmo storage (não
+ * cria chave nova fora da limpeza de troca de conta) e na nuvem no
+ * campo irmão `episodiosAssistidosMeta`. É o metadado que dá
+ * timestamp/tombstone/uid para o merge por episódio: desmarcar num
+ * aparelho não ressuscita mais pelo merge com outro (antes o
+ * `delete` local perdia para o `true` da nuvem).
+ *
+ * Legado sem metadado entra com updatedAt 0: qualquer marcação/
+ * desmarcação nova (com timestamp) vence o legado, e legado nunca
+ * vence tombstone.
+ *
+ * Nuvem: transação read-merge-write, throttle max-wait de 5s, flag
+ * "sujo" persistida + retry com backoff + reenvio no `online`.
+ * Teto de entradas (assistidos + tombstones) com poda dos mais
+ * antigos — tombstones primeiro.
+ */
 
 const STORAGE_KEY = "playinfinity_watched_episodes";
+const DIRTY_STORAGE_KEY = "playinfinity_watched_dirty";
+const META_KEY = "__meta__";
+export const MAX_WATCHED_EPISODE_ENTRIES = 3000;
+const CLOUD_SYNC_MAX_WAIT_MS = 5000;
+
+export interface WatchedEpisodeMeta {
+  watched: boolean;
+  updatedAt: number;
+  uid?: string;
+}
+
+export interface WatchedStore {
+  values: Record<string, boolean>;
+  meta: Record<string, WatchedEpisodeMeta>;
+}
+
+/** Backoff de retry da nuvem: 5s, 10s, 20s, 40s, teto 60s. */
+export function watchedCloudRetryDelayMs(attempt: number): number {
+  const a = Math.max(1, Math.floor(Number(attempt)) || 1);
+  return Math.min(60000, 5000 * 2 ** (a - 1));
+}
+
+function sanitizeWatchedStore(rawValues: unknown, rawMeta: unknown): WatchedStore {
+  const values: Record<string, boolean> = {};
+  const meta: Record<string, WatchedEpisodeMeta> = {};
+  const metaObj = rawMeta && typeof rawMeta === 'object'
+    ? rawMeta as Record<string, any>
+    : {};
+  for (const [key, entry] of Object.entries(metaObj)) {
+    if (!entry || typeof entry !== 'object') continue;
+    meta[key] = {
+      watched: entry.watched === true,
+      updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
+      uid: typeof entry.uid === 'string' && entry.uid ? entry.uid : undefined,
+    };
+  }
+  const valuesObj = rawValues && typeof rawValues === 'object'
+    ? rawValues as Record<string, any>
+    : {};
+  for (const [key, value] of Object.entries(valuesObj)) {
+    if (key === META_KEY) continue;
+    if (typeof value === 'boolean') {
+      values[key] = value;
+    } else if (value && typeof value === 'object' && typeof value.watched === 'boolean') {
+      // Formato objeto (se algum cliente gravar assim): normaliza.
+      values[key] = value.watched;
+      if (!meta[key]) {
+        meta[key] = {
+          watched: value.watched,
+          updatedAt: Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : 0,
+          uid: typeof value.uid === 'string' && value.uid ? value.uid : undefined,
+        };
+      }
+    } else if (value) {
+      values[key] = true;
+    }
+  }
+  // Metadado sem valor correspondente (tombstone cuja chave booleana
+  // um cliente antigo apagou): o metadado manda.
+  for (const [key, entry] of Object.entries(meta)) {
+    if (!(key in values)) values[key] = entry.watched;
+  }
+  return { values, meta };
+}
+
+function capWatchedStore(store: WatchedStore): WatchedStore {
+  const keys = Object.keys(store.values);
+  if (keys.length <= MAX_WATCHED_EPISODE_ENTRIES) return store;
+  const sorted = keys.sort((a, b) => {
+    const ma = store.meta[a];
+    const mb = store.meta[b];
+    // Poda tombstone antigo antes de assistido antigo.
+    const tombA = store.values[a] ? 1 : 0;
+    const tombB = store.values[b] ? 1 : 0;
+    if (tombA !== tombB) return tombA - tombB;
+    return (ma?.updatedAt || 0) - (mb?.updatedAt || 0);
+  });
+  const drop = new Set(sorted.slice(0, keys.length - MAX_WATCHED_EPISODE_ENTRIES));
+  const values: Record<string, boolean> = {};
+  const meta: Record<string, WatchedEpisodeMeta> = {};
+  for (const key of keys) {
+    if (drop.has(key)) continue;
+    values[key] = store.values[key];
+    if (store.meta[key]) meta[key] = store.meta[key];
+  }
+  return { values, meta };
+}
+
+/**
+ * Merge local x nuvem por episódio: vale o maior `updatedAt`; empate
+ * => tombstone (desmarcado) vence; legado sem timestamp (0) perde
+ * para qualquer marcação nova. Entradas locais com uid de outra
+ * conta são descartadas (legado sem uid é aceito).
+ */
+export function mergeWatchedStores(
+  local: WatchedStore,
+  remote: WatchedStore,
+  currentUid?: string | null,
+): WatchedStore {
+  const entryFor = (store: WatchedStore, key: string): WatchedEpisodeMeta | null => {
+    if (!(key in store.values) && !store.meta[key]) return null;
+    const meta = store.meta[key];
+    return {
+      watched: key in store.values ? store.values[key] : !!meta?.watched,
+      updatedAt: meta?.updatedAt || 0,
+      uid: meta?.uid,
+    };
+  };
+  const keys = new Set([
+    ...Object.keys(local.values), ...Object.keys(local.meta),
+    ...Object.keys(remote.values), ...Object.keys(remote.meta),
+  ]);
+  const values: Record<string, boolean> = {};
+  const meta: Record<string, WatchedEpisodeMeta> = {};
+  for (const key of keys) {
+    let localEntry = entryFor(local, key);
+    if (localEntry && currentUid && localEntry.uid && localEntry.uid !== currentUid) {
+      localEntry = null;
+    }
+    const remoteEntry = entryFor(remote, key);
+    let winner: WatchedEpisodeMeta | null;
+    if (!localEntry) winner = remoteEntry;
+    else if (!remoteEntry) winner = localEntry;
+    else if (localEntry.updatedAt !== remoteEntry.updatedAt) {
+      winner = localEntry.updatedAt > remoteEntry.updatedAt ? localEntry : remoteEntry;
+    } else if (localEntry.watched !== remoteEntry.watched) {
+      winner = localEntry.watched ? remoteEntry : localEntry;
+    } else {
+      winner = localEntry.uid ? localEntry : remoteEntry;
+    }
+    if (!winner) continue;
+    values[key] = winner.watched;
+    // Só grava metadado quando há timestamp/uid/tombstone para
+    // preservar; legado puro continua legado (mapa booleano limpo).
+    if (winner.updatedAt > 0 || winner.uid || !winner.watched) {
+      meta[key] = winner;
+    }
+  }
+  return capWatchedStore({ values, meta });
+}
+
+// ---------------------------------------------------------------------------
+// Storage local (falha de localStorage não bloqueia a nuvem)
+// ---------------------------------------------------------------------------
 
 let cachedWatchedRaw: string | null | undefined = undefined;
-let cachedWatchedStore: Record<string, boolean> = {};
+let cachedWatchedStore: WatchedStore = { values: {}, meta: {} };
+let watchedMemoryAuthoritative = false;
 
-function getStore(): Record<string, boolean> {
+function getStore(): WatchedStore {
+  if (watchedMemoryAuthoritative) return cachedWatchedStore;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw === cachedWatchedRaw) return cachedWatchedStore;
     const parsed = raw ? JSON.parse(raw) : {};
     cachedWatchedRaw = raw;
-    cachedWatchedStore = parsed && typeof parsed === "object" ? parsed : {};
+    cachedWatchedStore = parsed && typeof parsed === 'object'
+      ? sanitizeWatchedStore(parsed, parsed[META_KEY])
+      : { values: {}, meta: {} };
     return cachedWatchedStore;
   } catch {
-    cachedWatchedRaw = undefined;
-    cachedWatchedStore = {};
-    return {};
+    return cachedWatchedStore;
   }
 }
 
-// Timer para evitar spam de writes no Firestore (Debounce de 5s)
-let syncTimeout: any = null;
+function persistStore(store: WatchedStore): boolean {
+  cachedWatchedStore = store;
+  try {
+    const serialized = JSON.stringify({ ...store.values, [META_KEY]: store.meta });
+    localStorage.setItem(STORAGE_KEY, serialized);
+    cachedWatchedRaw = serialized;
+    watchedMemoryAuthoritative = false;
+    return true;
+  } catch (e) {
+    watchedMemoryAuthoritative = true;
+    console.warn("Erro ao salvar episódios assistidos local (segue em memória + nuvem):", e);
+    return false;
+  }
+}
 
-function syncWatchedToCloud(store: Record<string, boolean>) {
-  if (syncTimeout) clearTimeout(syncTimeout);
-  
-  syncTimeout = setTimeout(async () => {
-    const user = auth.currentUser;
-    if (!user) return; // Só sincroniza se estiver logado
-    
-    try {
-      const userRef = doc(db, "usuarios", user.uid);
-      await setDoc(userRef, { episodiosAssistidos: store }, { merge: true });
-    } catch (e) {
-      console.warn("[Firestore Sync] Falha ao sincronizar episódios:", e);
+function watchedOnlyValues(store: WatchedStore): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const [key, value] of Object.entries(store.values)) {
+    if (value) out[key] = true;
+  }
+  return out;
+}
+
+function stableStringify(value: unknown): string {
+  if (!value || typeof value !== 'object') return JSON.stringify(value) ?? '';
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
+}
+
+// ---------------------------------------------------------------------------
+// Nuvem: throttle max-wait + dirty/retry + transação read-merge-write
+// ---------------------------------------------------------------------------
+
+let syncTimer: any = null;
+let syncInFlight: Promise<void> | null = null;
+let flushQueuedImmediate = false;
+let dirtyUid: string | null = null;
+let dirtySince = 0;
+let mutationGen = 0;
+let syncedGen = 0;
+let retryAttempt = 0;
+
+try {
+  const rawDirty = typeof localStorage !== 'undefined' ? localStorage.getItem(DIRTY_STORAGE_KEY) : null;
+  if (rawDirty) {
+    const parsedDirty = JSON.parse(rawDirty);
+    if (parsedDirty && typeof parsedDirty.uid === 'string' && parsedDirty.uid) {
+      dirtyUid = parsedDirty.uid;
+      dirtySince = Number(parsedDirty.at) || Date.now();
+      mutationGen = 1;
+      syncedGen = 0;
     }
-  }, 5000);
+  }
+} catch {}
+
+function persistDirtyFlag() {
+  try {
+    if (dirtyUid && mutationGen > syncedGen) {
+      localStorage.setItem(DIRTY_STORAGE_KEY, JSON.stringify({ uid: dirtyUid, at: dirtySince || Date.now() }));
+    } else {
+      localStorage.removeItem(DIRTY_STORAGE_KEY);
+    }
+  } catch {}
 }
 
-/** Descarta o debounce e envia as marcações pendentes para o Firebase imediatamente. */
-function flushPendingWatchedSync(): void {
-  if (!syncTimeout) return;
-  clearTimeout(syncTimeout);
-  syncTimeout = null;
-
-  const user = auth.currentUser;
-  if (!user) return;
-
-  const store = getStore();
-  setDoc(doc(db, "usuarios", user.uid), { episodiosAssistidos: store }, { merge: true })
-    .catch((e) => {
-      console.warn("[Firestore Sync] Falha no flush de episódios:", e);
-    });
+function scheduleWatchedCloudSync(delayMs?: number) {
+  if (syncTimer || syncInFlight || !dirtyUid) return;
+  const delay = delayMs ?? Math.max(0, dirtySince + CLOUD_SYNC_MAX_WAIT_MS - Date.now());
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    void flushWatchedCloud(false);
+  }, delay);
 }
 
-// Garante que marcações ("vi esse EP") cheguem ao Firebase mesmo se o usuário
-// fechar o app dentro dos 5s do debounce (sincronização entre dispositivos).
+function markWatchedDirty(uid: string | null | undefined, mode: 'throttle' | 'immediate' | 'none' = 'throttle') {
+  if (!uid) return;
+  if (!dirtyUid || dirtyUid !== uid || mutationGen <= syncedGen) {
+    dirtySince = Date.now();
+  }
+  dirtyUid = uid;
+  mutationGen++;
+  persistDirtyFlag();
+  if (mode === 'immediate') void flushWatchedCloud(true);
+  else if (mode === 'throttle') scheduleWatchedCloudSync();
+}
+
+function serverTimestampValue(): any {
+  return typeof serverTimestamp === 'function' ? serverTimestamp() : Date.now();
+}
+
+function sanitizeMetaForFirestore(meta: Record<string, WatchedEpisodeMeta>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [key, entry] of Object.entries(meta)) {
+    out[key] = entry.uid
+      ? { watched: entry.watched, updatedAt: entry.updatedAt, uid: entry.uid }
+      : { watched: entry.watched, updatedAt: entry.updatedAt };
+  }
+  return out;
+}
+
+async function pushWatchedToCloud(
+  capturedUid: string,
+  local: WatchedStore,
+  legacyMirror: boolean,
+): Promise<WatchedStore> {
+  if (typeof runTransaction === 'function') {
+    try {
+      const merged = await runTransaction(db, async (tx) => {
+        const userRef = doc(db, "usuarios", capturedUid);
+        const snap = await tx.get(userRef);
+        let remote: WatchedStore = { values: {}, meta: {} };
+        let legacyExists = false;
+        if (snap.exists()) {
+          const data = snap.data() || {};
+          remote = sanitizeWatchedStore(
+            data.episodiosAssistidos || data.watchedEpisodes || {},
+            data.episodiosAssistidosMeta || {},
+          );
+        } else {
+          const legacySnap = await tx.get(doc(db, "users", capturedUid));
+          if (legacySnap.exists()) {
+            legacyExists = true;
+            const data = legacySnap.data() || {};
+            remote = sanitizeWatchedStore(
+              data.episodiosAssistidos || data.watchedEpisodes || {},
+              data.episodiosAssistidosMeta || {},
+            );
+          }
+        }
+        const result = mergeWatchedStores(local, remote, capturedUid);
+        tx.set(userRef, {
+          episodiosAssistidos: result.values,
+          episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
+          episodiosAssistidosAtualizadoEm: serverTimestampValue(),
+        }, { merge: true });
+        if (legacyExists) {
+          tx.set(doc(db, "users", capturedUid), {
+            episodiosAssistidos: result.values,
+            episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
+          }, { merge: true });
+        }
+        return result;
+      });
+      if (legacyMirror) {
+        updateDoc(doc(db, "users", capturedUid), {
+          episodiosAssistidos: merged.values,
+          episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
+        }).catch(() => {});
+      }
+      return merged;
+    } catch (e: any) {
+      if (e?.code !== 'unimplemented') throw e;
+      console.warn("[Firestore Sync] runTransaction indisponível (episódios), escrita direta:", e);
+    }
+  }
+  const merged = mergeWatchedStores(local, { values: {}, meta: {} }, capturedUid);
+  await setDoc(doc(db, "usuarios", capturedUid), {
+    episodiosAssistidos: merged.values,
+    episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
+  }, { mergeFields: ["episodiosAssistidos", "episodiosAssistidosMeta"] });
+  return merged;
+}
+
+async function flushWatchedCloud(immediate: boolean): Promise<void> {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  const user = auth?.currentUser;
+  if (!user || !dirtyUid || dirtyUid !== user.uid) return;
+  if (syncInFlight) {
+    if (immediate) flushQueuedImmediate = true;
+    return syncInFlight;
+  }
+  const capturedUid = user.uid;
+  const genAtStart = mutationGen;
+  const cycleStartedAt = Date.now();
+  syncInFlight = (async () => {
+    try {
+      const merged = await pushWatchedToCloud(capturedUid, getStore(), immediate);
+      retryAttempt = 0;
+      if (auth?.currentUser?.uid === capturedUid) {
+        const final = mergeWatchedStores(getStore(), merged, capturedUid);
+        persistStore(final);
+        try {
+          window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(final) }));
+        } catch {}
+        if (mutationGen === genAtStart && stableStringify(final) === stableStringify(merged)) {
+          syncedGen = genAtStart;
+          dirtyUid = null;
+          dirtySince = 0;
+          persistDirtyFlag();
+        } else {
+          if (mutationGen === genAtStart) mutationGen++;
+          dirtyUid = capturedUid;
+          dirtySince = cycleStartedAt;
+          persistDirtyFlag();
+          scheduleWatchedCloudSync();
+        }
+      }
+    } catch (e) {
+      retryAttempt++;
+      console.warn("[Firestore Sync] Falha ao sincronizar episódios (retry agendado):", e);
+      if (dirtyUid === capturedUid) {
+        scheduleWatchedCloudSync(watchedCloudRetryDelayMs(retryAttempt));
+      }
+    } finally {
+      syncInFlight = null;
+      if (flushQueuedImmediate) {
+        flushQueuedImmediate = false;
+        if (dirtyUid) void flushWatchedCloud(true);
+      }
+    }
+  })();
+  return syncInFlight;
+}
+
+/** Flush explícito (pagehide/fechar): envia agora o que estiver sujo. */
+export function flushWatchedEpisodesCloud(): Promise<void> {
+  return flushWatchedCloud(true);
+}
+
+/** Há marcações locais ainda não confirmadas na nuvem? */
+export function isWatchedEpisodesCloudDirty(): boolean {
+  return !!dirtyUid && mutationGen > syncedGen;
+}
+
+/**
+ * Zera o estado em memória (caches/timers/flag suja) sem apagar o
+ * localStorage — para o fluxo de troca de conta/cadastro chamar
+ * junto de clearLocalUserData().
+ */
+export function clearLocalWatchedEpisodesState(): void {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  flushQueuedImmediate = false;
+  dirtyUid = null;
+  dirtySince = 0;
+  mutationGen = 0;
+  syncedGen = 0;
+  retryAttempt = 0;
+  cachedWatchedRaw = undefined;
+  cachedWatchedStore = { values: {}, meta: {} };
+  watchedMemoryAuthoritative = false;
+  try {
+    localStorage.removeItem(DIRTY_STORAGE_KEY);
+  } catch {}
+}
+
 if (typeof window !== "undefined") {
-  const doFlush = () => flushPendingWatchedSync();
+  const doFlush = () => { void flushWatchedEpisodesCloud(); };
   window.addEventListener("pagehide", doFlush);
   window.addEventListener("beforeunload", doFlush);
+  window.addEventListener("online", doFlush);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") doFlush();
   });
 }
 
 export async function fetchWatchedFromCloud(): Promise<void> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser;
   if (!user) return;
-  
+  const capturedUid = user.uid;
+  const stillSameUser = () => auth?.currentUser?.uid === capturedUid;
+
   try {
     let snap = await getDoc(doc(db, "usuarios", user.uid));
+    if (!stillSameUser()) return;
     if (!snap.exists()) {
       snap = await getDoc(doc(db, "users", user.uid));
+      if (!stillSameUser()) return;
     }
-    if (snap.exists()) {
-      const data = snap.data();
-      const remoteWatched = data.episodiosAssistidos || data.watchedEpisodes;
-      if (remoteWatched) {
-        // Mescla episódios da nuvem com os locais
-        const local = getStore();
-        const merged = { ...local, ...remoteWatched };
-        saveStore(merged);
-      }
+    if (!snap.exists()) {
+      if (dirtyUid === capturedUid) void flushWatchedCloud(true);
+      return;
+    }
+    const data = snap.data() || {};
+    const remote = sanitizeWatchedStore(
+      data.episodiosAssistidos || data.watchedEpisodes || {},
+      data.episodiosAssistidosMeta || {},
+    );
+    const merged = mergeWatchedStores(getStore(), remote, capturedUid);
+    if (!stillSameUser()) return;
+    persistStore(merged);
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(merged) }));
+    } catch {}
+    if (stableStringify(merged) !== stableStringify(remote)) {
+      // Local mais novo (offline) ou migração de legado: empurra de
+      // volta pela transação, sem loop.
+      markWatchedDirty(capturedUid, 'immediate');
+    } else if (dirtyUid === capturedUid) {
+      syncedGen = mutationGen;
+      dirtyUid = null;
+      dirtySince = 0;
+      persistDirtyFlag();
     }
   } catch (e) {
     console.warn("[Firestore Fetch] Erro ao baixar episódios:", e);
   }
 }
 
-function saveStore(store: Record<string, boolean>) {
+function saveStore(store: WatchedStore) {
+  const capped = capWatchedStore(store);
+  persistStore(capped);
   try {
-    const serialized = JSON.stringify(store);
-    localStorage.setItem(STORAGE_KEY, serialized);
-    cachedWatchedRaw = serialized;
-    cachedWatchedStore = store;
-    window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: store }));
-    syncWatchedToCloud(store);
-  } catch (e) {
-    console.error("Erro ao salvar episódios assistidos:", e);
-  }
+    window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(capped) }));
+  } catch {}
+  markWatchedDirty(auth?.currentUser?.uid, 'throttle');
 }
 
 export function makeEpisodeKey(seriesId: number | string, season: number, episode: number): string {
   return `${seriesId}_s${season}_e${episode}`;
 }
 
+function isValidSeasonEpisode(season: number, episode: number): boolean {
+  return Number.isInteger(Number(season)) && Number(season) > 0 &&
+    Number.isInteger(Number(episode)) && Number(episode) > 0;
+}
+
 export function isEpisodeWatched(seriesId: number | string, season: number, episode: number): boolean {
   if (!seriesId) return false;
-  const store = getStore();
-  return !!store[makeEpisodeKey(seriesId, season, episode)];
+  return !!getStore().values[makeEpisodeKey(seriesId, season, episode)];
 }
 
 export function markEpisodeWatched(seriesId: number | string, season: number, episode: number, watched: boolean = true): void {
-  if (!seriesId) return;
-  const store = { ...getStore() };
+  if (!seriesId || !isValidSeasonEpisode(season, episode)) return;
+  const store = getStore();
   const key = makeEpisodeKey(seriesId, season, episode);
-  if (watched) {
-    store[key] = true;
-  } else {
-    delete store[key];
-  }
-  saveStore(store);
+  const uid = auth?.currentUser?.uid;
+  saveStore({
+    values: { ...store.values, [key]: watched },
+    meta: {
+      ...store.meta,
+      [key]: { watched, updatedAt: Date.now(), uid: uid || undefined },
+    },
+  });
 }
 
 export function toggleEpisodeWatched(seriesId: number | string, season: number, episode: number): boolean {
@@ -134,36 +544,39 @@ export function toggleEpisodeWatched(seriesId: number | string, season: number, 
 }
 
 export function markSeasonWatched(seriesId: number | string, season: number, episodeCount: number, watched: boolean = true): void {
-  if (!seriesId) return;
-  const store = { ...getStore() };
-  for (let ep = 1; ep <= episodeCount; ep++) {
+  if (!seriesId || !Number.isInteger(Number(season)) || Number(season) <= 0) return;
+  const count = Math.floor(Number(episodeCount));
+  if (!Number.isFinite(count) || count <= 0) return;
+  const store = getStore();
+  const values = { ...store.values };
+  const meta = { ...store.meta };
+  const now = Date.now();
+  const uid = auth?.currentUser?.uid;
+  for (let ep = 1; ep <= count; ep++) {
     const key = makeEpisodeKey(seriesId, season, ep);
-    if (watched) {
-      store[key] = true;
-    } else {
-      delete store[key];
-    }
+    values[key] = watched;
+    meta[key] = { watched, updatedAt: now, uid: uid || undefined };
   }
-  saveStore(store);
+  saveStore({ values, meta });
 }
 
 export function getSeasonWatchedCount(seriesId: number | string, season: number, episodeCount: number): number {
   if (!seriesId) return 0;
-  const store = getStore();
+  const { values } = getStore();
   let count = 0;
   for (let ep = 1; ep <= episodeCount; ep++) {
-    if (store[makeEpisodeKey(seriesId, season, ep)]) count++;
+    if (values[makeEpisodeKey(seriesId, season, ep)]) count++;
   }
   return count;
 }
 
 export function isSeasonFullyWatched(seriesId: number | string, season: number, episodeCount: number): boolean {
   if (!seriesId || episodeCount <= 0) return false;
-  const store = getStore();
+  const { values } = getStore();
   const prefix = `${seriesId}_s${season}_e`;
   let maxWatchedEp = 0;
-  for (const key of Object.keys(store)) {
-    if (key.startsWith(prefix) && store[key]) {
+  for (const key of Object.keys(values)) {
+    if (key.startsWith(prefix) && values[key]) {
       const epNum = parseInt(key.slice(prefix.length), 10);
       if (!isNaN(epNum) && epNum > maxWatchedEp) {
         maxWatchedEp = epNum;
@@ -174,8 +587,9 @@ export function isSeasonFullyWatched(seriesId: number | string, season: number, 
   return getSeasonWatchedCount(seriesId, season, effectiveEpisodeCount) >= effectiveEpisodeCount;
 }
 
+/** Mapa booleano compatível: só episódios assistidos (`true`). */
 export function getAllWatchedEpisodes(): Record<string, boolean> {
-  return getStore();
+  return watchedOnlyValues(getStore());
 }
 
 /**

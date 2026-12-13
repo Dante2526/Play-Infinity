@@ -1,5 +1,199 @@
 import React, { useRef, useState, useEffect, useCallback } from "react";
-import { Play, X, ChevronLeft, ChevronRight } from "lucide-react";
+import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2 } from "lucide-react";
+
+// ---------------------------------------------------------------------------
+// Regras de retomada das superfícies (card/hero/detalhes/busca/
+// favoritos/downloads via openPlayer), puras e testáveis. A regra de
+// concluído é a MESMA fonte única de playerProgressGuards/
+// playbackHistory (isCompletedPosition): >=95% ou restam <60s com
+// duração >=180s e >=50% assistido, ou marcador `completed`/créditos.
+// (Não importa o serviço aqui p/ a fileira seguir leve/sem Firebase;
+// os limiares abaixo espelham COMPLETED_* dos guards.)
+// ---------------------------------------------------------------------------
+
+/** Recuo na retomada fria: volta ~5s p/ recuperar o contexto da cena. */
+export const RESUME_REWIND_SECONDS = 5;
+/** Fileira "Continue Assistindo" só após ~30s realmente assistidos. */
+export const CONTINUE_WATCHING_MIN_SECONDS = 30;
+/** Teto de EXIBIÇÃO da fileira (= MAX_CONTINUE_WATCHING_ITEMS do store). */
+export const CONTINUE_WATCHING_DISPLAY_LIMIT = 50;
+
+export interface ResumeHistoryLike {
+  id?: string | number;
+  tmdbId?: number;
+  imdbId?: string;
+  type?: string;
+  mediaType?: string;
+  season?: number;
+  episode?: number;
+  currentTime?: number;
+  duration?: number;
+  progressPercent?: number;
+  completed?: boolean;
+  serverKey?: string;
+}
+
+function normalizeResumeType(type?: string): "movie" | "series" {
+  const t = typeof type === "string" ? type.trim().toLowerCase() : "";
+  return t === "series" || t === "tv" ? "series" : "movie";
+}
+
+/**
+ * Episódio/filme concluído — mesmos limiares de isCompletedPosition
+ * (playerProgressGuards): marcador `completed` (passou dos
+ * créditos/fim) OU ≥95% assistido OU restam <60s com duração >=180s
+ * e pelo menos metade assistida.
+ */
+export function isResumeCompleted(item?: ResumeHistoryLike | null): boolean {
+  if (!item) return false;
+  if (item.completed) return true;
+  const currentTime = Number(item.currentTime) || 0;
+  const duration = Number(item.duration) || 0;
+  if (currentTime <= 0 || duration <= 0) return false;
+  const percent = Number(item.progressPercent) || (currentTime / duration) * 100;
+  if (percent >= 95) return true;
+  if (duration >= 180 && percent >= 50 && duration - currentTime < 60) return true;
+  return false;
+}
+
+export function resumeRemainingSeconds(item?: ResumeHistoryLike | null): number | null {
+  if (!item) return null;
+  const duration = Number(item.duration) || 0;
+  const currentTime = Number(item.currentTime) || 0;
+  if (duration <= 0 || currentTime < 0 || currentTime >= duration) return null;
+  return Math.floor(duration - currentTime);
+}
+
+/** "32 min" / "1h 05min" / "menos de 1 min" — sem inventar duração. */
+export function formatRemainingTime(seconds?: number | null): string | null {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return null;
+  if (seconds < 60) return "menos de 1 min";
+  const totalMinutes = Math.ceil(seconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes} min`;
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  return m ? `${h}h ${String(m).padStart(2, "0")}min` : `${h}h`;
+}
+
+export function applyResumeRewind(currentTime?: number | null): number {
+  const t = Number(currentTime) || 0;
+  if (t <= 0) return 0;
+  return Math.max(0, Math.floor(t) - RESUME_REWIND_SECONDS);
+}
+
+/** Entra na fileira só com ~30s assistidos (ou concluído: card vira próximo episódio). */
+export function shouldShowInContinueWatching(item?: ResumeHistoryLike | null): boolean {
+  if (!item) return false;
+  if (isResumeCompleted(item)) return true;
+  return (Number(item.currentTime) || 0) >= CONTINUE_WATCHING_MIN_SECONDS;
+}
+
+export function findHistoryEntry<T extends ResumeHistoryLike>(
+  history: T[] | null | undefined,
+  identifiers: { tmdbId?: string | number; imdbId?: string },
+  mediaType?: "movie" | "series",
+): T | null {
+  if (!Array.isArray(history) || !history.length) return null;
+  const tmdb = identifiers.tmdbId !== undefined && identifiers.tmdbId !== null && String(identifiers.tmdbId).trim() !== ""
+    ? String(identifiers.tmdbId).trim()
+    : "";
+  const imdb = identifiers.imdbId ? String(identifiers.imdbId).trim() : "";
+  if (!tmdb && !imdb) return null;
+  return history.find((h) => {
+    if (!h) return false;
+    if (mediaType && normalizeResumeType(h.mediaType || h.type) !== mediaType) return false;
+    const idMatches =
+      (tmdb !== "" && ((h.tmdbId !== undefined && h.tmdbId !== null && String(h.tmdbId) === tmdb) ||
+        (h.id !== undefined && h.id !== null && String(h.id) === tmdb))) ||
+      (imdb !== "" && h.imdbId === imdb);
+    return idMatches;
+  }) || null;
+}
+
+export interface ResumeTarget {
+  season?: number;
+  episode?: number;
+  initialTime?: number;
+  serverKey?: string;
+  kind: "resume" | "next-episode" | "explicit" | "fresh";
+}
+
+/**
+ * Decide onde abrir sem posição explícita:
+ * - initialTime explícito (inclusive 0 = "reassistir do início") é respeitado
+ *   — abrir do zero só acontece assim, e nada aqui apaga o progresso salvo
+ *   (quem grava é o player, ao tocar de verdade);
+ * - pedido genérico (sem S/E, ou o T1E1 forçado por hero/busca/favoritos/
+ *   CTA de detalhes) NÃO força T1E1 se há progresso: retoma o episódio
+ *   salvo, ou aponta o próximo se o salvo está concluído;
+ * - episódio específico diferente do salvo (grade/downloads) é escolha do
+ *   usuário: abre ele do início (a grade passa posição explícita quando
+ *   aquele episódio tem progresso próprio).
+ * Rollover de temporada (último ep. concluído -> T+1:E1) exige contagem de
+ * episódios: quem a tem (DetailsPage) passa explícito; aqui vai ep+1.
+ */
+export function resolveResumeTarget(
+  history: ResumeHistoryLike | null | undefined,
+  requested: {
+    mediaType?: "movie" | "series";
+    season?: number;
+    episode?: number;
+    initialTime?: number;
+  },
+): ResumeTarget {
+  if (requested.initialTime !== undefined && requested.initialTime !== null) {
+    return {
+      season: requested.season,
+      episode: requested.episode,
+      initialTime: requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
+      kind: "explicit",
+    };
+  }
+  if (!history) {
+    return { season: requested.season, episode: requested.episode, initialTime: undefined, kind: "fresh" };
+  }
+  const isSeries = normalizeResumeType(history.mediaType || history.type) === "series" || requested.mediaType === "series";
+  if (!isSeries) {
+    if (isResumeCompleted(history) || (Number(history.currentTime) || 0) <= 5) {
+      return { season: undefined, episode: undefined, initialTime: undefined, kind: "fresh" };
+    }
+    return {
+      season: undefined,
+      episode: undefined,
+      initialTime: applyResumeRewind(history.currentTime),
+      serverKey: history.serverKey,
+      kind: "resume",
+    };
+  }
+  const histSeason = Number(history.season) || undefined;
+  const histEpisode = Number(history.episode) || undefined;
+  if (!histSeason || !histEpisode) {
+    return { season: requested.season, episode: requested.episode, initialTime: undefined, kind: "fresh" };
+  }
+  const isGenericRequest =
+    (!requested.season && !requested.episode) ||
+    (requested.season === 1 && requested.episode === 1) ||
+    (requested.season === histSeason && requested.episode === histEpisode);
+  if (!isGenericRequest) {
+    return { season: requested.season, episode: requested.episode, initialTime: undefined, kind: "fresh" };
+  }
+  if (isResumeCompleted(history)) {
+    return {
+      season: histSeason,
+      episode: histEpisode + 1,
+      initialTime: 0,
+      serverKey: history.serverKey,
+      kind: "next-episode",
+    };
+  }
+  return {
+    season: histSeason,
+    episode: histEpisode,
+    initialTime: (Number(history.currentTime) || 0) > 5 ? applyResumeRewind(history.currentTime) : 0,
+    serverKey: history.serverKey,
+    kind: "resume",
+  };
+}
 
 interface ContinueWatchingItem {
   id: string | number;
@@ -21,6 +215,10 @@ interface ContinueWatchingItem {
   serverKey?: string;
   tmdbId?: number;
   imdbId?: string;
+  /** Título do episódio (quando o histórico o tiver) e rótulos do card. */
+  episodeTitle?: string;
+  remainingLabel?: string;
+  isNextEpisode?: boolean;
   [key: string]: any;
 }
 
@@ -46,6 +244,8 @@ interface ContinueWatchingRowProps {
   ) => void;
   onItemClick?: (id: number | string) => void;
   onRemoveItem: (e: React.MouseEvent | React.TouchEvent, item: ContinueWatchingItem) => void;
+  /** Menu do card: marcar episódio como assistido (padrão watchedEpisodes). */
+  onMarkWatched?: (item: ContinueWatchingItem) => void;
   onPosterError: (e: React.SyntheticEvent<HTMLImageElement, Event>, fallbackUrl?: string) => void;
 }
 
@@ -54,8 +254,22 @@ function ContinueWatchingRowInner({
   onPlay,
   onItemClick,
   onRemoveItem,
+  onMarkWatched,
   onPosterError,
 }: ContinueWatchingRowProps) {
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openMenuKey) return;
+    const close = () => setOpenMenuKey(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenuKey]);
   const rowRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -166,46 +380,39 @@ function ContinueWatchingRowInner({
     window.addEventListener("mouseup", onMouseUp);
   };
 
+  const playItem = (item: ContinueWatchingItem, initialTime?: number) => {
+    if (!onPlay) {
+      onItemClick?.(item.id);
+      return;
+    }
+    // Sem fallback mockado: usa só o que o histórico tem. Sem posição
+    // explícita, o openPlayer consulta o histórico e resolve a retomada.
+    onPlay(
+      item.title,
+      item.playerUrl,
+      item.mediaType || "movie",
+      item.tmdbId,
+      item.imdbId,
+      item.season,
+      item.episodeNumber,
+      item.quality,
+      item.isCam,
+      initialTime,
+      true, // Auto-fullscreen imediato
+      item.imageUrl,
+      item.backdropUrl,
+      item.posterUrl,
+      Boolean(item.isAnime),
+      item.serverKey
+    );
+  };
+
   const handleCardClick = (item: ContinueWatchingItem) => {
     if (hasDraggedRef.current) return;
-
-    if (item.currentTime !== undefined && onPlay) {
-      onPlay(
-        item.title,
-        item.playerUrl,
-        item.mediaType || "movie",
-        item.tmdbId,
-        item.imdbId,
-        item.season,
-        item.episodeNumber,
-        item.quality,
-        item.isCam,
-        item.currentTime,
-        true, // Auto-fullscreen imediato
-        item.imageUrl,
-        item.backdropUrl,
-        item.posterUrl,
-        Boolean(item.isAnime),
-        item.serverKey
-      );
-    } else if (onPlay) {
-      onPlay(
-        item.title,
-        item.playerUrl,
-        item.title.includes("STRANGER") ? "series" : "movie",
-        item.tmdbId,
-        item.imdbId,
-        item.title.includes("STRANGER") ? 4 : undefined,
-        item.title.includes("STRANGER") ? 1 : undefined,
-        undefined,
-        false,
-        item.progress ? 45 * 60 : undefined,
-        true,
-        item.imageUrl
-      );
-    } else if (onItemClick) {
-      onItemClick(item.id);
-    }
+    setOpenMenuKey(null);
+    // Próximo episódio (concluído) abre do início dele; em andamento passa a
+    // posição salva (openPlayer aplica o recuo de ~5s da retomada fria).
+    playItem(item, item.isNextEpisode ? 0 : item.currentTime);
   };
 
   if (!items.length) return null;
@@ -294,19 +501,63 @@ function ContinueWatchingRowInner({
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent pointer-events-none" />
 
-            {/* Botão X para remover do Continue Assistindo (hitbox >= 44x44px mobile-first) */}
+            {/* Menu do card (hitbox >= 44x44px): reassistir/marcar/remover */}
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => onRemoveItem(e, item)}
-              title="Remover do Continue Assistindo"
-              aria-label="Remover do Continue Assistindo"
-              className="absolute top-1 right-1 z-30 w-11 h-11 flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200 cursor-pointer group/remove"
+              onClick={(e) => {
+                e.stopPropagation();
+                const key = `cw-${item.id}-${idx}`;
+                setOpenMenuKey((prev) => (prev === key ? null : key));
+              }}
+              title="Opções"
+              aria-label={`Opções de ${item.title}`}
+              aria-haspopup="menu"
+              aria-expanded={openMenuKey === `cw-${item.id}-${idx}`}
+              className="absolute top-1 right-1 z-30 w-11 h-11 flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer group/menu"
             >
-              <span className="w-8 h-8 rounded-full bg-black/80 group-hover/remove:bg-red-600 group-active/remove:bg-red-600 text-white flex items-center justify-center backdrop-blur-md border border-white/20 group-hover/remove:border-red-500/50 transition-all duration-200 group-hover/remove:scale-110 group-active/remove:scale-95 shadow-xl">
-                <X className="w-4 h-4 text-white" />
+              <span className="w-8 h-8 rounded-full bg-black/80 group-hover/menu:bg-orange-600 text-white flex items-center justify-center backdrop-blur-md border border-white/20 transition-all duration-200 group-active/menu:scale-95 shadow-xl">
+                <MoreVertical className="w-4 h-4 text-white" />
               </span>
             </button>
+            {openMenuKey === `cw-${item.id}-${idx}` && (
+              <div
+                role="menu"
+                aria-label={`Opções de ${item.title}`}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="absolute top-12 right-2 z-40 w-52 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
+              >
+                {!item.isNextEpisode && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setOpenMenuKey(null); playItem(item, 0); }}
+                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4 shrink-0" /> Reassistir do início
+                  </button>
+                )}
+                {onMarkWatched && item.mediaType === "series" && item.season && item.episodeNumber && !item.isNextEpisode && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setOpenMenuKey(null); onMarkWatched(item); }}
+                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <Check className="w-4 h-4 shrink-0" /> Marcar como assistido
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={(e) => { setOpenMenuKey(null); onRemoveItem(e, item); }}
+                  className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-red-300 hover:bg-red-500/15 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" /> Remover da lista
+                </button>
+              </div>
+            )}
 
             {/* Play Overlay */}
             <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/25 pointer-events-none">
@@ -325,14 +576,19 @@ function ContinueWatchingRowInner({
                   {item.episode && (
                     <p className="text-neutral-300 text-xs mt-0.5 drop-shadow-md truncate">
                       {item.episode}
+                      {item.episodeTitle ? ` • ${item.episodeTitle}` : ""}
                     </p>
                   )}
                 </div>
-                {item.progress !== undefined && (
+                {item.remainingLabel ? (
+                  <span className="text-[11px] font-mono text-orange-400 shrink-0 font-bold ml-1 whitespace-nowrap">
+                    {item.remainingLabel}
+                  </span>
+                ) : item.progress !== undefined && !item.isNextEpisode ? (
                   <span className="text-[11px] font-mono text-orange-400 shrink-0 font-bold ml-1">
                     {item.progress}%
                   </span>
-                )}
+                ) : null}
               </div>
 
               {/* Progress Bar do Vídeo */}

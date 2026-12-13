@@ -202,10 +202,11 @@ test('pruneHistoryStore: mantém os mais recentes e devolve os podados p/ tombst
     c: { id: 'c', updatedAt: 20 },
   };
   const { store: keptStore, pruned } = history.pruneHistoryStore(store, 2);
-  assert.deepEqual(Object.keys(keptStore).sort(), ['b', 'c']);
+  // Chaves canônicas do modelo por episódio: pointer é `<tipo>:<id>`.
+  assert.deepEqual(Object.keys(keptStore).sort(), ['movie:b', 'movie:c']);
   assert.deepEqual(pruned.map((i) => i.id), ['a']);
   const untouched = history.pruneHistoryStore(store, 25);
-  assert.deepEqual(Object.keys(untouched.store).sort(), ['a', 'b', 'c']);
+  assert.deepEqual(Object.keys(untouched.store).sort(), ['movie:a', 'movie:b', 'movie:c']);
   assert.deepEqual(untouched.pruned, []);
 });
 

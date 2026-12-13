@@ -186,7 +186,7 @@ test('fiação: modal usa hook + função pura; núcleo permanece no modal', () 
 
   // Guards da navegação preservados no hook
   assert.match(nav, /newEpisode > totalSeasonEpisodes &&[\s\S]*?return handleSeasonChange\(nextSeason\)/);
-  assert.match(nav, /shouldMarkWatchedOnAdvance\(\{/);
+  assert.match(nav, /newEpisode > episode && isCompletedPosition\(/);
   assert.match(nav, /const selectionEpoch = \+\+serverSelectionEpochRef\.current;/);
   assert.match(nav, /if \(selectionEpoch !== serverSelectionEpochRef\.current\) return;/);
   assert.match(nav, /transitionEpochRef\.current = Date\.now\(\);/);

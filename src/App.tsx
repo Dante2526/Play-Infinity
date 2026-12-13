@@ -115,9 +115,11 @@ import {
   markSeasonWatched,
   isSeasonFullyWatched,
   getSeasonWatchedCount,
-  fetchWatchedFromCloud
+  fetchWatchedFromCloud,
+  clearLocalWatchedEpisodesState
 } from "./services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud } from "./services/playbackHistory";
+import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState } from "./services/playbackHistory";
+import { findHistoryEntry, resolveResumeTarget } from "./components/ContinueWatchingRow";
 import { registerDeviceSession } from "./services/deviceSessionService";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -396,6 +398,8 @@ export default function App() {
       } else {
         setUserDisplayName("");
         clearLocalUserData();
+        clearLocalPlaybackHistoryState();
+        clearLocalWatchedEpisodesState();
       }
     });
     return () => {
@@ -434,6 +438,8 @@ export default function App() {
   // (token expirado → regras veem request.auth == null e negam a leitura).
   const [userDocEpoch, setUserDocEpoch] = useState(0);
   const userDocRetriesRef = useRef(0);
+  // Assinatura do histórico remoto já aplicado via onSnapshot (anti-loop).
+  const appliedRemoteHistoryRef = useRef<string | null>(null);
   const viewStateTypeRef = useRef(viewState.type);
   viewStateTypeRef.current = viewState.type;
   const viewStateRef = useRef(viewState);
@@ -453,6 +459,7 @@ export default function App() {
 
   useEffect(() => {
     userDocRetriesRef.current = 0;
+    appliedRemoteHistoryRef.current = null;
   }, [currentUser]);
 
   // Monitora a existência do usuário no Firestore em tempo real com proteção anti-falso-positivo para mobile
@@ -527,6 +534,8 @@ export default function App() {
 
         console.warn("[Auth] Conta revogada ou removida do banco de dados. Encerrando sessão...");
         clearLocalUserData();
+        clearLocalPlaybackHistoryState();
+        clearLocalWatchedEpisodesState();
         
         // Fecha player e paywall se estiverem abertos
         setPlayerModal(prev => ({ ...prev, isOpen: false }));
@@ -549,6 +558,30 @@ export default function App() {
         setUserDisplayName(name);
       }
       
+      // Histórico em tempo real: progresso feito em outro aparelho entra
+      // sem reabrir o app. Merge direto deste snapshot via
+      // applyRemoteHistory (por updatedAt/tombstone, dispara
+      // history_updated p/ as superfícies), sem getDoc extra. Sem loop:
+      // escrita própria chega com hasPendingWrites e é ignorada, a
+      // assinatura impede reaplicar o mesmo snapshot, e o merge só
+      // empurra de volta se difere da nuvem (converge no push seguinte).
+      if (isSubscribed && !snap.metadata?.hasPendingWrites &&
+          (data.historicoReproducao || data.historicoRemovido)) {
+        const remoteHistory = data.historicoReproducao || {};
+        const remoteItems: any[] = Array.isArray(remoteHistory)
+          ? remoteHistory
+          : Object.values(remoteHistory);
+        const signature = remoteItems
+          .map((h: any) => `${h?.id}:${h?.season ?? ''}:${h?.episode ?? ''}:${h?.currentTime ?? ''}:${h?.updatedAt ?? ''}:${h?.completed ? 1 : 0}:${h?.episodeTitle ?? ''}`)
+          .sort()
+          .join('|') + '#' + Object.entries(data.historicoRemovido || {})
+            .map(([k, v]) => `${k}:${v}`).sort().join('|');
+        if (signature !== appliedRemoteHistoryRef.current) {
+          appliedRemoteHistoryRef.current = signature;
+          applyRemoteHistory(remoteHistory, data.historicoRemovido || {}, currentUser.uid);
+        }
+      }
+
       // Sincroniza notificações lidas
       if (data.readNotifications && Array.isArray(data.readNotifications) && isSubscribed) {
         const local = getReadNotificationIds();
@@ -859,24 +892,72 @@ export default function App() {
       }
     }
 
+    // Retomada central: sem posição explícita, consulta o histórico antes
+    // de abrir — hero/busca/favoritos/downloads/detalhes retomam de onde
+    // parou (ou apontam o próximo episódio se o salvo concluiu), sem
+    // forçar T1E1. Posição explícita é respeitada (0 = reassistir do
+    // início, só assim abre do zero) e o recuo de ~5s da retomada fria é
+    // aplicado aqui, onde a posição é passada ao player. Nada é gravado
+    // nem apagado ao abrir: o progresso salvo só muda quando o player
+    // toca de verdade e salva o novo ponto.
+    let resolvedSeason = season;
+    let resolvedEpisode = episode;
+    let resolvedInitialTime = initialTime;
+    let resolvedServerKey = serverKey;
+    let resolvedMediaType = mediaType;
+    let resolvedUrl = url;
+    try {
+      const historyEntry = (tmdbId || imdbId)
+        ? findHistoryEntry(getPlaybackHistory(), { tmdbId, imdbId }, mediaType)
+        : null;
+      const target = resolveResumeTarget(historyEntry, {
+        mediaType,
+        season,
+        episode,
+        initialTime,
+      });
+      resolvedSeason = target.season;
+      resolvedEpisode = target.episode;
+      resolvedInitialTime = target.initialTime;
+      if (!resolvedServerKey && target.serverKey) resolvedServerKey = target.serverKey;
+      if (!resolvedMediaType && historyEntry) {
+        resolvedMediaType = (historyEntry.mediaType || historyEntry.type) === 'series' ? 'series' : 'movie';
+      }
+      // Série sem S/E e sem histórico: estreia no T1E1 (não é "forçar" —
+      // não há progresso; com progresso, o target acima já resolveu).
+      if (resolvedMediaType === 'series' && (!resolvedSeason || !resolvedEpisode)) {
+        resolvedSeason = resolvedSeason || 1;
+        resolvedEpisode = resolvedEpisode || 1;
+      }
+      // URL /tvshow/<id>/<S>/<E> acompanha o episódio resolvido.
+      if (resolvedUrl && resolvedSeason && resolvedEpisode) {
+        resolvedUrl = resolvedUrl.replace(
+          /(\/tvshow\/[^/]+\/)\d+\/\d+/,
+          `$1${resolvedSeason}/${resolvedEpisode}`,
+        );
+      }
+    } catch (err) {
+      console.warn("[Resume] Falha ao resolver retomada, abrindo como pedido:", err);
+    }
+
     setPlayerModal({
       isOpen: true,
       title,
-      url: url || "https://v2.watchplay.shop/movie/tt22084616",
-      mediaType,
+      url: resolvedUrl || "https://v2.watchplay.shop/movie/tt22084616",
+      mediaType: resolvedMediaType,
       tmdbId,
       imdbId,
-      season,
-      episode,
+      season: resolvedSeason,
+      episode: resolvedEpisode,
       quality,
       isCam: isCam || checkIsCam(title, quality),
       isAnime,
-      initialTime,
+      initialTime: resolvedInitialTime,
       autoFullscreen,
       imageUrl,
       backdropUrl,
       posterUrl,
-      serverKey
+      serverKey: resolvedServerKey
     });
 
     // Registra reprodução para o Top 10 Mais Assistidos dos usuários

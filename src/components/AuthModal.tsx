@@ -4,6 +4,8 @@ import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, up
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { clearLocalUserData } from "../utils/safeStorage";
+import { clearLocalPlaybackHistoryState } from "../services/playbackHistory";
+import { clearLocalWatchedEpisodesState } from "../services/watchedEpisodes";
 import { reportAppError } from "./GlobalErrorModal";
 import { getFriendlyErrorMessage } from "../utils/errorTranslator";
 import { TurnstileWidget } from "./TurnstileWidget";
@@ -94,7 +96,11 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         // morta "playinfinity_favorites" e deixava os favoritos de verdade no
         // localStorage, que o fetchFavoritesFromCloud() mesclava pra conta nova
         // (e sincronizava pro Firestore dela via syncFavoritesToCloud).
+        // Reset em memória junto: cache/dirty dos serviços não pode
+        // ressuscitar histórico/watched da conta anterior.
         clearLocalUserData();
+        clearLocalPlaybackHistoryState();
+        clearLocalWatchedEpisodesState();
 
         const userCred = await signInWithEmailAndPassword(auth, email.trim(), password);
         // Verifica se a conta ainda existe no Firestore (não foi revogada/excluída)
@@ -123,6 +129,16 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
           }
         }
       } else {
+        // Limpa resquícios locais de contas anteriores ANTES de criar a
+        // conta (igual ao login): sem isso, histórico/favoritos/
+        // episódios assistidos do aparelho eram mesclados e
+        // sincronizados para a conta nova. O reset de estado em
+        // memória evita que os caches dos serviços ressuscitem o que
+        // o clearLocalUserData apagou do storage.
+        clearLocalUserData();
+        clearLocalPlaybackHistoryState();
+        clearLocalWatchedEpisodesState();
+
         const userCred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         if (userCred.user) {
           try {

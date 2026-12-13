@@ -150,8 +150,8 @@ test('progresso: flush pausar/fechar/ocultar; destino otimista não grava', () =
   assert.match(src, /flushProgressRef/);
   assert.match(src, /if \(playerStatus\.paused\) flushProgressRef\.current\(\);/);
   assert.match(src, /pagehide/);
-  assert.match(src, /const timeToSave = pending \? pending\.originSec : playerStatus\.currentTime;/);
-  assert.match(src, /if \(pendingSeekProgressRef\.current\) return;/);
+  assert.match(src, /resolveSavePosition\(/);
+  assert.match(src, /if \(resolved\.pendingActive\) return;/);
 });
 
 test('timers onLoad do frame antigo não revelam o novo; sem-metadados não reinicia', () => {

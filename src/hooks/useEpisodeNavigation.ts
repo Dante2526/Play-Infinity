@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from "react";
-import { shouldMarkWatchedOnAdvance } from "../utils/playerIntegration";
+import { isCompletedPosition } from "./playerProgressGuards";
 import { markEpisodeWatched } from "../services/watchedEpisodes";
 import { getSeasonDetails, type Season, type TMDBDetails } from "../services/tmdb";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
@@ -14,7 +14,8 @@ import type { CatalogueHint } from "../services/playbackStartup";
 // resolveStreamIframeUrl) entram por opções; o núcleo de troca de
 // servidor/fallback/watchdogs/postMessage permanece no modal.
 // Guards preservados: episódio além do limite confirmado redireciona pra
-// próxima temporada, marcação de assistido só ao avançar com ~90%+,
+// próxima temporada, marcação de assistido só ao avançar concluído
+// (limiar unificado: >=95% ou restam <60s),
 // epoch de seleção descarta respostas tardias.
 
 interface UseEpisodeNavigationOptions {
@@ -237,13 +238,13 @@ const handleEpisodeChange = async (newEpisode: number) => {
       } catch {}
     }
   }
-  // Marca como assistido só ao AVANÇAR já tendo visto ~90%+ (ended já
-  // marca no handler próprio). Navegar/espiar/voltar não marca.
-  if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
-    advancing: newEpisode > episode,
-    currentTime: lastKnownTimeRef.current,
-    duration: lastKnownDurationRef.current,
-  })) {
+  // Marca como assistido só ao AVANÇAR já concluído (limiar unificado
+  // >=95% ou restam <60s; ended já marca no handler próprio).
+  // Navegar/espiar/voltar não marca.
+  if (isSeries && resolvedId && newEpisode > episode && isCompletedPosition(
+    lastKnownTimeRef.current,
+    lastKnownDurationRef.current,
+  )) {
     markEpisodeWatched(resolvedId, season, episode, true);
   }
   // Pausa imediatamente o áudio do player anterior para evitar ruído residual
@@ -313,12 +314,11 @@ const handleEpisodeChange = async (newEpisode: number) => {
 // Handler to switch season
 const handleSeasonChange = async (newSeason: number) => {
   const selectionEpoch = ++serverSelectionEpochRef.current;
-  // Idem: só marca ao avançar de temporada com ~90%+ assistido.
-  if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
-    advancing: newSeason > season,
-    currentTime: lastKnownTimeRef.current,
-    duration: lastKnownDurationRef.current,
-  })) {
+  // Idem: só marca ao avançar de temporada já concluído (limiar unificado).
+  if (isSeries && resolvedId && newSeason > season && isCompletedPosition(
+    lastKnownTimeRef.current,
+    lastKnownDurationRef.current,
+  )) {
     markEpisodeWatched(resolvedId, season, episode, true);
   }
   try {

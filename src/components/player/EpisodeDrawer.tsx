@@ -3,6 +3,8 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { X, Check } from "lucide-react";
 import { formatEpisodeAirDate } from "../../utils/playerIntegration";
 import { isEpisodeWatched } from "../../services/watchedEpisodes";
+import { getEpisodeResume, getPlaybackHistory } from "../../services/playbackHistory";
+import { findHistoryEntry, isResumeCompleted } from "../ContinueWatchingRow";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 
 // Drawer de episódios (lista da temporada). Presentacional: estado e
@@ -71,7 +73,33 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   });
   if (!showEpisodeDrawer) return null;
 
-  const metaFor = (epNum: number): EpisodeDrawerMeta | undefined => episodeMeta?.[epNum];
+  // Progresso na grade do drawer por EPISÓDIO (getEpisodeResume: cada
+  // episódio com progresso próprio, não só o mais recente do pointer).
+  // Com episodeMeta explícito, ele manda. Fallback pelo pointer cobre
+  // casamento só por imdbId/id divergente do watchedSeriesId.
+  const historyEntry = !episodeMeta && watchedSeriesId
+    ? findHistoryEntry(getPlaybackHistory(), { tmdbId: watchedSeriesId }, "series")
+    : null;
+  const metaFor = (epNum: number): EpisodeDrawerMeta | undefined => {
+    if (episodeMeta?.[epNum]) return episodeMeta[epNum];
+    const epEntry = watchedSeriesId
+      ? getEpisodeResume(watchedSeriesId, "series", season, epNum)
+      : null;
+    const entry = epEntry || (
+      historyEntry && Number(historyEntry.season) === season &&
+      Number(historyEntry.episode) === epNum && !isResumeCompleted(historyEntry)
+        ? historyEntry
+        : null
+    );
+    if (entry) {
+      const percent = Number(entry.progressPercent) ||
+        (entry.duration ? (entry.currentTime / entry.duration) * 100 : 0);
+      if (percent > 0) {
+        return { progressPercent: percent, durationSeconds: entry.duration || undefined };
+      }
+    }
+    return undefined;
+  };
   const watchedFor = (epNum: number): boolean =>
     metaFor(epNum)?.watched ??
     (watchedSeriesId ? isEpisodeWatched(watchedSeriesId, season, epNum) : false);

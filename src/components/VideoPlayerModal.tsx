@@ -6,7 +6,20 @@ import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../servi
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
-import { getSavedEpisodeResume } from "../services/playbackHistory";
+import { getSavedEpisodeResume, getItemPlayback, savePlaybackProgress } from "../services/playbackHistory";
+import {
+  classifyPendingSeekTick,
+  coldResumePosition,
+  hasLandedNearExpected,
+  isCompletedPosition,
+  isFiniteSec,
+  isPendingSeekExpired,
+  isStaleIdentityTick,
+  nextPendingSeek,
+  resolveResumeTarget,
+  shouldBlockRegressiveSave,
+  type PendingSeek,
+} from "../hooks/playerProgressGuards";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import {
@@ -556,6 +569,29 @@ export function VideoPlayerModal({
   const hasSeekedInitialTimeRef = useRef<boolean>(false);
   const lastKnownTimeRef = useRef<number>(initialTime || 0);
   const lastKnownDurationRef = useRef<number>(0);
+  // Seek pendente (comando da skin ainda não confirmado por tick):
+  // troca de servidor/fallback retoma da ORIGEM, nunca do destino
+  // otimista; encadeados mantêm a última posição confirmada.
+  const pendingSeekRef = useRef<PendingSeek | null>(null);
+  // Seek do usuário (via skin) neste episódio: a gravação do modal
+  // (ended) vai com explicitSeek:true p/ anti-regressão do histórico
+  // não segurar posição escolhida pelo usuário.
+  const userSeekedRef = useRef<boolean>(false);
+  // Plano de retomada da fonte atual: posição/duração salvas + fria
+  // (abertura/episódio, recua 5s) ou quente (servidor/fallback, sem
+  // recuo). Duração real divergente => alvo proporcional no metadata.
+  const resumePlanRef = useRef<{
+    key: string;
+    savedTimeSec: number;
+    savedDurationSec: number | null;
+    cold: boolean;
+    firstTickAtMs: number | null;
+    landed: boolean;
+  } | null>(null);
+  const sourceLoadCounterRef = useRef(0);
+  // Guard anti-regressão p/ a skin (prop opcional): posição esperada
+  // desta carga de fonte; key muda a cada carga.
+  const [resumeGuard, setResumeGuard] = useState<{ key: string; expectedPositionSec: number } | null>(null);
 
   // Escuta atualizações de episódios assistidos para re-renderizar em tempo real
   useEffect(() => {
@@ -715,6 +751,64 @@ export function VideoPlayerModal({
 
   const { nextMovieInfo, handlePlayNextMovie } = useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayMovie, quality, selectedServerKey });
 
+  // Histórico salvo do alvo (exports existentes): duração salva p/
+  // concluído unificado e posição proporcional em corte diferente.
+  const lookupSavedPlayback = (targetSeason = season, targetEpisode = episode) => {
+    try {
+      const ids = [effectiveMovieId, tmdbId, resolvedId]
+        .filter((id) => id !== undefined && id !== null && String(id) !== "")
+        .filter((id, idx, arr) => arr.findIndex((other) => String(other) === String(id)) === idx);
+      for (const id of ids) {
+        const item = getItemPlayback(
+          id as string | number,
+          isSeries ? "series" : "movie",
+          isSeries ? targetSeason : undefined,
+          isSeries ? targetEpisode : undefined,
+        );
+        if (item && (item.currentTime > 0 || item.duration > 0)) {
+          if (isSeries && item.season !== undefined && item.episode !== undefined &&
+              (Number(item.season) !== targetSeason || Number(item.episode) !== targetEpisode)) {
+            continue;
+          }
+          return item;
+        }
+      }
+    } catch { /* histórico indisponível: retomada sem proporcional */ }
+    return null;
+  };
+  // Arma plano de retomada + guard da skin p/ esta carga de fonte.
+  // Fria (abertura/episódio): esperado já com recuo de 5s. Quente
+  // (servidor/fallback/resume): posição confirmada, sem recuo.
+  const armResumePlan = (input: {
+    savedTimeSec: number;
+    savedDurationSec?: number | null;
+    cold: boolean;
+    label: string;
+  }) => {
+    const key = `${input.label}:${++sourceLoadCounterRef.current}`;
+    resumePlanRef.current = {
+      key,
+      savedTimeSec: isFiniteSec(input.savedTimeSec) ? Math.max(0, input.savedTimeSec) : 0,
+      savedDurationSec: isFiniteSec(input.savedDurationSec) && input.savedDurationSec > 0
+        ? input.savedDurationSec
+        : null,
+      cold: input.cold,
+      firstTickAtMs: null,
+      landed: false,
+    };
+    setResumeGuard({
+      key,
+      expectedPositionSec: input.cold
+        ? coldResumePosition(input.savedTimeSec)
+        : Math.max(0, input.savedTimeSec || 0),
+    });
+    return key;
+  };
+  // Posição confirmada p/ retomar troca de servidor/fallback: origem
+  // do seek pendente, nunca o destino otimista.
+  const confirmedResumePosition = () =>
+    pendingSeekRef.current ? pendingSeekRef.current.originSec : lastKnownTimeRef.current;
+
   // O fallback de ID do VIP é resolvido no backend pelo nome (catálogo em
   // disco), sem credencial no cliente.
   // Busca de legenda PT-BR (hook extraído na Fase 2)
@@ -747,15 +841,16 @@ export function VideoPlayerModal({
     return buildMixdropStreamUrl(fileId, id ? { id,
       season: tv ? targetSeason : undefined, episode: tv ? targetEpisode : undefined,
       name: title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim(),
-      time: sameEpisode ? (exclude.length ? mixdropRoutingRef.current.seekTarget ?? lastKnownTimeRef.current : lastKnownTimeRef.current) : 0,
+      time: sameEpisode ? confirmedResumePosition() : 0,
       paused: sameEpisode && mixdropRoutingRef.current.paused, exclude } : undefined);
   }, [effectiveMovieId, tmdbId, mediaType, resolvedAsMovie, title, season, episode]);
 
   useEffect(() => {
     const command = (event: MessageEvent) => {
       if (event.source !== window || selectedServerKey !== 'srv_mixdrop' || !event.data?.type) return;
+      // seekTarget do roteamento é otimista: lastKnown só anda com
+      // tick confirmado (handler de status), nunca com o comando.
       mixdropRoutingRef.current.command(event.data.type, event.data, lastKnownTimeRef.current);
-      if (mixdropRoutingRef.current.seekTarget !== undefined) lastKnownTimeRef.current = mixdropRoutingRef.current.seekTarget;
     };
     window.addEventListener('message', command);
     return () => window.removeEventListener('message', command);
@@ -772,6 +867,10 @@ export function VideoPlayerModal({
 
   // Carregamento dinâmico de temporadas e episódios reais via TMDB
   const [seasonData, setSeasonData] = useState<Season | null>(null);
+  // Espelho p/ handlers de postMessage (deps enxutas) lerem a lista
+  // atual da temporada — título do episódio p/ o histórico/card.
+  const seasonDataRef = useRef<Season | null>(null);
+  seasonDataRef.current = seasonData;
   const [, setLoadingSeason] = useState<boolean>(false);
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1195,16 +1294,38 @@ export function VideoPlayerModal({
   };
 
   const resolveEpisodeResumeTime = (targetSeason: number, targetEpisode: number): number => {
+    pendingSeekRef.current = null;
+    userSeekedRef.current = false;
     // Clicar no episódio atual no drawer continua reiniciando do início.
-    if (targetSeason === season && targetEpisode === episode) return 0;
+    if (targetSeason === season && targetEpisode === episode) {
+      armResumePlan({ savedTimeSec: 0, cold: true, label: `episode:${targetSeason}:${targetEpisode}` });
+      return 0;
+    }
     try {
       const saved = getSavedEpisodeResume(
         { id: resolvedId, tmdbId: effectiveMovieId || tmdbId, imdbId },
         targetSeason,
         targetEpisode,
       );
-      return resolveTransitionResumeSeconds(saved?.currentTime);
+      const savedItem = lookupSavedPlayback(targetSeason, targetEpisode);
+      const savedTime = saved?.currentTime ?? savedItem?.currentTime ?? 0;
+      const savedDuration = savedItem?.duration ?? null;
+      // Concluído unificado (>=95% ou restam <60s): não retoma nos créditos.
+      if (savedItem?.completed || isCompletedPosition(savedTime, savedDuration)) {
+        armResumePlan({ savedTimeSec: 0, cold: true, label: `episode:${targetSeason}:${targetEpisode}` });
+        return 0;
+      }
+      // Retomada fria do episódio-alvo: recua ~5s se posição >10s;
+      // duração salva fica no plano p/ proporcional se o corte divergir.
+      armResumePlan({
+        savedTimeSec: savedTime,
+        savedDurationSec: savedDuration,
+        cold: true,
+        label: `episode:${targetSeason}:${targetEpisode}`,
+      });
+      return coldResumePosition(resolveTransitionResumeSeconds(savedTime, savedDuration));
     } catch {
+      armResumePlan({ savedTimeSec: 0, cold: true, label: `episode:${targetSeason}:${targetEpisode}` });
       return 0;
     }
   };
@@ -1516,6 +1637,19 @@ export function VideoPlayerModal({
       }
     }
     if (serverKey === 'srv_mixdrop') mixdropRoutingRef.current.reset(mixdropRoutingIdentity);
+    // Troca manual/fallback durante seek não confirmado retoma da
+    // ORIGEM (última confirmada), sem recuo de retomada fria; duração
+    // da fonte anterior fica no plano p/ proporcional se o corte mudar.
+    const resumePosition = confirmedResumePosition();
+    const previousDuration = lastKnownDurationRef.current;
+    pendingSeekRef.current = null;
+    lastKnownTimeRef.current = resumePosition;
+    armResumePlan({
+      savedTimeSec: resumePosition,
+      savedDurationSec: previousDuration > 0 ? previousDuration : null,
+      cold: false,
+      label: `server:${serverKey}`,
+    });
     hasSeekedInitialTimeRef.current = false; // Permite resumir do momento do erro
     setSelectedServerKey(serverKey);
     const srv = servers.find(s => s.key === serverKey);
@@ -1548,8 +1682,10 @@ export function VideoPlayerModal({
     if (selectionEpoch !== serverSelectionEpochRef.current) return;
     if (automatic && startupPlanRef.current?.urls[serverKey]) {
       newUrl = withResumeTimeParam(startupPlanRef.current.urls[serverKey], lastKnownTimeRef.current);
-    } else if (automatic && lastKnownTimeRef.current > 0) {
-      // Preserva posição ao trocar servidor automaticamente (fallback)
+    } else if (lastKnownTimeRef.current > 2) {
+      // Preserva posição confirmada ao trocar de servidor (manual ou
+      // fallback), sem recuo; metadata corrige p/ proporcional se o
+      // corte da fonte nova divergir da duração anterior.
       newUrl = withResumeTimeParam(newUrl, lastKnownTimeRef.current);
     }
     setUrlInput(newUrl);
@@ -1600,8 +1736,20 @@ export function VideoPlayerModal({
       if (next.kind === 'selected') {
         const url = buildBalancedMixdropUrl(next.fileId, season, episode, next.exclude);
         if (url) {
+          // Troca de arquivo = fallback quente: origem confirmada, sem recuo.
+          const resumePosition = confirmedResumePosition();
+          const previousDuration = lastKnownDurationRef.current;
+          pendingSeekRef.current = null;
+          lastKnownTimeRef.current = resumePosition;
+          armResumePlan({
+            savedTimeSec: resumePosition,
+            savedDurationSec: previousDuration > 0 ? previousDuration : null,
+            cold: false,
+            label: `server:${selectedServerKey}`,
+          });
           hasSeekedInitialTimeRef.current = false; transitionEpochRef.current = Date.now();
           playbackConfirmedRef.current = false;
+          metadataStartedRef.current = false;
           healthPlaybackStartedRef.current = false;
           setIframeVisible(false);
           setIsLoading(true); setError(null); setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
@@ -1864,23 +2012,34 @@ export function VideoPlayerModal({
       if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
         armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
       }
-      // Seek p/ trás pela skin: registra já (antes dos ticks de status
-      // confirmarem) p/ um ended tardio do ponto antigo ser descartado.
-      if (type === "SEEK_ABSOLUTE" || type === "SEEK" || type === "SEEK_RELATIVE") {
-        const target = typeof event.data.time === "number" ? event.data.time
-          : typeof event.data.targetTime === "number" ? event.data.targetTime
-          : typeof event.data.seconds === "number" ? lastKnownTimeRef.current + event.data.seconds
-          : null;
-        const duration = lastKnownDurationRef.current;
-        if (target !== null && target < lastKnownTimeRef.current - 5 && duration > 0) {
-          lastSeekBackRef.current = { at: Date.now(), remainingSec: Math.max(0, duration - target) };
-          handledEndedKeyRef.current = "";
+      // Seek pela skin: pending com origem = última confirmada (encadeado
+      // mantém a origem); destino otimista não vira lastKnown. Seek p/
+      // trás registra já p/ ended tardio do ponto antigo ser descartado.
+      if (type === "SEEK_ABSOLUTE" || type === "SEEK" || type === "SEEK_RELATIVE" || type === "SKIP_INTRO") {
+        const target = isFiniteSec(event.data.time) ? event.data.time
+          : isFiniteSec(event.data.targetTime) ? event.data.targetTime
+          : isFiniteSec(event.data.seconds)
+            ? (pendingSeekRef.current?.targetSec ?? lastKnownTimeRef.current) + event.data.seconds
+            : null;
+        if (target !== null && target >= 0) {
+          pendingSeekRef.current = nextPendingSeek(pendingSeekRef.current, {
+            originSec: lastKnownTimeRef.current,
+            targetSec: target,
+            atMs: Date.now(),
+            identity: `${season}:${episode}`,
+          });
+          userSeekedRef.current = true;
+          const duration = lastKnownDurationRef.current;
+          if (target < lastKnownTimeRef.current - 5 && duration > 0) {
+            lastSeekBackRef.current = { at: Date.now(), remainingSec: Math.max(0, duration - target) };
+            handledEndedKeyRef.current = "";
+          }
         }
       }
     };
     window.addEventListener("message", onIntent);
     return () => window.removeEventListener("message", onIntent);
-  }, [isOpen]);
+  }, [isOpen, season, episode]);
 
   // Fechar/trocar de conteúdo encerra o episódio de pausa sem fallback.
   useEffect(() => {
@@ -2068,7 +2227,39 @@ export function VideoPlayerModal({
       hasPlayedRef.current = false;
       pausedAtRef.current = null;
       hasSeekedInitialTimeRef.current = false;
-      lastKnownTimeRef.current = initialTime || 0;
+      // Retomada fria: posição inicial >10s recua ~5s (troca de
+      // servidor/fallback e resume de pausa não recuam). Concluído
+      // unificado (>=95% ou restam <60s, conferido no histórico)
+      // recomeça do zero em vez de retomar nos créditos. Duração
+      // salva fica no plano p/ proporcional se o corte divergir.
+      pendingSeekRef.current = null;
+      userSeekedRef.current = false;
+      const savedItem = lookupSavedPlayback(targetSeason, targetEpisode);
+      const coldSavedTime = isFiniteSec(initialTime) && initialTime > 0 ? initialTime : 0;
+      const coldCompleted = coldSavedTime > 0 && !!savedItem &&
+        Math.abs(savedItem.currentTime - coldSavedTime) <= 15 &&
+        (savedItem.completed || isCompletedPosition(savedItem.currentTime, savedItem.duration));
+      // Recuo uma vez só: quem abre (App) já pode ter recuado 5s do
+      // salvo; se initialTime == salvo, o recuo é daqui. Sem evidência
+      // no histórico, initialTime é a posição final de retomada.
+      const savedMatchesInitial = !!savedItem && Math.abs(savedItem.currentTime - coldSavedTime) <= 2;
+      const alreadyRewound = !!savedItem && coldSavedTime > 10 &&
+        Math.abs(savedItem.currentTime - (coldSavedTime + 5)) <= 2;
+      const planSavedTime = savedItem && (savedMatchesInitial || alreadyRewound)
+        ? savedItem.currentTime
+        : coldSavedTime;
+      armResumePlan({
+        savedTimeSec: coldCompleted ? 0 : planSavedTime,
+        savedDurationSec: savedItem?.duration ?? null,
+        cold: !!(savedMatchesInitial || alreadyRewound),
+        label: `open:${targetSeason}:${targetEpisode}`,
+      });
+      lastKnownTimeRef.current = coldCompleted
+        ? 0
+        : (savedMatchesInitial || alreadyRewound)
+          ? coldResumePosition(planSavedTime)
+          : coldSavedTime;
+      lastKnownDurationRef.current = 0;
 
       // Se solicitado abertura direta em tela cheia (ex: vindo do card "Continue Assistindo")
       if (autoFullscreen) {
@@ -2296,12 +2487,28 @@ export function VideoPlayerModal({
 
       if (isStatusMessage) {
         const data = (msgType === "PLAYER_EVENT" && event.data.data) ? event.data.data : (event.data.data || event.data);
-        const incomingTime = typeof data.currentTime === "number" ? data.currentTime : 0;
+        // Tick inválido (NaN/Infinity/negativo ou além da duração) não
+        // vira posição nem alimenta near-end/lastKnown.
+        const incomingDuration = isFiniteSec(data.duration) && data.duration > 0 ? data.duration : null;
+        const rawIncomingTime = isFiniteSec(data.currentTime) && data.currentTime >= 0 ? data.currentTime : null;
+        const hasValidIncoming = rawIncomingTime !== null &&
+          !(incomingDuration !== null && rawIncomingTime > incomingDuration + 1);
+        const incomingTime = hasValidIncoming ? rawIncomingTime : 0;
 
-        // Se acabamos de trocar de episódio/temporada, descarta mensagens residuais
-        // do vídeo anterior que ainda estavam na fila com posição adiantada (> 4s)
+        // Tick residual da identidade anterior após troca rápida:
+        // posição muito além do esperado do conteúdo novo é descartada
+        // (retomada legítima perto do esperado passa na hora).
         const isRecentTransition = Date.now() - transitionEpochRef.current < 1500;
-        if (isRecentTransition && incomingTime > 4) {
+        const resumePlan = resumePlanRef.current;
+        const expectedResumeSec = resumePlan
+          ? (resumePlan.cold ? coldResumePosition(resumePlan.savedTimeSec) : resumePlan.savedTimeSec)
+          : lastKnownTimeRef.current;
+        if (hasValidIncoming && isStaleIdentityTick({
+          incomingSec: incomingTime,
+          expectedSec: expectedResumeSec,
+          msSinceChange: Date.now() - transitionEpochRef.current,
+          pendingTargetSec: pendingSeekRef.current?.targetSec ?? null,
+        })) {
           return;
         }
 
@@ -2349,14 +2556,14 @@ export function VideoPlayerModal({
           pausedAtRef.current = null;
         }
 
-        if (typeof data.duration === "number" && data.duration > 0) {
-          lastKnownDurationRef.current = data.duration;
+        if (incomingDuration !== null) {
+          lastKnownDurationRef.current = incomingDuration;
         }
         // Perto do fim (tempo restante real): warm/prepare do próximo
         // episódio + countdown nos últimos segundos. Deduplicado por alvo
         // dentro do helper; duration inválida degrada p/ nada.
-        if (typeof data.duration === "number") {
-          maybeNearEndRef.current(incomingTime, data.duration, isPaused);
+        if (hasValidIncoming && incomingDuration !== null) {
+          maybeNearEndRef.current(incomingTime, incomingDuration, isPaused);
         }
         // Frente C: avanço real do relógio alimenta o aviso de conexão
         // lenta; rate/volume só persistem DEPOIS de aplicar as prefs salvas
@@ -2370,8 +2577,8 @@ export function VideoPlayerModal({
         }
         if (prefsAppliedForRef.current === `${season}:${episode}:${selectedServerKey}` && Date.now() - prefsAppliedAtRef.current > 3000) {
           const patch: Partial<PlayerPrefs> = {};
-          if (typeof data.playbackRate === "number" && Math.abs(normalizePlaybackRate(data.playbackRate) - playerPrefsRef.current.playbackRate) > 0.01) patch.playbackRate = data.playbackRate;
-          if (typeof data.volume === "number" && data.muted !== true && Math.abs(data.volume - playerPrefsRef.current.volume) > 0.01) patch.volume = data.volume;
+          if (isFiniteSec(data.playbackRate) && Math.abs(normalizePlaybackRate(data.playbackRate) - playerPrefsRef.current.playbackRate) > 0.01) patch.playbackRate = data.playbackRate;
+          if (isFiniteSec(data.volume) && data.muted !== true && Math.abs(data.volume - playerPrefsRef.current.volume) > 0.01) patch.volume = data.volume;
           if (Object.keys(patch).length) updatePrefs(patch);
         }
         // Seek p/ trás cancela o countdown só com confirmação por ticks
@@ -2384,25 +2591,69 @@ export function VideoPlayerModal({
           incomingTime,
           lastKnownTime: lastKnownTimeRef.current,
           isPaused,
-          duration: typeof data.duration === "number" ? data.duration : undefined,
-          readyState: typeof data.readyState === "number" ? data.readyState : undefined,
+          duration: incomingDuration ?? undefined,
+          readyState: isFiniteSec(data.readyState) ? data.readyState : undefined,
         })) {
           healthPlaybackStartedRef.current = true;
         }
-        // 4. Atualiza a memória de tempo (deve ser DEPOIS do diff)
-        // Evita sobrescrever a posição salva do "Continue Assistindo" com 0.x antes do primeiro seek
-        if (incomingTime > 0 && (hasSeekedInitialTimeRef.current || resumeTargetBeforeUpdate <= 2 || incomingTime >= resumeTargetBeforeUpdate - 5)) {
+        // 4. Atualiza a memória de tempo (deve ser DEPOIS do diff), só
+        // com posição CONFIRMADA: seek pendente ativo mantém a origem
+        // (tick intermediário/destino otimista não vira lastKnown);
+        // expirado o pending (~9s), o tick real destrava. Fonte que
+        // ignora a retomada e toca do zero não sobrescreve o esperado
+        // nos primeiros segundos (anti-regressão).
+        const pendingSeek = pendingSeekRef.current;
+        const pendingVerdict = pendingSeek && hasValidIncoming
+          ? classifyPendingSeekTick(pendingSeek, incomingTime, Date.now())
+          : null;
+        if (pendingSeek && pendingVerdict && pendingVerdict !== "pending") {
+          pendingSeekRef.current = null;
+          if (resumePlanRef.current) resumePlanRef.current.landed = true;
+        }
+        const plan = resumePlanRef.current;
+        if (plan && hasValidIncoming) {
+          if (plan.firstTickAtMs === null) plan.firstTickAtMs = Date.now();
+          if (hasLandedNearExpected(incomingTime, expectedResumeSec)) plan.landed = true;
+        }
+        const pendingBlocksTick = !!pendingSeek && pendingVerdict === "pending" &&
+          !isPendingSeekExpired(pendingSeek, Date.now());
+        const regressiveTick = !!plan && hasValidIncoming && shouldBlockRegressiveSave({
+          candidateSec: incomingTime,
+          expectedSec: expectedResumeSec,
+          guardFirstTickAtMs: plan.firstTickAtMs,
+          nowMs: Date.now(),
+          landed: plan.landed,
+        });
+        if (hasValidIncoming && incomingTime > 0 && !pendingBlocksTick && !regressiveTick &&
+            (hasSeekedInitialTimeRef.current || resumeTargetBeforeUpdate <= 2 ||
+             incomingTime >= resumeTargetBeforeUpdate - 5 || pendingVerdict === "confirmed")) {
           lastKnownTimeRef.current = incomingTime;
         }
 
-        if (data.duration > 0 && !metadataStartedRef.current) {
+        if (incomingDuration !== null && !metadataStartedRef.current) {
           metadataStartedRef.current = true;
-          const target = data.duration > 10 && resumeTargetBeforeUpdate >= data.duration - 5 ? 0 : resumeTargetBeforeUpdate;
+          // Corte diferente: duração real diverge >4% da salva =>
+          // posição proporcional; clamp nunca reinicia do zero por
+          // fonte curta. Fria concluída reinicia; fria recua 5s.
+          const planForTarget = resumePlanRef.current;
+          const { targetSec: target } = resolveResumeTarget({
+            savedTimeSec: planForTarget ? planForTarget.savedTimeSec : resumeTargetBeforeUpdate,
+            savedDurationSec: planForTarget?.savedDurationSec ?? null,
+            actualDurationSec: incomingDuration,
+            cold: planForTarget?.cold ?? false,
+          });
           // Ref, não a closure: o handler não recria quando activeIframeUrl
           // muda, e a URL stale causava SEEK duplicado ou resume suprimido.
-          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrlRef.current || "");
-          if (target > 2 && !hasSeekedInitialTimeRef.current) {
+          // URL já carrega ?t= perto do alvo: sem seek duplicado; longe
+          // (proporcional), um seek corretivo ainda sob a cobertura.
+          const urlTimeMatch = /[?&]t=(\d+(?:\.\d+)?)/.exec(activeIframeUrlRef.current || "");
+          const urlCarriedTime = urlTimeMatch ? Number(urlTimeMatch[1]) : null;
+          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) &&
+            urlCarriedTime !== null && Math.abs(urlCarriedTime - target) <= 2;
+          if (target > 2 && !pendingSeekRef.current &&
+              (!hasSeekedInitialTimeRef.current || Math.abs(target - resumeTargetBeforeUpdate) > 2)) {
             hasSeekedInitialTimeRef.current = true;
+            lastKnownTimeRef.current = target;
             if (isOfflineMediaRef.current) {
               window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             } else if (!urlAlreadyCarriesTime) {
@@ -2423,9 +2674,9 @@ export function VideoPlayerModal({
         if (!playbackConfirmedRef.current) {
           const isPlaying =
             healthPlaybackStartedRef.current ||
-            (isPaused === false && typeof data.currentTime === "number" && data.currentTime > 0.1) ||
-            (isPaused === false && typeof data.readyState === "number" && data.readyState >= 3) ||
-            (typeof data.currentTime === "number" && data.currentTime > 1);
+            (isPaused === false && hasValidIncoming && incomingTime > 0.1) ||
+            (isPaused === false && isFiniteSec(data.readyState) && data.readyState >= 3) ||
+            (hasValidIncoming && incomingTime > 1);
 
           if (isPlaying) {
             // Se for transição recente (< 800ms), aguarda estabilização do novo frame
@@ -2482,8 +2733,8 @@ export function VideoPlayerModal({
         // Revela o iframe (remove opacity-0) apenas quando o vídeo começou a tocar, para esconder botões nativos gigantes
         if (
           !iframeVisible &&
-          ((typeof data.currentTime === "number" && data.currentTime > 0.1 && isPaused === false) ||
-            (typeof data.readyState === "number" && data.readyState >= 3 && isPaused === false) ||
+          ((hasValidIncoming && incomingTime > 0.1 && isPaused === false) ||
+            (isFiniteSec(data.readyState) && data.readyState >= 3 && isPaused === false) ||
             playbackConfirmedRef.current)
         ) {
           setIframeVisible(true);
@@ -2510,6 +2761,39 @@ export function VideoPlayerModal({
         handledEndedKeyRef.current = endedKey;
         if (isSeries && resolvedId) {
           markEpisodeWatched(resolvedId, season, episode, true);
+        }
+        // Ended grava completed no histórico (duração cheia), mesmo com
+        // status esparso antes do fim; pending de seek morre aqui p/
+        // flush da troca de episódio não sobrescrever com a origem.
+        pendingSeekRef.current = null;
+        const endedExplicitSeek = userSeekedRef.current;
+        userSeekedRef.current = false;
+        const endedSaveDuration = endedDuration > 2
+          ? endedDuration
+          : (lastKnownTimeRef.current > 2 ? lastKnownTimeRef.current : 0);
+        if (endedSaveDuration > 2 && (effectiveMovieId || tmdbId || resolvedId)) {
+          savePlaybackProgress({
+            id: effectiveMovieId || tmdbId || resolvedId,
+            tmdbId: effectiveMovieId || tmdbId,
+            imdbId,
+            title,
+            type: isSeries ? "series" : "movie",
+            season: isSeries ? season : undefined,
+            episode: isSeries ? episode : undefined,
+            episodeTitle: isSeries && seasonDataRef.current?.season_number === season
+              ? seasonDataRef.current.episodes?.find(ep => ep.episode_number === episode)?.name
+              : undefined,
+            explicitSeek: endedExplicitSeek || undefined,
+            currentTime: endedSaveDuration,
+            duration: endedSaveDuration,
+            imageUrl,
+            backdropUrl,
+            posterUrl,
+            quality,
+            isAnime: isAnimeMedia,
+            serverKey: selectedServerKey,
+          });
+          lastKnownTimeRef.current = endedSaveDuration;
         }
         // Frente C: próximo episódio com countdown cancelável (respeita a
         // preferência); sem autoplay/sem próximo ou filme => tela de fim.
@@ -2643,7 +2927,7 @@ export function VideoPlayerModal({
 
     window.addEventListener("message", handlePlayerWindowMessages);
     return () => window.removeEventListener("message", handlePlayerWindowMessages);
-  }, [isSeries, episode, season, resolvedId, skipDurationSeconds, selectedServerKey]);
+  }, [isSeries, episode, season, resolvedId, skipDurationSeconds, selectedServerKey, effectiveMovieId, tmdbId, imdbId, title, imageUrl, backdropUrl, posterUrl, quality, isAnimeMedia]);
 
   // =====================================================================
   // PONTE LOCAL (Local Player Bridge) — playback offline com skin Netflix
@@ -3392,7 +3676,7 @@ export function VideoPlayerModal({
                 <p className="text-white font-bold text-base">{isSeries ? `Fim do Episódio ${episode}` : "Fim do filme"}</p>
                 <p className="text-xs text-neutral-400 max-w-sm">{title}</p>
                 <div className="flex gap-2 flex-wrap justify-center mt-1">
-                  <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
+                  <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); pendingSeekRef.current = null; userSeekedRef.current = true; armResumePlan({ savedTimeSec: 0, cold: false, label: "replay" }); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
                   {isSeries && nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons }) && (
                     <button onClick={() => { const t = nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
                   )}
@@ -3662,6 +3946,7 @@ export function VideoPlayerModal({
                   setNextCardLatchKey(`${season}:${episode}`);
                   setAutoplayCountdown(null);
                 }}
+                resumeGuard={resumeGuard ?? undefined}
                 creditsStartSec={creditsStartSec}
                 skipSegments={effectiveSkipSegments}
                 autoSkipIntro={playerPrefs.autoSkipIntro}

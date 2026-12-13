@@ -114,9 +114,10 @@ import {
   toggleEpisodeWatched,
   markSeasonWatched,
   isSeasonFullyWatched,
-  getSeasonWatchedCount
+  getSeasonWatchedCount,
+  clearLocalWatchedEpisodesState
 } from "../services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, clearLocalPlaybackHistoryState } from "../services/playbackHistory";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -273,6 +274,8 @@ export function UserProfilePage({
       // nova. Limpa ANTES do signOut pra garantir limpeza mesmo se o signOut
       // falhar (o onAuthStateChanged(null) do App.tsx chama de novo — idempotente).
       clearLocalUserData();
+      clearLocalPlaybackHistoryState();
+      clearLocalWatchedEpisodesState();
       await signOut(auth);
       onNavigate('home');
     } catch (err) {

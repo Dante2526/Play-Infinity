@@ -1,7 +1,16 @@
 import { loadHomeReleases, readHomeReleases } from "../services/homeReleaseFeed";
 
 import { ContentRow } from '../components/ContentRow';
-import { ContinueWatchingRow } from '../components/ContinueWatchingRow';
+import {
+  ContinueWatchingRow,
+  CONTINUE_WATCHING_DISPLAY_LIMIT,
+  findHistoryEntry,
+  formatRemainingTime,
+  isResumeCompleted,
+  resolveResumeTarget,
+  resumeRemainingSeconds,
+  shouldShowInContinueWatching,
+} from '../components/ContinueWatchingRow';
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { AnimatePresence } from "motion/react";
 import {
@@ -134,11 +143,12 @@ import {
 import {
   isEpisodeWatched,
   toggleEpisodeWatched,
+  markEpisodeWatched,
   markSeasonWatched,
   isSeasonFullyWatched,
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
+import { getPlaybackHistory, listContinueWatching, markPlaybackEpisodeCompleted, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
 import { triggerBysePrewarm, selectHomeBysePrewarmCandidates, shouldSkipHomeBysePrewarm } from "../services/bysePrewarm";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -390,30 +400,42 @@ export function HomePage({
       ? (stripSeriesEpisodeSuffix(item.title || catalogItem?.title || '') || item.title || catalogItem?.title || '')
       : (item.title || catalogItem?.title || '');
 
+    // Episódio concluído (regra única): o card aponta o PRÓXIMO episódio,
+    // nunca os créditos do anterior. Rollover de temporada depende da
+    // contagem de episódios (DetailsPage resolve ao abrir).
+    const completed = isSeriesItem && isResumeCompleted(item);
     const effectiveSeason = item.season;
-    const effectiveEpisode = item.episode;
+    const effectiveEpisode = completed && item.episode ? item.episode + 1 : item.episode;
     const resolvedPlayerUrl = isSeriesItem && (item.tmdbId || item.id) && effectiveSeason && effectiveEpisode
       ? `https://v1.watchplay.shop/tvshow/${item.tmdbId || item.id}/${effectiveSeason}/${effectiveEpisode}`
       : (item.playerUrl || catalogItem?.playerUrl);
+    const remaining = completed ? null : formatRemainingTime(resumeRemainingSeconds(item));
 
     return {
       id: item.id,
       tmdbId: item.tmdbId || catalogItem?.tmdbId,
       imdbId: item.imdbId || catalogItem?.imdbId,
       title: cleanTitle,
-      episode: isSeriesItem && effectiveSeason && effectiveEpisode 
-        ? `T${effectiveSeason}:E${effectiveEpisode} - Continuar`
+      episode: isSeriesItem && effectiveSeason && effectiveEpisode
+        ? completed
+          ? `T${effectiveSeason}:E${effectiveEpisode} - Próximo episódio`
+          : `T${effectiveSeason}:E${effectiveEpisode} - Continuar`
         : `Continuar do min ${Math.floor(item.currentTime / 60)}`,
-      progress: Math.min(100, Math.max(1, Math.round((item.currentTime / (item.duration || 1)) * 100))),
+      episodeTitle: completed ? undefined : item.episodeTitle,
+      remainingLabel: remaining ? `Restam ${remaining}` : undefined,
+      isNextEpisode: completed,
+      progress: completed
+        ? 0
+        : Math.min(100, Math.max(1, Math.round((item.currentTime / (item.duration || 1)) * 100))),
       imageUrl: finalImage,
       backdropUrl: resolvedBackdrop || catalogItem?.backdropUrl,
       posterUrl: resolvedPoster || catalogItem?.posterUrl,
       playerUrl: resolvedPlayerUrl,
-      currentTime: item.currentTime,
+      currentTime: completed ? 0 : item.currentTime,
       duration: item.duration,
       mediaType: item.mediaType || catalogItem?.type || 'movie',
-      season: item.season,
-      episodeNumber: item.episode,
+      season: effectiveSeason,
+      episodeNumber: effectiveEpisode,
       quality: item.quality || catalogItem?.quality,
       isCam: item.isCam || catalogItem?.quality === 'CAM',
       isAnime: Boolean(item.isAnime || (catalogItem as any)?.isAnime || (catalogItem as any)?.category === 'animes'),
@@ -421,18 +443,18 @@ export function HomePage({
     };
   };
 
-  // Histórico real de reprodução do usuário com fallback para dados estáticos
-  const [continueWatchingList, setContinueWatchingList] = useState<any[]>(() => {
-    const history = getPlaybackHistory();
-    if (history.length > 0) {
-      return history.map(formatHistoryItem);
-    }
-    const hasHistoryEverBeenSaved = localStorage.getItem("playinfinity_playback_history");
-    if (hasHistoryEverBeenSaved !== null) {
-      return [];
-    }
-    return []; // Remove fallbacks para dados mockados em contas novas
-  });
+  // Fileira só após ~30s assistidos (ou episódio concluído -> próximo);
+  // teto de exibição = teto do store (50).
+  const buildContinueWatchingList = () =>
+    listContinueWatching()
+      .filter(shouldShowInContinueWatching)
+      .slice(0, CONTINUE_WATCHING_DISPLAY_LIMIT)
+      .map(formatHistoryItem);
+
+  // Histórico real de reprodução do usuário, sem fallback mockado
+  const [continueWatchingList, setContinueWatchingList] = useState<any[]>(() =>
+    buildContinueWatchingList()
+  );
 
   const handleRemoveHistoryItem = React.useCallback((e: React.MouseEvent | React.TouchEvent, item: any) => {
     e.stopPropagation();
@@ -456,15 +478,41 @@ export function HomePage({
 
   useEffect(() => {
     const syncHistory = () => {
-      const history = getPlaybackHistory();
-      const hasSaved = localStorage.getItem("playinfinity_playback_history");
-      if (hasSaved !== null || history.length > 0) {
-        setContinueWatchingList(history.map(formatHistoryItem));
-      }
+      setContinueWatchingList(buildContinueWatchingList());
     };
 
     window.addEventListener('playinfinity:history_updated', syncHistory);
     return () => window.removeEventListener('playinfinity:history_updated', syncHistory);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Menu do card: marcar episódio como assistido (watchedEpisodes) e
+  // AVANÇAR o card p/ próximo episódio sem tombstone do título:
+  // markPlaybackEpisodeCompleted grava `completed` no episódio/pointer
+  // e a fileira reconstrói apontando o próximo (mesmo caminho do
+  // episódio terminado no player). Sem entrada no histórico (card
+  // obsoleto), cai p/ remoção do episódio como antes.
+  const handleMarkHistoryWatched = React.useCallback((item: any) => {
+    const seriesId = item.tmdbId || item.id;
+    if (seriesId && item.season && item.episodeNumber) {
+      markEpisodeWatched(seriesId, item.season, item.episodeNumber, true);
+    }
+    const advanced = item.season && item.episodeNumber
+      ? markPlaybackEpisodeCompleted(item.id, item.season, item.episodeNumber, {
+          tmdbId: item.tmdbId,
+          imdbId: item.imdbId,
+        })
+      : false;
+    if (!advanced) {
+      removePlaybackItem(item.id, 'series', item.season, item.episodeNumber, {
+        tmdbId: item.tmdbId,
+        imdbId: item.imdbId,
+        title: item.title,
+      });
+    }
+    setContinueWatchingList(buildContinueWatchingList());
+    // buildContinueWatchingList lê o store fresco; deps vazias de propósito.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Pré-aquece no BYSE o item #1 de "Continuar Assistindo" logo ao abrir a Home
@@ -1008,6 +1056,31 @@ export function HomePage({
     };
   }, []);
 
+  // Hero retoma: se o destaque tem progresso, o CTA vira "Continuar T:E"
+  // (ou próximo episódio, se concluiu) e o clique não força T1E1 — quem
+  // resolve posição/episódio é o openPlayer consultando o histórico.
+  const heroHistoryEntry = heroItem
+    ? findHistoryEntry(
+        getPlaybackHistory(),
+        { tmdbId: heroItem.tmdbId || heroItem.id, imdbId: heroItem.imdbId },
+        heroItem.type === 'series' ? 'series' : 'movie',
+      )
+    : null;
+  const heroResumeTarget = heroHistoryEntry
+    ? resolveResumeTarget(heroHistoryEntry, { mediaType: heroItem?.type })
+    : null;
+  const heroHasResume = Boolean(
+    heroResumeTarget && (heroResumeTarget.kind === 'resume' || heroResumeTarget.kind === 'next-episode')
+  );
+  const heroRemaining = heroHistoryEntry && heroResumeTarget?.kind === 'resume'
+    ? formatRemainingTime(resumeRemainingSeconds(heroHistoryEntry))
+    : null;
+  const heroCtaLabel = heroHasResume
+    ? heroItem?.type === 'series' && heroResumeTarget?.season && heroResumeTarget?.episode
+      ? `${heroResumeTarget.kind === 'next-episode' ? 'Próximo' : 'Continuar'} T${heroResumeTarget.season}:E${heroResumeTarget.episode}${heroRemaining ? ` • restam ${heroRemaining}` : ''}`
+      : `Continuar${heroRemaining ? ` • restam ${heroRemaining}` : ''}`
+    : heroItem?.type === 'series' ? 'Assistir Série' : 'Assistir Filme';
+
   return (
     <>
       {/* FEATURED / HERO SECTION */}
@@ -1154,13 +1227,15 @@ export function HomePage({
                   role="button"
                   data-tv-primary="true"
                   onClick={() => onPlay?.(
-                    heroItem?.title, 
+                    heroItem?.title,
                     heroItem?.playerUrl || (heroItem?.type === 'series' ? `https://v1.watchplay.shop/tvshow/${heroItem?.id}/1/1` : `https://v1.watchplay.shop/movie/${heroItem?.id}`),
                     heroItem?.type || 'movie',
-                    heroItem?.id,
+                    heroItem?.tmdbId || heroItem?.id,
                     heroItem?.imdbId,
-                    1,
-                    1,
+                    // Sem S/E forçado: openPlayer retoma do histórico
+                    // (ou estreia T1E1 se não houver progresso).
+                    undefined,
+                    undefined,
                     heroItem?.quality,
                     checkIsCam(heroItem?.title, heroItem?.quality),
                     undefined,
@@ -1172,7 +1247,7 @@ export function HomePage({
                   className="flex-1 md:flex-none flex items-center justify-center gap-2 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3 md:py-4 px-5 sm:px-8 rounded-xl transition-all shadow-[0_0_20px_rgba(234,88,12,0.4)] hover:shadow-[0_0_30px_rgba(234,88,12,0.6)] cursor-pointer text-sm md:text-base whitespace-nowrap active:scale-95"
                 >
                   <Play className="w-5 h-5 fill-current shrink-0" />
-                  <span>{heroItem?.type === 'series' ? 'Assistir Série' : 'Assistir Filme'}</span>
+                  <span>{heroCtaLabel}</span>
                 </button>
                 <button 
                   tabIndex={0}
@@ -1332,6 +1407,7 @@ export function HomePage({
             onPlay={onPlay}
             onItemClick={onItemClick}
             onRemoveItem={handleRemoveHistoryItem}
+            onMarkWatched={handleMarkHistoryWatched}
             onPosterError={handlePosterError}
           />
         )}

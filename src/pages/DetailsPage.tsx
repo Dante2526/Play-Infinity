@@ -115,6 +115,8 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
   ep,
   selectedSeason,
   watched,
+  progressPercent,
+  remainingLabel,
   isUpcoming,
   airDateFormatted,
   isDownloading,
@@ -128,6 +130,9 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
   ep: EpisodeRowData;
   selectedSeason: number;
   watched: boolean;
+  /** Progresso salvo deste episódio (0–100), quando houver. */
+  progressPercent?: number;
+  remainingLabel?: string;
   isUpcoming: boolean;
   airDateFormatted: string | null;
   isDownloading: boolean;
@@ -199,6 +204,23 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
             </h4>
           </div>
           <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed">{ep.desc}</p>
+          {progressPercent !== undefined && progressPercent > 0 && !watched && (
+            <div className="mt-1.5 flex items-center gap-2">
+              <div
+                role="progressbar"
+                aria-label={`Progresso do episódio ${ep.ep}`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(progressPercent)}
+                className="h-1 w-full max-w-[180px] rounded-full bg-white/15 overflow-hidden"
+              >
+                <div className="h-full bg-orange-500 rounded-full" style={{ width: `${Math.min(100, progressPercent)}%` }} />
+              </div>
+              <span className="text-[11px] font-semibold text-orange-300 whitespace-nowrap">
+                {remainingLabel ? `Restam ${remainingLabel}` : `${Math.round(progressPercent)}% assistido`}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -317,7 +339,14 @@ import {
   getSeasonWatchedCount,
   getInitialUnwatchedSeason
 } from "../services/watchedEpisodes";
-import { getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { getEpisodeResume, getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import {
+  findHistoryEntry,
+  formatRemainingTime,
+  isResumeCompleted,
+  resolveResumeTarget,
+  resumeRemainingSeconds,
+} from "../components/ContinueWatchingRow";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -441,6 +470,17 @@ export function DetailsPage({
     window.addEventListener("playinfinity:watched_updated", handleWatchedUpdate);
     return () => {
       window.removeEventListener("playinfinity:watched_updated", handleWatchedUpdate);
+    };
+  }, []);
+
+  // Histórico em tempo real (local ou vindo de outro aparelho via
+  // onSnapshot no App): CTA "Continuar" e progresso da grade acompanham.
+  const [, setHistoryUpdateTick] = useState(0);
+  useEffect(() => {
+    const handleHistoryUpdate = () => setHistoryUpdateTick(t => t + 1);
+    window.addEventListener("playinfinity:history_updated", handleHistoryUpdate);
+    return () => {
+      window.removeEventListener("playinfinity:history_updated", handleHistoryUpdate);
     };
   }, []);
 
@@ -726,6 +766,23 @@ export function DetailsPage({
     const seriesKey = String(effectiveTmdbId);
     if (userManuallySelectedSeasonRef.current || autoSeasonResolvedForIdRef.current === seriesKey) return;
 
+    // Progresso salvo manda: abre na temporada onde parou (ou na do
+    // próximo episódio, se o salvo concluiu no fim da temporada).
+    const savedEntry = findHistoryEntry(
+      getPlaybackHistory(),
+      { tmdbId: effectiveTmdbId },
+      'series',
+    );
+    const savedTarget = resolveResumeTarget(savedEntry, { mediaType: 'series' });
+    if (savedTarget.season && availableSeasons.includes(savedTarget.season) &&
+        (savedTarget.kind === 'resume' || savedTarget.kind === 'next-episode')) {
+      autoSeasonResolvedForIdRef.current = seriesKey;
+      if (savedTarget.season !== selectedSeason) {
+        setSelectedSeason(savedTarget.season);
+      }
+      return;
+    }
+
     const targetSeason = getInitialUnwatchedSeason(effectiveTmdbId, availableSeasons, (s) => {
       const tmdbEpCount = tmdbDetails?.seasons?.find(season => season.season_number === s)?.episode_count || 0;
       return Math.max(knownSeasonCounts[s] || 0, tmdbEpCount);
@@ -896,10 +953,114 @@ export function DetailsPage({
     };
   }, [itemId, item.tmdbId, item.id, item.type, item.title, selectedSeason, isSeries, seasonData, currentEpisodes, effectiveTmdbId, isAnimeItem]);
 
+  // Retomada nos detalhes: CTA consulta o histórico (sem forçar T1E1 nem
+  // episódio 1 da temporada selecionada). Concluído -> próximo episódio,
+  // com rollover de temporada quando a contagem é conhecida aqui.
+  const historyEntry = findHistoryEntry(
+    getPlaybackHistory(),
+    { tmdbId: effectiveTmdbId, imdbId: item.imdbId },
+    isSeries ? 'series' : 'movie',
+  );
+  let resumeTarget = resolveResumeTarget(historyEntry, { mediaType: item.type });
+  let seriesFinished = false;
+  if (isSeries && resumeTarget.kind === 'next-episode' && resumeTarget.season && resumeTarget.episode) {
+    const seasonCount = knownSeasonCounts[resumeTarget.season] ||
+      tmdbDetails?.seasons?.find(s => s.season_number === resumeTarget.season)?.episode_count || 0;
+    if (seasonCount > 0 && resumeTarget.episode > seasonCount) {
+      const nextSeason = availableSeasons.filter(s => s > resumeTarget.season!).sort((a, b) => a - b)[0];
+      if (nextSeason) {
+        resumeTarget = { season: nextSeason, episode: 1, initialTime: 0, kind: 'next-episode' };
+      } else {
+        seriesFinished = true;
+      }
+    }
+  }
+  const hasResume = !seriesFinished &&
+    (resumeTarget.kind === 'resume' || resumeTarget.kind === 'next-episode');
+  const resumeRemaining = historyEntry && resumeTarget.kind === 'resume'
+    ? formatRemainingTime(resumeRemainingSeconds(historyEntry))
+    : null;
+  const mainCtaLabel = hasResume
+    ? isSeries && resumeTarget.season && resumeTarget.episode
+      ? `${resumeTarget.kind === 'next-episode' ? 'Próximo' : 'Continuar'} T${resumeTarget.season}:E${resumeTarget.episode}${resumeRemaining ? ` • restam ${resumeRemaining}` : ''}`
+      : `Continuar${resumeRemaining ? ` • restam ${resumeRemaining}` : ''}`
+    : isSeries ? `Assistir Temporada ${selectedSeason}` : 'Assistir Filme';
+
   // URL de reprodução: Aponta para WatchPlayer com skin Netflix e autoplay
   const targetPlayerUrl = isSeries
     ? (item.playerUrl || `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/1`)
     : (item.playerUrl || `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`);
+
+  const handleMainPlay = () => {
+    if (hasResume && isSeries && resumeTarget.season && resumeTarget.episode) {
+      onPlay?.(
+        item.title,
+        `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${resumeTarget.season}/${resumeTarget.episode}`,
+        'series',
+        effectiveTmdbId ? Number(effectiveTmdbId) : undefined,
+        item.imdbId,
+        resumeTarget.season,
+        resumeTarget.episode,
+        item.quality,
+        checkIsCam(item.title, item.quality),
+        // undefined = openPlayer resolve posição/recuo; 0 = próximo episódio.
+        resumeTarget.kind === 'next-episode' ? 0 : undefined,
+        false,
+        item.imageUrl || displayPoster,
+        item.backdropUrl || displayBackdrop,
+        item.posterUrl || displayPoster,
+        isAnimeItem,
+        historyEntry?.serverKey || item.serverKey
+      );
+      return;
+    }
+    onPlay?.(
+      item.title,
+      targetPlayerUrl,
+      item.type,
+      effectiveTmdbId ? Number(effectiveTmdbId) : undefined,
+      item.imdbId,
+      // Sem progresso: temporada selecionada, episódio resolvido no
+      // openPlayer (histórico ou estreia). Série finalizada: reassistir
+      // explícito do T1E1. Filme: sem S/E, posição do histórico.
+      isSeries ? (seriesFinished ? 1 : selectedSeason) : undefined,
+      isSeries ? (seriesFinished ? 1 : undefined) : undefined,
+      item.quality,
+      checkIsCam(item.title, item.quality),
+      seriesFinished ? 0 : undefined,
+      false,
+      item.imageUrl || displayPoster,
+      item.backdropUrl || displayBackdrop,
+      item.posterUrl || displayPoster,
+      isAnimeItem,
+      item.serverKey
+    );
+  };
+
+  // Abrir do zero só explícito: posição 0 respeitada pelo openPlayer e o
+  // progresso salvo não é apagado aqui — só muda se tocar de verdade.
+  const handleRestartPlay = () => {
+    onPlay?.(
+      item.title,
+      isSeries
+        ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/1/1`
+        : targetPlayerUrl,
+      item.type,
+      effectiveTmdbId ? Number(effectiveTmdbId) : undefined,
+      item.imdbId,
+      isSeries ? 1 : undefined,
+      isSeries ? 1 : undefined,
+      item.quality,
+      checkIsCam(item.title, item.quality),
+      0,
+      false,
+      item.imageUrl || displayPoster,
+      item.backdropUrl || displayBackdrop,
+      item.posterUrl || displayPoster,
+      isAnimeItem,
+      item.serverKey
+    );
+  };
 
   const synopsis = item.synopsis || "Uma experiência cinematográfica envolvente com alta definição e elenco renomado.";
   const year = item.year || 2024;
@@ -981,7 +1142,10 @@ export function DetailsPage({
       epNum,
       item.quality,
       checkIsCam(item.title, item.quality),
-      savedResume?.currentTime,
+      // Episódio clicado na grade é escolha explícita: com progresso dele,
+      // retoma; sem, abre do início dele (0 explícito impede o openPlayer
+      // de desviar p/ o episódio salvo de outra posição).
+      savedResume?.currentTime ?? 0,
       false,
       item.imageUrl || displayPoster,
       item.backdropUrl || displayBackdrop,
@@ -1163,31 +1327,23 @@ export function DetailsPage({
 
             {/* Ações de Reprodução e Opções */}
             <div className="flex flex-col gap-3 md:gap-4 mb-2 max-w-xl">
-              {/* Botão Principal: Assistir */}
-              <button 
-                onClick={() => onPlay?.(
-                  item.title, 
-                  targetPlayerUrl,
-                  item.type,
-                  effectiveTmdbId ? Number(effectiveTmdbId) : undefined,
-                  item.imdbId,
-                  selectedSeason,
-                  1,
-                  item.quality,
-                  checkIsCam(item.title, item.quality),
-                  undefined,
-                  false,
-                  item.imageUrl || displayPoster,
-                  item.backdropUrl || displayBackdrop,
-                  item.posterUrl || displayPoster,
-                  isAnimeItem,
-                  item.serverKey
-                )}
+              {/* Botão Principal: Continuar (com progresso) ou Assistir */}
+              <button
+                onClick={handleMainPlay}
                 className="w-full sm:w-fit min-w-[280px] flex items-center justify-center gap-3 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3.5 md:py-4 px-8 md:px-10 rounded-full transition-all text-base md:text-lg shadow-[0_0_25px_rgba(234,88,12,0.5)] cursor-pointer hover:scale-105 active:scale-95"
               >
                 <Play className="w-5 h-5 md:w-6 md:h-6 fill-current" />
-                {isSeries ? `Assistir Temporada ${selectedSeason}` : 'Assistir Filme'}
+                {mainCtaLabel}
               </button>
+              {hasResume && (
+                <button
+                  onClick={handleRestartPlay}
+                  className="w-full sm:w-fit flex items-center justify-center gap-2 bg-white/10 hover:bg-white/20 text-white font-semibold py-2.5 px-6 rounded-full transition-all text-sm border border-white/20 hover:border-white/40 cursor-pointer backdrop-blur-md active:scale-95"
+                  title="Abrir do início sem apagar o progresso salvo até tocar"
+                >
+                  Reassistir do início
+                </button>
+              )}
 
               {/* Botões Secundários: Grid de 2 ou 3 colunas para organização */}
               <div className="flex flex-wrap items-center gap-3 w-full">
@@ -1531,12 +1687,30 @@ export function DetailsPage({
                   const watched = isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep);
                   const isUpcoming = !isSeasonEpisodeReleased(ep.airDate, ep.ep, seasonData?.catalogVerifiedEpisodes);
                   const airDateFormatted = formatEpisodeAirDate(ep.airDate);
+                  // Progresso salvo na grade POR EPISÓDIO
+                  // (getEpisodeResume: todos os episódios com progresso
+                  // próprio, não só o mais recente do pointer).
+                  // Fallback pelo pointer cobre id divergente/imdb.
+                  const epHistory = getEpisodeResume(effectiveTmdbId, 'series', selectedSeason, ep.ep) || (
+                    historyEntry &&
+                    Number(historyEntry.season) === selectedSeason &&
+                    Number(historyEntry.episode) === ep.ep &&
+                    !isResumeCompleted(historyEntry)
+                      ? historyEntry
+                      : null
+                  );
+                  const epProgress = epHistory
+                    ? (Number(epHistory.progressPercent) ||
+                        (epHistory.duration ? (epHistory.currentTime / epHistory.duration) * 100 : 0))
+                    : undefined;
                   return (
                     <EpisodeListItem
                       key={ep.ep}
                       ep={ep}
                       selectedSeason={selectedSeason}
                       watched={watched}
+                      progressPercent={epProgress}
+                      remainingLabel={epHistory ? formatRemainingTime(resumeRemainingSeconds(epHistory)) || undefined : undefined}
                       isUpcoming={isUpcoming}
                       airDateFormatted={airDateFormatted}
                       isDownloading={downloadingEp === ep.ep}

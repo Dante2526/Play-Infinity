@@ -44,7 +44,7 @@ async function compileService() {
       setup(build) {
         build.onResolve({ filter: /firebase/ }, args => ({ path: args.path, namespace: 'mock-fb' }));
         build.onLoad({ filter: /.*/, namespace: 'mock-fb' }, () => ({
-          contents: `export const db = {}; export const auth = { currentUser: null }; export const doc = () => ({}); export const getDoc = async () => ({ exists: () => false }); export const setDoc = async () => {};`
+          contents: `export const db = {}; export const auth = { currentUser: null }; export const doc = () => ({}); export const getDoc = async () => ({ exists: () => false }); export const setDoc = async () => {}; export const updateDoc = async () => {}; export const runTransaction = async (db, fn) => fn({ get: async () => ({ exists: () => false, data: () => ({}) }), set: () => {}, update: () => {}, delete: () => {} }); export const serverTimestamp = () => Date.now();`
         }));
       }
     }]

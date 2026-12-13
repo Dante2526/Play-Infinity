@@ -26,5 +26,5 @@ test('playbackHistory handles tv type, canonical tmdbId dedupe, zombie removal a
   assert.ok(rowSrc.includes('w-11 h-11') && !rowSrc.includes('onTouchEnd={(e) => onRemoveItem'), 'Remove button must have >=44px mobile hitbox without duplicate onTouchEnd');
 
   const skinSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'NetflixPlayerSkin.tsx'), 'utf8');
-  assert.ok(skinSrc.includes('id: tmdbId || mediaId'), 'NetflixPlayerSkin must save canonical tmdbId when available');
+  assert.ok(skinSrc.includes('id: snap.tmdbId || snap.mediaId'), 'NetflixPlayerSkin must save canonical tmdbId when available (snapshot do conteúdo)');
 });

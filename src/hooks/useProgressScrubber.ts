@@ -116,7 +116,7 @@ export function useProgressScrubber({
 
   // Controle da Barra de Progresso (Scrubber) com Fidelidade de Toque e Suporte a Rotação
   const getTimeFromEvent = useCallback((clientX: number, clientY: number): number => {
-    if (!progressBarRef.current || duration <= 0) return 0;
+    if (!progressBarRef.current || !Number.isFinite(duration) || duration <= 0) return 0;
     const rect = progressBarRef.current.getBoundingClientRect();
     let pos = 0;
     if (isRotated) {
@@ -131,7 +131,7 @@ export function useProgressScrubber({
   }, [isRotated, duration]);
 
   const handleProgressBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!progressBarRef.current || duration <= 0) return;
+    if (!progressBarRef.current || !Number.isFinite(duration) || duration <= 0) return;
     requestTimelinePreviews();
     const time = getTimeFromEvent(e.clientX, e.clientY);
     const posPercent = (time / duration) * 100;
@@ -146,7 +146,7 @@ export function useProgressScrubber({
 
   const handleProgressBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (isLocked || duration <= 0) return;
+    if (isLocked || !Number.isFinite(duration) || duration <= 0) return;
     requestTimelinePreviews();
     wasPlayingBeforeScrubRef.current = !paused;
     const time = getTimeFromEvent(e.clientX, e.clientY);
@@ -160,7 +160,7 @@ export function useProgressScrubber({
 
   const handleProgressBarTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (isLocked || duration <= 0) return;
+    if (isLocked || !Number.isFinite(duration) || duration <= 0) return;
     requestTimelinePreviews();
     const touch = e.touches[0];
     if (!touch) return;
@@ -200,7 +200,13 @@ export function useProgressScrubber({
 
     const handleGlobalMouseUp = (e: MouseEvent) => {
       if (!isScrubbing) return;
-      // Nunca seek == duration (ended/avanço ao arrastar até o fim).
+      // Nunca seek == duration (ended/avanço ao arrastar até o fim);
+      // destino/duração inválidos (NaN) cancelam sem seek.
+      if (!Number.isFinite(scrubTimeRef.current) || !Number.isFinite(duration) || duration <= 0) {
+        setIsScrubbing(false);
+        setHoverTime(null);
+        return;
+      }
       const time = clampSeekTargetSec(scrubTimeRef.current, duration);
       seekOriginTimeRef.current = latestRef.current.getCurrentTime();
       lastSeekTargetRef.current = time;
@@ -222,7 +228,13 @@ export function useProgressScrubber({
 
     const handleGlobalTouchEnd = (e: TouchEvent) => {
       if (!isScrubbing) return;
-      // Nunca seek == duration (ended/avanço ao arrastar até o fim).
+      // Nunca seek == duration (ended/avanço ao arrastar até o fim);
+      // destino/duração inválidos (NaN) cancelam sem seek.
+      if (!Number.isFinite(scrubTimeRef.current) || !Number.isFinite(duration) || duration <= 0) {
+        setIsScrubbing(false);
+        setHoverTime(null);
+        return;
+      }
       const time = clampSeekTargetSec(scrubTimeRef.current, duration);
       seekOriginTimeRef.current = latestRef.current.getCurrentTime();
       lastSeekTargetRef.current = time;
