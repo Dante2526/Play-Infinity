@@ -148,4 +148,9 @@ smoke_base="${PLAY_INFINITY_PUBLIC_URL:-http://127.0.0.1:${PLAY_INFINITY_PORT:-3
 node scripts/smoke-post-deploy.cjs --base "$smoke_base" --release "$release_id" \
   --report --report-base "http://127.0.0.1:${PLAY_INFINITY_PORT:-3000}" \
   || echo "Aviso: smoke pós-deploy falhou (resultado no Byte/log); deploy mantido." >&2
+# Poda automática (releases/dependency-sets/backups antigos): sem ela o disco
+# enche em meses de deploy. Roda só após deploy verificado, mantém as 5 mais
+# novas + current, e nunca derruba o deploy (|| true de propósito).
+bash "$release/scripts/prune-releases.sh" "$app_root" 5 \
+  || echo "Aviso: poda pós-deploy falhou; deploy mantido." >&2
 echo "Deploy verificado: $release_id. Versões anteriores e conexões em drenagem preservadas."
