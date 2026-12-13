@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { getMinhaTelaEmbedHosts } from "./minhatelaCatalog";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 /**
  * Hosts mortos, que retornam erro (403/404/502), caem em telas brancas com anúncio
@@ -697,9 +698,11 @@ async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult
     if (!res.ok) return { html: null, status: res.status, finalUrl };
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     if (ct && !/text\/html|application\/xhtml/.test(ct)) return { html: null, status: res.status, finalUrl };
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength === 0 || buf.byteLength > MAX_HTML_BYTES) return { html: null, status: res.status, finalUrl };
-    return { html: new TextDecoder("utf-8", { fatal: false }).decode(buf), status: res.status, finalUrl };
+    // Leitura limitada em stream: arrayBuffer() baixava o corpo inteiro
+    // (GBs) antes de conferir o teto de 2MB.
+    const { text: html, exceeded } = await readTextWithCap(res, MAX_HTML_BYTES);
+    if (exceeded || html.length === 0) return { html: null, status: res.status, finalUrl };
+    return { html, status: res.status, finalUrl };
   } catch {
     return { html: null, status: 0, finalUrl: url };
   } finally {
@@ -726,13 +729,23 @@ export interface EmbedPlayerHtmlMeta {
 // HTML — para o probe continuar detectando player no rawHtml mesmo em hit
 // de cache (nunca no HTML sanitizado). Fallback NÃO é cacheado: uma falha
 // transitória (403/timeout) não pode virar "sucesso" por 5 minutos.
-const htmlCache = new Map<string, { at: number; value: EmbedPlayerHtmlMeta }>();
+const htmlCache = new Map<string, { at: number; value: EmbedPlayerHtmlMeta; bytes: number }>();
+// Orçamento em BYTES além do teto de entradas: cada entrada guarda
+// html+rawHtml (até ~4MB) e 400 entradas cheias estourariam o heap.
+const CACHE_MAX_BYTES = 32 * 1024 * 1024;
+let htmlCacheBytes = 0;
+
+function cacheDelete(url: string): void {
+  const hit = htmlCache.get(url);
+  if (hit) htmlCacheBytes -= hit.bytes;
+  htmlCache.delete(url);
+}
 
 function cacheGet(url: string): EmbedPlayerHtmlMeta | null {
   const hit = htmlCache.get(url);
   if (!hit) return null;
   if (Date.now() - hit.at > CACHE_TTL_MS) {
-    htmlCache.delete(url);
+    cacheDelete(url);
     return null;
   }
   return hit.value;
@@ -740,16 +753,21 @@ function cacheGet(url: string): EmbedPlayerHtmlMeta | null {
 
 function cacheSet(url: string, value: EmbedPlayerHtmlMeta): void {
   if (value.fellBack) return;
-  htmlCache.set(url, { at: Date.now(), value });
-  if (htmlCache.size > CACHE_MAX_ENTRIES) {
+  const bytes = (value.html?.length || 0) + (value.rawHtml?.length || 0);
+  if (bytes > CACHE_MAX_BYTES) return;
+  cacheDelete(url);
+  while (htmlCache.size >= CACHE_MAX_ENTRIES || htmlCacheBytes + bytes > CACHE_MAX_BYTES) {
     const oldest = htmlCache.keys().next().value;
-    if (oldest !== undefined) htmlCache.delete(oldest);
+    if (oldest === undefined) break;
+    cacheDelete(oldest);
   }
+  htmlCache.set(url, { at: Date.now(), value, bytes });
+  htmlCacheBytes += bytes;
 }
 
 /** Remove uma entrada do cache (ex.: upstream respondeu 401/403/404/410). */
 export function invalidateEmbedCache(url: string): void {
-  htmlCache.delete(url);
+  cacheDelete(url);
 }
 
 /**
@@ -852,6 +870,7 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
 /** [TESTES] Limpa o cache em memória. */
 export function __clearEmbedCacheForTests(): void {
   htmlCache.clear();
+  htmlCacheBytes = 0;
 }
 
 /** [TESTES] Limpa os hosts descobertos em memória. */

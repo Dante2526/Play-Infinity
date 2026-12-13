@@ -85,7 +85,7 @@ test('badge de probe: probing tem prioridade sobre online/offline (sem falso For
   assert.ok(render.indexOf('onlineCount > 0') < render.indexOf('Fora do Ar'), 'online antes de fora do ar');
   assert.match(render, /Verificando\.\.\./);
   // Badge por servidor: probe.probing antes de probe.online.
-  assert.match(admin, /probe\.probing \? \([\s\S]{0,900}?probe\.online \? '200 OK' : `OFF \(\$\{probe\.status\}\)`/);
+  assert.match(admin, /probe\.probing \? \([\s\S]{0,900}?probe\.online \? '200 OK' : probe\.inconclusive \? `SEM PROVA \(\$\{probe\.status\}\)` : `OFF \(\$\{probe\.status\}\)`/);
   assert.match(admin, /disabled=\{probe\?\.probing\}/);
 });
 

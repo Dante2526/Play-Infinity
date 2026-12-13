@@ -120,6 +120,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, clearLocalPlaybackHistoryState } from "../services/playbackHistory";
 import { AccessibilitySettingsSection, ProfileSettingsSection } from "../components/ProfileSettings";
+import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -479,7 +480,9 @@ export function UserProfilePage({
 
   const userInitial = (userName.trim() || 'N').charAt(0).toUpperCase();
 
+  const kidsProfile = useKidsProfile();
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
+  const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
   const [scheduleTick, setScheduleTick] = useState<number>(0);
 
   // Resolve favoritos completos (catálogo estático + cache local + TMDB para itens fora do catálogo local)
@@ -518,7 +521,7 @@ export function UserProfilePage({
 
   const todayStr = new Date().toISOString().split('T')[0];
   const nextWeekStr = new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0];
-  const followedSeries = favoriteItems.filter(item => item.type === 'series');
+  const followedSeries = visibleFavoriteItems.filter(item => item.type === 'series');
   const scheduledEpisodes = React.useMemo(() => getScheduleForFavorites(favoriteIds), [favoriteIds, scheduleTick]);
   const thisWeekEpisodes = scheduledEpisodes.filter(
     e => e.status === 'today' || (e.status !== 'season_ended' && e.status !== 'series_ended' && e.airDate >= todayStr && e.airDate <= nextWeekStr)
@@ -569,7 +572,7 @@ export function UserProfilePage({
                 className="bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl p-3 text-center cursor-pointer transition-all hover:scale-105"
                 title="Ver Favoritos"
               >
-                <span className="block text-xl font-black text-orange-500">{Math.max(favoriteItems.length, favoriteIds.length)}</span>
+                <span className="block text-xl font-black text-orange-500">{kidsProfile ? visibleFavoriteItems.length : Math.max(favoriteItems.length, favoriteIds.length)}</span>
                 <span className="text-[11px] text-neutral-400 font-medium ml-[3px]">Favoritos</span>
               </button>
 
@@ -679,7 +682,7 @@ export function UserProfilePage({
               <Bookmark className="w-4 h-4 text-orange-500" />
               <span className="ml-[3px]">Meus Favoritos</span>
             </h3>
-            {favoriteItems.length > 0 && (
+            {visibleFavoriteItems.length > 0 && (
               <button 
                 type="button"
                 tabIndex={0}
@@ -687,20 +690,21 @@ export function UserProfilePage({
                 className="px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-orange-600 border border-white/10 hover:border-orange-500 text-orange-400 hover:text-white text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm hover:shadow-[0_0_15px_rgba(234,88,12,0.4)]"
                 title="Ver lista completa de favoritos"
               >
-                <span className="text-center ml-[3px]">Ver todos ({favoriteItems.length})</span>
+                <span className="text-center ml-[3px]">Ver todos ({visibleFavoriteItems.length})</span>
                 <ChevronRight className="w-3.5 h-3.5 ml-0" />
               </button>
             )}
           </div>
 
-          {favoriteItems.length > 0 ? (
+          {visibleFavoriteItems.length > 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-              {favoriteItems.slice(0, 4).map(item => (
+              {visibleFavoriteItems.slice(0, 4).map(item => (
                 <div 
                   key={item.id} 
                   tabIndex={0}
                   role="button"
-                  onClick={() => onItemClick?.(item.id, item)} 
+                  onClick={() => onItemClick?.(item.id, item)}
+                  onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick?.(item.id, item); } }}
                   className="relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 transition-all duration-300 group cursor-pointer aspect-[2/3]"
                 >
                   <img 
@@ -721,6 +725,7 @@ export function UserProfilePage({
                     <div 
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (kidsProfile) { onItemClick?.(item.id, item); return; }
                         onPlay?.(
                           item.title, 
                           item.playerUrl, 

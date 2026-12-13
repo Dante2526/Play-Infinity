@@ -140,7 +140,8 @@ test('troca de perfil durante o play: sessão presa ao perfil e player fecha', (
   // Modal captura o perfil na abertura e fecha na troca (evento +
   // outra aba via storage), em vez de seguir tocando no novo perfil.
   assert.match(modal, /sessionProfileIdRef = useRef<string>\(readActiveProfileId\(\)\)/);
-  assert.match(modal, /PROFILE_SWITCHED_EVENT, onProfileSwitched/);
+  assert.match(modal, /PROFILE_SWITCHED_EVENT, onProfileChanged/);
+  assert.match(modal, /PROFILES_UPDATED_EVENT, onProfileChanged/, 'virar criança no mesmo id também fecha');
   assert.match(modal, /e\.key === PROFILES_STORAGE_KEY/);
   assert.match(modal, /markEpisodeWatched\(resolvedId, season, episode, true, sessionProfileIdRef\.current\)/);
   assert.match(modal, /profileId: sessionProfileIdRef\.current/);

@@ -148,7 +148,7 @@ interface AdminChannelCardProps {
   onToggleExpanded: () => void;
   onToggleBlock: (id: string) => void;
   onOpenEdit: (channel: LiveChannel) => void;
-  probeResults: Record<string, { online: boolean; status: number | string; probing?: boolean }>;
+  probeResults: Record<string, { online: boolean; status: number | string; probing?: boolean; inconclusive?: boolean }>;
   allSourcesMap: Record<string, ExternalSource[]>;
   onProbeServer: (url: string) => void;
 }
@@ -338,9 +338,9 @@ const AdminChannelCard = React.memo(function AdminChannelCard({
                           </span>
                         ) : (
                           <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                            probe.online ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
-                          }`}>
-                            {probe.online ? '200 OK' : `OFF (${probe.status})`}
+                            probe.online ? 'bg-emerald-500/20 text-emerald-300' : probe.inconclusive ? 'bg-amber-500/20 text-amber-300' : 'bg-red-500/20 text-red-300'
+                          }`} title={probe.inconclusive ? '403/timeout/stale não prova morte: pode tocar no cliente' : undefined}>
+                            {probe.online ? '200 OK' : probe.inconclusive ? `SEM PROVA (${probe.status})` : `OFF (${probe.status})`}
                           </span>
                         )
                       )}
@@ -483,7 +483,7 @@ export function AdminLiveChannels() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'custom'>('all');
 
   // Estado de sondagem em tempo real (cache local de status dos servidores)
-  const [probeResults, setProbeResults] = useState<Record<string, { online: boolean; status: number | string; probing?: boolean }>>({});
+  const [probeResults, setProbeResults] = useState<Record<string, { online: boolean; status: number | string; probing?: boolean; inconclusive?: boolean }>>({});
   const [isProbingAll, setIsProbingAll] = useState(false);
   const [probingProgress, setProbingProgress] = useState({ current: 0, total: 0 });
 
@@ -497,6 +497,7 @@ export function AdminLiveChannels() {
   const [actionSuccess, setActionSuccess] = useState('');
   const [actionError, setActionError] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [channelToHide, setChannelToHide] = useState<LiveChannel | null>(null);
 
   // Cards de canal cuja lista de servidores esta EXPANDIDA (mostra TODOS os
   // servidores + fontes externas). Default: vazio = todos recolhidos (mostra
@@ -593,7 +594,7 @@ export function AdminLiveChannels() {
       const data = await res.json();
       setProbeResults(prev => ({
         ...prev,
-        [serverUrl]: { online: Boolean(data.online), status: data.statusCode || (data.online ? 200 : 'ERR'), probing: false }
+        [serverUrl]: { online: Boolean(data.online), status: data.statusCode || (data.online ? 200 : 'ERR'), probing: false, inconclusive: Boolean(data.inconclusive) }
       }));
       return data.online;
     } catch {
@@ -688,6 +689,16 @@ export function AdminLiveChannels() {
   // Alternar Bloqueio / Ocultação do Canal
   const handleToggleBlock = async (channelId: string) => {
     const currentlyBlocked = settings.blockedChannelIds.includes(channelId);
+    // Ocultar some p/ todos os clientes na hora: confirma antes.
+    // Reativar é reversão, vai direto.
+    if (!currentlyBlocked) {
+      const channel = allChannels.find(c => c.id === channelId);
+      if (channel) { setChannelToHide(channel); return; }
+    }
+    await executeToggleBlock(channelId, currentlyBlocked);
+  };
+
+  const executeToggleBlock = async (channelId: string, currentlyBlocked: boolean) => {
     try {
       await toggleChannelBlock(channelId, !currentlyBlocked);
       setActionSuccess(currentlyBlocked ? "Canal reativado com sucesso!" : "Canal ocultado de todos os clientes!");
@@ -831,7 +842,8 @@ export function AdminLiveChannels() {
 
   const handleToggleBlockCallback = useCallback((channelId: string) => {
     handleToggleBlock(channelId);
-  }, [settings.blockedChannelIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.blockedChannelIds, allChannels]);
 
   const handleOpenEditCallback = useCallback((channel: LiveChannel) => {
     handleOpenEdit(channel);
@@ -1186,8 +1198,8 @@ export function AdminLiveChannels() {
                                     <span>Verificando sinal...</span>
                                   </span>
                                 ) : (
-                                  <span className={`font-bold ${probe.online ? 'text-emerald-400' : 'text-red-400'}`}>
-                                    ● {probe.online ? '200 OK (Sinal Ativo)' : `Fora do Ar (${probe.status})`}
+                                  <span className={`font-bold ${probe.online ? 'text-emerald-400' : probe.inconclusive ? 'text-amber-400' : 'text-red-400'}`}>
+                                    ● {probe.online ? '200 OK (Sinal Ativo)' : probe.inconclusive ? `Sem prova (${probe.status} inconclusivo)` : `Fora do Ar (${probe.status})`}
                                   </span>
                                 )
                               )}
@@ -1340,8 +1352,8 @@ export function AdminLiveChannels() {
                                     <span>Verificando sinal...</span>
                                   </span>
                                 ) : (
-                                  <span className={`text-[10px] font-bold ${srvProbe.online ? 'text-emerald-400' : 'text-red-400'}`}>
-                                    ● {srvProbe.online ? '200 OK (Sinal Ativo)' : `Fora do Ar (${srvProbe.status})`}
+                                  <span className={`text-[10px] font-bold ${srvProbe.online ? 'text-emerald-400' : srvProbe.inconclusive ? 'text-amber-400' : 'text-red-400'}`}>
+                                    ● {srvProbe.online ? '200 OK (Sinal Ativo)' : srvProbe.inconclusive ? `Sem prova (${srvProbe.status} inconclusivo)` : `Fora do Ar (${srvProbe.status})`}
                                   </span>
                                 )
                               )}
@@ -1431,6 +1443,21 @@ export function AdminLiveChannels() {
         loading={savingServers}
         onConfirm={handleExecuteResetServers}
         onCancel={() => setConfirmResetOpen(false)}
+      />
+      <ConfirmModal
+        isOpen={Boolean(channelToHide)}
+        title="Ocultar canal dos clientes?"
+        message={`"${channelToHide?.name}" some da lista de todos os clientes imediatamente. Dá pra reativar depois neste painel.`}
+        confirmText="Ocultar canal"
+        cancelText="Cancelar"
+        variant="warning"
+        iconType="warning"
+        onConfirm={() => {
+          const id = channelToHide?.id;
+          setChannelToHide(null);
+          if (id) void executeToggleBlock(id, false);
+        }}
+        onCancel={() => setChannelToHide(null)}
       />
     </div>
   );

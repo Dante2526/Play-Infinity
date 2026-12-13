@@ -20,6 +20,8 @@ async function loadModule(exportsFrom, file) {
         contents: `
           export const doc = () => ({}); export const getDoc = async () => ({ exists: () => false });
           export const setDoc = async () => {}; export const onSnapshot = () => () => {};
+          export const arrayUnion = (...v) => ({ __arrayUnion: v }); export const arrayRemove = (...v) => ({ __arrayRemove: v });
+          export const deleteField = () => ({ __deleteField: true });
           export const db = {}; export const auth = {};
           export const Capacitor = { isNativePlatform: () => false };
         `,

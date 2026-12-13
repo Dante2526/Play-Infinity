@@ -268,13 +268,27 @@ function matchSeek(direction: 'forward' | 'rewind'): VoiceCommandRule {
       }
 
       let seconds: number | null = null;
-      if (/\bmeio minuto\b/.test(t)) {
+      // "meio minuto" sozinho = 30s; "um e meio minuto" = 90s (loop abaixo).
+      if (/\bmeio minuto\b/.test(t) && !/\be meio minuto\b/.test(t)) {
         seconds = 30;
+      } else if (/\bmeia hora\b/.test(t)) {
+        seconds = 1800;
       } else {
         // Procura "<número> <unidade>" ou número solto após o verbo.
         for (let i = 0; i < tokens.length; i++) {
           const read = readNumberAt(tokens, i);
           if (!read) continue;
+          // "um pouquinho/pouco/tiquinho": o "um" é artigo, não
+          // quantidade — sem isto virava seek de 1s.
+          if ((tokens[i] === 'um' || tokens[i] === 'uma') &&
+              /^(pouquinho|pouco|tiquinho|tiquinho|bocadinho)$/.test(tokens[read.next] || '')) continue;
+          // "um e meio minuto" / "dois e meio minutos": N + 0,5 unidade
+          // (antes caía em SET_SPEED 1.5x ou seek de 31s).
+          if (tokens[read.next] === 'e' && /^(meio|meia)$/.test(tokens[read.next + 1] || '')) {
+            const halfUnit = tokens[read.next + 2] || '';
+            if (/^(minuto|minutos|min|mins)$/.test(halfUnit)) { seconds = read.value * 60 + 30; break; }
+            if (/^(hora|horas|h)$/.test(halfUnit)) { seconds = read.value * 3600 + 1800; break; }
+          }
           const unit = tokens[read.next] || '';
           if (/^(segundo|segundos|seg|segs|s)$/.test(unit)) seconds = read.value;
           else if (/^(minuto|minutos|min|mins)$/.test(unit)) seconds = read.value * 60;
@@ -282,7 +296,23 @@ function matchSeek(direction: 'forward' | 'rewind'): VoiceCommandRule {
           else if (seconds === null) seconds = read.value; // "pula 30", "volta trinta"
           if (seconds !== null && unit) break;
         }
-        if (seconds !== null && /\be meio\b/.test(t) && /\bminutos?\b/.test(t)) seconds += 30;
+        if (seconds !== null && /\be meio\b/.test(t) && /\bminutos?\b/.test(t) && seconds % 60 === 0) seconds += 30;
+        // "uma hora e meia" = 5400 (antes 3600: o "e meia" só valia p/
+        // minuto); teto de 3600 abaixo continua valendo.
+        if (seconds !== null && /\be mei[ao]\b/.test(t) && /\bhoras?\b/.test(t) && seconds % 3600 === 0) seconds += 1800;
+        // Composto "um minuto e trinta segundos" soma o segundo termo
+        // (antes parava no primeiro: 60 em vez de 90). O segundo termo
+        // pode ser composto ele mesmo ("…e vinte e cinco segundos" =
+        // 85, não 80): readNumberAt lê o extenso inteiro até a unidade.
+        if (seconds !== null) {
+          const tail = t.match(/\b(?:horas?|minutos?)\s+e\s+(.+?)\s+(segundos?|minutos?)\b/);
+          if (tail && !/^mei[ao]\b/.test(tail[1])) {
+            const extra = readNumberAt(tail[1].split(' '), 0)?.value ?? null;
+            if (extra !== null && extra > 0) {
+              seconds += /^minuto/.test(tail[2]) ? extra * 60 : extra;
+            }
+          }
+        }
       }
       if (seconds === null) {
         // Verbos sem quantidade só valem nas formas clássicas de 10s;
@@ -292,6 +322,7 @@ function matchSeek(direction: 'forward' | 'rewind'): VoiceCommandRule {
         if (direction === 'forward' && /\b(pular|pula|pule|passar|passa)\b/.test(t) && !/\b(frente)\b/.test(t)) return null;
         seconds = 10;
       }
+      if (seconds === 0) return null; // "volta zero segundos" é no-op, não 1s
       seconds = Math.max(1, Math.min(seconds, 3600));
       return {
         action: direction === 'forward' ? 'SEEK_FORWARD' : 'SEEK_REWIND',
@@ -326,6 +357,9 @@ const VOICE_COMMAND_RULES: VoiceCommandRule[] = [
     match: (t, tokens) => {
       if (!/\b(episodio|ep)\b/.test(t)) return null;
       if (/\b(proximo|proxima)\b/.test(t)) return null;
+      // "temporada dois episódio três": sem ação de trocar temporada,
+      // ir só ao episódio 3 da temporada atual é o conteúdo errado.
+      if (/\btemporada\b/.test(t)) return null;
       const epIndex = tokens.findIndex((tok) => tok === 'episodio' || tok === 'ep');
       const after = epIndex >= 0 ? tokens.slice(epIndex + 1) : tokens;
       const episode = findNumber(after);
@@ -365,6 +399,8 @@ const VOICE_COMMAND_RULES: VoiceCommandRule[] = [
   // "meia velocidade", "velocidade normal", "dobro", "duas vezes").
   {
     match: (t, tokens) => {
+      // "volta um e meio minuto" é seek, não velocidade 1.5x.
+      if (/\b(segundos?|minutos?|horas?)\b/.test(t) && !/\b(velocidade|velocidad|rapidez)\b/.test(t)) return null;
       const mentionsSpeed = /\b(velocidade|velocidad|rapidez)\b/.test(t);
       let rate: number | null = null;
       if (/\b(meia velocidade|metade da velocidade)\b/.test(t)) rate = 0.5;
@@ -462,6 +498,16 @@ const VOICE_COMMAND_RULES: VoiceCommandRule[] = [
   ),
 ];
 
+/** Negação explícita (não/nunca/nem/jamais) no comando normalizado. */
+export function hasVoiceNegation(normalizedTarget: string): boolean {
+  const t = normalizedTarget || '';
+  if (/\b(nao|nunca|nem|jamais)\b/.test(t)) return true;
+  // "sem pausar/fechar/trocar…" e "para/deixa de pausar…" também são
+  // negação do verbo — antes "sem pausar" executava PAUSE (o oposto).
+  // "sem legenda"/"sem som" são substantivo, continuam comandos.
+  return /\b(sem|para de|deixa de|deixar de)\s+(pausar|fechar|pular|avancar|voltar|trocar|mutar|silenciar|aumentar|diminuir|ligar|desligar|tirar|colocar|reproduzir|continuar|sair|entrar|abrir|mexer|passar|adiantar|retroceder|parar)\b/.test(t);
+}
+
 function matchVoiceCommandRules(normalizedTarget: string): VoiceRuleMatch | null {
   const tokens = normalizedTarget.split(' ').filter(Boolean);
   if (tokens.length === 0 || tokens.length > MAX_COMMAND_WORDS) {
@@ -470,9 +516,17 @@ function matchVoiceCommandRules(normalizedTarget: string): VoiceRuleMatch | null
   // "para" isolado é PAUSE (a regra de PAUSE usa \bpara\b via alternativas
   // compostas; o token solto é tratado aqui para não casar "para frente").
   if (normalizedTarget === 'para') return { action: 'PAUSE', label: 'Pausar reprodução' };
-  // Negação imediatamente antes do verbo inverte o pedido ("não pausa",
-  // "não fecha", "não pula a abertura"): executar o oposto é o pior erro.
-  if (/\b(nao|nunca|nem)\s+(\w+\s+){0,2}?(pausa|pausar|para|parar|fecha|fechar|pula|pular|avanca|avancar|volta|voltar|troca|trocar|coloca|colocar|tira|tirar|liga|ligar|desliga|desligar|muta|mutar|abre|abrir|sai|sair)\b/.test(normalizedTarget)) return null;
+  // Negação em qualquer posição inverte o pedido ("não pausa", "não
+  // aumenta o volume", "não quero legenda" — que antes LIGAVA a
+  // legenda —, "não vai pro próximo episódio", "pausa não"): executar
+  // o oposto é o pior erro. A lista antiga de verbos deixava passar
+  // aumenta/diminui/silencia/continua/quero/vai/passa/entrar.
+  // "sem legenda"/"sem som" NÃO são negação aqui: são comandos.
+  if (hasVoiceNegation(normalizedTarget)) return null;
+  // Seek de zero é no-op ("pula 0" não vira pular abertura).
+  if (/\b(pula|pular|avanca|avancar|volta|voltar|passa|passar|adianta|retrocede)\b[^]*\b(zero|0)\b/.test(normalizedTarget)) return null;
+  // "para de pausar/fechar/...": parar DE fazer, não executar.
+  if (/\bpara de\s+(pausar|fechar|pular|avancar|voltar|trocar|mexer)\b/.test(normalizedTarget)) return null;
   for (const voiceRule of VOICE_COMMAND_RULES) {
     const matched = voiceRule.match(normalizedTarget, tokens);
     if (matched) return matched;
@@ -531,6 +585,19 @@ export function parseBestVoiceAlternative(
   );
   const primaryNormalized = normalizeVoiceText(normalizedAlternatives[0]?.transcript || '');
   const primaryWordCount = primaryNormalized ? primaryNormalized.split(' ').filter(Boolean).length : 0;
+
+  // Negação na hipótese primária veta TODAS: o STT às vezes derruba o
+  // "não" numa hipótese secundária ("não pausa" / "pausa") e executar
+  // a secundária é exatamente o oposto do que foi dito.
+  const primaryTarget = extractCommandAfterWakeWord(primaryNormalized);
+  if (primaryTarget && hasVoiceNegation(primaryTarget)) {
+    return {
+      wakeDetected: hasWakeWord(normalizedAlternatives[0]?.transcript || ''),
+      bestTranscript: (normalizedAlternatives[0]?.transcript || '').trim(),
+      command: null,
+      lowConfidenceCommand: null,
+    };
+  }
 
   for (let i = 0; i < normalizedAlternatives.length; i++) {
     const { transcript: raw, confidence } = normalizedAlternatives[i];

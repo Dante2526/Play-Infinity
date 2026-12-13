@@ -49,7 +49,7 @@ import {
   DownloadAvailability 
 } from "../services/downloadService";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, isMediaAvailable, normalizeGenres } from "../utils/mediaUtils";
+import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, isKidsSafe, isMediaAvailable, normalizeGenres } from "../utils/mediaUtils";
 import { 
   resolveCardIdentity,
   getSeasonDetails, 
@@ -343,7 +343,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getEpisodeResume, getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { isKidsProfileActive } from "../services/profiles";
-import { certificationAge, extractTmdbCertification, KIDS_MAX_CERTIFICATION_AGE, PROFILES_UPDATED_EVENT } from "../services/profileScope";
+import { certificationAge, extractTmdbCertification, isAllowedForKids, PROFILES_UPDATED_EVENT, resolveKidsPlaybackGate } from "../services/profileScope";
 import {
   findHistoryEntry,
   formatRemainingTime,
@@ -369,6 +369,7 @@ const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, bac
 
 import { OnPlayHandler } from "../types";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
+import { useDownloadPlanGate } from "../components/PlusDownloadGate";
 
 export function DetailsPage({ 
   itemId, 
@@ -387,6 +388,9 @@ export function DetailsPage({
   key?: React.Key
 }) {
   const allCatalogs = React.useMemo(() => getAllCatalogItems(), []);
+  // Trava por plano: botão aparece p/ todos, só Plus/vitalício baixa;
+  // resto vê o card do Plus (R$ 17) ao clicar.
+  const { guardDownload, downloadGateModal } = useDownloadPlanGate();
   const [item, setItem] = useState<CatalogItem>(() => {
     if (initialItem) return initialItem;
     const found = allCatalogs.find(i => i.id === itemId || i.tmdbId === itemId);
@@ -408,6 +412,9 @@ export function DetailsPage({
   });
   
   const [tmdbDetails, setTmdbDetails] = useState<TMDBDetails | null>(null);
+  // itemId cujos detalhes TMDB já resolveram (sucesso ou falha): o gate
+  // kids não libera play antes disso quando a classificação é incógnita.
+  const [tmdbSettledItemId, setTmdbSettledItemId] = useState<number | null>(null);
   const [tmdbSimilar, setTmdbSimilar] = useState<CatalogItem[]>([]);
   const [loadingTmdb, setLoadingTmdb] = useState(false);
   const [selectedSeason, setSelectedSeason] = useState(1);
@@ -459,6 +466,19 @@ export function DetailsPage({
   // States para o modal de reporte de bug
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
   const [reportEpisodeInfo, setReportEpisodeInfo] = useState<string | undefined>(undefined);
+
+  // Troca de título (ex.: "Parecido com esse"): detalhes/similares do
+  // título anterior não podem vazar p/ o novo (classificação inclusa).
+  // Correção de identidade (tmdbId muda p/ outro título) idem: sem
+  // resetar o settled, o gate kids liberava com a classificação do
+  // título anterior enquanto os detalhes novos não chegavam.
+  useEffect(() => {
+    setTmdbDetails(null);
+    setTmdbSettledItemId(null);
+    setTmdbSimilar([]);
+    setTrailerVideo(null);
+    setTrailerVideosList([]);
+  }, [itemId, item.tmdbId]);
 
   // Garante que a página de detalhes sempre abra exatamente no topo absoluto (0, 0)
   useEffect(() => {
@@ -536,7 +556,10 @@ export function DetailsPage({
     let isMounted = true;
     const loadDetails = async () => {
       const targetId = item.tmdbId || item.id;
-      if (!targetId || isNaN(Number(targetId))) return;
+      if (!targetId || isNaN(Number(targetId))) {
+        if (isMounted) setTmdbSettledItemId(itemId);
+        return;
+      }
       try {
         setLoadingTmdb(true);
         setLoadingTrailer(true);
@@ -638,7 +661,7 @@ export function DetailsPage({
           const formattedRecs: CatalogItem[] = similarRaw
             .filter((r: TMDBItem) => r.poster_path && (r.title || r.name) &&
               r.id !== Number(targetId) &&
-              isMediaAvailable({ id: r.id, title: r.title || r.name }))
+              isMediaAvailable({ id: r.id, title: r.title || r.name, type: (r.media_type ? r.media_type === 'tv' : similarType === 'tv') ? 'series' : 'movie' }))
             .slice(0, 10)
             .map((r: TMDBItem) => {
               const isSeries = r.media_type ? r.media_type === 'tv' : similarType === 'tv';
@@ -673,6 +696,7 @@ export function DetailsPage({
         if (isMounted) {
           setLoadingTmdb(false);
           setLoadingTrailer(false);
+          setTmdbSettledItemId(itemId);
         }
       }
     };
@@ -1024,13 +1048,34 @@ export function DetailsPage({
   }, []);
   const certification = extractTmdbCertification(tmdbDetails) || item.certification || null;
   const certificationYears = certificationAge(certification);
-  const kidsBlocked =
-    kidsProfile &&
-    (tmdbDetails?.adult === true || item.adult === true ||
-      (certificationYears !== null && certificationYears > KIDS_MAX_CERTIFICATION_AGE));
+  // Mesmo critério das fileiras/busca (classificação >12, adult, gênero
+  // adulto e heurística kids) + janela pending: sem classificação
+  // conhecida e com o TMDB ainda a caminho, play/download/cast/trailer
+  // esperam — antes dava p/ tocar título 18+ no intervalo do fetch.
+  const kidsGate = resolveKidsPlaybackGate({
+    kidsProfile,
+    allowedByMetadata:
+      isAllowedForKids({
+        certification,
+        adult: tmdbDetails?.adult === true || item.adult === true,
+        genres: (Array.isArray(item.genres) && item.genres.length > 0
+          ? item.genres
+          : tmdbDetails?.genres) as any,
+      }) &&
+      isKidsSafe({
+        ...item,
+        isAnime: isAnimeItem,
+        isDorama: isDoramaItem,
+        original_language: (tmdbDetails as any)?.original_language,
+      }),
+    certificationKnown: certificationYears !== null,
+    detailsPending: tmdbSettledItemId !== itemId,
+  });
+  const kidsBlocked = kidsGate === "blocked";
+  const kidsPending = kidsGate === "pending";
 
   const handleMainPlay = () => {
-    if (kidsBlocked) return;
+    if (kidsGate !== "allowed") return;
     if (hasResume && isSeries && resumeTarget.season && resumeTarget.episode) {
       onPlay?.(
         item.title,
@@ -1079,7 +1124,7 @@ export function DetailsPage({
   // Abrir do zero só explícito: posição 0 respeitada pelo openPlayer e o
   // progresso salvo não é apagado aqui — só muda se tocar de verdade.
   const handleRestartPlay = () => {
-    if (kidsBlocked) return;
+    if (kidsGate !== "allowed") return;
     onPlay?.(
       item.title,
       isSeries
@@ -1162,7 +1207,7 @@ export function DetailsPage({
   }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem]);
 
   const handleEpisodePlay = React.useCallback((epNum: number) => {
-    if (kidsBlocked) return;
+    if (kidsGate !== "allowed") return;
     const epUrl = isSeries
       ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`
       : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
@@ -1194,13 +1239,15 @@ export function DetailsPage({
       isAnimeItem,
       savedResume?.serverKey || item.serverKey
     );
-  }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem, kidsBlocked]);
+  }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem, kidsGate]);
 
   const handleEpisodeToggleWatched = React.useCallback((epNum: number) => {
     toggleEpisodeWatched(effectiveTmdbId, selectedSeason, epNum);
   }, [effectiveTmdbId, selectedSeason]);
 
-  const handleEpisodeDownload = React.useCallback(async (epNum: number) => {
+  const handleEpisodeDownload = React.useCallback((epNum: number) => {
+    if (kidsGate !== "allowed") return;
+    guardDownload(async () => {
     setDownloadingEp(epNum);
     try {
       let info = episodeDownloadsRef.current[epNum];
@@ -1227,9 +1274,11 @@ export function DetailsPage({
     } finally {
       setTimeout(() => setDownloadingEp(null), 1500);
     }
-  }, [effectiveTmdbId, selectedSeason, item, itemId]);
+    });
+  }, [effectiveTmdbId, selectedSeason, item, itemId, guardDownload, kidsGate]);
 
   const handleEpisodeCast = React.useCallback((epNum: number) => {
+    if (kidsGate !== "allowed") return;
     const epUrl = `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`;
     setCastUrl(epUrl);
     setCastMediaDetails({
@@ -1239,7 +1288,7 @@ export function DetailsPage({
       season: selectedSeason,
       episode: epNum
     });
-  }, [effectiveTmdbId, selectedSeason, item.imdbId]);
+  }, [effectiveTmdbId, selectedSeason, item.imdbId, kidsGate]);
 
   const handleEpisodeReport = React.useCallback((epNum: number) => {
     setReportEpisodeInfo(`Temporada ${selectedSeason} - Episódio ${epNum}`);
@@ -1258,12 +1307,13 @@ export function DetailsPage({
     for (const sim of tmdbSimilar) {
       const key = `${sim.type}:${sim.tmdbId || sim.id}`;
       if (seen.has(key)) continue;
+      if (kidsProfile && !(isAllowedForKids(sim as any) && isKidsSafe(sim as any))) continue;
       seen.add(key);
       list.push(sim);
       if (list.length >= 6) break;
     }
     return list;
-  }, [tmdbSimilar, item.id, item.tmdbId, item.type]);
+  }, [tmdbSimilar, item.id, item.tmdbId, item.type, kidsProfile]);
 
   const handleSimilarClick = (sim: CatalogItem) => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
@@ -1359,15 +1409,21 @@ export function DetailsPage({
                   Classificação indicativa: {certification}
                 </span>
               )}
-              {/* Botão Principal: Continuar (com progresso) ou Assistir */}
+              {/* Botão Principal: Continuar (com progresso) ou Assistir.
+                  Kids bloqueado: sem botão; pending: desabilitado até a
+                  classificação resolver (sem spinner de tela). */}
+              {!kidsBlocked && (
               <button
                 onClick={handleMainPlay}
-                className="w-full sm:w-fit min-w-[280px] flex items-center justify-center gap-3 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3.5 md:py-4 px-8 md:px-10 rounded-full transition-all text-base md:text-lg shadow-[0_0_25px_rgba(234,88,12,0.5)] cursor-pointer hover:scale-105 active:scale-95"
+                disabled={kidsPending}
+                aria-disabled={kidsPending || undefined}
+                className="w-full sm:w-fit min-w-[280px] flex items-center justify-center gap-3 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3.5 md:py-4 px-8 md:px-10 rounded-full transition-all text-base md:text-lg shadow-[0_0_25px_rgba(234,88,12,0.5)] cursor-pointer hover:scale-105 active:scale-95 disabled:opacity-60 disabled:cursor-wait disabled:hover:scale-100"
               >
                 <Play className="w-5 h-5 md:w-6 md:h-6 fill-current" />
-                {mainCtaLabel}
+                {kidsPending ? "Verificando classificação…" : mainCtaLabel}
               </button>
-              {hasResume && (
+              )}
+              {!kidsBlocked && hasResume && (
                 <button
                   onClick={handleRestartPlay}
                   className="w-full sm:w-fit flex items-center justify-center gap-2 bg-white/10 hover:bg-white/20 text-white font-semibold py-2.5 px-6 rounded-full transition-all text-sm border border-white/20 hover:border-white/40 cursor-pointer backdrop-blur-md active:scale-95"
@@ -1394,7 +1450,7 @@ export function DetailsPage({
                 </button>
                 
                 {/* Botão Baixar Filme (Disponível via MixDrop + Oracle VPS) */}
-                {!isSeries && (
+                {!isSeries && kidsGate === "allowed" && (
                   isCheckingDownload ? (
                     <button disabled className="flex items-center justify-center gap-2.5 bg-blue-600/10 text-blue-400/50 font-bold py-3.5 px-6 rounded-full text-sm border border-blue-500/20 cursor-not-allowed backdrop-blur-md">
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -1403,7 +1459,7 @@ export function DetailsPage({
                   ) : movieDownloadInfo?.available && movieDownloadInfo.directDownloadUrl ? (
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={() => guardDownload(() => {
                         if (!movieDownloadInfo.directDownloadUrl) return;
                         setIsDownloading(true);
                         triggerDirectDownload(movieDownloadInfo.directDownloadUrl, movieDownloadInfo.fileName, {
@@ -1415,7 +1471,7 @@ export function DetailsPage({
                           quality: item.quality || "HD"
                         });
                         setTimeout(() => setIsDownloading(false), 4000);
-                      }}
+                      })}
                       disabled={isDownloading}
                       className="flex items-center justify-center gap-2 bg-blue-600/20 hover:bg-blue-600/30 text-blue-400 hover:text-blue-300 font-bold py-3.5 px-6 rounded-full transition-all text-sm border border-blue-500/40 hover:border-blue-500/70 cursor-pointer backdrop-blur-md hover:scale-105 active:scale-95 shadow-lg group"
                       title="Baixar filme em alta definição"
@@ -1434,7 +1490,7 @@ export function DetailsPage({
                 )}
 
                 {/* Botão Transmitir Filme para a TV */}
-                {!isSeries && (
+                {!isSeries && kidsGate === "allowed" && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1455,7 +1511,7 @@ export function DetailsPage({
                 )}
 
                 {/* Botão Assistir Trailer */}
-                {loadingTrailer ? (
+                {kidsGate !== "allowed" ? null : loadingTrailer ? (
                   <button disabled className="flex items-center justify-center gap-2 bg-white/5 text-white/40 font-bold py-3.5 px-6 rounded-full text-sm border border-white/10 cursor-not-allowed backdrop-blur-md">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Trailer...</span>
@@ -1489,7 +1545,7 @@ export function DetailsPage({
 
                 {/* Botão Favorito */}
                 <button 
-                  onClick={handleToggleFavorite}
+                  onClick={() => { if (isFavorite || kidsGate === "allowed") handleToggleFavorite(); }}
                   className={`w-12 h-12 shrink-0 flex items-center justify-center rounded-full transition-all border backdrop-blur-md cursor-pointer ${isFavorite ? 'bg-orange-600/30 border-orange-500 text-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.4)]' : 'bg-neutral-900/60 hover:bg-neutral-800 border-white/10 text-neutral-400 hover:text-white'}`}
                   title={isFavorite ? "Remover dos Favoritos / Deixar de Seguir" : "Adicionar aos Favoritos"}
                 >
@@ -1535,7 +1591,7 @@ export function DetailsPage({
               <div className="flex items-center gap-2.5 w-full sm:w-auto shrink-0">
                 {!isFavorite && (
                   <button
-                    onClick={handleToggleFavorite}
+                    onClick={() => { if (isFavorite || kidsGate === "allowed") handleToggleFavorite(); }}
                     className="flex-1 sm:flex-initial px-4 py-2.5 rounded-full bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
                   >
                     <Bookmark className="w-3.5 h-3.5" />
@@ -1955,6 +2011,8 @@ export function DetailsPage({
           />
         </React.Suspense>
       )}
+
+      {downloadGateModal}
 
       {isReportModalOpen && (
         <React.Suspense fallback={null}>

@@ -13,6 +13,8 @@ import { Router } from "express";
 import { Readable } from "stream";
 import { getSaimoDashSource } from "../services/externalCatalog";
 import { getSaimoLiveDashSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
+import { setBoundedMapEntry } from "../utils/boundedCache";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 
@@ -103,7 +105,8 @@ router.get("/api/bolodechocolate", async (req, res) => {
       return res.status(502).json({ error: `bolodechocolate.fit retornou ${upstream.status}` });
     }
 
-    const html = await upstream.text();
+    const { text: html, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+    if (exceeded) return res.status(502).json({ error: "Resposta do canal excedeu o limite" });
 
     // Decodifica o array DCI
     const decoded = decodeDCI(html);
@@ -112,12 +115,12 @@ router.get("/api/bolodechocolate", async (req, res) => {
     }
 
     // Atualiza cache por canal (5 min)
-    boloCacheMap.set(canal, {
+    setBoundedMapEntry(boloCacheMap, canal, {
       url: decoded.url,
       ck_id: decoded.ck_id,
       ck_key: decoded.ck_key,
       expires: Date.now() + 5 * 60 * 1000,
-    });
+    }, 200);
 
     console.log(`[bolodechocolate] Canal: ${canal} | URL: ${decoded.url.substring(0, 80)}...`);
 

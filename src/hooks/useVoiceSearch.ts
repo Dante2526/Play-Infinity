@@ -33,6 +33,10 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
   const captureRef = useRef<VoiceCaptureHandle | null>(null);
   const onResultRef = useRef(onResult);
   const isListeningRef = useRef(false);
+  // Geração da sessão de escuta: parar e recomeçar rápido fazia o finally
+  // da captura antiga derrubar isListening da nova (e liberar uma segunda
+  // captura concorrente).
+  const generationRef = useRef(0);
 
   useEffect(() => {
     onResultRef.current = onResult;
@@ -41,6 +45,7 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
   useEffect(() => {
     setIsSupported(isVoiceCaptureSupported());
     return () => {
+      generationRef.current += 1;
       captureRef.current?.stop();
       captureRef.current = null;
     };
@@ -54,6 +59,8 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
       return;
     }
 
+    const generation = ++generationRef.current;
+    const isCurrent = () => generationRef.current === generation;
     setError(null);
     setTranscript('');
     setInterimTranscript('');
@@ -64,6 +71,7 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
     // Garante permissão sem reabrir getUserMedia a cada toque quando já concedida
     if (!isMicrophonePermissionGranted()) {
       const granted = await requestMicrophonePermission();
+      if (!isCurrent()) return;
       if (!granted && !isMicrophonePermissionGranted()) {
         setError('Permissão de microfone negada. Permita o microfone nas configurações do app.');
         isListeningRef.current = false;
@@ -71,17 +79,18 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
         return;
       }
     }
-    if (!isListeningRef.current) return; // cancelado enquanto pedia permissão
+    if (!isListeningRef.current || !isCurrent()) return; // cancelado enquanto pedia permissão
 
     const capture = startVoiceCapture({
       lang,
       maxAlternatives: 5,
-      onInterim: (text) => setInterimTranscript(text)
+      onInterim: (text) => { if (isCurrent()) setInterimTranscript(text); }
     });
     captureRef.current = capture;
 
     try {
       const alts = await capture.promise;
+      if (!isCurrent()) return;
       setAlternatives(alts);
       const query = pickVoiceSearchQuery(alts);
       setInterimTranscript('');
@@ -92,6 +101,7 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
         setError('Nenhuma voz detectada. Tente falar novamente mais próximo ao microfone.');
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setInterimTranscript('');
       if (err instanceof VoiceCaptureError) {
         if (err.code === 'not-allowed') {
@@ -110,12 +120,15 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
       }
     } finally {
       if (captureRef.current === capture) captureRef.current = null;
-      isListeningRef.current = false;
-      setIsListening(false);
+      if (isCurrent()) {
+        isListeningRef.current = false;
+        setIsListening(false);
+      }
     }
   }, [lang]);
 
   const stopListening = useCallback(() => {
+    generationRef.current += 1;
     isListeningRef.current = false;
     captureRef.current?.stop();
     setIsListening(false);

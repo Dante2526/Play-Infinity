@@ -9,7 +9,7 @@
  * principal, as ações abaixo mapeiam 1:1 para um union próprio — basta
  * mover `parseLiveVoiceCommand`/`matchLiveChannelByName` para lá.
  */
-import { normalizeVoiceText, extractCommandAfterWakeWord } from './voiceCommandParser';
+import { normalizeVoiceText, extractCommandAfterWakeWord, hasVoiceNegation } from './voiceCommandParser';
 
 export type LiveVoiceAction =
   | 'NEXT_CHANNEL'
@@ -72,8 +72,18 @@ const SPOKEN_ALIASES: Array<[RegExp, string]> = [
   [/\bjovem pan\b/g, 'jovempan']
 ];
 
+const CHANNEL_NUMBER_WORDS: Record<string, string> = {
+  um: '1', uma: '1', dois: '2', duas: '2', tres: '3', quatro: '4',
+  cinco: '5', seis: '6', sete: '7', oito: '8', nove: '9', dez: '10',
+};
+
+/** "premiere dois" = "Premiere 2": número falado vira dígito dos dois lados. */
+function spokenNumbersToDigits(text: string): string {
+  return text.split(' ').map((t) => CHANNEL_NUMBER_WORDS[t] || t).join(' ');
+}
+
 export function normalizeChannelQuery(text: string): string {
-  let normalized = normalizeVoiceText(text);
+  let normalized = spokenNumbersToDigits(normalizeVoiceText(text));
   for (const [pattern, replacement] of SPOKEN_ALIASES) {
     normalized = normalized.replace(pattern, replacement);
   }
@@ -81,7 +91,7 @@ export function normalizeChannelQuery(text: string): string {
 }
 
 function channelTokens(name: string): string[] {
-  return normalizeVoiceText(name)
+  return spokenNumbersToDigits(normalizeVoiceText(name))
     .split(' ')
     .filter((t) => t && !QUALITY_TOKENS.has(t));
 }
@@ -265,6 +275,9 @@ export function parseLiveVoiceCommand(
   if (!normalized) return null;
   const target = extractCommandAfterWakeWord(normalized);
   if (!target) return null;
+  // Negação nunca executa ("não fecha", "não troca de canal", "não
+  // coloca na Globo"): antes o parser live não tinha guarda nenhuma.
+  if (hasVoiceNegation(target)) return null;
 
   for (const rule of LIVE_RULES) {
     if (rule.pattern.test(target)) {
@@ -303,6 +316,12 @@ export function parseBestLiveVoiceAlternative(
   alternatives: string[],
   channels: LiveVoiceChannelRef[] = []
 ): ParsedLiveVoiceCommand | null {
+  // Negação na primária veta as demais ("não troca de canal" com
+  // secundária "troca de canal" sem o "não" executava o oposto).
+  const primaryTarget = extractCommandAfterWakeWord(
+    normalizeVoiceText((alternatives || [])[0] || ''),
+  );
+  if (primaryTarget && hasVoiceNegation(primaryTarget)) return null;
   for (let i = 0; i < (alternatives || []).length; i++) {
     const parsed = parseLiveVoiceCommand(alternatives[i] || '', channels);
     if (!parsed) continue;

@@ -55,7 +55,10 @@ function extractPure(rel, names) {
 
 before(async () => {
   try {
-        const output = await esbuild.build({
+    // Sem este require, `esbuild` era ReferenceError e caía sempre no
+    // fallback nativo — que não resolve import sem extensão (boundedCache).
+    const esbuild = require('esbuild');
+    const output = await esbuild.build({
       stdin: {
         contents: [
           "export * from './server/services/mediaSourcePool';",
@@ -335,7 +338,8 @@ test('5d: health usa veredito tri-state e unknown não apaga presença', () => {
   // clearPlaybackPresence só no unavailable definitivo (já existente).
   assert.ok(/else if \(value\.state === 'unavailable'\) \{\s*\n\s*clearPlaybackPresence/.test(src));
   const checks = read('server/services/playbackChecks.ts');
-  assert.ok(checks.includes('if (verdict !== "unknown") watchPlayerMovieCache.set'), 'unknown não cacheia ausência');
+  // Escrita bounded (teto de entradas) continua atrás do guarda anti-unknown.
+  assert.ok(checks.includes('if (verdict !== "unknown") setBoundedMapEntry(watchPlayerMovieCache, key,'), 'unknown não cacheia ausência');
 });
 
 // ---------------------------------------------------------------- 4b deadlines
@@ -370,7 +374,9 @@ test('4b: corpo da resposta dentro do deadline (encontrei/vizer/diagnostics)', (
   const clearAt = viz.indexOf('clearTimeout(timer);', jsonAt);
   assert.ok(jsonAt > 0 && clearAt > jsonAt, 'vizer limpa o timer depois do corpo');
   const diag = read('server/routes/diagnostics.ts');
-  for (const marker of ['const searchHtml = await searchRes.text();', 'const html = await pageRes.text();', 'const apiData: any = await apiRes.json()']) {
+  // Leitura com teto (readTextWithCap/readJsonWithCap) no lugar de
+  // .text()/.json() crus; o timer continua vivo até o corpo terminar.
+  for (const marker of ['const { text: searchHtml } = await readTextWithCap(searchRes,', 'const { text: html } = await readTextWithCap(pageRes,', 'const apiData: any = await readJsonWithCap(apiRes,']) {
     const at = diag.indexOf(marker);
     assert.ok(at > 0, marker);
     assert.ok(diag.indexOf('clearTimeout(timeout);', at) > at, `clearTimeout depois de: ${marker}`);

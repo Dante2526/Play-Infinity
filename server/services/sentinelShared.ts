@@ -279,13 +279,17 @@ export function selectAutoRemovalTargets(
   } = {}
 ): AutoRemovalSelection {
   const dismissed = new Set(opts.dismissedAlertIds || []);
-  const all = selectPruneNowTargets(alerts, confirmedDownSince, {
+  const allConfirmed = selectPruneNowTargets(alerts, confirmedDownSince, {
     alreadyPrunedIds: opts.alreadyPrunedIds,
-  }).filter((t) => !dismissed.has(t.alert.id));
+  });
+  // A GUARDA olha todos os confirmados (inclusive dispensados): dispensar
+  // alerta não pode esconder queda de fonte do cálculo anti-catástrofe.
+  // Só a REMOÇÃO respeita a dispensa.
+  const all = allConfirmed.filter((t) => !dismissed.has(t.alert.id));
   const totals = opts.sourceTotals || {};
   const recent = opts.recentlyRemovedBySource || {};
   const bySource = new Map<string, PruneNowTarget[]>();
-  for (const target of all) {
+  for (const target of allConfirmed) {
     const source = target.alert.metadata?.source || "outra";
     const list = bySource.get(source) || [];
     list.push(target);
@@ -298,16 +302,21 @@ export function selectAutoRemovalTargets(
   // precisa segurar em qualquer alvo de transpilação.
   bySource.forEach((list, source) => {
     const recentRemoved = Math.max(0, Math.floor(recent[source] || 0));
-    const total = (totals[source] || 0) + recentRemoved;
+    const knownTotal = totals[source] || 0;
+    const total = knownTotal + recentRemoved;
     const confirmedDown = list.length + recentRemoved;
-    if (total >= AUTO_REMOVE_SOURCE_MIN_CHANNELS && confirmedDown / total >= AUTO_REMOVE_SOURCE_HELD_RATIO) {
+    // Denominador desconhecido (fonte fora do mapa de totais) com >=10
+    // confirmados: não dá pra provar que é <80% — segura em vez de
+    // remover no escuro.
+    const unknownDenominator = knownTotal === 0 && confirmedDown >= AUTO_REMOVE_SOURCE_MIN_CHANNELS;
+    if (unknownDenominator || (total >= AUTO_REMOVE_SOURCE_MIN_CHANNELS && confirmedDown / total >= AUTO_REMOVE_SOURCE_HELD_RATIO)) {
       held.add(source);
       heldSources.push({
         source,
         sourceLabel: list[0].alert.metadata?.sourceLabel || source,
         confirmedDown,
-        total,
-        ratio: confirmedDown / total,
+        total: Math.max(total, confirmedDown),
+        ratio: total > 0 ? confirmedDown / total : 1,
         ...(recentRemoved > 0 ? { recentRemoved } : {}),
       });
     }

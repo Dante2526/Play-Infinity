@@ -150,8 +150,10 @@ test('wiring Home: fileiras, ordem e dedup entre pessoais', () => {
   assert.match(home, /fetchDynamicScheduleForFavorites\(historySeriesIds\)/);
   assert.match(home, /getSimilarRecommendations\(seedId, tmdbType\)/);
   assert.match(home, /getSimilarTitles\(seedId, tmdbType\)/);
-  // Continuar com tudo em andamento (sem fileira de terminar).
-  assert.match(home, /items=\{personalContinueItems\}/);
+  // Continuar com tudo em andamento (sem fileira de terminar); no perfil
+  // kids a fileira passa pelo kidsFilter (fora dele, lista integral).
+  assert.match(home, /items=\{kidsFilter\(personalContinueItems\)\}/);
+  assert.match(home, /kidsProfile \? \(list \|\| \[\]\)\.filter/);
 });
 
 test('wiring Details: Parecido com esse só TMDB, clique abre detalhes', () => {
@@ -160,7 +162,7 @@ test('wiring Details: Parecido com esse só TMDB, clique abre detalhes', () => {
   assert.match(details, />Parecido com esse</);
   assert.match(details, /getSimilarTitles\(identity\.id, identity\.type\)/);
   assert.match(details, /mergeSimilarResults\(recResults, similar\?\.results, identity\.id, 20\)/);
-  assert.match(details, /isMediaAvailable\(\{ id: r\.id, title: r\.title \|\| r\.name \}\)/);
+  assert.match(details, /isMediaAvailable\(\{ id: r\.id, title: r\.title \|\| r\.name, type: \(r\.media_type \? r\.media_type === 'tv' : similarType === 'tv'\) \? 'series' : 'movie' \}\)/);
   assert.match(details, /onClick=\{\(\) => handleSimilarClick\(sim\)\}/);
   assert.match(details, /onItemClick\(sim\.id, sim\)/);
   // Sem preenchimento genérico do catálogo nem ano/nota inventados.

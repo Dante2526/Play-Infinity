@@ -194,12 +194,27 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Lulu HD (lookup)': 'playback',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
+  // Verde (ONLINE) só com prova: listagem validada (Vizer), sessão/catálogo
+  // carregado (Encontrei), API+chave (TMDB) ou lookup available+mídia.
+  // Homepage/host respondendo (Saimo/AnimesDigital catálogo e servidores
+  // individuais) é NAO_CONFIRMADO — nunca verde sem prova de reprodução.
+  const provenOnline = new Set([
+    'Catálogo Encontrei.me', 'Catálogo Vizer', 'TMDB API',
+    'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
+  ]);
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
-    assert.equal(byName[name].status, 'ONLINE', `${name} deveria estar ONLINE`);
+    const want = provenOnline.has(name) ? 'ONLINE' : 'NAO_CONFIRMADO';
+    assert.equal(byName[name].status, want, `${name} deveria estar ${want}`);
+    if (want === 'NAO_CONFIRMADO') {
+      assert.ok(byName[name].note, `${name} NAO_CONFIRMADO deveria explicar a falta de prova`);
+      assert.ok(!byName[name].error, `${name} NAO_CONFIRMADO não deveria ter error`);
+    }
   }
-  // Byse responde 403 ao probe (anti-bot) e ainda assim o painel mostra
-  // ONLINE com nota explicando — timeout/DNS/5xx é que seriam offline.
+  assert.match(byName['MixDrop'].note, /não prova reprodução/);
+  assert.match(byName['Catálogo Saimo TV'].note, /não provadas/);
+  // Byse responde 403 ao probe (anti-bot): host vivo, sem prova de playback
+  // — NAO_CONFIRMADO com nota explicando; timeout/DNS/5xx é que seriam offline.
   assert.equal(byName['Byse'].statusCode, 403);
   assert.match(byName['Byse'].note, /Anti-bot/);
   assert.ok(!byName['Byse'].speedKbps, 'Byse (corpo 403 minúsculo) não deveria reportar speedKbps');
@@ -248,8 +263,8 @@ test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os de
     assert.equal(byName['Streamtape'].status, 'OFFLINE');
     assert.equal(byName['Streamtape'].latencyMs, null);
     assert.match(byName['Streamtape'].error, /socket hang up/);
-    assert.equal(byName['MixDrop'].status, 'ONLINE');
-    assert.equal(byName['Byse'].status, 'ONLINE');
+    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
+    assert.equal(byName['Byse'].status, 'NAO_CONFIRMADO');
   } finally {
     global.fetch = previous;
   }
@@ -266,9 +281,9 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
       assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
       assert.match(byName[name].note, /sem fonte pro título de teste/);
     }
-    // Demais cards não são afetados; Byse 403 anti-bot continua ONLINE.
-    assert.equal(byName['MixDrop'].status, 'ONLINE');
-    assert.equal(byName['Byse'].status, 'ONLINE');
+    // Demais cards não são afetados; Byse 403 anti-bot continua NAO_CONFIRMADO.
+    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
+    assert.equal(byName['Byse'].status, 'NAO_CONFIRMADO');
     assert.equal(byName['Byse'].statusCode, 403);
     assert.match(byName['Byse'].note, /Anti-bot/);
     // Título de teste do AnimesDigital é One Piece (37854), não o 1399.
@@ -294,8 +309,8 @@ test('lookup Streamberry em erro de verdade (502) é OFFLINE, sem derrubar os de
       assert.equal(byName[name].status, 'OFFLINE');
       assert.equal(byName[name].statusCode, 502);
     }
-    assert.equal(byName['Streamberry (Vidara/Lulu)'].status, 'ONLINE');
-    assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.equal(byName['Streamberry (Vidara/Lulu)'].status, 'NAO_CONFIRMADO');
+    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
   } finally {
     streamberryLookupBroken = false;
   }

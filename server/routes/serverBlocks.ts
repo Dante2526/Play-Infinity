@@ -79,7 +79,11 @@ function loadBlocks(): void {
       _blocks = seed;
     } else {
       const raw = fs.readFileSync(BLOCKS_FILE, "utf-8");
-      _blocks = JSON.parse(raw || "[]");
+      const parsed = JSON.parse(raw || "[]");
+      _blocks = (Array.isArray(parsed) ? parsed : []).map((b: any) => ({
+        ...b,
+        blockedBy: sanitizeBlockedBy(b?.blockedBy),
+      }));
     }
   } catch (err) {
     console.warn("[server-blocks] Falha ao carregar:", err);
@@ -111,13 +115,32 @@ export function getBlockedServerKeysForTmdb(tmdbId: number): Set<string> {
   return _blocksByTmdb.get(tmdbId) || new Set();
 }
 
+/**
+ * blockedBy NUNCA pode carregar credencial: versões antigas gravavam o
+ * header x-admin-token (ID token do Firebase, válido ~1h) e o GET público
+ * devolvia a lista completa — qualquer um lia um token de admin vivo.
+ * Sanitiza na carga e na saída: JWT vira "admin", e-mail é preservado.
+ */
+export function sanitizeBlockedBy(value: unknown): string {
+  const v = typeof value === "string" ? value.trim() : "";
+  if (!v) return "unknown";
+  if (v === "system-seed" || v === "auto-circuit-breaker") return v;
+  // JWT (3 segmentos base64url) ou qualquer coisa longa demais p/ e-mail.
+  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(v) || v.length > 80) return "admin";
+  return v;
+}
+
+function publicBlock(b: ServerBlock): ServerBlock {
+  return { ...b, blockedBy: sanitizeBlockedBy(b.blockedBy) };
+}
+
 /** Salva o array atual de blocks no disco (write-through) */
 function persistBlocks(): void {
   try {
     if (!fs.existsSync(BLOCKS_DIR)) {
       fs.mkdirSync(BLOCKS_DIR, { recursive: true });
     }
-    fs.writeFileSync(BLOCKS_FILE, JSON.stringify(_blocks, null, 2), "utf-8");
+    fs.writeFileSync(BLOCKS_FILE, JSON.stringify(_blocks.map(publicBlock), null, 2), "utf-8");
   } catch (err) {
     console.error("[server-blocks] Falha ao persistir:", err);
   }
@@ -224,10 +247,14 @@ router.get("/api/server-blocks", async (req: Request, res: Response) => {
         blockedServerKeys: Array.from(blocked),
       });
     }
-    // Sem tmdb_id → retorna lista completa (admin)
+    // Sem tmdb_id → lista completa é do painel: exige admin (a rota
+    // pública ?tmdb_id= continua só com as serverKeys daquele título).
+    if (!(await isAdminToken(req))) {
+      return res.status(401).json({ error: "Não autorizado" });
+    }
     return res.json({
       success: true,
-      blocks: _blocks,
+      blocks: _blocks.map(publicBlock),
     });
   } catch (err: any) {
     console.error("[server-blocks] GET error:", err);
@@ -270,7 +297,7 @@ router.post("/api/admin/server-blocks", async (req: Request, res: Response) => {
       title: String(title || "").slice(0, 200),
       reason: String(reason || "").slice(0, 500),
       blockedAt: new Date().toISOString(),
-      blockedBy: req.header(ADMIN_TOKEN_HEADER) || "unknown",
+      blockedBy: sanitizeBlockedBy((req as any).adminUser?.email || "admin"),
     };
 
     // Remove block anterior com mesmo id (upsert)
@@ -287,7 +314,7 @@ router.post("/api/admin/server-blocks", async (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      block: newBlock,
+      block: publicBlock(newBlock),
       totalBlocks: _blocks.length,
     });
   } catch (err: any) {
@@ -333,7 +360,7 @@ router.delete("/api/admin/server-blocks/:id", async (req: Request, res: Response
 
     return res.json({
       success: true,
-      removed,
+      removed: removed ? publicBlock(removed) : removed,
       totalBlocks: _blocks.length,
     });
   } catch (err: any) {
@@ -371,7 +398,7 @@ router.patch("/api/admin/server-blocks/:id", async (req: Request, res: Response)
 
     return res.json({
       success: true,
-      block,
+      block: publicBlock(block),
     });
   } catch (err: any) {
     console.error("[server-blocks] PATCH error:", err);

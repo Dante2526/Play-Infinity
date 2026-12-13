@@ -48,6 +48,9 @@ let catalogueLookupSlots = 0;
 const catalogueLookupWaiters: Array<() => void> = [];
 function acquireCatalogueLookupSlot(): Promise<boolean> {
   if (catalogueLookupSlots < 6) { catalogueLookupSlots++; return Promise.resolve(true); }
+  // Fila com teto: rajada além dele falha rápido em vez de acumular
+  // waiters (e os closures deles) sem limite.
+  if (catalogueLookupWaiters.length >= 32) return Promise.resolve(false);
   return new Promise<boolean>(resolve => {
     let settled = false;
     const waiter = () => {

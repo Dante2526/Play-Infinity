@@ -48,7 +48,7 @@ test('componentes Modal* são presentacionais: sem estado, efeitos ou postMessag
 test('ModalMiniHeader: arraste, toggle play via pipControlAction e fechar preservados', () => {
   assert.match(miniHeader, /isMiniPlayer && !isNativePiP/);
   assert.match(miniHeader, /onPointerDown=\{handleMiniHeaderPointerDown\}/);
-  assert.match(miniHeader, /new CustomEvent\("pipControlAction", \{ detail: \{ action: "toggle" \} \}\)/);
+  assert.match(miniHeader, /new CustomEvent\("pipControlAction", \{ detail: \{ action: "toggle", source: "vod" \} \}\)/);
   assert.match(miniHeader, /onClick=\{handleToggleMiniPlayer\}/);
   assert.match(miniHeader, /title="Restaurar em Tela Cheia"/);
   assert.ok(!modal.includes('Restaurar em Tela Cheia'), 'JSX do mini header não pode duplicar no modal');

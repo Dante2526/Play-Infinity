@@ -56,6 +56,30 @@ export function readActiveProfileId(storage: StorageLike | null = defaultStorage
   }
 }
 
+/**
+ * Tipo do perfil ativo ("adult" | "kids"), espelhando o fallback de
+ * getActiveProfile: ativo ausente da lista = perfil padrão adulto.
+ * Serve p/ detectar o aperto de restrição (adulto -> criança) sem
+ * trocar o id — a troca de id sozinha não cobre esse caso.
+ */
+export function readActiveProfileKind(
+  storage: StorageLike | null = defaultStorage(),
+): "adult" | "kids" {
+  try {
+    const raw = storage?.getItem(PROFILES_STORAGE_KEY) ?? null;
+    if (!raw) return "adult";
+    const parsed = JSON.parse(raw);
+    const activeId = sanitizeProfileId(parsed?.activeId);
+    const profiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+    const active = profiles.find(
+      (p: any) => p && sanitizeProfileId(p.id) === activeId,
+    );
+    return active?.kind === "kids" ? "kids" : "adult";
+  } catch {
+    return "adult";
+  }
+}
+
 /** Compat: sem cache em memória, nada a invalidar na troca de conta. */
 export function resetActiveProfileCache(): void {}
 
@@ -161,4 +185,91 @@ export function isAllowedForKids(item: KidsFilterableItem | null | undefined): b
     }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Superfícies do perfil criança (rodada 6): Live, downloads e gate de
+// reprodução nos detalhes. Puros p/ teste determinístico.
+// ---------------------------------------------------------------------------
+
+/**
+ * Canal ao vivo visível no perfil criança: só a categoria Infantil do
+ * catálogo oficial. Canal personalizado/importado nunca entra — quem
+ * cadastrou pode ter rotulado qualquer stream como "Infantil".
+ * `isCustom` sozinho NÃO reprova: editar servidor de canal oficial (ou
+ * admin anexar servidor) marca isCustom no merge, e o canal oficial
+ * Infantil sumia p/ criança. Quem decide é `isOfficial` (carimbado só
+ * na construção a partir do catálogo, nunca vindo do storage custom).
+ */
+export function isLiveChannelAllowedForKids(
+  channel: { category?: string; isCustom?: boolean; isOfficial?: boolean } | null | undefined,
+): boolean {
+  if (!channel || channel.category !== "Infantil") return false;
+  return channel.isOfficial === true || channel.isCustom !== true;
+}
+
+export interface KidsLiveChannelLike {
+  category?: string;
+  isCustom?: boolean;
+  isOfficial?: boolean;
+  servers?: unknown[];
+  officialServers?: unknown[];
+}
+
+/**
+ * Lista Live do perfil criança: filtra Infantil oficial e troca os
+ * servidores pelos OFICIAIS do catálogo (servidor custom local/admin
+ * mesclado num canal oficial não toca p/ criança). Sem snapshot
+ * oficial, mantém os servidores como estão (canal oficial sem edição).
+ */
+export function filterLiveChannelsForKids<T extends KidsLiveChannelLike>(channels: T[]): T[] {
+  return (channels || [])
+    .filter(isLiveChannelAllowedForKids)
+    .map((channel) =>
+      Array.isArray(channel.officialServers) && channel.officialServers.length > 0
+        ? { ...channel, servers: channel.officialServers }
+        : channel,
+    );
+}
+
+/**
+ * Download visível/reproduzível neste perfil? Downloads moram no
+ * aparelho (sem escopo), então o registro carimba o perfil dono.
+ * Adulto vê tudo (inclusive legado sem carimbo); criança só vê o que
+ * foi baixado no próprio perfil — legado sem dono fica oculto p/ ela
+ * (não confiscado: continua visível no perfil adulto).
+ */
+export function isDownloadVisibleToProfile(
+  ownerProfileId: string | null | undefined,
+  activeProfileId: string | null | undefined,
+  kidsProfile: boolean,
+): boolean {
+  if (!kidsProfile) return true;
+  if (typeof ownerProfileId !== "string" || !ownerProfileId.trim()) return false;
+  return sanitizeProfileId(ownerProfileId) === sanitizeProfileId(activeProfileId);
+}
+
+export type KidsPlaybackGate = "allowed" | "blocked" | "pending";
+
+/**
+ * Gate de reprodução dos detalhes no perfil criança:
+ * - metadado já reprova (classificação >12, adult, gênero/heurística
+ *   kids) = blocked, mesmo antes do TMDB voltar;
+ * - metadado ainda não reprova mas a classificação é desconhecida e
+ *   os detalhes TMDB ainda estão a caminho = pending (não reproduz
+ *   no escuro: era a janela p/ tocar título 18+ antes do fetch);
+ * - detalhes resolvidos sem classificação = vale a heurística de
+ *   gênero já aplicada (decisão existente: ausência não esvazia o
+ *   catálogo infantil).
+ */
+export function resolveKidsPlaybackGate(input: {
+  kidsProfile: boolean;
+  allowedByMetadata: boolean;
+  certificationKnown: boolean;
+  detailsPending: boolean;
+}): KidsPlaybackGate {
+  if (!input.kidsProfile) return "allowed";
+  if (!input.allowedByMetadata) return "blocked";
+  if (!input.certificationKnown && input.detailsPending) return "pending";
+  return "allowed";
 }

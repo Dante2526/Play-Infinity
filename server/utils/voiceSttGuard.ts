@@ -71,13 +71,13 @@ export function createVoiceSttRateLimiter(opts: {
     let bucket = buckets.get(key);
     if (!bucket || t >= bucket.resetAt) {
       bucket = { count: 0, resetAt: t + windowMs };
-      buckets.set(key, bucket);
-      // Poda oportunista para o mapa não crescer sem limite.
-      if (buckets.size > 5000) {
-        for (const [k, v] of buckets) {
-          if (t >= v.resetAt) buckets.delete(k);
-        }
+      // Teto rígido: poda só de expirados não segura muitos uids
+      // frescos dentro da mesma janela.
+      if (buckets.has(key)) buckets.delete(key);
+      while (buckets.size >= 5000) {
+        buckets.delete(buckets.keys().next().value!);
       }
+      buckets.set(key, bucket);
     }
     bucket.count += 1;
     if (bucket.count > maxPerWindow) {

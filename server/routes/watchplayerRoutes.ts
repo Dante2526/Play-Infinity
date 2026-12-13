@@ -5,6 +5,8 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
+import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { setBoundedMapEntry } from "../utils/boundedCache";
 
 // Deadline TOTAL da abertura sanitizada: página inicial + variantes de
 // prefixo + tela de opções + verificações de manifesto cabem em 6s (antes
@@ -60,7 +62,7 @@ const router = Router();
           signRes = await fetch(location, { signal: AbortSignal.timeout(Math.max(500, remainingMs())), redirect: "manual",
             headers: { "Referer": targetUrl, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" } });
         }
-        const signData = await signRes.json();
+        const signData = await readJsonWithCap(signRes, 256 * 1024);
         return res.json(signData);
       }
 
@@ -130,10 +132,13 @@ const router = Router();
               signal: AbortSignal.timeout(Math.max(300, pageDeadlineAt - Date.now())),
             });
           }
+          const cappedPage = pageRes.status === 200
+            ? await readTextWithCap(pageRes, 2 * 1024 * 1024)
+            : { text: "", exceeded: false };
           return {
-            status: pageRes.status,
+            status: cappedPage.exceeded ? 502 : pageRes.status,
             finalUrl: currentUrl,
-            html: pageRes.status === 200 ? await pageRes.text() : "",
+            html: cappedPage.exceeded ? "" : cappedPage.text,
             blockedRedirect: false,
           };
         });
@@ -206,7 +211,7 @@ const router = Router();
             if (seriesId) {
               const matchedWinner = winner.url.match(/\/(tvshow|series|serie)\//);
               if (matchedWinner) {
-                watchPlayerWorkingPrefixCache.set(seriesId, { prefix: matchedWinner[1], timestamp: Date.now() });
+                setBoundedMapEntry(watchPlayerWorkingPrefixCache, seriesId, { prefix: matchedWinner[1], timestamp: Date.now() }, 1000);
               }
             }
           } catch (e) {
@@ -772,6 +777,20 @@ const router = Router();
             });
             observer.observe(document.documentElement, { childList: true, subtree: true });
 
+            // Identidade deste título/episódio p/ escopar o restore de
+            // posição do AV Sync: o parâmetro url (alvo do embed) sem o
+            // t= de retomada. Sem escopo, posição salva num título
+            // vazava p/ outro aberto depois na mesma aba.
+            function piAvsyncIdentity() {
+              try {
+                var params = new URLSearchParams(window.location.search);
+                var target = params.get('url');
+                if (target) return 'url:' + target;
+                params.delete('t');
+                return window.location.pathname + '?' + params.toString();
+              } catch(e) { return window.location.pathname; }
+            }
+
             // 2. Auto-Start rápido e resiliente para filmes e séries
             var tries = 0;
             var optionClicked = false;
@@ -789,7 +808,14 @@ const router = Router();
                   try {
                     var seekPos = sessionStorage.getItem('_pi_avsync_seek_pos');
                     if (seekPos) {
-                      var pos = parseFloat(seekPos);
+                      var savedRestore = null;
+                      try { savedRestore = JSON.parse(seekPos); } catch(e) {}
+                      // Legado (número solto), outro título ou velho
+                      // demais: descarta sem seek — nunca vaza entre títulos.
+                      var restoreValid = savedRestore && typeof savedRestore === 'object' &&
+                        savedRestore.identity === piAvsyncIdentity() &&
+                        typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000;
+                      var pos = restoreValid ? parseFloat(savedRestore.pos) : NaN;
                       if (pos > 1 && !isNaN(pos)) {
                         // Retry até 5x (a cada 60ms pelo setInterval): espera artInstance ficar pronto
                         if (window._piSeekRetries === undefined) window._piSeekRetries = 0;
@@ -1313,6 +1339,11 @@ const router = Router();
                 } catch(e) {}
               }
 
+              // Replay/seek p/ trás depois do ended rearma a notificação:
+              // sem reset, a segunda vez no fim nunca avisava de novo.
+              if (hasNotifiedEnded && dur > 30 && cur < (dur - 5)) {
+                hasNotifiedEnded = false;
+              }
               if (dur > 30 && cur >= (dur - 1.5)) {
                 notifyEpisodeEnded();
               }
@@ -1479,7 +1510,7 @@ const router = Router();
                           try {
                             var savedPos = v.currentTime || 0;
                             if (savedPos > 1) {
-                              sessionStorage.setItem('_pi_avsync_seek_pos', String(savedPos));
+                              sessionStorage.setItem('_pi_avsync_seek_pos', JSON.stringify({ pos: savedPos, identity: piAvsyncIdentity(), at: Date.now() }));
                               console.warn('[A/V Sync v2 DEBUG] Posição salva pra restore:', savedPos, 's');
                             }
                           } catch(e) {}

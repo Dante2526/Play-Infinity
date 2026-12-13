@@ -48,8 +48,9 @@ test('watchPlayerWorkingPrefixCache continua singleton importado de caches.ts', 
     assert.ok(!src.includes('new Map<string, { prefix: string; timestamp: number }>'),
       'nenhuma cópia local do Map');
   }
-  // Watchplayer escreve o prefixo aprendido; check-season lê
-  assert.match(wp, /watchPlayerWorkingPrefixCache\.set\(seriesId/);
+  // Watchplayer escreve o prefixo aprendido (bounded, mesmo singleton);
+  // check-season lê
+  assert.match(wp, /setBoundedMapEntry\(watchPlayerWorkingPrefixCache, seriesId, \{ prefix: matchedWinner\[1\], timestamp: Date\.now\(\) \}, 1000\)/);
   assert.match(check, /watchPlayerWorkingPrefixCache\.get\(tmdbId\)/);
 });
 

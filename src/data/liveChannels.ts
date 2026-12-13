@@ -6,6 +6,12 @@ export interface LiveChannel {
   currentProgram?: string;
   quality: '720p' | '1080p' | 'HD';
   isCustom?: boolean;
+  /** Veio do catálogo oficial (carimbado na montagem da lista, nunca
+   *  do storage custom): canal oficial editado continua oficial. */
+  isOfficial?: boolean;
+  /** Servidores do catálogo antes de merges custom/admin (perfil
+   *  criança só toca nestes). */
+  officialServers?: LiveChannel['servers'];
   servers: {
     name: string;
     url: string;

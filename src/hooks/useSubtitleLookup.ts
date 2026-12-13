@@ -28,9 +28,20 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
   const [subtitleStatus, setSubtitleStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [subtitleRetrySeq, setSubtitleRetrySeq] = useState(0);
   const subtitleRefreshRef = useRef(false);
-  // Escolha manual de versão vence a seleção automática por duração.
-  const subtitleManuallySelectedRef = useRef(false);
+  // Escolha manual de versão vence a seleção automática por duração —
+  // escopada por título/episódio: manual num título não bloqueia a
+  // seleção automática do próximo.
+  const subtitleManuallySelectedRef = useRef("");
   const durationSelectionKeyRef = useRef("");
+  const titleKey = [
+    effectiveMovieId || tmdbId || resolvedId || "",
+    isSeries ? `s${season}e${episode}` : "movie",
+  ].join("|");
+  const titleKeyRef = useRef(titleKey);
+  titleKeyRef.current = titleKey;
+  // Estado carimbado com o título: entre a troca de título e o efeito
+  // de busca, o retorno mascara URL/alternativas do título anterior.
+  const [stateTitleKey, setStateTitleKey] = useState("");
 
   const handleRetrySubtitle = useCallback(() => {
     subtitleRefreshRef.current = true;
@@ -40,7 +51,7 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
   const handleSelectSubtitleAlternative = useCallback((idx: number, opts?: { manual?: boolean }) => {
     const picked = subtitleAlternatives[idx];
     if (!picked) return;
-    if (opts?.manual !== false) subtitleManuallySelectedRef.current = true;
+    if (opts?.manual !== false) subtitleManuallySelectedRef.current = titleKeyRef.current;
     setActiveSubtitleIdx(idx);
     setSubtitleUrl(picked.url);
     setSubtitleStatus('ready');
@@ -50,7 +61,7 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
   // último cue encaixa nela quando a atual diverge muito (ex.: 25fps).
   // Uma vez por conjunto de alternativas+duração; manual nunca é vencido.
   const handleSubtitleDurationKnown = useCallback((durationSec: number) => {
-    if (subtitleManuallySelectedRef.current || subtitleAlternatives.length < 2) return;
+    if (subtitleManuallySelectedRef.current === titleKeyRef.current || subtitleAlternatives.length < 2) return;
     if (!Number.isFinite(durationSec) || durationSec < 240) return;
     const key = `${subtitleAlternatives.map((a) => a.url).join("|")}:${Math.round(durationSec / 30)}`;
     if (durationSelectionKeyRef.current === key) return;
@@ -93,10 +104,13 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
       ...(forceRefresh ? { refresh: "1" } : {})
     });
 
+    setStateTitleKey(titleKey);
     setSubtitleUrl(null);
     setSubtitleAlternatives([]);
     setActiveSubtitleIdx(0);
-    subtitleManuallySelectedRef.current = false;
+    if (forceRefresh || subtitleManuallySelectedRef.current !== titleKey) {
+      subtitleManuallySelectedRef.current = "";
+    }
     durationSelectionKeyRef.current = "";
     setSubtitleStatus('loading');
 
@@ -150,6 +164,15 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
       cancelled = true;
       controller.abort();
     };
-  }, [isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode, subtitleRetrySeq]);
-  return { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative, handleSubtitleDurationKnown };
+  }, [isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode, subtitleRetrySeq, titleKey]);
+  const stateIsCurrent = isOpen && stateTitleKey === titleKey;
+  return {
+    subtitleUrl: stateIsCurrent ? subtitleUrl : null,
+    subtitleAlternatives: stateIsCurrent ? subtitleAlternatives : [],
+    activeSubtitleIdx: stateIsCurrent ? activeSubtitleIdx : 0,
+    subtitleStatus: stateIsCurrent ? subtitleStatus : 'idle' as const,
+    handleRetrySubtitle,
+    handleSelectSubtitleAlternative,
+    handleSubtitleDurationKnown,
+  };
 }

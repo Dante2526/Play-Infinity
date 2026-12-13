@@ -1,4 +1,5 @@
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
+import { isDeadFcmTokenError } from "./pushPayload";
 import { probeLiveStreamUrl } from "../routes/iptv";
 import {
   probeChannelServers,
@@ -461,11 +462,18 @@ async function restoreCycleState(): Promise<void> {
       }
     }
     if (data.prunedRegistry && typeof data.prunedRegistry === "object") {
+      // Registro do doc é autoritativo: canal restaurado na secundária
+      // (saiu do doc) não pode ressuscitar na memória da primária e ser
+      // regravado no próximo persist. Remoção local ainda não persistida
+      // só existe durante a bateria, quando restore não roda.
+      const restoredRegistry = new Map<string, PrunedChannelRecord>();
       for (const [channelId, record] of Object.entries<any>(data.prunedRegistry)) {
-        if (record && typeof record.prunedAt === "number" && !prunedRegistry.has(channelId)) {
-          prunedRegistry.set(channelId, record as PrunedChannelRecord);
+        if (record && typeof record.prunedAt === "number") {
+          restoredRegistry.set(channelId, record as PrunedChannelRecord);
         }
       }
+      prunedRegistry.clear();
+      restoredRegistry.forEach((record, channelId) => prunedRegistry.set(channelId, record));
     }
     if (data.pruneConfig && typeof data.pruneConfig === "object") {
       // Config gravada pelo painel vence o default/env após o primeiro uso.
@@ -619,7 +627,13 @@ function buildStatus(
       )
   );
   const visible = notPruned.filter((a) => !isDismissalActive(dismissalMap.get(a.id), a, now));
-  const dismissedDown = notPruned.length - visible.length;
+  // dismissedDown é de CANAIS: dispensa de bug/scraper não infla o número.
+  const dismissedDown = notPruned.filter(
+    (a) => a.category === "tv" && a.id.startsWith("channel:") && isDismissalActive(dismissalMap.get(a.id), a, now)
+  ).length;
+  const visibleSuspects = suspectList.filter(
+    (suspect) => now - suspect.lastSeenAt <= ALERT_TTL_MS && !prunedIds.has(suspect.channelId)
+  );
   const sorted = [...visible].sort((a, b) => {
     if (a.level === "error" && b.level !== "error") return -1;
     if (a.level !== "error" && b.level === "error") return 1;
@@ -634,9 +648,7 @@ function buildStatus(
     activeAlerts: sorted,
     alertGroups: groupChannelAlerts(sorted),
     badge,
-    suspects: suspectList.filter(
-      (s) => now - s.lastSeenAt <= ALERT_TTL_MS && !prunedIds.has(s.channelId)
-    ),
+    suspects: visibleSuspects,
     prunedChannels: [...pruned].sort((a, b) => b.prunedAt - a.prunedAt),
     pruneConfig: { ...config },
     autoRemoved,
@@ -646,7 +658,7 @@ function buildStatus(
     monitoredCounts: {
       ...counts,
       channelsDown: badge.channelsDown,
-      channelsSuspect: suspectList.length,
+      channelsSuspect: visibleSuspects.length,
       dismissedDown,
     },
     isProbing: probingActive(now),
@@ -785,7 +797,7 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
       }
     }
 
-    console.log(`[AdminSentinel] Token de push do Painel Admin registrado com sucesso (${cleanToken.slice(0, 15)}...)`);
+    console.log("[AdminSentinel] Token de push do Painel Admin registrado com sucesso.");
     return true;
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao registrar token push de admin:", err?.message || err);
@@ -872,19 +884,22 @@ export async function sendPushToAdmins(alert: SentinelAlert): Promise<number> {
       tokens,
     };
 
-    const response = await messaging.sendEachForMulticast(message);
-    console.log(`[AdminSentinel] Push enviado ao Painel Admin: ${response.successCount}/${tokens.length} dispositivos alcançados.`);
-
-    // Limpa automaticamente tokens inválidos/expirados do cofre admin_push_tokens
+    // sendEachForMulticast aceita no máximo 500 tokens: cofre de admin
+    // acumula token a cada navegador/rotação e um lote único >500
+    // derrubava TODOS os alertas do Byte.
+    let successCount = 0;
     const invalidTokens: string[] = [];
-    response.responses?.forEach((r: any, idx: number) => {
-      if (!r?.success && r?.error) {
-        const errCode = String(r.error?.code || r.error?.message || "");
-        if (/unregistered|invalid/i.test(errCode) && tokens[idx]) {
-          invalidTokens.push(tokens[idx]);
+    for (let i = 0; i < tokens.length; i += 500) {
+      const chunk = tokens.slice(i, i + 500);
+      const response = await messaging.sendEachForMulticast({ ...message, tokens: chunk });
+      successCount += response.successCount;
+      response.responses?.forEach((r: any, idx: number) => {
+        if (!r?.success && isDeadFcmTokenError(r?.error) && chunk[idx]) {
+          invalidTokens.push(chunk[idx]);
         }
-      }
-    });
+      });
+    }
+    console.log(`[AdminSentinel] Push enviado ao Painel Admin: ${successCount}/${tokens.length} dispositivos alcançados.`);
     if (invalidTokens.length > 0) {
       const db = getAdminDb();
       const FieldValue = getAdminFieldValue();
@@ -896,7 +911,7 @@ export async function sendPushToAdmins(alert: SentinelAlert): Promise<number> {
       }
     }
 
-    return response.successCount;
+    return successCount;
   } catch (err: any) {
     console.error("[AdminSentinel] Erro ao disparar push aos administradores:", err);
     return 0;
@@ -943,7 +958,7 @@ async function dispatchPushes(opts: {
     const groups = groupChannelAlerts(channelAlerts);
     const bySource = groups.map((g) => `${g.label}: ${g.count}`).join(" · ");
     console.log(`[AdminSentinel] ${channelAlerts.length} canais confirmados (${bySource}). Push-resumo único.`);
-    await sendPushToAdmins({
+    const massSent = await sendPushToAdmins({
       id: `channel:mass_outage_${now}`,
       category: "tv",
       title: `🚨 Byte: ${channelAlerts.length} canais fora do ar (${groups.length} fonte${groups.length === 1 ? "" : "s"})`,
@@ -954,15 +969,20 @@ async function dispatchPushes(opts: {
       detectedAt: now,
       metadata: { count: channelAlerts.length, groups: groups.map((g) => ({ key: g.key, label: g.label, count: g.count })) },
     });
-    for (const alert of channelAlerts) notifiedState.set(alert.id, alertStateSignature(alert));
+    // Só marca notificado se entregou p/ alguém: sem token/FCM fora, o
+    // alerta continua pendente e a próxima bateria tenta de novo (antes
+    // a assinatura era gravada e o push se perdia p/ sempre).
+    if (massSent > 0) {
+      for (const alert of channelAlerts) notifiedState.set(alert.id, alertStateSignature(alert));
+    }
   } else if (channelAlerts.length === 1) {
-    await sendPushToAdmins(channelAlerts[0]);
-    notifiedState.set(channelAlerts[0].id, alertStateSignature(channelAlerts[0]));
+    const sent = await sendPushToAdmins(channelAlerts[0]);
+    if (sent > 0) notifiedState.set(channelAlerts[0].id, alertStateSignature(channelAlerts[0]));
   }
 
   for (const alert of otherAlerts.slice(0, 3)) {
-    await sendPushToAdmins(alert);
-    notifiedState.set(alert.id, alertStateSignature(alert));
+    const sent = await sendPushToAdmins(alert);
+    if (sent > 0) notifiedState.set(alert.id, alertStateSignature(alert));
   }
 
   // Recuperação também é mudança de estado: resumo único quando 2+ canais
@@ -1033,8 +1053,8 @@ function applySmokeResultAlert(result: SmokeResult): SentinelAlert | null {
 export async function reportSmokeResultToByte(result: SmokeResult): Promise<void> {
   const alert = applySmokeResultAlert(result);
   if (alert && needsPush(alert, false) && !isDismissalActive(dismissals.get(SMOKE_ALERT_ID), alert, Date.now())) {
-    await sendPushToAdmins(alert);
-    notifiedState.set(SMOKE_ALERT_ID, alertStateSignature(alert));
+    const sent = await sendPushToAdmins(alert);
+    if (sent > 0) notifiedState.set(SMOKE_ALERT_ID, alertStateSignature(alert));
   }
   persistCycleState().catch(() => undefined);
 }
@@ -1086,8 +1106,8 @@ export async function reportDeadSourceDegradationToByte(
     now
   );
   if (needsPush(alert, false) && !isDismissalActive(dismissals.get(DEAD_SOURCE_ALERT_ID), alert, now)) {
-    await sendPushToAdmins(alert);
-    notifiedState.set(DEAD_SOURCE_ALERT_ID, alertStateSignature(alert));
+    const sent = await sendPushToAdmins(alert);
+    if (sent > 0) notifiedState.set(DEAD_SOURCE_ALERT_ID, alertStateSignature(alert));
   }
   persistCycleState().catch(() => undefined);
 }
@@ -1270,6 +1290,19 @@ async function updateBlockedChannelIds(add: string[], remove: string[]): Promise
   if (!db) return false;
   try {
     const ref = db.collection("system_settings").doc("live_channels");
+    const FieldValue = getAdminFieldValue();
+    if (FieldValue?.arrayUnion && FieldValue?.arrayRemove) {
+      // Atômico: read-modify-write perdia atualização concorrente do
+      // painel (restaurar/ocultar) ou da outra instância — canal removido
+      // ressuscitava ou restaurado voltava a ficar oculto.
+      if (remove.length > 0) {
+        await ref.set({ blockedChannelIds: FieldValue.arrayRemove(...remove) }, { merge: true });
+      }
+      if (add.length > 0) {
+        await ref.set({ blockedChannelIds: FieldValue.arrayUnion(...add) }, { merge: true });
+      }
+      return true;
+    }
     const snap = await ref.get();
     const current: string[] = snap.exists && Array.isArray(snap.data()?.blockedChannelIds)
       ? snap.data().blockedChannelIds
@@ -2154,7 +2187,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     // =========================================================================
     // 2. BUGS PENDENTES
     // =========================================================================
-    let pendingBugsCount = 0;
+    let pendingBugsCount = lastMonitoredCounts.pendingBugs;
     if (db) {
       try {
         const bugSnap = await db.collection("bug_reports").where("status", "==", "pending").get();
@@ -2235,8 +2268,13 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       if (!isVizerOk) {
         const isDomainChange = Boolean(vizerRes.detectedNewDomain || vizerRes.error?.includes("redirecionou"));
         const newDomain = vizerRes.detectedNewDomain || "";
-        const nextStreak = (channelConsecutiveFails.get(vizerAlertId) || 0) + 1;
-        channelConsecutiveFails.set(vizerAlertId, nextStreak);
+        // Manual ("Testar Agora") não conta p/ o streak: 3 cliques em 1
+        // minuto não são 3 baterias de 20 min. Mudança de domínio alerta
+        // na hora mesmo manual (fato, não oscilação).
+        const nextStreak = manual
+          ? (channelConsecutiveFails.get(vizerAlertId) || 0)
+          : (channelConsecutiveFails.get(vizerAlertId) || 0) + 1;
+        if (!manual) channelConsecutiveFails.set(vizerAlertId, nextStreak);
         if (isDomainChange || nextStreak >= VIZER_FAILS_BEFORE_ALERT) {
           upsertAlert(
             {
@@ -2362,7 +2400,13 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       // velha; os diferidos decidem na re-sondagem fora do cache.
       await runAutoRemoval({
         skipPush,
-        sourceTotals: sourceTotalsOf(visibleChannels, customServersMap),
+        // Totais sem os já removidos nesta bateria: eles entram via
+        // recentlyRemovedBySource; contar nos dois diluía a guarda
+        // anti-catástrofe (denominador inflado) e furava o anti-tranches.
+        sourceTotals: sourceTotalsOf(
+          visibleChannels.filter((ch) => !prunedRegistry.has(ch.id)),
+          customServersMap
+        ),
         freshSince: now0,
       });
     }

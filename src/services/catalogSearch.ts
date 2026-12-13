@@ -1,6 +1,7 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { searchMulti, formatImageUrl, getGenreNames, type TMDBItem } from './tmdb';
-import type { CatalogItem } from '../utils/mediaUtils';
+import { searchMulti, formatImageUrl, formatResponsiveBackdropUrl, getGenreNames, type TMDBItem } from './tmdb';
+import { getAudioHint, rememberAudioHint, type CatalogItem } from '../utils/mediaUtils';
+import { lookupResponseHasSource, normalizeAudioHint, parsePlayableBatch } from './availabilityHints';
 
 const confirmed = new Map<string, number>();
 export const catalogSearchKey = (item: Pick<CatalogItem, 'id' | 'type'>) => `${item.type === 'movie' ? 'movie' : 'tv'}:${item.id}`;
@@ -15,7 +16,7 @@ function formatResult(item: TMDBItem): CatalogItem {
   return {
     id: item.id, tmdbId: item.id, title: item.title || item.name || 'Sem título',
     imageUrl: poster, posterUrl: poster,
-    backdropUrl: formatImageUrl(item.backdrop_path || item.poster_path, 'original'),
+    backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path || item.poster_path),
     type: tv ? 'series' : 'movie', genres: getGenreNames(item.genre_ids || []),
     synopsis: item.overview || 'Sem sinopse disponível em português.',
     year: parseInt((item.release_date || item.first_air_date || '').slice(0, 4)) || undefined,
@@ -46,7 +47,26 @@ export async function searchCatalog(
     const key = catalogSearchKey(item);
     if (!candidates.has(key)) candidates.set(key, item);
   }
-  const items = [...candidates.values()];
+  // Relevância antes da origem: título exato do TMDB não fica atrás de
+  // substring qualquer do snapshot local. Empate mantém a ordem original
+  // (local primeiro, depois a ordem de popularidade do TMDB).
+  const relevance = (item: CatalogItem) => {
+    const title = normalizeCatalogSearch(item.title);
+    if (title === normalized) return 0;
+    if (title.startsWith(normalized)) return 1;
+    if (title.split(' ').some(word => word.startsWith(normalized))) return 2;
+    return 3;
+  };
+  const items = [...candidates.values()]
+    .map((item, index) => ({ item, index, score: relevance(item) }))
+    .sort((a, b) => a.score - b.score || a.index - b.index)
+    .map(entry => entry.item)
+    // Teto de grade/confirmação: termo de 1-2 letras casava centenas de
+    // locais e renderizava a grade inteira de uma vez.
+    .slice(0, 60);
+  for (const item of items) {
+    if (!item.audioHint) item.audioHint = getAudioHint(item.id, item.type) ?? undefined;
+  }
   if (!items.length) { onUpdate([]); return; }
   const available = new Set(localMatches.map(catalogSearchKey));
   for (const item of items) if ((confirmed.get(catalogSearchKey(item)) || 0) > Date.now()) available.add(catalogSearchKey(item));
@@ -72,8 +92,13 @@ export async function searchCatalog(
     } catch { return null; }
     finally { clearTimeout(phaseTimer); controller.signal.removeEventListener('abort', stop); }
   };
-  const confirm = (item: CatalogItem) => {
+  const confirm = (item: CatalogItem, audio?: unknown) => {
     if (controller.signal.aborted) return;
+    const hint = normalizeAudioHint(audio);
+    if (hint) {
+      item.audioHint = hint;
+      rememberAudioHint(item.type === 'movie' ? 'movie' : 'tv', item.id, hint);
+    }
     const key = catalogSearchKey(item); available.add(key);
     if (confirmed.size >= 1000) confirmed.delete(confirmed.keys().next().value!);
     confirmed.set(key, Date.now() + 10 * 60 * 1000);
@@ -86,9 +111,13 @@ export async function searchCatalog(
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: unknown.map(item => ({ id: item.id, type: item.type === 'movie' ? 'movie' : 'tv' })) }),
     });
-    const movies = new Set(batch?.playableMovieIds || []);
-    const series = new Set(batch?.playableSeriesIds || []);
-    for (const item of unknown) if ((item.type === 'movie' ? movies : series).has(item.id)) confirm(item);
+    const parsed = parsePlayableBatch(batch, unknown.map(item => ({
+      id: item.id, type: item.type === 'movie' ? 'movie' as const : 'tv' as const,
+    })));
+    for (const item of unknown) {
+      const result = parsed.get(catalogSearchKey(item));
+      if (result?.playable) confirm(item, result.audio);
+    }
     publish();
     const remaining = unknown.filter(item => !available.has(catalogSearchKey(item)));
     let cursor = 0;
@@ -100,8 +129,11 @@ export async function searchCatalog(
         const params = new URLSearchParams({ tmdb_id: String(item.id), type: item.type === 'movie' ? 'movie' : 'tv', name: item.title });
         if (item.type === 'series') { params.set('season', '1'); params.set('episode', '1'); }
         const data = await request('/api/encontrei-lookup?' + params);
-        if (data && !data.error && (data.mixdrop || data.mixdrop_encontrei || data.mixdrop_vizer || data.byse || data.streamtape || data.doodstream)) {
-          confirm(item); publish();
+        // Qualquer servidor homologado confirma (Saimo/Vidara/VIP/Watch/
+        // AniDigital incluídos) — a lista curta anterior escondia título
+        // que só existia fora dos hosters de arquivo.
+        if (lookupResponseHasSource(data)) {
+          confirm(item, data.audio ?? data.audioHint); publish();
         }
       }
     }));

@@ -334,9 +334,49 @@ function sanitizeHistoryItem(raw: any): PlaybackHistoryItem | null {
   return item;
 }
 
-function isNewerItem(a: PlaybackHistoryItem, b: PlaybackHistoryItem): boolean {
+function isNewerItem(a: PlaybackHistoryItem, b: PlaybackHistoryItem, now: number = Date.now()): boolean {
+  // Suspeito (relógio adiantado além do skew) perde p/ qualquer carimbo
+  // real: clampado p/ "agora" ele ainda vencia o pointer real de outro
+  // episódio (E1 envenenado @100 retomava no lugar do E5 real @900) e a
+  // poda pós-save recolocava o episódio velho como pointer. Entre dois
+  // suspeitos, vale o carimbo maior (mesmo relógio torto, save depois).
+  const aSuspect = (a.updatedAt || 0) > now + MAX_CLOCK_SKEW_MS;
+  const bSuspect = (b.updatedAt || 0) > now + MAX_CLOCK_SKEW_MS;
+  if (aSuspect !== bSuspect) return bSuspect;
   if ((a.updatedAt || 0) !== (b.updatedAt || 0)) return (a.updatedAt || 0) > (b.updatedAt || 0);
   return (a.currentTime || 0) > (b.currentTime || 0);
+}
+
+/**
+ * Relógio adiantado: aparelho com clock no futuro (ex.: +1 dia) grava
+ * updatedAt/tombstone futuros e envenena o merge — o progresso real de
+ * outro aparelho, mais novo no tempo real, perde para a posição velha
+ * "do futuro" até o relógio real alcançar o carimbo; tombstone futuro
+ * apaga rewatch; item futuro nunca sai da poda e expulsa os reais.
+ * Carimbo além da tolerância de skew é tratado como "agora" no merge/
+ * poda (não como futuro): quem gravou por último no tempo real volta
+ * a vencer, e o item/tombstone em si não é descartado.
+ */
+export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+export function clampFutureTimestamp(ts: unknown, now: number): number {
+  const value = Number(ts) || 0;
+  if (value <= 0) return 0;
+  return value > now + MAX_CLOCK_SKEW_MS ? now : value;
+}
+
+/**
+ * Próximo updatedAt monotônico por título sem perpetuar veneno: se o
+ * carimbo anterior está no futuro além do skew, o save novo (tempo
+ * real) carimba now+skew+1 — vence o item envenenado clampado p/
+ * "agora" no merge e, ao subir p/ nuvem, substitui o carimbo futuro
+ * em vez de empurrá-lo +1 a cada save (o max(now, anterior+1) antigo
+ * mantinha o futuro vivo mesmo depois de corrigir o relógio).
+ */
+export function nextUpdatedAt(previousUpdatedAt: unknown, now: number): number {
+  const prev = Number(previousUpdatedAt) || 0;
+  if (prev > now + MAX_CLOCK_SKEW_MS) return now + MAX_CLOCK_SKEW_MS + 1;
+  return Math.max(now, prev + 1);
 }
 
 /**
@@ -349,6 +389,7 @@ function isNewerItem(a: PlaybackHistoryItem, b: PlaybackHistoryItem): boolean {
  */
 export function migratePlaybackHistoryStore(
   raw: unknown,
+  now: number = Date.now(),
 ): Record<string, PlaybackHistoryItem> {
   const list: any[] = Array.isArray(raw)
     ? raw
@@ -360,11 +401,11 @@ export function migratePlaybackHistoryStore(
     if (!item) continue;
     const titleKey = playbackTitleKey(item.id, item.type);
     const currentPointer = pointers.get(titleKey);
-    if (!currentPointer || isNewerItem(item, currentPointer)) pointers.set(titleKey, item);
+    if (!currentPointer || isNewerItem(item, currentPointer, now)) pointers.set(titleKey, item);
     if (item.type === 'series' && isValidSeasonEpisode(item.season, item.episode)) {
       const epKey = playbackEpisodeKey(item.id, item.type, item.season, item.episode);
       const currentEpisode = episodes.get(epKey);
-      if (!currentEpisode || isNewerItem(item, currentEpisode)) episodes.set(epKey, item);
+      if (!currentEpisode || isNewerItem(item, currentEpisode, now)) episodes.set(epKey, item);
     }
   }
   const store: Record<string, PlaybackHistoryItem> = {};
@@ -383,11 +424,17 @@ export function migratePlaybackHistoryStore(
 export function pruneHistoryStore(
   store: Record<string, PlaybackHistoryItem>,
   maxItems: number,
+  now: number = Date.now(),
 ): { store: Record<string, PlaybackHistoryItem>; pruned: PlaybackHistoryItem[]; prunedTitleKeys: string[] } {
-  const canonical = migratePlaybackHistoryStore(store);
+  const canonical = migratePlaybackHistoryStore(store, now);
+  for (const item of Object.values(canonical)) {
+    item.updatedAt = clampFutureTimestamp(item.updatedAt, now);
+  }
   const pointerEntries = Object.entries(canonical).filter(([key, item]) => key === playbackTitleKey(item.id, item.type));
   const episodeEntries = Object.entries(canonical).filter(([key, item]) => key !== playbackTitleKey(item.id, item.type));
-  pointerEntries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  // Item com relógio adiantado não fica eternamente no topo expulsando
+  // títulos reais da poda: ordena pelo carimbo clampado.
+  pointerEntries.sort((a, b) => clampFutureTimestamp(b[1].updatedAt, now) - clampFutureTimestamp(a[1].updatedAt, now));
   const keptTitleKeys = new Set<string>();
   const prunedTitleKeys: string[] = [];
   const pruned: PlaybackHistoryItem[] = [];
@@ -400,7 +447,7 @@ export function pruneHistoryStore(
   });
   const keptEpisodes = episodeEntries
     .filter(([, item]) => keptTitleKeys.has(playbackTitleKey(item.id, item.type)))
-    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+    .sort((a, b) => clampFutureTimestamp(b[1].updatedAt, now) - clampFutureTimestamp(a[1].updatedAt, now));
   const result: Record<string, PlaybackHistoryItem> = {};
   for (const [key, item] of pointerEntries) {
     if (keptTitleKeys.has(key)) result[key] = item;
@@ -471,7 +518,18 @@ export function mergePlaybackHistoryStores(
   options?: { currentUid?: string | null; maxTitles?: number; now?: number; profileId?: string },
 ): PlaybackHistoryMergeResult {
   const now = options?.now ?? Date.now();
-  let deleted = capDeletedStore({ ...(deletedInput || {}) });
+  // Tombstone do futuro (relógio adiantado) vale como "agora": remove o
+  // que existia até aqui, mas não apaga rewatch/progresso real posterior.
+  const clampedDeleted: Record<string, number> = {};
+  const realDeleted: Record<string, number> = {};
+  for (const [key, ts] of Object.entries(deletedInput || {})) {
+    clampedDeleted[key] = clampFutureTimestamp(ts, now);
+    // Tombstone suspeito (relógio adiantado) não apaga item com
+    // carimbo real: clampado p/ "agora" ele empataria/venceria
+    // qualquer save real anterior ao merge.
+    if ((Number(ts) || 0) <= now + MAX_CLOCK_SKEW_MS) realDeleted[key] = clampedDeleted[key];
+  }
+  let deleted = capDeletedStore(clampedDeleted);
   let purgedGhostFromCloud = false;
   const scanGhost = (raw: unknown, fromRemote: boolean) => {
     const list: any[] = Array.isArray(raw)
@@ -488,12 +546,25 @@ export function mergePlaybackHistoryStores(
   scanGhost(remoteRaw, true);
 
   const currentUid = options?.currentUid || null;
-  const localStore = migratePlaybackHistoryStore(localRaw);
-  const remoteStore = migratePlaybackHistoryStore(remoteRaw);
+  // Item com updatedAt futuro além do skew entra no merge como "agora"
+  // (posição preservada, carimbo saneado no resultado que volta p/
+  // nuvem/local): progresso real posterior de outro aparelho vence.
+  const suspectItems = new WeakSet<PlaybackHistoryItem>();
+  const clampStore = (store: Record<string, PlaybackHistoryItem>) => {
+    for (const item of Object.values(store)) {
+      if ((item.updatedAt || 0) > now + MAX_CLOCK_SKEW_MS) suspectItems.add(item);
+      // NÃO clampa aqui: carimbo futuro preservado até a poda final é o
+      // que faz migrate/prune reconhecerem o suspeito e não o elegerem
+      // pointer sobre episódio real. A poda clampa o resultado.
+    }
+    return store;
+  };
+  const localStore = clampStore(migratePlaybackHistoryStore(localRaw, now));
+  const remoteStore = clampStore(migratePlaybackHistoryStore(remoteRaw, now));
 
   // Candidatos por chave canônica (pointer e episódio), com origem
   // para saber se um tombstone filtrou algo que veio da nuvem.
-  const candidates = new Map<string, { item: PlaybackHistoryItem; fromRemote: boolean }>();
+  const candidates = new Map<string, { item: PlaybackHistoryItem; fromRemote: boolean; suspect: boolean }>();
   const targetProfileId = sanitizeProfileId(options?.profileId);
   const consider = (store: Record<string, PlaybackHistoryItem>, fromRemote: boolean) => {
     for (const item of Object.values(store)) {
@@ -510,10 +581,16 @@ export function mergePlaybackHistoryStores(
       if (item.type === 'series' && isValidSeasonEpisode(item.season, item.episode)) {
         keys.push(playbackEpisodeKey(item.id, item.type, item.season, item.episode));
       }
+      const suspect = suspectItems.has(item);
       for (const key of keys) {
         const current = candidates.get(key);
-        if (!current || isNewerItem(item, current.item)) {
-          candidates.set(key, { item, fromRemote });
+        // Suspeito (relógio adiantado) perde p/ qualquer carimbo real
+        // da mesma chave; sozinho, sobrevive com o carimbo saneado.
+        const wins = !current ||
+          (current.suspect && !suspect) ||
+          (current.suspect === suspect && isNewerItem(item, current.item, now));
+        if (wins) {
+          candidates.set(key, { item, fromRemote, suspect });
         }
       }
     }
@@ -524,10 +601,12 @@ export function mergePlaybackHistoryStores(
   let filteredRemoteByTombstone = false;
   const survivors: PlaybackHistoryItem[] = [];
   const seenSurvivor = new Set<string>();
-  for (const [key, { item, fromRemote }] of candidates) {
+  for (const [key, { item, fromRemote, suspect }] of candidates) {
     const isEpisodeKey = key !== playbackTitleKey(item.id, item.type);
-    const deletedAt = deletedAtForItem(deleted, item, isEpisodeKey);
-    if (deletedAt > 0 && deletedAt >= (item.updatedAt || 0)) {
+    const deletedAt = suspect
+      ? deletedAtForItem(deleted, item, isEpisodeKey)
+      : deletedAtForItem(realDeleted, item, isEpisodeKey);
+    if (deletedAt > 0 && deletedAt >= clampFutureTimestamp(item.updatedAt, now)) {
       if (fromRemote) filteredRemoteByTombstone = true;
       continue;
     }
@@ -545,10 +624,11 @@ export function mergePlaybackHistoryStores(
     survivors.push(item);
   }
 
-  const rebuilt = migratePlaybackHistoryStore(survivors);
+  const rebuilt = migratePlaybackHistoryStore(survivors, now);
   const { store, pruned, prunedTitleKeys } = pruneHistoryStore(
     rebuilt,
     options?.maxTitles ?? MAX_HISTORY_ITEMS,
+    now,
   );
   const prunedTitleKeySet = new Set(prunedTitleKeys);
   for (const item of pruned) {
@@ -1649,7 +1729,7 @@ export function savePlaybackProgress(item: {
     // Monotônico por título: saves de episódios diferentes no mesmo ms
     // não podem empatar no updatedAt (o desempate por currentTime da
     // migração ressuscitaria o episódio anterior como pointer).
-    updatedAt: Math.max(Date.now(), (pointerEntry?.updatedAt || 0) + 1),
+    updatedAt: nextUpdatedAt(pointerEntry?.updatedAt, Date.now()),
   };
   store[key] = newItem;
   if (episodeKey) store[episodeKey] = newItem;
@@ -1947,7 +2027,7 @@ export function markPlaybackEpisodeCompleted(
     progressPercent: duration > 0 ? 100 : entry.progressPercent,
     uid: auth?.currentUser?.uid || entry.uid,
     profileId,
-    updatedAt: Math.max(Date.now(), (entry.updatedAt || 0) + 1),
+    updatedAt: nextUpdatedAt(entry.updatedAt, Date.now()),
   };
   store[playbackEpisodeKey(canonicalId, 'series', season, episode)] = completedItem;
   const titleKey = playbackTitleKey(canonicalId, 'series');

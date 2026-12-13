@@ -18,7 +18,7 @@ beforeEach(async () => {
       build.onResolve({ filter: /\/tmdb$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
         export const searchMulti=async()=>{if(globalThis.__searchFixture.error)throw Error('TMDB timeout');return {results:globalThis.__searchFixture.metadata}};
-        export const formatImageUrl=p=>p; export const getGenreNames=()=>[];
+        export const formatImageUrl=p=>p; export const formatResponsiveBackdropUrl=p=>p; export const getGenreNames=()=>[];
       ` }));
     } }],
   });

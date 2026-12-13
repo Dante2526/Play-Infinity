@@ -30,7 +30,8 @@ import { useEmbedProbe, type EmbedServerStatus } from '../hooks/useEmbedProbe';
 import { useLiveVolume } from '../hooks/useLiveVolume';
 import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
 import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
-import { registerBackInterceptor } from '../utils/playerShellState';
+import { registerBackInterceptor, shouldHandlePipEvent, shouldSuspendLiveEmbed } from '../utils/playerShellState';
+import { getPipOwner } from '../utils/pipPlugin';
 import { startVoiceCapture, isVoiceCaptureSupported, VoiceCaptureError, type VoiceCaptureHandle } from '../utils/voiceCapture';
 import { parseBestLiveVoiceAlternative, type ParsedLiveVoiceCommand } from '../utils/liveVoiceCommands';
 import { isMicrophonePermissionGranted, requestMicrophonePermission } from '../services/voicePermissionService';
@@ -79,6 +80,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const [showServerMenu, setShowServerMenu] = useState<boolean>(false);
   const [streamHealth, setStreamHealth] = useState<'online' | 'connecting' | 'error'>('connecting');
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+  // Embed suspenso em background: iframe desmontado (único jeito de
+  // calar áudio cross-origin sem controle) até o usuário retomar.
+  const [embedSuspended, setEmbedSuspended] = useState<boolean>(false);
   const freezeReloadsRef = useRef(0);
   const lastFreezeReloadAtRef = useRef(0);
   // Servidor único morto: reload com teto/backoff (nunca infinito).
@@ -87,6 +91,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const singleServerReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Embed 'dead' escolhido manualmente: auto-troca não desfaz na hora.
   const manualEmbedOverrideRef = useRef<number | null>(null);
+  // Pausa intencional do usuário: recovery/online/watchdog nunca dão
+  // play por cima dela (só toggle/voz/canal novo limpam).
+  const userPausedRef = useRef(false);
+  // Servidor escolhido manualmente neste canal: reconexão (online)
+  // mantém a escolha em vez de voltar p/ o Servidor 1.
+  const manualServerIndexRef = useRef<number | null>(null);
   // Última posição conhecida na lista (prev/next com canal fora da lista).
   const lastKnownChannelIndexRef = useRef(-1);
 
@@ -184,6 +194,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setShowChannelList,
     onClose,
     channelTitle: channel.name,
+    onUserPausedChange: (paused) => { userPausedRef.current = paused; },
   });
 
   // Limpa histórico de falhas ao trocar de canal
@@ -194,6 +205,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     singleServerReloadsRef.current = 0;
     lastSingleServerReloadAtRef.current = 0;
     manualEmbedOverrideRef.current = null;
+    manualServerIndexRef.current = null;
+    userPausedRef.current = false;
     if (singleServerReloadTimerRef.current) {
       clearTimeout(singleServerReloadTimerRef.current);
       singleServerReloadTimerRef.current = null;
@@ -314,12 +327,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
 
     console.log(`[LivePlayer] Alternando automaticamente de servidor (${servers[selectedServerIndex]?.name} -> ${servers[nextIdx]?.name}). Motivo: ${reason || 'queda ou erro'}`);
+    manualServerIndexRef.current = null;
     setSelectedServerIndex(nextIdx);
   }, [servers, selectedServerIndex, embedStatus]);
 
   // Recuperação automática em caso de queda e retorno de conexão com a internet
   useEffect(() => {
     const handleOnline = () => {
+      // Pausado pelo usuário: reconectar não pode dar play nem recarregar
+      // por cima da pausa — ele retoma quando quiser (toggle/reload).
+      if (userPausedRef.current) return;
       console.log('[LivePlayer] Conexão restaurada. Tentando reconectar transmissão...');
       failedServersRef.current.clear();
       freezeReloadsRef.current = 0;
@@ -327,7 +344,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       lastSingleServerReloadAtRef.current = 0;
       setHasError(false);
       setIsLoading(true);
-      setSelectedServerIndex(0);
+      // Servidor manual continua sendo o escolhido; só sem escolha
+      // manual a reconexão volta p/ o Servidor 1.
+      if (manualServerIndexRef.current === null) setSelectedServerIndex(0);
       // Mesmo já estando no Servidor 1, remontar/recarregar de verdade:
       // sem o nonce, streamUrl não muda e o efeito do player não roda.
       setReloadNonce(prev => prev + 1);
@@ -356,6 +375,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setStreamHealth('connecting');
     setQualityOptions([]);
     setCurrentQualityHeight(null);
+    setEmbedSuspended(false);
   }
 
   // Determina a URL atual baseada no servidor selecionado e status de proxy
@@ -365,6 +385,92 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     reloadNonce,
     Capacitor.isNativePlatform(),
   );
+
+  // Embed em background: sem <video> p/ pausar, o iframe seguia
+  // tocando áudio escondido (tela bloqueada/Home sem PiP/aba oculta/
+  // PiP dispensado/fone desconectado) e o botão pause do PiP nativo
+  // era no-op. Suspender = desmontar o iframe; retomar = remontar na
+  // borda ao vivo. Em PiP nativo/mini ele está visível: não suspende.
+  const isNativePiPRef = useRef(isNativePiP);
+  isNativePiPRef.current = isNativePiP;
+  const isEmbedStreamRef = useRef(isEmbedStream);
+  isEmbedStreamRef.current = isEmbedStream;
+  const embedSuspendedRef = useRef(embedSuspended);
+  embedSuspendedRef.current = embedSuspended;
+  useEffect(() => {
+    const suspend = () => {
+      if (!isEmbedStreamRef.current) return;
+      embedSuspendedRef.current = true;
+      setEmbedSuspended(true);
+      setIsPlaying(false);
+      // Suspensão é pausa intencional p/ o resto do modal: sem isto o
+      // handler 'online' recarregava (nonce) e o efeito do player
+      // marcava isPlaying=true com o iframe desmontado (auto-PiP/
+      // MediaSession mentindo), e auto-troca p/ HLS em background
+      // dava play escondido.
+      userPausedRef.current = true;
+    };
+    const resume = () => {
+      if (!embedSuspendedRef.current) return;
+      embedSuspendedRef.current = false;
+      setEmbedSuspended(false);
+      setIsPlaying(true);
+      userPausedRef.current = false;
+      setReloadNonce((n) => n + 1);
+    };
+    const onAppStopped = (e: Event) => {
+      const inPip = Boolean((e as any)?.detail?.isPiP ?? (e as any)?.isPiP);
+      if (shouldSuspendLiveEmbed({ isEmbed: isEmbedStreamRef.current, inPip })) suspend();
+    };
+    const onAudioNoisy = () => {
+      if (shouldSuspendLiveEmbed({ isEmbed: isEmbedStreamRef.current, inPip: false })) suspend();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== 'hidden') return;
+      if (shouldSuspendLiveEmbed({ isEmbed: isEmbedStreamRef.current, inPip: isNativePiPRef.current })) suspend();
+    };
+    const onPipMode = (e: any) => {
+      // Só o PiP do próprio Live afeta o embed (o do VOD, não).
+      if (!shouldHandlePipEvent({ self: 'live', owner: getPipOwner(), eventSource: e?.detail?.source ?? e?.source })) return;
+      const isPiP = Boolean(e?.detail?.isPiP ?? e?.isPiP);
+      const dismissed = Boolean(e?.detail?.dismissed ?? e?.dismissed);
+      if (isPiP) {
+        // Entrou no PiP: visível. Desfaz suspensão espúria de um
+        // visibilitychange que tenha chegado antes do pipModeChanged.
+        resume();
+      } else if (shouldSuspendLiveEmbed({ isEmbed: isEmbedStreamRef.current, inPip: false, dismissed })) {
+        if (dismissed) suspend();
+      }
+    };
+    const onPipControl = (e: any) => {
+      if (!isEmbedStreamRef.current) return;
+      if (!shouldHandlePipEvent({ self: 'live', owner: getPipOwner(), eventSource: e?.detail?.source ?? e?.source })) return;
+      const action = e?.detail?.action ?? e?.action;
+      if (action === 'pause') suspend();
+      else if (action === 'play') resume();
+      else if (action === 'toggle') {
+        // Toggle sem estado real do iframe: usa a suspensão como estado.
+        if (embedSuspendedRef.current) resume();
+        else suspend();
+      }
+    };
+    window.addEventListener('playinfinity:app_stopped', onAppStopped);
+    window.addEventListener('playinfinity:audio_noisy', onAudioNoisy);
+    window.addEventListener('pipModeChanged', onPipMode);
+    window.addEventListener('pipControlAction', onPipControl);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('playinfinity:app_stopped', onAppStopped);
+      window.removeEventListener('playinfinity:audio_noisy', onAudioNoisy);
+      window.removeEventListener('pipModeChanged', onPipMode);
+      window.removeEventListener('pipControlAction', onPipControl);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+  // Trocar p/ servidor não-embed (ou de canal) limpa a suspensão.
+  useEffect(() => {
+    if (!isEmbedStream) setEmbedSuspended(false);
+  }, [isEmbedStream, channel.id, selectedServerIndex]);
 
   useEmbedProbe({
     channelId: channel.id,
@@ -398,7 +504,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       setStreamHealth("online");
       setIsLoading(false);
       setIsBuffering(false);
-      setIsPlaying(true);
+      // Suspenso (background/PiP pause): reloadNonce/online não pode
+      // marcar tocando com o iframe desmontado.
+      setIsPlaying(!embedSuspendedRef.current);
       return;
     }
     const video = videoRef.current;
@@ -500,6 +608,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         reloadNonce,
         hasAlternative: servers.length > 1,
         freezeReloadsRef,
+        userPausedRef,
         switchToNextServer,
         handleFreezeRecovery,
         noteStableLivePlayback,
@@ -738,6 +847,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
           // Assegura volume inicial
           applyUserVolume(video);
+          if (userPausedRef.current) { clearLoadingState(); return; }
 
           const playPromise = video.play();
           if (playPromise !== undefined) {
@@ -904,6 +1014,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           setStreamHealth('online');
 
           applyUserVolume(video);
+          if (userPausedRef.current) return;
           const playPromise = video.play();
           if (playPromise !== undefined) {
             playPromise.catch(() => {
@@ -945,7 +1056,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           setIsBuffering(false);
           setIsPlaying(true);
         }
-        if (v.paused && (hlsRef.current || preferNativeAppleHls)) {
+        if (v.paused && !userPausedRef.current && (hlsRef.current || preferNativeAppleHls)) {
           console.log('[LivePlayer] Disparando playback pelo watchdog inicial...');
           v.play().catch(() => {
             v.muted = true;
@@ -995,7 +1106,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         if (hlsRef.current) {
           hlsRef.current.startLoad();
         }
-        if (v.paused) {
+        // Pausa do usuário durante o buffering é intencional: recovery
+        // recarrega fragmentos, mas não dá play por cima dela.
+        if (v.paused && !userPausedRef.current) {
           v.play().catch(() => {});
         }
       }, 4000);
@@ -1168,6 +1281,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // devolve false para voz/teclado não confirmarem o que não fizeram.
   const embedControlNotice = 'Neste servidor o controle é pelo player da fonte (embed).';
   const togglePlay = (): boolean => {
+    if (isEmbedStream && embedSuspended) {
+      // Suspenso é estado NOSSO (iframe desmontado): play/teclado/voz
+      // retomam remontando — antes caíam no aviso de embed e só o
+      // toque no overlay/PiP saía da suspensão.
+      embedSuspendedRef.current = false;
+      setEmbedSuspended(false);
+      setIsPlaying(true);
+      userPausedRef.current = false;
+      setReloadNonce((n) => n + 1);
+      return true;
+    }
     if (isEmbedStream) {
       showServerNotice(embedControlNotice, 5000, true);
       return false;
@@ -1175,8 +1299,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     const video = videoRef.current;
     if (!video) return false;
     if (video.paused) {
+      userPausedRef.current = false;
       video.play().then(() => setIsPlaying(true)).catch(() => {});
     } else {
+      userPausedRef.current = true;
       video.pause();
       setIsPlaying(false);
     }
@@ -1203,7 +1329,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     return true;
   };
 
-  const { toggleFullscreen } = useLiveFullscreen({ containerRef, setIsFullscreen });
+  const { toggleFullscreen } = useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen });
 
   // Voltar (Android/TV): sai do fullscreen primeiro, fecha no próximo.
   const toggleFullscreenRef = useRef(toggleFullscreen);
@@ -1228,7 +1354,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
     if (isEmbedStream) {
       // Recarrega o MESMO embed (nonce entra no src do iframe) em vez
-      // de trocar de servidor ou ser no-op com servidor único.
+      // de trocar de servidor ou ser no-op com servidor único. Reload
+      // manual também sai da suspensão (senão o nonce mudava com o
+      // iframe desmontado e nada voltava).
+      embedSuspendedRef.current = false;
+      setEmbedSuspended(false);
+      setIsPlaying(true);
+      userPausedRef.current = false;
       setReloadNonce(prev => prev + 1);
     } else if (servers.length > 1) {
       setSelectedServerIndex(prev => (prev + 1) % servers.length);
@@ -1259,6 +1391,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       direction,
     });
     if (nextIdx < 0 || !allChannels[nextIdx]) return false;
+    // Zap explícito sai da suspensão embed (senão canal novo embed
+    // nascia pausado no overlay "toque para retomar").
+    embedSuspendedRef.current = false;
+    setEmbedSuspended(false);
+    userPausedRef.current = false;
     setSelectedServerIndex(0);
     onSelectChannel(allChannels[nextIdx]);
     return true;
@@ -1296,7 +1433,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const executeLiveVoiceCommand = (cmd: ParsedLiveVoiceCommand) => {
     // Embed: play/pausa/mudo/volume não executam daqui — feedback
     // honesto em vez de anunciar sucesso de um no-op.
-    if (isEmbedStream && ['PLAY', 'PAUSE', 'MUTE_ON', 'MUTE_OFF', 'VOLUME_UP', 'VOLUME_DOWN'].includes(cmd.action)) {
+    if (isEmbedStream && !(embedSuspended && (cmd.action === 'PLAY' || cmd.action === 'PAUSE')) && ['PLAY', 'PAUSE', 'MUTE_ON', 'MUTE_OFF', 'VOLUME_UP', 'VOLUME_DOWN'].includes(cmd.action)) {
       showVoiceFeedback(embedControlNotice, 'error');
       resetControlsTimeout();
       return;
@@ -1315,6 +1452,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           showVoiceFeedback(`Já está no canal ${target.name}`, 'success');
           return;
         }
+        embedSuspendedRef.current = false;
+        setEmbedSuspended(false);
+        userPausedRef.current = false;
         setSelectedServerIndex(0);
         onSelectChannel(target);
         break;
@@ -1403,6 +1543,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isMiniPlayer) return; // mini: teclado é da página
+      if (e.repeat && !e.key.startsWith('Arrow')) return; // toggle/Escape segurado não repete
       if (e.key === 'Escape') {
         if (document.fullscreenElement) {
           document.exitFullscreen().catch(() => {});
@@ -1430,7 +1572,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentIndex, allChannels, isPlaying, isMuted, volume]);
+  }, [currentIndex, allChannels, isPlaying, isMuted, volume, isMiniPlayer]);
 
   // Esconder controles após inatividade
   const handleMouseMove = () => {
@@ -1534,7 +1676,23 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           onMouseMove={resetControlsTimeout}
           onTouchStart={resetControlsTimeout}
         >
-        {currentServer?.isEmbed ? (
+        {currentServer?.isEmbed && embedSuspended ? (
+          <button
+            type="button"
+            onClick={() => {
+              embedSuspendedRef.current = false;
+              setEmbedSuspended(false);
+              setIsPlaying(true);
+              userPausedRef.current = false;
+              setReloadNonce((n) => n + 1);
+            }}
+            className="w-full h-full flex flex-col items-center justify-center gap-3 bg-black text-white cursor-pointer"
+            aria-label="Retomar transmissão ao vivo"
+          >
+            <Play className="w-10 h-10 fill-current" />
+            <span className="text-sm text-neutral-300">Transmissão pausada — toque para retomar</span>
+          </button>
+        ) : currentServer?.isEmbed ? (
           <iframe
             // Embeds de terceiros (fontes MinhaTela) passam pelo proxy
             // sanitizador do servidor: mata popunder/pop-ups, remove
@@ -1720,6 +1878,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             // Escolha manual de embed morto é respeitada (override);
             // qualquer outra escolha limpa o override anterior.
             manualEmbedOverrideRef.current = isDead ? idx : null;
+            manualServerIndexRef.current = idx;
+            // Escolha manual de servidor é intenção de assistir: sai da
+            // suspensão embed->embed (antes ficava pausado no servidor
+            // novo) e limpa a pausa intencional.
+            embedSuspendedRef.current = false;
+            setEmbedSuspended(false);
+            setIsPlaying(true);
+            userPausedRef.current = false;
             setSelectedServerIndex(idx);
             setShowServerMenu(false);
             if (isDead) {
@@ -1752,6 +1918,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             allChannels={allChannels}
             onClose={() => setShowChannelList(false)}
             onSelectChannel={(c) => {
+              embedSuspendedRef.current = false;
+              setEmbedSuspended(false);
+              userPausedRef.current = false;
               setSelectedServerIndex(0);
               onSelectChannel(c);
               setShowChannelList(false);

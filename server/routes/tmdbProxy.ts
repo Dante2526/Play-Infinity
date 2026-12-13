@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { tmdbCache } from "../utils/caches";
 import { getSaimoStore } from "../services/saimoSqliteStore";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 const _tmdbProxyInflight = new Map<string, Promise<{ status: number; data: any }>>();
@@ -13,6 +14,13 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
       query.delete("path");
 
       const cleanPath = tmdbPath.replace(/^\/+/, "");
+      // Path validado segmento a segmento: "..", "?" ou "#" crus
+      // escapavam do prefixo /3/ e chamavam outro endpoint TMDB com a
+      // nossa chave (quota drenada por cliente não autenticado).
+      if (!cleanPath || cleanPath.length > 512 ||
+          !cleanPath.split("/").every(seg => /^[A-Za-z0-9._~-]+$/.test(seg) && seg !== "." && seg !== "..")) {
+        return res.status(400).json({ error: "Caminho inválido." });
+      }
       const cacheKey = `${cleanPath}?${query.toString()}`;
 
       const cached = tmdbCache.get(cacheKey);
@@ -31,7 +39,9 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
             signal: AbortSignal.timeout(15000),
             headers: { "accept": "application/json" }
           });
-          let data = await response.json();
+          const { text: tmdbText, exceeded: tmdbExceeded } = await readTextWithCap(response, 4 * 1024 * 1024);
+          if (tmdbExceeded) throw new Error("TMDB response too large");
+          let data = JSON.parse(tmdbText);
 
           // Auto-correção de digitação (typo): se a busca no TMDB retornar vazia,
           // consulta títulos aproximados no catálogo local do Saimo (ex.: Matcbox -> Matchbox)
@@ -48,7 +58,8 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
                   signal: AbortSignal.timeout(10000),
                   headers: { "accept": "application/json" }
                 });
-                const retryData = await retryRes.json();
+                const { text: retryText, exceeded: retryExceeded } = await readTextWithCap(retryRes, 4 * 1024 * 1024);
+                const retryData = retryExceeded ? null : JSON.parse(retryText);
                 if (retryRes.ok && retryData?.results && retryData.results.length > 0) {
                   data = retryData;
                 }

@@ -99,6 +99,42 @@ export function voiceSttApiBase(protocol: string): string {
   return protocol === 'capacitor:' || protocol === 'file:' ? 'https://play-infinity.stream' : '';
 }
 
+export const VOICE_STT_TIMEOUT_MS = 15_000;
+
+/**
+ * Executa a requisição STT (token + fetch) com prazo duro: aborta o
+ * fetch e rejeita mesmo se o token/fetch pendurar para sempre. Sem
+ * isso, inFlight/sending nunca liberavam e a escuta travava de vez.
+ * O servidor aborta o upstream em 5s; 15s cobre rede móvel lenta.
+ */
+export async function runVoiceSttRequest<T>(
+  factory: (signal: AbortSignal | undefined) => Promise<T>,
+  timeoutMs: number = VOICE_STT_TIMEOUT_MS,
+): Promise<T> {
+  // TV/WebView antiga pode não ter AbortController: o prazo continua
+  // valendo pela corrida, só sem cancelar o fetch por baixo.
+  const controller: { signal?: AbortSignal; abort: () => void } =
+    typeof AbortController !== 'undefined'
+      ? new AbortController()
+      : { signal: undefined, abort: () => {} };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const work = Promise.resolve().then(() => factory(controller.signal));
+  work.catch(() => {}); // rejeição tardia pós-timeout não é unhandled
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(Object.assign(new Error('STT timeout'), { name: 'VoiceSttTimeoutError' }));
+        }, Math.max(1, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 const SEARCH_PREFIX_REGEX =
   /^(?:infinity[,!]?\s+)?(?:ei[,!]?\s+)?(?:buscar|busca|pesquisar|pesquisa|procurar|procura|quero assistir|quero ver|assistir|coloca|colocar|bota|botar|abre|abrir|mostra|mostrar)(?:\s+(?:por|o|a|os|as|no|na|nos|nas|um|uma|filme|serie|série|canal))*\s+/i;
 
@@ -313,19 +349,21 @@ function startWebAudioCapture(
       }
       const apiBase = voiceSttApiBase(window.location?.protocol || '');
       // /api/voice-stt exige Firebase ID token (mesmo padrão do player).
-      Promise.resolve()
-        .then(async () => {
+      // Prazo duro: token/fetch pendurado libera `sending` e a escuta.
+      runVoiceSttRequest(async (signal) => {
           const idToken = await getVoiceIdToken();
           if (!idToken) throw new Error('STT sem autenticação');
           return fetch(`${apiBase}/api/voice-stt?lang=${encodeURIComponent(opts.lang)}&rate=16000`, {
             method: 'POST',
             headers: { 'Content-Type': 'audio/l16; rate=16000', Authorization: `Bearer ${idToken}` },
-            body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+            body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+            signal
           });
         })
         .then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          return r.json();
+          // Corpo também com prazo: json pendurado segurava o `sending`.
+          return runVoiceSttRequest(() => r.json());
         })
         .then((data: any) => {
           const alts = Array.isArray(data?.alternatives)
@@ -334,7 +372,8 @@ function startWebAudioCapture(
           if (alts.length > 0) settleResolve(alts.slice(0, Math.max(1, opts.maxAlternatives)));
           else settleReject(new VoiceCaptureError('no-speech'));
         })
-        .catch(() => settleReject(new VoiceCaptureError('network')));
+        .catch(() => settleReject(new VoiceCaptureError('network')))
+        .finally(() => { sending = false; });
     };
 
     const flushIfSpeech = (): boolean => {

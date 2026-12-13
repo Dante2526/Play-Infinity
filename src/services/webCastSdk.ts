@@ -118,13 +118,50 @@ export function isCastUserCancel(err: any): boolean {
   return /cancel/i.test(reason);
 }
 
+/**
+ * A URL é um stream que a TV consegue buscar direto (não uma página
+ * embed)? Quando a resolução falhava, a página do WatchPlay era
+ * enviada ao receiver como "video/mp4" e a TV só devolvia erro
+ * genérico — melhor barrar antes, com mensagem honesta.
+ */
+export function isDirectCastUrl(url: string): boolean {
+  if (!url) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url, 'https://play-infinity.stream');
+  } catch {
+    return false;
+  }
+  const path = parsed.pathname.toLowerCase();
+  if (/\.(m3u8|mp4|webm|mov|m4v|ts)$/.test(path)) return true;
+  // Proxies same-origin de stream do próprio app (HLS/MP4 via /api);
+  // rotas *-proxy-iframe/*-lookup devolvem HTML/JSON, não stream.
+  if (/^\/api\/[a-z0-9/-]*-(stream|hls)(\/|$)/.test(path) || path === '/api/stream') return true;
+  // Proxies de stream sem sufixo -stream/-hls: o md-proxy é A URL que
+  // o cast VOD resolve (format=json) e só passava por acidente quando
+  // a query codificada continha ".mp4" — CDN sem extensão era barrada
+  // como se fosse página embed.
+  if (/^\/api\/(md-proxy|live-stream-proxy|external-channel|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
+  // CDN com token na query e sem extensão conhecida: aceita se a query
+  // denuncia o formato; página embed (watchplay etc.) não tem isso.
+  const q = parsed.search.toLowerCase();
+  return q.includes('.m3u8') || q.includes('.mp4');
+}
+
+/** ContentType pelo formato real (antes tudo que não era HLS virava mp4). */
+export function castContentType(url: string, isLive: boolean): string {
+  if (isLive || /\.m3u8(\?|#|$)/i.test(url)) return 'application/x-mpegURL';
+  if (/\.webm(\?|#|$)/i.test(url)) return 'video/webm';
+  if (/\.ts(\?|#|$)/i.test(url)) return 'video/mp2t';
+  return 'video/mp4';
+}
+
 /** Monta o LoadRequest (MediaInfo + metadata + autoplay) para o receiver default. */
 export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string }): any {
   const chromeAny = (window as any).chrome;
-  const isHls = opts.isLive || /\.m3u8(\?|#|$)/i.test(opts.url);
   const mediaInfo = new chromeAny.cast.media.MediaInfo(
     opts.url,
-    isHls ? 'application/x-mpegURL' : 'video/mp4'
+    castContentType(opts.url, opts.isLive)
   );
   mediaInfo.streamType = opts.isLive
     ? chromeAny.cast.media.StreamType.LIVE

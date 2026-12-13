@@ -142,7 +142,7 @@ export function ServerBlocksAdmin() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/server-blocks", { cache: "no-store" });
+      const res = await adminFetch("/api/server-blocks", { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data.success) {

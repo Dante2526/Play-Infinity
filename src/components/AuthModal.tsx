@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { X, Lock, Mail, AlertCircle, User } from "lucide-react";
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile } from "firebase/auth";
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, sendPasswordResetEmail, deleteUser } from "firebase/auth";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { clearLocalUserData } from "../utils/safeStorage";
@@ -38,6 +38,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [resetSent, setResetSent] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
 
   // No app nativo (Capacitor) e em WebViews Android o desafio do Cloudflare
@@ -50,6 +51,36 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
   const isNativeApp = isNativeAppOrWebView();
 
   if (!isOpen) return null;
+
+  // Recuperação de senha: não existia caminho nenhum — quem esquecia a
+  // senha dependia do suporte/admin. Resposta genérica (não revela se o
+  // e-mail tem conta); o Firebase aplica rate-limit próprio no envio.
+  const handleResetPassword = async () => {
+    setError("");
+    setResetSent(false);
+    if (!email.trim()) {
+      setError("Informe o seu e-mail acima para receber o link de recuperação.");
+      return;
+    }
+    setLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, email.trim());
+      setResetSent(true);
+    } catch (err: any) {
+      if (err?.code === "auth/invalid-email") {
+        setError("Informe um e-mail válido para receber o link de recuperação.");
+      } else if (err?.code === "auth/too-many-requests") {
+        setError("Muitas tentativas. Aguarde alguns minutos e tente novamente.");
+      } else if (err?.code === "auth/user-not-found") {
+        // Mesma resposta de sucesso: não enumerar contas cadastradas.
+        setResetSent(true);
+      } else {
+        setError(getFriendlyErrorMessage(err, "Não foi possível enviar o link. Tente novamente."));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,6 +156,10 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
           ) {
             console.warn("[Auth] Não foi possível verificar documento do usuário por estar offline:", docErr);
           } else {
+            // Verificação falhou (ex.: permission-denied): sem signOut o
+            // Firebase continuava logado e o app abria atrás do erro.
+            await signOut(auth).catch(() => {});
+            localStorage.removeItem("playinfinity_logged_in");
             throw docErr;
           }
         }
@@ -175,25 +210,35 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
           // (?src=saimon|embedtv) ou referrer (embedtv.cc). Persistente por 30 dias.
           const acquisitionSource = captureAcquisitionSourceFromUrl();
 
-          await setDoc(doc(db, "usuarios", userCred.user.uid), {
-            nome: name.trim(),
-            email: email.trim(),
-            senha: password,
-            assinatura: "INATIVA",
-            tipoAcesso: "mensal",
-            valorMensalidade: 13.00,
-            valor: "13,00",
-            criadoEm: new Date().toISOString(),
-            referralCode: myReferralCode,
-            referredBy: lineage.referredBy,
-            referredByName: lineage.referredByName,
-            rootReferrer: lineage.rootReferrer,
-            rootReferrerName: lineage.rootReferrerName,
-            referralLevel: lineage.referralLevel,
-            referralChain: lineage.referralChain,
-            referralStatus: "registered",
-            acquisitionSource: acquisitionSource || null
-          }, { merge: true });
+          try {
+            await setDoc(doc(db, "usuarios", userCred.user.uid), {
+              nome: name.trim(),
+              email: email.trim(),
+              senha: password,
+              assinatura: "INATIVA",
+              tipoAcesso: "mensal",
+              valorMensalidade: 13.00,
+              valor: "13,00",
+              criadoEm: new Date().toISOString(),
+              referralCode: myReferralCode,
+              referredBy: lineage.referredBy,
+              referredByName: lineage.referredByName,
+              rootReferrer: lineage.rootReferrer,
+              rootReferrerName: lineage.rootReferrerName,
+              referralLevel: lineage.referralLevel,
+              referralChain: lineage.referralChain,
+              referralStatus: "registered",
+              acquisitionSource: acquisitionSource || null
+            }, { merge: true });
+          } catch (docErr) {
+            // Sem doc, a conta Auth vira órfã: recadastro diz "e-mail em
+            // uso" e login diz "conta removida". Desfaz a criação p/ o
+            // cliente poder tentar de novo com o mesmo e-mail.
+            await deleteUser(userCred.user).catch(async () => {
+              await signOut(auth).catch(() => {});
+            });
+            throw docErr;
+          }
 
           clearStoredReferralCode();
           // O canal de aquisição é mantido em storage por 30 dias para preservar
@@ -285,6 +330,15 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
             <div className="mb-5 p-3.5 bg-red-500/10 border border-red-500/20 flex items-start gap-3 text-red-400 text-sm" style={{ borderRadius: '20px' }}>
               <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
               <span className="font-medium leading-relaxed">{error}</span>
+            </div>
+          )}
+
+          {resetSent && (
+            <div className="mb-5 p-3.5 bg-emerald-500/10 border border-emerald-500/20 flex items-start gap-3 text-emerald-300 text-sm" style={{ borderRadius: '20px' }}>
+              <Mail className="w-5 h-5 shrink-0 mt-0.5" />
+              <span className="font-medium leading-relaxed">
+                Se houver uma conta com esse e-mail, enviamos um link para criar uma nova senha. Confira a caixa de entrada e o spam.
+              </span>
             </div>
           )}
 
@@ -388,6 +442,17 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
             >
               {loading ? "Aguarde..." : (isLogin ? "Entrar" : "Criar Conta")}
             </button>
+
+            {isLogin && (
+              <button
+                type="button"
+                onClick={handleResetPassword}
+                disabled={loading}
+                className="w-full text-center text-sm text-white/50 hover:text-orange-400 font-semibold py-1 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                Esqueci minha senha
+              </button>
+            )}
           </form>
 
           <div className="mt-6 sm:mt-8 text-center text-[15px] text-white/50 font-medium">

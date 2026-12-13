@@ -229,9 +229,14 @@ test('guarda de fonte: PaywallModal só auto-confirma pagamento com !subscriptio
   const src = read('src/components/PaywallModal.tsx');
   assert.ok(/loading:\s*subscriptionLoading/.test(src),
     'PaywallModal deve desestruturar loading do useSubscription');
-  const effect = /if\s*\(\s*isOpen\s*&&\s*!subscriptionLoading\s*&&\s*isPremium\s*\)/;
+  // Modo Plus: quem abre já pode ser Premium base — confirmação exige
+  // Plus/vitalício; modo padrão segue exigindo isPremium. Ambos só com
+  // !subscriptionLoading.
+  const effect = /if\s*\(\s*isOpen\s*&&\s*!subscriptionLoading\s*&&\s*confirmed\s*\)/;
   assert.ok(effect.test(src),
     'efeito de pagamento reconhecido deve exigir !subscriptionLoading — evita alert+reload falso no flash');
+  assert.ok(/const confirmed = isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium;/.test(src),
+    'modo Plus só auto-confirma com Plus ATIVO (isPlus+isPremium) ou vitalício — nunca Premium base nem Plus expirado');
 });
 
 test('guarda de fonte: useSubscription lê cache síncrono no init e grava em applyStatus', () => {

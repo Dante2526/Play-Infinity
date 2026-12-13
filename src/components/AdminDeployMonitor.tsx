@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { adminFetch } from "../services/adminApi";
+import { ConfirmModal } from "./ConfirmModal";
 import {
   Server,
   Cpu,
@@ -293,6 +294,11 @@ export function AdminDeployMonitor() {
   const [terminalOutput, setTerminalOutput] = useState<{ title: string; output: string; code?: number } | null>(null);
   const [triggerLoading, setTriggerLoading] = useState(false);
   const [triggerSuccess, setTriggerSuccess] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "deploy" }
+    | { kind: "vps"; action: "restart-all" | "restart-proxy"; title: string }
+    | null
+  >(null);
 
   // Carregar dados da VPS
   const fetchVpsData = useCallback(async () => {
@@ -585,7 +591,7 @@ export function AdminDeployMonitor() {
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
-              onClick={handleTriggerDeploy}
+              onClick={() => setPendingAction({ kind: "deploy" })}
               disabled={triggerLoading}
               className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 active:scale-95 text-white rounded-xl font-bold text-xs shadow-lg shadow-orange-600/20 transition-all cursor-pointer disabled:opacity-50"
               title="Disparar workflow do deploy no GitHub Actions agora"
@@ -595,7 +601,7 @@ export function AdminDeployMonitor() {
             </button>
 
             <button
-              onClick={() => handleVpsAction("restart-all", "Zero-Downtime")}
+              onClick={() => setPendingAction({ kind: "vps", action: "restart-all", title: "Zero-Downtime" })}
               disabled={actionLoading !== null}
               className="flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
               title="Recarregar todos os processos da VPS sem derrubar streams ativos"
@@ -1406,7 +1412,7 @@ export function AdminDeployMonitor() {
 
               <div className="flex flex-wrap gap-3">
                 <button
-                  onClick={() => handleVpsAction("restart-proxy", "Reiniciar Proxy de TV (video-proxy)")}
+                  onClick={() => setPendingAction({ kind: "vps", action: "restart-proxy", title: "Reiniciar Proxy de TV (video-proxy)" })}
                   disabled={actionLoading !== null}
                   className="flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 active:scale-95 text-emerald-400 rounded-xl text-xs font-bold border border-emerald-500/20 transition-all cursor-pointer disabled:opacity-50 w-full sm:w-auto"
                 >
@@ -1415,7 +1421,7 @@ export function AdminDeployMonitor() {
                 </button>
 
                 <button
-                  onClick={handleTriggerDeploy}
+                  onClick={() => setPendingAction({ kind: "deploy" })}
                   disabled={actionLoading !== null || triggerLoading}
                   className="flex items-center justify-center gap-2 px-4 py-2.5 bg-orange-500/10 hover:bg-orange-500/20 active:scale-95 text-orange-400 rounded-xl text-xs font-bold border border-orange-500/20 transition-all cursor-pointer disabled:opacity-50 w-full sm:w-auto"
                 >
@@ -1541,6 +1547,36 @@ export function AdminDeployMonitor() {
           </div>
         </div>
       )}
+      <ConfirmModal
+        isOpen={Boolean(pendingAction)}
+        title={
+          pendingAction?.kind === "deploy"
+            ? "Disparar deploy agora?"
+            : pendingAction?.action === "restart-proxy"
+              ? "Reiniciar proxy de TV?"
+              : "Recarregar aplicação?"
+        }
+        message={
+          pendingAction?.kind === "deploy"
+            ? "Isso dispara o workflow de deploy no GitHub Actions (build + VPS + Android). Confirmar?"
+            : pendingAction?.action === "restart-proxy"
+              ? "Quem estiver assistindo TV ao vivo pelo proxy vai cair e precisar reconectar. Confirmar?"
+              : "Reload da aplicação web na VPS (proxy de vídeo preservado). Confirmar?"
+        }
+        confirmText="Confirmar"
+        cancelText="Cancelar"
+        variant="warning"
+        iconType="warning"
+        loading={triggerLoading || actionLoading !== null}
+        onConfirm={() => {
+          const pending = pendingAction;
+          setPendingAction(null);
+          if (!pending) return;
+          if (pending.kind === "deploy") void handleTriggerDeploy();
+          else void handleVpsAction(pending.action, pending.title);
+        }}
+        onCancel={() => setPendingAction(null)}
+      />
     </div>
   );
 }

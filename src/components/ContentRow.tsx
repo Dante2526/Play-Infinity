@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { checkIsCam, getAudioHint } from "../utils/mediaUtils";
+import { checkIsCam, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
 import { audioBadgeLabel } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
 
@@ -163,6 +163,10 @@ function ContentRowInner({
     window.addEventListener("mouseup", onWindowMouseUp);
   };
 
+  // Fileira vazia (ex.: tudo filtrado no perfil criança) não mostra
+  // nem o cabeçalho — header órfão vazava título da fileira pessoal.
+  if (!items || items.length === 0) return null;
+
   return (
     <section className="relative group/row cv-auto-row">
       {/* Cabeçalho da Seção com Título e Botões Redondos de Navegação */}
@@ -259,7 +263,11 @@ function ContentRowInner({
 // Selo de áudio só de hint confirmado (batch/snapshot); desconhecido = sem
 // selo. Não é focável nem clicável: layout/mobile/TV foco intactos.
 const AudioBadge = ({ item, className }: { item: any; className: string }) => {
-  const label = audioBadgeLabel(item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.type));
+  // Hint confirmado/snapshot chegam fora das props: assina as duas fontes
+  // para o selo aparecer mesmo com o card memoizado.
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
+  React.useSyncExternalStore(subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAvailabilitySnapshotVersion);
+  const label = audioBadgeLabel(item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type));
   if (!label) return null;
   return (
     <span className={`absolute z-20 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${label === 'Dublado'
@@ -379,14 +387,27 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
 };
 
 export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
+  // Todo campo que o card lê entra na comparação: sem backdropUrl/tmdbId/
+  // mediaType o memo segurava capa e selo antigos quando só eles mudavam.
+  // O selo também lê o hint global confirmado, então compara o rótulo
+  // resolvido, não só o audioHint embutido no item.
+  const badgeOf = (item: any) => audioBadgeLabel(
+    item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type));
   return prev.item.id === next.item.id &&
+         prev.item.tmdbId === next.item.tmdbId &&
          prev.item.type === next.item.type &&
+         prev.item.mediaType === next.item.mediaType &&
          prev.item.title === next.item.title &&
          prev.item.imageUrl === next.item.imageUrl &&
          prev.item.posterUrl === next.item.posterUrl &&
+         prev.item.backdropUrl === next.item.backdropUrl &&
          prev.item.quality === next.item.quality &&
          prev.item.provider === next.item.provider &&
-         prev.item.audioHint === next.item.audioHint &&
+         prev.item.isAnime === next.item.isAnime &&
+         prev.item.isLive === next.item.isLive &&
+         prev.item.season === next.item.season &&
+         prev.item.episodeNumber === next.item.episodeNumber &&
+         badgeOf(prev.item) === badgeOf(next.item) &&
          prev.idx === next.idx &&
          prev.isTop10 === next.isTop10 &&
          prev.aspect === next.aspect &&
@@ -395,8 +416,17 @@ export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
 });
 
 export const ContentRow = React.memo(ContentRowInner, (prev, next) => {
+  // Itens comparados elemento a elemento: filtros da Home (kids/morto)
+  // criam array novo a cada render com os mesmos objetos — identidade do
+  // array sozinha derrubava o memo de todas as fileiras a cada tick do
+  // hero. Objeto trocado (capa/selo novos) continua re-renderizando.
+  const sameItems = prev.items === next.items || (
+    Array.isArray(prev.items) && Array.isArray(next.items) &&
+    prev.items.length === next.items.length &&
+    prev.items.every((item: any, i: number) => item === next.items[i])
+  );
   return prev.title === next.title &&
-         prev.items === next.items &&
+         sameItems &&
          prev.isTop10 === next.isTop10 &&
          prev.aspect === next.aspect &&
          prev.startNumber === next.startNumber &&

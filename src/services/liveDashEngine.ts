@@ -22,6 +22,8 @@ export interface LiveDashEngineOptions {
   /** servers.length > 1 no momento da chamada (mesma captura do closure original). */
   hasAlternative: boolean;
   freezeReloadsRef: { current: number };
+  /** Pausa intencional do usuário: load não dá play por cima dela. */
+  userPausedRef?: { current: boolean };
   switchToNextServer: (reason: string) => void;
   handleFreezeRecovery: (reason: string) => void;
   noteStableLivePlayback: (fragBufferedSignal?: boolean) => void;
@@ -56,6 +58,7 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     reloadNonce,
     hasAlternative,
     freezeReloadsRef,
+    userPausedRef,
     switchToNextServer,
     handleFreezeRecovery,
     noteStableLivePlayback,
@@ -195,6 +198,7 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       setIsLoading(false);
       setIsBuffering(false);
       applyUserVolume(video);
+      if (userPausedRef?.current) return;
       video.play().catch(() => {
         video.muted = true;
         setIsMuted(true);
@@ -232,6 +236,7 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   const dashStartedAt = Date.now();
   let dashLastTime = -1;
   let dashFrozenTicks = 0;
+  let dashStableTicks = 0;
   let dashInitialActed = false;
   const dashWatchdog = setInterval(() => {
     if (!isActive) return;
@@ -245,11 +250,16 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     }
     if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
       dashFrozenTicks += 1;
+      dashStableTicks = 0;
       if (dashFrozenTicks >= 5) { dashFrozenTicks = 0; handleFreezeRecovery('freeze dash'); }
     } else {
       dashFrozenTicks = 0;
       dashLastTime = v.currentTime;
-      if (v.currentTime > 0) freezeReloadsRef.current = 0;
+      // Orçamento de freeze só zera após ~60s estáveis (20 ticks de 3s,
+      // igual ao HLS): um tick avançando entre freezes não eterniza
+      // reload no mesmo servidor DASH.
+      dashStableTicks += 1;
+      if (v.currentTime > 0 && dashStableTicks >= 20) { freezeReloadsRef.current = 0; dashStableTicks = 0; }
     }
   }, 3000);
   const dispose = () => {

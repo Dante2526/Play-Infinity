@@ -54,6 +54,31 @@ const availableTmdbIds: Set<number> = new Set(
     ? (availableTmdbIdsData as any).ids
     : []
 );
+// Snapshot tipado (gerado por scripts/extract-available-tmdb-ids.cjs):
+// filme e série compartilham o espaço numérico do TMDB, então o conjunto
+// legado sem tipo confirmava a série errada quando só o filme de mesmo id
+// tinha fonte (e vice-versa). Com as listas tipadas presentes, a consulta
+// tipada usa só o lado certo; o legado só vale para consulta sem tipo ou
+// snapshot antigo sem as listas (build regenera antes do vite).
+const embeddedMovieIds: Set<number> = new Set(
+  Array.isArray((availableTmdbIdsData as any)?.movieIds)
+    ? (availableTmdbIdsData as any).movieIds
+    : []
+);
+const embeddedSeriesIds: Set<number> = new Set(
+  Array.isArray((availableTmdbIdsData as any)?.seriesIds)
+    ? (availableTmdbIdsData as any).seriesIds
+    : []
+);
+const hasTypedEmbedded = embeddedMovieIds.size > 0 || embeddedSeriesIds.size > 0;
+
+export function embeddedAvailability(kind: MediaKind | null, id: number): boolean {
+  if (!id) return false;
+  if (hasTypedEmbedded && kind) {
+    return kind === 'movie' ? embeddedMovieIds.has(id) : embeddedSeriesIds.has(id);
+  }
+  return availableTmdbIds.has(id);
+}
 
 // ============================================================================
 // SNAPSHOT RUNTIME (/api/available-tmdb-ids)
@@ -77,10 +102,30 @@ const runtimeSnapshotListeners = new Set<() => void>();
 // Hints de áudio confirmados (batch/lookup/snapshot). Desconhecido = ausente.
 const confirmedAudioHints = new Map<string, AudioHint>();
 
+let audioHintVersion = 0;
+const audioHintListeners = new Set<() => void>();
+
 export function rememberAudioHint(type: MediaKind, id: number, hint: AudioHint | null | undefined): void {
   if (!hint || !id) return;
+  const key = hintKey(type, id);
+  if (confirmedAudioHints.get(key) === hint) return;
   if (confirmedAudioHints.size >= 2000) confirmedAudioHints.delete(confirmedAudioHints.keys().next().value!);
-  confirmedAudioHints.set(hintKey(type, id), hint);
+  confirmedAudioHints.set(key, hint);
+  // Selo lê este mapa global: sem aviso, o memo do card segurava o selo
+  // ausente/velho mesmo depois da confirmação chegar.
+  audioHintVersion += 1;
+  for (const listener of [...audioHintListeners]) {
+    try { listener(); } catch { /* assinante quebrado não derruba os demais */ }
+  }
+}
+
+export function subscribeAudioHints(listener: () => void): () => void {
+  audioHintListeners.add(listener);
+  return () => { audioHintListeners.delete(listener); };
+}
+
+export function getAudioHintVersion(): number {
+  return audioHintVersion;
 }
 
 /** Selo só de hint confirmado; sem confirmação retorna null (sem selo). */
@@ -93,11 +138,9 @@ export function getAudioHint(id: number, type?: string | null): AudioHint | null
       ?? runtimeSnapshot?.audio.get(hintKey(kind, id))
       ?? null;
   }
-  return confirmedAudioHints.get(hintKey('movie', id))
-    ?? confirmedAudioHints.get(hintKey('tv', id))
-    ?? runtimeSnapshot?.audio.get(hintKey('movie', id))
-    ?? runtimeSnapshot?.audio.get(hintKey('tv', id))
-    ?? null;
+  // Sem tipo não há como atribuir o hint: o id pode ser do filme homônimo
+  // numérico da série. Selo errado é pior que selo nenhum.
+  return null;
 }
 
 function snapshotSignature(snapshot: RuntimeSnapshot): string {
@@ -323,7 +366,7 @@ export const isMediaAvailable = (item: {
   // Filtro real por catálogo embutido: só deixa passar quem tem servidor de
   // vídeo pronto. Lista vazia (arquivo não gerado) deixa tudo passar pra não
   // quebrar o app (degradação graciosa).
-  if (availableTmdbIds.size > 0 && id && !availableTmdbIds.has(id)) {
+  if (availableTmdbIds.size > 0 && id && !embeddedAvailability(itemMediaKind(item), id)) {
     return false;
   }
   return true;
@@ -394,7 +437,7 @@ export async function checkLiveAvailability(
   if (UNAVAILABLE_TITLES_OR_IDS.includes(tmdbId)) return false;
   const runtime = runtimeAvailability(runtimeSnapshot, type, tmdbId);
   if (runtime !== null) return runtime;
-  if (availableTmdbIds.has(tmdbId)) return true;
+  if (embeddedAvailability(type, tmdbId)) return true;
 
   const cached = liveCacheHit(type, tmdbId);
   if (cached !== null) return cached;
@@ -440,8 +483,10 @@ export async function checkLiveAvailability(
  */
 export async function checkLiveAvailabilityBatch(
   items: Array<{ id: number; type: 'tv' | 'movie'; season?: number; episode?: number; name?: string }>
-): Promise<Set<number>> {
-  const confirmed = new Set<number>();
+): Promise<Set<string>> {
+  // Chaves tipadas `movie:123`/`tv:123`: retornar só o número fazia o
+  // filme confirmado confirmar a série de mesmo id no chamador.
+  const confirmed = new Set<string>();
   if (!Array.isArray(items) || items.length === 0) return confirmed;
   if (checkExpirations.size > 100) cleanupExpiredLiveChecks();
 
@@ -455,12 +500,12 @@ export async function checkLiveAvailabilityBatch(
     if (UNAVAILABLE_TITLES_OR_IDS.includes(id)) continue;
     const runtime = runtimeAvailability(runtimeSnapshot, item.type, id);
     if (runtime === false) continue; // morto confirmado nunca entra
-    if (runtime === true || availableTmdbIds.has(id)) {
-      confirmed.add(id);
+    if (runtime === true || embeddedAvailability(item.type, id)) {
+      confirmed.add(key);
       continue;
     }
     const cached = liveCacheHit(item.type, id);
-    if (cached === true) { confirmed.add(id); continue; }
+    if (cached === true) { confirmed.add(key); continue; }
     if (cached === false) continue;
     toFetch.push({ ...item, id });
   }
@@ -484,7 +529,7 @@ export async function checkLiveAvailabilityBatch(
         const playable = !!result?.playable;
         rememberLiveResult(reqItem.type, reqItem.id, playable);
         if (playable) {
-          confirmed.add(reqItem.id);
+          confirmed.add(hintKey(reqItem.type, reqItem.id));
           rememberAudioHint(reqItem.type, reqItem.id, result?.audio);
         }
       }
@@ -501,7 +546,7 @@ export async function checkLiveAvailabilityBatch(
       const ok = await checkLiveAvailability(
         reqItem.id, reqItem.type, reqItem.season || 1, reqItem.episode || 1, reqItem.name,
       ).catch(() => false);
-      if (ok) confirmed.add(reqItem.id);
+      if (ok) confirmed.add(hintKey(reqItem.type, reqItem.id));
     }
   }));
   return confirmed;
@@ -525,8 +570,8 @@ export function quickAvailabilityCheck(item: {
   if (runtime === false) return 'unavailable';
   if (runtime === true) return 'available';
   if (availableTmdbIds.size === 0) return 'available'; // degradação graciosa
-  if (availableTmdbIds.has(id)) return 'available';
   const kind = itemMediaKind(item);
+  if (embeddedAvailability(kind, id)) return 'available';
   const kinds: MediaKind[] = kind ? [kind] : ['movie', 'tv'];
   let sawNegative = false;
   for (const k of kinds) {

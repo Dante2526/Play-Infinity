@@ -59,9 +59,17 @@ export function createMediaSourcePool(options: {
    * esperar a mais lenta (timeout de 8s). Dentro da janela vale a cópia
    * mais rápida/melhor score; fora dela, quem chegou primeiro. */
   graceMs?: number;
-  /** Máximo de candidatos medidos por camada de áudio (melhor score
-   * prévio primeiro). Não se aplica ao caminho serial-cold do Byse. */
+  /** Candidatos medidos em paralelo por onda numa camada de áudio
+   * (melhor score prévio primeiro). Não se aplica ao caminho
+   * serial-cold do Byse. */
   maxCandidates?: number;
+  /** Teto total de cópias medidas por camada antes de descer de áudio
+   * (ondas de maxCandidates). Padrão 24. */
+  maxCandidatesTotal?: number;
+  /** Orçamento de tempo p/ iniciar novas ondas na mesma camada.
+   * Estourado com cópias ainda não medidas = transitório (null/retry),
+   * nunca descer de camada sem medir. Padrão 10s. */
+  tierBudgetMs?: number;
   /** TTL do ticket preparado (health/resolve → iframe) via prepare(). */
   preparedTtlMs?: number;
   /** Resolving a cold fileId is expensive (Byse PoW): never resolve cold
@@ -94,7 +102,9 @@ export function createMediaSourcePool(options: {
   async function acquireAdmission(): Promise<boolean> {
     if (probing < 6) { probing++; return true; }
     const waitMs = Math.max(0, options.admissionWaitMs ?? 2500);
-    if (!waitMs) return false;
+    // Fila com teto: além dele é busy imediato, não memória/fila
+    // crescendo sem limite sob rajada de seleções simultâneas.
+    if (!waitMs || admissionWaiters.length >= 64) return false;
     return new Promise<boolean>(resolve => {
       let settled = false;
       const waiter = () => {
@@ -288,42 +298,66 @@ export function createMediaSourcePool(options: {
         // A primeira válida abre uma janela de graça curta; dentro dela
         // uma cópia mais rápida/melhor score ainda vence. Sem nenhuma
         // válida, espera todas (falha rápida só quando todas falham).
-        const capped = [...candidates]
-          .sort((a, b) => score(a.fileId) - score(b.fileId))
-          .slice(0, Math.max(1, options.maxCandidates ?? 6));
+        // Ondas na MESMA camada: o teto de 6 descartava cópias dubladas
+        // sem medir e descia p/ legendado com cópia boa na 7ª posição.
+        // Mede em ondas até achar válida, busy (transitório) ou o teto
+        // total; orçamento de tempo estourado com cópia não medida é
+        // transitório (null), não autorização p/ descer de áudio.
+        const batchSize = Math.max(1, options.maxCandidates ?? 6);
+        const maxMeasured = Math.max(batchSize, options.maxCandidatesTotal ?? 24);
+        const tierBudgetMs = Math.max(0, options.tierBudgetMs ?? 10000);
+        const sortedCandidates = [...candidates]
+          .sort((a, b) => score(a.fileId) - score(b.fileId));
+        const tierStartedAt = now();
         let sawBusy = false;
-        const working = await new Promise<Array<{ source: CatalogueMediaSource; measurement: Measurement }>>(resolve => {
-          const valid: Array<{ source: CatalogueMediaSource; measurement: Measurement }> = [];
-          let settled = 0;
-          let graceTimer: ReturnType<typeof setTimeout> | undefined;
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            if (graceTimer) clearTimeout(graceTimer);
-            resolve(valid);
-          };
-          for (const source of capped) {
-            measure(source.fileId).then(measurement => {
-              settled++;
-              if (measurement.busy) sawBusy = true;
-              if (measurement.valid && measurement.directUrl) {
-                valid.push({ source, measurement });
-                if (valid.length === 1 && settled < capped.length) {
-                  graceTimer = setTimeout(finish, Math.max(0, options.graceMs ?? 350));
-                }
-              }
-              if (settled >= capped.length) finish();
-            }, () => {
-              settled++;
-              if (settled >= capped.length) finish();
-            });
+        let measuredCount = 0;
+        let budgetExhausted = false;
+        let working: Array<{ source: CatalogueMediaSource; measurement: Measurement }> = [];
+        while (measuredCount < Math.min(sortedCandidates.length, maxMeasured)) {
+          if (measuredCount > 0 && now() - tierStartedAt > tierBudgetMs) {
+            budgetExhausted = true;
+            break;
           }
-          if (!capped.length) finish();
-        });
-        // Admissão cheia nesta camada ≠ camada inválida: erro transitório
-        // (null → 502/retry do chamador), nunca descer pra áudio errado.
-        if (!working.length) { if (sawBusy) return null; continue; }
+          const batch = sortedCandidates.slice(measuredCount, measuredCount + batchSize);
+          measuredCount += batch.length;
+          working = await new Promise<Array<{ source: CatalogueMediaSource; measurement: Measurement }>>(resolve => {
+            const valid: Array<{ source: CatalogueMediaSource; measurement: Measurement }> = [];
+            let settled = 0;
+            let graceTimer: ReturnType<typeof setTimeout> | undefined;
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              if (graceTimer) clearTimeout(graceTimer);
+              resolve(valid);
+            };
+            for (const source of batch) {
+              measure(source.fileId).then(measurement => {
+                settled++;
+                if (measurement.busy) sawBusy = true;
+                if (measurement.valid && measurement.directUrl) {
+                  valid.push({ source, measurement });
+                  if (valid.length === 1 && settled < batch.length) {
+                    graceTimer = setTimeout(finish, Math.max(0, options.graceMs ?? 350));
+                  }
+                }
+                if (settled >= batch.length) finish();
+              }, () => {
+                settled++;
+                if (settled >= batch.length) finish();
+              });
+            }
+            if (!batch.length) finish();
+          });
+          if (working.length || sawBusy) break;
+        }
+        // Admissão cheia/orçamento nesta camada ≠ camada inválida: erro
+        // transitório (null → 502/retry do chamador), nunca descer pra
+        // áudio errado com cópia da camada certa ainda não medida.
+        if (!working.length) {
+          if (sawBusy || budgetExhausted) return null;
+          continue;
+        }
         // Rotate close scores to distribute simultaneous starts rather than
         // routing every viewer to the first catalogue in an array.
         const offset = sequence++ % working.length;

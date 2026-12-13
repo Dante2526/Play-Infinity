@@ -57,6 +57,10 @@ export interface WatchPartyPlaybackState {
   season: number;
   episode: number;
   serverKey: string;
+  /** Velocidade do anfitrião (0.5–2). Ausente em salas de clientes
+   * antigos = 1x. Campo opcional nas regras (publicar firestore.rules
+   * junto; sem isso o cliente degrada p/ estado sem rate). */
+  playbackRate?: number;
   /** Relógio do anfitrião (informativo; a extrapolação do convidado usa
    *  o instante local de recebimento do snapshot, imune a skew). */
   updatedAtMs: number;
@@ -90,6 +94,15 @@ export interface LocalPlaybackSnapshot {
   paused: boolean;
   hasPlayed: boolean;
   durationSec: number;
+  /** Velocidade atual reportada pelo player; ausente = 1x. */
+  playbackRate?: number;
+}
+
+/** Rate válido p/ sala (mesma faixa das prefs do player): 0.5–2, padrão 1. */
+export function normalizePartyPlaybackRate(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.min(2, Math.max(0.5, n));
 }
 
 // ── Código da sala ────────────────────────────────────────────────────
@@ -209,6 +222,7 @@ export function sanitizeWatchPartyState(raw: unknown): WatchPartyPlaybackState |
     season: Math.floor(clamp(s.season, 1, 200, 1)),
     episode: Math.floor(clamp(s.episode, 1, 5_000, 1)),
     serverKey: SERVER_KEY_RE.test(serverKey) ? serverKey : "",
+    playbackRate: normalizePartyPlaybackRate(s.playbackRate),
     updatedAtMs: clamp(s.updatedAtMs, 0, 4_102_444_800_000, 0),
   };
 }
@@ -340,6 +354,7 @@ export function hostStateFromLocal(
     season: Math.floor(clamp(local.season, 1, 200, 1)),
     episode: Math.floor(clamp(local.episode, 1, 5_000, 1)),
     serverKey: SERVER_KEY_RE.test(local.serverKey || "") ? local.serverKey : "",
+    playbackRate: normalizePartyPlaybackRate(local.playbackRate),
     updatedAtMs: nowMs,
   };
 }
@@ -347,6 +362,7 @@ export function hostStateFromLocal(
 export type HostPublishReason =
   | "initial"
   | "play-pause"
+  | "rate"
   | "seek"
   | "episode"
   | "server"
@@ -374,6 +390,10 @@ export function shouldPublishHostState(input: {
   }
   if ((local.serverKey || "") !== previous.serverKey) return { publish: true, reason: "server" };
   if (local.paused !== previous.paused) return { publish: true, reason: "play-pause" };
+  if (Math.abs(normalizePartyPlaybackRate(local.playbackRate) -
+      normalizePartyPlaybackRate(previous.playbackRate)) > 0.01) {
+    return { publish: true, reason: "rate" };
+  }
   const expected = extrapolatedPosition(previous, previous.updatedAtMs, nowMs);
   if (Math.abs(local.positionSec - expected) > WATCH_PARTY_DRIFT_TOLERANCE_SEC) {
     return { publish: true, reason: "seek" };
@@ -398,7 +418,7 @@ export function extrapolatedPosition(
 ): number {
   let position = state.positionSec;
   if (!state.paused && nowMs > receivedAtMs) {
-    position += (nowMs - receivedAtMs) / 1000;
+    position += ((nowMs - receivedAtMs) / 1000) * normalizePartyPlaybackRate(state.playbackRate);
   }
   if (state.durationSec > 0) position = Math.min(position, state.durationSec);
   return Math.max(0, position);
@@ -443,13 +463,59 @@ export type GuestSyncAction =
   | { type: "switch-server"; serverKey: string }
   | { type: "seek"; positionSec: number }
   | { type: "play" }
-  | { type: "pause" };
+  | { type: "pause" }
+  | { type: "rate"; playbackRate: number };
 
 export interface GuestSyncDecision {
   actions: GuestSyncAction[];
   /** Posição-alvo extrapolada do anfitrião (p/ status/exibição). */
   targetPositionSec: number;
   status: "synced" | "catching-up" | "host-away" | "expired" | "switching";
+}
+
+export interface AttemptedSyncKeys {
+  attemptedTitleKey: string;
+  attemptedEpisodeKey: string;
+  attemptedServerKey: string;
+}
+
+/**
+ * Dedupe de tentativa só vale p/ o alvo ATUAL ainda não alcançado.
+ * Sem reconciliar, uma tentativa que falhou (título bloqueado, episódio
+ * sem fonte, fallback de servidor) envenenava o alvo p/ sempre: o
+ * anfitrião voltava ao título/episódio/servidor do convidado e depois
+ * retornava ao alvo, e o convidado nunca tentava de novo (ficava fora
+ * de sincronia até sair e reentrar na sala). Alvo alcançado ou alvo
+ * que deixou de ser o desejado limpa a chave; o anti-loop imediato
+ * (mesmo alvo, ainda não alcançado) continua valendo.
+ */
+export function reconcileAttemptedSyncKeys(input: {
+  room: WatchRoom;
+  localMedia: WatchPartyMedia;
+  local: LocalPlaybackSnapshot;
+} & AttemptedSyncKeys): AttemptedSyncKeys {
+  const { room, local } = input;
+  const titleKey = mediaIdentityKey(room.media);
+  const episodeKey = `${titleKey}:s${room.state.season}e${room.state.episode}`;
+  const serverKey = `${episodeKey}:${room.state.serverKey}`;
+  return {
+    attemptedTitleKey:
+      !sameMedia(input.localMedia, room.media) && input.attemptedTitleKey === titleKey
+        ? input.attemptedTitleKey
+        : "",
+    attemptedEpisodeKey:
+      room.media.mediaType === "series" &&
+      (local.season !== room.state.season || local.episode !== room.state.episode) &&
+      input.attemptedEpisodeKey === episodeKey
+        ? input.attemptedEpisodeKey
+        : "",
+    attemptedServerKey:
+      room.state.serverKey &&
+      local.serverKey !== room.state.serverKey &&
+      input.attemptedServerKey === serverKey
+        ? input.attemptedServerKey
+        : "",
+  };
 }
 
 /**
@@ -539,6 +605,12 @@ export function decideGuestSync(input: {
   }
   if (room.state.paused && !local.paused) actions.push({ type: "pause" });
   if (!room.state.paused && local.paused) actions.push({ type: "play" });
+  // Velocidade segue o anfitrião: sem isto o convidado em 1x com host
+  // em 1.5x vivia levando seek de drift (e vice-versa).
+  const hostRate = normalizePartyPlaybackRate(room.state.playbackRate);
+  if (Math.abs(normalizePartyPlaybackRate(local.playbackRate) - hostRate) > 0.01) {
+    actions.push({ type: "rate", playbackRate: hostRate });
+  }
 
   return {
     actions,

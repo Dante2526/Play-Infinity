@@ -26,11 +26,15 @@ const DISMISS_KEY = "playinfinity_dismiss_web_update_release";
 
 function hasPlayingVideo(): boolean {
   try {
-    return Array.from(document.querySelectorAll("video")).some(
+    if (Array.from(document.querySelectorAll("video")).some(
       (v) => !v.paused && !v.ended && v.readyState > 2
-    );
+    )) return true;
+    // O player VOD toca dentro de iframe (skin): o <video> dele não está
+    // neste documento. Qualquer iframe presente adia o reload silencioso
+    // — trocar o bundle no meio do filme perde a sessão de reprodução.
+    return document.querySelector("iframe") !== null;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -41,12 +45,23 @@ export function WebUpdateBanner() {
   );
   const watchRef = useRef<ReleaseWatchState>(INITIAL_RELEASE_WATCH);
   const confirmedRef = useRef<string | null>(null);
+  const dismissedRef = useRef<string | null>(dismissedRelease);
+  const checkingRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
 
     const check = async () => {
-      const release = await fetchServerRelease();
+      // Sem trava, poll + visibilitychange disparam duas leituras da mesma
+      // release e a "confirmação em duas leituras" vira uma só duplicada.
+      if (checkingRef.current) return;
+      checkingRef.current = true;
+      let release: string | null = null;
+      try {
+        release = await fetchServerRelease();
+      } finally {
+        checkingRef.current = false;
+      }
       if (cancelled || !release) return;
       watchRef.current = advanceReleaseWatch(watchRef.current, release);
       const confirmed = watchRef.current.confirmed;
@@ -59,7 +74,7 @@ export function WebUpdateBanner() {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
         check();
-      } else if (confirmedRef.current && !hasPlayingVideo()) {
+      } else if (confirmedRef.current && confirmedRef.current !== dismissedRef.current && !hasPlayingVideo()) {
         // Segundo plano sem playback: troca o bundle sem interromper nada.
         window.location.reload();
       }
@@ -79,6 +94,7 @@ export function WebUpdateBanner() {
 
   const dismiss = () => {
     safeSessionStorage.setItem(DISMISS_KEY, confirmedRelease);
+    dismissedRef.current = confirmedRelease;
     setDismissedRelease(confirmedRelease);
   };
 

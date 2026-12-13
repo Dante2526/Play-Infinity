@@ -122,14 +122,15 @@ import {
   fetchWatchedFromCloud,
   clearLocalWatchedEpisodesState
 } from "./services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState, flushPlaybackHistoryCloud } from "./services/playbackHistory";
+import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState, flushPlaybackHistoryCloud } from "./services/playbackHistory";
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
-import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, readActiveProfileId } from "./services/profileScope";
+import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, filterLiveChannelsForKids, isLiveChannelAllowedForKids, readActiveProfileId } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
 import { ProfileSwitcherModal } from "./components/ProfileSettings";
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
-import { findHistoryEntry, resolveResumeTarget } from "./components/ContinueWatchingRow";
+import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
+import { downloadIdForPlayback, setOfflinePlaybackInUse } from "./services/downloadService";
 import { registerDeviceSession } from "./services/deviceSessionService";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -297,14 +298,25 @@ export default function App() {
   // gaveta/prev-next/voz sem fechar o player; restauração volta).
   const liveChannelsBaseRef = useRef<LiveChannel[]>([]);
   const liveSettingsRef = useRef<LiveChannelSettings | null>(null);
+  // Perfil criança no Live: a lista do player (gaveta/zap/voz) nasce
+  // filtrada da LiveTvPage, mas settings/refresh de catálogo abaixo
+  // recalculavam a partir do catálogo INTEIRO — em 60s os canais
+  // adultos voltavam p/ gaveta/zap/voz da criança. Todo recálculo
+  // passa pelo filtro quando o perfil ativo é criança.
+  const kidsLiveRef = useRef(activeProfile.kind === "kids");
+  kidsLiveRef.current = activeProfile.kind === "kids";
+  const scopeLiveList = useCallback((list: LiveChannel[]): LiveChannel[] =>
+    kidsLiveRef.current ? filterLiveChannelsForKids(list) : list, []);
 
   const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]) => {
-    liveChannelsBaseRef.current = allChannels;
-    setLiveChannelsList(
-      liveSettingsRef.current ? mergeChannelsWithSettings(allChannels, liveSettingsRef.current) : allChannels
-    );
+    if (kidsLiveRef.current && !isLiveChannelAllowedForKids(channel)) return;
+    const scoped = scopeLiveList(allChannels);
+    liveChannelsBaseRef.current = scoped;
+    setLiveChannelsList(scopeLiveList(
+      liveSettingsRef.current ? mergeChannelsWithSettings(scoped, liveSettingsRef.current) : scoped
+    ));
     setActiveLiveChannel(channel);
-  }, []);
+  }, [scopeLiveList]);
 
   // Snapshot vivo enquanto o player está aberto: settings em tempo real
   // (blockedChannelIds do Byte/admin) + catálogo a cada 60s (sync de
@@ -316,9 +328,9 @@ export default function App() {
     const recompute = () => {
       const base = liveChannelsBaseRef.current;
       if (!base.length) return;
-      setLiveChannelsList(
+      setLiveChannelsList(scopeLiveList(
         liveSettingsRef.current ? mergeChannelsWithSettings(base, liveSettingsRef.current) : base
-      );
+      ));
     };
     const unsubscribe = subscribeLiveChannelSettings((settings) => {
       liveSettingsRef.current = settings;
@@ -334,11 +346,14 @@ export default function App() {
         const customOnly = liveChannelsBaseRef.current.filter((c) => c.isCustom && !catalogueIds.has(c.id));
         const refreshed = catalogue.map((ch) => {
           const base = baseById.get(ch.id);
+          const official = { ...ch, isOfficial: true, officialServers: ch.servers };
           return base?.isCustom
-            ? { ...ch, servers: mergeCustomLiveServers(ch.servers, base.servers), isCustom: true }
-            : ch;
+            ? { ...official, servers: mergeCustomLiveServers(ch.servers, base.servers), isCustom: true }
+            : official;
         });
-        liveChannelsBaseRef.current = [...customOnly, ...refreshed];
+        // Criança: base também filtrada (senão o próximo recompute de
+        // settings ressuscita canal adulto na gaveta/zap/voz).
+        liveChannelsBaseRef.current = scopeLiveList([...customOnly, ...refreshed]);
         recompute();
       }).catch(() => {});
     };
@@ -347,7 +362,22 @@ export default function App() {
       unsubscribe();
       clearInterval(catalogueTimer);
     };
-  }, [activeLiveChannelId]);
+  }, [activeLiveChannelId, scopeLiveList]);
+
+  // Troca p/ perfil criança com Live tocando: canal fora do Infantil
+  // fecha (mesma regra do VOD ao apertar a restrição); canal Infantil
+  // continua, mas a lista ao redor é refiltrada na hora.
+  useEffect(() => {
+    if (activeProfile.kind !== "kids" || !activeLiveChannel) return;
+    if (!isLiveChannelAllowedForKids(activeLiveChannel)) {
+      setActiveLiveChannel(null);
+      liveChannelsBaseRef.current = [];
+      setLiveChannelsList([]);
+      return;
+    }
+    liveChannelsBaseRef.current = filterLiveChannelsForKids(liveChannelsBaseRef.current);
+    setLiveChannelsList((list) => filterLiveChannelsForKids(list));
+  }, [activeProfile.kind, activeLiveChannel]);
 
   const closeLiveChannel = useCallback(() => {
     if (document.fullscreenElement) {
@@ -385,6 +415,12 @@ export default function App() {
     }, 8000);
     return () => window.clearTimeout(graceTimer);
   }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment]);
+
+  // Fechar o player por qualquer caminho (X, paywall, troca de conta)
+  // libera o download em reprodução p/ a limpeza automática adiada.
+  useEffect(() => {
+    if (!playerModal.isOpen) setOfflinePlaybackInUse(null);
+  }, [playerModal.isOpen]);
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -1083,15 +1119,27 @@ export default function App() {
     let resolvedMediaType = mediaType;
     let resolvedUrl = url;
     try {
-      const historyEntry = (tmdbId || imdbId)
+      const pointerEntry = (tmdbId || imdbId)
         ? findHistoryEntry(getPlaybackHistory(), { tmdbId, imdbId }, mediaType)
         : null;
-      const target = resolveResumeTarget(historyEntry, {
-        mediaType,
-        season,
-        episode,
-        initialTime,
-      });
+      // Offline: a entrada EXATA do episódio baixado manda na posição
+      // (o pointer pode estar em outro episódio — abrir o E1 baixado
+      // com pointer no E5 recomeçava do zero e apagava o progresso
+      // próprio do E1). getItemPlayback cai p/ o pointer se não há
+      // entrada exata; resolveOfflineResumeTarget guarda o S/E.
+      const historyEntry = isOfflinePlaybackUrl(url) && tmdbId && mediaType
+        ? (getItemPlayback(tmdbId, mediaType, season, episode) || pointerEntry)
+        : pointerEntry;
+      // Arquivo offline é de um episódio específico: a retomada nunca
+      // troca o S/E dele (concluído avançava mantendo o blob anterior).
+      const target = isOfflinePlaybackUrl(url)
+        ? resolveOfflineResumeTarget(historyEntry, { mediaType, season, episode, initialTime })
+        : resolveResumeTarget(historyEntry, {
+            mediaType,
+            season,
+            episode,
+            initialTime,
+          });
       resolvedSeason = target.season;
       resolvedEpisode = target.episode;
       resolvedInitialTime = target.initialTime;
@@ -1115,6 +1163,20 @@ export default function App() {
     } catch (err) {
       console.warn("[Resume] Falha ao resolver retomada, abrindo como pedido:", err);
     }
+
+    // Download em reprodução fica protegido da limpeza automática
+    // (expirado/assistido) até fechar/trocar de título: apagar o
+    // arquivo nativo no meio derrubava o playback offline.
+    setOfflinePlaybackInUse(
+      isOfflinePlaybackUrl(resolvedUrl) && tmdbId
+        ? downloadIdForPlayback({
+            tmdbId,
+            type: resolvedMediaType === 'series' ? 'series' : 'movie',
+            season: resolvedSeason,
+            episode: resolvedEpisode,
+          })
+        : null,
+    );
 
     setPlayerModal({
       isOpen: true,
@@ -1713,7 +1775,10 @@ export default function App() {
             channel={activeLiveChannel}
             allChannels={liveChannelsList}
             onClose={closeLiveChannel}
-            onSelectChannel={(newChan) => setActiveLiveChannel(newChan)}
+            onSelectChannel={(newChan) => {
+              if (kidsLiveRef.current && !isLiveChannelAllowedForKids(newChan)) return;
+              setActiveLiveChannel(newChan);
+            }}
             onEditChannel={(ch) => {
               // Edição de servidores só existe na tela de TV ao vivo; navega até lá e sinaliza
               // qual canal deve abrir automaticamente no modal de edição.

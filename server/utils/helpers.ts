@@ -29,6 +29,11 @@ function checkTrackPlayRateLimit(ip: string, titleKey: string): { allowed: boole
   const now = Date.now();
   let record = trackPlayRateLimits.get(ip);
   if (!record) {
+    // Teto rígido por IP: IPs distintos (botnet/IPv6) não podem fazer
+    // o mapa crescer para sempre num processo longevo.
+    while (trackPlayRateLimits.size >= 5000) {
+      trackPlayRateLimits.delete(trackPlayRateLimits.keys().next().value!);
+    }
     record = { timestamps: [], titleCooldown: new Map() };
     trackPlayRateLimits.set(ip, record);
   }
@@ -49,14 +54,11 @@ function checkTrackPlayRateLimit(ip: string, titleKey: string): { allowed: boole
     return { allowed: true, shouldIncrement: false }; // Aceita a request, mas não infla o contador de views
   }
 
-  record.titleCooldown.set(titleKey, now);
-
-  // Limpeza de cooldowns expirados se a lista crescer
-  if (record.titleCooldown.size > 100) {
-    for (const [key, ts] of record.titleCooldown.entries()) {
-      if (now - ts > 120000) record.titleCooldown.delete(key);
-    }
+  if (record.titleCooldown.has(titleKey)) record.titleCooldown.delete(titleKey);
+  while (record.titleCooldown.size >= 100) {
+    record.titleCooldown.delete(record.titleCooldown.keys().next().value!);
   }
+  record.titleCooldown.set(titleKey, now);
 
   return { allowed: true, shouldIncrement: true };
 }
@@ -176,6 +178,13 @@ function isAllowedLiveStreamingDomain(hostname: string): boolean {
 
 // Cache em memória de resolução DNS para evitar overhead de latência em requisições HLS sequenciais
 const dnsResolutionCache = new Map<string, { isPrivate: boolean; expires: number }>();
+function setDnsCache(host: string, isPrivate: boolean) {
+  if (dnsResolutionCache.has(host)) dnsResolutionCache.delete(host);
+  while (dnsResolutionCache.size >= 1000) {
+    dnsResolutionCache.delete(dnsResolutionCache.keys().next().value!);
+  }
+  dnsResolutionCache.set(host, { isPrivate, expires: Date.now() + 60000 });
+}
 
 /**
  * Valida se um endereço IP (IPv4 ou IPv6 em qualquer notação) pertence a faixas privadas,
@@ -271,23 +280,23 @@ async function isPrivateOrLocalHost(hostname: string): Promise<boolean> {
   try {
     const addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
     if (!addresses || addresses.length === 0) {
-      dnsResolutionCache.set(host, { isPrivate: true, expires: Date.now() + 60000 });
+      setDnsCache(host, true);
       return true;
     }
 
     for (const record of addresses) {
       if (isPrivateOrLocalIpAddress(record.address)) {
-        dnsResolutionCache.set(host, { isPrivate: true, expires: Date.now() + 60000 });
+        setDnsCache(host, true);
         return true;
       }
     }
 
     // Todos os IPs resolvidos são públicos e válidos
-    dnsResolutionCache.set(host, { isPrivate: false, expires: Date.now() + 60000 });
+    setDnsCache(host, false);
     return false;
   } catch (err) {
     // Domínio inexistente ou falha na resolução -> bloqueia
-    dnsResolutionCache.set(host, { isPrivate: true, expires: Date.now() + 60000 });
+    setDnsCache(host, true);
     return true;
   }
 }

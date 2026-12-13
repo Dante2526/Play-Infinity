@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { getAdminMessaging, getAdminDb } from "../firebaseAdmin";
-import { buildPushPayload } from "./pushPayload";
+import { getAdminMessaging, getAdminDb, getAdminFieldValue } from "../firebaseAdmin";
+import { buildPushPayload, isDeadFcmTokenError, isPrimaryPushInstance } from "./pushPayload";
 import { selectNewEpisodeRecipients } from "./newEpisodeAudience";
 import { readCatalogOverlay, atomicWriteJsonSync, type OverlayEpisode } from "./catalogueSync";
 
@@ -63,8 +63,24 @@ export function countEpisodesWithOverlay(
   const seen = new Set<string>();
   for (const ep of episodes) {
     if (typeof ep.tmdb_id === "number" && ep.tmdb_id > 0) {
+      // Dublado+legendado do MESMO episódio são 2 linhas no catálogo base:
+      // contar linhas fazia a chegada da 2ª cópia virar "episódio novo".
+      const key =
+        typeof ep.season === "number" && typeof ep.episode === "number"
+          ? `${ep.tmdb_id}:${ep.season}:${ep.episode}`
+          : typeof ep.episode_id === "number"
+            ? `${ep.tmdb_id}:id:${ep.episode_id}`
+            : null;
+      if (key) {
+        if (seen.has(key)) {
+          if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
+            tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
+          }
+          continue;
+        }
+        seen.add(key);
+      }
       counts[ep.tmdb_id] = (counts[ep.tmdb_id] || 0) + 1;
-      seen.add(`${ep.tmdb_id}:${ep.season}:${ep.episode}`);
       if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
         tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
       }
@@ -83,6 +99,12 @@ export function countEpisodesWithOverlay(
 }
 
 export function startCatalogWatcher() {
+  // Cluster PM2 (2 instâncias): sem esta guarda as duas detectam o mesmo
+  // episódio e o push sai duplicado para todo mundo.
+  if (!isPrimaryPushInstance()) {
+    console.log("[CatalogWatcher] Instância secundária: watcher de episódios desativado (só a primária envia push).");
+    return;
+  }
   console.log("[CatalogWatcher] Iniciando serviço de monitoramento automático de novos episódios...");
   
   // Roda a cada 60 minutos
@@ -153,7 +175,13 @@ async function checkCatalogUpdates() {
 
     if (updatedTmdbIds.length > 0) {
       console.log(`[CatalogWatcher] Detectados novos episódios para ${updatedTmdbIds.length} séries (TMDB: ${updatedTmdbIds.join(", ")}). Disparando Push...`);
-      await sendNotificationsForUpdatedSeries(updatedTmdbIds, catalogData, tmdbToSerieId);
+      const failedTmdbIds = await sendNotificationsForUpdatedSeries(updatedTmdbIds, catalogData, tmdbToSerieId);
+      // Série cujo push falhou (Firebase fora/erro de consulta) NÃO consome
+      // o episódio: volta a contagem dela ao baseline p/ re-detectar no
+      // próximo ciclo. As que enviaram salvam normal (sem duplicar).
+      for (const tmdbId of failedTmdbIds) {
+        if (previousCounts[tmdbId] !== undefined) currentCounts[tmdbId] = previousCounts[tmdbId];
+      }
     }
 
     // Salvar o novo estado (atômico: outro worker nunca lê parcial)
@@ -168,14 +196,15 @@ async function sendNotificationsForUpdatedSeries(
   updatedTmdbIds: number[],
   catalogData: CatalogData,
   tmdbToSerieId: Map<number, number>
-) {
+): Promise<number[]> {
   const db = getAdminDb();
   const messaging = getAdminMessaging();
 
   if (!db || !messaging) {
-    console.warn("[CatalogWatcher] Firebase Admin indisponível: push de novos episódios pulado.");
-    return;
+    console.warn("[CatalogWatcher] Firebase Admin indisponível: push de novos episódios adiado p/ próximo ciclo.");
+    return [...updatedTmdbIds];
   }
+  const failedTmdbIds: number[] = [];
 
   // Mapa serie_id -> nome legível da série (via slug do catálogo)
   const seriesNameBySerieId = new Map<number, string>();
@@ -203,9 +232,9 @@ async function sendNotificationsForUpdatedSeries(
         db.collection("usuarios").where("seriesAssistindo", "array-contains", tmdbId).get(),
       ]);
 
-      const candidateDocs: Array<{ id: string; data: any }> = [];
-      favSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data() }));
-      watchingSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data() }));
+      const candidateDocs: Array<{ id: string; data: any; ref?: any }> = [];
+      favSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
+      watchingSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
       if (candidateDocs.length === 0) continue;
 
       // 3. Seleção final confere cada doc (assiste/favorita de fato +
@@ -225,19 +254,62 @@ async function sendNotificationsForUpdatedSeries(
 
       // 4. Enviar PUSH em lotes de 500 (limite do sendEachForMulticast),
       // reaproveitando o payload/canal existentes (sem custo novo).
+      // Clique abre a série (url+tmdbId) e a tag é por série: episódio de
+      // outra série não substitui esta notificação na bandeja.
+      const deadTokens = new Set<string>();
+      let sentOk = 0;
+      let chunkFailures = 0;
       for (let i = 0; i < uniqueTokens.length; i += 500) {
         const chunk = uniqueTokens.slice(i, i + 500);
-        await messaging.sendEachForMulticast(
-          buildPushPayload(title, body, chunk, {
-            type: "new_episode",
-            tmdbId: String(tmdbId),
-          }) as any
-        );
+        try {
+          const response = await messaging.sendEachForMulticast(
+            buildPushPayload(title, body, chunk, {
+              type: "new_episode",
+              tmdbId: String(tmdbId),
+              url: `/?pushTmdbId=${tmdbId}`,
+              tag: `new_episode_${tmdbId}`,
+            }) as any
+          );
+          sentOk += response.successCount;
+          response.responses?.forEach((r: any, idx: number) => {
+            if (!r?.success && isDeadFcmTokenError(r?.error)) deadTokens.add(chunk[idx]);
+          });
+        } catch (chunkErr) {
+          chunkFailures++;
+          console.warn(`[CatalogWatcher] Lote de push falhou (TMDB ${tmdbId}):`, (chunkErr as Error)?.message || chunkErr);
+        }
       }
+      // Poda de token morto nos docs dos donos (só código que prova morte).
+      if (deadTokens.size > 0) {
+        const seenDocIds = new Set<string>();
+        for (const docSnap of candidateDocs) {
+          if (!docSnap.ref || seenDocIds.has(docSnap.id)) continue;
+          seenDocIds.add(docSnap.id);
+          const owned = [
+            ...(typeof docSnap.data?.fcmToken === "string" ? [docSnap.data.fcmToken] : []),
+            ...(Array.isArray(docSnap.data?.fcmTokens) ? docSnap.data.fcmTokens : []),
+          ].filter((t: any) => typeof t === "string" && t.trim());
+          const remaining = [...new Set(owned)].filter((t) => !deadTokens.has(t));
+          if (remaining.length === [...new Set(owned)].length) continue;
+          const update: any = { fcmTokens: remaining };
+          if (remaining.length === 0) {
+            const FieldValue = getAdminFieldValue();
+            update.fcmToken = FieldValue ? FieldValue.delete() : null;
+          } else {
+            update.fcmToken = remaining[remaining.length - 1];
+          }
+          await docSnap.ref.update(update).catch(() => undefined);
+        }
+      }
+      // Nenhum lote entregou e houve falha transitória: re-tenta no
+      // próximo ciclo em vez de consumir o episódio em silêncio.
+      if (sentOk === 0 && chunkFailures > 0) failedTmdbIds.push(tmdbId);
       console.log(`[CatalogWatcher] Push direcionado: ${recipients.eligibleUsers} usuários/${uniqueTokens.length} dispositivos (TMDB ID: ${tmdbId}, Série: ${seriesLabel}; pref desligada: ${recipients.skippedByPref}).`);
 
     } catch (err) {
       console.error(`[CatalogWatcher] Erro ao notificar série TMDB ${tmdbId}:`, err);
+      failedTmdbIds.push(tmdbId);
     }
   }
+  return failedTmdbIds;
 }

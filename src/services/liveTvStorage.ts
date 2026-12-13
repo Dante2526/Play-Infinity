@@ -150,10 +150,20 @@ export function getAllChannels(): LiveChannel[] {
   const customById = new Map(validCustom.map(c => [c.id, c]));
   const mergedBase = baseChannels.map(base => {
     const local = customById.get(base.id);
-    if (!local) return base;
-    return { ...base, servers: mergeCustomLiveServers(base.servers, local.servers), isCustom: true };
+    // Oficial mesmo com servidor custom mesclado (isCustom=true): o
+    // perfil criança filtra por isOfficial e toca só officialServers.
+    if (!local) return { ...base, isOfficial: true, officialServers: base.servers };
+    return {
+      ...base,
+      servers: mergeCustomLiveServers(base.servers, local.servers),
+      isCustom: true,
+      isOfficial: true,
+      officialServers: base.servers,
+    };
   });
-  const customOnly = validCustom.filter(c => !initialMap.has(c.id));
+  const customOnly = validCustom
+    .filter(c => !initialMap.has(c.id))
+    .map(c => ({ ...c, isOfficial: false, officialServers: undefined }));
   const combined = [...customOnly, ...mergedBase];
 
   // Aplica bloqueios e servidores customizados configurados pelo admin no Firestore

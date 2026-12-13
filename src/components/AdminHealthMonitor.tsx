@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Activity, CheckCircle2, XCircle, Loader2, RefreshCw, Globe, AlertTriangle, Gauge, Database, Server, Cloud } from "lucide-react";
 
 interface HealthResult {
   name: string;
   url: string;
-  status: "ONLINE" | "OFFLINE" | "SEM_FONTE";
+  status: "ONLINE" | "OFFLINE" | "SEM_FONTE" | "NAO_CONFIRMADO";
   category?: "catalog" | "server" | "playback" | "api";
   latencyMs: number | null;
   statusCode: number;
@@ -61,13 +61,16 @@ export function AdminHealthMonitor() {
   // Status específico do circuit breaker do encontrei (cookie expirado?)
   const [encontreiStatus, setEncontreiStatus] = useState<EncontreiStatus | null>(null);
 
+  const checkSeqRef = useRef(0);
   const checkHealth = async () => {
+    const seq = ++checkSeqRef.current;
     setLoading(true);
     setError("");
     try {
       const { adminFetch } = await import("../services/adminApi");
       const response = await adminFetch("/api/admin/health-check");
       const data = await response.json();
+      if (seq !== checkSeqRef.current) return; // resposta velha não sobrescreve a nova
       if (data.success) {
         setResults(data.results);
         setLastCheck(new Date(data.timestamp));
@@ -75,9 +78,9 @@ export function AdminHealthMonitor() {
         setError("Erro ao obter o status de saúde.");
       }
     } catch (err: any) {
-      setError(err.message || "Erro de rede ao contactar o servidor.");
+      if (seq === checkSeqRef.current) setError(err.message || "Erro de rede ao contactar o servidor.");
     } finally {
-      setLoading(false);
+      if (seq === checkSeqRef.current) setLoading(false);
     }
   };
 
@@ -124,7 +127,7 @@ export function AdminHealthMonitor() {
             ? "bg-amber-500/5 border-amber-500/40 hover:border-amber-500/60 animate-pulse" // destaque âmbar pulsante
             : item.status === "ONLINE"
               ? "bg-emerald-500/5 border-emerald-500/20 hover:border-emerald-500/40"
-              : item.status === "SEM_FONTE"
+              : item.status === "SEM_FONTE" || item.status === "NAO_CONFIRMADO"
                 ? "bg-amber-500/5 border-amber-500/20 hover:border-amber-500/40"
                 : "bg-red-500/5 border-red-500/20 hover:border-red-500/40"
         } transition-colors`}
@@ -145,6 +148,11 @@ export function AdminHealthMonitor() {
             <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Lookup respondeu, mas sem fonte pro título de teste">
               <AlertTriangle className="w-3.5 h-3.5" />
               SEM FONTE NO TESTE
+            </div>
+          ) : item.status === "NAO_CONFIRMADO" ? (
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Host respondeu, mas reprodução não foi provada neste probe">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              SEM PROVA
             </div>
           ) : (
             <div className="flex items-center gap-1.5 px-2 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs font-bold">

@@ -285,38 +285,112 @@ export async function removeFcmTokenFromCloud(): Promise<void> {
   }
 }
 
+/** Abre os detalhes do título do push sem recarregar o app: o App escuta
+ *  popstate e troca a view pelo history.state (mesmo mecanismo do voltar). */
+function openPushTitle(tmdbIdRaw: unknown): boolean {
+  const tmdbId = Number(tmdbIdRaw);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return false;
+  try {
+    window.history.pushState(
+      { type: "details", id: String(Math.floor(tmdbId)) },
+      "",
+      `/?pushTmdbId=${Math.floor(tmdbId)}`,
+    );
+    window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Listener de rotação de token FCM (app nativo): mantém o Firestore atualizado
- * quando o FCM regenera o token do dispositivo.
- * Retorna função de cleanup para uso em useEffect.
+ * Listener de rotação de token FCM (app nativo) + clique em push
+ * (nativo e web via service worker). Retorna cleanup p/ useEffect.
+ * O clique abre os detalhes do título certo (data.tmdbId); push sem
+ * título só traz o app pra frente. Na abertura a frio pela notificação
+ * web, o destino vem em ?pushTmdbId= e é consumido aqui.
  */
 export function setupFcmTokenRefreshListener(): () => void {
-  if (!Capacitor.isNativePlatform()) return () => {};
-  let handle: any = null;
+  const cleanups: Array<() => void> = [];
+
+  // Abertura a frio (web): consome ?pushTmdbId= uma vez.
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const pending = params.get("pushTmdbId");
+    if (pending) {
+      params.delete("pushTmdbId");
+      const qs = params.toString();
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${qs ? `?${qs}` : ""}`,
+      );
+      // Espera o App montar o listener de popstate antes de navegar.
+      const timer = setTimeout(() => openPushTitle(pending), 350);
+      cleanups.push(() => clearTimeout(timer));
+    }
+  } catch { /* sem URL legível: segue sem deep link */ }
+
+  // Clique web com aba aberta: o SW posta o destino em vez de recarregar.
+  try {
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      const onSwMessage = (event: MessageEvent) => {
+        const data = (event as any)?.data;
+        if (data?.type !== "playinfinity:push-click") return;
+        if (data.tmdbId) openPushTitle(data.tmdbId);
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+      cleanups.push(() => navigator.serviceWorker.removeEventListener("message", onSwMessage));
+    }
+  } catch { /* SW indisponível */ }
+
+  if (!Capacitor.isNativePlatform()) {
+    return () => cleanups.forEach((fn) => fn());
+  }
   let cancelled = false;
-  FirebaseMessaging.addListener("tokenReceived", async (event: any) => {
+  const handles: any[] = [];
+  const track = (promise: Promise<any>) => {
+    promise
+      .then((h: any) => {
+        if (cancelled) h?.remove?.();
+        else handles.push(h);
+      })
+      .catch(() => {});
+  };
+  track(FirebaseMessaging.addListener("tokenReceived", async (event: any) => {
     try {
       const token = event?.token;
       const user = auth.currentUser;
-      if (token && user) {
-        localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);
-        await saveFcmTokenToCloud(user.uid, token);
-      }
+      if (!token || !user) return;
+      // Rotação não ressuscita token de quem desligou as notificações:
+      // sem isto, desligar no perfil removia o token e a próxima rotação
+      // gravava de novo por baixo dos panos.
+      try {
+        const snap = await getDoc(doc(db, "usuarios", user.uid));
+        const perm = snap.exists() ? snap.data()?.notifPermission : undefined;
+        if (perm === "denied" || perm === "dismissed") return;
+      } catch { /* doc ilegível: mantém comportamento de atualizar */ }
+      localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);
+      await saveFcmTokenToCloud(user.uid, token);
     } catch (error) {
       console.warn("[Push] Erro ao processar tokenReceived:", error);
     }
-  })
-    .then((h: any) => {
-      if (cancelled) {
-        h?.remove?.();
-      } else {
-        handle = h;
-      }
-    })
-    .catch(() => {});
+  }));
+  // Toque na notificação com app em background/fechado (Android).
+  track(FirebaseMessaging.addListener("notificationActionPerformed", (event: any) => {
+    const data = event?.notification?.data || {};
+    if (data.tmdbId) {
+      openPushTitle(data.tmdbId);
+    } else if (typeof data.url === "string" && data.url.includes("pushTmdbId=")) {
+      try {
+        openPushTitle(new URL(data.url, "https://play-infinity.stream").searchParams.get("pushTmdbId"));
+      } catch { /* url inválida: só abre o app */ }
+    }
+  }));
   return () => {
     cancelled = true;
-    handle?.remove?.();
+    cleanups.forEach((fn) => fn());
+    handles.forEach((h) => h?.remove?.());
   };
 }
 

@@ -54,6 +54,17 @@ export function resolvePlayerShortcut(
 
   const key = (e.key || "").toLowerCase();
 
+  // Tecla SEGURADA (repeat): só ações contínuas repetem (seek/volume/
+  // velocidade/quadro). Toggle segurado alternava play/pause/mudo/
+  // fullscreen em loop e o estado final era loteria.
+  if (
+    e.repeat &&
+    !["arrowleft", "arrowright", "arrowup", "arrowdown", "j", "l",
+      "mediafastforward", "mediarewind", "<", ">", ",", "."].includes(key)
+  ) {
+    return null;
+  }
+
   // Números 0–9: saltar para 0%, 10%, …, 90% (padrão YouTube).
   if (/^[0-9]$/.test(key)) {
     return { type: "seek-percent", percent: Number(key) * 10 };

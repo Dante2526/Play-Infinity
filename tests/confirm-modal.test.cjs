@@ -8,7 +8,7 @@ test('ConfirmModal.tsx existe e possui estrutura Mobile-First', () => {
   assert.ok(fs.existsSync(modalPath), 'ConfirmModal.tsx deve existir');
 
   const content = fs.readFileSync(modalPath, 'utf8');
-  assert.ok(content.includes('role="dialog"'), 'Deve conter role dialog para acessibilidade');
+  assert.ok(content.includes('role="alertdialog"'), 'Deve conter role alertdialog para acessibilidade');
   assert.ok(content.includes('backdrop-blur'), 'Deve conter backdrop-blur');
   assert.ok(content.includes('min-h-[44px]'), 'Deve possuir touch target mínimo de 44px');
   assert.ok(content.includes('Escape'), 'Deve escutar evento de tecla Escape');

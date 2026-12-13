@@ -10,9 +10,13 @@ import { ScreenOrientation } from '@capacitor/screen-orientation';
 interface UseLiveFullscreenOptions {
   containerRef: MutableRefObject<HTMLDivElement | null>;
   setIsFullscreen: Dispatch<SetStateAction<boolean>>;
+  /** Estado atual: no nativo fullscreen é CSS+paisagem e pode não
+   * existir document.fullscreenElement — sem ele o toggle/voltar
+   * "entrava" de novo em vez de sair. */
+  isFullscreen?: boolean;
 }
 
-export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFullscreenOptions) {
+export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen = false }: UseLiveFullscreenOptions) {
   const [isRotated, setIsRotated] = useState<boolean>(false);
   void isRotated;
   // Sincroniza estado de tela cheia do navegador
@@ -37,12 +41,19 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFull
     document.addEventListener("webkitfullscreenchange", handleFullscreenStateChange);
     document.addEventListener("mozfullscreenchange", handleFullscreenStateChange);
     document.addEventListener("MSFullscreenChange", handleFullscreenStateChange);
+    // Fullscreen nativo do <video> (iPhone): eventos próprios do Safari.
+    const onVideoFsBegin = () => setIsFullscreen(true);
+    const onVideoFsEnd = () => setIsFullscreen(false);
+    document.addEventListener("webkitbeginfullscreen", onVideoFsBegin, true);
+    document.addEventListener("webkitendfullscreen", onVideoFsEnd, true);
 
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenStateChange);
       document.removeEventListener("webkitfullscreenchange", handleFullscreenStateChange);
       document.removeEventListener("mozfullscreenchange", handleFullscreenStateChange);
       document.removeEventListener("MSFullscreenChange", handleFullscreenStateChange);
+      document.removeEventListener("webkitbeginfullscreen", onVideoFsBegin, true);
+      document.removeEventListener("webkitendfullscreen", onVideoFsEnd, true);
     };
   }, []);
 
@@ -122,7 +133,7 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFull
   }, []);
 
   const toggleFullscreen = async () => {
-    const isCurrentlyFullscreen = !!(
+    const isCurrentlyFullscreen = isFullscreen || !!(
       document.fullscreenElement ||
       (document as any).webkitFullscreenElement ||
       (document as any).mozFullScreenElement ||
@@ -143,6 +154,19 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFull
         } catch {
           try {
             await requestFS.call(elem);
+          } catch (_) {
+            console.warn("Silenced error:", _);
+          }
+        }
+      } else {
+        // iPhone Safari não tem fullscreen de elemento — só o nativo do
+        // <video>. Sem este fallback o botão de tela cheia era morto.
+        const video = containerRef.current?.querySelector('video') as any;
+        if (video && typeof video.webkitEnterFullscreen === 'function') {
+          try {
+            video.webkitEnterFullscreen();
+            setIsFullscreen(true);
+            return;
           } catch (_) {
             console.warn("Silenced error:", _);
           }
@@ -173,7 +197,10 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen }: UseLiveFull
         }
       }
       try {
-        if (document.exitFullscreen) {
+        const video = containerRef.current?.querySelector('video') as any;
+        if (video?.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === 'function') {
+          video.webkitExitFullscreen();
+        } else if (document.exitFullscreen) {
           await document.exitFullscreen();
         } else if ((document as any).webkitExitFullscreen) {
           await (document as any).webkitExitFullscreen();

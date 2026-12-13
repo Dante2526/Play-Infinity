@@ -138,6 +138,11 @@ export interface FocusTrap {
  * useEffect(() => { trap.activate(); return () => trap.deactivate(); }, []);
  * + onKeyDown={trap.handleKeyDown} no container do modal.
  */
+// Pilha de traps ativos: com dois modais empilhados, os dois handlers
+// capture na window disparavam (Escape fechava os dois, Tab circulava
+// nos dois). Só o trap do topo (mais recente) é dono da tecla.
+const activeTrapStack: FocusTrap[] = [];
+
 export function createFocusTrap(container: HTMLElement, options: FocusTrapOptions = {}): FocusTrap {
   let previouslyFocused: HTMLElement | null = null;
   let active = false;
@@ -149,9 +154,14 @@ export function createFocusTrap(container: HTMLElement, options: FocusTrapOption
     } else if (options.initialFocus) {
       target = options.initialFocus;
     }
-    if (!target || !isFocusableVisible(target)) {
+    if (!target || !container.contains(target) || !isFocusableVisible(target)) {
+      // Primário/selecionado só se visível de verdade (foco inicial em
+      // elemento oculto = usuário de teclado/TV sem foco aparente).
+      const preferred = container.querySelector<HTMLElement>(
+        '[data-tv-primary="true"], [aria-checked="true"], [aria-current="true"]',
+      );
       target =
-        container.querySelector<HTMLElement>('[data-tv-primary="true"]') ??
+        (preferred && isFocusableVisible(preferred) ? preferred : null) ??
         getFocusableElements(container)[0] ??
         null;
     }
@@ -164,48 +174,73 @@ export function createFocusTrap(container: HTMLElement, options: FocusTrapOption
     }
   };
 
-  return {
+  const trap: FocusTrap = {
     activate() {
       if (active) return;
       active = true;
+      activeTrapStack.push(trap);
       previouslyFocused = document.activeElement as HTMLElement | null;
       focusInitial();
     },
     deactivate() {
       if (!active) return;
       active = false;
-      if (options.restoreFocus !== false && previouslyFocused && document.contains(previouslyFocused)) {
+      const i = activeTrapStack.lastIndexOf(trap);
+      if (i >= 0) activeTrapStack.splice(i, 1);
+      if (
+        options.restoreFocus !== false &&
+        previouslyFocused &&
+        document.contains(previouslyFocused) &&
+        // Não restaurar p/ controle que sumiu (opacity-0): foco invisível.
+        isFocusableVisible(previouslyFocused)
+      ) {
         previouslyFocused.focus({ preventScroll: true });
       }
       previouslyFocused = null;
     },
     handleKeyDown(e: KeyboardEvent): boolean {
       if (!active) return false;
+      // Só o trap do topo age (modais empilhados não fecham juntos).
+      if (activeTrapStack[activeTrapStack.length - 1] !== trap) return false;
+      if (e.ctrlKey || e.metaKey || e.altKey) return false;
       const target = e.target as HTMLElement | null;
-      const editableTarget = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      const editableTarget =
+        !!target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" || target.isContentEditable);
+      // Backspace só é "voltar" em contexto TV (mesma regra do
+      // smartTvKeys); no desktop, Backspace num modal não fecha nada.
+      const backspaceIsBack =
+        e.key === "Backspace" && !editableTarget &&
+        typeof document !== "undefined" &&
+        document.body.classList.contains("is-smart-tv");
       if (
-        (e.key === "Escape" || e.key === "BrowserBack" || e.key === "GoBack" || (e.key === "Backspace" && !editableTarget)) &&
+        (e.key === "Escape" || e.key === "BrowserBack" || e.key === "GoBack" || backspaceIsBack) &&
         options.onEscape
       ) {
         e.preventDefault();
         e.stopPropagation();
-        options.onEscape();
+        e.stopImmediatePropagation();
+        if (!e.repeat) options.onEscape();
         return true;
       }
       if (e.key !== "Tab") return false;
       const focusables = getFocusableElements(container);
       if (focusables.length === 0) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         return true;
       }
       const currentIndex = focusables.indexOf(document.activeElement as HTMLElement);
       const next = focusables[resolveTrapIndex(currentIndex, focusables.length, e.shiftKey)];
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       next.focus({ preventScroll: true });
       return true;
     },
   };
+  return trap;
 }
 
 /**
@@ -214,7 +249,7 @@ export function createFocusTrap(container: HTMLElement, options: FocusTrapOption
  */
 export function findActiveTrapContainer(root: ParentNode = document): HTMLElement | null {
   const candidates = root.querySelectorAll<HTMLElement>(
-    '[data-focus-trap="true"], [role="dialog"][aria-modal="true"]',
+    '[data-focus-trap="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
   );
   // O último no DOM tende a ser o modal mais interno/recente.
   for (let i = candidates.length - 1; i >= 0; i--) {

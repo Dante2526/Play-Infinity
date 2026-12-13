@@ -32,13 +32,13 @@ import { computeNextEpisode, formatTime } from "../utils/playerIntegration";
 import { useControlsVisibility } from "../hooks/useControlsVisibility";
 import { useVerticalSlider } from "../hooks/useVerticalSlider";
 import { useSubtitleCues } from "../hooks/useSubtitleCues";
-import type { SubtitleAlternative } from "../utils/subtitleSync";
+import { subtitlePreferenceSnapshot, type SubtitleAlternative, type SubtitlePreferenceSnapshot } from "../utils/subtitleSync";
 import { usePlayerGestures } from "../hooks/usePlayerGestures";
 import { useProgressScrubber } from "../hooks/useProgressScrubber";
 import { useScrubThumbnails } from "../hooks/useScrubThumbnails";
 import { resolveScrubPreview } from "./player/scrubThumbnails";
-import { PiP, reportPlaying, clearPlayingSource } from "../utils/pipPlugin";
-import { sanitizeMediaPosition, shouldPauseOnBackground } from "../utils/playerShellState";
+import { enterPiP, getPipOwner, reportPlaying, clearPlayingSource, claimMediaSession, isMediaSessionOwner, releaseMediaSession } from "../utils/pipPlugin";
+import { decidePendingPause, sanitizeMediaPosition, shouldHandlePipEvent, shouldPauseOnBackground, type PendingPause } from "../utils/playerShellState";
 import { SkinLockOverlay } from "./player/SkinLockOverlay";
 import { SkinTopBar } from "./player/SkinTopBar";
 import { SkinVoiceOverlays } from "./player/SkinVoiceOverlays";
@@ -74,7 +74,7 @@ import {
   type OptimisticSeekKind,
   type OptimisticSeekState,
 } from "./player/optimisticSeek";
-import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt, shouldBlockNextAdvance } from "../services/nextEpisodeTransition";
+import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt, shouldBlockNextAdvance, shouldRearmNextEpisodePrompt } from "../services/nextEpisodeTransition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { nextSyncStaleAction } from "../services/playbackRecovery";
 import {
@@ -144,6 +144,9 @@ export interface NetflixPlayerSkinProps {
     label: string;
     name?: string;
     badge?: string;
+    /** Áudio conhecido deste título (health/hints do modal). Ausente/
+     * unknown = voz decide pelo badge (standalone). */
+    audio?: 'dub' | 'leg' | 'unknown';
   }>;
   /** Verificação de conteúdo dos servidores em andamento: seletor mostra
    * skeleton, sem lista completa nem fallback fixo. Ausente (standalone
@@ -204,9 +207,20 @@ export interface NetflixPlayerSkinProps {
    * próximo episódio p/ não duplicar. Ausente = comportamento histórico
    * (card nos créditos, clique manual). */
   nextEpisodePromptSuppressed?: boolean;
+  /** Avanço p/ próximo episódio bloqueado (transição em curso ou
+   * convidado da sala). Countdown ativo/cancelado suprime só o card,
+   * não o comando explícito. Ausente = cai no suprimido (histórico). */
+  nextAdvanceBlocked?: boolean;
+  /** Navegação explícita p/ episódio específico/anterior bloqueada
+   * (só convidado da sala). Ausente = cai no suprimido (histórico). */
+  nextExplicitNavBlocked?: boolean;
   /** Usuário dispensou o card de próximo episódio (X): modal registra
    * p/ o countdown de autoplay não reabrir o outro card neste episódio. */
   onNextEpisodePromptDismissed?: () => void;
+  /** Velocidade do anfitrião da watch party (convidado): vira a rate
+   * desejada da skin sem persistir na pref do convidado. null = fora
+   * da sala/host: volta p/ a pref salva. */
+  partyPlaybackRate?: number | null;
   /** Início real dos créditos (marcador validado, opcional): antecipa o
    * card discreto "A seguir". Ausente/null = janela por tempo restante. */
   creditsStartSec?: number | null;
@@ -311,7 +325,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onPlayNextMovie,
   onPlaybackPausedChange,
   nextEpisodePromptSuppressed,
+  nextAdvanceBlocked,
+  nextExplicitNavBlocked,
   onNextEpisodePromptDismissed,
+  partyPlaybackRate = null,
   creditsStartSec = null,
   skipSegments = EMPTY_SKIP_SEGMENTS,
   autoSkipIntro,
@@ -355,6 +372,33 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     return rate;
   }, []);
   currentIdentityRef.current = currentIdentity;
+  // Watch party (convidado): rate do anfitrião vira a desejada SEM
+  // persistir — senão o reapply da skin desfazia a rate da sala a cada
+  // status. Ao sair da sala, volta p/ a pref salva do convidado.
+  const partyRateAppliedRef = useRef<number | null>(null);
+  useEffect(() => {
+    const sendRate = (rate: number) => {
+      try { iframeRef.current?.contentWindow?.postMessage({ type: "SET_PLAYBACK_RATE", rate }, "*"); } catch {}
+      window.postMessage({ type: "SET_PLAYBACK_RATE", rate }, "*");
+    };
+    if (partyPlaybackRate === null) {
+      if (partyRateAppliedRef.current !== null) {
+        partyRateAppliedRef.current = null;
+        const ownRate = loadPlayerPrefs().playbackRate;
+        desiredPlaybackRateRef.current = ownRate;
+        sendRate(ownRate);
+        setPlayerStatus((p) => ({ ...p, playbackRate: ownRate }));
+      }
+      return;
+    }
+    const rate = normalizePlaybackRate(partyPlaybackRate);
+    if (partyRateAppliedRef.current === rate) return;
+    partyRateAppliedRef.current = rate;
+    desiredPlaybackRateRef.current = rate;
+    lastRateUserChangeAtRef.current = Date.now();
+    sendRate(rate);
+    setPlayerStatus((p) => ({ ...p, playbackRate: rate }));
+  }, [partyPlaybackRate]);
 
   const awaitingMetadata = !isEffectiveExternal && playerStatus.duration <= 0 && playerStatus.currentTime <= 0 && playerStatus.readyState < 2;
 
@@ -661,6 +705,17 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
+  // Pref de legenda como foto da abertura deste título/episódio:
+  // ligar/desligar aqui persiste p/ o próximo, mas não muda o auto
+  // deste episódio ao trocar de servidor (desligar no dublado não
+  // pode deixar o legendado sem legenda externa, e vice-versa).
+  const subtitlePrefSnapshotRef = useRef<SubtitlePreferenceSnapshot | null>(null);
+  const subtitlePrefSnapshot = subtitlePreferenceSnapshot(
+    subtitlePrefSnapshotRef.current,
+    currentIdentity,
+    preferredSubtitleEnabled,
+  );
+  subtitlePrefSnapshotRef.current = subtitlePrefSnapshot;
   // Legendas: seleção, cues VTT, offset e snap em useSubtitleCues
   const {
     selectedSubtitle,
@@ -677,7 +732,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     hasActiveSubtitlesRef,
   } = useSubtitleCues({
     isAnime,
-    preferredEnabled: preferredSubtitleEnabled,
+    preferredEnabled: subtitlePrefSnapshot.preferredEnabled,
     subtitleVersionKey: subtitleAlternatives[activeSubtitleIndex]?.label ?? null,
     serverKey: activeServerKey,
     hasEmbeddedSubtitle: serverHasOwnSubtitle,
@@ -889,7 +944,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       reportPlaying('vod', currentlyPlaying);
     }
     try {
-      if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
+      // MediaSession é global: VOD no mini não sobrescreve o estado do
+      // Live dono (e vice-versa); sem dono, reivindica ao escrever.
+      if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession && !isMediaSessionOwner("live")) {
+        claimMediaSession("vod");
         navigator.mediaSession.playbackState = currentlyPlaying ? "playing" : "paused";
       }
     } catch {}
@@ -901,7 +959,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         clearPlayingSource('vod');
       }
       try {
-        if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
+        // Só o dono apaga: desmontar o VOD com o Live tocando no mini
+        // marcava a MediaSession dele como "none".
+        if (isMediaSessionOwner("vod") && typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
           navigator.mediaSession.playbackState = "none";
         }
       } catch {}
@@ -942,7 +1002,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       if (isMiniPlayer) return;
       if (Capacitor.isNativePlatform()) {
         const currentlyPlaying = isEffectiveExternal && !hasEverSynced ? true : !playerStatus.paused;
-        PiP.enter({ isPlaying: currentlyPlaying }).catch(() => {
+        enterPiP('vod', currentlyPlaying).catch(() => {
           if (onSetMiniPlayer) onSetMiniPlayer(true);
           else onTogglePiP?.();
         });
@@ -1308,6 +1368,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const pausedByWakeRef = useRef(false);
   const isPausedRef = useRef(playerStatus.paused);
   isPausedRef.current = playerStatus.paused;
+  const isBufferingRef = useRef(Boolean(playerStatus.buffering));
+  isBufferingRef.current = Boolean(playerStatus.buffering);
   const isEffectiveExternalRef = useRef(isEffectiveExternal);
   isEffectiveExternalRef.current = isEffectiveExternal;
   const hasEverSyncedRef = useRef(hasEverSynced);
@@ -1317,6 +1379,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const suppressControlsUntilRef = useRef(0);
   const lastPlayRetryAtRef = useRef(0);
   const manualPauseAtRef = useRef(0);
+  // Pausa por voz durante loading/transição: reaplicada na fonte nova
+  // até confirmar (ver decidePendingPause).
+  const pendingPauseRef = useRef<PendingPause | null>(null);
+  const activeServerKeyRef = useRef(activeServerKey);
+  activeServerKeyRef.current = activeServerKey;
 
   useEffect(() => {
     onPlaybackPausedChange?.(isEffectiveExternal ? false : playerStatus.paused);
@@ -1350,6 +1417,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     };
 
     const handlePiPControlAction = (e: any) => {
+      // Broadcast VOD+Live: só o dono do PiP (ou a fonte etiquetada no
+      // evento interno) reage — o toggle do mini/PiP do Live não pode
+      // pausar o VOD que está no mini, e vice-versa.
+      if (!shouldHandlePipEvent({ self: "vod", owner: getPipOwner(), eventSource: e?.detail?.source ?? e?.source })) return;
       const action = e?.detail?.action ?? e?.action;
       if (action === "play") {
         applyPiPPlay();
@@ -1385,6 +1456,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     try {
       if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
         const ms = navigator.mediaSession;
+        claimMediaSession("vod");
         ms.setActionHandler("play", applyPiPPlay);
         ms.setActionHandler("pause", applyPiPPause);
         // Fone/controle Bluetooth e notificação: seek e episódio.
@@ -1413,7 +1485,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       window.removeEventListener("playinfinity:app_stopped", pauseForBackground);
       window.removeEventListener("playinfinity:audio_noisy", pauseForBackground);
       try {
-        if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
+        // Só limpa se ainda for o dono: desmontar o VOD não apaga os
+        // handlers do Live que segue tocando (MediaSession é global).
+        if (isMediaSessionOwner("vod") && typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
+          releaseMediaSession("vod");
           const ms = navigator.mediaSession;
           ms.setActionHandler("play", null);
           ms.setActionHandler("pause", null);
@@ -1433,6 +1508,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     try {
       if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
+      if (isMediaSessionOwner("live")) return;
+      claimMediaSession("vod");
       const artworkUrl = posterUrl || backdropUrl || imageUrl;
       navigator.mediaSession.metadata = new MediaMetadata({
         title: isSeries ? `${title} · T${season}:E${episode}` : title,
@@ -1444,6 +1521,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     try {
       if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession?.setPositionState) return;
+      // Tick de posição do VOD no mini não pinta a barra do Live dono.
+      if (isMediaSessionOwner("live")) return;
       const pos = sanitizeMediaPosition({
         durationSec: playerStatus.duration,
         positionSec: playerStatus.currentTime,
@@ -1603,6 +1682,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     switch (action) {
       case 'PLAY': {
         const now = Date.now();
+        pendingPauseRef.current = null;
         lastVoicePlayAtRef.current = now;
         playLockUntilRef.current = now + 2800;
         suppressControlsUntilRef.current = now + 3000;
@@ -1612,14 +1692,32 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setPlayerStatus(p => ({ ...p, paused: false }));
         return;
       }
-      case 'PAUSE':
+      case 'PAUSE': {
+        const now = Date.now();
         playLockUntilRef.current = 0;
         lastVoicePlayAtRef.current = 0;
+        manualPauseAtRef.current = now;
         pausedByWakeRef.current = false;
         cancelOptimisticSeek();
+        // No meio de loading/troca de servidor/episódio o PAUSE cai no
+        // iframe antigo/desmontado e a fonte nova autoplaya: fica
+        // pendente e é reaplicado nos ticks "tocando" dela.
+        if (durationRef.current <= 0 || isBufferingRef.current) {
+          pendingPauseRef.current = {
+            identity: currentIdentityRef.current,
+            serverKey: activeServerKeyRef.current,
+            requestedAtMs: now,
+            lastSentAtMs: now,
+          };
+          // Countdown do próximo episódio congela já: sem tick pausado
+          // (buffering) ele avançava e a pausa pendente expirava na
+          // troca de identidade — episódio novo autoplayava.
+          window.dispatchEvent(new CustomEvent("playinfinity:voice_pause_pending"));
+        }
         sendCommand({ type: "PAUSE" });
         setPlayerStatus(p => ({ ...p, paused: true }));
         return;
+      }
       case 'NEXT_EPISODE':
         pausedByWakeRef.current = false;
         if (isSeries) {
@@ -1628,7 +1726,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         return;
       case 'GO_TO_EPISODE': {
         pausedByWakeRef.current = false;
-        if (nextEpisodePromptSuppressed) return;
+        // Countdown/latch/tela de fim suprimem o card, não a ordem
+        // explícita de ir p/ um episódio (só convidado é bloqueado).
+        if (nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) return;
         const targetEpisode = command?.episode;
         if (
           isSeries &&
@@ -1719,8 +1819,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         const wantDubbed = action === 'AUDIO_DUBBED';
         const describe = (srv: { label?: string; name?: string; badge?: string }) =>
           `${srv.label || ''} ${srv.name || ''} ${srv.badge || ''}`.toLowerCase();
-        const isDubbed = (srv: { label?: string; name?: string; badge?: string }) => /dublado|dublada/.test(describe(srv));
-        const isSubtitled = (srv: { label?: string; name?: string; badge?: string }) => /legendado|legendada|original/.test(describe(srv));
+        // Áudio conhecido vence o badge: BYSE/Saimo tocam cópia dublada
+        // com badge sem "dublado" — só regex trocava de servidor à toa
+        // (e badge "Legendado/Dublado" de anime não prova o áudio atual).
+        type VoiceAudioServer = { label?: string; name?: string; badge?: string; audio?: 'dub' | 'leg' | 'unknown' };
+        const isDubbed = (srv: VoiceAudioServer) =>
+          srv.audio === 'dub' || (srv.audio !== 'leg' && /dublado|dublada/.test(describe(srv)));
+        const isSubtitled = (srv: VoiceAudioServer) =>
+          srv.audio === 'leg' || (srv.audio !== 'dub' && /legendado|legendada|original/.test(describe(srv)));
         const candidates = displayAudioServers.filter(srv => srv.key !== activeServerKey);
         const target =
           candidates.find(srv => (wantDubbed ? isDubbed(srv) && !isSubtitled(srv) : isSubtitled(srv) && !isDubbed(srv))) ||
@@ -1778,7 +1884,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed, nextExplicitNavBlocked]);
 
   const handleWakeWord = useCallback(() => {
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)
@@ -1967,6 +2073,26 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         msgType === "timeupdate"
       ) {
         const data = e.data.data || e.data;
+
+        // Pausa por voz pedida durante loading/transição: reaplica na
+        // fonte nova a cada tick "tocando" até ela confirmar pausada.
+        if (pendingPauseRef.current) {
+          const verdict = decidePendingPause({
+            pending: pendingPauseRef.current,
+            identity: currentIdentityRef.current,
+            serverKey: activeServerKeyRef.current,
+            paused: typeof data.paused === "boolean" ? data.paused : undefined,
+            nowMs: Date.now(),
+          });
+          if (verdict === "send") {
+            pendingPauseRef.current = { ...pendingPauseRef.current, lastSentAtMs: Date.now() };
+            playLockUntilRef.current = 0;
+            sendCommand({ type: "PAUSE" });
+            setPlayerStatus((p) => (p.paused ? p : { ...p, paused: true }));
+          } else if (verdict === "done" || verdict === "expired") {
+            pendingPauseRef.current = null;
+          }
+        }
 
         // Sinal real do player
         const hasRealSignal =
@@ -2447,6 +2573,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     pausedByWakeRef.current = false;
     const now = Date.now();
     if (playerStatus.paused) {
+      pendingPauseRef.current = null;
       playLockUntilRef.current = now + 1800;
       lastPlayRetryAtRef.current = now;
       sendCommand({ type: "PLAY" });
@@ -2456,6 +2583,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       playLockUntilRef.current = 0;
       lastVoicePlayAtRef.current = 0;
       cancelOptimisticSeek();
+      if (playerStatus.duration <= 0 || playerStatus.buffering) {
+        pendingPauseRef.current = {
+          identity: currentIdentityRef.current,
+          serverKey: activeServerKeyRef.current,
+          requestedAtMs: now,
+          lastSentAtMs: now,
+        };
+        window.dispatchEvent(new CustomEvent("playinfinity:voice_pause_pending"));
+      }
       sendCommand({ type: "PAUSE" });
       setPlayerStatus((p) => ({ ...p, paused: true }));
     }
@@ -2585,6 +2721,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
       // focus-trap; Enter segue nativo no botão focado.
       if (showAudioSubtitleModal || showEpisodeDrawer || showSpeedMenu || showShortcutsHelp) return;
+      if (isMiniPlayer) return; // mini: teclado é da página, não do vídeo minimizado
       if (isLocked) return; // tela travada: teclado/controle não age
       if (!!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if (e.key === "Enter") {
@@ -2633,7 +2770,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         case "toggle-help": setShowShortcutsHelp((v) => !v); break;
         case "next-episode": handlePlayNextRef.current?.(); break;
         case "previous-episode":
-          if (!nextEpisodePromptSuppressed && episode > 1) {
+          if (!(nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) && episode > 1) {
             flushProgressRef.current();
             onEpisodeChange?.(episode - 1);
           }
@@ -2725,13 +2862,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Handler unificado para avançar para o próximo episódio ou próximo filme
   const handlePlayNextRef = useRef<() => void>(() => {});
   const handlePlayNext = useCallback(() => {
-    // Countdown/transição do modal já vai avançar: voz/N/clique aqui
-    // avançava de novo (pulava um episódio). Clique duplo idem (latch).
+    // Transição do modal já está avançando (ou convidado): voz/N/
+    // clique aqui avançava de novo (pulava um episódio). Countdown
+    // ativo/cancelado NÃO bloqueia: comando explícito avança na hora
+    // e o countdown morre na troca de identidade. Clique duplo: latch.
     const targetKey = isMovieContinuation && nextMovieInfo
       ? `movie:${nextMovieInfo.id}`
       : `${currentIdentity}->${nextEpisode ? `${nextEpisode.seasonNumber}:${nextEpisode.episode_number}` : episode + 1}`;
     if (shouldBlockNextAdvance({
-      suppressed: nextEpisodePromptSuppressed,
+      suppressed: nextAdvanceBlocked ?? nextEpisodePromptSuppressed,
       targetKey,
       lastTargetKey: nextAdvanceLatchRef.current.targetKey,
       lastAdvanceAtMs: nextAdvanceLatchRef.current.atMs,
@@ -2753,7 +2892,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         onEpisodeChange(episode + 1);
       }
     }
-  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, currentIdentity]);
+  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, nextAdvanceBlocked, currentIdentity]);
   handlePlayNextRef.current = handlePlayNext;
 
   // Handler para dispensar o prompt e ver os créditos completos
@@ -2762,6 +2901,21 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     setIsPromptDismissed(true);
     onNextEpisodePromptDismissed?.();
   }, [onNextEpisodePromptDismissed]);
+
+  // Dispensado não é p/ sempre: seek p/ trás p/ longe do fim rearma o
+  // card (o monitor abaixo retorna cedo com isPromptDismissed e nunca
+  // rearmava — quem voltava p/ rever o fim perdia o "A seguir").
+  useEffect(() => {
+    if (!isPromptDismissed || !hasValidDuration) return;
+    if (shouldRearmNextEpisodePrompt({
+      currentTime: displayCurrentTime,
+      duration,
+      creditsStartSec,
+      isMovieContinuation,
+    })) {
+      setIsPromptDismissed(false);
+    }
+  }, [isPromptDismissed, hasValidDuration, displayCurrentTime, duration, creditsStartSec, isMovieContinuation]);
 
   // Monitora o progresso para ativar o card nos créditos finais (séries ou filmes de franquia)
   // Sem avanço automático: o card fica visível aguardando o clique do usuário

@@ -6,6 +6,7 @@
 import fs from "fs";
 import path from "path";
 import { getVizerDomainOrder, rememberVizerDomain, VIZER_DOMAINS } from "./vizerDomains";
+import { setBoundedMapEntry } from "../utils/boundedCache";
 import {
   loadCatalogs,
   getEncontreiMovieIndex,
@@ -181,7 +182,9 @@ export async function vizerFetchJson(
 
 // Cache de temporadas verificadas no Vizer Live (TTL 30 min)
 const vizerSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vizerSeasonInFlight = new Map<string, Promise<boolean>>();
 const VIZER_SEASON_TTL = 30 * 60 * 1000;
+const VIZER_SEASON_NEGATIVE_TTL = 5 * 60 * 1000;
 
 export async function checkVizerSeason(
   tmdb: string | number,
@@ -197,10 +200,24 @@ export async function checkVizerSeason(
 
   const key = `${numericTmdb}:${numericSeason}`;
   const cached = vizerSeasonCache.get(key);
-  if (cached && Date.now() - cached.timestamp < VIZER_SEASON_TTL) {
+  const cachedTtl = cached?.ok ? VIZER_SEASON_TTL : VIZER_SEASON_NEGATIVE_TTL;
+  if (cached && Date.now() - cached.timestamp < cachedTtl) {
     return cached.ok;
   }
+  const existing = vizerSeasonInFlight.get(key);
+  if (existing) return existing;
+  const job = checkVizerSeasonUncached(key, numericTmdb, numericSeason, serieId);
+  vizerSeasonInFlight.set(key, job);
+  try { return await job; }
+  finally { if (vizerSeasonInFlight.get(key) === job) vizerSeasonInFlight.delete(key); }
+}
 
+async function checkVizerSeasonUncached(
+  key: string,
+  numericTmdb: number,
+  numericSeason: number,
+  serieId: number
+): Promise<boolean> {
   const data = await vizerFetchJson(
     `do=episodesList&id=${serieId}&season=${numericSeason}&audio=Dublado`,
     3000
@@ -217,7 +234,12 @@ export async function checkVizerSeason(
       console.warn(`[checkVizerSeason] TMDB ${numericTmdb} S${numericSeason}: episódios retornados mas nenhum pertence à temporada ${numericSeason}.`);
     }
   }
-  vizerSeasonCache.set(key, { ok, timestamp: Date.now() });
+  // data null = falha transitória de rede/domínio: NÃO cachear como
+  // ausência por 30min (escondia a temporada). Só resposta definitiva
+  // do upstream entra no cache (negativo com TTL curto).
+  if (data && typeof data === "object") {
+    setBoundedMapEntry(vizerSeasonCache, key, { ok, timestamp: Date.now() }, 1000);
+  }
   return ok;
 }
 

@@ -29,9 +29,11 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
     <h4 className="text-white font-bold text-xs uppercase tracking-wider flex items-center gap-1.5">
       <Tv className="w-3.5 h-3.5 text-orange-500" /> Trocar de Canal
     </h4>
-    <button 
+    <button
+      type="button"
       onClick={onClose}
-      className="text-neutral-400 hover:text-white p-1"
+      aria-label="Fechar lista de canais"
+      className="min-h-[44px] min-w-[44px] flex items-center justify-center text-neutral-300 hover:text-white p-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
     >
       <X className="w-3.5 h-3.5" />
     </button>
@@ -42,9 +44,12 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
       const isCurrent = c.id === channel.id;
       return (
         <button
+          type="button"
           key={c.id}
+          aria-current={isCurrent ? 'true' : undefined}
+          aria-label={isCurrent ? `${c.name} (canal atual)` : `Assistir ${c.name}`}
           onClick={() => onSelectChannel(c)}
-          className={`w-full flex items-center gap-3 p-2 rounded-xl text-left transition-all cursor-pointer ${
+          className={`w-full min-h-[44px] flex items-center gap-3 p-2 rounded-xl text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 ${
             isCurrent 
               ? 'bg-orange-600/20 border border-orange-500/50 text-orange-400' 
               : 'hover:bg-white/5 text-neutral-300 hover:text-white border border-transparent'
@@ -59,7 +64,7 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
           </div>
           <div className="flex-1 min-w-0">
             <p className="text-xs font-semibold truncate leading-tight">{c.name}</p>
-            <p className="text-[10px] text-neutral-500 truncate">{c.category}</p>
+            <p className="text-[10px] text-neutral-400 truncate">{c.category}</p>
           </div>
           {isCurrent && (
             <span className="w-2 h-2 rounded-full bg-orange-500 animate-pulse shrink-0"></span>

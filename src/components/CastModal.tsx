@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { useBackInterceptor } from '../hooks/useBackInterceptor';
+import React, { useEffect, useRef, useState } from 'react';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { Cast, Tv, Smartphone, QrCode, MonitorUp, X, MonitorSmartphone, ChevronLeft, Copy, Check, Play } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { Chromecast } from '@caprockapps/capacitor-chromecast';
@@ -8,7 +8,7 @@ import { registerPlugin } from '@capacitor/core';
 const RokuDiscovery = registerPlugin<any>('RokuDiscovery');
 
 import { findMovieByTmdbId, findEpisode, buildMixdropStreamUrl } from '../services/encontreiCatalog';
-import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel } from '../services/webCastSdk';
+import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType } from '../services/webCastSdk';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export interface CastMediaDetails {
@@ -29,24 +29,91 @@ interface CastModalProps {
 }
 
 export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title, mediaDetails, isLive = false, videoElement }) => {
-  // Voltar fecha só o Cast, não o player atrás.
-  useBackInterceptor(true, onClose);
+  // Diálogo de verdade: foco inicial dentro, Tab/setas restritos ao
+  // modal (antes vazavam p/ página/player atrás), Escape/Voltar fecha
+  // só o Cast — o trap registra o interceptor de voltar (LIFO).
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, { active: true, onEscape: onClose });
   const [showQR, setShowQR] = useState(false);
   const [copied, setCopied] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  
+  const [qrFailed, setQrFailed] = useState(false);
+  // Anti-duplo-clique: dois toques abriam dois seletores/intents.
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // Timer de fechar/copiar não pode agir depois de desmontar —
+      // reabrir o Cast em <1,5s fazia o timer velho fechar o novo.
+      timersRef.current.forEach((t) => window.clearTimeout(t));
+      timersRef.current = [];
+    };
+  }, []);
+
+  const later = (fn: () => void, ms: number) => {
+    const t = window.setTimeout(() => { if (mountedRef.current) fn(); }, ms);
+    timersRef.current.push(t);
+  };
+
   const currentUrl = typeof window !== 'undefined' ? window.location.href : '';
 
-  const handleCopyLink = () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(currentUrl).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2500);
-      }).catch(() => {});
+  const handleCopyLink = async () => {
+    // Clipboard API só existe em contexto seguro; em TV/http o clique
+    // antes não fazia nada, em silêncio. Fallback clássico + erro visível.
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(currentUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = currentUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy falhou');
+      }
+      if (!mountedRef.current) return;
+      setCopied(true);
+      later(() => setCopied(false), 2500);
+    } catch {
+      if (mountedRef.current) {
+        setStatusMsg('Não foi possível copiar automaticamente. Copie o endereço da barra do navegador.');
+      }
     }
   };
 
 
+
+  const runExclusive = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  // Fetch com teto: sem timeout, rede pendurada deixava o modal em
+  // "Buscando link..." para sempre (botões mortos, sem erro).
+  const fetchWithTimeout = async (url: string, ms = 15000): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), ms);
+    try {
+      return await fetch(url, { signal: controller.signal });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
 
   // Resolução do link DIRETO do vídeo (a TV e o Web Video Caster não tocam o
   // player embedado — precisam da URL final do stream). Compartilhada pelo
@@ -74,7 +141,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         let gotMixdrop = false;
         if (baseMixdrop) {
           try {
-            const jsonRes = await fetch(`${baseMixdrop}&format=json`);
+            const jsonRes = await fetchWithTimeout(`${baseMixdrop}&format=json`);
             if (jsonRes.ok) {
               const data = await jsonRes.json();
               if (data.videoUrl) {
@@ -91,7 +158,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         if (!gotMixdrop) {
           try {
             const qs = `tmdbId=${mediaDetails.tmdbId}&imdbId=${mediaDetails.imdbId || ''}&mediaType=${mediaDetails.mediaType}&season=${mediaDetails.season || ''}&episode=${mediaDetails.episode || ''}`;
-            const serverRes = await fetch(`/api/find-cast-source?${qs}`);
+            const serverRes = await fetchWithTimeout(`/api/find-cast-source?${qs}`, 25000);
             if (serverRes.ok) {
               const data = await serverRes.json();
               if (data.success && data.url) {
@@ -107,18 +174,27 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     return finalUrl;
   };
 
-  const handleExternalPlayer = async () => {
+  const handleExternalPlayerInner = async () => {
     setStatusMsg("Buscando link direto do vídeo...");
     try {
       const finalUrl = await resolveCastStreamUrl();
+      const absoluteUrl = new URL(finalUrl, window.location.origin).href;
+
+      // Sem link direto (resolução falhou e sobrou a página embed), o
+      // app externo só mostraria erro na TV. Erro honesto aqui.
+      if (!isLive && !isDirectCastUrl(absoluteUrl)) {
+        setStatusMsg("Não foi possível obter o link direto deste título agora. Tente de novo em instantes ou use o Código QR.");
+        return;
+      }
 
       setStatusMsg("Abrindo Web Video Caster...");
-      const absoluteUrl = new URL(finalUrl, window.location.origin).href;
-      
       const castPackage = 'com.instantbits.cast.webvideo';
       const fallbackUrl = `https://play.google.com/store/apps/details?id=${castPackage}`;
+      const parsed = new URL(absoluteUrl);
       const intentPath = absoluteUrl.replace(/^https?:\/\//, '');
-      const intentUrl = `intent://${intentPath}#Intent;package=${castPackage};scheme=https;action=android.intent.action.VIEW;type=video/*;S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end;`;
+      // scheme real da URL: forçar https quebrava stream http-only.
+      const scheme = parsed.protocol.replace(':', '');
+      const intentUrl = `intent://${intentPath}#Intent;package=${castPackage};scheme=${scheme};action=android.intent.action.VIEW;type=video/*;S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end;`;
 
       if (Capacitor.isNativePlatform()) {
         await RokuDiscovery.openIntent({ url: intentUrl });
@@ -127,11 +203,11 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         if (isAndroid) {
           window.location.href = intentUrl;
         } else {
-          window.open(absoluteUrl, '_blank');
+          window.open(absoluteUrl, '_blank', 'noopener,noreferrer');
         }
       }
-      
-      setTimeout(() => {
+
+      later(() => {
         onClose();
       }, 1500);
     } catch (e: any) {
@@ -157,6 +233,11 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
 
     setStatusMsg("Buscando o melhor link do vídeo...");
     const directUrl = await resolveCastStreamUrl();
+    const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
+    if (!isLive && !isDirectCastUrl(absoluteDirectUrl)) {
+      setStatusMsg("Não foi possível obter o link direto deste título agora. Tente de novo em instantes ou use o App Externo de Transmissão.");
+      return true;
+    }
 
     setStatusMsg("Escolha a TV na janela que vai abrir...");
     try {
@@ -190,7 +271,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     return true;
   };
 
-  const handleNativeCast = async () => {
+  const handleNativeCastInner = async () => {
     setStatusMsg(null);
     try {
       if (Capacitor.isNativePlatform()) {
@@ -198,6 +279,20 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         // ⚠️ O initialize nativo lê a chave "appId" (pluginCall.getString("appId")),
         // NÃO "receiverApplicationId" (essa é só do SDK web do Chrome). CC1AD845 é
         // o Default Media Receiver, que o strings.xml do app impõe ao manifest.
+        // VOD: resolve e valida o link direto ANTES do seletor — antes o
+        // usuário escolhia a TV e só então descobria que não havia link
+        // (ou a página embed era enviada como se fosse vídeo).
+        let preResolvedUrl: string | null = null;
+        if (!isLive) {
+          setStatusMsg("Preparando vídeo para a TV...");
+          const directUrl = await resolveCastStreamUrl();
+          const baseOrigin = getApiBaseUrl() || window.location.origin;
+          preResolvedUrl = directUrl ? new URL(directUrl, baseOrigin).href : null;
+          if (!preResolvedUrl || !isDirectCastUrl(preResolvedUrl)) {
+            setStatusMsg("Não foi possível obter o link direto de transmissão para este título. Tente de novo em instantes ou use o App Externo de Transmissão.");
+            return;
+          }
+        }
         setStatusMsg("Iniciando Chromecast...");
         try {
           await Chromecast.initialize({ appId: 'CC1AD845' });
@@ -243,20 +338,12 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             return;
           }
         } else {
-          setStatusMsg("Preparando vídeo para a TV...");
-          const directUrl = await resolveCastStreamUrl();
-          if (!directUrl) {
-            setStatusMsg("Não foi possível obter o link direto de transmissão para este título.");
-            return;
-          }
-          const baseOrigin = getApiBaseUrl() || window.location.origin;
-          const absoluteUrl = new URL(directUrl, baseOrigin).href;
-          const isHls = /\.m3u8(\?|#|$)/i.test(absoluteUrl);
+          const absoluteUrl = preResolvedUrl as string;
           setStatusMsg("Iniciando transmissão na TV...");
           try {
             await anyCast.loadMedia({
               contentId: absoluteUrl,
-              contentType: isHls ? 'application/x-mpegURL' : 'video/mp4',
+              contentType: castContentType(absoluteUrl, false),
               streamType: 'buffered',
               autoPlay: true,
               metadata: { title: title || 'Play Infinity' }
@@ -290,7 +377,10 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             onClose();
             return;
           } catch (err: any) {
-            if (err?.name === 'NotFoundError' || err?.name === 'AbortError') return;
+            // Abort = usuário cancelou o seletor (silêncio). NotFound =
+            // nenhum dispositivo: segue p/ AirPlay/Presentation e, se
+            // nada houver, a mensagem final explica (antes era silêncio).
+            if (err?.name === 'AbortError') return;
           }
         }
         if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
@@ -307,7 +397,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
           onClose();
           return;
         } catch (err: any) {
-          if (err?.name === 'NotFoundError' || err?.name === 'AbortError') return;
+          if (err?.name === 'AbortError') return;
         }
       }
 
@@ -317,31 +407,39 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     }
   };
 
+  const handleExternalPlayer = () => { void runExclusive(handleExternalPlayerInner); };
+  const handleNativeCast = () => { void runExclusive(handleNativeCastInner); };
+
   return (
     <div
       onClick={(e) => {
         e.stopPropagation();
         onClose();
       }}
-      className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200 pointer-events-auto"
+      className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] overflow-y-auto animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cast-modal-title"
+        aria-busy={busy}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm bg-[#161616]/95 border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-4 text-center animate-in zoom-in-95 duration-200"
+        className="w-full max-w-sm max-h-full overflow-y-auto bg-[#161616]/95 border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-4 text-center animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
       >
         <div className="w-12 h-12 rounded-full bg-orange-500/10 border border-orange-500/20 flex items-center justify-center mx-auto text-orange-500">
           <Cast className="w-6 h-6 stroke-[1.8]" />
         </div>
 
         <div>
-          <h3 className="text-base font-bold text-white">Assistir na Smart TV</h3>
+          <h3 id="cast-modal-title" className="text-base font-bold text-white">Assistir na Smart TV</h3>
           <p className="text-xs text-neutral-400 mt-1 px-2">
             Escolha como prefere transmitir ou abrir na sua TV:
           </p>
         </div>
 
         {statusMsg && (
-          <div className="p-2.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-left text-amber-200 text-xs">
+          <div role="status" aria-live="polite" className="p-2.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-left text-amber-200 text-xs">
             {statusMsg}
           </div>
         )}
@@ -349,8 +447,10 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         {!showQR ? (
           <div className="space-y-2 mt-3 text-left">
             <button
+              type="button"
+              disabled={busy}
               onClick={handleNativeCast}
-              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group"
+              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group disabled:opacity-60 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
             >
               <div className="w-8 h-8 rounded-lg bg-orange-500/15 flex items-center justify-center shrink-0">
                 <MonitorUp className="w-4 h-4 text-orange-400 group-hover:scale-110 transition-transform" />
@@ -366,8 +466,10 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             </button>
             
             <button
+              type="button"
+              disabled={busy}
               onClick={handleExternalPlayer}
-              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group"
+              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group disabled:opacity-60 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
             >
               <div className="w-8 h-8 rounded-lg bg-purple-500/15 flex items-center justify-center shrink-0">
                 <Tv className="w-4 h-4 text-purple-400 group-hover:scale-110 transition-transform" />
@@ -379,11 +481,13 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             </button>
 
             <button
+              type="button"
+              disabled={busy}
               onClick={() => {
                 setStatusMsg(null);
                 setShowQR(true);
               }}
-              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group"
+              className="w-full flex items-center gap-3 p-3 rounded-xl bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700 transition-colors cursor-pointer group disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
             >
               <div className="w-8 h-8 rounded-lg bg-emerald-500/15 flex items-center justify-center shrink-0">
                 <QrCode className="w-4 h-4 text-emerald-400 group-hover:scale-110 transition-transform" />
@@ -400,12 +504,12 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               </div>
               <div>
                 <div className="text-sm font-semibold text-neutral-300">AirPlay (iPhone) / Smart View</div>
-                <div className="text-[10px] text-neutral-500">Arraste a central de atalhos do seu celular</div>
+                <div className="text-[10px] text-neutral-400">Arraste a central de atalhos do seu celular</div>
               </div>
             </div>
 
             <div className="mt-4 text-center px-1">
-              <p className="text-[10px] leading-tight text-neutral-500 font-medium">
+              <p className="text-[10px] leading-tight text-neutral-400 font-medium">
                 Dica: Arraste a barra do seu celular e use a Smart View ou Transmitir Tela.
               </p>
             </div>
@@ -413,19 +517,29 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         ) : (
           <div className="space-y-3 mt-2">
             <div className="bg-white p-3.5 rounded-xl mx-auto w-fit flex flex-col items-center shadow-lg">
-              <img 
-                src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(currentUrl)}`} 
-                alt="QR Code" 
-                className="w-36 h-36 rounded-lg"
-              />
+              {!qrFailed ? (
+                <img
+                  src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(currentUrl)}`}
+                  alt="Código QR com o endereço desta página para abrir na TV"
+                  onError={() => setQrFailed(true)}
+                  className="w-36 h-36 rounded-lg"
+                />
+              ) : (
+                // QR é de serviço externo: sem rede ele quebrava em ícone
+                // vazio. O endereço em texto resolve do mesmo jeito.
+                <p className="w-36 min-h-36 flex items-center text-black text-[11px] font-bold text-center break-all">
+                  {currentUrl}
+                </p>
+              )}
               <p className="text-black text-[10px] font-bold mt-2 text-center max-w-[160px]">
                 Aponte a câmera do celular ou da TV
               </p>
             </div>
 
             <button
+              type="button"
               onClick={handleCopyLink}
-              className="w-full py-2 px-3 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-200 text-xs rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-[44px] py-2 px-3 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-200 text-xs rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-neutral-400" />}
               <span>{copied ? "Link Copiado!" : "Copiar Link para o Navegador da TV"}</span>
@@ -434,6 +548,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         )}
 
         <button
+          type="button"
           onClick={() => {
             if (showQR) {
               setShowQR(false);
@@ -441,7 +556,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               onClose();
             }
           }}
-          className="w-full py-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white font-semibold text-xs sm:text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
+          className="w-full min-h-[44px] py-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white font-semibold text-xs sm:text-sm transition-colors cursor-pointer flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
         >
           {showQR ? <ChevronLeft className="w-4 h-4" /> : null}
           {showQR ? 'Voltar' : 'Fechar'}

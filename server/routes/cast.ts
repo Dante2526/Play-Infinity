@@ -1,18 +1,25 @@
 import { Router } from "express";
 import axios from "axios";
 import * as cheerio from "cheerio";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 
   router.get("/api/find-cast-source", async (req, res) => {
     try {
-      const tmdbId = req.query.tmdbId as string;
-      const mediaType = req.query.mediaType as string;
-      const season = req.query.season as string;
-      const episode = req.query.episode as string;
+      const tmdbId = String(req.query.tmdbId || "");
+      const mediaType = String(req.query.mediaType || "");
+      const season = Number(req.query.season || 1);
+      const episode = Number(req.query.episode || 1);
+      const imdbId = String(req.query.imdbId || "");
 
-      if (!tmdbId || !mediaType) {
-        return res.status(400).json({ success: false, error: "Parâmetros obrigatórios faltando" });
+      // Parâmetros iam crus para as URLs upstream (path/query injection).
+      if (!/^[1-9]\d{0,9}$/.test(tmdbId) ||
+          !["movie", "series", "tv"].includes(mediaType) ||
+          (imdbId && !/^tt\d{5,12}$/.test(imdbId)) ||
+          !Number.isInteger(season) || season < 1 || season > 999 ||
+          !Number.isInteger(episode) || episode < 1 || episode > 9999) {
+        return res.status(400).json({ success: false, error: "Parâmetros inválidos" });
       }
 
       // Mesma heurística do watchplayer para checar página não encontrada
@@ -45,8 +52,11 @@ const router = Router();
               "Referer": new URL(url).origin
             }
           });
+          // Timeout cobre também o corpo e a leitura é limitada:
+          // antes clearTimeout vinha antes do text() sem teto.
+          const { text, exceeded } = await readTextWithCap(response, 1024 * 1024);
           clearTimeout(id);
-          const text = await response.text();
+          if (exceeded) return false;
           return !isCheckUnavailable(text, url, response.status);
         } catch (e) {
           return false;
@@ -54,7 +64,7 @@ const router = Router();
       };
 
       // 1. Tentar WatchPlayer
-      const movieId = req.query.imdbId ? req.query.imdbId as string : tmdbId;
+      const movieId = imdbId || tmdbId;
       const wpUrl = `https://v2.watchplay.shop/${mediaType === "movie" ? "movie" : "tvshow"}/${mediaType === "movie" ? movieId : tmdbId}${mediaType === "series" ? `/${season}/${episode}` : ""}`;
       const isWpOk = await checkUrl(wpUrl);
       if (isWpOk) {
@@ -71,7 +81,7 @@ const router = Router();
 
       return res.json({ success: false, error: "Nenhum servidor direto retornou player válido" });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: "Erro interno" });
     }
   });
 

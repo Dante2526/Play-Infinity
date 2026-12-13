@@ -2,12 +2,15 @@ import React, { useState, useEffect } from "react";
 import { ArrowDownToLine, X, ExternalLink, CheckCircle2, Zap } from "lucide-react";
 import { getActiveDownload, dismissActiveDownload, ActiveDownload } from "../services/downloadService";
 import { BidirectionalProgressBar } from "./BidirectionalProgressBar";
+import { useKidsProfile } from "../hooks/useKidsProfile";
+import { isDownloadVisibleToProfile, readActiveProfileId } from "../services/profileScope";
 
 interface FloatingDownloadWidgetProps {
   onNavigateToDownloads?: () => void;
 }
 
 export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownloadWidgetProps) {
+  const kidsProfile = useKidsProfile();
   const [activeDownload, setActiveDownload] = useState<ActiveDownload | null>(() => getActiveDownload());
 
   useEffect(() => {
@@ -21,7 +24,8 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
     };
   }, []);
 
-  if (!activeDownload) return null;
+  // Download de outro perfil não aparece no perfil criança.
+  if (!activeDownload || !isDownloadVisibleToProfile(activeDownload.profileId, readActiveProfileId(), kidsProfile)) return null;
 
   const isError = activeDownload.status === "error";
   const isCompleted = !isError && (activeDownload.status === "completed" || activeDownload.progress >= 100);

@@ -107,6 +107,7 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -139,6 +140,10 @@ export function FavoritesPage({
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
   const [typeFilter, setTypeFilter] = useState<'all' | 'series' | 'movies'>('all');
+  // Perfil criança: favorito de perfil convertido/adulto não aparece;
+  // play passa pelos detalhes (gate de classificação), nunca direto.
+  const kidsProfile = useKidsProfile();
+  const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
 
   // Resolve favoritos completos (catálogo estático + TMDB para itens fora do catálogo local)
   useEffect(() => {
@@ -166,7 +171,7 @@ export function FavoritesPage({
     };
   }, []);
 
-  const filteredItems = favoriteItems.filter(item => {
+  const filteredItems = visibleFavoriteItems.filter(item => {
     if (typeFilter === 'series') return item.type === 'series';
     if (typeFilter === 'movies') return item.type === 'movie';
     return true;
@@ -180,8 +185,8 @@ export function FavoritesPage({
     setFavoriteItems(prev => prev.filter(item => item.id !== id && item.tmdbId !== id));
   };
 
-  const seriesCount = favoriteItems.filter(i => i.type === 'series').length;
-  const movieCount = favoriteItems.filter(i => i.type === 'movie').length;
+  const seriesCount = visibleFavoriteItems.filter(i => i.type === 'series').length;
+  const movieCount = visibleFavoriteItems.filter(i => i.type === 'movie').length;
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-24 text-white">
@@ -230,7 +235,7 @@ export function FavoritesPage({
                   : 'bg-white/5 hover:bg-white/10 text-neutral-300'
               }`}
             >
-              Todos ({favoriteItems.length})
+              Todos ({visibleFavoriteItems.length})
             </button>
             <button
               onClick={() => setTypeFilter('series')}
@@ -263,7 +268,8 @@ export function FavoritesPage({
               return (
                 <div 
                   key={item.id} 
-                  tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
+                  tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
+                  onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
                   className="relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300 group cursor-pointer aspect-[2/3] flex flex-col justify-between"
                 >
                   <img 
@@ -303,6 +309,7 @@ export function FavoritesPage({
                     <div 
                       tabIndex={0} role="button" onClick={(e) => {
                         e.stopPropagation();
+                        if (kidsProfile) { onItemClick(item.id, item); return; }
                         onPlay?.(
                           item.title, 
                           item.playerUrl, 

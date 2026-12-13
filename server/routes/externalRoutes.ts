@@ -207,7 +207,7 @@ router.post("/api/admin/external-sync-saimo", async (_req, res) => {
       durationMs: result.durationMs,
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || "Erro interno no sync." });
+    return res.status(500).json({ success: false, error: "Erro interno no sync." });
   }
 });
 
@@ -219,7 +219,7 @@ router.get("/api/admin/external-catalog", (_req, res) => {
     const stats = externalCatalogStats();
     return res.json({ success: true, ...stats });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || "Erro interno." });
+    return res.status(500).json({ success: false, error: "Erro interno." });
   }
 });
 
@@ -310,7 +310,6 @@ router.get('/api/embed-probe', async (req, res) => {
   } catch (err) {
     res.status(500).set('Cache-Control', 'no-store').json({
       error: 'probe_failed',
-      message: err instanceof Error ? err.message : String(err),
     });
   }
 });
@@ -357,7 +356,7 @@ router.post('/api/admin/external-channel-probe-all', async (req, res) => {
     }
     return res.json({ success: true, ...result });
   } catch (err: any) {
-    return res.status(502).json({ success: false, error: 'Não foi possível sondar as fontes do canal: ' + (err?.message || String(err)) });
+    return res.status(502).json({ success: false, error: 'Não foi possível sondar as fontes do canal.' });
   }
 });
 

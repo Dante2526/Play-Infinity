@@ -138,6 +138,7 @@ export function nextEpisodeCandidates(
 }
 
 export interface SmartDownloadSeed {
+  profileId?: string;
   tmdbId: number;
   title: string;
   season: number;
@@ -149,6 +150,7 @@ export interface SmartDownloadSeed {
 }
 
 export interface SmartPlanDownloadItem {
+  profileId?: string;
   id: string;
   tmdbId: number;
   title: string;
@@ -197,6 +199,8 @@ export function planSmartDownloads(input: {
   seeds?: Record<string, SmartDownloadSeed>;
   /** id do próximo episódio -> timestamp da última tentativa. */
   attempts?: Record<string, number>;
+  /** ids apagados manualmente pelo usuário: o automático nunca rebaixa. */
+  excludedIds?: string[];
   now: number;
 }): SmartPlan {
   const watched = new Set([
@@ -210,6 +214,7 @@ export function planSmartDownloads(input: {
 
   const seeds: Record<string, SmartDownloadSeed> = { ...(input.seeds || {}) };
   const downloadedIds = new Set((input.downloads || []).map((d) => d.id));
+  const excludedIds = new Set(input.excludedIds || []);
 
   for (const item of input.downloads || []) {
     if (item.type !== "series" || !item.season || !item.episode) continue;
@@ -221,6 +226,7 @@ export function planSmartDownloads(input: {
       (item.season === prev.season && item.episode > prev.episode);
     if (isFurther) {
       seeds[k] = {
+        profileId: item.profileId,
         tmdbId: item.tmdbId,
         title: item.title,
         season: item.season,
@@ -237,9 +243,14 @@ export function planSmartDownloads(input: {
   if (input.prefs.smartNextEpisode) {
     for (const seed of Object.values(seeds)) {
       if (!watched.has(keyOf(seed.tmdbId, seed.season, seed.episode))) continue;
-      const candidates = nextEpisodeCandidates(seed.season, seed.episode).filter(
+      const allCandidates = nextEpisodeCandidates(seed.season, seed.episode);
+      // Próximo episódio apagado manualmente: não rebaixa ele nem pula
+      // para a estreia da temporada seguinte por cima da decisão.
+      if (allCandidates[0] && excludedIds.has(downloadIdOf(seed.tmdbId, allCandidates[0].season, allCandidates[0].episode))) continue;
+      const candidates = allCandidates.filter(
         (c) =>
           !downloadedIds.has(downloadIdOf(seed.tmdbId, c.season, c.episode)) &&
+          !excludedIds.has(downloadIdOf(seed.tmdbId, c.season, c.episode)) &&
           !watched.has(keyOf(seed.tmdbId, c.season, c.episode)),
       );
       if (candidates.length === 0) continue;
@@ -283,6 +294,8 @@ export type TravelItemStatus =
   | "expired";
 
 export interface TravelQueueItem {
+  /** Perfil dono (criança só vê a própria fila; legado sem dono = adulto). */
+  profileId?: string;
   /** Mesmo id do download (`tv:{tmdb}:{s}:{e}` / `movie:{tmdb}`). */
   id: string;
   tmdbId: number;
@@ -385,6 +398,7 @@ export function normalizeTravelQueue(raw: unknown): TravelQueueItem[] {
     seen.add(id);
     const validityDays = Number(item.validityDays);
     out.push({
+      profileId: typeof item.profileId === "string" && item.profileId ? item.profileId : undefined,
       id,
       tmdbId,
       title: typeof item.title === "string" ? item.title : "",

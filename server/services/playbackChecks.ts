@@ -1,5 +1,8 @@
 // Checks de disponibilidade VIP Player / WatchPlayer extraídos de
 // encontreiLookup.ts (refatoração Fase 2, sem mudança de comportamento).
+import { setBoundedMapEntry } from "../utils/boundedCache";
+import { readTextWithCap } from "../utils/httpSecurity";
+
 // Caches e deduplicação in-flight vivem aqui como singletons de módulo;
 // encontreiLookup re-exporta as funções para preservar imports existentes.
 
@@ -9,6 +12,9 @@ const vipSeasonInFlight = new Map<string, Promise<boolean>>();
 const vipMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
 const vipMovieInFlight = new Map<string, Promise<boolean>>();
 const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
+const watchPlayerMovieInFlight = new Map<string, Promise<boolean>>();
+// Teto rígido: chave é tmdbId enumerável pelo cliente; sem teto o Map
+// crescia até o OOM do worker (só expiração preguiçosa não poda).
 const VIP_SEASON_TTL = 30 * 60 * 1000;
 const VIP_NEGATIVE_TTL = 5 * 60 * 1000;
 
@@ -63,13 +69,14 @@ export async function checkVipSeason(
       });
       if (!res.ok) {
         clearTimeout(timeout);
-        if (res.status !== 429 && res.status < 500) vipSeasonCache.set(key, { ok: false, timestamp: Date.now() });
+        if (res.status !== 429 && res.status < 500) setBoundedMapEntry(vipSeasonCache, key, { ok: false, timestamp: Date.now() }, 1000);
         return false;
       }
-      const html = await res.text();
+      const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
+      if (htmlExceeded) { clearTimeout(timeout); return false; }
       clearTimeout(timeout);
       const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-      vipSeasonCache.set(key, { ok, timestamp: Date.now() });
+      setBoundedMapEntry(vipSeasonCache, key, { ok, timestamp: Date.now() }, 1000);
       return ok;
     } catch {
       return false; // transitório (timeout/rede): não cacheia ausência
@@ -103,13 +110,14 @@ export async function checkVipMovie(
       });
       if (!res.ok) {
         clearTimeout(timeout);
-        if (res.status !== 429 && res.status < 500) vipMovieCache.set(key, { ok: false, timestamp: Date.now() });
+        if (res.status !== 429 && res.status < 500) setBoundedMapEntry(vipMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
         return false;
       }
-      const html = await res.text();
+      const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
+      if (htmlExceeded) { clearTimeout(timeout); return false; }
       clearTimeout(timeout);
       const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-      vipMovieCache.set(key, { ok, timestamp: Date.now() });
+      setBoundedMapEntry(vipMovieCache, key, { ok, timestamp: Date.now() }, 1000);
       return ok;
     } catch {
       return false; // transitório (timeout/rede): não cacheia ausência
@@ -176,7 +184,8 @@ export async function verifyWatchPlayerHtmlStreamVerdict(
     if (res.status === 429 || res.status >= 500) return "unknown";
     if (isHls) {
       if (res.status !== 200) return "dead";
-      const body = await res.text();
+      const { text: body, exceeded: bodyExceeded } = await readTextWithCap(res, 512 * 1024);
+      if (bodyExceeded) return "unknown";
       return body.includes("#EXTM3U") ? "live" : "dead";
     }
     if (res.status !== 200 && res.status !== 206) return "dead";
@@ -206,6 +215,20 @@ export async function checkWatchPlayerMovie(
   if (cached && Date.now() - cached.timestamp < VIP_SEASON_TTL) {
     return cached.ok;
   }
+  // Dedup inflight (os checks VIP já tinham; este disparava um fetch
+  // por viewer simultâneo do mesmo filme).
+  const existing = watchPlayerMovieInFlight.get(key);
+  if (existing) return existing;
+  const job = checkWatchPlayerMovieUncached(key, tmdb);
+  watchPlayerMovieInFlight.set(key, job);
+  try { return await job; }
+  finally { if (watchPlayerMovieInFlight.get(key) === job) watchPlayerMovieInFlight.delete(key); }
+}
+
+async function checkWatchPlayerMovieUncached(
+  key: string,
+  tmdb: string | number
+): Promise<boolean> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2500);
@@ -218,16 +241,17 @@ export async function checkWatchPlayerMovie(
       redirect: "follow",
     });
     if (res.status === 200) {
-      const text = await res.text();
+      const { text, exceeded: textExceeded } = await readTextWithCap(res, 1024 * 1024);
+      if (textExceeded) { clearTimeout(timeout); return false; }
       clearTimeout(timeout);
       const verdict = await verifyWatchPlayerHtmlStreamVerdict(text, 2200);
       const ok = verdict === "live";
       // Unknown (timeout de CDN) não cacheia ausência por 30min.
-      if (verdict !== "unknown") watchPlayerMovieCache.set(key, { ok, timestamp: Date.now() });
+      if (verdict !== "unknown") setBoundedMapEntry(watchPlayerMovieCache, key, { ok, timestamp: Date.now() }, 1000);
       return ok;
     }
     clearTimeout(timeout);
-    if (res.status !== 429 && res.status < 500) watchPlayerMovieCache.set(key, { ok: false, timestamp: Date.now() });
+    if (res.status !== 429 && res.status < 500) setBoundedMapEntry(watchPlayerMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
     return false;
   } catch {
     return false;

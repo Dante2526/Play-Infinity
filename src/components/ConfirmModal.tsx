@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React, { useRef } from 'react';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { AlertTriangle, Trash2, RotateCcw, HelpCircle, X, Loader2 } from 'lucide-react';
 
 export interface ConfirmModalProps {
@@ -26,16 +27,16 @@ export function ConfirmModal({
   onConfirm,
   onCancel
 }: ConfirmModalProps) {
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !loading) {
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, loading, onCancel]);
+  // Trap gerenciado: foco inicial no Cancelar (ação segura), Tab/setas
+  // restritos ao diálogo e Escape/Voltar fecha SÓ a confirmação — o
+  // handler bubble antigo nunca disparava (useSmartTV captura Escape
+  // antes e o voltar navegava a tela atrás do modal).
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, {
+    active: isOpen,
+    initialFocus: '[data-confirm-cancel="true"]',
+    onEscape: () => { if (!loading) onCancel(); },
+  });
 
   if (!isOpen) return null;
 
@@ -76,8 +77,10 @@ export function ConfirmModal({
       }}
     >
       <div
-        role="dialog"
+        ref={dialogRef}
+        role="alertdialog"
         aria-modal="true"
+        aria-label={title}
         className="bg-[#1c1c1e] border border-white/10 rounded-2xl sm:rounded-3xl p-5 sm:p-6 max-w-sm sm:max-w-md w-full shadow-2xl relative space-y-4 animate-scale-up"
         onClick={(e) => e.stopPropagation()}
       >
@@ -95,9 +98,11 @@ export function ConfirmModal({
           </div>
           <button
             type="button"
+            data-confirm-cancel="true"
             onClick={onCancel}
             disabled={loading}
-            className="p-1.5 text-white/40 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
+            aria-label="Fechar"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 text-white/60 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
             title="Fechar"
           >
             <X className="w-4 h-4" />
@@ -113,6 +118,7 @@ export function ConfirmModal({
         <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/5">
           <button
             type="button"
+            data-confirm-cancel="true"
             onClick={onCancel}
             disabled={loading}
             className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer min-h-[44px] disabled:opacity-40"

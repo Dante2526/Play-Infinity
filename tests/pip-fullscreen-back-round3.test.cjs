@@ -129,7 +129,9 @@ test('sub-modais são donos do voltar (fecham só eles, não o player)', () => {
     'src/components/live/LiveChannelDrawer.tsx',
     'src/components/player/WatchPartyPanel.tsx',
   ]) {
-    assert.match(read(f), /useBackInterceptor\(/, f);
+    // CastModal (rodada 6) usa useFocusTrap, que registra o mesmo
+    // interceptor de voltar internamente (hooks/useFocusTrap).
+    assert.match(read(f), /useBackInterceptor\(|useFocusTrap\(/, f);
   }
   const hook = read('src/hooks/useBackInterceptor.ts');
   assert.match(hook, /registerBackInterceptor/);

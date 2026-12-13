@@ -33,11 +33,16 @@ export interface SentinelStatusData {
   monitoredCounts: {
     channelsTotal: number;
     channelsDown: number;
+    channelsSuspect?: number;
+    dismissedDown?: number;
     pendingBugs: number;
     cookieOk: boolean;
     vizerOk?: boolean;
     activeAdmins: number;
   };
+  badge?: { channelsDown: number; dismissedDown: number; total: number };
+  suspects?: Array<{ channelId: string }>;
+  instance?: { stale?: boolean; shared?: boolean };
   isProbing: boolean;
   /** Última remoção automática de canais mortos (backend, letra H). */
   autoRemoved?: {
@@ -302,9 +307,22 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
     return () => clearInterval(interval);
   }, [fetchStatus]);
 
-  const rawMood = status?.mood || "happy";
   const alerts = status?.activeAlerts || [];
   const alertCount = alerts.length;
+  // Verdade na UI: sem status (fetch falhou/401), snapshot velho, canal
+  // suspeito/inconclusivo ou queda dispensada NÃO é "100% Online".
+  const statusUnknown = !status;
+  const statusStale =
+    status?.instance?.stale === true ||
+    (!!status && status.lastCheckTime > 0 && Date.now() - status.lastCheckTime > 45 * 60 * 1000);
+  const suspectCount = status?.suspects?.length ?? status?.monitoredCounts?.channelsSuspect ?? 0;
+  const dismissedCount = status?.badge?.dismissedDown ?? status?.monitoredCounts?.dismissedDown ?? 0;
+  const rawMood =
+    statusUnknown || statusStale
+      ? "warning"
+      : status!.mood === "happy" && (suspectCount > 0 || dismissedCount > 0)
+        ? "warning"
+        : status!.mood;
 
   // Modo noturno automático (00:00 às 06:00) quando está tudo 100% online
   // Permite também testar imediatamente via query param ?byte=sleep ou ?byte=blue
@@ -318,7 +336,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
       return h >= 0 && h < 6;
     }
   })();
-  const mood: "happy" | "warning" | "alert" | "sleep" = (rawMood === "happy" && alertCount === 0 && isNightHour) ? "sleep" : rawMood;
+  const mood: "happy" | "warning" | "alert" | "sleep" = (rawMood === "happy" && alertCount === 0 && suspectCount === 0 && dismissedCount === 0 && !statusUnknown && !statusStale && isNightHour) ? "sleep" : rawMood;
 
   // Mantém o Byte dentro da tela quando o balão de alertas aparece/some
   // (a altura do aside muda e o botão pode encostar na borda)
@@ -495,7 +513,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               )}
             </div>
             <span className="text-[10px] text-white/50 leading-tight">
-              {mood === "alert" ? "Quedas detectadas" : mood === "warning" ? "Requer atenção" : mood === "sleep" ? "Modo Noturno (Zzz)" : "100% Online"}
+              {mood === "alert" ? "Quedas detectadas" : statusUnknown ? "Sem status" : statusStale ? "Status velho" : mood === "warning" ? "Requer atenção" : mood === "sleep" ? "Modo Noturno (Zzz)" : "100% Online"}
             </span>
           </div>
         </button>
@@ -532,8 +550,16 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               </div>
               <div className="flex-1 min-w-0">
                 <p className="text-white text-xs leading-relaxed font-medium">
-                  {mood === "sleep"
+                  {statusUnknown
+                    ? "Não consegui ler meu status agora, chefe — não vou fingir que está tudo bem. Tente Testar Agora ou recarregue o painel."
+                    : statusStale
+                    ? "Meu último status está velho, chefe — a verificação pode estar parada. Não confie no verde até a próxima bateria."
+                    : mood === "sleep"
                     ? "Zzz... Modo Noturno ativo. Sistema calmo e monitorando tudo nos bastidores, chefe!"
+                    : alertCount === 0 && suspectCount > 0
+                    ? `Sem queda confirmada, chefe, mas ${suspectCount} canal(is) estão inconclusivos/suspeitos — ainda sem prova de que estão no ar.`
+                    : alertCount === 0 && dismissedCount > 0
+                    ? `Sem alerta visível, chefe, mas ${dismissedCount} canal(is) fora do ar estão dispensados por você.`
                     : alertCount === 0
                     ? "Tudo funcionando perfeitamente, chefe! Todos os canais, bugs e conexões estão sob controle."
                     : alertCount === 1
@@ -549,6 +575,11 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-[10px] text-white/40 block mt-1">
                     Removi {status.autoRemoved.count} canal(is) morto(s) da lista do cliente
                     {" "}({new Date(status.autoRemoved.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}).
+                  </span>
+                ) : null}
+                {status?.autoRemoved?.heldSources && status.autoRemoved.heldSources.length > 0 ? (
+                  <span className="text-[10px] text-amber-300/80 block mt-1">
+                    Guarda anti-catástrofe segurando: {status.autoRemoved.heldSources.map((h) => `${h.sourceLabel} ${h.confirmedDown}/${h.total}`).join(" · ")} — parece queda da fonte, nada removido em massa.
                   </span>
                 ) : null}
                 {status?.playHealth && status.playHealth.plays > 0 ? (
@@ -622,7 +653,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                       }}
                       className="mt-2 w-full py-1.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-98 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-all"
                     >
-                      <span>Abrir na Aba {al.actionTab === "channels" ? "TV Ao Vivo" : al.actionTab === "bugs" ? "Bugs" : "Scrapers"}</span>
+                      <span>Abrir na Aba {al.actionTab === "channels" ? "TV Ao Vivo" : al.actionTab === "bugs" ? "Bugs" : al.actionTab === "deploy" ? "Deploy" : al.actionTab === "users" ? "Usuários" : "Saúde"}</span>
                       <ChevronRight className="w-3.5 h-3.5 text-orange-400" />
                     </button>
                   </div>
@@ -635,7 +666,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-white/40 text-[10px]">TV Ao Vivo</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-white font-bold text-xs">{status?.monitoredCounts?.channelsTotal || 39} Canais OK</span>
+                    <span className="text-white font-bold text-xs">{status ? `${Math.max(0, status.monitoredCounts.channelsTotal - status.monitoredCounts.channelsDown - suspectCount)}/${status.monitoredCounts.channelsTotal} Canais OK` : "Sem status"}</span>
                   </div>
                 </div>
 
@@ -643,7 +674,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-white/40 text-[10px]">Bugs Pendentes</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-white font-bold text-xs">0 Pendentes</span>
+                    <span className="text-white font-bold text-xs">{status ? `${status.monitoredCounts.pendingBugs} Pendentes` : "Sem status"}</span>
                   </div>
                 </div>
 
@@ -651,7 +682,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-white/40 text-[10px]">Vizer & Encontrei</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-white font-bold text-xs truncate">Domínios 100%</span>
+                    <span className="text-white font-bold text-xs truncate">{!status ? "Sem status" : status.monitoredCounts.cookieOk && status.monitoredCounts.vizerOk !== false ? "Domínios OK" : "Verificar domínios"}</span>
                   </div>
                 </div>
 
@@ -659,7 +690,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-white/40 text-[10px]">Dispositivos Admin</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <Bell className="w-3.5 h-3.5 text-purple-400" />
-                    <span className="text-white font-bold text-xs">{status?.monitoredCounts?.activeAdmins || 1} Registrado(s)</span>
+                    <span className="text-white font-bold text-xs">{status ? `${status.monitoredCounts.activeAdmins} Registrado(s)` : "Sem status"}</span>
                   </div>
                 </div>
               </div>

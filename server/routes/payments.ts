@@ -48,10 +48,16 @@ router.post("/api/create-subscription", async (req, res) => {
       });
     }
 
-    // E-mail: prioriza e-mail verificado do token ou fornecido no body com fallback
-    const email = userEmail || (req.body.email || "").trim();
+    // E-mail da cobrança é o da conta autenticada (token). O e-mail do body
+    // é editável no checkout: aceitá-lo permitia criar/pendurar a assinatura
+    // no cliente Asaas de outra pessoa (busca de cliente é por e-mail) e
+    // mandar a fatura p/ endereço alheio. Body só é fallback sem e-mail no token.
+    const email = userEmail || (typeof req.body.email === "string" ? req.body.email.trim() : "");
     const { name, cpfCnpj, creditCard, creditCardHolderInfo, billingType = "UNDEFINED" } = req.body;
     if (!email) return res.status(400).json({ error: "E-mail obrigatório para emissão da cobrança." });
+    if (!["PIX", "CREDIT_CARD", "UNDEFINED"].includes(billingType)) {
+      return res.status(400).json({ success: false, error: "Forma de pagamento inválida." });
+    }
 
     const baseUrl = getAsaasBaseUrl();
     const headers = getAsaasHeaders();
@@ -68,6 +74,7 @@ router.post("/api/create-subscription", async (req, res) => {
     // A assinatura mensal sempre cobra o plano completo. Valores arbitrários e
     // datas de cadastro fornecidas pelo cliente não concedem descontos.
     let existingSubscriptionId = "";
+    let currentExpiryMs = 0;
     try {
       const db = getAdminDb();
       if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
@@ -75,6 +82,8 @@ router.post("/api/create-subscription", async (req, res) => {
       if (!userSnap.exists) userSnap = await db.collection("users").doc(userId).get();
       const userData = userSnap.exists ? userSnap.data() : null;
       existingSubscriptionId = typeof userData?.subscriptionId === "string" ? userData.subscriptionId : "";
+      const expMs = new Date(userData?.dataExpiracao || userData?.expirationDate || 0).getTime();
+      currentExpiryMs = Number.isFinite(expMs) ? expMs : 0;
       const rawValue = userData?.valorMensalidade ?? userData?.valor ?? userData?.monthlyFee;
       // Tarifa legada explícita, protegida pelas regras do Firestore.
       if (!isPlusPlan && (rawValue === 9.90 || rawValue === "9,90" || rawValue === "9.90")) basePrice = 9.90;
@@ -134,11 +143,17 @@ router.post("/api/create-subscription", async (req, res) => {
       delete subPayload.nextDueDate;
     }
 
-    // Upgrade de uma assinatura existente atualiza a recorrência, sem criar
-    // uma segunda cobrança mensal paralela à assinatura Premium.
+    // Assinatura existente ACTIVE nunca ganha uma segunda recorrência
+    // paralela (cobrança dupla todo mês):
+    //  - mesmo plano: reusa a assinatura e devolve a cobrança pendente
+    //    (duplo clique/retry/reabrir o PIX não cria assinatura nova);
+    //  - plano diferente (upgrade Plus OU downgrade p/ base): PUT na
+    //    mesma assinatura, atualizando valor e cobrança pendente.
     let subscriptionUrl = `${baseUrl}/subscriptions`;
     let subscriptionMethod = "POST";
-    if (isPlusPlan && existingSubscriptionId) {
+    let reusedSubscription = false;
+    let upgradedToPlus = false;
+    if (existingSubscriptionId) {
       const currentRes = await fetch(`${subscriptionUrl}/${encodeURIComponent(existingSubscriptionId)}`, {
         signal: AbortSignal.timeout(15000), headers
       });
@@ -148,36 +163,81 @@ router.post("/api/create-subscription", async (req, res) => {
         return res.status(400).json({ success: false, error: "Assinatura incompatível com o usuário." });
       }
       if (current.status === "ACTIVE" && !current.deleted) {
-        subscriptionUrl += `/${encodeURIComponent(existingSubscriptionId)}`;
-        subscriptionMethod = "PUT";
-        delete subPayload.nextDueDate;
-        delete subPayload.customer;
-        subPayload.updatePendingPayments = true;
+        // Cartão nunca reusa: reenviar o checkout é como o cliente troca
+        // o cartão (vencido/recusado) — PUT atualiza o meio de pagamento.
+        if (!isCreditCard && current.externalReference === externalReference && current.value === finalPrice && current.billingType === billingType) {
+          reusedSubscription = true;
+        } else {
+          subscriptionUrl += `/${encodeURIComponent(existingSubscriptionId)}`;
+          subscriptionMethod = "PUT";
+          delete subPayload.nextDueDate;
+          delete subPayload.customer;
+          subPayload.updatePendingPayments = true;
+          upgradedToPlus = isPlusPlan && current.externalReference === userId;
+        }
       }
     }
-    const subRes = await fetch(subscriptionUrl, {
-      signal: AbortSignal.timeout(15000), method: subscriptionMethod,
-      headers, body: JSON.stringify(subPayload)
-    });
-
-    const subData = await subRes.json();
-    if (!subRes.ok || subData.errors) {
-      throw new Error(subData.errors?.[0]?.description || "Falha ao salvar assinatura no Asaas.");
+    let subData: any = { id: existingSubscriptionId };
+    if (!reusedSubscription) {
+      const subRes = await fetch(subscriptionUrl, {
+        signal: AbortSignal.timeout(15000), method: subscriptionMethod,
+        headers, body: JSON.stringify(subPayload)
+      });
+      subData = await subRes.json();
+      if (!subRes.ok || subData.errors) {
+        throw new Error(subData.errors?.[0]?.description || "Falha ao salvar assinatura no Asaas.");
+      }
+      // Persiste o vínculo já na criação (sem ativar nada): sem isso, quem
+      // gerava o PIX e fechava o modal criava uma assinatura órfã nova a
+      // cada tentativa, pois subscriptionId só era gravado no webhook pago.
+      // Upgrade com período pago vigente concede o Plus já: o PUT só muda
+      // a próxima cobrança (R$ 17) e nenhum webhook chega até o próximo
+      // ciclo — sem conceder aqui, o cliente "assinava o Plus", via
+      // sucesso e continuava sem download por até um mês. Período vencido
+      // não concede: só o pagamento (webhook) libera.
+      const grantPlusNow = upgradedToPlus && currentExpiryMs > Date.now();
+      try {
+        const db = getAdminDb();
+        await db?.collection("usuarios").doc(userId).set({
+          subscriptionId: subData.id,
+          ...(grantPlusNow ? { plano: "plus", valorMensalidade: 17.00, valor: "17,00" } : {}),
+        }, { merge: true });
+      } catch (persistErr) {
+        console.warn("[Asaas] Falha ao persistir subscriptionId:", persistErr);
+      }
+      if (grantPlusNow) {
+        return res.json({ success: true, subscriptionId: subData.id, upgraded: true });
+      }
     }
 
     // 3. Processamento adicional baseado no método
     let invoiceUrl;
     let pixQrCode;
-    
+
     if (billingType !== "CREDIT_CARD") {
-      const payRes = await fetch(`${baseUrl}/payments?subscription=${subData.id}`, { signal: AbortSignal.timeout(15000), headers });
+      // Só cobrança PENDENTE serve p/ pagar: numa assinatura existente a
+      // lista traz pagamentos antigos já pagos, e pegar data[0] devolvia
+      // fatura/QR de cobrança paga (upgrade PIX nunca gerava QR pagável).
+      const payRes = await fetch(
+        `${baseUrl}/payments?subscription=${encodeURIComponent(subData.id)}&status=PENDING&limit=100`,
+        { signal: AbortSignal.timeout(15000), headers }
+      );
       const payData = await payRes.json();
-      
-      const firstPayment = payData.data?.[0];
-      if (!firstPayment) throw new Error("Cobrança inicial não foi gerada.");
-      
+      const pending = (Array.isArray(payData.data) ? payData.data : [])
+        .filter((p: any) => p && (p.status === "PENDING" || p.status === "OVERDUE"))
+        .sort((a: any, b: any) => String(a.dueDate || "").localeCompare(String(b.dueDate || "")));
+      const firstPayment = pending[0];
+      if (!firstPayment) {
+        // Reuso/PUT sem cobrança pendente = ciclo já pago; nada a cobrar
+        // agora (a recorrência segue no valor atualizado).
+        if (reusedSubscription || subscriptionMethod === "PUT") {
+          return res.json({ success: true, subscriptionId: subData.id, alreadyActive: reusedSubscription, upgraded: upgradedToPlus });
+        }
+        throw new Error("Cobrança inicial não foi gerada.");
+      }
+
       invoiceUrl = firstPayment.invoiceUrl;
-      
+
       // Se for PIX explícito, busca a imagem do QR Code e o copia-e-cola
       if (billingType === "PIX") {
         const qrRes = await fetch(`${baseUrl}/payments/${firstPayment.id}/pixQrCode`, { signal: AbortSignal.timeout(15000), headers });
@@ -187,8 +247,8 @@ router.post("/api/create-subscription", async (req, res) => {
         }
       }
     }
-    
-    res.json({ success: true, invoiceUrl, subscriptionId: subData.id, pixQrCode });
+
+    res.json({ success: true, invoiceUrl, subscriptionId: subData.id, pixQrCode, alreadyActive: reusedSubscription });
   } catch (err: any) {
     console.error("[Asaas] Erro ao criar assinatura:", err);
     res.status(500).json({ success: false, error: err.message });
@@ -236,6 +296,10 @@ router.post("/api/webhook/asaas", async (req, res) => {
       PAYMENT_OVERDUE: ["OVERDUE"],
       PAYMENT_REFUNDED: ["REFUNDED"],
       PAYMENT_DELETED: ["DELETED"],
+      // Chargeback de cartão: sem tratar, o cliente contestava no banco,
+      // recebia o dinheiro de volta e mantinha o Premium até o vencimento.
+      PAYMENT_CHARGEBACK_REQUESTED: ["CHARGEBACK_REQUESTED", "CHARGEBACK_DISPUTE"],
+      PAYMENT_CHARGEBACK_DISPUTE: ["CHARGEBACK_DISPUTE", "CHARGEBACK_REQUESTED"],
     };
     if (!Object.prototype.hasOwnProperty.call(handledStatuses, event)) {
       return res.json({ received: true, ignored: "Evento não processado" });
@@ -267,7 +331,15 @@ router.post("/api/webhook/asaas", async (req, res) => {
     if (!db) {
       return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
     }
-    const userRef = db.collection("usuarios").doc(reference[1]);
+    // Usuário legado que só existe em `users`: gravar em `usuarios` criava
+    // um doc parcial (só assinatura) e o cliente passava a ler dele,
+    // perdendo perfil/histórico do doc legado. Escreve onde o doc vive.
+    let userRef = db.collection("usuarios").doc(reference[1]);
+    const primarySnap = await userRef.get();
+    if (!primarySnap.exists) {
+      const legacyRef = db.collection("users").doc(reference[1]);
+      if ((await legacyRef.get()).exists) userRef = legacyRef;
+    }
     const paymentRef = userRef.collection("asaasPayments").doc(payment.id);
     const isPaid = event === "PAYMENT_RECEIVED" || event === "PAYMENT_CONFIRMED";
     const paidDate = new Date(realPayment.paymentDate || realPayment.confirmedDate || realPayment.clientPaymentDate || realPayment.dueDate);
@@ -286,16 +358,27 @@ router.post("/api/webhook/asaas", async (req, res) => {
         if (processed.paidApplied || processed.revoked) return;
         const previousDate = new Date(user.asaasPaymentDate || 0).getTime();
         if (paidDate.getTime() >= previousDate) {
+          const existingExpiry = new Date(user.dataExpiracao || 0).getTime();
+          const isPlus = !!reference[2];
+          // Renovação paga ANTES do vencimento empilha a partir do fim do
+          // período vigente, não da data do pagamento: max(pago+1mês,
+          // vencimento) fazia quem pagava a fatura gerada dias antes
+          // perder esses dias todo mês. Vitalício (2099) não empilha.
+          const stackBase = Number.isFinite(existingExpiry) && existingExpiry > paidDate.getTime()
+            && new Date(existingExpiry).getUTCFullYear() < 2099
+            ? existingExpiry
+            : paidDate.getTime();
           // Um mês calendário, limitado ao último dia do mês (31/jan -> 28/fev).
-          const expires = new Date(paidDate);
+          const expires = new Date(stackBase);
           const day = expires.getUTCDate();
           expires.setUTCDate(1);
           expires.setUTCMonth(expires.getUTCMonth() + 1);
           const lastDay = new Date(Date.UTC(expires.getUTCFullYear(), expires.getUTCMonth() + 1, 0)).getUTCDate();
           expires.setUTCDate(Math.min(day, lastDay));
-          const existingExpiry = new Date(user.dataExpiracao || 0).getTime();
-          const isPlus = !!reference[2];
-          const newExpIso = new Date(Math.max(expires.getTime(), Number.isFinite(existingExpiry) ? existingExpiry : 0)).toISOString();
+          const newExpIso = new Date(Math.max(
+            expires.getTime(),
+            Number.isFinite(existingExpiry) ? existingExpiry : 0
+          )).toISOString();
           const prevHistory: any[] = Array.isArray(user.subscriptionHistory) ? [...user.subscriptionHistory] : [];
           const hadPreviousSub = Boolean(
             user.firstSubscribedAt ||

@@ -7,7 +7,9 @@ import { db } from "../../server";
 import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit } from "../utils/helpers";
 import { WatchedItem, mostWatchedMemoryCache, getMostWatched, scheduleAsyncSaveMostWatched } from "../services/mostWatched";
 import { cleanMostWatchedTitle, hasEpisodeSuffix, isRealMostWatchedArtwork } from "../../src/services/mostWatchedLogic";
-import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
+import { verifyWatchPlayerHtmlStreamVerdict } from "./encontreiLookup";
+import { setBoundedMapEntry } from "../utils/boundedCache";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 interface StreamItem {
   id: string;
@@ -22,6 +24,7 @@ interface StreamItem {
 
 const customStreams: StreamItem[] = [];
 const episodesAvailabilityCache = new Map<string, { timestamp: number; episodes: number[] }>();
+const episodesAvailabilityInflight = new Map<string, Promise<{ episodes: number[]; complete: boolean }>>();
 const EPISODES_CACHE_TTL = 30 * 60 * 1000; // 30 minutos
 
 const webhookLimiter = rateLimit({
@@ -136,7 +139,7 @@ const router = Router();
     } catch (err: any) {
       console.error("[API most-watched] Erro:", err);
       // Erro não vira ranking inventado: lista vazia esconde a fileira.
-      res.status(500).json({ success: false, error: err.message, items: [] });
+      res.status(500).json({ success: false, error: "Erro interno", items: [] });
     }
   });
 
@@ -240,7 +243,7 @@ const router = Router();
       });
     } catch (err: any) {
       console.error("[API track-play] Erro:", err);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: "Erro interno" });
     }
   });
 
@@ -257,11 +260,16 @@ const router = Router();
   router.get("/api/series/available-episodes", async (req, res) => {
     try {
       const rawId = String(req.query.id || "").trim();
-      const season = parseInt(String(req.query.season || "1"), 10) || 1;
-      const total = Math.min(Math.max(parseInt(String(req.query.total || "24"), 10) || 1, 1), 100);
+      const season = Number(req.query.season || 1);
+      const total = Number(req.query.total || 24);
 
-      if (!rawId) {
-        return res.status(400).json({ success: false, error: "ID da série obrigatório" });
+      // Validação estrita: id/season/total iam crus para a URL upstream
+      // (path injection) e season negativo/huge passava. Sem cliente
+      // interno, esta rota é superfície pública de amplificação.
+      if (!/^(?:[1-9]\d{0,9}|tt\d{5,12})$/.test(rawId) ||
+          !Number.isInteger(season) || season < 1 || season > 999 ||
+          !Number.isInteger(total) || total < 1 || total > 100) {
+        return res.status(400).json({ success: false, error: "Parâmetros inválidos" });
       }
 
       // Se for IMDb tt..., converte para TMDB se possível
@@ -275,16 +283,22 @@ const router = Router();
               { signal: AbortSignal.timeout(3000) }
             );
             if (findRes.ok) {
-              const findData = await findRes.json();
-              if (findData.tv_results?.[0]?.id) {
+              const { text, exceeded } = await readTextWithCap(findRes, 256 * 1024);
+              const findData = exceeded ? null : JSON.parse(text);
+              if (findData?.tv_results?.[0]?.id) {
                 resolvedId = String(findData.tv_results[0].id);
               }
             }
           }
         } catch {}
       }
+      if (!/^[1-9]\d{0,9}$/.test(resolvedId)) {
+        return res.status(400).json({ success: false, error: "ID não resolvido" });
+      }
 
-      const cacheKey = `${resolvedId}_${season}`;
+      // A chave inclui `total`: sem isso, total=1 cacheava [1] e uma
+      // chamada total=24 recebia só o episódio 1 por 30min.
+      const cacheKey = `${resolvedId}_${season}_${total}`;
       const cached = episodesAvailabilityCache.get(cacheKey);
       if (cached && Date.now() - cached.timestamp < EPISODES_CACHE_TTL) {
         return res.json({
@@ -294,60 +308,81 @@ const router = Router();
           availableEpisodes: cached.episodes,
           totalAvailable: cached.episodes.length,
           cached: true,
+          complete: true,
         });
       }
 
-      // Função de sondagem de um episódio individual (valida o .m3u8 real do WatchPlayer v2; evita falso positivo em HEAD 301)
-      const checkEpisode = async (ep: number): Promise<boolean> => {
-        try {
-          const wpRes = await fetch(`https://v2.watchplay.shop/tvshow/${resolvedId}/${season}/${ep}`, {
-            headers: {
-              "Referer": "https://v2.watchplay.shop/",
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            },
-            signal: AbortSignal.timeout(3500),
+      // Dedup inflight: N viewers da mesma temporada compartilham UMA
+      // sondagem (antes: 100 fetches paralelos POR requisição).
+      let inflight = episodesAvailabilityInflight.get(cacheKey);
+      if (!inflight) {
+        inflight = (async () => {
+          // Tri-state por episódio: timeout/429/5xx é "unknown", não
+          // ausência — resultado com unknown não entra no cache.
+          const checkEpisode = async (ep: number): Promise<"live" | "dead" | "unknown"> => {
+            try {
+              const wpRes = await fetch(`https://v2.watchplay.shop/tvshow/${resolvedId}/${season}/${ep}`, {
+                headers: {
+                  "Referer": "https://v2.watchplay.shop/",
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                },
+                signal: AbortSignal.timeout(3500),
+              });
+              if (wpRes.status === 404 || wpRes.status === 410) return "dead";
+              if (wpRes.status !== 200) return "unknown";
+              const { text: html, exceeded } = await readTextWithCap(wpRes, 1024 * 1024);
+              if (exceeded) return "unknown";
+              return await verifyWatchPlayerHtmlStreamVerdict(html, 2200);
+            } catch {
+              return "unknown";
+            }
+          };
+          // Concorrência limitada (6), nunca 100 sockets de uma vez.
+          const verdicts: Array<"live" | "dead" | "unknown"> = new Array(total).fill("unknown");
+          let cursor = 0;
+          const workers = Array.from({ length: Math.min(6, total) }, async () => {
+            while (cursor < total) {
+              const idx = cursor++;
+              verdicts[idx] = await checkEpisode(idx + 1);
+            }
           });
-          if (wpRes.status !== 200) return false;
-          const html = await wpRes.text();
-          return await verifyWatchPlayerHtmlHasLiveStream(html, 2200);
-        } catch {
-          return false;
-        }
-      };
-
-      // Executa sondagem paralela de todos os episódios da temporada
-      const promises: Promise<{ ep: number; available: boolean }>[] = [];
-      for (let ep = 1; ep <= total; ep++) {
-        promises.push(
-          checkEpisode(ep).then((available) => ({ ep, available }))
-        );
-      }
-
-      const results = await Promise.all(promises);
-      const availableEpisodes = results.filter((r) => r.available).map((r) => r.ep);
-
-      // Salva no cache se encontrou episódios
-      if (availableEpisodes.length > 0) {
-        episodesAvailabilityCache.set(cacheKey, {
-          timestamp: Date.now(),
-          episodes: availableEpisodes,
+          await Promise.all(workers);
+          const episodes = verdicts
+            .map((v, idx) => (v === "live" ? idx + 1 : null))
+            .filter((n): n is number => n !== null);
+          const complete = verdicts.every((v) => v !== "unknown");
+          // Só resultado conclusivo cacheia (parcial transitório
+          // congelava a grade por 30min).
+          if (complete) {
+            setBoundedMapEntry(episodesAvailabilityCache, cacheKey, {
+              timestamp: Date.now(),
+              episodes,
+            }, 500);
+          }
+          return { episodes, complete };
+        })().finally(() => {
+          if (episodesAvailabilityInflight.get(cacheKey) === inflight) {
+            episodesAvailabilityInflight.delete(cacheKey);
+          }
         });
+        episodesAvailabilityInflight.set(cacheKey, inflight);
       }
+      const { episodes: availableEpisodes, complete } = await inflight;
 
       return res.json({
         success: true,
         id: resolvedId,
         season,
-        availableEpisodes:
-          availableEpisodes.length > 0
-            ? availableEpisodes
-            : Array.from({ length: total }, (_, i) => i + 1),
-        totalAvailable: availableEpisodes.length > 0 ? availableEpisodes.length : total,
+        // Verdade na interface: sem episódio provado, lista vazia —
+        // nunca inventar a temporada inteira como disponível.
+        availableEpisodes,
+        totalAvailable: availableEpisodes.length,
         cached: false,
+        complete,
       });
     } catch (err: any) {
       console.error("[Available Episodes Error]:", err);
-      return res.status(500).json({ success: false, error: err.message });
+      return res.status(500).json({ success: false, error: "Erro interno" });
     }
   });
 

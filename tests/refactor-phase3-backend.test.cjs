@@ -17,8 +17,10 @@ test('check-season vive em checkSeasonRoutes.ts e saiu do videoScrapers', () => 
   const scrapers = read('server/routes/watchplayerRoutes.ts');
   assert.ok(check.includes('router.get("/api/check-season"'));
   assert.ok(!scrapers.includes('router.get("/api/check-season"'));
-  // Contrato preservado: 400 sem parâmetros e mensagem de erro
-  assert.match(check, /Parâmetros 'tmdbId' e 'season' são obrigatórios/);
+  // Contrato preservado e mais estrito: 400 sem parâmetros inválidos
+  // (tmdbId numérico, season/count inteiros dentro da faixa).
+  assert.match(check, /!\/\^\[1-9\]\\d\{0,9\}\$\/.test\(tmdbId\)/);
+  assert.match(check, /res\.status\(400\)\.json\(\{ success: false, error: "Parâmetros inválidos\." \}\)/);
   assert.match(check, /export default router;/);
 });
 
@@ -50,8 +52,9 @@ test('watchPlayerWorkingPrefixCache é singleton único em caches.ts', () => {
   for (const src of [scrapers, check]) {
     assert.match(src, /watchPlayerWorkingPrefixCache[^;]*from "\.\.\/utils\/caches"/s);
   }
-  // Watchplayer escreve, check-season lê
-  assert.match(scrapers, /watchPlayerWorkingPrefixCache\.set\(seriesId/);
+  // Watchplayer escreve (bounded: teto de entradas no mesmo singleton),
+  // check-season lê
+  assert.match(scrapers, /setBoundedMapEntry\(watchPlayerWorkingPrefixCache, seriesId, \{ prefix: matchedWinner\[1\], timestamp: Date\.now\(\) \}, 1000\)/);
   assert.match(check, /watchPlayerWorkingPrefixCache\.get\(tmdbId\)/);
 });
 

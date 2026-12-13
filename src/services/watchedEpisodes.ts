@@ -93,9 +93,12 @@ function sanitizeWatchedStore(rawValues: unknown, rawMeta: unknown): WatchedStor
   return { values, meta };
 }
 
-function capWatchedStore(store: WatchedStore): WatchedStore {
+function capWatchedStore(store: WatchedStore, now: number = Date.now()): WatchedStore {
   const keys = Object.keys(store.values);
   if (keys.length <= MAX_WATCHED_EPISODE_ENTRIES) return store;
+  // Carimbo futuro (relógio adiantado) vale como "agora" na poda —
+  // senão nunca sai e expulsa marcações reais (mesma regra do merge).
+  const clampTs = (ts: number) => (ts > now + 5 * 60 * 1000 ? now : ts);
   const sorted = keys.sort((a, b) => {
     const ma = store.meta[a];
     const mb = store.meta[b];
@@ -103,7 +106,7 @@ function capWatchedStore(store: WatchedStore): WatchedStore {
     const tombA = store.values[a] ? 1 : 0;
     const tombB = store.values[b] ? 1 : 0;
     if (tombA !== tombB) return tombA - tombB;
-    return (ma?.updatedAt || 0) - (mb?.updatedAt || 0);
+    return clampTs(ma?.updatedAt || 0) - clampTs(mb?.updatedAt || 0);
   });
   const drop = new Set(sorted.slice(0, keys.length - MAX_WATCHED_EPISODE_ENTRIES));
   const values: Record<string, boolean> = {};
@@ -126,14 +129,21 @@ export function mergeWatchedStores(
   local: WatchedStore,
   remote: WatchedStore,
   currentUid?: string | null,
+  now: number = Date.now(),
 ): WatchedStore {
-  const entryFor = (store: WatchedStore, key: string): WatchedEpisodeMeta | null => {
+  // Relógio adiantado: carimbo futuro além do skew vale como "agora"
+  // (mesma regra do histórico de reprodução) — desmarcação "do futuro"
+  // não apaga marcação real posterior de outro aparelho p/ sempre.
+  const clampTs = (ts: number) => (ts > now + 5 * 60 * 1000 ? now : ts);
+  type Entry = WatchedEpisodeMeta & { suspect: boolean };
+  const entryFor = (store: WatchedStore, key: string): Entry | null => {
     if (!(key in store.values) && !store.meta[key]) return null;
     const meta = store.meta[key];
     return {
       watched: key in store.values ? store.values[key] : !!meta?.watched,
-      updatedAt: meta?.updatedAt || 0,
+      updatedAt: clampTs(meta?.updatedAt || 0),
       uid: meta?.uid,
+      suspect: (meta?.updatedAt || 0) > now + 5 * 60 * 1000,
     };
   };
   const keys = new Set([
@@ -148,10 +158,13 @@ export function mergeWatchedStores(
       localEntry = null;
     }
     const remoteEntry = entryFor(remote, key);
-    let winner: WatchedEpisodeMeta | null;
+    let winner: Entry | null;
     if (!localEntry) winner = remoteEntry;
     else if (!remoteEntry) winner = localEntry;
-    else if (localEntry.updatedAt !== remoteEntry.updatedAt) {
+    // Suspeito (relógio adiantado) perde p/ carimbo real.
+    else if (localEntry.suspect !== remoteEntry.suspect) {
+      winner = localEntry.suspect ? remoteEntry : localEntry;
+    } else if (localEntry.updatedAt !== remoteEntry.updatedAt) {
       winner = localEntry.updatedAt > remoteEntry.updatedAt ? localEntry : remoteEntry;
     } else if (localEntry.watched !== remoteEntry.watched) {
       winner = localEntry.watched ? remoteEntry : localEntry;
@@ -163,7 +176,7 @@ export function mergeWatchedStores(
     // Só grava metadado quando há timestamp/uid/tombstone para
     // preservar; legado puro continua legado (mapa booleano limpo).
     if (winner.updatedAt > 0 || winner.uid || !winner.watched) {
-      meta[key] = winner;
+      meta[key] = { watched: winner.watched, updatedAt: winner.updatedAt, uid: winner.uid };
     }
   }
   return capWatchedStore({ values, meta });

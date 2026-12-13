@@ -119,6 +119,30 @@ export function shouldShowNextEpisodePrompt(input: {
   );
 }
 
+/**
+ * Card "A seguir" dispensado rearma após seek p/ trás p/ longe da
+ * janela final (histerese de 15s além da janela/marcador): dispensar
+ * vale p/ aquela chegada ao fim, não p/ o episódio inteiro. Filme de
+ * franquia usa a janela própria de 120s (+30s de histerese).
+ */
+export function shouldRearmNextEpisodePrompt(input: {
+  currentTime: number;
+  duration: number;
+  creditsStartSec?: number | null;
+  isMovieContinuation?: boolean;
+}): boolean {
+  const remaining = remainingSeconds(input.currentTime, input.duration);
+  if (remaining === null) return false;
+  if (input.isMovieContinuation) return remaining > 150;
+  if (remaining <= nextEpisodePromptWindowSeconds(input.duration) + 15) return false;
+  return !(
+    typeof input.creditsStartSec === "number" &&
+    Number.isFinite(input.creditsStartSec) &&
+    input.creditsStartSec > 0 &&
+    input.currentTime >= input.creditsStartSec - 15
+  );
+}
+
 export type NextEpisodePreloadDecision = "none" | "warm" | "prepare";
 
 export interface NextEpisodePreloadInput {
@@ -298,6 +322,34 @@ export function shouldSuppressSkinNextPrompt(input: {
   return Boolean(input.latchKey) && input.latchKey === input.currentKey;
 }
 
+/**
+ * Suprimir o CARD não é bloquear a navegação explícita: countdown
+ * ativo, latch de countdown cancelado e tela de fim escondem o card
+ * da skin, mas voz/tecla "próximo episódio" (e ir p/ episódio
+ * específico/anterior) continuam valendo na hora — era o comando do
+ * dono nos créditos e ele caía no vazio após cancelar o countdown.
+ * Só bloqueia avanço quem já está avançando (transição) e o
+ * convidado da watch party (quem avança é o anfitrião).
+ */
+export function decideNextEpisodeInteraction(input: {
+  countdownActive: boolean;
+  latchKey?: string;
+  currentKey: string;
+  endScreen?: boolean;
+  transitioning?: boolean;
+  guest?: boolean;
+}): {
+  promptSuppressed: boolean;
+  advanceBlocked: boolean;
+  explicitNavBlocked: boolean;
+} {
+  return {
+    promptSuppressed: Boolean(input.guest) || shouldSuppressSkinNextPrompt(input),
+    advanceBlocked: Boolean(input.guest || input.transitioning),
+    explicitNavBlocked: Boolean(input.guest),
+  };
+}
+
 export function isPreparedFresh(preparedAt: number, now: number): boolean {
   return Number.isFinite(preparedAt) && now - preparedAt >= 0 && now - preparedAt <= PREPARED_NEXT_TTL_MS;
 }
@@ -442,9 +494,11 @@ export function shouldAcceptEnded(input: EndedAcceptanceInput): boolean {
 }
 
 /**
- * Bloqueia avanço p/ próximo episódio durante countdown/transição
- * (suprimido pelo modal: ele já vai avançar sozinho) e repetições do
- * mesmo alvo dentro da janela do latch (clique duplo, voz+N, etc.).
+ * Bloqueia avanço p/ próximo episódio quando o modal diz que já há
+ * avanço em curso (transição) ou é convidado da sala — countdown
+ * ativo/cancelado NÃO bloqueia (decideNextEpisodeInteraction) — e
+ * repetições do mesmo alvo dentro da janela do latch (clique duplo,
+ * voz+N, etc.).
  */
 export function shouldBlockNextAdvance(input: {
   suppressed?: boolean;

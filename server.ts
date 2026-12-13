@@ -18,6 +18,7 @@ import { getFirestore, doc, setDoc, getDoc } from "firebase/firestore";
 import { verifyFirebaseUserToken } from "./server/middlewares/requireAdminAuth";
 import { checkVipSeason, checkVizerSeason } from "./server/routes/encontreiLookup";
 import { configureServerLifecycle } from "./server/utils/serverLifecycle";
+import { readBytesWithCap, readJsonWithCap } from "./server/utils/httpSecurity";
 import { startCatalogWatcher } from "./server/services/catalogWatcher";
 import { startAdminSentinel, reportDeadSourceDegradationToByte } from "./server/services/adminSentinel";
 import { startDeadSourceRevalidation } from "./server/services/deadSourceRevalidation";
@@ -346,6 +347,21 @@ process.on("uncaughtException", (err) => {
     skip: isLoopback,
   });
 
+  // Lookups leves de catálogo/disponibilidade (índice local + cache +
+  // dedup, sem scraping pesado por chamada): bucket próprio. No bucket
+  // compartilhado de 30/min do scraper, abrir Detalhes (catalog-season
+  // por temporada + check-season + series-seasons + encontrei-lookup)
+  // e zapear episódios estourava o limite e o PLAY (md-stream/
+  // watchplayer) tomava 429 = servidor "indisponível" falso.
+  const lookupLimiter = rateLimit({
+    windowMs: 1 * 60 * 1000,
+    max: 120,
+    message: { success: false, error: "Limite de consultas excedido. Aguarde um instante." },
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: isLoopback,
+  });
+
   // Limite dedicado por IP para streaming de TV ao vivo (/api/live-stream-proxy)
   // e proxy de MP4 do MixDrop (/api/md-proxy).
   // Permite até 600 requisições por minuto por IP (suficiente para zapping rápido,
@@ -407,13 +423,24 @@ process.on("uncaughtException", (err) => {
     "/byse-resolve",
     "/byse-proxy-iframe",
     "/md-stream", // ex-/mixdrop-stream (renomeado p/ driblar adblockers) — precisa continuar com limite restrito
-    
-    
     "/bolodechocolate",
     "/stream-proxy",
-    
     "/streamberry-lookup",
-    "/streamberry-proxy-iframe"
+    "/streamberry-proxy-iframe",
+    // Rotas pesadas que caíam no limite geral de 150/min apesar de
+    // dispararem scraping/fan-out upstream por chamada (chamadas
+    // internas de loopback do playback-health são isentas):
+    "/streamtape-resolve",
+    "/saimo-lookup",
+    "/anidigital-lookup",
+    "/extract-player",
+    "/player-diagnostics",
+    "/find-cast-source",
+    "/native-player",
+    "/anime-stream",
+    "/vixsrc-stream",
+    "/embed-probe",
+    "/download"
   ];
 
   app.use("/api", (req, res, next) => {
@@ -439,6 +466,17 @@ process.on("uncaughtException", (err) => {
       return liveStreamLimiter(req, res, next);
     }
     
+    // Lookups leves: bucket próprio (não compete com o play).
+    if (
+      req.path.startsWith("/check-season") ||
+      req.path.startsWith("/series-seasons-available") ||
+      req.path.startsWith("/series/available-episodes") ||
+      req.path.startsWith("/catalog-season") ||
+      req.path.startsWith("/encontrei-lookup")
+    ) {
+      return lookupLimiter(req, res, next);
+    }
+
     // Aplica o limite baixo (30 req/min) nas rotas de scraping pesadas
     if (scrapingPrefixes.some(prefix => req.path.startsWith(prefix))) {
       return scraperLimiter(req, res, next);
@@ -536,17 +574,20 @@ app.use(saimoLiveRouter);
       if (file && (file.endsWith(".js") || file.endsWith(".css") || file.endsWith(".svg") || file.endsWith(".png"))) {
         try {
           const upstreamRes = await fetch(`https://v2.watchplay.shop/assets/${file}`, {
+            signal: AbortSignal.timeout(8000),
             headers: {
               "Referer": "https://v2.watchplay.shop/",
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             },
           });
           if (upstreamRes.ok) {
-            const contentType = upstreamRes.headers.get("content-type") || (file.endsWith(".css") ? "text/css" : "text/javascript");
-            res.setHeader("Content-Type", contentType);
-            res.setHeader("Cache-Control", "public, max-age=86400");
-            const buffer = Buffer.from(await upstreamRes.arrayBuffer());
-            return res.send(buffer);
+            const { bytes, exceeded } = await readBytesWithCap(upstreamRes, 8 * 1024 * 1024);
+            if (!exceeded) {
+              const contentType = upstreamRes.headers.get("content-type") || (file.endsWith(".css") ? "text/css" : "text/javascript");
+              res.setHeader("Content-Type", contentType);
+              res.setHeader("Cache-Control", "public, max-age=86400");
+              return res.send(Buffer.from(bytes));
+            }
           }
         } catch (e) {}
       }
@@ -563,16 +604,27 @@ app.use(saimoLiveRouter);
   // API: Verificador em tempo real de episódios disponíveis nos servidores homologados
   app.get(["/inc/Ajax.php", "/api/playerflix-ajax"], async (req, res) => {
     try {
-      const queryParams = new URLSearchParams(req.query as any).toString();
-      const targetUrl = `https://playerflix.ink/inc/Ajax.php?${queryParams}`;
+      // Só os parâmetros conhecidos atravessam (query crua permitia
+      // injetar parâmetro arbitrário no Ajax upstream) e a chamada
+      // tem deadline + corpo limitado (antes: pendurava sem teto).
+      const allowed = new URLSearchParams();
+      for (const key of ["type", "id", "season", "episode"]) {
+        const value = req.query[key];
+        if (typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value)) {
+          allowed.set(key, value);
+        }
+      }
+      const targetUrl = `https://playerflix.ink/inc/Ajax.php?${allowed.toString()}`;
       const ajaxRes = await fetch(targetUrl, {
+        signal: AbortSignal.timeout(8000),
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           "Referer": "https://playerflix.ink/",
           "X-Requested-With": "XMLHttpRequest"
         }
       });
-      const data = await ajaxRes.json();
+      const data = await readJsonWithCap(ajaxRes, 2 * 1024 * 1024);
+      if (!data) return res.status(502).json({ status: false, error: "Resposta inválida do player VIP" });
 
       // Sanitiza opções para garantir apenas servidores permitidos
       if (data && data.data && Array.isArray(data.data.options)) {
@@ -608,7 +660,14 @@ app.use(saimoLiveRouter);
     } else {
       const distPath = path.join(process.cwd(), "dist");
       if (fs.existsSync(distPath)) {
-        app.get("*", (_req, res) => {
+        app.get("*", (req, res) => {
+          // Asset/API inexistente não é rota SPA: devolver index.html 200
+          // para chunk velho de aba aberta vira erro de MIME e mascara o
+          // 404; para /api/* quebra o parse JSON do cliente.
+          if (req.path.startsWith("/api/") || req.path.startsWith("/assets/") || /\.[a-z0-9]{2,5}$/i.test(req.path)) {
+            res.setHeader("Cache-Control", "no-store");
+            return res.status(404).json({ error: "Não encontrado" });
+          }
           res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
           res.setHeader("Pragma", "no-cache");
           res.setHeader("Expires", "0");
@@ -620,7 +679,7 @@ app.use(saimoLiveRouter);
   app.use((err: any, req: any, res: any, next: any) => { 
     console.error("Global Express Error:", err); 
     if (!res.headersSent) {
-      res.status(500).send("Global Express Error: " + (err.message || err)); 
+      res.status(500).send("Erro interno do servidor.");
     }
   });
 

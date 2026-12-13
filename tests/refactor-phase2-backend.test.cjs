@@ -68,8 +68,17 @@ test('checks VIP/WatchPlayer vivem em playbackChecks.ts com re-export do encontr
 });
 
 test('verifyWatchPlayerHtmlHasLiveStream preserva o comportamento', async () => {
-  const src = stripTypeScriptTypes(read('server/services/playbackChecks.ts'))
+  // playbackChecks agora importa boundedCache/httpSecurity (escrita com
+  // teto + leitura com teto): avalia as dependências reais junto, sem os
+  // import/export, em vez de stubar o comportamento novo.
+  const stripModule = (rel) => stripTypeScriptTypes(read(rel))
+    .replace(/^import .*$/gm, '')
     .replace(/^export /gm, '');
+  const src = [
+    stripModule('server/utils/boundedCache.ts'),
+    stripModule('server/utils/httpSecurity.ts'),
+    stripModule('server/services/playbackChecks.ts'),
+  ].join('\n');
   const fn = new Function(`${src}; return verifyWatchPlayerHtmlHasLiveStream;`)();
   assert.equal(await fn('<html>sem stream</html>', 1000), false);
   const html = `<html><body>${' '.repeat(300)}<script>createMyPlayer({url:"https://cdn.exemplo/playlist.m3u8"});</script></body></html>`;
@@ -77,6 +86,9 @@ test('verifyWatchPlayerHtmlHasLiveStream preserva o comportamento', async () => 
   global.fetch = async () => ({ status: 200, headers: new Headers(), text: async () => '#EXTM3U\n' });
   try {
     assert.equal(await fn(html, 1000), true);
+    // Corpo da playlist acima do teto de leitura não prova stream vivo.
+    global.fetch = async () => ({ status: 200, headers: new Headers(), text: async () => '#EXTM3U\n' + 'x'.repeat(600 * 1024) });
+    assert.equal(await fn(html, 1000), false);
   } finally {
     global.fetch = origFetch;
   }

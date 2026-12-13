@@ -169,11 +169,21 @@ public class MainActivity extends BridgeActivity {
                             + ", \"right\": " + StatusBarPlugin.getInsetRightDp() + " }");
                 }
             } catch (Exception ignored) {}
-            if (isInPictureInPictureMode() || StatusBarPlugin.isBarsHidden()) {
+            // Teclado virtual (IME): com edge-to-edge o adjustResize não
+            // redimensiona mais a janela e este listener consome os
+            // insets — sem somar o IME aqui, o teclado cobria o campo
+            // focado (login, busca, chat da sala). Vale mesmo com as
+            // barras escondidas (chat em fullscreen); só o PiP fica zero.
+            int imeBottom = windowInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            if (isInPictureInPictureMode()) {
                 view.setPadding(0, 0, 0, 0);
+            } else if (StatusBarPlugin.isBarsHidden()) {
+                view.setPadding(0, 0, 0, imeBottom);
             } else {
                 int top = StatusBarPlugin.getCustomPaddingTop() != null ? StatusBarPlugin.getCustomPaddingTop() : 0;
-                int bottom = StatusBarPlugin.getCustomPaddingBottom() != null ? StatusBarPlugin.getCustomPaddingBottom() : insets.bottom;
+                int bottom = StatusBarPlugin.getCustomPaddingBottom() != null
+                        ? Math.max(StatusBarPlugin.getCustomPaddingBottom(), imeBottom)
+                        : Math.max(insets.bottom, imeBottom);
                 int left = StatusBarPlugin.getCustomPaddingLeft() != null ? StatusBarPlugin.getCustomPaddingLeft() : insets.left;
                 int right = StatusBarPlugin.getCustomPaddingRight() != null ? StatusBarPlugin.getCustomPaddingRight() : insets.right;
                 view.setPadding(left, top, right, bottom);

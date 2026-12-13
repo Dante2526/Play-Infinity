@@ -161,15 +161,13 @@ export async function resolveVipGetVideo(
     try {
       const streamUrl = await fetchImpl(host, hash, timeoutMs);
       if (streamUrl) {
-        getVideoCache.set(key, { streamUrl, expiresAt: Date.now() + VIP_GET_VIDEO_CACHE_TTL_MS });
-        // Poda oportunista: o mapa é pequeno (opções recentes), mas não
-        // pode crescer sem limite num processo longevo.
-        if (getVideoCache.size > 500) {
-          const cutoff = Date.now();
-          for (const [k, v] of getVideoCache) {
-            if (v.expiresAt <= cutoff) getVideoCache.delete(k);
-          }
+        // Teto rígido (não só poda de expirados): 500+ opções frescas
+        // dentro do TTL de 5min cresciam sem limite sob enumeração.
+        if (getVideoCache.has(key)) getVideoCache.delete(key);
+        while (getVideoCache.size >= 500) {
+          getVideoCache.delete(getVideoCache.keys().next().value!);
         }
+        getVideoCache.set(key, { streamUrl, expiresAt: Date.now() + VIP_GET_VIDEO_CACHE_TTL_MS });
       }
       return streamUrl;
     } finally {

@@ -54,6 +54,42 @@ export function serverProvidesOwnSubtitle(ctx: ServerSubtitleContext): boolean {
   return false;
 }
 
+export interface SubtitlePreferenceSnapshot {
+  identity: string;
+  preferredEnabled?: boolean;
+}
+
+/**
+ * Preferência de legenda vale como foto da ABERTURA do título/
+ * episódio: ligar/desligar neste episódio persiste p/ o próximo, mas
+ * não muda o auto do episódio atual ao trocar de servidor — sem a
+ * foto, desligar no servidor dublado gravava pref=false e o servidor
+ * legendado (sem legenda própria) abria sem legenda externa; ligar
+ * no legendado fazia a externa sobrepor o dublado ao voltar.
+ * A escolha manual por contexto de servidor continua vencendo.
+ */
+export function subtitlePreferenceSnapshot(
+  previous: SubtitlePreferenceSnapshot | null,
+  identity: string,
+  preferredEnabled?: boolean,
+): SubtitlePreferenceSnapshot {
+  if (previous && previous.identity === identity) return previous;
+  return { identity, preferredEnabled };
+}
+
+/**
+ * Chave da restauração da versão preferida: título entra na chave —
+ * só season:episode+rótulos vazava entre séries com o mesmo S:E e os
+ * mesmos rótulos ("Legenda PT-BR"), e a versão preferida do título
+ * novo nunca era restaurada.
+ */
+export function subtitleRestoreKey(input: {
+  titleIdentity: string;
+  labels: readonly string[];
+}): string {
+  return `${input.titleIdentity}:${input.labels.join("|")}`;
+}
+
 /** Modos de correção de ritmo (drift) oferecidos no modal. */
 export type SubtitleScaleMode = "auto" | "none" | "25-to-23976" | "24-to-23976";
 

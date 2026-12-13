@@ -26,6 +26,10 @@ export const vixsrcStreamCache = new LRUCache<string, { masterUrl: string; embed
 // 3. Live Chunk Cache (M3U8 text/manifests only, avoid hoarding multi-MB video buffers) - Max 30 items
 export const liveChunkCache = new LRUCache<string, { buffer: Buffer; contentType: string; expires: number }>({
   max: 30,
+  // Teto em BYTES além do de entradas: manifesto reescrito pode passar de
+  // 2MB e 30 entradas cheias estourariam o heap de 384MB do worker.
+  maxSize: 8 * 1024 * 1024,
+  sizeCalculation: (value) => Math.max(1, value.buffer?.length || 1),
   ttl: 1000 * 10, // 10 seconds
 });
 
@@ -90,6 +94,13 @@ export const seasonAvailabilityCache = new LRUCache<string, SeasonAvailabilityCa
 // 6. TMDB Response Cache - acelera o catálogo para Smart TVs e conexões lentas
 export const tmdbCache = new LRUCache<string, { status: number; data: any }>({
   max: 400,
+  // Resposta TMDB (credits/append) pode ter MBs: teto em bytes aprox.
+  // pelo JSON serializado, além do teto de entradas.
+  maxSize: 16 * 1024 * 1024,
+  sizeCalculation: (value) => {
+    try { return Math.max(1, JSON.stringify(value.data)?.length || 1); }
+    catch { return 1024; }
+  },
   ttl: 1000 * 60 * 15, // 15 minutos
 });
 

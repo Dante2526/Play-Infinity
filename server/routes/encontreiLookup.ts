@@ -43,6 +43,8 @@ export { getEncontreiSeasonEpisodes } from "../services/catalogueStore";
 
 import { getSaimoStore } from "../services/saimoSqliteStore";
 import { cleanCatalogFileId } from "../utils/encontreiParsing";
+import { setBoundedMapEntry } from "../utils/boundedCache";
+import { readTextWithCap } from "../utils/httpSecurity";
 export { parseEpisodesListSeason, parseVideoboxSearchLinks, cleanCatalogFileId, pickMixdrop, isEncontreiHtmlChallenge, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
 
 import { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie } from "../services/playbackChecks";
@@ -63,7 +65,7 @@ import {
   evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
   type BatchConfirmedItem, type BatchItemInput, type BatchType, type PresenceEvidence, type ProbeOutcome,
 } from "../services/playableBatch";
-import { applyCatalogOverlay, getAvailableIdsSnapshot, readDeadSourceIds } from "../services/catalogueSync";
+import { applyCatalogOverlay, buildSnapshotVersion, getAvailableIdsSnapshot, readDeadSourceIds } from "../services/catalogueSync";
 export { getVizerCatalogStatus, getEncontreiCatalogStatus, getStreamtapeSources, getMixdropSources, getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 
 const router = Router();
@@ -150,17 +152,19 @@ router.get("/api/series-seasons-available", async (req, res) => {
       keysToDelete.forEach(k => _verifiedSeasonsCache.delete(k));
     }
     loadCatalogs();
-    const tmdbId = parseInt(req.query.tmdb_id as string, 10);
-    if (!tmdbId) {
-      return res.status(400).json({ error: "tmdb_id é obrigatório" });
+    const tmdbId = Number(req.query.tmdb_id);
+    if (!Number.isInteger(tmdbId) || tmdbId < 1 || tmdbId > 9999999999) {
+      return res.status(400).json({ error: "tmdb_id inválido" });
     }
 
     let candidateSeasons: number[] = [];
     if (req.query.candidate_seasons) {
-      candidateSeasons = String(req.query.candidate_seasons)
+      // Teto na lista: string gigante virava split/parse sem limite e
+      // seasons absurdas iam crus para as URLs de probe.
+      candidateSeasons = [...new Set(String(req.query.candidate_seasons).slice(0, 512)
         .split(",")
-        .map(n => parseInt(n.trim(), 10))
-        .filter(n => !isNaN(n) && n > 0);
+        .map(n => Number(n.trim()))
+        .filter(n => Number.isInteger(n) && n >= 1 && n <= 999))].slice(0, 50);
     }
     if (candidateSeasons.length === 0) {
       candidateSeasons = [1];
@@ -235,10 +239,13 @@ router.get("/api/series-seasons-available", async (req, res) => {
             },
             signal: controller.signal,
           });
-          clearTimeout(t);
           if (wpRes.status === 200) {
-            const text = await wpRes.text();
-            if (await verifyWatchPlayerHtmlHasLiveStream(text, 2200)) return true;
+            const { text, exceeded } = await readTextWithCap(wpRes, 1024 * 1024);
+            clearTimeout(t);
+            if (!exceeded && await verifyWatchPlayerHtmlHasLiveStream(text, 2200)) return true;
+          } else {
+            clearTimeout(t);
+            try { await wpRes.body?.cancel(); } catch {}
           }
         } catch {}
         // 3. Sonda Vizer Live (MixDrop Dublado)
@@ -250,8 +257,13 @@ router.get("/api/series-seasons-available", async (req, res) => {
         return false;
       };
 
+      // Timeout da corrida NÃO é prova de ausência: antes o [] do
+      // timeout entrava no cache por 5min e escondia a temporada mesmo
+      // com os probes terminando OK logo depois (resultado descartado).
+      let probeTimedOut = false;
+      let probeTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<{ season: number; available: boolean }[]>((resolve) => {
-        setTimeout(() => resolve([]), 5500);
+        probeTimer = setTimeout(() => { probeTimedOut = true; resolve([]); }, 5500);
       });
       const probes = await Promise.race([
         Promise.all(
@@ -262,12 +274,15 @@ router.get("/api/series-seasons-available", async (req, res) => {
         ),
         timeoutPromise
       ]);
+      clearTimeout(probeTimer);
       probedSeasons = probes.filter(p => p.available).map(p => p.season);
 
-      _verifiedSeasonsCache.set(probeCacheKey, {
-        timestamp: Date.now(),
-        seasons: probedSeasons,
-      });
+      if (!probeTimedOut) {
+        setBoundedMapEntry(_verifiedSeasonsCache, probeCacheKey, {
+          timestamp: Date.now(),
+          seasons: probedSeasons,
+        }, 1000);
+      }
     }
 
     // Resultado final: catálogo (sempre live) + probes (cached ou fresco)
@@ -450,7 +465,9 @@ router.get("/api/available-tmdb-ids", (req, res) => {
   try {
     const snapshot = getAvailableIdsSnapshot();
     const dead = readDeadSourceIds();
-    const etag = `"${snapshot.version}-${dead.deadMovieIds.length}-${dead.deadSeriesIds.length}"`;
+    // Hash do conteúdo, não só tamanhos: trocar um morto por outro com o
+    // mesmo total servia 304 com a lista velha (morto de volta / vivo fora).
+    const etag = `"${snapshot.version}-${buildSnapshotVersion(dead.deadMovieIds, dead.deadSeriesIds)}"`;
     res.setHeader("ETag", etag);
     res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
     if (req.headers["if-none-match"] === etag) return res.status(304).end();

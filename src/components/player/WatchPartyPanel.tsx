@@ -88,6 +88,21 @@ export function useWatchPartyPanelUi(party: WatchPartyUi): WatchPartyPanelUiStat
     }
   }, [chatVisible, party.messages]);
 
+  // Trocar/sair de sala: badge, toast e baseline da sala anterior não
+  // vazam para a próxima.
+  const uiCodeRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (uiCodeRef.current === party.code) return;
+    uiCodeRef.current = party.code;
+    setUnread(0);
+    setToast(null);
+    setTab("room");
+    seenMessageIdsRef.current = null;
+    baselineReadyRef.current = false;
+    baselineCodeRef.current = null;
+    awaitingFirstSnapshotRef.current = true;
+  }, [party.code]);
+
   return { open, setOpen, tab, setTab, unread, toast, chatVisible };
 }
 
@@ -135,7 +150,18 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
   const [joinCode, setJoinCode] = useState("");
   const [copied, setCopied] = useState<"code" | "link" | null>(null);
   const [draft, setDraft] = useState("");
+  const sendingDraftRef = useRef(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Draft/código digitado são da sala atual: trocar de sala limpa.
+  const draftCodeRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (draftCodeRef.current === party.code) return;
+    draftCodeRef.current = party.code;
+    setDraft("");
+    setJoinCode("");
+    setCopied(null);
+  }, [party.code]);
 
   // Auto-scroll do chat ao abrir/chegar mensagem (estado visual no hook).
   useEffect(() => {
@@ -147,8 +173,21 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
 
   const sendDraft = async () => {
     const text = draft.trim();
-    if (!text) return;
-    if (await party.sendChat(text)) setDraft("");
+    if (!text || sendingDraftRef.current) return;
+    sendingDraftRef.current = true;
+    const sentFromCode = party.code;
+    // Limpeza otimista: Enter/clique repetido durante o envio não tem
+    // mais texto para duplicar; falha devolve o draft (se nada novo
+    // foi digitado e a sala é a mesma).
+    setDraft("");
+    try {
+      const ok = await party.sendChat(text);
+      if (!ok && draftCodeRef.current === sentFromCode) {
+        setDraft((current) => current || text);
+      }
+    } finally {
+      sendingDraftRef.current = false;
+    }
   };
   const inRoom = party.status === "host" || party.status === "guest";
   const busy = party.status === "busy";

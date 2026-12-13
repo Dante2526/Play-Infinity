@@ -18,16 +18,28 @@ const messaging = firebase.messaging();
 
 // Mensagens de dados em background: exibe com logotipo oficial e vibração
 messaging.onBackgroundMessage((payload) => {
-  const title = (payload.notification && payload.notification.title) || (payload.data && payload.data.title) || "Play Infinity";
-  const body = (payload.notification && payload.notification.body) || (payload.data && payload.data.body) || "";
-  const url = (payload.data && payload.data.url) || "/admin";
-  const tag = (payload.data && payload.data.tag) || (payload.notification && payload.notification.tag) || "play-infinity-sentinel";
+  const data = payload.data || {};
+  const title = (payload.notification && payload.notification.title) || data.title || "Play Infinity";
+  const body = (payload.notification && payload.notification.body) || data.body || "";
+  // Destino do clique: só caminho interno; sem url é a home. Push de
+  // cliente NUNCA cai em /admin (era o padrão antigo p/ episódio novo,
+  // lançamento e retenção). Alerta do Byte traz url /admin?tab= explícita.
+  const rawUrl = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
+  const url = data.tmdbId && rawUrl === "/" ? `/?pushTmdbId=${encodeURIComponent(data.tmdbId)}` : rawUrl;
+  // Tag por tipo/título: episódio de uma série não substitui o de outra
+  // nem lançamento/retenção na bandeja (antes tudo era a mesma tag).
+  const tag =
+    data.tag ||
+    (payload.notification && payload.notification.tag) ||
+    (data.type === "new_episode" && data.tmdbId ? `new_episode_${data.tmdbId}` : null) ||
+    data.type ||
+    (url.startsWith("/admin") ? "play-infinity-sentinel" : `play-infinity-${Date.now()}`);
 
   self.registration.showNotification(title, {
     body,
     icon: "/logo.png",
     badge: "/favicon.png",
-    data: { url },
+    data: { url, tmdbId: data.tmdbId || null, type: data.type || null },
     tag,
     vibrate: [200, 100, 200],
     renotify: true
@@ -37,20 +49,24 @@ messaging.onBackgroundMessage((payload) => {
 // Ação de toque na notificação (Samsung Internet / Chrome Mobile)
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const urlToOpen = (event.notification.data && event.notification.data.url) || "/admin";
+  const data = event.notification.data || {};
+  const urlToOpen = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
 
   event.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
-      // Se já houver uma aba aberta com o Play Infinity, foca e redireciona para a aba certa
       for (const client of windowClients) {
-        if ("focus" in client) {
-          if (client.navigate) {
-            client.navigate(urlToOpen);
-          }
+        if (!("focus" in client)) continue;
+        if (urlToOpen.startsWith("/admin")) {
+          if (client.navigate) client.navigate(urlToOpen);
           return client.focus();
         }
+        // Aba do app aberta: entrega o destino p/ navegar sem recarregar
+        // (handler em pushNotifications.ts abre os detalhes do título).
+        client.postMessage({ type: "playinfinity:push-click", url: urlToOpen, tmdbId: data.tmdbId || null });
+        return client.focus();
       }
-      // Se o navegador estiver fechado ou em outra página, abre nova janela direto no painel
+      // Sem aba aberta: abre já com o destino na URL (o app lê
+      // ?pushTmdbId= na inicialização e abre os detalhes).
       if (clients.openWindow) {
         return clients.openWindow(urlToOpen);
       }

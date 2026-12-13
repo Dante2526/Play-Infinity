@@ -27,7 +27,9 @@ test('Fase 2: HomePage pausa timer Hero sob player/aba oculta e App pausa anima√
   const home = read('src/pages/HomePage.tsx');
   assert.match(home, /const PROVIDER_LOGOS/);
   assert.match(home, /isOverlayActive\s*=\s*false/);
-  assert.match(home, /if \(heroItems\.length <= 1 \|\| isOverlayActive\) return;/);
+  // Timer sobre os itens vis√≠veis (kids filtrado); pausa sob overlay/aba oculta.
+  assert.match(home, /if \(visibleHeroItems\.length <= 1 \|\| isOverlayActive\) return;/);
+  assert.match(home, /\}, \[visibleHeroItems\.length, isOverlayActive\]\);/);
   assert.match(home, /document\.hidden/);
 
   const app = read('src/App.tsx');

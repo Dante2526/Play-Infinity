@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { animeDirectStreamCache, vixsrcStreamCache } from "../utils/caches";
+import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 
@@ -60,7 +61,8 @@ const speedtestLimiter = rateLimit({
         });
       }
 
-      const html = await response.text();
+      const { text: html, exceeded: htmlExceeded } = await readTextWithCap(response, 2 * 1024 * 1024);
+      if (htmlExceeded) return res.status(502).json({ success: false, error: "Página excedeu o limite" });
       const $ = cheerio.load(html);
 
       // Search strategies for player iframes and embeds
@@ -141,7 +143,7 @@ const speedtestLimiter = rateLimit({
             });
 
             if (ajaxRes.ok) {
-              const ajaxData = await ajaxRes.json();
+              const ajaxData = await readJsonWithCap(ajaxRes, 2 * 1024 * 1024);
               if (ajaxData?.status && Array.isArray(ajaxData?.data?.options) && ajaxData.data.options.length > 0) {
                 const options = ajaxData.data.options;
                 // Sort options to prioritize ad-free / clean players (like WatchPlayer) and pt-br dublado
@@ -203,7 +205,7 @@ const speedtestLimiter = rateLimit({
       console.error("[Extrator Error]:", err);
       return res.status(500).json({
         success: false,
-        error: "Falha ao processar a página: " + (err.message || String(err)),
+        error: "Falha ao processar a página.",
       });
     }
   });
@@ -252,7 +254,7 @@ const speedtestLimiter = rateLimit({
       return res.status(500).json({
         success: false,
         url: testUrl,
-        error: err.message,
+        error: "Falha ao testar a página.",
       });
     }
   });
@@ -306,7 +308,7 @@ const speedtestLimiter = rateLimit({
         headers
       });
       if (!searchRes.ok) { clearTimeout(timeout); return null; }
-      const searchHtml = await searchRes.text();
+      const { text: searchHtml } = await readTextWithCap(searchRes, 2 * 1024 * 1024);
       clearTimeout(timeout);
 
       const animeMatches = [...searchHtml.matchAll(/href=["'](https:\/\/animesonlinecc\.to\/anime\/[^"']+)["']/g)].map(m => m[1]);
@@ -341,7 +343,7 @@ const speedtestLimiter = rateLimit({
         }
       });
       if (!animePageRes.ok) return null;
-      const animeHtml = await animePageRes.text();
+      const { text: animeHtml } = await readTextWithCap(animePageRes, 2 * 1024 * 1024);
 
       const epMatches = [...animeHtml.matchAll(/href=["'](https:\/\/animesonlinecc\.to\/episodio\/[^"']+)["']/g)].map(m => m[1]);
       const uniqueEps = [...new Set(epMatches)];
@@ -362,7 +364,7 @@ const speedtestLimiter = rateLimit({
         }
       });
       if (!epPageRes.ok) return null;
-      const epHtml = await epPageRes.text();
+      const { text: epHtml } = await readTextWithCap(epPageRes, 2 * 1024 * 1024);
 
       const iframeMatch = epHtml.match(/<iframe[^>]*src=["'](https:\/\/www\.blogger\.com\/video\.g\?token=[^"']+)["']/i);
       if (iframeMatch) {
@@ -417,7 +419,7 @@ const speedtestLimiter = rateLimit({
         return null;
       }
 
-      const html = await pageRes.text();
+      const { text: html } = await readTextWithCap(pageRes, 2 * 1024 * 1024);
       clearTimeout(timeout);
 
       if (isSuperflixDetected(html, pageUrl)) return null;
@@ -459,7 +461,7 @@ const speedtestLimiter = rateLimit({
           },
           body: new URLSearchParams({ action: "getOptions", contentid: contentId }).toString()
         });
-        const optJson: any = await optRes.json().catch(() => null);
+        const optJson: any = await readJsonWithCap(optRes, 1024 * 1024);
         if (optJson?.data?.options?.length > 0) {
           const dubOpt = optJson.data.options.find((o: any) => String(o.target) === "1" || /dub/i.test(o.type || ""));
           optionId = String((dubOpt || optJson.data.options[0]).ID);
@@ -504,7 +506,7 @@ const speedtestLimiter = rateLimit({
         },
         body: new URLSearchParams({ action: "getPlayer", video_id: optionId }).toString()
       });
-      const playerJson: any = await playerRes.json().catch(() => null);
+      const playerJson: any = await readJsonWithCap(playerRes, 1024 * 1024);
       const rawVideoUrl: string = playerJson?.data?.video_url;
       if (!rawVideoUrl) return null;
 
@@ -520,7 +522,7 @@ const speedtestLimiter = rateLimit({
             "X-Requested-With": "XMLHttpRequest"
           }
         });
-        const signJson: any = await signRes.json().catch(() => null);
+        const signJson: any = await readJsonWithCap(signRes, 1024 * 1024);
         if (signJson?.signed_url) {
           finalStreamUrl = signJson.signed_url;
         }
@@ -579,7 +581,7 @@ const speedtestLimiter = rateLimit({
         signal: controller.signal
       });
       if (!apiRes.ok) { clearTimeout(timeout); return null; }
-      const apiData: any = await apiRes.json().catch(() => null);
+      const apiData: any = await readJsonWithCap(apiRes, 1024 * 1024);
       clearTimeout(timeout);
       if (!apiData?.src) return null;
 
@@ -587,7 +589,7 @@ const speedtestLimiter = rateLimit({
         headers: { ...VIXSRC_HEADERS, Accept: 'text/html' }
       });
       if (!embedPageRes.ok) return null;
-      const html = await embedPageRes.text();
+      const { text: html } = await readTextWithCap(embedPageRes, 2 * 1024 * 1024);
 
       const token = html.match(/token["']\s*:\s*["']([^"']+)/)?.[1];
       const expires = html.match(/expires["']\s*:\s*["']([^"']+)/)?.[1];

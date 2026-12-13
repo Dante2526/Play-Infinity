@@ -32,6 +32,9 @@ import {
 import { CatalogItem } from "../utils/mediaUtils";
 import { OnPlayHandler } from "../types";
 import { BidirectionalProgressBar } from "../components/BidirectionalProgressBar";
+import { useDownloadPlanGate } from "../components/PlusDownloadGate";
+import { useKidsProfile } from "../hooks/useKidsProfile";
+import { isDownloadVisibleToProfile, readActiveProfileId } from "../services/profileScope";
 import {
   addToTravelQueue,
   downloadTravelItemNow,
@@ -63,6 +66,16 @@ export function DownloadsPage({
   onNavigate?: (type: string) => void;
 }) {
   const isNativeApp = Capacitor.isNativePlatform();
+  // Trava por plano: re-download/renovação que baixa de novo só p/
+  // Plus/vitalício; resto vê o card do Plus. Reproduzir o que já está
+  // baixado continua liberado p/ todos (nada é confiscado).
+  const { guardDownload, downloadGateModal } = useDownloadPlanGate();
+  // Perfil criança: downloads são do aparelho, mas só aparecem/tocam
+  // os baixados no próprio perfil (legado sem dono fica p/ o adulto).
+  const kidsProfile = useKidsProfile();
+  const activeProfileId = readActiveProfileId();
+  const visibleToMe = (ownerProfileId?: string) =>
+    isDownloadVisibleToProfile(ownerProfileId, activeProfileId, kidsProfile);
   const [typeFilter, setTypeFilter] = useState<"all" | "movie" | "series">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(() => getDownloadHistory());
@@ -95,6 +108,10 @@ export function DownloadsPage({
   };
 
   const handleToggleTravel = (item: DownloadHistoryItem) => {
+    if (!visibleToMe(item.profileId)) return;
+    // Fila de outro perfil com o mesmo id não é mexida daqui.
+    const queued = travelQueue.find(q => q.id === item.id);
+    if (queued && !visibleToMe(queued.profileId)) return;
     if (isInTravelQueue(item.id)) {
       removeFromTravelQueue(item.id);
     } else {
@@ -136,8 +153,18 @@ export function DownloadsPage({
   }, []);
 
   // Itens do histórico filtrados por tipo e busca
+  const visibleHistory = useMemo(
+    () => downloadHistory.filter(item => visibleToMe(item.profileId)),
+    // visibleToMe deriva de kidsProfile/activeProfileId (render).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [downloadHistory, kidsProfile, activeProfileId]
+  );
+  const visibleTravelQueue = travelQueue.filter(item => visibleToMe(item.profileId));
+  const visibleTravelWarnings = travelWarnings.filter(w => visibleToMe(w.item.profileId));
+  const visibleActiveDownload = activeDownload && visibleToMe(activeDownload.profileId) ? activeDownload : null;
+
   const filteredHistory = useMemo(() => {
-    return downloadHistory.filter(item => {
+    return visibleHistory.filter(item => {
       if (typeFilter !== "all" && item.type !== typeFilter) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -145,14 +172,15 @@ export function DownloadsPage({
       }
       return true;
     });
-  }, [downloadHistory, typeFilter, searchQuery]);
+  }, [visibleHistory, typeFilter, searchQuery]);
 
   // Contagens para os badges
-  const movieCount = useMemo(() => downloadHistory.filter(i => i.type === "movie").length, [downloadHistory]);
-  const seriesCount = useMemo(() => downloadHistory.filter(i => i.type === "series").length, [downloadHistory]);
+  const movieCount = useMemo(() => visibleHistory.filter(i => i.type === "movie").length, [visibleHistory]);
+  const seriesCount = useMemo(() => visibleHistory.filter(i => i.type === "series").length, [visibleHistory]);
 
   const handleRedownload = (historyItem: DownloadHistoryItem) => {
-    triggerDirectDownload(historyItem.directDownloadUrl, historyItem.fileName, {
+    if (!visibleToMe(historyItem.profileId)) return;
+    guardDownload(() => triggerDirectDownload(historyItem.directDownloadUrl, historyItem.fileName, {
       tmdbId: historyItem.tmdbId,
       title: historyItem.title,
       type: historyItem.type,
@@ -161,7 +189,7 @@ export function DownloadsPage({
       posterUrl: historyItem.posterUrl,
       backdropUrl: historyItem.backdropUrl,
       quality: historyItem.quality
-    });
+    }));
   };
 
   const handleItemClick = (item: DownloadHistoryItem) => {
@@ -192,6 +220,7 @@ export function DownloadsPage({
   // navegador libera no unload.
 
   const handlePlay = async (item: DownloadHistoryItem) => {
+    if (!visibleToMe(item.profileId)) return;
     if (!onPlay) {
       // Fallback: se onPlay não foi passado, vai pra página de detalhes
       handleItemClick(item);
@@ -306,13 +335,14 @@ export function DownloadsPage({
           </div>
 
           {/* Informação de Total e Ação Limpar */}
-          {downloadHistory.length > 0 && (
+          {visibleHistory.length > 0 && (
             <div className="flex items-center gap-3 self-start md:self-auto">
               <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-neutral-300">
                 <HardDrive className="w-4 h-4 text-orange-400" />
-                <span className="font-semibold">{downloadHistory.length}</span>
-                <span className="text-neutral-500">{downloadHistory.length === 1 ? "título salvo" : "títulos salvos"}</span>
+                <span className="font-semibold">{visibleHistory.length}</span>
+                <span className="text-neutral-500">{visibleHistory.length === 1 ? "título salvo" : "títulos salvos"}</span>
               </div>
+              {!kidsProfile && (
               <button
                 onClick={() => {
                   if (confirm(isNativeApp ? "Deseja realmente limpar todos os downloads e liberar o espaço offline do aplicativo?" : "Deseja realmente limpar toda a lista e os dados offline salvos no navegador?")) {
@@ -325,20 +355,21 @@ export function DownloadsPage({
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Limpar Tudo</span>
               </button>
+              )}
             </div>
           )}
         </div>
 
         {/* BANNER DE DOWNLOAD ATIVO COM A BARRA BIDIRECIONAL MULTISSEGMENTADA */}
-        {activeDownload && (
+        {visibleActiveDownload && (
           <div className="mb-8 p-5 sm:p-6 rounded-3xl bg-[#141414] border-2 border-orange-500/60 shadow-[0_10px_35px_rgba(249,115,22,0.2)] animate-in fade-in slide-in-from-top-4 duration-300">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-16 rounded-xl overflow-hidden bg-neutral-900 border border-white/10 shrink-0">
-                  {activeDownload.posterUrl || activeDownload.backdropUrl ? (
+                  {visibleActiveDownload.posterUrl || visibleActiveDownload.backdropUrl ? (
                     <img
-                      src={activeDownload.posterUrl || activeDownload.backdropUrl}
-                      alt={activeDownload.title}
+                      src={visibleActiveDownload.posterUrl || visibleActiveDownload.backdropUrl}
+                      alt={visibleActiveDownload.title}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -351,37 +382,37 @@ export function DownloadsPage({
                 <div>
                   <div className="flex items-center gap-2 mb-1">
                     <span className="px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/30 text-[9px] font-black uppercase">
-                      {activeDownload.type === "movie" 
+                      {visibleActiveDownload.type === "movie"
                         ? "Filme" 
-                        : `S${String(activeDownload.season || 1).padStart(2, "0")}E${String(activeDownload.episode || 1).padStart(2, "0")}`}
+                        : `S${String(visibleActiveDownload.season || 1).padStart(2, "0")}E${String(visibleActiveDownload.episode || 1).padStart(2, "0")}`}
                     </span>
                     <span className="text-xs text-neutral-400 flex items-center gap-1">
                       <Zap className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>{activeDownload.speed}</span>
+                      <span>{visibleActiveDownload.speed}</span>
                     </span>
                   </div>
                   <h3 className="font-bold text-base text-white">
-                    {activeDownload.title}
+                    {visibleActiveDownload.title}
                   </h3>
                   <p className="text-xs text-neutral-400 font-mono">
-                    {activeDownload.fileName}
+                    {visibleActiveDownload.fileName}
                   </p>
                 </div>
               </div>
 
               <div className="text-right shrink-0">
                 <span className="text-xs font-semibold text-neutral-400 block">
-                  {activeDownload.progress >= 100 ? "Finalizado" : "Transferindo via MixDrop"}
+                  {visibleActiveDownload.progress >= 100 ? "Finalizado" : "Transferindo via MixDrop"}
                 </span>
                 <span className="font-mono font-black text-xl text-emerald-400">
-                  {Math.round(activeDownload.progress)}%
+                  {Math.round(visibleActiveDownload.progress)}%
                 </span>
               </div>
             </div>
 
             {/* A BARRA BIDIRECIONAL COM 4 PONTOS SE EXPANDE SIMULTANEAMENTE PARA OS DOIS LADOS */}
             <BidirectionalProgressBar
-              progress={activeDownload.progress}
+              progress={visibleActiveDownload.progress}
               segments={4}
               height="h-7"
               colorScheme="orange"
@@ -399,18 +430,18 @@ export function DownloadsPage({
             <h2 className="font-bold text-sm sm:text-base text-white">Downloads inteligentes</h2>
           </div>
 
-          {travelWarnings.length > 0 && (
+          {visibleTravelWarnings.length > 0 && (
             <div className="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 text-amber-300 text-xs leading-relaxed flex gap-2 items-start">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                {travelWarnings.some(w => w.status === "expired")
+                {visibleTravelWarnings.some(w => w.status === "expired")
                   ? "Um download do modo viagem expirou e foi removido do aparelho. Renove quando estiver online para baixar de novo."
                   : "Um download do modo viagem vence em até 3 dias. Ele renova sozinho quando você estiver online, ou toque em Renovar."}
               </span>
             </div>
           )}
 
-          {([
+          {!kidsProfile && ([
             {
               key: "smartNextEpisode" as const,
               label: "Próximo episódio automático",
@@ -456,6 +487,7 @@ export function DownloadsPage({
                 </span>
               </div>
             </div>
+            {!kidsProfile && (
             <label className="flex items-center gap-2 text-xs text-neutral-400 shrink-0">
               Validade
               <select
@@ -469,12 +501,13 @@ export function DownloadsPage({
                 ))}
               </select>
             </label>
+            )}
           </div>
 
-          {travelQueue.length > 0 && (
+          {visibleTravelQueue.length > 0 && (
             <div className="space-y-2">
-              {travelQueue.map(item => {
-                const downloaded = downloadHistory.find(d => d.id === item.id);
+              {visibleTravelQueue.map(item => {
+                const downloaded = visibleHistory.find(d => d.id === item.id);
                 const status = travelItemStatus(item, Date.now(), !!downloaded?.hasOfflineBlob, activeDownload?.id === item.id);
                 const statusLabel =
                   status === "ready" ? `Offline até ${item.expiresAt ? formatDate(item.expiresAt) : ""}` :
@@ -495,7 +528,11 @@ export function DownloadsPage({
                       {(status === "expired" || status === "expiring") && (
                         <button
                           type="button"
-                          onClick={() => { void renewTravelItem(item.id, { manual: true }); }}
+                          onClick={() => {
+                            const renew = () => { void renewTravelItem(item.id, { manual: true }); };
+                            if (status === "expired") guardDownload(renew);
+                            else renew();
+                          }}
                           className="px-3 py-1.5 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
@@ -505,7 +542,7 @@ export function DownloadsPage({
                       {status === "queued" && (
                         <button
                           type="button"
-                          onClick={() => { void downloadTravelItemNow(item.id); }}
+                          onClick={() => guardDownload(() => { void downloadTravelItemNow(item.id); })}
                           className="px-3 py-1.5 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
@@ -541,7 +578,7 @@ export function DownloadsPage({
                   : "bg-white/5 text-neutral-400 hover:text-white border border-transparent"
               }`}
             >
-              Todos ({downloadHistory.length})
+              Todos ({visibleHistory.length})
             </button>
             <button
               onClick={() => setTypeFilter("movie")}
@@ -713,12 +750,12 @@ export function DownloadsPage({
                       <button
                         onClick={() => handleToggleTravel(item)}
                         className={`px-4 py-2 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
-                          travelQueue.some(q => q.id === item.id)
+                          visibleTravelQueue.some(q => q.id === item.id)
                             ? "bg-sky-600/25 text-sky-300 border-sky-500/40"
                             : "bg-white/5 hover:bg-sky-600/20 text-neutral-300 hover:text-sky-300 border-white/10"
                         }`}
-                        title={travelQueue.some(q => q.id === item.id) ? "Tirar do modo viagem" : "Adicionar ao modo viagem (offline com validade)"}
-                        aria-pressed={travelQueue.some(q => q.id === item.id)}
+                        title={visibleTravelQueue.some(q => q.id === item.id) ? "Tirar do modo viagem" : "Adicionar ao modo viagem (offline com validade)"}
+                        aria-pressed={visibleTravelQueue.some(q => q.id === item.id)}
                       >
                         <Plane className="w-3.5 h-3.5" />
                         <span>Viagem</span>
@@ -769,6 +806,7 @@ export function DownloadsPage({
           </div>
         )}
       </div>
+      {downloadGateModal}
     </div>
   );
 }

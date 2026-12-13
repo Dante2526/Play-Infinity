@@ -112,6 +112,49 @@ export function clampSubtitleScale(scale: unknown): number {
  * (legenda 25fps em stream 23.976fps: scale = 23.976/25). Cues
  * simultâneos são combinados.
  */
+// Índice de ends máximos (segment tree) cacheado por array de cues:
+// a busca por tick (60fps) não varre mais até 1000 cues para trás —
+// acha a próxima cue ativa em O(log n) por cue ativa encontrada.
+interface CueEndIndex {
+  length: number;
+  size: number; // potência de 2 >= length
+  maxEnd: Float64Array; // segment tree iterativa (2*size)
+}
+const cueEndIndexCache = new WeakMap<readonly VttCue[], CueEndIndex>();
+
+function cueEndIndex(cues: readonly VttCue[]): CueEndIndex {
+  const cached = cueEndIndexCache.get(cues);
+  if (cached && cached.length === cues.length) return cached;
+  let size = 1;
+  while (size < cues.length) size <<= 1;
+  const maxEnd = new Float64Array(size * 2).fill(-Infinity);
+  for (let i = 0; i < cues.length; i++) maxEnd[size + i] = cues[i].end;
+  for (let i = size - 1; i > 0; i--) {
+    maxEnd[i] = Math.max(maxEnd[i * 2], maxEnd[i * 2 + 1]);
+  }
+  const index = { length: cues.length, size, maxEnd };
+  cueEndIndexCache.set(cues, index);
+  return index;
+}
+
+/** Menor índice em [from, to] com end >= lookupTime, ou -1. O(log n). */
+function firstActiveCueIndex(
+  index: CueEndIndex,
+  from: number,
+  to: number,
+  lookupTime: number,
+): number {
+  if (from > to) return -1;
+  const search = (node: number, lo: number, hi: number): number => {
+    if (hi < from || lo > to || index.maxEnd[node] < lookupTime) return -1;
+    if (lo === hi) return lo;
+    const mid = (lo + hi) >> 1;
+    const left = search(node * 2, lo, mid);
+    return left !== -1 ? left : search(node * 2 + 1, mid + 1, hi);
+  };
+  return search(1, 0, index.size - 1);
+}
+
 export function findActiveSubtitleText(
   cues: readonly VttCue[],
   currentTime: number,
@@ -137,27 +180,23 @@ export function findActiveSubtitleText(
   }
   if (lastStartIdx === -1) return null;
 
-  // Recua enquanto cues anteriores ainda puderem estar ativos. A janela é
-  // por TEMPO (não por contagem): uma cue longa (placa/música, minutos)
-  // sobreposta a dezenas de falas curtas sumia com o teto antigo de 20 cues.
-  // Teto de contagem alto só como proteção contra arquivo patológico.
-  let firstIdx = lastStartIdx;
-  // Sem corte por tempo: uma cue longa (placa/música >15min) ativa
-  // atrás de cues curtas já encerradas sumia com o break antigo.
-  // Teto de contagem protege contra arquivo patológico.
-  let scanned = 0;
-  for (let i = lastStartIdx - 1; i >= 0 && scanned < 1000; i--, scanned++) {
-    if (cues[i].end >= lookupTime) firstIdx = i;
-  }
-
+  // Cues ativas podem começar bem antes (placa/música longa sobreposta
+  // a falas curtas). Janela idêntica à varredura antiga: até 1000 cues
+  // para trás do último start — mas via índice, sem varrer por tick.
+  const windowStart = Math.max(0, lastStartIdx - 1000);
+  const index = cueEndIndex(cues);
   const seen = new Set<string>();
   const activeLines: string[] = [];
-  for (let i = firstIdx; i <= lastStartIdx; i++) {
-    const cue = cues[i];
-    if (lookupTime >= cue.start && lookupTime <= cue.end && !seen.has(cue.text)) {
+  let cursor = windowStart;
+  while (cursor <= lastStartIdx) {
+    const activeIdx = firstActiveCueIndex(index, cursor, lastStartIdx, lookupTime);
+    if (activeIdx === -1) break;
+    const cue = cues[activeIdx];
+    if (lookupTime >= cue.start && !seen.has(cue.text)) {
       seen.add(cue.text);
       activeLines.push(cue.text);
     }
+    cursor = activeIdx + 1;
   }
   return activeLines.length > 0 ? activeLines.join("\n") : null;
 }

@@ -56,6 +56,13 @@ export interface CachedSubscription {
   isPlus: boolean;
   isVitalicio: boolean;
   savedAt: number;
+  /** Dono do cache: status de outra conta no mesmo aparelho não vale
+   *  (trava de download/smart lia o cache sem saber de quem era). */
+  uid?: string | null;
+  /** Vencimento da assinatura (ms) quando conhecido: cache gravado
+   *  antes de vencer não pode seguir "premium" depois do vencimento
+   *  só porque o TTL de 7 dias ainda não acabou. */
+  expiresAt?: number | null;
 }
 
 /** Lê o cache de forma segura; retorna null se ausente, malformado ou expirado. */
@@ -74,11 +81,20 @@ export function readCachedSubscription(): CachedSubscription | null {
     // Cache vencido não confia mais — deixa o estado nascer "limpo"
     // (o onSnapshot resolve em segundos e regrava um cache fresco).
     if (Date.now() - parsed.savedAt > SUBSCRIPTION_CACHE_TTL_MS) return null;
+    const expiresAt = typeof parsed.expiresAt === "number" && isFinite(parsed.expiresAt)
+      ? parsed.expiresAt
+      : null;
+    const isVitalicio = parsed.isVitalicio === true;
+    // Vencimento conhecido já passou: premium cai na leitura, mesmo
+    // offline/sem snapshot novo (Plus expirado não baixa pelo cache).
+    const expired = !isVitalicio && expiresAt !== null && expiresAt <= Date.now();
     return {
-      isPremium: parsed.isPremium,
+      isPremium: parsed.isPremium && !expired,
       isPlus: parsed.isPlus === true,
-      isVitalicio: parsed.isVitalicio === true,
+      isVitalicio,
       savedAt: parsed.savedAt,
+      uid: typeof parsed.uid === "string" && parsed.uid ? parsed.uid : null,
+      expiresAt,
     };
   } catch {
     return null;
@@ -90,6 +106,8 @@ export function writeCachedSubscription(status: {
   isPremium: boolean;
   isPlus: boolean;
   isVitalicio: boolean;
+  uid?: string | null;
+  expiresAt?: number | null;
 }): void {
   try {
     safeLocalStorage.setItem(
@@ -131,6 +149,8 @@ export interface DerivedUserStatus {
   trial: TrialStatus;
   isPlus: boolean;
   isVitalicio: boolean;
+  /** Vencimento (ms) da assinatura paga; null p/ vitalício/admin/sem data. */
+  expiresAt: number | null;
 }
 
 export function parseTrialTimestamp(value: any): number | null {
@@ -187,9 +207,14 @@ export function deriveStatus(data: any, email?: string | null): DerivedUserStatu
   const isTrialActive = hasUsedTrial && trialUntil! > Date.now();
 
   const isPlus = data.plano === "plus";
+  const expDate = expDateStr ? new Date(expDateStr) : null;
+  const expiresAt = !isVitalicio && expDate && !isNaN(expDate.getTime()) && expDate.getFullYear() < 2099
+    ? expDate.getTime()
+    : null;
 
   return {
     isPremium,
+    expiresAt,
     trial: {
       trialUntil,
       isTrialActive,

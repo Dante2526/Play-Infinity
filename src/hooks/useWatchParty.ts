@@ -20,6 +20,7 @@ import {
   mediaIdentityKey,
   nextRev,
   normalizePartyCode,
+  reconcileAttemptedSyncKeys,
   shouldPublishHostState,
   type LocalPlaybackSnapshot,
   type WatchPartyMedia,
@@ -50,6 +51,7 @@ export interface UseWatchPartyDeps {
   applySeek: (positionSec: number) => void;
   applyPlay: () => void;
   applyPause: () => void;
+  applyPlaybackRate: (rate: number) => void;
   switchEpisode: (season: number, episode: number) => void;
   switchServer: (serverKey: string) => void;
   /** Troca de título (ou temporada+episódio) seguindo a sala. */
@@ -79,6 +81,39 @@ export interface WatchPartyUi {
   create: () => Promise<void>;
   join: (codeInput: string) => Promise<void>;
   leave: () => Promise<void>;
+}
+
+/**
+ * Leave adiado do desmonte (1,5s, anti-StrictMode) em nível de módulo:
+ * fechar e reabrir o player na MESMA sala dentro da janela cancela o
+ * leave pendente — antes o timer da montagem antiga encerrava a sala
+ * recém-reaberta (anfitrião deletava a própria sala viva).
+ */
+const pendingLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// Instâncias vivas por sala: fechar UMA instância não encerra a sala
+// se outra instância continua nela (leave só quando o último dono sai).
+const roomOwners = new Map<string, Set<symbol>>();
+function cancelPendingLeave(code: string | null) {
+  if (!code) return;
+  const timer = pendingLeaveTimers.get(code);
+  if (timer) {
+    clearTimeout(timer);
+    pendingLeaveTimers.delete(code);
+  }
+}
+function claimRoomOwnership(code: string, owner: symbol) {
+  cancelPendingLeave(code);
+  let owners = roomOwners.get(code);
+  if (!owners) { owners = new Set(); roomOwners.set(code, owners); }
+  owners.add(owner);
+}
+function releaseRoomOwnership(code: string, owner: symbol): boolean {
+  const owners = roomOwners.get(code);
+  if (!owners) return true;
+  owners.delete(owner);
+  if (owners.size > 0) return false;
+  roomOwners.delete(code);
+  return true;
 }
 
 const readPendingCode = (): string | null => {
@@ -112,7 +147,9 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   const [chatLoaded, setChatLoaded] = useState(false);
   const [selfUid, setSelfUid] = useState<string | null>(null);
   const lastChatSentAtRef = useRef(0);
+  const chatSendInFlightRef = useRef(false);
 
+  const ownerRef = useRef<symbol>(Symbol("watch-party"));
   const codeRef = useRef<string | null>(null);
   const roleRef = useRef<WatchPartyRole | null>(null);
   const roomRef = useRef<WatchRoom | null>(null);
@@ -131,6 +168,7 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   const leavingRef = useRef(false);
 
   const resetLocal = useCallback((message?: string) => {
+    if (codeRef.current) releaseRoomOwnership(codeRef.current, ownerRef.current);
     codeRef.current = null;
     roleRef.current = null;
     roomRef.current = null;
@@ -145,13 +183,21 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     setRole(null);
     setMessages([]);
     setChatError(null);
+    setChatLoaded(false);
     setSelfUid(null);
     lastChatSentAtRef.current = 0;
+    chatSendInFlightRef.current = false;
     setStatus("idle");
     if (message) setNotice(message);
   }, []);
 
   const enterRoom = useCallback((nextCode: string, nextRole: WatchPartyRole, nextRoom: WatchRoom) => {
+    claimRoomOwnership(nextCode, ownerRef.current);
+    leavingRef.current = false;
+    const previousCode = codeRef.current;
+    if (previousCode && previousCode !== nextCode) {
+      releaseRoomOwnership(previousCode, ownerRef.current);
+    }
     codeRef.current = nextCode;
     roleRef.current = nextRole;
     roomRef.current = nextRoom;
@@ -167,6 +213,14 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       attemptedEpisodeKeyRef.current = "";
       attemptedServerKeyRef.current = "";
       lastSeekAtRef.current = 0;
+    }
+    // Trocar de sala não herda chat da anterior: mensagens/erro/loaded
+    // e o relógio anti-spam resetam por código já na entrada.
+    if (previousCode !== nextCode) {
+      setMessages([]);
+      setChatError(null);
+      setChatLoaded(false);
+      lastChatSentAtRef.current = 0;
     }
     void currentPartyUser().then((u) => setSelfUid(u.uid)).catch(() => setSelfUid(null));
     setCode(nextCode);
@@ -218,6 +272,8 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
 
   const leave = useCallback(async () => {
     const currentCode = codeRef.current;
+    if (currentCode) releaseRoomOwnership(currentCode, ownerRef.current);
+    cancelPendingLeave(currentCode);
     const currentRole = roleRef.current;
     writePendingCode(null);
     resetLocal();
@@ -264,19 +320,25 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
 
   // Chat: assina só dentro da sala; sair/trocar de sala desinscreve.
   useEffect(() => {
-    if (!code) { setChatLoaded(false); return; }
+    if (!code) { setMessages([]); setChatError(null); setChatLoaded(false); return; }
+    setMessages([]);
+    setChatError(null);
     setChatLoaded(false);
+    let cancelled = false;
     const unsubscribe = subscribeWatchChat(
       code,
-      (next) => { setMessages(next); setChatError(null); setChatLoaded(true); },
-      (err) => setChatError(err.message),
+      (next) => {
+        if (cancelled || codeRef.current !== code) return;
+        setMessages(next); setChatError(null); setChatLoaded(true);
+      },
+      (err) => { if (!cancelled && codeRef.current === code) setChatError(err.message); },
     );
-    return unsubscribe;
+    return () => { cancelled = true; unsubscribe(); };
   }, [code]);
 
   const sendChat = useCallback(async (rawText: string): Promise<boolean> => {
     const currentCode = codeRef.current;
-    if (!currentCode) return false;
+    if (!currentCode || chatSendInFlightRef.current) return false;
     const decision = canSendChatMessage({
       text: rawText,
       nowMs: Date.now(),
@@ -287,13 +349,18 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       return false;
     }
     lastChatSentAtRef.current = Date.now();
+    chatSendInFlightRef.current = true;
     try {
       await sendWatchChatMessage(currentCode, decision.text);
-      setChatError(null);
+      if (codeRef.current === currentCode) setChatError(null);
       return true;
     } catch (err) {
-      setChatError(err instanceof WatchPartyError ? err.message : "Não foi possível enviar a mensagem agora.");
+      if (codeRef.current === currentCode) {
+        setChatError(err instanceof WatchPartyError ? err.message : "Não foi possível enviar a mensagem agora.");
+      }
       return false;
+    } finally {
+      chatSendInFlightRef.current = false;
     }
   }, []);
 
@@ -345,18 +412,31 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       const d = depsRef.current;
       if (!currentRoom || !d.isOpen) return;
       const nowMs = Date.now();
+      const localState = d.getLocalState();
+      // Tentativa antiga só suprime o alvo atual ainda não alcançado:
+      // alvo alcançado ou abandonado pelo anfitrião rearma a tentativa
+      // (senão voltar ao mesmo título/episódio/servidor nunca seguia).
+      const attempted = reconcileAttemptedSyncKeys({
+        room: currentRoom,
+        localMedia: d.media,
+        local: localState,
+        attemptedTitleKey: attemptedTitleKeyRef.current,
+        attemptedEpisodeKey: attemptedEpisodeKeyRef.current,
+        attemptedServerKey: attemptedServerKeyRef.current,
+      });
+      attemptedTitleKeyRef.current = attempted.attemptedTitleKey;
+      attemptedEpisodeKeyRef.current = attempted.attemptedEpisodeKey;
+      attemptedServerKeyRef.current = attempted.attemptedServerKey;
       const decision = decideGuestSync({
         room: currentRoom,
         receivedAtMs: roomReceivedAtRef.current,
         nowMs,
         localMedia: d.media,
-        local: d.getLocalState(),
+        local: localState,
         forceSync: forceSyncRef.current,
         serverFollowAllowed: d.canFollowHostServer(currentRoom.state.serverKey),
         lastSeekAtMs: lastSeekAtRef.current,
-        attemptedTitleKey: attemptedTitleKeyRef.current,
-        attemptedEpisodeKey: attemptedEpisodeKeyRef.current,
-        attemptedServerKey: attemptedServerKeyRef.current,
+        ...attempted,
       });
       if (decision.status === "expired") {
         writePendingCode(null);
@@ -407,6 +487,9 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
           case "pause":
             d.applyPause();
             break;
+          case "rate":
+            d.applyPlaybackRate(action.playbackRate);
+            break;
         }
       }
       // Primeira sincronização só é consumida quando o player local já
@@ -429,21 +512,22 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   // expiração cobre fechamento abrupto do app/aba. A saída é adiada e
   // cancelada se o efeito remontar (StrictMode em dev simula
   // desmontagem sem fechar o player de verdade).
-  const pendingLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (pendingLeaveTimerRef.current) {
-      clearTimeout(pendingLeaveTimerRef.current);
-      pendingLeaveTimerRef.current = null;
-      leavingRef.current = false;
-    }
+    // Remontagem da mesma instância (StrictMode): cancela o leave que a
+    // desmontagem simulada agendou p/ a sala ainda aberta aqui.
+    if (codeRef.current) claimRoomOwnership(codeRef.current, ownerRef.current);
+    leavingRef.current = false;
     return () => {
       const currentCode = codeRef.current;
       const currentRole = roleRef.current;
       if (!currentCode || !currentRole) return;
+      if (!releaseRoomOwnership(currentCode, ownerRef.current)) return;
       leavingRef.current = true;
-      pendingLeaveTimerRef.current = setTimeout(() => {
+      cancelPendingLeave(currentCode);
+      pendingLeaveTimers.set(currentCode, setTimeout(() => {
+        pendingLeaveTimers.delete(currentCode);
         void leaveWatchRoom(currentCode, currentRole);
-      }, 1500);
+      }, 1500));
     };
   }, []);
 

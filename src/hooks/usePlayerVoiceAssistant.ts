@@ -17,6 +17,7 @@ import {
   syncMicrophonePermission
 } from '../services/voicePermissionService';
 import { getVoiceIdToken, setVoiceIdTokenProvider } from '../services/voiceAuthToken';
+import { runVoiceSttRequest } from '../utils/voiceCapture';
 
 export { setVoiceIdTokenProvider };
 
@@ -799,8 +800,9 @@ export function usePlayerVoiceAssistant({
         // /api/voice-stt exige Firebase ID token (mesmo padrão dos demais
         // endpoints de usuário). Sem usuário logado, nem envia: entra em
         // cooldown curto e a escuta segue sem quebrar.
-        Promise.resolve()
-          .then(async () => {
+        // Prazo duro no token+fetch: STT pendurado liberava nunca o
+        // inFlightRequests e a escuta parava de enviar para sempre.
+        runVoiceSttRequest(async (signal) => {
             const idToken = await getVoiceIdToken();
             if (!idToken) {
               sttCooldownUntilRef.current = Date.now() + 30_000;
@@ -812,7 +814,8 @@ export function usePlayerVoiceAssistant({
                 'Content-Type': 'audio/l16; rate=16000',
                 Authorization: `Bearer ${idToken}`,
               },
-              body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+              body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+              signal
             });
           })
           .then((r: Response) => {
@@ -835,7 +838,9 @@ export function usePlayerVoiceAssistant({
             }
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             sttErrorStreakRef.current = 0;
-            return r.json();
+            // Corpo também com prazo: headers ok + json pendurado
+            // segurava o inFlightRequests para sempre.
+            return runVoiceSttRequest(() => r.json());
           })
           .then((data: any) => {
             if (stopped || !data || !Array.isArray(data.alternatives) || data.alternatives.length === 0) return;

@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Plane, X } from "lucide-react";
 import { getTravelWarnings, renewTravelItem } from "../services/smartDownloads";
+import { useDownloadPlanGate } from "./PlusDownloadGate";
+import { useKidsProfile } from "../hooks/useKidsProfile";
+import { isDownloadVisibleToProfile, readActiveProfileId } from "../services/profileScope";
 
 /**
  * Aviso do modo viagem (7): download offline vencendo em até 3 dias
@@ -13,7 +16,13 @@ export function TravelExpiryBanner({
 }: {
   onNavigateToDownloads?: () => void;
 }) {
-  const [warnings, setWarnings] = useState(() => getTravelWarnings());
+  const { guardDownload, downloadGateModal } = useDownloadPlanGate();
+  const kidsProfile = useKidsProfile();
+  const [allWarnings, setWarnings] = useState(() => getTravelWarnings());
+  // Título de viagem de outro perfil não aparece no perfil criança.
+  const warnings = allWarnings.filter((w) =>
+    isDownloadVisibleToProfile(w.item.profileId, readActiveProfileId(), kidsProfile),
+  );
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
@@ -55,7 +64,11 @@ export function TravelExpiryBanner({
             <button
               type="button"
               onClick={() => {
-                void renewTravelItem(first.id, { manual: true });
+                // Expirado = baixar de novo (trava do Plus); vencendo com
+                // blob só estende a validade, sem download novo.
+                const renew = () => { void renewTravelItem(first.id, { manual: true }); };
+                if (warnings[0].status === "expired") guardDownload(renew);
+                else renew();
               }}
               className="px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold transition-all cursor-pointer"
             >
@@ -81,6 +94,7 @@ export function TravelExpiryBanner({
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
+      {downloadGateModal}
     </div>
   );
 }

@@ -17,7 +17,8 @@ import {
 } from '../services/notifications';
 import { getFavoriteIds } from '../services/favorites';
 import { toggleEpisodeWatched, isEpisodeWatched } from '../services/watchedEpisodes';
-import { CatalogItem } from '../utils/mediaUtils';
+import { CatalogItem, isKidsSafe } from '../utils/mediaUtils';
+import { useKidsProfile } from '../hooks/useKidsProfile';
 
 interface NotificationModalProps {
   isOpen: boolean;
@@ -50,6 +51,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   onNavigateToSeries,
   onNavigateToCalendar
 }) => {
+  const kidsProfile = useKidsProfile();
   const [notifications, setNotifications] = useState<EpisodeNotification[]>([]);
 
   const loadNotifications = () => {
@@ -74,6 +76,13 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
     const handleUpdate = () => {
       loadNotifications();
     };
@@ -87,12 +96,34 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
     };
   }, []);
 
-  // We don't filter anymore, always show all
-  const displayedNotifications = notifications;
+  // Perfil criança: heurística de título aqui; a reprodução passa
+  // pelos detalhes (gate de classificação), nunca direto ao player.
+  const displayedNotifications = kidsProfile
+    ? notifications.filter((n) => isKidsSafe({ title: n.seriesTitle, tmdbId: n.tmdbId || n.seriesId }))
+    : notifications;
 
   const handleItemClick = (notif: EpisodeNotification) => {
     markNotificationAsRead(notif.id);
     onClose();
+    if (kidsProfile) {
+      const resolvedTmdbId = notif.tmdbId || notif.seriesId;
+      onNavigateToSeries(notif.seriesId, {
+        id: notif.seriesId,
+        tmdbId: resolvedTmdbId,
+        imdbId: notif.imdbId,
+        title: notif.seriesTitle,
+        imageUrl: notif.seriesPoster,
+        posterUrl: notif.seriesPoster,
+        backdropUrl: notif.seriesBackdrop || notif.seriesPoster,
+        type: 'series',
+        genres: [],
+        synopsis: '',
+        year: new Date().getFullYear(),
+        rating: '★',
+        playerUrl: notif.playerUrl || `https://v1.watchplay.shop/tvshow/${resolvedTmdbId}/1/1`
+      });
+      return;
+    }
     onPlayEpisode(
       notif.seriesTitle,
       notif.playerUrl,
@@ -193,7 +224,11 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
             displayedNotifications.map((notif) => (
               <div
                 key={notif.id}
+                tabIndex={0}
+                role="button"
+                aria-label={`Abrir ${notif.seriesTitle} T${notif.seasonNumber}:E${notif.episodeNumber}`}
                 onClick={() => handleItemClick(notif)}
+                onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); handleItemClick(notif); } }}
                 className="group relative flex items-center gap-3.5 p-3 rounded-2xl transition-all cursor-pointer bg-neutral-900/40 hover:bg-neutral-850 border border-transparent"
               >
                 {/* POSTER / MINIATURA */}

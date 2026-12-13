@@ -255,7 +255,9 @@ const router = Router();
             (season === undefined) !== (episode === undefined) ||
             (season !== undefined && (!Number.isInteger(season) || season < 1 || season > 999)) ||
             (episode !== undefined && (!Number.isInteger(episode) || episode < 1 || episode > 9999))) return res.status(400).json({ error: 'Conteúdo inválido' });
-        const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 4);
+        // Teto alto mas seguro (ids validados abaixo): truncar em 4 fazia a
+        // 5ª cópia morta excluída voltar p/ seleção em loop.
+        const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 32);
         if (exclude.some(value => !/^[a-zA-Z0-9_-]{1,100}$/.test(value))) return res.status(400).json({ error: 'Arquivo inválido' });
         let timer: ReturnType<typeof setTimeout> | undefined;
         const urlFileMatch = rawUrl.match(/\/(?:f|e)\/([a-zA-Z0-9_-]{6,100})/);

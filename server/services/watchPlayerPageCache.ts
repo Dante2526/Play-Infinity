@@ -34,10 +34,23 @@ export const WATCH_PLAYER_PAGE_NEGATIVE_TTL_MS = 15 * 1000;
 interface PageCacheEntry {
   page: WatchPlayerPage;
   expiresAt: number;
+  bytes: number;
 }
+
+// Orçamento em BYTES além do teto de entradas: 300 páginas de até 2MB
+// = 600MB num heap de 384MB/worker. Mesmo padrão do htmlCache embed.
+export const WATCH_PLAYER_PAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const WATCH_PLAYER_PAGE_CACHE_MAX_ENTRIES = 300;
 
 const pageCache = new Map<string, PageCacheEntry>();
 const pageInflight = new Map<string, Promise<WatchPlayerPage>>();
+let pageCacheBytes = 0;
+
+function pageCacheDelete(url: string): void {
+  const hit = pageCache.get(url);
+  if (hit) pageCacheBytes -= hit.bytes;
+  pageCache.delete(url);
+}
 
 export async function fetchWatchPlayerPageCached(
   url: string,
@@ -47,7 +60,7 @@ export async function fetchWatchPlayerPageCached(
 ): Promise<WatchPlayerPage> {
   const cached = pageCache.get(url);
   if (cached && cached.expiresAt > now) return cached.page;
-  if (cached) pageCache.delete(url);
+  if (cached) pageCacheDelete(url);
 
   const inflight = pageInflight.get(url);
   if (inflight) return inflight;
@@ -58,12 +71,21 @@ export async function fetchWatchPlayerPageCached(
       const ttl = page.status === 200 && !page.blockedRedirect
         ? WATCH_PLAYER_PAGE_OK_TTL_MS
         : WATCH_PLAYER_PAGE_NEGATIVE_TTL_MS;
-      pageCache.set(url, { page, expiresAt: Date.now() + ttl });
-      if (pageCache.size > 300) {
-        const cutoff = Date.now();
-        for (const [k, v] of pageCache) {
-          if (v.expiresAt <= cutoff) pageCache.delete(k);
+      // Tetos rígidos de entradas E bytes (poda só de expirados não
+      // segurava páginas frescas) e HTML gigante nunca entra no cache.
+      const bytes = page.html?.length || 0;
+      if (bytes <= 2 * 1024 * 1024) {
+        pageCacheDelete(url);
+        while (
+          pageCache.size >= WATCH_PLAYER_PAGE_CACHE_MAX_ENTRIES ||
+          pageCacheBytes + bytes > WATCH_PLAYER_PAGE_CACHE_MAX_BYTES
+        ) {
+          const oldest = pageCache.keys().next().value;
+          if (oldest === undefined) break;
+          pageCacheDelete(oldest);
         }
+        pageCache.set(url, { page, expiresAt: Date.now() + ttl, bytes });
+        pageCacheBytes += bytes;
       }
       return page;
     } finally {

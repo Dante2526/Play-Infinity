@@ -2,6 +2,7 @@ import { isAllowedEmbedUrl, probeEmbedPlayer } from "../services/embedPlayerProx
 import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
+import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 
@@ -473,13 +474,13 @@ router.get("/api/admin/probe-channel", async (req, res) => {
           return res.status(400).json({ success: false, error: `Não foi possível carregar a lista (HTTP ${resp.status}). Verifique se o link está público ou use a opção 'Anexar Arquivo'.` });
         }
         
-        // Limita tamanho da resposta para evitar DoS via M3U gigante (máximo 5MB)
-        const contentLength = parseInt(resp.headers.get("content-length") || "0", 10);
-        if (contentLength > 5 * 1024 * 1024) {
+        // Limite de 5MB em stream: content-length sozinho não segura
+        // corpo chunked sem tamanho declarado.
+        const cappedM3u = await readTextWithCap(resp, 5 * 1024 * 1024, { timeoutMs: 10000, idleTimeoutMs: 5000 });
+        if (cappedM3u.exceeded) {
           return res.status(413).json({ success: false, error: "A lista M3U excede o tamanho máximo permitido de 5MB." });
         }
-
-        m3uText = await resp.text();
+        m3uText = cappedM3u.text;
       }
 
       if (!m3uText || typeof m3uText !== "string") {
@@ -499,7 +500,7 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       const parsedChannels: any[] = [];
       let currentInfo: any = null;
 
-      for (let i = 0; i < lines.length; i++) {
+      for (let i = 0; i < lines.length && parsedChannels.length < 5000; i++) {
         const line = lines[i].trim();
         if (!line) continue;
 
@@ -571,9 +572,13 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       let offlineCount = 0;
 
       if (validateStreams && parsedChannels.length > 0) {
-        // Testa canais em lotes paralelos para rapidez
+        // Probe com teto de canais e deadline total: validar lista de
+        // milhares de canais segurava a requisição por horas e virava
+        // amplificação contra hosts arbitrários da lista.
         const BATCH_SIZE = 12;
-        for (let i = 0; i < parsedChannels.length; i += BATCH_SIZE) {
+        const probeLimit = Math.min(parsedChannels.length, 500);
+        const probeDeadlineAt = Date.now() + 30000;
+        for (let i = 0; i < probeLimit && Date.now() < probeDeadlineAt; i += BATCH_SIZE) {
           const batch = parsedChannels.slice(i, i + BATCH_SIZE);
           await Promise.all(batch.map(async (channel) => {
             const streamUrl = channel.servers?.[0]?.url;
@@ -609,6 +614,9 @@ router.get("/api/admin/probe-channel", async (req, res) => {
 
               const checkRes = await fetch(streamUrl, {
                 method: "GET",
+                // Redirect não é seguido: destino poderia ser host
+                // privado sem revalidação anti-SSRF.
+                redirect: "manual",
                 signal: controller.signal,
                 headers: {
                   "Range": "bytes=0-1024",
@@ -617,6 +625,7 @@ router.get("/api/admin/probe-channel", async (req, res) => {
                 }
               });
               clearTimeout(timeout);
+              try { await checkRes.body?.cancel(); } catch {}
               const elapsed = Date.now() - startTime;
 
               // Considera ativo se respondeu 2xx ou 3xx ou se o content-type for mpegurl/video
@@ -663,7 +672,7 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       });
     } catch (err: any) {
       console.error("[M3U Parser API Error]:", err.message);
-      return res.status(500).json({ success: false, error: err.message || "Erro ao processar lista M3U" });
+      return res.status(500).json({ success: false, error: "Erro ao processar lista M3U" });
     }
   });
 
@@ -680,11 +689,12 @@ router.get("/api/admin/probe-channel", async (req, res) => {
         },
         body: new URLSearchParams(req.body as Record<string, string>),
       });
-      const data = await upstreamRes.json();
+      const data = await readJsonWithCap(upstreamRes, 2 * 1024 * 1024);
+      if (!data) return res.status(502).json({ errors: "1", message: "Resposta inválida" });
       return res.json(data);
     } catch (err: any) {
       console.error("[WatchPlay Proxy API Error]:", err.message);
-      return res.status(500).json({ errors: "1", message: err.message });
+      return res.status(500).json({ errors: "1", message: "Erro interno" });
     }
   });
 

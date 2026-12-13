@@ -32,6 +32,10 @@ export function extractFcmTokens(data: any): string[] {
  *  explícito (campo direto ou aninhado) desliga. */
 export function wantsNewEpisodePush(data: any): boolean {
   if (!data || typeof data !== "object") return false;
+  // Quem negou/dispensou notificações explicitamente não recebe, mesmo
+  // com token velho no doc (token nativo é salvo até sem permissão).
+  // Campo ausente (doc legado) segue ligado, como antes.
+  if (data.notifPermission === "denied" || data.notifPermission === "dismissed") return false;
   if (data.notifNovoEpisodio === false) return false;
   if (data.preferencias && data.preferencias.notifNovoEpisodio === false) {
     return false;

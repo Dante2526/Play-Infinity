@@ -97,7 +97,12 @@ test('#4 voz/N/clique durante countdown/transição não avança de novo; latch 
   }), false, 'latch expira p/ retry se navegação falhou');
   const src = skin();
   assert.match(src, /shouldBlockNextAdvance\(\{/);
-  assert.match(src, /case 'GO_TO_EPISODE': \{[\s\S]{0,200}if \(nextEpisodePromptSuppressed\) return;/);
+  // Countdown/latch suprimem o card, não a ordem explícita: ir p/ um
+  // episódio só bloqueia p/ guest (nextExplicitNavBlocked); já o
+  // avanço (voz/N/clique) bloqueia em transição/guest via
+  // nextAdvanceBlocked, com latch anti-duplo acima.
+  assert.match(src, /case 'GO_TO_EPISODE': \{[\s\S]{0,300}if \(nextExplicitNavBlocked \?\? nextEpisodePromptSuppressed\) return;/);
+  assert.match(src, /suppressed: nextAdvanceBlocked \?\? nextEpisodePromptSuppressed,/);
 });
 
 test('#5 filme corrigido de série não volta série ao trocar servidor', () => {

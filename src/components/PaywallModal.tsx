@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Check, X, Crown, ShieldCheck, Zap, Lock, CreditCard, ArrowLeft, QrCode, Copy, Sparkles } from 'lucide-react';
+import { Check, X, Crown, ShieldCheck, Zap, Lock, CreditCard, ArrowLeft, QrCode, Copy, Sparkles, Download } from 'lucide-react';
 import { auth, db } from '../services/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { useSubscription, startTrial, TRIAL_DURATION_MS } from '../hooks/useSubscription';
@@ -21,9 +21,17 @@ function formatBrl(value: number): string {
 interface PaywallModalProps {
   isOpen: boolean;
   onClose: () => void;
+  /**
+   * 'standard' (padrão): assinatura Premium R$ 13 (legado R$ 9,90).
+   * 'plus': upgrade p/ o Plano Plus R$ 17 — download offline. Reaproveita
+   * o mesmo checkout Asaas; o servidor atualiza a recorrência existente
+   * (sem segunda cobrança paralela) quando já há assinatura.
+   */
+  plan?: 'standard' | 'plus';
 }
 
-export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
+export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModalProps) {
+  const isPlusPlan = plan === 'plus';
   const [step, setStep] = useState<'intro' | 'checkout'>('intro');
   const [activeTab, setActiveTab] = useState<'CREDIT_CARD' | 'PIX'>('CREDIT_CARD');
   const [loading, setLoading] = useState(false);
@@ -50,10 +58,11 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
     ccv: ''
   });
 
-  const { isPremium, trial, loading: subscriptionLoading } = useSubscription();
+  const { isPremium, isPlus, isVitalicio, trial, loading: subscriptionLoading } = useSubscription();
   const currentUid = auth.currentUser?.uid ?? null;
-  const canUseTrial = trial.canUseTrial && !!currentUid;
-  const baseFee = currentUid && legacyFeeUid === currentUid ? 9.90 : 13.00;
+  // Trial não libera download: no modo Plus a oferta é só o upgrade.
+  const canUseTrial = !isPlusPlan && trial.canUseTrial && !!currentUid;
+  const baseFee = isPlusPlan ? 17.00 : (currentUid && legacyFeeUid === currentUid ? 9.90 : 13.00);
   const monthlyFeeText = formatBrl(baseFee);
   const cardFee = Number(Math.max(1, baseFee - CREDIT_CARD_DISCOUNT).toFixed(2));
   const cardFeeText = formatBrl(cardFee);
@@ -63,7 +72,14 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
   // ('intro', sem checkout/PIX iniciado) e a sessão confirmou Premium/Vitalício,
   // fecha silenciosamente sem alert() nem reload brusco da página.
   useEffect(() => {
-    if (isOpen && !subscriptionLoading && isPremium) {
+    // No modo Plus quem abre já pode ser Premium (base/legado): só fecha
+    // sozinho quando o Plus/vitalício confirmar — senão o upgrade nunca
+    // apareceria (e o checkout dispararia alerta de pagamento fantasma).
+    // Plus EXPIRADO mantém isPlus=true (plano no doc) sem isPremium:
+    // confirmar só com isPlus fecharia o upgrade sozinho e o cliente
+    // nunca conseguiria renovar o Plus.
+    const confirmed = isPlusPlan ? ((isPlus && isPremium) || isVitalicio) : isPremium;
+    if (isOpen && !subscriptionLoading && confirmed) {
       if (step === 'checkout' || pixData) {
         alert("Pagamento reconhecido automaticamente pelo sistema! Seu Premium foi liberado.");
         window.location.reload();
@@ -71,7 +87,7 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
         onClose();
       }
     }
-  }, [isOpen, isPremium, subscriptionLoading, step, pixData, onClose]);
+  }, [isOpen, isPremium, isPlus, isVitalicio, isPlusPlan, subscriptionLoading, step, pixData, onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -178,7 +194,7 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
     try {
       const idToken = await user.getIdToken();
       const payload: any = {
-        plan: 'standard',
+        plan: isPlusPlan ? 'plus' : 'standard',
         billingType: method,
         idToken,
       };
@@ -242,7 +258,14 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
         throw new Error(data.error || 'Erro ao processar assinatura.');
       }
 
-      if (method === 'CREDIT_CARD') {
+      if (data.alreadyActive || data.upgraded) {
+        // Servidor reusou/atualizou a assinatura existente (sem cobrança
+        // dupla): ciclo já pago ou Plus concedido no upgrade.
+        alert(isPlusPlan
+          ? "Plano Plus ativado com sucesso! Downloads liberados."
+          : "Sua assinatura já está ativa. Bem-vindo(a) de volta ao Premium.");
+        window.location.reload();
+      } else if (method === 'CREDIT_CARD') {
         alert("Assinatura confirmada com sucesso! Bem-vindo(a) ao Premium.");
         window.location.reload();
       } else if (method === 'PIX') {
@@ -281,7 +304,10 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
         // O check antigo (assinatura==='premium' || isPremium===true ||
         // assinaturaStatus==='ACTIVE') nunca batia — botão de verificar pagamento
         // não confirmava premium nem após PIX confirmado pelo webhook.
-        if (deriveStatus(data).isPremium) {
+        const status = deriveStatus(data);
+        // No upgrade, Premium já era true antes de pagar: só o Plus
+        // confirmado no doc prova o pagamento do novo plano.
+        if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
           isPaid = true;
         }
       }
@@ -291,7 +317,8 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
         const docSnap2 = await getDoc(docRef2);
         if (docSnap2.exists()) {
            const data = docSnap2.data();
-           if (deriveStatus(data).isPremium) {
+           const status = deriveStatus(data);
+           if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
              isPaid = true;
            }
         }
@@ -336,6 +363,9 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
   };
 
   const benefits = [
+    ...(isPlusPlan
+      ? [{ icon: <Download size={20} className="text-purple-400" />, text: "Baixe filmes e episódios para assistir offline, sem internet" }]
+      : []),
     { icon: <Zap size={20} className="text-yellow-400" />, text: "Sem popups, sem redirecionamentos chatos" },
     { icon: <ShieldCheck size={20} className="text-green-400" />, text: "Servidores ultrarrápidos e seguros" },
     { icon: <Crown size={20} className="text-purple-400" />, text: "Catálogo (Filmes, Séries, Animes e TV)" },
@@ -380,10 +410,16 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
                 </div>
 
                 <h2 className="text-2xl sm:text-3xl font-black text-white mb-2">
-                  Acesso <span className="text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-blue-400">Premium</span>
+                  {isPlusPlan ? (
+                    <>Plano <span className="text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-blue-400">Plus</span></>
+                  ) : (
+                    <>Acesso <span className="text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-blue-400">Premium</span></>
+                  )}
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-400 mb-5 sm:mb-7 max-w-sm">
-                  Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções.
+                  {isPlusPlan
+                    ? "Baixe seus filmes e episódios favoritos e assista offline, onde e quando quiser — sem depender de internet."
+                    : "Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções."}
                 </p>
 
                 <div className="w-full bg-black/40 border border-white/5 rounded-xl sm:rounded-2xl p-4 sm:p-6 mb-5 sm:mb-7 text-left space-y-3 sm:space-y-4">
@@ -403,7 +439,7 @@ export function PaywallModal({ isOpen, onClose }: PaywallModalProps) {
                 >
                   <div className="absolute inset-0 bg-gradient-to-r from-purple-600 to-blue-600 transition-all group-hover:scale-[1.02]" />
                   <span className="relative flex items-center justify-center gap-2 text-white">
-                    Assinar agora por R$ {monthlyFeeText} <Crown size={18} className="sm:w-5 sm:h-5" />
+                    {isPlusPlan ? `Assinar o Plus por R$ ${monthlyFeeText}/mês` : `Assinar agora por R$ ${monthlyFeeText}`} <Crown size={18} className="sm:w-5 sm:h-5" />
                   </span>
                 </button>
 

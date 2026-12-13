@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Circle, Tv, X } from 'lucide-react';
+import { findActiveTrapContainer, getFocusableElements as queryFocusableElements, isFocusableVisible } from '../utils/focusTrap';
+import { isEditableTarget } from '../utils/playerKeyboardShortcuts';
 
 export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -41,13 +43,16 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     window.addEventListener('MSFullscreenChange', handleFullscreenChange);
     window.addEventListener('playinfinity:player_state', handlePlayerState);
 
-    const observer = new MutationObserver(() => {
-      const active = document.body.classList.contains('live-player-open') ||
-                     document.body.classList.contains('player-open') ||
-                     !!document.querySelector('[data-live-player="true"], .live-player-modal');
-      setIsPlayerActive(active);
+    // Sem MutationObserver no documento inteiro (toda mutação do app
+    // disparava querySelector): o App já passa isHidden e o Live emite
+    // playinfinity:player_state.
+    const bodyObserver = new MutationObserver(() => {
+      setIsPlayerActive(
+        document.body.classList.contains('live-player-open') ||
+        document.body.classList.contains('player-open')
+      );
     });
-    observer.observe(document.body, { attributes: true, childList: true, subtree: true });
+    bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
     return () => {
       window.removeEventListener('fullscreenchange', handleFullscreenChange);
@@ -55,16 +60,54 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
       window.removeEventListener('mozfullscreenchange', handleFullscreenChange);
       window.removeEventListener('MSFullscreenChange', handleFullscreenChange);
       window.removeEventListener('playinfinity:player_state', handlePlayerState);
-      observer.disconnect();
+      bodyObserver.disconnect();
     };
   }, []);
 
-  // Ativa a classe de Smart TV no body enquanto o controle estiver aberto
+  // Ativa a classe de Smart TV no body enquanto o controle estiver
+  // aberto — e REMOVE ao fechar/desmontar se foi o controle quem ligou
+  // (antes vazava: overscan e foco TV ficavam ligados no desktop).
+  const addedSmartTvClassRef = useRef(false);
+  const markSmartTvClass = () => {
+    if (!document.body.classList.contains('is-smart-tv')) {
+      document.body.classList.add('is-smart-tv');
+      addedSmartTvClassRef.current = true;
+    }
+  };
   useEffect(() => {
     if (isOpen) {
-      document.body.classList.add('is-smart-tv');
+      if (!document.body.classList.contains('is-smart-tv')) {
+        document.body.classList.add('is-smart-tv');
+        addedSmartTvClassRef.current = true;
+      }
+    } else if (addedSmartTvClassRef.current) {
+      document.body.classList.remove('is-smart-tv');
+      addedSmartTvClassRef.current = false;
     }
+    return () => {
+      if (addedSmartTvClassRef.current) {
+        document.body.classList.remove('is-smart-tv');
+        addedSmartTvClassRef.current = false;
+      }
+    };
   }, [isOpen]);
+
+  // Janela redimensionou/girou: controle arrastado não pode ficar fora.
+  useEffect(() => {
+    if (!position) return;
+    const clamp = () => {
+      setPosition((pos) => pos ? {
+        x: Math.max(10, Math.min(window.innerWidth - 220, pos.x)),
+        y: Math.max(10, Math.min(window.innerHeight - 280, pos.y)),
+      } : pos);
+    };
+    window.addEventListener('resize', clamp);
+    window.addEventListener('orientationchange', clamp);
+    return () => {
+      window.removeEventListener('resize', clamp);
+      window.removeEventListener('orientationchange', clamp);
+    };
+  }, [position !== null]);
 
   // Sincroniza interação do mouse para que nunca existam dois focos na tela
   useEffect(() => {
@@ -175,6 +218,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
   };
 
   const setElementFocused = (el: HTMLElement | null) => {
+    if (el && !isFocusableVisible(el)) return;
     // Remove highlight anterior
     document.querySelectorAll('[data-tv-focused="true"]').forEach(prev => {
       prev.removeAttribute('data-tv-focused');
@@ -213,26 +257,12 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
   };
 
   const getFocusableElements = (): HTMLElement[] => {
-    return Array.from(
-      document.querySelectorAll<HTMLElement>(
-        'button:not(.virtual-remote-btn), a[href], [tabindex="0"], [role="button"]:not(.virtual-remote-btn), input, select'
-      )
-    ).filter(el => {
-      if (el.closest('.virtual-remote-container')) return false;
-      if (el.getAttribute('tabindex') === '-1' || el.getAttribute('aria-hidden') === 'true') return false;
-      if (el.getAttribute('data-no-tv-focus') === 'true' || el.closest('[data-no-tv-focus="true"]')) return false;
-      
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-      
-      const rect = el.getBoundingClientRect();
-      // Ignora elementos invisíveis ou minúsculos (como bolinhas de carrossel de 2px)
-      return rect.width >= 24 && rect.height >= 24;
-    });
+    const scope = findActiveTrapContainer() ?? document;
+    return queryFocusableElements(scope, { minSize: 24 });
   };
 
   const focusInitialElement = () => {
-    document.body.classList.add('is-smart-tv');
+    markSmartTvClass();
 
     // 1. Procura pela aba/botão de navegação atualmente ativa (ex: Séries, TV Ao Vivo, Calendário, Filmes, Início)
     const activeNavButton = Array.from(
@@ -263,7 +293,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
   };
 
   const triggerNavigation = (direction: 'up' | 'down' | 'left' | 'right' | 'enter' | 'back') => {
-    document.body.classList.add('is-smart-tv');
+    markSmartTvClass();
 
     if (direction === 'back') {
       // Mesmo contrato do useSmartTV: evento cancelável, sem history.back
@@ -454,6 +484,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         triggerNavigation('up');
@@ -469,7 +501,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
       } else if (e.key === 'Enter') {
         e.preventDefault();
         triggerNavigation('enter');
-      } else if (e.key === 'Escape' || e.key === 'Backspace') {
+      } else if ((e.key === 'Escape' || e.key === 'Backspace') && !e.repeat) {
+        e.preventDefault();
         triggerNavigation('back');
       }
     };
@@ -490,6 +523,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
           setTimeout(() => focusInitialElement(), 50);
         }}
         className="virtual-remote-btn fixed bottom-32 sm:bottom-24 right-4 z-[9999] bg-gradient-to-r from-orange-600 to-amber-600 text-white p-3 sm:px-4 sm:py-2.5 rounded-full shadow-[0_0_25px_rgba(234,88,12,0.6)] hidden md:flex items-center gap-2 hover:scale-105 active:scale-95 transition-all border border-orange-400/60 cursor-pointer"
+        aria-label="Abrir controle remoto virtual da TV"
         title="Abrir Controle Remoto da TV para teste"
       >
         <Tv className="w-5 h-5 animate-pulse" />
@@ -521,7 +555,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
             onDragStart(e.touches[0].clientX, e.touches[0].clientY);
           }
         }}
-        className="flex justify-between items-center w-full px-1 border-b border-white/10 pb-2 cursor-grab active:cursor-grabbing rounded-t-xl"
+        className="flex justify-between items-center w-full px-1 border-b border-white/10 pb-2 cursor-grab active:cursor-grabbing rounded-t-xl touch-none"
         title="Arraste para mover o controle remoto para qualquer lugar da tela"
       >
         <div className="flex items-center gap-1.5">
@@ -543,6 +577,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
             });
           }} 
           className="virtual-remote-btn text-neutral-400 hover:text-white p-1 rounded-md hover:bg-white/10 transition-colors cursor-pointer"
+          aria-label="Fechar controle remoto"
           title="Fechar Controle"
         >
           <X className="w-4 h-4" />
@@ -555,6 +590,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
         <button 
           tabIndex={-1}
           onMouseDown={(e) => e.preventDefault()}
+          aria-label="Cima"
           onClick={() => triggerNavigation('up')} 
           className="virtual-remote-btn relative overflow-hidden group p-3.5 bg-neutral-800 hover:bg-neutral-750 active:bg-orange-600 rounded-2xl transition-all shadow-md active:scale-90 cursor-pointer border border-white/10 hover:border-white/50 select-none"
         >
@@ -570,7 +606,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
           <button 
             tabIndex={-1}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => triggerNavigation('left')} 
+            aria-label="Esquerda"
+          onClick={() => triggerNavigation('left')}
             className="virtual-remote-btn relative overflow-hidden group p-3.5 bg-neutral-800 hover:bg-neutral-750 active:bg-orange-600 rounded-2xl transition-all shadow-md active:scale-90 cursor-pointer border border-white/10 hover:border-white/50 select-none"
           >
             {/* Animação de líquido 100% branco sólido e opaco enchendo até 80% */}
@@ -584,7 +621,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
           <button 
             tabIndex={-1}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => triggerNavigation('enter')} 
+            aria-label="OK"
+          onClick={() => triggerNavigation('enter')}
             className="virtual-remote-btn relative overflow-hidden group p-4 bg-orange-600 hover:bg-orange-500 active:bg-orange-400 rounded-2xl transition-all shadow-[0_0_15px_rgba(234,88,12,0.6)] active:scale-90 cursor-pointer border-2 border-white/30 select-none"
           >
             {/* Animação de líquido 100% branco sólido e opaco enchendo até 80% */}
@@ -598,7 +636,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
           <button 
             tabIndex={-1}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => triggerNavigation('right')} 
+            aria-label="Direita"
+          onClick={() => triggerNavigation('right')}
             className="virtual-remote-btn relative overflow-hidden group p-3.5 bg-neutral-800 hover:bg-neutral-750 active:bg-orange-600 rounded-2xl transition-all shadow-md active:scale-90 cursor-pointer border border-white/10 hover:border-white/50 select-none"
           >
             {/* Animação de líquido 100% branco sólido e opaco enchendo até 80% */}
@@ -613,6 +652,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
         <button 
           tabIndex={-1}
           onMouseDown={(e) => e.preventDefault()}
+          aria-label="Baixo"
           onClick={() => triggerNavigation('down')} 
           className="virtual-remote-btn relative overflow-hidden group p-3.5 bg-neutral-800 hover:bg-neutral-750 active:bg-orange-600 rounded-2xl transition-all shadow-md active:scale-90 cursor-pointer border border-white/10 hover:border-white/50 select-none"
         >

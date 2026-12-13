@@ -2,7 +2,8 @@
 import React, { useState, useEffect, useRef } from "react";
 import { ChevronLeft, ChevronRight, Film, Play, SlidersHorizontal } from "lucide-react";
 import { FilterChip } from '../components/FilterChip';
-import { CatalogItem, checkIsCam, isMediaAvailable } from "../utils/mediaUtils";
+import { CatalogItem, checkIsCam, getAudioHint, isMediaAvailable } from "../utils/mediaUtils";
+import { audioBadgeLabel } from "../services/availabilityHints";
 import { 
   discoverMovies,
   discoverSeries,
@@ -89,8 +90,10 @@ export function GlobalCatalogPage({
     { label: "2025", year: 2025 },
     { label: "2024", year: 2024 },
     { label: "2023", year: 2023 },
-    { label: "2020 - 2022", year: 2022 },
-    { label: "2010 - 2019", year: 2015 },
+    // Faixa de verdade: antes "2020-2022" filtrava só 2022 e
+    // "2010-2019" só 2015.
+    { label: "2020 - 2022", range: { from: 2020, to: 2022 } },
+    { label: "2010 - 2019", range: { from: 2010, to: 2019 } },
   ];
 
   // Fetch from TMDB Discover API
@@ -108,15 +111,16 @@ export function GlobalCatalogPage({
       try {
         const genreId = filterGenre !== 'all' ? getGenreIdByName(filterGenre) : undefined;
         const selectedYearObj = yearRanges.find(r => r.label === filterYear);
-        const targetYear = selectedYearObj?.year;
+        const targetYear = (selectedYearObj as any)?.year;
+        const targetRange = (selectedYearObj as any)?.range;
 
         if (type === 'movies') {
-          const res = await discoverMovies(effectivePage, genreId, sortBy, targetYear);
+          const res = await discoverMovies(effectivePage, genreId, sortBy, targetYear, targetRange);
           if (!isMounted) return;
 
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = res.results
-              .filter((m: TMDBItem) => hasTmdbArtwork(m) && isMediaAvailable({ id: m.id, title: m.title || m.name }))
+              .filter((m: TMDBItem) => hasTmdbArtwork(m) && isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }))
               .map((m: TMDBItem) => {
                 const poster = formatPosterUrl(m);
                 return {
@@ -145,12 +149,12 @@ export function GlobalCatalogPage({
           }
         } else {
           // Séries
-          const res = await discoverSeries(effectivePage, genreId, sortBy, targetYear);
+          const res = await discoverSeries(effectivePage, genreId, sortBy, targetYear, targetRange);
           if (!isMounted) return;
 
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = res.results
-              .filter((s: TMDBItem) => hasTmdbArtwork(s) && isMediaAvailable({ id: s.id, title: s.name || s.title }))
+              .filter((s: TMDBItem) => hasTmdbArtwork(s) && isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }))
               .map((s: TMDBItem) => {
                 const poster = formatPosterUrl(s);
                 return {
@@ -330,6 +334,12 @@ export function GlobalCatalogPage({
                     </span>
                   </div>
 
+                  {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) && (
+                    <span className={`absolute top-10 left-2.5 z-10 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md ${audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                      {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type))}
+                    </span>
+                  )}
+
                   {/* Play Overlay */}
                   <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
                     <div 
@@ -444,6 +454,23 @@ export function GlobalCatalogPage({
             <Film className="w-16 h-16 mb-4 opacity-50" />
             <h3 className="text-xl font-bold text-neutral-400">Nenhum título encontrado</h3>
             <p className="text-sm mt-1">Tente trocar os filtros ou a ordenação selecionada.</p>
+            {/* Página do TMDB toda sem fonte confirmada não pode prender o
+                usuário: sem isto a paginação sumia junto com a grade. */}
+            {totalPages > 1 && (
+              <div className="flex items-center gap-2 mt-6">
+                <button type="button" disabled={currentPage <= 1}
+                  onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 text-white text-xs font-bold disabled:opacity-30 flex items-center gap-1 cursor-pointer">
+                  <ChevronLeft className="w-4 h-4" /> Anterior
+                </button>
+                <span className="text-xs text-neutral-400">Página {currentPage} de {totalPages}</span>
+                <button type="button" disabled={currentPage >= totalPages}
+                  onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 text-white text-xs font-bold disabled:opacity-30 flex items-center gap-1 cursor-pointer">
+                  Próxima <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </main>

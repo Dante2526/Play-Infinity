@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
-import { buildPushPayload } from "./pushPayload";
+import { buildPushPayload, isDeadFcmTokenError, isMarketingQuietHours, isPrimaryPushInstance } from "./pushPayload";
 import { readCatalogOverlay, atomicWriteJsonSync, type CatalogOverlay } from "./catalogueSync";
 
 /**
@@ -125,9 +125,10 @@ export function diffReleases(
 ): { newMovieIds: number[]; newSeriesIds: number[] } {
   const prevMovies = new Set(previous.movieIds);
   const prevSeries = new Set(previous.seriesIds);
+  // Catálogo com linha duplicada não pode inflar a contagem do push.
   return {
-    newMovieIds: currentMovieIds.filter((id) => !prevMovies.has(id)),
-    newSeriesIds: currentSeriesIds.filter((id) => !prevSeries.has(id)),
+    newMovieIds: [...new Set(currentMovieIds)].filter((id) => !prevMovies.has(id)),
+    newSeriesIds: [...new Set(currentSeriesIds)].filter((id) => !prevSeries.has(id)),
   };
 }
 
@@ -233,12 +234,14 @@ function extractTokens(data: any): string[] {
   return [...tokens];
 }
 
-async function sendReleasePush(message: { title: string; body: string }): Promise<void> {
+/** false = nada foi entregue por falha transitória: quem chama NÃO salva
+ *  estado/cooldown e o próximo ciclo anuncia de novo. */
+async function sendReleasePush(message: { title: string; body: string }): Promise<boolean> {
   const db = getAdminDb();
   const messaging = getAdminMessaging();
   if (!db || !messaging) {
-    console.warn("[NewReleases] Firebase Admin indisponível: push de lançamentos pulado.");
-    return;
+    console.warn("[NewReleases] Firebase Admin indisponível: push de lançamentos adiado p/ próximo ciclo.");
+    return false;
   }
 
   // Filtro direto: só usuários que ACEITARAM notificações persistiram
@@ -260,24 +263,33 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
   const allTokens = [...tokenOwners.keys()];
   if (allTokens.length === 0) {
     console.info("[NewReleases] Nenhum usuário com notificações ativadas — push não enviado.");
-    return;
+    return true;
   }
 
   let sent = 0;
+  let chunkFailures = 0;
   const invalidTokens = new Set<string>();
   for (let i = 0; i < allTokens.length; i += 500) {
     const chunk = allTokens.slice(i, i + 500);
-    const payload = buildPushPayload(message.title, message.body, chunk);
-    const response = await messaging.sendEachForMulticast(payload as any);
-    sent += response.successCount;
-    response.responses.forEach((r: any, idx: number) => {
-      if (!r.success && r.error) {
-        const errCode = String((r.error as any)?.code || r.error?.message || "");
-        if (/unregistered|invalid/i.test(errCode)) {
+    const payload = buildPushPayload(message.title, message.body, chunk, {
+      type: "new_releases",
+      url: "/",
+      tag: "new_releases",
+    });
+    try {
+      const response = await messaging.sendEachForMulticast(payload as any);
+      sent += response.successCount;
+      response.responses.forEach((r: any, idx: number) => {
+        if (!r.success && isDeadFcmTokenError(r.error)) {
           invalidTokens.add(chunk[idx]);
         }
-      }
-    });
+      });
+    } catch (chunkErr) {
+      // Lote que falhou não derruba os demais nem duplica quem já recebeu:
+      // estado só é salvo se algum lote entregou (ver retorno abaixo).
+      chunkFailures++;
+      console.warn("[NewReleases] Lote de push falhou:", (chunkErr as Error)?.message || chunkErr);
+    }
   }
 
   // Limpeza best-effort de tokens mortos (mesmo padrão do /api/admin/push).
@@ -301,6 +313,7 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
   }
 
   console.log(`[NewReleases] Push de lançamentos enviado: ${sent}/${allTokens.length} dispositivos (${snapshot.size} usuários com notif ON${cleanedInvalid ? `, ${cleanedInvalid} docs limpos` : ""}).`);
+  return sent > 0 || chunkFailures === 0;
 }
 
 export async function checkNewReleases(): Promise<void> {
@@ -392,18 +405,30 @@ export async function checkNewReleases(): Promise<void> {
       newSeries.push({ kind: "series", title });
     }
 
-    const message = buildReleaseMessage(newMovies, newSeries);
-    if (message) {
-      await sendReleasePush(message);
+    // Marketing não acorda ninguém: 22h–08h segura SEM salvar estado nem
+    // consumir cooldown — de manhã anuncia tudo junto.
+    if (isMarketingQuietHours(new Date(now))) {
+      console.log("[NewReleases] Horário de silêncio (22h–08h): lançamentos segurados p/ o próximo ciclo diurno.");
+      return;
     }
 
-    saveState({ movieIds: currentMovieIds, seriesIds: currentSeriesIds, lastPushAt: now });
+    const message = buildReleaseMessage(newMovies, newSeries);
+    if (message) {
+      const delivered = await sendReleasePush(message);
+      if (!delivered) return; // falha transitória: re-anuncia no próximo ciclo
+    }
+
+    saveState({ movieIds: [...new Set(currentMovieIds)], seriesIds: [...new Set(currentSeriesIds)], lastPushAt: now });
   } catch (err) {
     console.error("[NewReleases] Erro ao checar lançamentos:", err);
   }
 }
 
 export function startNewReleasesWatcher(): void {
+  if (!isPrimaryPushInstance()) {
+    console.log("[NewReleases] Instância secundária: watcher de lançamentos desativado (só a primária envia push).");
+    return;
+  }
   console.log("[NewReleases] Iniciando watcher de lançamentos (filmes/séries novas → push para usuários com notif ON)...");
   setTimeout(() => void checkNewReleases(), 15000); // 15s após boot (offset do catalogWatcher)
   setInterval(() => void checkNewReleases(), CHECK_INTERVAL_MS);

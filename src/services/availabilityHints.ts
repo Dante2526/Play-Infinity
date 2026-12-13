@@ -150,7 +150,11 @@ export function parsePlayableBatch(
     if (entry && typeof entry.playable === 'boolean') playable = entry.playable;
     else if (entry && typeof entry.available === 'boolean') playable = entry.available;
     else if (hasSets) {
-      playable = playableAll.has(req.id)
+      // playableIds é a UNIÃO sem tipo: com os conjuntos tipados presentes
+      // ela não pode confirmar o lado errado do mesmo id numérico.
+      const hasTypedSets = Array.isArray(data.playableMovieIds) || Array.isArray(data.playableSeriesIds)
+        || Array.isArray(data.playable_movie_ids) || Array.isArray(data.playable_series_ids);
+      playable = (!hasTypedSets && playableAll.has(req.id))
         || (req.type === 'movie' ? playableMovies.has(req.id) : playableSeries.has(req.id))
         || servers.length > 0
         || audio !== null;

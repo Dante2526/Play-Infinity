@@ -25,7 +25,12 @@ service cloud.firestore {
         "favoritos", "createdAt", "updatedAt", "valorMensalidade", "valor", "criadoEm",
         // Canal de aquisição do cliente (ex.: "saimon" via streamer Saimon, "embedtv" via embedtv.cc).
         // Capturado automaticamente por ?src= na URL pública; admin pode sobrescrever a qualquer momento.
-        "acquisitionSource"
+        "acquisitionSource",
+        // Indicação (Rede de Amigos): o cadastro grava estes campos; sem
+        // eles na lista, TODO cadastro público era negado pelas regras
+        // (conta Auth criada, doc recusado, login dizia "conta removida").
+        "referralCode", "referredBy", "referredByName", "rootReferrer",
+        "rootReferrerName", "referralLevel", "referralChain", "referralStatus"
       ];
       let keysOk = request.resource.data.keys().hasOnly(allowedKeys);
       let assinaturaOk = !("assinatura" in request.resource.data) || request.resource.data.assinatura == "INATIVA";
@@ -33,10 +38,35 @@ service cloud.firestore {
       // O cadastro público só pode usar a tarifa padrão. Descontos são administrativos.
       let priceOk = (!("valorMensalidade" in request.resource.data) || request.resource.data.valorMensalidade == 13)
         && (!("valor" in request.resource.data) || request.resource.data.valor == "13,00");
-      // acquisitionSource, se presente, só pode ser um dos valores conhecidos.
+      // acquisitionSource: valor conhecido ou null (o cadastro grava null
+      // quando não há canal — null não está na lista e negava o cadastro).
       let sourceOk = !("acquisitionSource" in request.resource.data)
+        || request.resource.data.acquisitionSource == null
         || request.resource.data.acquisitionSource in ["saimon", "embedtv"];
-      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk;
+      // Indicação só com tipos/tamanhos sãos e status inicial fixo.
+      let referralOk =
+        (!("referralCode" in request.resource.data)
+          || (request.resource.data.referralCode is string && request.resource.data.referralCode.size() <= 64))
+        && (!("referredBy" in request.resource.data)
+          || request.resource.data.referredBy == null
+          || (request.resource.data.referredBy is string && request.resource.data.referredBy.size() <= 128))
+        && (!("referredByName" in request.resource.data)
+          || request.resource.data.referredByName == null
+          || (request.resource.data.referredByName is string && request.resource.data.referredByName.size() <= 120))
+        && (!("rootReferrer" in request.resource.data)
+          || request.resource.data.rootReferrer == null
+          || (request.resource.data.rootReferrer is string && request.resource.data.rootReferrer.size() <= 128))
+        && (!("rootReferrerName" in request.resource.data)
+          || request.resource.data.rootReferrerName == null
+          || (request.resource.data.rootReferrerName is string && request.resource.data.rootReferrerName.size() <= 120))
+        && (!("referralLevel" in request.resource.data)
+          || (request.resource.data.referralLevel is int
+              && request.resource.data.referralLevel >= 0 && request.resource.data.referralLevel <= 100))
+        && (!("referralChain" in request.resource.data)
+          || (request.resource.data.referralChain is list && request.resource.data.referralChain.size() <= 100))
+        && (!("referralStatus" in request.resource.data)
+          || request.resource.data.referralStatus == "registered");
+      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk && referralOk;
     }
 
     function isSafeUpdate() {
@@ -53,7 +83,13 @@ service cloud.firestore {
         // por perfil (principal segue nos campos legados acima).
         "perfis", "historicoReproducaoPorPerfil", "historicoRemovidoPorPerfil",
         "favoritosPorPerfil", "episodiosAssistidosPorPerfil",
-        "historicoAtualizadoEm", "episodiosAssistidosMeta", "episodiosAssistidosAtualizadoEm"
+        "historicoAtualizadoEm", "episodiosAssistidosMeta", "episodiosAssistidosAtualizadoEm",
+        // Writes reais do cliente que as regras negavam em silêncio:
+        // aparelhos conectados, token/decisão de push, notificações
+        // lidas e o próprio código de indicação (gerado no perfil).
+        "devices", "fcmTokens", "fcmToken", "fcmTokenUpdatedAt",
+        "notifPermission", "notifDecidedAt", "notifPermissionUpdatedAt", "notifPromptCount",
+        "readNotifications", "referralCode"
       ];
       let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
       let hasOnlyAllowed = affectedKeys.hasOnly(allowedKeys);
@@ -73,7 +109,42 @@ service cloud.firestore {
         || request.resource.data.acquisitionSource in ["saimon", "embedtv"]
       );
       
-      return hasOnlyAllowed && isValidSubscriptionChange && isValidSourceChange;
+      // referralCode: só gravar se ainda não existe (ou repetir o mesmo);
+      // trocar o código permitiria sequestrar indicações de outro cliente.
+      let referralCodeOk = !affectedKeys.hasAny(["referralCode"])
+        || ((!("referralCode" in resource.data) || resource.data.referralCode == null
+             || resource.data.referralCode == request.resource.data.referralCode)
+            && request.resource.data.referralCode is string
+            && request.resource.data.referralCode.size() > 0
+            && request.resource.data.referralCode.size() <= 64);
+
+      // Push/aparelhos/notificações: tipos e tetos sãos, sem payload livre.
+      let pushOk =
+        (!affectedKeys.hasAny(["devices"])
+          || (request.resource.data.devices is map && request.resource.data.devices.size() <= 20))
+        && (!affectedKeys.hasAny(["fcmTokens"])
+          || (request.resource.data.fcmTokens is list && request.resource.data.fcmTokens.size() <= 50))
+        && (!affectedKeys.hasAny(["fcmToken"])
+          || request.resource.data.fcmToken == null
+          || (request.resource.data.fcmToken is string && request.resource.data.fcmToken.size() <= 512))
+        && (!affectedKeys.hasAny(["fcmTokenUpdatedAt"])
+          || request.resource.data.fcmTokenUpdatedAt is number)
+        && (!affectedKeys.hasAny(["notifPermission"])
+          || request.resource.data.notifPermission in ["granted", "dismissed", "denied"])
+        && (!affectedKeys.hasAny(["notifDecidedAt"])
+          || request.resource.data.notifDecidedAt is number)
+        && (!affectedKeys.hasAny(["notifPermissionUpdatedAt"])
+          || request.resource.data.notifPermissionUpdatedAt is number)
+        && (!affectedKeys.hasAny(["notifPromptCount"])
+          || (request.resource.data.notifPromptCount is int
+              && request.resource.data.notifPromptCount >= 0
+              && request.resource.data.notifPromptCount <= 1000))
+        && (!affectedKeys.hasAny(["readNotifications"])
+          || (request.resource.data.readNotifications is list
+              && request.resource.data.readNotifications.size() <= 2000));
+
+      return hasOnlyAllowed && isValidSubscriptionChange && isValidSourceChange
+        && referralCodeOk && pushOk;
     }
 
     match /usuarios/{userId} {
@@ -149,7 +220,7 @@ service cloud.firestore {
 
     function isValidPartyState(s) {
       return s is map
-        && s.keys().hasOnly(["rev", "paused", "positionSec", "durationSec", "season", "episode", "serverKey", "updatedAtMs"])
+        && s.keys().hasOnly(["rev", "paused", "positionSec", "durationSec", "season", "episode", "serverKey", "playbackRate", "updatedAtMs"])
         && s.rev is int && s.rev >= 1
         && s.paused is bool
         && s.positionSec is number && s.positionSec >= 0 && s.positionSec <= 86400
@@ -158,6 +229,7 @@ service cloud.firestore {
         && s.episode is int && s.episode >= 1 && s.episode <= 5000
         && s.serverKey is string && s.serverKey.size() <= 64
         && (s.serverKey == "" || s.serverKey.matches('^srv_[a-z0-9_]+$'))
+        && (!("playbackRate" in s) || (s.playbackRate is number && s.playbackRate >= 0.5 && s.playbackRate <= 2))
         && s.updatedAtMs is number && s.updatedAtMs >= 0;
     }
 

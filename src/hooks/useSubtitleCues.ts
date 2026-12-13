@@ -66,24 +66,29 @@ export function useSubtitleCues({
   // Auto-ligar (anime/preferência) nunca sobrepõe legenda que o servidor
   // já entrega (hardsub/embutida sincronizada).
   const autoEnabled = (preferredEnabled ?? isAnime) && !hasEmbeddedSubtitle;
-  const [selectedSubtitle, setSelectedSubtitle] = useState<string>(
-    autoEnabled ? "on" : "off",
-  );
-  // Escolha manual vence o auto — lembrada POR contexto de servidor:
-  // ligar num servidor sem legenda própria não sobrepõe o hardsub ao
-  // trocar p/ um servidor legendado, e voltar restaura a escolha.
-  const subtitleContextKey = `${serverKey || ""}|${hasEmbeddedSubtitle ? "own" : "ext"}`;
+  const [, setSelectedSubtitleTick] = useState(0);
+  // Escolha manual vence o auto — lembrada POR título/episódio E
+  // contexto de servidor: ligar num título/servidor não vaza para o
+  // próximo título no mesmo servidor, nem sobrepõe o hardsub ao trocar
+  // p/ um servidor legendado; voltar ao contexto restaura a escolha.
+  const subtitleContextKey = [
+    tmdbId || mediaId || "",
+    isSeries ? `s${season || 0}e${episode || 0}` : "movie",
+    serverKey || "",
+    hasEmbeddedSubtitle ? "own" : "ext",
+  ].join("|");
   const subtitleManualChoicesRef = useRef<Map<string, string>>(new Map());
   const subtitleManuallyChosenRef = useRef(false);
   const chooseSubtitle = useCallback((value: string) => {
     subtitleManuallyChosenRef.current = true;
     subtitleManualChoicesRef.current.set(subtitleContextKey, value);
-    setSelectedSubtitle(value);
+    setSelectedSubtitleTick((n) => n + 1);
   }, [subtitleContextKey]);
-  useEffect(() => {
-    const manual = subtitleManualChoicesRef.current.get(subtitleContextKey);
-    setSelectedSubtitle(manual ?? (autoEnabled ? "on" : "off"));
-  }, [autoEnabled, subtitleContextKey]);
+  // Derivado na renderização (sem efeito): troca de título/servidor já
+  // mostra o auto do novo contexto, nunca a escolha do anterior.
+  const selectedSubtitle =
+    subtitleManualChoicesRef.current.get(subtitleContextKey) ??
+    (autoEnabled ? "on" : "off");
 
   // Estado dos cues VTT, carregamento, relógio interpolado 60fps e offset persistente por título
   const [vttCues, setVttCues] = useState<VttCue[]>([]);
@@ -209,7 +214,11 @@ export function useSubtitleCues({
     return c.time + elapsedSec * c.rate;
   }, []);
 
-  // Carrega e parseia o arquivo VTT quando subtitleUrl muda (restaura offset salvo do episódio/temporada)
+  // Restaura offset/escala salvos quando o contexto (versão/servidor/
+  // episódio) muda — SEM refetch do VTT: trocar de servidor mudava a
+  // chave de offset e o efeito único apagava os cues e recarregava o
+  // mesmo arquivo (legenda sumia na troca e, se o fetch falhasse,
+  // perdia a legenda que já estava boa).
   useEffect(() => {
     let restoredOffset = 0;
     let restoredScaleMode: SubtitleScaleMode = "auto";
@@ -235,7 +244,10 @@ export function useSubtitleCues({
     } catch {}
     setSubtitleOffset(restoredOffset);
     setSubtitleScaleMode(restoredScaleMode);
+  }, [subtitleOffsetStorageKey, subtitleSeasonOffsetKey, legacyOffsetStorageKey, legacySeasonOffsetKey]);
 
+  // Carrega e parseia o arquivo VTT só quando a URL muda.
+  useEffect(() => {
     // Troca de versão/episódio: cues da versão anterior saem da tela já,
     // não quando o fetch novo terminar (nem para sempre, se ele pendurar).
     setVttCues([]);
@@ -278,7 +290,7 @@ export function useSubtitleCues({
       clearTimeout(timeoutId);
       controller.abort();
     };
-    }, [subtitleUrl, subtitleOffsetStorageKey, subtitleSeasonOffsetKey, legacyOffsetStorageKey, legacySeasonOffsetKey]);
+  }, [subtitleUrl]);
 
   // Motor de sincronização 60fps: atualiza activeCue somente quando o texto muda (zero re-render extra)
   useEffect(() => {

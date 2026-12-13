@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { isPrivateOrLocalHost, isAllowedLiveStreamingDomain, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { pipeUpstreamToResponse } from "../utils/proxyStream";
 import { liveChunkCache, liveVariantRefreshCache } from "../utils/caches";
 import { Readable } from "stream";
 import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
@@ -143,7 +144,7 @@ const router = Router();
            const cType = upstreamRes.headers.get("content-type") || "";
            const isReqM3U8 = req.query.is_manifest === "true" || currentUrl.includes(".m3u8") || cType.includes("mpegurl");
            if (isReqM3U8) {
-              const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+              const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
               if (exceeded) {
                  isInvalidManifest = true;
                  console.log(`[Proxy] Upstream excedeu limite de tamanho para variante ${vidx}`);
@@ -163,7 +164,7 @@ const router = Router();
            try {
              const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.timeout(8000) });
              if (mRes.ok) {
-               const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024);
+               const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
                if (!mExceeded && mTxt.includes("#EXTM3U")) {
                  // vidx é o índice na playlist FILTRADA que o player recebeu
                  // (variantes <480p removidas); contar no master cru
@@ -210,6 +211,7 @@ const router = Router();
             return res.status(502).send("Canal temporariamente indisponível (error.txt)");
           }
 
+          try { await upstreamRes.body?.cancel(); } catch {}
           currentUrl = nextUrl.toString();
           redirects++;
         } else {
@@ -267,7 +269,7 @@ const router = Router();
 
       if (shouldInspectText) {
         if (isM3U8) {
-          const { text: cappedText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+          const { text: cappedText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
           if (exceeded) {
             return res.status(502).send("Manifesto excedeu limite máximo");
           }
@@ -279,7 +281,15 @@ const router = Router();
             let total = 0;
             let treatedAsBinary = false;
             while (true) {
-              const { done, value } = await reader.read();
+              // Idle no sniff: corpo pingando/pendurado segurava a
+              // requisição sem teto (timeout só cobria os headers).
+              const { done, value } = await Promise.race([
+                reader.read(),
+                new Promise<never>((_, reject) => {
+                  const timer = setTimeout(() => reject(new Error("upstream idle")), 8000);
+                  if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+                }),
+              ]);
               if (done) break;
               if (!value || value.byteLength === 0) continue;
               const buf = Buffer.from(value);
@@ -325,7 +335,7 @@ const router = Router();
           } catch (_) {}
         } else {
           try {
-            const { text: peekText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+            const { text: peekText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
             if (exceeded) {
               return res.status(502).send("Resposta upstream excedeu limite máximo");
             }
@@ -340,7 +350,7 @@ const router = Router();
       if (isM3U8) {
         let text = upstreamText;
         if (text === null) {
-          const capped = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+          const capped = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
           if (capped.exceeded) {
             return res.status(502).send("Manifesto excedeu limite máximo");
           }
@@ -475,14 +485,10 @@ const router = Router();
       } else if (sniffedPassthroughStream || upstreamRes.body) {
         // Transmite o segmento de vídeo de forma contínua e eficiente sem cortes artificiais
         const stream = sniffedPassthroughStream || Readable.fromWeb(upstreamRes.body as any);
-        
-        res.on("close", () => {
-          try {
-            stream.destroy();
-          } catch (_) {}
-        });
-
-        return stream.pipe(res);
+        // Idle-timeout + erro da origem + fechamento do cliente:
+        // pipe() puro pendurava resposta/socket em stall/reset.
+        pipeUpstreamToResponse(stream, res, { idleMs: 15000 });
+        return;
       } else {
         return res.end();
       }

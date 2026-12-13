@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Check, DollarSign, Key, Loader2, Percent, Plus, Timer, X } from "lucide-react";
-import { doc, updateDoc } from "firebase/firestore";
+import { doc, updateDoc, arrayUnion, getDoc } from "firebase/firestore";
 import { getAuth, signInWithEmailAndPassword, updateEmail, updatePassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
@@ -47,7 +47,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
   const [editEmail, setEditEmail] = useState("");
   const [editName, setEditName] = useState("");
   const [editPassword, setEditPassword] = useState("");
-  const [editMonthlyPrice, setEditMonthlyPrice] = useState<"9.90" | "13.00">("13.00");
+  const [editMonthlyPrice, setEditMonthlyPrice] = useState<"9.90" | "13.00" | "17.00">("13.00");
   const [editAccessType, setEditAccessType] = useState<"mensal" | "teste" | "vitalicio" | "4horas" | "1dia">("mensal");
   const [editExpirationDate, setEditExpirationDate] = useState("");
   const [editLoading, setEditLoading] = useState(false);
@@ -65,7 +65,13 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
     setEditEmail(user.email || "");
     setEditPassword(user.initialPassword || "");
     setEditAccessType(user.accessType || "mensal");
-    setEditMonthlyPrice(user.monthlyFee?.includes("9,90") || user.monthlyFee?.includes("9.90") ? "9.90" : "13.00");
+    // Plus (17) precisa sobreviver à edição: antes caía em 13 e salvar
+    // qualquer campo rebaixava o plano/download do cliente em silêncio.
+    setEditMonthlyPrice(
+      user.monthlyFee?.includes("17") ? "17.00"
+      : user.monthlyFee?.includes("9,90") || user.monthlyFee?.includes("9.90") ? "9.90"
+      : "13.00"
+    );
     setEditExpirationDate(formatIsoToLocalInput(user.expirationDate));
     setEditNotes(user.notes || "");
     const fixed = user.fixedDiscount || 0;
@@ -161,9 +167,11 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         note: manualHistNote.trim() || defaultNoteMap[manualHistType],
       });
 
-      const updatedHistory = [...prevHistory, entry];
+      void prevHistory;
       const updates: any = {
-        subscriptionHistory: updatedHistory,
+        // arrayUnion: não sobrescreve entrada que pagamento/outro admin
+        // gravou enquanto a lista estava aberta (array velho apagava).
+        subscriptionHistory: arrayUnion(entry),
       };
       if (
         manualHistType === "first_subscription" ||
@@ -195,9 +203,16 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
   const handleDeleteHistoryEntry = async (client: ClientUser, entryId: string) => {
     setManualHistSavingId(client.id);
     try {
-      const prevHistory: SubscriptionHistoryEntry[] = Array.isArray(client.subscriptionHistory)
+      // Lê fresco: filtrar o array velho da lista apagava entradas novas.
+      let prevHistory: SubscriptionHistoryEntry[] = Array.isArray(client.subscriptionHistory)
         ? client.subscriptionHistory
         : [];
+      try {
+        const snap = await getDoc(doc(db, "usuarios", client.id));
+        if (snap.exists() && Array.isArray(snap.data()?.subscriptionHistory)) {
+          prevHistory = snap.data().subscriptionHistory;
+        }
+      } catch { /* usa o da lista */ }
       const updatedHistory = prevHistory.filter((h) => h && h.id !== entryId);
       await updateDoc(doc(db, "usuarios", client.id), {
         subscriptionHistory: updatedHistory,
@@ -292,8 +307,9 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
       }
 
       if (editAccessType === "mensal") {
-        updates.valorMensalidade = editMonthlyPrice === "13.00" ? 13.00 : 9.90;
-        updates.valor = editMonthlyPrice === "13.00" ? "13,00" : "9,90";
+        updates.valorMensalidade = editMonthlyPrice === "17.00" ? 17.00 : editMonthlyPrice === "13.00" ? 13.00 : 9.90;
+        updates.valor = editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90";
+        if (editMonthlyPrice === "17.00") updates.plano = "plus";
       } else {
         updates.valorMensalidade = null;
         updates.valor = null;
@@ -309,7 +325,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
             : wasExpiredBeforeEdit
               ? "reactivation"
               : "renewal";
-        const feeTxt = editAccessType === "mensal" ? (editMonthlyPrice === "13.00" ? "13,00" : "9,90") : undefined;
+        const feeTxt = editAccessType === "mensal" ? (editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90") : undefined;
         const prevHistory: SubscriptionHistoryEntry[] = Array.isArray(editingUser.subscriptionHistory)
           ? [...editingUser.subscriptionHistory]
           : [];
@@ -328,7 +344,8 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
                 ? `1ª assinatura definida manualmente pelo Admin (até ${formatDatePtBr(newExpIsoForHistory)})`
                 : `Vencimento renovado manualmente pelo Admin (até ${formatDatePtBr(newExpIsoForHistory)})`,
         });
-        updates.subscriptionHistory = [...prevHistory, newEntry];
+        void prevHistory;
+        updates.subscriptionHistory = arrayUnion(newEntry);
         updates.dataPagamento = nowIso;
         updates.lastRenewalAt = nowIso;
         updates.lastPaymentOrigin = "manual_admin";
@@ -343,8 +360,18 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         await updateDoc(doc(db, "users", editingUser.id), updates);
       } catch(e){console.warn("Silenced error:", e);}
 
-      // 2. Se tiver senha anterior e for conhecida, sincroniza no Firebase Auth via app temporário
+      // 2. Sincroniza e-mail/senha no Firebase Auth via app temporário.
+      // Sem a senha atual conhecida não dá p/ trocar no Auth: avisar em
+      // vez de fingir sucesso (Firestore muda, login continua o antigo).
       const oldPass = editingUser.initialPassword;
+      const wantsAuthChange =
+        trimmedEmail !== editingUser.email || (trimmedPass && trimmedPass !== oldPass);
+      if (wantsAuthChange && !oldPass) {
+        setEditError("Dados salvos no painel, mas NÃO foi possível trocar e-mail/senha do login: a senha atual do cliente não é conhecida. O login continua com e-mail/senha antigos.");
+        await onUsersChanged();
+        setEditLoading(false);
+        return;
+      }
       if (oldPass) {
         let tempApp: any = null;
         try {
@@ -363,14 +390,19 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
           }
         } catch (authErr: any) {
           console.warn("[AdminPage] Falha ao sincronizar alteração no Firebase Auth:", authErr);
-          if (trimmedEmail !== editingUser.email) {
-            // Avisa o administrador se o Firebase rejeitou a troca de e-mail (ex: e-mail já em uso ou proteção do Firebase)
-            const msg = authErr?.code === "auth/email-already-in-use" 
-              ? "Este novo e-mail já está cadastrado em outra conta." 
+          if (wantsAuthChange) {
+            // E-mail OU senha: qualquer falha aqui significa login antigo
+            // valendo — sucesso seria mentira e trancaria o cliente fora
+            // com a senha nova que o painel mostra.
+            const msg = authErr?.code === "auth/email-already-in-use"
+              ? "Este novo e-mail já está cadastrado em outra conta."
               : authErr?.code === "auth/requires-recent-login"
               ? "O Firebase exigiu recadastro. Recomendado criar um novo usuário com o e-mail oficial."
+              : authErr?.code === "auth/wrong-password" || authErr?.code === "auth/invalid-credential"
+              ? "A senha atual registrada não confere com o login — troca não aplicada no Firebase Auth."
               : (authErr?.message || "Erro de sincronização de login.");
             setEditError(`Aviso: Os dados foram salvos no painel, mas o login oficial no Firebase Auth falhou: ${msg}`);
+            await onUsersChanged();
             setEditLoading(false);
             return;
           }
@@ -746,6 +778,17 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                           }`}
                         >
                           R$ 13,00 (Padrão)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditMonthlyPrice("17.00")}
+                          className={`py-1 px-2.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
+                            editMonthlyPrice === "17.00"
+                              ? "bg-orange-500 text-white shadow-sm"
+                              : "bg-white/5 text-white/60 hover:text-white"
+                          }`}
+                        >
+                          R$ 17,00 (Plus)
                         </button>
                         <button
                           type="button"

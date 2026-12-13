@@ -4,7 +4,8 @@ import path from "path";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
-import { signProxyUrl } from "../utils/helpers";
+import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
+import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import {
   isManualPlayerflixBlock,
   resolveVipGetVideo,
@@ -56,6 +57,14 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       const type = (req.query.type as string) || (rawId.includes("serie") ? "tv" : "movie");
       let season = req.query.s ? String(req.query.s) : "1";
       let episode = req.query.e ? String(req.query.e) : "1";
+      // id/type/season/episode iam crus para query/path upstream
+      // (injeção de parâmetro no Ajax e no fallback HTML).
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) ||
+          !["movie", "tv", "series"].includes(type) ||
+          !/^\d{1,3}$/.test(season) || Number(season) < 1 ||
+          !/^\d{1,4}$/.test(episode) || Number(episode) < 1) {
+        return res.status(400).send("Parâmetros inválidos.");
+      }
       
       // Episódio absoluto de anime contínuo mora na T1 só quando a
       // temporada pedida é a 1/ausente; temporada explícita é respeitada.
@@ -72,10 +81,11 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             console.warn("[VIP Player] TMDB_API_KEY is not configured.");
           } else {
             const findRes = await fetch(
-              `https://api.themoviedb.org/3/find/${id}?api_key=${tmdbApiKey}&external_source=imdb_id`
+              `https://api.themoviedb.org/3/find/${id}?api_key=${tmdbApiKey}&external_source=imdb_id`,
+              { signal: AbortSignal.timeout(3000) }
             );
             if (findRes.ok) {
-              const findData = await findRes.json();
+              const findData = await readJsonWithCap(findRes, 256 * 1024);
               if ((type === "tv" || type === "series") && findData.tv_results?.[0]?.id) {
                 resolvedId = String(findData.tv_results[0].id);
               } else if (type === "movie" && findData.movie_results?.[0]?.id) {
@@ -148,7 +158,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           else vipAjaxBreaker.recordFailure();
           ajaxOutcome = "error";
         } else {
-          const ajaxData = await ajaxRes.json();
+          const ajaxData = await readJsonWithCap(ajaxRes, 2 * 1024 * 1024);
           // Ajax respondeu JSON: provedor de pé, mesmo sem fonte válida p/ este
           // título (isso é ausência de conteúdo, não falha do provedor).
           vipAjaxBreaker.recordSuccess();
@@ -192,6 +202,11 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 const host = embedUrl.host;
 
                 if (!hash || !host) continue;
+                // Host vem da resposta upstream: nunca POST para host
+                // privado/local nem com credencial/porta fora do padrão.
+                if (embedUrl.protocol !== "https:" || embedUrl.username || embedUrl.password ||
+                    (embedUrl.port && embedUrl.port !== "443") ||
+                    await isPrivateOrLocalHost(embedUrl.hostname)) continue;
 
                 // Cache curto (5 min) + dedup de inflight por host+hash:
                 // probe, abertura e retry da mesma opção compartilham uma
@@ -213,8 +228,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                       body: `hash=${hh}&r=${encodeURIComponent("https://playerflix.ink/")}`,
                     });
                     if (!getVidRes.ok) return null;
-                    const vidText = await getVidRes.text();
-                    if (!vidText.startsWith("{")) return null;
+                    const { text: vidText, exceeded: vidExceeded } = await readTextWithCap(getVidRes, 256 * 1024);
+                    if (vidExceeded || !vidText.startsWith("{")) return null;
                     const vidData = JSON.parse(vidText);
                     const source = vidData.securedLink || vidData.videoSource;
                     return typeof source === "string" && source.startsWith("http") ? source : null;
@@ -788,7 +803,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         try {
           const myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(6000, remainingMs(routeDeadlineAt)))), headers: vipHeaders });
           primaryStatus = myembedRes.status;
-          playerHtml = await myembedRes.text();
+          const cappedPrimary = await readTextWithCap(myembedRes, 2 * 1024 * 1024);
+          playerHtml = cappedPrimary.exceeded ? "" : cappedPrimary.text;
           primaryBlocked = looksBlocked(playerHtml, myembedRes.status);
         } catch {
           primaryBlocked = true;
@@ -818,7 +834,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         try {
           const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(5000, remainingMs(routeDeadlineAt)))), headers: vipHeaders });
           fallbackStatus = fallbackRes.status;
-          fallbackHtml = await fallbackRes.text();
+          const cappedFallback = await readTextWithCap(fallbackRes, 2 * 1024 * 1024);
+          fallbackHtml = cappedFallback.exceeded ? "" : cappedFallback.text;
         } catch {
           fallbackStatus = 504;
         }

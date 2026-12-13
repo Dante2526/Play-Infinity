@@ -62,6 +62,7 @@ export function useSubscription() {
     // E-mail do usuário logado (para o bypass administrativo no deriveStatus).
     // Ref em vez de estado: applyStatus roda dentro de callbacks/timers.
     const emailRef: { current: string | null } = { current: null };
+    const uidRef: { current: string | null } = { current: null };
     let disposed = false;
     // Invalida retries pendentes quando a autenticação muda (logout/login rápido):
     // sem isso, um retry atrasado de um usuário podia sobrescrever o status premium
@@ -78,11 +79,23 @@ export function useSubscription() {
     // e preserva Premium se o cache local confirmar assinatura ativa.
     const safetyTimeout = window.setTimeout(() => {
       if (!disposed) {
-        const cached = readCachedSubscription();
+        const cachedRaw = readCachedSubscription();
+        // Cache de outra conta (troca sem signout limpo) não confirma nada.
+        const cached = cachedRaw && (!cachedRaw.uid || cachedRaw.uid === uidRef.current)
+          ? cachedRaw
+          : null;
         if (cached?.isPremium || isAdminEmail(emailRef.current)) {
           setIsPremium(true);
           setIsPlus(cached?.isPlus ?? false);
           setIsVitalicio(cached?.isVitalicio ?? isAdminEmail(emailRef.current));
+        } else if (cachedRaw?.uid && cachedRaw.uid !== uidRef.current) {
+          // Cache com dono conhecido mas sessão de outra conta (ou
+          // nenhuma resolvida): o estado inicial anti-flash nasceu
+          // desse cache — sem reset, rejeitar o cache aqui não adiantava
+          // e o gate de download liberava p/ a conta errada após 8s.
+          setIsPremium(isDev);
+          setIsPlus(false);
+          setIsVitalicio(false);
         }
         setLoading(false);
       }
@@ -142,6 +155,8 @@ export function useSubscription() {
         isPremium: status.isPremium,
         isPlus: status.isPlus,
         isVitalicio: status.isVitalicio,
+        uid: uidRef.current,
+        expiresAt: status.expiresAt,
       });
       scheduleExpiryCheck(data);
     };
@@ -150,6 +165,27 @@ export function useSubscription() {
     const unsubscribeAuth = auth.onAuthStateChanged((user) => {
       const gen = ++authGeneration;
       if (user) {
+        // Troca de conta com o hook montado: o estado da conta anterior
+        // (Plus/premium) não pode valer p/ a nova enquanto o snapshot
+        // não chega — reseta e volta p/ loading (gate fica pendente).
+        // uidRef nasce null a cada montagem: o dono do cache inicial
+        // também conta como "conta anterior" (hook montado já logado
+        // na conta B com cache Plus da conta A).
+        const previousUid = uidRef.current ?? initialCache?.uid ?? null;
+        if (previousUid && previousUid !== user.uid) {
+          // Timer de expiração/dados da conta anterior não podem
+          // reaplicar o status dela sobre a nova (o cleanup retornado
+          // ao onAuthStateChanged é ignorado pelo Firebase).
+          clearExpiryTimer();
+          dataRef.current = null;
+          setIsPremium(isDev);
+          setTrial(NO_TRIAL);
+          setIsPlus(false);
+          setIsVitalicio(false);
+          setLoading(!isDev);
+          clearCachedSubscription();
+        }
+        uidRef.current = user.uid;
         sawSignedInUser = true;
         emailRef.current = user.email || null;
         // Bypass administrativo imediato: contas do dono já liberam Premium/Vitalício
@@ -159,8 +195,10 @@ export function useSubscription() {
           setIsVitalicio(true);
           writeCachedSubscription({
             isPremium: true,
-            isPlus: isPlus,
+            isPlus: false,
             isVitalicio: true,
+            uid: user.uid,
+            expiresAt: null,
           });
           setLoading(false);
         }
@@ -282,7 +320,10 @@ export function useSubscription() {
                 }
                 if (disposed || gen !== authGeneration) return;
                 // Anti-Cobrança Repentina: preserva Premium se for admin ou houver cache válido durante instabilidade de rede
-                const cachedSub = readCachedSubscription();
+                const cachedRaw = readCachedSubscription();
+                const cachedSub = cachedRaw && (!cachedRaw.uid || cachedRaw.uid === uidRef.current)
+                  ? cachedRaw
+                  : null;
                 if (isAdminEmail(emailRef.current) || cachedSub?.isPremium) {
                   console.warn("[useSubscription] Rede transitória indisponível: preservando status Premium do cache local.");
                   setIsPremium(true);
@@ -320,6 +361,7 @@ export function useSubscription() {
         const finalizeSignedOut = () => {
           if (disposed || gen !== authGeneration || auth.currentUser) return;
           emailRef.current = null;
+          uidRef.current = null;
           sawSignedInUser = false;
           clearExpiryTimer();
           setIsPremium(isDev);

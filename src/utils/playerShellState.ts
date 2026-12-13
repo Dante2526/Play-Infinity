@@ -143,6 +143,46 @@ export function shouldPauseOnBackground(input: {
   return Boolean(input.playing) && !input.inPip;
 }
 
+// --- Pausa pedida durante loading/transição (voz) ---
+export interface PendingPause {
+  identity: string;
+  serverKey: string;
+  requestedAtMs: number;
+  lastSentAtMs: number;
+}
+
+export const PENDING_PAUSE_TTL_MS = 30_000;
+export const PENDING_PAUSE_RESEND_MS = 400;
+
+/**
+ * "Pausa" por voz no meio da troca de servidor/episódio caía no
+ * iframe antigo/desmontado e a fonte nova autoplayava por cima.
+ * A pausa fica pendente p/ aquela identidade+servidor e é reaplicada
+ * a cada tick "tocando" da fonte nova (throttle) até um tick pausado
+ * confirmar ou o TTL vencer. Trocar de identidade/servidor depois do
+ * pedido descarta (o pedido era p/ aquela fonte); PLAY explícito
+ * limpa no chamador.
+ */
+export function decidePendingPause(input: {
+  pending: PendingPause | null;
+  identity: string;
+  serverKey: string;
+  paused: boolean | undefined;
+  nowMs: number;
+}): "none" | "send" | "wait" | "done" | "expired" {
+  const { pending } = input;
+  if (!pending) return "none";
+  if (pending.identity !== input.identity || pending.serverKey !== input.serverKey) {
+    return "expired";
+  }
+  if (input.nowMs - pending.requestedAtMs > PENDING_PAUSE_TTL_MS) return "expired";
+  if (input.paused === true) return "done";
+  if (input.paused !== false) return "wait";
+  return input.nowMs - pending.lastSentAtMs >= PENDING_PAUSE_RESEND_MS
+    ? "send"
+    : "wait";
+}
+
 // --- MediaSession positionState saneado ---
 export function sanitizeMediaPosition(input: {
   durationSec: number;
@@ -158,4 +198,62 @@ export function sanitizeMediaPosition(input: {
     position: Math.min(positionSec, durationSec),
     playbackRate: Number.isFinite(rate) && (rate as number) > 0 ? (rate as number) : 1,
   };
+}
+
+// --- Dono do PiP nativo (VOD x Live coexistem: um no mini, outro aberto) ---
+// pipModeChanged/pipControlAction são broadcast na window: sem dono, o
+// PiP do VOD pausava/expandia o Live (e vice-versa) e o toggle do mini
+// VOD alternava os dois. Quem pediu PiP (botão) é o dono; no auto-PiP
+// (Home) o dono é inferido: quem está tocando expandido (foreground);
+// só um tocando => ele; ambíguo (os dois tocando no mini / nenhum
+// tocando) => null e o broadcast legado vale (pausar os dois é seguro).
+export type PlayerSource = "vod" | "live";
+
+export function decidePipOwner(input: {
+  claimed: PlayerSource | null;
+  vodPlaying: boolean;
+  livePlaying: boolean;
+  vodMini: boolean;
+  liveMini: boolean;
+}): PlayerSource | null {
+  if (input.claimed) return input.claimed;
+  const vodForeground = input.vodPlaying && !input.vodMini;
+  const liveForeground = input.livePlaying && !input.liveMini;
+  if (vodForeground !== liveForeground) return vodForeground ? "vod" : "live";
+  if (input.vodPlaying !== input.livePlaying) return input.vodPlaying ? "vod" : "live";
+  return null;
+}
+
+/**
+ * Este player deve reagir ao evento de PiP? Evento interno etiquetado
+ * (`detail.source`, ex.: toggle do mini VOD, pausa ao dispensar o PiP
+ * do VOD) só vale p/ a fonte etiquetada. Evento nativo sem etiqueta
+ * vale p/ o dono; sem dono definido (ambíguo), vale p/ os dois.
+ */
+export function shouldHandlePipEvent(input: {
+  self: PlayerSource;
+  owner: PlayerSource | null;
+  eventSource?: string | null;
+}): boolean {
+  if (input.eventSource === "vod" || input.eventSource === "live") {
+    return input.eventSource === input.self;
+  }
+  if (!input.owner) return true;
+  return input.owner === input.self;
+}
+
+// --- Embed do Live em background ---
+// Iframe cross-origin (sandbox) não aceita comando de pausa: a única
+// forma de calar o áudio escondido é desmontar o iframe. Em PiP nativo
+// ele está VISÍVEL (não suspende); mini in-app idem. Background sem
+// PiP (tela bloqueada/Home/tab oculta), PiP dispensado e fone
+// desconectado suspendem — igual ao <video> do HLS e ao VOD.
+export function shouldSuspendLiveEmbed(input: {
+  isEmbed: boolean;
+  inPip: boolean;
+  dismissed?: boolean;
+}): boolean {
+  if (!input.isEmbed) return false;
+  if (input.dismissed) return true;
+  return !input.inPip;
 }

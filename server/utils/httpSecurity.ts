@@ -409,3 +409,56 @@ export async function readTextWithCap(
   }
   return { text: Buffer.concat(chunks).toString("utf-8"), exceeded: false };
 }
+
+/**
+ * Variante binária do readTextWithCap: lê até `maxBytes` e devolve os
+ * bytes crus (legenda em windows-1252/UTF-16 precisa do decode próprio
+ * do chamador; decodificar como UTF-8 aqui quebraria os acentos).
+ */
+export async function readBytesWithCap(
+  res: Response,
+  maxBytes = 2 * 1024 * 1024
+): Promise<{ bytes: Uint8Array; exceeded: boolean }> {
+  const contentLength = Number(res.headers?.get?.("content-length") || "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    try { await res.body?.cancel?.(); } catch {}
+    return { bytes: new Uint8Array(), exceeded: true };
+  }
+  const bodyAny = res.body as any;
+  if (!bodyAny || typeof bodyAny.getReader !== "function") {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return buf.byteLength > maxBytes
+      ? { bytes: new Uint8Array(), exceeded: true }
+      : { bytes: buf, exceeded: false };
+  }
+  const reader = bodyAny.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          return { bytes: new Uint8Array(), exceeded: true };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return { bytes, exceeded: false };
+}
+
+/** JSON com teto de bytes; null em corpo gigante/inválido (nunca OOM). */
+export async function readJsonWithCap(res: Response, maxBytes = 2 * 1024 * 1024): Promise<any> {
+  const { text, exceeded } = await readTextWithCap(res, maxBytes);
+  if (exceeded || !text) return null;
+  try { return JSON.parse(text); } catch { return null; }
+}

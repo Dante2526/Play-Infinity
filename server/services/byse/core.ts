@@ -589,6 +589,12 @@ let sharedCacheSize = -1;
 const BYSE_TOMBSTONE_TTL_MS = 3 * 60 * 60 * 1000;
 const byseTombstones = new Map<string, number>();
 function noteByseTombstone(fileId: string, at = Date.now()) {
+  // Teto rigido: refresh/invalidacao enumeravel nao pode fazer
+  // tombstones (memoria + arquivo compartilhado) crescerem sem limite.
+  if (byseTombstones.has(fileId)) byseTombstones.delete(fileId);
+  while (byseTombstones.size >= 5000) {
+    byseTombstones.delete(byseTombstones.keys().next().value!);
+  }
   byseTombstones.set(fileId, at);
   byseResolveCache.delete(fileId);
 }
@@ -1192,6 +1198,11 @@ function recordByseHostFailure(host: string): void {
   if (entry.count >= BYSE_HOST_MAX_FAILURES) {
     entry.blockedUntil = Date.now() + BYSE_HOST_BLOCK_DURATION;
     console.warn(`[BYSE] Host ${host} bloqueado por ${BYSE_HOST_BLOCK_DURATION/60000}min após ${entry.count} falhas`);
+  }
+  if (!byseHostFailures.has(host)) {
+    while (byseHostFailures.size >= 256) {
+      byseHostFailures.delete(byseHostFailures.keys().next().value!);
+    }
   }
   byseHostFailures.set(host, entry);
 }

@@ -195,6 +195,69 @@ export function resolveResumeTarget(
   };
 }
 
+/** URL de playback offline (blob web / arquivo nativo via Capacitor). */
+export function isOfflinePlaybackUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return url.startsWith("blob:") ||
+    url.startsWith("capacitor://") ||
+    url.startsWith("file://") ||
+    /^https?:\/\/localhost\/_capacitor_file_\//.test(url);
+}
+
+/**
+ * Retomada de um arquivo OFFLINE já escolhido: o blob é de UM
+ * episódio/filme específico, então a regra genérica de
+ * resolveResumeTarget nunca pode trocar o S/E aqui — episódio baixado
+ * concluído avançava p/ o próximo mantendo o blob do anterior (tocava
+ * o E1 rotulado E2 e gravava progresso no E2), e S1E1 baixado com o
+ * ponteiro do histórico no E5 abria o blob do E1 na posição do E5.
+ * Posição só retoma se o histórico é do MESMO episódio e não concluiu;
+ * concluído/outro episódio recomeça o arquivo escolhido do início.
+ */
+export function resolveOfflineResumeTarget(
+  history: ResumeHistoryLike | null | undefined,
+  requested: {
+    mediaType?: "movie" | "series";
+    season?: number;
+    episode?: number;
+    initialTime?: number;
+  },
+): ResumeTarget {
+  if (requested.initialTime !== undefined && requested.initialTime !== null) {
+    return {
+      season: requested.season,
+      episode: requested.episode,
+      initialTime: requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
+      kind: "explicit",
+    };
+  }
+  const isSeries = requested.mediaType === "series" ||
+    normalizeResumeType(history?.mediaType || history?.type) === "series";
+  if (!isSeries) {
+    const resumable = history && !isResumeCompleted(history) &&
+      (Number(history.currentTime) || 0) > 5;
+    return {
+      season: undefined,
+      episode: undefined,
+      initialTime: resumable ? applyResumeRewind(history.currentTime) : 0,
+      kind: resumable ? "resume" : "fresh",
+    };
+  }
+  const season = requested.season || Number(history?.season) || 1;
+  const episode = requested.episode || Number(history?.episode) || 1;
+  const sameEpisode = !!history &&
+    Number(history.season) === season &&
+    Number(history.episode) === episode;
+  const resumable = sameEpisode && !isResumeCompleted(history) &&
+    (Number(history?.currentTime) || 0) > 5;
+  return {
+    season,
+    episode,
+    initialTime: resumable ? applyResumeRewind(history?.currentTime) : 0,
+    kind: resumable ? "resume" : "fresh",
+  };
+}
+
 interface ContinueWatchingItem {
   id: string | number;
   title: string;
@@ -245,7 +308,7 @@ interface ContinueWatchingRowProps {
     isAnime?: boolean,
     serverKey?: string
   ) => void;
-  onItemClick?: (id: number | string) => void;
+  onItemClick?: (id: number | string, item?: ContinueWatchingItem) => void;
   onRemoveItem: (e: React.MouseEvent | React.TouchEvent, item: ContinueWatchingItem) => void;
   /** Menu do card: marcar episódio como assistido (padrão watchedEpisodes). */
   onMarkWatched?: (item: ContinueWatchingItem) => void;
@@ -386,7 +449,7 @@ function ContinueWatchingRowInner({
 
   const playItem = (item: ContinueWatchingItem, initialTime?: number) => {
     if (!onPlay) {
-      onItemClick?.(item.id);
+      onItemClick?.(item.id, item);
       return;
     }
     // Sem fallback mockado: usa só o que o histórico tem. Sem posição
@@ -494,6 +557,12 @@ function ContinueWatchingRowInner({
               e.currentTarget.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
             }}
             onClick={() => handleCardClick(item)}
+            onKeyDown={(e) => {
+              if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
+                e.preventDefault();
+                handleCardClick(item);
+              }
+            }}
             className="snap-start shrink-0 relative group cursor-pointer w-[270px] sm:w-[300px] md:w-[320px] h-[155px] sm:h-[170px] md:h-[180px] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80 hover:border-orange-500/60 transition-all outline-none"
           >
             <img

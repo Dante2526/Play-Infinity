@@ -27,15 +27,21 @@ import { safeLocalStorage } from "../utils/safeStorage";
 import {
   checkEpisodeDownloadAvailability,
   checkMovieDownloadAvailability,
+  clearDownloadExclusion,
   getActiveDownload,
+  getDownloadExclusions,
   getDownloadHistory,
+  isDownloadExcluded,
   removeDownloadFromHistory,
   triggerDirectDownload,
   DownloadHistoryItem,
 } from "./downloadService";
 import { getStorageEstimate } from "./offlineStorage";
+import { canAutoDownloadWithCachedPlan } from "./downloadPlanGate";
+import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
 import { getAllWatchedEpisodes } from "./watchedEpisodes";
 import { getPlaybackHistory } from "./playbackHistory";
+import { readActiveProfileId } from "./profileScope";
 import {
   bumpAggregateCounter,
   evaluateAutoDownloadGate,
@@ -221,11 +227,14 @@ export function addToTravelQueue(input: {
     input.type === "movie"
       ? `movie:${input.tmdbId}`
       : `tv:${input.tmdbId}:${input.season || 1}:${input.episode || 1}`;
+  // Pedir viagem é decisão explícita: desfaz exclusão manual anterior.
+  clearDownloadExclusion(id);
   const prefs = getOfflinePrefs();
   const now = Date.now();
   const downloaded = getDownloadHistory().find((d) => d.id === id);
   const validityDays = input.validityDays || prefs.travelValidityDays;
   const item: TravelQueueItem = {
+    profileId: downloaded?.profileId || readActiveProfileId(),
     id,
     tmdbId: input.tmdbId,
     title: input.title,
@@ -307,6 +316,26 @@ function downloadInProgress(): boolean {
 // Download de um item (reaproveita disponibilidade + trigger existentes)
 // ---------------------------------------------------------------------------
 
+/**
+ * Trava por plano no motor: download (automático ou manual via fila)
+ * só p/ Plus ativo/vitalício, pelo cache síncrono da assinatura.
+ * Sem cache/plano base/legado/trial: dormente — preferência e fila
+ * ficam salvas, nada baixa sozinho. Admin = vitalício.
+ */
+function planAllowsDownload(): boolean {
+  if (isAdminEmail(auth?.currentUser?.email)) return true;
+  const cached = readCachedSubscription();
+  if (!cached) return false;
+  // Cache amarrado ao dono: sem sessão resolvida ou cache de outra
+  // conta, o automático fica dormente (snapshot regrava o cache do
+  // dono e a próxima varredura libera). Cache legado sem uid só vale
+  // com sessão presente — o useSubscription o regrava com uid.
+  const uid = auth?.currentUser?.uid;
+  if (!uid) return false;
+  if (cached.uid && cached.uid !== uid) return false;
+  return canAutoDownloadWithCachedPlan(cached);
+}
+
 async function startDownloadFor(input: {
   tmdbId: number;
   title: string;
@@ -316,7 +345,9 @@ async function startDownloadFor(input: {
   posterUrl?: string;
   backdropUrl?: string;
   quality?: string;
+  profileId?: string;
 }): Promise<boolean> {
+  if (!planAllowsDownload()) return false;
   const info =
     input.type === "movie"
       ? await checkMovieDownloadAvailability(input.tmdbId, input.title)
@@ -336,6 +367,7 @@ async function startDownloadFor(input: {
     posterUrl: input.posterUrl,
     backdropUrl: input.backdropUrl,
     quality: input.quality,
+    profileId: input.profileId,
   });
   return true;
 }
@@ -442,8 +474,15 @@ async function syncSeriesAssistindo(state: SmartState): Promise<void> {
 
 let scanning = false;
 let scanTimer: ReturnType<typeof setTimeout> | null = null;
+let rescanPending = false;
 
 export function scheduleScan(_reason?: string): void {
+  // Evento durante a varredura não se perde: marca para reagendar ao
+  // fim (antes o timer disparava no meio do scan e o evento sumia).
+  if (scanning) {
+    rescanPending = true;
+    return;
+  }
   if (scanTimer) return;
   scanTimer = setTimeout(() => {
     scanTimer = null;
@@ -452,7 +491,11 @@ export function scheduleScan(_reason?: string): void {
 }
 
 export async function runSmartDownloadScan(): Promise<void> {
-  if (scanning || typeof window === "undefined") return;
+  if (typeof window === "undefined") return;
+  if (scanning) {
+    rescanPending = true;
+    return;
+  }
   scanning = true;
   try {
     const now = Date.now();
@@ -500,13 +543,15 @@ export async function runSmartDownloadScan(): Promise<void> {
       now,
     });
 
-    // Expirado: apaga o blob, mantém o metadado para renovar.
-    for (const id of travelPlan.expireIds) {
-      removeDownloadFromHistory(id);
-      recordTelemetry(state, "travel_expired");
-    }
-    if (travelPlan.expireIds.length > 0) {
-      const expired = new Set(travelPlan.expireIds);
+    // Expirado: apaga o blob, mantém o metadado para renovar. Tocando
+    // agora, a remoção adia p/ a próxima varredura (sem telemetria de
+    // expirado nem readyAt limpo enquanto o arquivo segue em uso).
+    const expiredRemoved = travelPlan.expireIds.filter((id) =>
+      removeDownloadFromHistory(id, { manual: false }),
+    );
+    for (const _id of expiredRemoved) recordTelemetry(state, "travel_expired");
+    if (expiredRemoved.length > 0) {
+      const expired = new Set(expiredRemoved);
       queue = queue.map((item) =>
         expired.has(item.id)
           ? { ...item, readyAt: undefined, expiresAt: item.expiresAt }
@@ -558,6 +603,7 @@ export async function runSmartDownloadScan(): Promise<void> {
       completedKeys,
       seeds: state.seeds,
       attempts: state.attempts,
+      excludedIds: Object.keys(getDownloadExclusions()),
       now,
     });
     state.seeds = plan.seeds;
@@ -567,8 +613,10 @@ export async function runSmartDownloadScan(): Promise<void> {
       // Nunca apagar o que está baixando nem o que está na fila de
       // viagem (validade manda nele, não o apagar-assistido).
       if (id === activeId || travelIds.has(id)) continue;
-      removeDownloadFromHistory(id);
-      recordTelemetry(state, "watched_deleted");
+      // Tocando agora (reassistindo o concluído): adia p/ próxima varredura.
+      if (removeDownloadFromHistory(id, { manual: false })) {
+        recordTelemetry(state, "watched_deleted");
+      }
     }
 
     saveState(state);
@@ -593,11 +641,20 @@ export async function runSmartDownloadScan(): Promise<void> {
       return;
     }
 
+    // Trava por plano: sem Plus/vitalício, nenhum download automático
+    // (viagem pendente/expirada e próximo episódio ficam dormentes;
+    // preferência/fila salvas, sem gravar tentativa/cooldown). A
+    // renovação de validade com blob acima não baixa nada e segue.
+    if (!planAllowsDownload()) return;
+
     // Prioridade 2: fila de viagem pendente/expirada (Wi-Fi no automático).
     const travelPending = [...travelPlan.pendingIds, ...travelPlan.renewIds]
       .map((id) => queue.find((item) => item.id === id))
       .filter((item): item is TravelQueueItem => {
         if (!item || offlineReady[item.id]) return false;
+        // Apagado manualmente: viagem automática não rebaixa (o
+        // "baixar agora"/renovar manual continua disponível).
+        if (isDownloadExcluded(item.id)) return false;
         // Expirado há mais de 7 dias não renova sozinho (a viagem
         // provavelmente já passou): fica p/ renovação manual.
         if (item.expiresAt && now - item.expiresAt > 7 * 24 * 60 * 60 * 1000) return false;
@@ -669,6 +726,10 @@ export async function runSmartDownloadScan(): Promise<void> {
     console.warn("[SmartDownloads] Varredura falhou (sem impacto na reprodução):", err);
   } finally {
     scanning = false;
+    if (rescanPending) {
+      rescanPending = false;
+      scheduleScan("rescan");
+    }
   }
 }
 

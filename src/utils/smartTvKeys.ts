@@ -16,6 +16,37 @@
 
 export type RemoteAction = "left" | "up" | "right" | "down" | "enter" | "back" | null;
 
+export interface SmartTvDeviceSignals {
+  userAgent?: string;
+  platform?: string;
+  screenWidth?: number;
+  screenHeight?: number;
+  hasTouch?: boolean;
+  /** matchMedia('(pointer: fine)') — mouse/trackpad de desktop. */
+  pointerFine?: boolean;
+  /** matchMedia('(hover: hover)') — desktop com mouse. */
+  hoverHover?: boolean;
+}
+
+const SMART_TV_UA =
+  /smarttv|smart-tv|tizen|webos|web0s|bravia|android tv|googletv|aft[tsmb]|vidaa|hisense|philips|panasonic|roku|crkey|appletv|boxee|kylo|netcast|viera|dtv|tcl|browsehere|vizio|aosp/i;
+
+/**
+ * É Smart TV de verdade? UA/plataforma de TV decide sozinho. A heurística
+ * de tela grande SEM touch classificava praticamente todo desktop
+ * (≥1280×720, sem touch) como TV: setas paravam de rolar a página, o
+ * overscan entrava nos controles e o gate de push era desligado no
+ * desktop (enabled={!isSmartTV}). Tela grande só conta como TV sem
+ * touch E sem ponteiro fino/hover (controle remoto não tem mouse).
+ */
+export function isSmartTvDevice(signals: SmartTvDeviceSignals): boolean {
+  if (SMART_TV_UA.test(signals.userAgent || "")) return true;
+  if ((signals.platform || "").toLowerCase().includes("tv")) return true;
+  const largeScreen =
+    (signals.screenWidth ?? 0) >= 1280 && (signals.screenHeight ?? 0) >= 720;
+  return largeScreen && !signals.hasTouch && !signals.pointerFine && !signals.hoverHover;
+}
+
 export interface RemoteKeyLike {
   key: string;
   keyCode?: number;

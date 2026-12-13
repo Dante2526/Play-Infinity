@@ -163,6 +163,11 @@ export function narrateText(
       utterance.lang = "pt-BR";
       utterance.rate = 1.05;
       speech!.speak(utterance);
+      // O dedupe é p/ navegação rápida, não p/ sempre: refocar o mesmo
+      // item depois (ex.: fechar modal e o foco voltar) narra de novo.
+      setTimeout(() => {
+        if (narrationState.lastText === clean) narrationState.lastText = "";
+      }, 4000);
     } catch { /* voz indisponível: narração é opcional, nunca quebra a navegação */ }
   };
   if (opts.immediate) speak();

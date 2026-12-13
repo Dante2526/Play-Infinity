@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type React from 'react';
 import { Capacitor } from '@capacitor/core';
-import { PiP, reportPlaying, clearPlayingSource } from '../utils/pipPlugin';
-import { decidePipRestore, setPlayerShellState, shouldPauseOnBackground } from '../utils/playerShellState';
+import { enterPiP, getPipOwner, reportPlaying, clearPlayingSource, claimMediaSession, isMediaSessionOwner, releaseMediaSession } from '../utils/pipPlugin';
+import { decidePipRestore, setPlayerShellState, shouldHandlePipEvent, shouldPauseOnBackground } from '../utils/playerShellState';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { StatusBar } from '../utils/statusBar';
 
@@ -21,6 +21,10 @@ interface UseLiveMiniPlayerOptions {
   onClose: () => void;
   /** Nome do canal p/ MediaSession (notificação/fone). */
   channelTitle?: string;
+  /** Pausa/play explícitos fora do toggle (controles do PiP,
+   * MediaSession, background): sincroniza a pausa intencional do
+   * modal p/ recovery/online não darem play por cima dela. */
+  onUserPausedChange?: (paused: boolean) => void;
 }
 
 export function useLiveMiniPlayer({
@@ -32,7 +36,10 @@ export function useLiveMiniPlayer({
   setShowChannelList,
   onClose,
   channelTitle,
+  onUserPausedChange,
 }: UseLiveMiniPlayerOptions) {
+  const onUserPausedChangeRef = useRef(onUserPausedChange);
+  onUserPausedChangeRef.current = onUserPausedChange;
   const [isNativePiP, setIsNativePiP] = useState<boolean>(false);
   // Mini Player Flutuante (mesmo mecanismo de arrastar/redimensionar usado em filmes e séries)
   const [isMiniPlayer, setIsMiniPlayer] = useState<boolean>(false);
@@ -50,6 +57,8 @@ export function useLiveMiniPlayer({
   // Escuta Picture-in-Picture nativo do Android (mudança de modo + ações Play/Pause)
   useEffect(() => {
     const handlePiPChange = (e: any) => {
+      // PiP do VOD não mexe no Live (mini/rotação/status bar dele).
+      if (!shouldHandlePipEvent({ self: 'live', owner: getPipOwner(), eventSource: e?.detail?.source ?? e?.source })) return;
       let isPiP = false;
       if (e?.detail?.isPiP !== undefined) {
         isPiP = Boolean(e.detail.isPiP);
@@ -83,6 +92,7 @@ export function useLiveMiniPlayer({
         });
         if (restoreMode === 'pause-dismissed') {
           const video = videoRef.current;
+          onUserPausedChangeRef.current?.(true);
           if (video && !video.paused) {
             video.pause();
             setIsPlaying(false);
@@ -104,8 +114,12 @@ export function useLiveMiniPlayer({
           return;
         }
 
-        // Ao expandir de volta do PiP pelo botão de Tela Cheia, restaura paisagem widescreen + barra oculta
+        // Ao expandir de volta do PiP pelo botão de Tela Cheia, restaura paisagem widescreen + barra oculta.
+        // Estado fullscreen também volta: sem ele o voltar fechava o
+        // player direto (interceptor de sair do fullscreen não
+        // registrava) e o ícone mostrava "entrar" já em tela cheia.
         setIsMiniPlayer(false);
+        setIsFullscreen(true);
         if (Capacitor.isNativePlatform()) {
           StatusBar.hide().catch(() => {});
           ScreenOrientation.lock({ orientation: 'landscape' }).catch(() => {});
@@ -113,6 +127,7 @@ export function useLiveMiniPlayer({
             pipRestoreTimerRef.current = null;
             if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
               const video = videoRef.current;
+              onUserPausedChangeRef.current?.(true);
               if (video && !video.paused) {
                 video.pause();
                 setIsPlaying(false);
@@ -128,18 +143,23 @@ export function useLiveMiniPlayer({
     };
 
     const handlePiPControlAction = (e: any) => {
+      if (!shouldHandlePipEvent({ self: 'live', owner: getPipOwner(), eventSource: e?.detail?.source ?? e?.source })) return;
       const action = e?.detail?.action ?? e?.action;
       const video = videoRef.current;
       if (!video) return;
       if (action === 'pause') {
+        onUserPausedChangeRef.current?.(true);
         video.pause();
         setIsPlaying(false);
       } else if (action === 'play') {
+        onUserPausedChangeRef.current?.(false);
         video.play().then(() => setIsPlaying(true)).catch(() => {});
       } else if (action === 'toggle') {
         if (video.paused) {
+          onUserPausedChangeRef.current?.(false);
           video.play().then(() => setIsPlaying(true)).catch(() => {});
         } else {
+          onUserPausedChangeRef.current?.(true);
           video.pause();
           setIsPlaying(false);
         }
@@ -153,6 +173,8 @@ export function useLiveMiniPlayer({
       if (!video) return;
       const inPip = Boolean((e as any)?.detail?.isPiP ?? (e as any)?.isPiP);
       if (!shouldPauseOnBackground({ playing: !video.paused, inPip })) return;
+      // Recovery/online em background não pode retomar o áudio.
+      onUserPausedChangeRef.current?.(true);
       video.pause();
       setIsPlaying(false);
     };
@@ -265,20 +287,29 @@ export function useLiveMiniPlayer({
     try {
       if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) return;
       const ms = navigator.mediaSession;
+      claimMediaSession('live');
       ms.metadata = new MediaMetadata({ title: channelTitle || 'TV ao vivo', artist: 'Play Infinity' });
       ms.playbackState = isPlaying && !hasError ? 'playing' : 'paused';
       ms.setActionHandler('play', () => {
+        onUserPausedChangeRef.current?.(false);
         videoRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
+        // Embed não tem <video>: o modal ouve o pipControlAction
+        // etiquetado e remonta o iframe suspenso (fone/notificação).
+        window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'play', source: 'live' } }));
       });
       ms.setActionHandler('pause', () => {
+        onUserPausedChangeRef.current?.(true);
         videoRef.current?.pause();
         setIsPlaying(false);
+        window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'pause', source: 'live' } }));
       });
     } catch {}
   }, [channelTitle, isPlaying, hasError, setIsPlaying, videoRef]);
   useEffect(() => () => {
     try {
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+      // Só limpa se ainda for o dono (não apaga handlers do VOD).
+      if (isMediaSessionOwner('live') && typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+        releaseMediaSession('live');
         navigator.mediaSession.playbackState = 'none';
         navigator.mediaSession.metadata = null;
         navigator.mediaSession.setActionHandler('play', null);
@@ -352,7 +383,7 @@ export function useLiveMiniPlayer({
       return;
     }
     if (Capacitor.isNativePlatform()) {
-      PiP.enter({ isPlaying: Boolean(isPlaying && !hasError) }).catch(() => {
+      enterPiP('live', Boolean(isPlaying && !hasError)).catch(() => {
         toggleInAppMiniPlayer();
       });
       return;

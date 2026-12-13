@@ -282,7 +282,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   // fallback inteiro preservado via startupPlanRef abaixo.
   const preparedEp=consumePreparedStartup?.(season,newEpisode) ?? null;
   if(preparedEp){startupPlanRef.current={identity:preparedEp.identity,candidates:preparedEp.candidates,urls:preparedEp.urls,hints:preparedEp.hints};targetKey=preparedEp.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
   let fid: string | null = null;
@@ -351,7 +351,7 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   let targetKey=selectedServerKey;
   const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, targetEpisode));
   if (selectionEpoch !== serverSelectionEpochRef.current) return;

@@ -164,7 +164,10 @@ export const getFavoriteEpisodeNotifications = (favoriteIds: number[]): EpisodeN
 
   const readIds = new Set(getReadNotificationIds());
   const allScheduled = getScheduleForFavorites(favoriteIds);
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Data LOCAL: toISOString é UTC — às 21h no Brasil já é "amanhã" em UTC
+  // e episódio que estreia amanhã aparecia como lançado hoje.
+  const nowLocal = new Date();
+  const todayStr = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
   
   // O(1) lookup para a data de favoritação de cada série
   const favoriteTimestamps = getFavoriteTimestamps();
@@ -184,7 +187,8 @@ export const getFavoriteEpisodeNotifications = (favoriteIds: number[]): EpisodeN
       // Não notificar episódios que foram lançados ANTES do usuário começar a seguir a série.
       const favTimestamp = favoriteTimestamps[ep.seriesId] || (ep.tmdbId ? favoriteTimestamps[ep.tmdbId] : undefined);
       if (favTimestamp) {
-        const favDateStr = new Date(favTimestamp).toISOString().split('T')[0];
+        const favDate = new Date(favTimestamp);
+        const favDateStr = `${favDate.getFullYear()}-${String(favDate.getMonth() + 1).padStart(2, "0")}-${String(favDate.getDate()).padStart(2, "0")}`;
         // Se o episódio lançou antes do dia que ele favoritou, ignora.
         if (ep.airDate < favDateStr) {
           return;
@@ -192,10 +196,10 @@ export const getFavoriteEpisodeNotifications = (favoriteIds: number[]): EpisodeN
       }
 
       // Calcula a diferença de dias
-      const releaseDate = new Date(ep.airDate);
-      const todayDate = new Date();
-      const diffTime = todayDate.getTime() - releaseDate.getTime();
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+      const [ry, rm, rd] = ep.airDate.split("-").map(Number);
+      const releaseDate = new Date(ry, (rm || 1) - 1, rd || 1);
+      const todayDate = new Date(nowLocal.getFullYear(), nowLocal.getMonth(), nowLocal.getDate());
+      const diffDays = Math.round((todayDate.getTime() - releaseDate.getTime()) / (1000 * 60 * 60 * 24));
 
       // Só mostra se for recente (até 30 dias atrás)
       if (diffDays <= 30) {

@@ -36,6 +36,7 @@ import {
   isRoomExpired,
   isValidPartyCode,
   normalizePartyCode,
+  normalizePartyPlaybackRate,
   orderChatMessages,
   participantEntry,
   sanitizeChatMessage,
@@ -109,6 +110,17 @@ export async function currentPartyUser(): Promise<{ uid: string; name: string }>
   return { uid: user.uid, name };
 }
 
+/**
+ * Regras antigas (sem playbackRate nas chaves fechadas) negam a escrita
+ * inteira: degrada p/ estado sem rate em vez de quebrar a sala — a
+ * sincronia de velocidade liga quando as regras novas forem publicadas.
+ */
+let partyRateUnsupported = false;
+function stateWithoutRate(state: WatchPartyPlaybackState): WatchPartyPlaybackState {
+  const { playbackRate: _rate, ...rest } = state;
+  return rest;
+}
+
 function cryptoRandomBytes(count: number): Uint8Array {
   const bytes = new Uint8Array(count);
   globalThis.crypto.getRandomValues(bytes);
@@ -132,13 +144,15 @@ export async function createWatchRoom(input: {
     season: Math.max(1, input.local.season || 1),
     episode: Math.max(1, input.local.episode || 1),
     serverKey: input.local.serverKey || "",
+    playbackRate: normalizePartyPlaybackRate(input.local.playbackRate),
     updatedAtMs: nowMs,
   };
   // Colisão de código (praticamente impossível) cai em update negado
   // pelas regras: gera outro código uma vez.
+  let effectiveState = partyRateUnsupported ? stateWithoutRate(state) : state;
   for (let attempt = 0; attempt < 2; attempt++) {
     const code = generatePartyCode(cryptoRandomBytes);
-    const document = buildRoomDocument({ hostUid: uid, hostName: name, media, state, nowMs });
+    const document = buildRoomDocument({ hostUid: uid, hostName: name, media, state: effectiveState, nowMs });
     try {
       await setDoc(roomRef(code), {
         ...document,
@@ -148,6 +162,13 @@ export async function createWatchRoom(input: {
       });
     } catch (err) {
       const mapped = mapFirestoreError(err);
+      if (mapped.code === "permission" && effectiveState.playbackRate !== undefined) {
+        // Regras ainda sem playbackRate: mesma sala, estado sem rate.
+        partyRateUnsupported = true;
+        effectiveState = stateWithoutRate(effectiveState);
+        attempt -= 1;
+        continue;
+      }
       if (mapped.code === "permission" && attempt === 0) continue;
       throw mapped;
     }
@@ -240,15 +261,23 @@ export async function publishWatchRoom(input: {
   const media = sanitizeWatchPartyMedia(input.media);
   const state = sanitizeWatchPartyState(input.state);
   if (!media || !state || !isValidPartyCode(input.code)) return;
+  const write = (nextState: WatchPartyPlaybackState) => updateDoc(roomRef(input.code), {
+    media,
+    state: nextState,
+    updatedAt: serverTimestamp(),
+    expiresAt: new Date(Date.now() + WATCH_PARTY_TTL_MS),
+  });
   try {
-    await updateDoc(roomRef(input.code), {
-      media,
-      state,
-      updatedAt: serverTimestamp(),
-      expiresAt: new Date(Date.now() + WATCH_PARTY_TTL_MS),
-    });
+    await write(partyRateUnsupported ? stateWithoutRate(state) : state);
   } catch (err) {
-    throw mapFirestoreError(err);
+    const mapped = mapFirestoreError(err);
+    if (mapped.code !== "permission" || state.playbackRate === undefined || partyRateUnsupported) throw mapped;
+    try {
+      await write(stateWithoutRate(state));
+      partyRateUnsupported = true;
+    } catch {
+      throw mapped;
+    }
   }
 }
 

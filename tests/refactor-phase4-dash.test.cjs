@@ -126,7 +126,9 @@ test('fronteira: motor no service, política e <video> continuam no modal', () =
   assert.ok(modal.includes('decideLiveFreezeRecovery({'));
   assert.ok(modal.includes('const handleFreezeRecovery'));
   assert.ok(modal.includes('const switchToNextServer'));
-  assert.equal((modal.match(/<video[\s>]/g) || []).length, 1);
+  // Menção a <video> em comentário não é elemento: conta só código.
+  const modalCode = modal.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  assert.equal((modalCode.match(/<video[\s>]/g) || []).length, 1);
   assert.ok(!engine.includes('<video'));
   // Menção em comentário é ok; o que não pode é importar/chamar a política.
   assert.ok(!/decideLiveFreezeRecovery\s*\(/.test(engine), 'engine não chama decideLiveFreezeRecovery');
@@ -313,10 +315,13 @@ test('watchdog: timeout inicial e freeze chamam a política do modal', async () 
     watchdog(); // dashInitialActed: não repete
     assert.equal(calls.filter(([n]) => n === 'handleFreezeRecovery').length, 1);
 
-    // Reproduzindo e avançando: zera freezeReloadsRef
+    // Reproduzindo e avançando: um tick NÃO zera o orçamento (resetava
+    // cedo demais e eternizava reload); só ~60s estáveis (20 ticks).
     video.readyState = 4;
     video.currentTime = 10;
     watchdog();
+    assert.equal(options.freezeReloadsRef.current, 1);
+    for (let i = 0; i < 19; i++) { video.currentTime += 3; watchdog(); }
     assert.equal(options.freezeReloadsRef.current, 0);
 
     // Congelado por 5 ticks -> freeze dash

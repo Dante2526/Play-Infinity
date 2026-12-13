@@ -14,8 +14,8 @@ test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e 
   assert.match(dl, /activeDownloadControllers = new Map<string, AbortController>\(\)/);
   assert.match(dl, /status:\s*"starting"\s*\|\s*"downloading"\s*\|\s*"completed"\s*\|\s*"error"/);
   assert.match(dl, /activeCtrl\.abort\(\)/);
-  assert.match(dl, /void deleteBlob\(id\)/);
-  assert.match(dl, /void clearAllBlobs\(\)/);
+  assert.match(dl, /trackPendingBlobDelete\(id, deleteBlob\(id\)\)/);
+  assert.match(dl, /trackPendingBlobDelete\("\*", clearAllBlobs\(\)\)/);
   assert.match(dl, /fetch\(resolvedUrl,\s*\{\s*signal:\s*abortController\.signal\s*\}\)/);
   assert.match(dl, /status:\s*"error"/);
 

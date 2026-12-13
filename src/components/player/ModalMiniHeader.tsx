@@ -55,7 +55,7 @@ export const ModalMiniHeader = memo(function ModalMiniHeader({
             <button
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => {
-                window.dispatchEvent(new CustomEvent("pipControlAction", { detail: { action: "toggle" } }));
+                window.dispatchEvent(new CustomEvent("pipControlAction", { detail: { action: "toggle", source: "vod" } }));
               }}
               className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               title={isMiniPlaybackPaused ? "Reproduzir" : "Pausar"}

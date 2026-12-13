@@ -5,8 +5,9 @@ import {
   isFocusableVisible,
   resolveTrapIndex,
 } from '../utils/focusTrap';
-import { decideRemoteKey, shouldDedupeBack } from '../utils/smartTvKeys';
+import { decideRemoteKey, isSmartTvDevice, shouldDedupeBack } from '../utils/smartTvKeys';
 import { isEditableTarget } from '../utils/playerKeyboardShortcuts';
+import { getPlayerShellState } from '../utils/playerShellState';
 
 /**
  * Hook global de navegação para Smart TV e controles remotos físicos.
@@ -49,23 +50,69 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
 
   const [isSmartTV] = useState(() => {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-    const ua = navigator.userAgent.toLowerCase();
-    return (
-      /smarttv|tizen|webos|bravia|android tv|aftt|afts|aftm|aftb|vidaa|hisense|philips|panasonic|roku|crkey|googletv|appletv|boxee|kylo|netcast|viera|dtv|tcl|browsehere/i.test(ua) ||
-      navigator.platform.toLowerCase().includes('tv') ||
-      (typeof screen !== 'undefined' && screen.width >= 1280 && screen.height >= 720 && !('ontouchstart' in window))
-    );
+    // Desktop grande sem touch NÃO é TV (mouse = pointer fine + hover):
+    // a heurística antiga desligava o gate de push e sequestrava as
+    // setas de rolagem em praticamente todo PC. Ver isSmartTvDevice.
+    const mm = (q: string) => {
+      try { return window.matchMedia(q).matches; } catch { return false; }
+    };
+    return isSmartTvDevice({
+      userAgent: navigator.userAgent,
+      platform: navigator.platform,
+      screenWidth: typeof screen !== 'undefined' ? screen.width : 0,
+      screenHeight: typeof screen !== 'undefined' ? screen.height : 0,
+      hasTouch: 'ontouchstart' in window,
+      pointerFine: mm('(pointer: fine)'),
+      hoverHover: mm('(hover: hover)'),
+    });
   });
 
   const currentFocusedRef = useRef<HTMLElement | null>(null);
   const lastBackAtRef = useRef(0);
 
+  /**
+   * Raiz do player EXPANDIDO (VOD ou Live), ou null no mini/sem player.
+   * Sem isto a navegação espacial varria o documento inteiro: com foco
+   * num controle do player, a seta pousava num card da home atrás do
+   * modal e o Enter ativava o card com o player aberto. E o Live nem
+   * contava como "player aberto" (só a skin VOD tem data-player-open),
+   * então ←/→ trocavam o foco em vez de trocar de canal e ↑/↓ não
+   * mexiam no volume. No mini, quem manda é a página (navegar a home).
+   */
+  const findExpandedPlayerScope = useCallback((): HTMLElement | null => {
+    if (typeof document === 'undefined') return null;
+    const shell = getPlayerShellState();
+    if (!shell.liveMini) {
+      const live = document.querySelector<HTMLElement>('[data-live-player="true"]');
+      if (live) return live;
+    }
+    if (!shell.playerMini) {
+      const skin = document.querySelector<HTMLElement>('[data-player-open="true"]');
+      if (skin) {
+        // Sobe até a raiz fixa que cobre a viewport (modal do player:
+        // inclui header/picker fora da skin no modo card; no expandido
+        // é o palco). Sem ancestral assim, a própria skin é o escopo.
+        let node: HTMLElement | null = skin;
+        while (node && node !== document.body) {
+          const rect = node.getBoundingClientRect();
+          if (rect.width >= window.innerWidth * 0.9 && rect.height >= window.innerHeight * 0.9) {
+            return node;
+          }
+          node = node.parentElement;
+        }
+        return skin;
+      }
+    }
+    return null;
+  }, []);
+
   const getFocusableElements = useCallback((): HTMLElement[] => {
     if (typeof document === 'undefined') return [];
-    // Modal aberto restringe a navegação a ele (focus-trap espacial).
-    const scope = findActiveTrapContainer() ?? document;
+    // Modal aberto restringe a navegação a ele (focus-trap espacial);
+    // player expandido restringe ao player (nunca à página atrás).
+    const scope = findActiveTrapContainer() ?? findExpandedPlayerScope() ?? document;
     return queryFocusableElements(scope, { minSize: 16 });
-  }, []);
+  }, [findExpandedPlayerScope]);
 
   const setElementFocused = useCallback((el: HTMLElement | null) => {
     if (!el || !isFocusableVisible(el)) return;
@@ -112,18 +159,19 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
     if (isSmartTV) document.body.classList.add('is-smart-tv');
 
     const trap = findActiveTrapContainer();
-    const scope: ParentNode = trap ?? document;
+    const playerScope = trap ? null : findExpandedPlayerScope();
+    const scope: ParentNode = trap ?? playerScope ?? document;
 
     const primary = scope.querySelector<HTMLElement>('[data-tv-primary="true"]');
     if (primary && isFocusableVisible(primary)) {
       const r = primary.getBoundingClientRect();
-      if (trap || (r.top >= 0 && r.bottom <= window.innerHeight)) {
+      if (trap || playerScope || (r.top >= 0 && r.bottom <= window.innerHeight)) {
         setElementFocused(primary);
         return;
       }
     }
 
-    if (!trap) {
+    if (!trap && !playerScope) {
       const heroBtn = document.querySelector<HTMLElement>('button.bg-orange-600');
       if (heroBtn && isFocusableVisible(heroBtn)) {
         const r = heroBtn.getBoundingClientRect();
@@ -149,7 +197,7 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
       }) || focusables[0];
       setElementFocused(firstInView);
     }
-  }, [getFocusableElements, isSmartTV, setElementFocused]);
+  }, [findExpandedPlayerScope, getFocusableElements, isSmartTV, setElementFocused]);
 
   const handleBack = useCallback((): boolean => {
     const now = performance.now();
@@ -173,7 +221,13 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
     if (direction === 'back') return handleBack();
 
     if (direction === 'enter') {
-      const active = currentFocusedRef.current || (document.activeElement as HTMLElement | null);
+      // O foco REAL manda: navegar com o controle até A, clicar/tabular
+      // até B e apertar Enter clicava A de novo (ref velha vencia).
+      const focused = document.activeElement as HTMLElement | null;
+      const active =
+        focused && focused !== document.body && isFocusableVisible(focused)
+          ? focused
+          : currentFocusedRef.current;
       if (active && active !== document.body && !active.closest('.virtual-remote-container') && isFocusableVisible(active)) {
         active.click();
         return true;
@@ -185,16 +239,14 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
     const focusable = getFocusableElements();
     if (focusable.length === 0) return false;
 
-    let current: HTMLElement | null = currentFocusedRef.current;
+    // Foco real (clique/Tab) é a origem; a ref TV só vale se o foco
+    // real não estiver num focável do escopo (ex.: body).
+    const activeEl = document.activeElement as HTMLElement | null;
+    let current: HTMLElement | null =
+      activeEl && focusable.includes(activeEl) ? activeEl : currentFocusedRef.current;
     if (!current || !focusable.includes(current)) {
-      // Foco anterior sumiu/ficou oculto/fora do modal: recomeça visível.
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && focusable.includes(activeEl)) {
-        current = activeEl;
-      } else {
-        focusInitialElement();
-        return true;
-      }
+      focusInitialElement();
+      return true;
     }
 
     const currentRect = current.getBoundingClientRect();
@@ -267,11 +319,12 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
 
     if (bestCandidate) {
       setElementFocused(bestCandidate);
-    } else if (direction === 'up' && !findActiveTrapContainer()) {
+    } else if (direction === 'up' && !findActiveTrapContainer() && !findExpandedPlayerScope()) {
+      // Sem candidato acima: rola pro topo — nunca atrás do player.
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
     return true;
-  }, [focusInitialElement, getFocusableElements, handleBack, isSmartTV, setElementFocused]);
+  }, [findExpandedPlayerScope, focusInitialElement, getFocusableElements, handleBack, isSmartTV, setElementFocused]);
 
   useEffect(() => {
     if (isSmartTV) document.body.classList.add('is-smart-tv');
@@ -279,11 +332,18 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
 
-      // Tab dentro de modal sem trap gerenciado: circula aqui.
+      // Tab dentro de modal sem trap gerenciado ou do player expandido:
+      // circula no escopo (sem isso o Tab caía na página atrás do modal).
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const trap = findActiveTrapContainer();
-        if (trap && trap.getAttribute('data-focus-trap-managed') !== 'true') {
-          const focusables = queryFocusableElements(trap);
+        const scope =
+          trap && trap.getAttribute('data-focus-trap-managed') !== 'true'
+            ? trap
+            : !trap
+              ? findExpandedPlayerScope()
+              : null;
+        if (scope) {
+          const focusables = queryFocusableElements(scope);
           if (focusables.length > 0) {
             const idx = focusables.indexOf(document.activeElement as HTMLElement);
             e.preventDefault();
@@ -291,6 +351,21 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
             setElementFocused(focusables[resolveTrapIndex(idx, focusables.length, e.shiftKey)]);
           }
         }
+        return;
+      }
+
+      // Enter/Voltar SEGURADO (repeat): consome sem agir. Antes o repeat
+      // era "ignore" e vazava pra skin/Live: segurar OK alternava
+      // play/pause sem parar e segurar Escape saía do fullscreen E
+      // fechava o player no mesmo aperto.
+      if (
+        e.repeat &&
+        (e.key === 'Enter' || e.key === 'Escape' || e.key === 'GoBack' ||
+          e.key === 'BrowserBack' || [13, 23, 10009, 461].includes(e.keyCode || e.which))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         return;
       }
 
@@ -311,9 +386,9 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
             activeEl?.tagName === 'INPUT' && (activeEl as HTMLInputElement).type === 'range',
           trapActive: trap?.getAttribute('data-focus-trap-managed') === 'true',
           trapPresent: !!trap,
-          playerOpen:
-            spatialNavSuspendedRef.current ||
-            !!document.querySelector('[data-player-open="true"]'),
+          // Player expandido (VOD ou Live; mini não conta): setas/Enter
+          // são do player (seek/volume/canal), não da navegação.
+          playerOpen: spatialNavSuspendedRef.current || !!findExpandedPlayerScope(),
         },
       );
 
@@ -334,6 +409,16 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
 
     const handleMouseDown = () => {
       document.body.classList.remove('using-keyboard');
+      // Mouse assumiu: o foco TV velho não pode continuar sequestrando
+      // as setas (hasTvFocus) nem o Enter. Com o controle virtual
+      // aberto, quem sincroniza o foco é ele (pointerdown próprio).
+      if (!document.querySelector('.virtual-remote-container')) {
+        currentFocusedRef.current = null;
+        document.querySelectorAll('[data-tv-focused="true"], .tv-focused').forEach(prev => {
+          prev.removeAttribute('data-tv-focused');
+          prev.classList.remove('tv-focused');
+        });
+      }
     };
 
     window.addEventListener('keydown', handleKeyDown, { capture: true });
@@ -343,7 +428,7 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
       window.removeEventListener('mousedown', handleMouseDown);
     };
-  }, [handleBack, isSmartTV, setElementFocused, triggerDirectionalNav]);
+  }, [findExpandedPlayerScope, handleBack, isSmartTV, setElementFocused, triggerDirectionalNav]);
 
   return {
     isSmartTV,

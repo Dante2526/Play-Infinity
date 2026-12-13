@@ -11,7 +11,7 @@ const nativeFetch = global.fetch;
 const originalKey = process.env.ASAAS_API_KEY;
 const originalToken = process.env.ASAAS_WEBHOOK_TOKEN;
 let server, base, documents, writes, subscriptionCalls, providerPayment;
-let providerUnavailable, dbUnavailable, subscriptionOwner, transactionQueue;
+let providerUnavailable, dbUnavailable, subscriptionOwner, transactionQueue, subscriptionValue, subscriptionBillingType;
 const userPath = 'usuarios/test-user';
 
 function ref(documentPath) {
@@ -19,6 +19,11 @@ function ref(documentPath) {
     path: documentPath,
     collection: name => ({ doc: id => ref(`${documentPath}/${name}/${id}`) }),
     get: async () => snapshot(documentPath),
+    set: async (data, options) => {
+      const previous = options?.merge ? documents.get(documentPath) : {};
+      documents.set(documentPath, { ...previous, ...structuredClone(data) });
+      writes.push(documentPath);
+    },
   };
 }
 function snapshot(documentPath) {
@@ -79,14 +84,24 @@ before(async () => {
     const url = new URL(input);
     if (url.pathname.endsWith('/customers')) return Response.json({ data: [{ id: 'cus_test' }] });
     if (url.pathname.endsWith('/subscriptions/sub_test') && !options.method) {
-      return Response.json({ id: 'sub_test', externalReference: subscriptionOwner, status: 'ACTIVE' });
+      return Response.json({ id: 'sub_test', externalReference: subscriptionOwner, status: 'ACTIVE', value: subscriptionValue, billingType: subscriptionBillingType });
     }
     if (/\/subscriptions(?:\/sub_test)?$/.test(url.pathname)) {
-      subscriptionCalls.push({ method: options.method, payload: JSON.parse(options.body) });
+      const payload = JSON.parse(options.body);
+      subscriptionCalls.push({ method: options.method, payload });
+      // Asaas stateful: POST/PUT atualiza a assinatura que o GET seguinte lê
+      // (valor/billingType/externalReference) — sem isso o reuso anti-dupla-
+      // cobrança reusava um estado que a troca cartão->PIX já tinha mudado.
+      if (payload.value != null) subscriptionValue = payload.value;
+      if (payload.billingType) subscriptionBillingType = payload.billingType;
+      if (payload.externalReference) subscriptionOwner = payload.externalReference;
       return Response.json({ id: 'sub_test' });
     }
     if (url.pathname.endsWith('/payments')) {
-      return Response.json({ data: [{ id: 'pay_test', invoiceUrl: 'https://example.invalid/invoice' }] });
+      return Response.json({ data: [
+        { id: 'pay_old', status: 'RECEIVED', dueDate: '2025-01-01', invoiceUrl: 'https://example.invalid/old' },
+        { id: 'pay_test', status: 'PENDING', dueDate: '2026-02-01', invoiceUrl: 'https://example.invalid/invoice' },
+      ] });
     }
     if (url.pathname.endsWith('/payments/pay_test/pixQrCode')) {
       return Response.json({ success: true, encodedImage: 'iVBORw0KGgo=', payload: '000201PIX' });
@@ -105,6 +120,8 @@ beforeEach(() => {
   subscriptionCalls = [];
   providerUnavailable = dbUnavailable = false;
   subscriptionOwner = 'test-user';
+  subscriptionValue = 13;
+  subscriptionBillingType = 'PIX';
   transactionQueue = Promise.resolve();
   providerPayment = {
     id: 'pay_test', externalReference: 'test-user', subscription: 'sub_test',
@@ -340,10 +357,87 @@ test('new users and visitors never see 9,90 pricing anywhere in client checkout 
   assert.match(authSrc, /valor:\s*"13,00"/);
 
   // PaywallModal isola o 9,90 estritamente ao UID legado confirmado no Firestore e nunca renderiza 9,90 fixo na UI
-  assert.match(paywallSrc, /const baseFee = currentUid && legacyFeeUid === currentUid \? 9\.90 : 13\.00;/);
+  // Modo Plus fixa 17,00; fora dele o 9,90 segue isolado ao UID legado.
+  assert.match(paywallSrc, /const baseFee = isPlusPlan \? 17\.00 : \(currentUid && legacyFeeUid === currentUid \? 9\.90 : 13\.00\);/);
   const paywallJsx = paywallSrc.slice(paywallSrc.indexOf('return ('));
   assert.ok(paywallJsx.length > 0, 'JSX section should exist in PaywallModal.tsx');
   assert.doesNotMatch(paywallJsx, /9[,.]90|8[,.]90/);
   // Card de desconto fidelidade no cartão aparece para todos (novos em 13->12 e legados em 9,90->8,90)
   assert.match(paywallJsx, /Desconto Fidelidade/);
+});
+
+test('round7b: same active plan reuses subscription, never creates a parallel one', async () => {
+  documents.set(userPath, { subscriptionId: 'sub_test', valorMensalidade: 13 });
+  const result = await subscribe({ plan: 'standard', billingType: 'PIX', email: 'victim@example.invalid' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.alreadyActive, true);
+  assert.equal(subscriptionCalls.length, 0);
+  // QR/invoice come from the PENDING payment, not the old paid one.
+  assert.equal(result.body.invoiceUrl, 'https://example.invalid/invoice');
+  assert.ok(result.body.pixQrCode);
+});
+
+test('round7b: downgrade Plus to base updates the same subscription via PUT', async () => {
+  documents.set(userPath, { subscriptionId: 'sub_test', valorMensalidade: 17, plano: 'plus' });
+  subscriptionOwner = 'test-user|PLUS';
+  subscriptionValue = 17;
+  const result = await subscribe({ plan: 'standard', billingType: 'PIX' });
+  assert.equal(result.status, 200);
+  assert.equal(subscriptionCalls.length, 1);
+  assert.equal(subscriptionCalls[0].method, 'PUT');
+  assert.equal(subscriptionCalls[0].payload.value, 13);
+  assert.equal(subscriptionCalls[0].payload.externalReference, 'test-user');
+});
+
+test('round7b: Plus upgrade with paid period grants Plus immediately', async () => {
+  documents.set(userPath, {
+    subscriptionId: 'sub_test', valorMensalidade: 13, assinatura: 'ATIVA',
+    dataExpiracao: new Date(Date.now() + 20 * 86400000).toISOString(),
+  });
+  const result = await subscribe({ plan: 'plus', billingType: 'PIX' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.upgraded, true);
+  assert.equal(subscriptionCalls[0].method, 'PUT');
+  assert.equal(documents.get(userPath).plano, 'plus');
+  assert.equal(documents.get(userPath).valorMensalidade, 17);
+});
+
+test('round7b: new subscription persists subscriptionId before any payment', async () => {
+  documents.set(userPath, { assinatura: 'INATIVA', valorMensalidade: 13 });
+  assert.equal((await subscribe({ plan: 'standard', billingType: 'PIX' })).status, 200);
+  assert.equal(documents.get(userPath).subscriptionId, 'sub_test');
+  assert.equal(documents.get(userPath).assinatura, 'INATIVA');
+});
+
+test('round7b: invalid billingType is rejected before Asaas', async () => {
+  assert.equal((await subscribe({ plan: 'standard', billingType: 'BOLETO' })).status, 400);
+  assert.equal(subscriptionCalls.length, 0);
+});
+
+test('round7b: early renewal stacks from current expiry, not payment date', async () => {
+  documents.set(userPath, {
+    assinatura: 'ATIVA', subscriptionId: 'sub_test',
+    asaasPaymentDate: '2025-12-31', dataExpiracao: '2026-01-31T00:00:00.000Z',
+  });
+  providerPayment.paymentDate = '2026-01-20';
+  providerPayment.dueDate = '2026-01-31';
+  await webhook();
+  assert.equal(documents.get(userPath).dataExpiracao, '2026-02-28T00:00:00.000Z');
+});
+
+test('round7b: chargeback revokes the current paid period', async () => {
+  await webhook();
+  assert.equal(documents.get(userPath).assinatura, 'ATIVA');
+  providerPayment.status = 'CHARGEBACK_REQUESTED';
+  await webhook('PAYMENT_CHARGEBACK_REQUESTED');
+  assert.equal(documents.get(userPath).assinatura, 'INATIVA');
+});
+
+test('round7b: legacy users-only doc receives the webhook write', async () => {
+  documents.delete(userPath);
+  documents.set('users/test-user', { assinatura: 'INATIVA', nome: 'Legado' });
+  await webhook();
+  assert.equal(documents.get('users/test-user').assinatura, 'ATIVA');
+  assert.equal(documents.get('users/test-user').nome, 'Legado');
+  assert.equal(documents.has(userPath), false);
 });

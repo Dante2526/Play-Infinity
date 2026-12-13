@@ -12,7 +12,7 @@ import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalS
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
-import { buildPushPayload } from "../services/pushPayload";
+import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 
 export const adminOpsRouter = Router();
 
@@ -332,10 +332,11 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         name: "Catálogo Saimo TV",
         url: "https://saimo-tv.pages.dev/movies",
         category: "catalog" as const,
-        status: (statusCode >= 200 && statusCode < 400 ? "ONLINE" : "OFFLINE") as "ONLINE" | "OFFLINE",
+        status: (statusCode >= 200 && statusCode < 400 ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
         latencyMs: latency,
         statusCode,
         catalog: getSaimoCatalogStatus(),
+        ...(statusCode >= 200 && statusCode < 400 ? { note: "Página do catálogo respondeu; listagem/reprodução não provadas neste probe." } : {}),
         ...(speedKbps ? { speedKbps } : {}),
         ...(statusCode >= 400 ? { error: `HTTP ${statusCode}` } : {}),
       };
@@ -388,10 +389,11 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         name: "Catálogo AnimesDigital",
         url: "https://animesdigital.org",
         category: "catalog" as const,
-        status: (online ? "ONLINE" : "OFFLINE") as "ONLINE" | "OFFLINE",
+        status: (online ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
         latencyMs: latency,
         statusCode,
         catalog,
+        ...(online ? { note: "Site respondeu; listagem/reprodução não provadas neste probe (lookup de playback prova)." } : {}),
         ...(speedKbps ? { speedKbps } : {}),
         ...(note ? { note } : {}),
         ...(online ? {} : { error: `HTTP ${statusCode}` }),
@@ -500,7 +502,8 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         const httpOk = response.status >= 200 && response.status < 400;
         const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
         const mediaFieldPresent = lookup && ("streamUrl" in lookup || "dub" in lookup || "leg" in lookup);
-        const online = httpOk && lookup?.available === true && (!mediaFieldPresent || hasMedia);
+        const online = httpOk && lookup?.available === true && hasMedia;
+        const unproven = httpOk && lookup?.available === true && !hasMedia;
         // Lookup saudável (HTTP ok + JSON com available booleano) sem fonte
         // pro título de teste: SEM_FONTE, não OFFLINE.
         const semFonte = httpOk && lookup?.available === false;
@@ -514,11 +517,11 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           url: target.url,
           category: target.category,
           serverKey: target.serverKey,
-          status: online ? ("ONLINE" as const) : semFonte ? ("SEM_FONTE" as const) : ("OFFLINE" as const),
+          status: online ? ("ONLINE" as const) : unproven ? ("NAO_CONFIRMADO" as const) : semFonte ? ("SEM_FONTE" as const) : ("OFFLINE" as const),
           latencyMs: latency,
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
-          ...(online && !hasMedia ? { note: "available=true; streamUrl não exposto neste probe (base não-loopback), mídia não verificada." } : {}),
+          ...(unproven ? { note: "available=true, mas sem mídia verificada neste probe (streamUrl não exposto) — reprodução não provada." } : {}),
           ...(semFonte
             ? {
                 note:
@@ -527,7 +530,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
                     : "Lookup respondeu (HTTP 200), mas sem fonte pro título de teste — provedor no ar, título não confirmado.",
               }
             : {}),
-          ...(online || semFonte ? {} : { error }),
+          ...(online || semFonte || unproven ? {} : { error }),
         };
         if (cacheable) playbackProbeCache.set(target.serverKey, { at: Date.now(), result });
         return result;
@@ -565,19 +568,26 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         });
         const latency = Date.now() - start;
         const speedKbps = await measureDownloadSpeed(response);
-        // Anti-bot (Byse): 403 é a resposta esperada de um probe simples —
-        // o host está no ar e respondendo atrás do challenge.
+        // Homepage 200 (ou 403 anti-bot do Byse) prova só que o HOST
+        // responde — não que um título reproduz. Verde (ONLINE) é só com
+        // prova de playback (lookup available+mídia); aqui é âmbar
+        // NAO_CONFIRMADO. TMDB é API: /configuration 200 prova API+chave.
         const protected403 = !!target.accept403 && response.status === 403;
-        const online = (response.status >= 200 && response.status < 400) || protected403;
+        const hostUp = (response.status >= 200 && response.status < 400) || protected403;
+        const proven = hostUp && target.category === "api";
         return {
           name: target.name,
           url: target.url,
           category: target.category,
-          status: online ? ("ONLINE" as const) : ("OFFLINE" as const),
+          status: proven ? ("ONLINE" as const) : hostUp ? ("NAO_CONFIRMADO" as const) : ("OFFLINE" as const),
           latencyMs: latency,
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
-          ...(protected403 ? { note: target.antiBotNote || "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe." } : {}),
+          ...(protected403
+            ? { note: target.antiBotNote || "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe." }
+            : hostUp && !proven
+              ? { note: "Host respondeu, mas este probe não prova reprodução de um título." }
+              : {}),
         };
       } catch (error: any) {
         return {
@@ -1288,9 +1298,16 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
     const tokenOwners = new Map<string, any[]>();
     const seenDocs = new Map<string, string[]>(); // docId -> tokens do doc
 
+    let skippedNoPermission = 0;
     const collectTokensFromSnapshot = (snapshot: any) => {
       snapshot.forEach((docSnap: any) => {
         const data = docSnap.data();
+        // Push manual respeita quem negou/dispensou — token velho no doc
+        // (nativo salva até sem permissão) não é consentimento.
+        if (data.notifPermission === "denied" || data.notifPermission === "dismissed") {
+          skippedNoPermission++;
+          return;
+        }
         const tokens: string[] = [];
         // Campo legado (string única) + array multi-dispositivo
         if (typeof data.fcmToken === "string" && data.fcmToken) tokens.push(data.fcmToken);
@@ -1318,13 +1335,13 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
         collectTokensFromSnapshot(snapshot);
       }
     } else {
-      const snapshot = await db.collection("usuarios").select("fcmToken", "fcmTokens").get();
+      const snapshot = await db.collection("usuarios").select("fcmToken", "fcmTokens", "notifPermission").get();
       collectTokensFromSnapshot(snapshot);
     }
 
     const allTokens = [...tokenOwners.keys()];
     if (allTokens.length === 0) {
-      return res.json({ success: true, count: 0, sent: 0, cleanedInvalid: 0 });
+      return res.json({ success: true, count: 0, sent: 0, cleanedInvalid: 0, skippedNoPermission });
     }
 
     // Envia em lotes de 500 (limite do sendEachForMulticast)
@@ -1332,14 +1349,18 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
     const invalidTokens = new Set<string>();
     for (let i = 0; i < allTokens.length; i += 500) {
       const chunk = allTokens.slice(i, i + 500);
-      const message = buildPushPayload(title, body, chunk);
+      const message = buildPushPayload(title, body, chunk, {
+        type: "admin_manual",
+        url: "/",
+        tag: `admin_manual_${Date.now()}`,
+      });
       const response = await messaging.sendEachForMulticast(message as any);
       sent += response.successCount;
       response.responses.forEach((r: any, idx: number) => {
         if (!r.success && r.error) {
-          const errCode = String((r.error as any)?.code || r.error?.message || "");
-          // Token não registrado/inválido -> marcar para limpeza no Firestore
-          if (/unregistered|invalid/i.test(errCode)) {
+          // Só código que prova morte do token poda (invalid-argument
+          // também é payload malformado — podaria todo mundo).
+          if (isDeadFcmTokenError(r.error)) {
             invalidTokens.add(chunk[idx]);
           }
         }
@@ -1373,7 +1394,7 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
       }
     }
 
-    res.json({ success: true, count: allTokens.length, sent, cleanedInvalid });
+    res.json({ success: true, count: allTokens.length, sent, cleanedInvalid, skippedNoPermission });
   } catch (error: any) {
     console.error("[adminOps] Erro ao disparar push:", error);
     res.status(500).json({ success: false, error: error.message });

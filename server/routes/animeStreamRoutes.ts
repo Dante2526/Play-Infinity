@@ -5,6 +5,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
+import { pipeUpstreamToResponse } from "../utils/proxyStream";
 
 // Rotas de anime extraídas de videoScrapers.ts (refatoração Fase 2, sem
 // mudança de comportamento): /api/anime/hls-proxy, /api/vixsrc-stream e
@@ -83,7 +84,7 @@ const router = Router();
       const isM3U8 = rawUrl.includes(".m3u8") || contentType.includes("mpegurl") || contentType.includes("application/x-mpegURL");
 
       if (isM3U8) {
-        const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024);
+        const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
         if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         const basePath = rawUrl.substring(0, rawUrl.lastIndexOf("/") + 1);
@@ -113,12 +114,15 @@ const router = Router();
       res.setHeader("Cache-Control", "public, max-age=3600");
 
       if (upstreamRes.body) {
-        // Stream directly to HTTP response avoiding multi-megabyte RAM allocations
-        return Readable.fromWeb(upstreamRes.body as any).pipe(res);
-      } else {
-        const buffer = Buffer.from(await upstreamRes.arrayBuffer());
-        return res.send(buffer);
+        // Stream direto com idle-timeout/erro/cliente-fechou: pipe()
+        // puro pendurava em stall e erro da origem virava uncaught.
+        pipeUpstreamToResponse(Readable.fromWeb(upstreamRes.body as any), res, {
+          idleMs: 15000,
+          onTimeout: () => controller.abort(),
+        });
+        return;
       }
+      return res.status(502).send("Upstream sem corpo");
     } catch (err: any) {
       if (err.name === "AbortError") {
         if (!res.headersSent) {

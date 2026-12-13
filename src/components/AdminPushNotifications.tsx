@@ -3,6 +3,7 @@ import { Send, Bell, Users, Loader2, MessageSquare, ChevronDown, BellRing, BellO
 import { collection, getDocs } from "firebase/firestore";
 import { db } from "../services/firebase";
 import { adminFetch } from "../services/adminApi";
+import { ConfirmModal } from "./ConfirmModal";
 
 const TEMPLATES = [
   { label: "Nenhum (Personalizado)", title: "", body: "" },
@@ -50,6 +51,7 @@ export function AdminPushNotifications() {
   const [showAllUsers, setShowAllUsers] = useState(false);
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [selectedTemplateIdx, setSelectedTemplateIdx] = useState(0);
 
   const fetchNotifStats = async () => {
@@ -104,16 +106,17 @@ export function AdminPushNotifications() {
       setError("Título e mensagem são obrigatórios.");
       return;
     }
-    
-    let emailsArray: string[] = [];
-    if (targetType === "specific") {
-      emailsArray = selectedEmails;
-      if (emailsArray.length === 0) {
-        setError("Selecione pelo menos um usuário.");
-        return;
-      }
+    if (targetType === "specific" && selectedEmails.length === 0) {
+      setError("Selecione pelo menos um usuário.");
+      return;
     }
+    // Push não tem desfazer: confirma mostrando destino e texto exatos.
+    setConfirmSendOpen(true);
+  };
 
+  const executeSendPush = async () => {
+    setConfirmSendOpen(false);
+    const emailsArray = targetType === "specific" ? selectedEmails : [];
     setLoading(true);
     setError("");
     setSuccess("");
@@ -132,7 +135,13 @@ export function AdminPushNotifications() {
       const data = await res.json();
 
       if (data.success) {
-        setSuccess(`Notificação enviada com sucesso para ${data.count} dispositivos.`);
+        // Verdade: entregues (sent), não tentativas (count).
+        const skipped = Number(data.skippedNoPermission) || 0;
+        setSuccess(
+          `Push entregue para ${data.sent} de ${data.count} dispositivos.` +
+          (skipped > 0 ? ` ${skipped} usuário(s) sem permissão foram pulados.` : "") +
+          (data.sent === 0 && data.count > 0 ? " Nenhum aparelho aceitou — confira tokens/permissões." : "")
+        );
         if (targetType === "global") {
           setTitle("");
           setBody("");
@@ -473,6 +482,18 @@ export function AdminPushNotifications() {
           </button>
         </form>
       </div>
+      <ConfirmModal
+        isOpen={confirmSendOpen}
+        title={targetType === "global" ? "Disparar push GLOBAL?" : "Disparar push específico?"}
+        message={`${targetType === "global" ? "Vai para todos os usuários com notificações ativadas." : `Vai para ${selectedEmails.length} usuário(s) selecionado(s) com notificações ativadas.`}\n\n"${title.trim()}"\n${body.trim()}\n\nPush enviado não tem desfazer.`}
+        confirmText="Enviar push"
+        cancelText="Cancelar"
+        variant="warning"
+        iconType="warning"
+        loading={loading}
+        onConfirm={executeSendPush}
+        onCancel={() => setConfirmSendOpen(false)}
+      />
     </div>
   );
 }

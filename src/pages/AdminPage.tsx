@@ -7,7 +7,7 @@ import {
   type SubscriptionEventType,
   type SubscriptionHistoryEntry,
 } from "../utils/subscriptionHistory";
-import { collection, getDocs, query, where, doc, deleteDoc, updateDoc } from "firebase/firestore";
+import { collection, getDocs, query, where, doc, deleteDoc, updateDoc, arrayUnion } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { getFriendlyErrorMessage } from "../utils/errorTranslator";
 import { AdminDeployMonitor } from "../components/AdminDeployMonitor";
@@ -400,7 +400,8 @@ export function AdminPage({ onBack }: AdminPageProps) {
                 ? `Tempo de teste estendido manualmente pelo Admin (+${durationLabel})`
                 : `Renovação manual realizada pelo Admin (+${durationLabel})`,
       });
-      const updatedHistory = [...prevHistory, historyEntry];
+      void prevHistory;
+      const updatedHistory = arrayUnion(historyEntry);
 
       const updates: any = {
         assinatura: "ATIVA",
@@ -807,7 +808,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             <p className="text-white/80 text-sm mb-6 leading-relaxed">
               Tem certeza que deseja revogar o acesso de <strong className="text-white">{confirmRevokeUser.name ? `${confirmRevokeUser.name} (${confirmRevokeUser.email})` : confirmRevokeUser.email}</strong>?
               <br/><br/>
-              <span className="text-red-400">O cliente perderá acesso imediatamente.</span>
+              <span className="text-red-400">O cliente perderá acesso imediatamente. A exclusão é permanente (histórico e dados do cadastro somem, sem desfazer).</span>
             </p>
 
             <div className="flex items-center justify-end gap-3 pt-4 border-t border-white/5">

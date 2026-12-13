@@ -34,9 +34,13 @@ test('NetflixPlayerSkin supports Smart TV remote control keys (Enter, MediaPlayP
 });
 
 test('useSmartTV hook detects TCL TVs and BrowseHere browser', () => {
-  const hookFile = path.join(process.cwd(), 'src', 'hooks', 'useSmartTV.ts');
-  const content = fs.readFileSync(hookFile, 'utf8');
+  // Detecção mora em utils/smartTvKeys (isSmartTvDevice, rodada 6):
+  // desktop grande com mouse não é mais classificado como TV.
+  const keysFile = path.join(process.cwd(), 'src', 'utils', 'smartTvKeys.ts');
+  const content = fs.readFileSync(keysFile, 'utf8').toLowerCase();
+  const hook = fs.readFileSync(path.join(process.cwd(), 'src', 'hooks', 'useSmartTV.ts'), 'utf8');
 
   assert.ok(content.includes('tcl'), 'Must include tcl in user agent check');
   assert.ok(content.includes('browsehere'), 'Must include browsehere in user agent check');
+  assert.ok(hook.includes('isSmartTvDevice'), 'Hook must use the pure detection');
 });

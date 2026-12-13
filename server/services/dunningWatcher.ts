@@ -1,5 +1,5 @@
-import { getAdminDb, getAdminMessaging } from "../firebaseAdmin";
-import { buildPushPayload } from "./pushPayload";
+import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
+import { buildPushPayload, isDeadFcmTokenError, isMarketingQuietHours, isPrimaryPushInstance } from "./pushPayload";
 
 /**
  * Watcher de INADIMPLENTES (retenção) — push de "saudação" convidando o
@@ -96,6 +96,11 @@ function extractFirstName(data: any): string | null {
 }
 
 export async function checkDunningUsers(): Promise<void> {
+  // Push de retenção é marketing: não acorda ex-assinante de madrugada.
+  if (isMarketingQuietHours()) {
+    console.log("[Dunning] Horário de silêncio (22h–08h): ciclo adiado.");
+    return;
+  }
   try {
     const db = getAdminDb();
     const messaging = getAdminMessaging();
@@ -141,14 +146,36 @@ export async function checkDunningUsers(): Promise<void> {
     for (const candidate of batch) {
       try {
         const message = buildDunningMessage(candidate.firstName);
-        const payload = buildPushPayload(message.title, message.body, candidate.tokens);
+        const payload = buildPushPayload(message.title, message.body, candidate.tokens, {
+          type: "dunning",
+          url: "/",
+          tag: "dunning",
+        });
         const response = await messaging.sendEachForMulticast(payload as any);
         sent += response.successCount;
-        // Registra o envio (cooldown de 3 dias) mesmo que parcial — evita
-        // martelar quem tem só token morto a cada ciclo.
-        await db.collection("usuarios").doc(candidate.docId).update({
-          lastDunningPushAt: now,
-        }).catch(() => undefined);
+        const deadTokens = new Set<string>();
+        response.responses?.forEach((r: any, idx: number) => {
+          if (!r?.success && isDeadFcmTokenError(r?.error)) deadTokens.add(candidate.tokens[idx]);
+        });
+        const remaining = candidate.tokens.filter((t) => !deadTokens.has(t));
+        const update: any = {};
+        if (deadTokens.size > 0) {
+          update.fcmTokens = remaining;
+          if (remaining.length === 0) {
+            const FieldValue = getAdminFieldValue();
+            update.fcmToken = FieldValue ? FieldValue.delete() : null;
+          } else {
+            update.fcmToken = remaining[remaining.length - 1];
+          }
+        }
+        // Cooldown só quando entregou ou o token morreu de vez. Falha
+        // transitória em todos os aparelhos não consome os 3 dias.
+        if (response.successCount > 0 || remaining.length === 0) {
+          update.lastDunningPushAt = now;
+        }
+        if (Object.keys(update).length > 0) {
+          await db.collection("usuarios").doc(candidate.docId).update(update).catch(() => undefined);
+        }
       } catch (err) {
         console.warn(`[Dunning] Falha no push para ${candidate.docId}:`, (err as Error).message);
       }
@@ -161,6 +188,10 @@ export async function checkDunningUsers(): Promise<void> {
 }
 
 export function startDunningWatcher(): void {
+  if (!isPrimaryPushInstance()) {
+    console.log("[Dunning] Instância secundária: watcher de inadimplentes desativado (só a primária envia push).");
+    return;
+  }
   console.log("[Dunning] Iniciando watcher de inadimplentes (push de saudação/retenção a cada 3 dias por usuário)...");
   setTimeout(() => void checkDunningUsers(), 90000); // 90s após boot
   setInterval(() => void checkDunningUsers(), CHECK_INTERVAL_MS);

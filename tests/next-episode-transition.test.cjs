@@ -304,7 +304,13 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(modal, /fetchEpisodeSegments\(\{/, 'marcadores por consenso multi-fonte, assíncrono');
   assert.match(modal, /countdownDismissedForRef/, 'cancelar não reabre no ended');
   assert.match(modal, /transitionLabel=\{transitionCover/, 'cobertura A seguir no overlay');
-  assert.match(modal, /nextEpisodePromptSuppressed=\{shouldSuppressSkinNextPrompt\(\{/, 'card da skin suprimido de forma estável (latch), não pelo tick');
+  // Supressão do card centralizada em decideNextEpisodeInteraction
+  // (latch/countdown/guest/transição), não pelo tick; avanço explícito
+  // só bloqueia em transição/guest, navegação explícita só p/ guest.
+  assert.match(modal, /decideNextEpisodeInteraction\(\{[\s\S]{0,300}latchKey: nextCardLatchKey,[\s\S]{0,200}transitioning: Boolean\(transitionCover\),[\s\S]{0,80}guest: watchParty\.role === \"guest\",/, 'decisão de interação enxerga latch, transição e guest');
+  assert.match(modal, /nextEpisodePromptSuppressed=\{nextEpisodeInteraction\.promptSuppressed\}/, 'card da skin suprimido de forma estável (latch/guest), não pelo tick');
+  assert.match(modal, /nextAdvanceBlocked=\{nextEpisodeInteraction\.advanceBlocked\}/, 'avanço bloqueado só em transição/guest');
+  assert.match(modal, /nextExplicitNavBlocked=\{nextEpisodeInteraction\.explicitNavBlocked\}/, 'navegação explícita bloqueada só p/ guest');
   assert.match(modal, /onNextEpisodePromptDismissed=/, 'dispensar card da skin não reabre countdown');
   assert.match(skin, /onNextEpisodePromptDismissed\?: \(\) => void/, 'prop opcional de dispensa');
   assert.doesNotMatch(modal, /isPaused === true && autoplayCountdownRef\.current\) setAutoplayCountdown\(null\)/, 'pausa congela countdown, não derruba p/ alternar cards');

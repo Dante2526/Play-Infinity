@@ -54,46 +54,111 @@ export interface StoredBlob {
   webviewUrl?: string;
 }
 
+export interface SaveBlobOptions {
+  /** Geração do download (downloadService): arquivo físico único por
+   *  geração, para re-download falho não truncar o offline válido. */
+  generation?: number;
+  /** false = supersedido/removido: não commita metadados, limpa o
+   *  próprio arquivo e devolve false sem tocar no registro vigente. */
+  isCurrent?: () => boolean;
+}
+
+function safeIdOf(id: string): string {
+  return id.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function safeFileNameOf(id: string, fileName: string): string {
+  return (fileName || `${safeIdOf(id)}.mp4`).replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function nativeFilePath(id: string, fileName: string): string {
+  return `downloads/${safeIdOf(id)}_${safeFileNameOf(id, fileName)}`;
+}
+
+async function deleteNativeFile(path: string): Promise<void> {
+  try {
+    await Filesystem.deleteFile({ path, directory: Directory.Data });
+  } catch {}
+}
+
+/** Registro cru do IndexedDB (sem checagem de integridade). */
+async function readRawRecord(id: string): Promise<StoredBlob | null> {
+  try {
+    const db = await openDB();
+    return await new Promise<StoredBlob | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => db.close();
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function putRecord(item: StoredBlob, isCurrent?: () => boolean): Promise<boolean> {
+  const db = await openDB();
+  return new Promise<boolean>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    // Checa a geração dentro da transação, colado no put.
+    if (isCurrent && !isCurrent()) {
+      try { tx.abort(); } catch {}
+      resolve(false);
+      return;
+    }
+    const req = store.put(item);
+    req.onerror = () => reject(req.error);
+    // Sucesso só no COMMIT: put ok + abort no commit (quota) resolvia
+    // true, o arquivo anterior era apagado e os metadados voltavam
+    // apontando p/ ele — offline válido perdido.
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("transação offline abortada"));
+  });
+}
+
 /**
- * Salva um blob offline.
- * - Em Capacitor nativo: escreve o arquivo no diretório Data do app
- *   e retorna o webviewUrl (acessível via <video src=...>)
- * - Em web: salva o blob direto no IndexedDB
+ * Salva um blob offline. Retorna true só se os metadados commitaram —
+ * falha de metadados NUNCA marca sucesso. false = geração supersedida/
+ * removida durante a gravação (nada foi tocado no registro vigente).
+ * - Em Capacitor nativo: arquivo próprio da geração no diretório Data;
+ *   o offline anterior só é apagado depois do commit do novo.
+ * - Em web: blob direto no IndexedDB (put atômico preserva o anterior
+ *   se falhar).
  */
 export async function saveBlob(
   id: string,
   blob: Blob,
-  fileName: string
-): Promise<void> {
+  fileName: string,
+  options?: SaveBlobOptions,
+): Promise<boolean> {
   if (isNative()) {
-    return saveBlobNative(id, blob, fileName);
+    return saveBlobNative(id, blob, fileName, options);
   }
-  return saveBlobWeb(id, blob, fileName);
+  return saveBlobWeb(id, blob, fileName, options);
 }
 
 async function saveBlobWeb(
   id: string,
   blob: Blob,
-  fileName: string
-): Promise<void> {
+  fileName: string,
+  options?: SaveBlobOptions,
+): Promise<boolean> {
+  if (options?.isCurrent && !options.isCurrent()) return false;
   try {
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const item: StoredBlob = {
+    return await putRecord(
+      {
         id,
         blob,
         fileName,
         timestamp: Date.now(),
         size: blob.size,
         type: blob.type || "video/mp4",
-      };
-      const req = store.put(item);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-      tx.oncomplete = () => db.close();
-    });
+      },
+      options?.isCurrent,
+    );
   } catch (err) {
     console.warn("[offlineStorage] Erro ao salvar blob (web):", err);
     throw err;
@@ -103,25 +168,41 @@ async function saveBlobWeb(
 /**
  * Em Capacitor nativo: escreve o arquivo no Filesystem em chunks de 3MB
  * (evita OOM/RangeError no V8 e na bridge Java ao converter vídeos grandes para base64).
- * Caminho: Directory.Data/downloads/<safeId>_<safeFileName>
- * Converte o caminho pra webviewUrl usando Capacitor.convertFileSrc.
+ * Caminho: Directory.Data/downloads/<safeId>_<nome>.g<geração>.mp4 —
+ * único por geração; metadados apontam para ele só após escrita íntegra.
  */
 async function saveBlobNative(
   id: string,
   blob: Blob,
-  fileName: string
-): Promise<void> {
-  try {
-    const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const safeFileName = (fileName || `${safeId}.mp4`).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const filePath = `downloads/${safeId}_${safeFileName}`;
+  fileName: string,
+  options?: SaveBlobOptions,
+): Promise<boolean> {
+  const previous = await readRawRecord(id);
+  const baseName = safeFileNameOf(id, fileName);
+  const dot = baseName.lastIndexOf(".");
+  const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+  const ext = dot > 0 ? baseName.slice(dot) : ".mp4";
+  // Único também entre reinícios do app: a geração é um contador em
+  // memória que zera no boot — só "g1" reusava o caminho do offline
+  // válido anterior e a escrita nova o truncava antes de provar sucesso.
+  const generationTag = `g${options?.generation ?? 0}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const storedFileName = `${stem}.${generationTag}${ext}`;
+  const filePath = nativeFilePath(id, storedFileName);
+  const previousPath = previous && (previous.fileUri || previous.webviewUrl)
+    ? nativeFilePath(id, previous.fileName || `${safeIdOf(id)}.mp4`)
+    : null;
 
+  try {
     // Multiplo de 3 bytes (3 MB) para alinhamento exato de blocos base64 no appendFile
     const CHUNK_SIZE = 3 * 1024 * 1024;
     let offset = 0;
     let isFirstChunk = true;
 
     while (offset < blob.size || isFirstChunk) {
+      if (options?.isCurrent && !options.isCurrent()) {
+        await deleteNativeFile(filePath);
+        return false;
+      }
       const slice = blob.slice(offset, offset + CHUNK_SIZE);
       const chunkBase64 = await blobToBase64(slice);
 
@@ -144,46 +225,77 @@ async function saveBlobNative(
       offset += CHUNK_SIZE;
     }
 
-    // Pega o URI do arquivo e converte pra URL acessível no webview
+    // Escrita íntegra provada antes de apontar metadados para o arquivo.
+    const stat = await Filesystem.stat({ path: filePath, directory: Directory.Data });
+    if (Number(stat?.size) !== blob.size) {
+      await deleteNativeFile(filePath);
+      throw Object.assign(
+        new Error(`arquivo gravado truncado: ${stat?.size} != ${blob.size}`),
+        { noFallback: true },
+      );
+    }
+
     const uriResult = await Filesystem.getUri({
       directory: Directory.Data,
       path: filePath,
     });
-
     const fileUri = uriResult.uri;
     const webviewUrl = Capacitor.convertFileSrc(fileUri);
 
-    // Salva um registro leve no IndexedDB também (sem o blob, só metadados)
-    // pra poder listar/excluir como os outros blobs
+    if (options?.isCurrent && !options.isCurrent()) {
+      await deleteNativeFile(filePath);
+      return false;
+    }
+
+    // Metadados são o commit: se falharem, o arquivo novo é apagado, o
+    // registro anterior segue valendo e o erro sobe (sem "sucesso").
+    let committed: boolean;
     try {
-      const db = await openDB();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        const store = tx.objectStore(STORE_NAME);
-        const item: StoredBlob = {
+      committed = await putRecord(
+        {
           id,
           blob: new Blob(), // placeholder vazio — o conteúdo tá no filesystem
-          fileName,
+          fileName: storedFileName,
           timestamp: Date.now(),
           size: blob.size,
           type: blob.type || "video/mp4",
           fileUri,
           webviewUrl,
-        };
-        const req = store.put(item);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-        tx.oncomplete = () => db.close();
-      });
-    } catch (e) {
-      console.warn("[offlineStorage] IndexedDB fallback falhou (ok em mobile):", e);
+        },
+        options?.isCurrent,
+      );
+    } catch (metaErr) {
+      await deleteNativeFile(filePath);
+      throw Object.assign(
+        metaErr instanceof Error ? metaErr : new Error("falha ao gravar metadados offline"),
+        { noFallback: true },
+      );
+    }
+    if (!committed) {
+      await deleteNativeFile(filePath);
+      return false;
     }
 
+    // Commit feito: o arquivo da geração anterior vira órfão, apaga.
+    if (previousPath && previousPath !== filePath) {
+      await deleteNativeFile(previousPath);
+    }
     console.log(`[offlineStorage] Blob salvo no filesystem nativo: ${fileUri}`);
-    console.log(`[offlineStorage] WebView URL: ${webviewUrl}`);
-  } catch (err) {
+    return true;
+  } catch (err: any) {
+    if (err?.noFallback) throw err;
+    if (options?.isCurrent && !options.isCurrent()) {
+      await deleteNativeFile(filePath);
+      return false;
+    }
     console.warn("[offlineStorage] Erro ao salvar blob no Filesystem nativo, fazendo fallback para IndexedDB:", err);
-    return saveBlobWeb(id, blob, fileName);
+    const committed = await saveBlobWeb(id, blob, fileName, options);
+    // Fallback commitou: limpa o parcial nativo e o arquivo anterior.
+    await deleteNativeFile(filePath);
+    if (committed && previousPath && previousPath !== filePath) {
+      await deleteNativeFile(previousPath);
+    }
+    return committed;
   }
 }
 
@@ -282,36 +394,63 @@ export async function getBlob(id: string): Promise<StoredBlob | null> {
 
 /**
  * Remove um blob salvo.
- * - Em Capacitor nativo: deleta o arquivo do filesystem E o registro do IndexedDB
- * - Em web: deleta só do IndexedDB (o blob tava lá)
+ * - Em Capacitor nativo: deleta o arquivo do filesystem E o registro do
+ *   IndexedDB. Sem registro (metadados perdidos), varre a pasta pelo
+ *   prefixo do id e apaga o físico mesmo assim — órfão não fica.
+ * - Em web: deleta só do IndexedDB (o blob tava lá).
+ * Se um registro MAIS NOVO surgir durante a deleção (re-download),
+ * ele não é apagado: a remoção do IndexedDB compara com o registro
+ * capturado no início, dentro da mesma transação.
  */
 export async function deleteBlob(id: string): Promise<void> {
-  // Primeiro lê o registro pra saber o filePath (se for native)
-  const stored = await getBlob(id);
-  if (stored?.fileUri) {
-    try {
-      const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const safeFileName = (stored.fileName || `${safeId}.mp4`).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const filePath = `downloads/${safeId}_${safeFileName}`;
-      await Filesystem.deleteFile({
-        path: filePath,
-        directory: Directory.Data,
-      });
-      console.log(`[offlineStorage] Arquivo deletado do filesystem: ${filePath}`);
-    } catch (err: any) {
-      console.warn("[offlineStorage] Erro ao deletar arquivo do filesystem:", err?.message || err);
+  const stored = await readRawRecord(id);
+
+  if (isNative()) {
+    if (stored && (stored.fileUri || stored.webviewUrl)) {
+      await deleteNativeFile(nativeFilePath(id, stored.fileName || `${safeIdOf(id)}.mp4`));
+    } else if (!stored) {
+      // Sem metadados: o físico pode existir órfão (save interrompido,
+      // registro perdido). Varre downloads/ pelo prefixo deste id.
+      try {
+        const listing = await Filesystem.readdir({
+          path: "downloads",
+          directory: Directory.Data,
+        });
+        const prefix = `${safeIdOf(id)}_`;
+        for (const entry of listing.files || []) {
+          const name = typeof entry === "string" ? entry : entry?.name;
+          if (name && name.startsWith(prefix)) {
+            await deleteNativeFile(`downloads/${name}`);
+          }
+        }
+      } catch {
+        // Pasta inexistente = nada físico para apagar.
+      }
     }
   }
 
-  // Deleta o registro do IndexedDB (tanto web quanto native)
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
       const store = tx.objectStore(STORE_NAME);
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const current = getReq.result as StoredBlob | undefined;
+        const unchanged = !current ||
+          (!!stored &&
+            current.timestamp === stored.timestamp &&
+            current.fileName === stored.fileName);
+        if (!unchanged) {
+          // Registro novo de um re-download: não é o que foi removido.
+          resolve();
+          return;
+        }
+        const delReq = store.delete(id);
+        delReq.onsuccess = () => resolve();
+        delReq.onerror = () => reject(delReq.error);
+      };
+      getReq.onerror = () => reject(getReq.error);
       tx.oncomplete = () => db.close();
     });
   } catch (err) {
@@ -339,12 +478,33 @@ export async function listBlobIds(): Promise<string[]> {
 }
 
 /**
- * Remove TODOS os blobs offline armazenados (arquivos do Filesystem nativo + IndexedDB).
+ * Remove TODOS os blobs offline: arquivos físicos da pasta downloads/
+ * (inclusive órfãos sem registro) + todos os registros do IndexedDB.
  */
 export async function clearAllBlobs(): Promise<void> {
+  if (isNative()) {
+    try {
+      const listing = await Filesystem.readdir({
+        path: "downloads",
+        directory: Directory.Data,
+      });
+      for (const entry of listing.files || []) {
+        const name = typeof entry === "string" ? entry : entry?.name;
+        if (name) await deleteNativeFile(`downloads/${name}`);
+      }
+    } catch {
+      // Pasta inexistente: segue para limpar os registros.
+    }
+  }
   try {
-    const ids = await listBlobIds();
-    await Promise.all(ids.map((id) => deleteBlob(id).catch(() => {})));
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const req = tx.objectStore(STORE_NAME).clear();
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => db.close();
+    });
   } catch (err) {
     console.warn("[offlineStorage] Erro ao limpar todos os blobs:", err);
   }

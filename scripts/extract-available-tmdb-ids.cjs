@@ -37,13 +37,19 @@ const OUTPUT_PATHS = [
 console.log(`[extract-ids] Lendo ${CATALOG_PATH}...`);
 const raw = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
 
-// Coletar tmdb_ids únicos de movies e episodes
+// Coletar tmdb_ids únicos de movies e episodes — SEPARADOS por tipo:
+// filme e série compartilham o espaço numérico do TMDB e a lista única
+// confirmava o título errado de mesmo id. `ids` (união) fica por
+// compatibilidade com leitores legados.
 const ids = new Set();
+const movieIds = new Set();
+const seriesIds = new Set();
 
 if (Array.isArray(raw.movies)) {
   for (const m of raw.movies) {
     if (m && typeof m.tmdb_id === 'number' && m.tmdb_id > 0) {
       ids.add(m.tmdb_id);
+      movieIds.add(m.tmdb_id);
     }
   }
 }
@@ -51,11 +57,22 @@ if (Array.isArray(raw.episodes)) {
   for (const e of raw.episodes) {
     if (e && typeof e.tmdb_id === 'number' && e.tmdb_id > 0) {
       ids.add(e.tmdb_id);
+      seriesIds.add(e.tmdb_id);
+    }
+  }
+}
+if (Array.isArray(raw.series)) {
+  for (const e of raw.series) {
+    if (e && typeof e.tmdb_id === 'number' && e.tmdb_id > 0) {
+      ids.add(e.tmdb_id);
+      seriesIds.add(e.tmdb_id);
     }
   }
 }
 
 const sortedIds = Array.from(ids).sort((a, b) => a - b);
+const sortedMovieIds = Array.from(movieIds).sort((a, b) => a - b);
+const sortedSeriesIds = Array.from(seriesIds).sort((a, b) => a - b);
 console.log(`[extract-ids] Coletados ${sortedIds.length} tmdb_ids únicos`);
 
 // Estatísticas
@@ -73,6 +90,8 @@ const output = {
     unique_tmdb_ids: sortedIds.length,
   },
   ids: sortedIds,
+  movieIds: sortedMovieIds,
+  seriesIds: sortedSeriesIds,
 };
 
 // Salva em ambos os caminhos

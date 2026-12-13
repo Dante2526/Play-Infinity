@@ -21,7 +21,9 @@ const mini = read('src/hooks/useLiveMiniPlayer.ts');
 const fullscreen = read('src/hooks/useLiveFullscreen.ts');
 
 test('video e efeito gigante de reprodução continuam no modal, sem duplicação', () => {
-  assert.equal((modal.match(/<video[\s>]/g) || []).length, 1);
+  // Menção a <video> em comentário não é elemento: conta só código.
+  const modalCode = modal.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  assert.equal((modalCode.match(/<video[\s>]/g) || []).length, 1);
   for (const src of [drawer, menu, controls]) {
     assert.ok(!/<video[\s>]/.test(src), 'componente presentacional não renderiza video');
     assert.ok(!src.includes('useState') && !src.includes('useEffect'), 'presentacional sem estado/efeitos próprios');
@@ -62,7 +64,11 @@ test('volume: refs espelhadas e applyUserVolume preservados', () => {
 test('mini player/PiP e fullscreen: listeners e plugins preservados', () => {
   assert.ok(mini.includes("window.addEventListener('pipModeChanged', handlePiPChange)"));
   assert.ok(mini.includes("window.addEventListener('pipControlAction', handlePiPControlAction)"));
-  assert.ok(mini.includes('PiP.enter({ isPlaying: Boolean(isPlaying && !hasError) })'));
+  // Entrada via enterPiP('live', ...): reivindica a posse do PiP p/ o
+  // Live e chama o plugin nativo (pipPlugin) com o mesmo isPlaying.
+  assert.ok(mini.includes("enterPiP('live', Boolean(isPlaying && !hasError))"));
+  const pipPlugin = read('src/utils/pipPlugin.ts');
+  assert.ok(pipPlugin.includes('PiP.enter({ isPlaying })'), 'plugin nativo continua sendo chamado');
   assert.ok(mini.includes('handleMiniHeaderPointerDown'));
   assert.ok(fullscreen.includes('document.addEventListener("fullscreenchange", handleFullscreenStateChange)'));
   assert.ok(fullscreen.includes('ScreenOrientation.lock({ orientation: "landscape" })'));

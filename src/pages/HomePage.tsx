@@ -50,7 +50,7 @@ import {
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 import { featured, featuredCarousel, providers, releases, newest, animes, doramas, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
 import { rankMostWatched } from "../services/mostWatchedLogic";
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isMediaConfirmedDead, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion } from "../utils/mediaUtils";;
 import {
   buildDisplayedLgbtItems,
   getLgbtItemKey,
@@ -280,9 +280,14 @@ export function HomePage({
   }, []);
   const kidsFilter = <T,>(list: T[]): T[] =>
     kidsProfile ? (list || []).filter((item: any) => item && isAllowedForKids(item) && isKidsSafe(item)) : list;
+  // Fileiras de catálogo (não pessoais): morto confirmado sai na hora,
+  // inclusive do cache do hero (24h) e do fallback estático curado, que
+  // não passam pelo filtro de disponibilidade do fetch.
+  const catalogFilter = <T,>(list: T[]): T[] =>
+    kidsFilter(list).filter((item: any) => item && !isMediaConfirmedDead(item));
   const visibleHeroItems = kidsProfile
-    ? (kidsFilter(heroItems).length > 0 ? kidsFilter(heroItems) : kidsFilter(kidsContent as any[]))
-    : heroItems;
+    ? (catalogFilter(heroItems).length > 0 ? catalogFilter(heroItems) : catalogFilter(kidsContent as any[]))
+    : catalogFilter(heroItems);
   // Se heroItems está vazio (primeira visita / cache expirou), heroItem é null
   // e o render abaixo mostra o skeleton em vez de itens hardcoded.
   const heroItem = visibleHeroItems.length > 0
@@ -318,10 +323,10 @@ export function HomePage({
     if (Math.abs(diffX) > 40) {
       if (diffX > 0) {
         // Swipe left -> Próximo destaque
-        setHeroIndex(prev => (prev + 1) % heroItems.length);
+        setHeroIndex(prev => (prev + 1) % Math.max(1, visibleHeroItems.length));
       } else {
         // Swipe right -> Destaque anterior
-        setHeroIndex(prev => (prev - 1 + heroItems.length) % heroItems.length);
+        setHeroIndex(prev => (prev - 1 + visibleHeroItems.length) % Math.max(1, visibleHeroItems.length));
       }
     }
     heroIsSwipingRef.current = false;
@@ -330,13 +335,13 @@ export function HomePage({
   // Rotação suave automática do banner de destaque a cada 8 segundos
   // Pausa quando o player está aberto por cima ou a aba está oculta (evita re-renders invisíveis)
   useEffect(() => {
-    if (heroItems.length <= 1 || isOverlayActive) return;
+    if (visibleHeroItems.length <= 1 || isOverlayActive) return;
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      setHeroIndex(prev => (prev + 1) % heroItems.length);
+      setHeroIndex(prev => (prev + 1) % visibleHeroItems.length);
     }, 8000);
     return () => clearInterval(timer);
-  }, [heroItems.length, isOverlayActive]);
+  }, [visibleHeroItems.length, isOverlayActive]);
 
   // Lançamentos: última lista válida em cache, com fallback inicial estático
   const [movieReleases, setMovieReleases] = useState<any[]>(() => {
@@ -493,6 +498,9 @@ export function HomePage({
       quality: item.quality || catalogItem?.quality,
       isCam: item.isCam || catalogItem?.quality === 'CAM',
       isAnime: Boolean(item.isAnime || (catalogItem as any)?.isAnime || (catalogItem as any)?.category === 'animes'),
+      genres: (catalogItem as any)?.genres,
+      certification: (catalogItem as any)?.certification,
+      adult: (catalogItem as any)?.adult,
       serverKey: item.serverKey
     };
   };
@@ -519,7 +527,11 @@ export function HomePage({
       e.preventDefault();
     }
     const targetType = (item.mediaType || item.type) === 'series' ? 'series' : 'movie';
-    removePlaybackItem(item.id, targetType, item.season, item.episodeNumber, {
+    // Remover o card é remover o TÍTULO (sem season/episode): passar o
+    // episódio removia só ele e o pointer recuava p/ o episódio anterior
+    // — o card "voltava" na próxima sincronização. Sem S/E, o
+    // removePlaybackItem apaga pointer+episódios com tombstone do título.
+    removePlaybackItem(item.id, targetType, undefined, undefined, {
       tmdbId: item.tmdbId,
       imdbId: item.imdbId,
       title: item.title,
@@ -672,7 +684,7 @@ export function HomePage({
         isEpisodeWatched(ep.seriesId, ep.seasonNumber, ep.episodeNumber),
     }));
     const available = [...fromFavorites, ...fromHistory].filter(ep =>
-      ep.imageUrl && isMediaAvailable({ id: ep.seriesId, tmdbId: ep.tmdbId, title: ep.title })
+      ep.imageUrl && isMediaAvailable({ id: ep.seriesId, tmdbId: ep.tmdbId, title: ep.title, type: 'series' })
     );
     return selectNewEpisodeCandidates(available, {
       history: personalHistory,
@@ -730,7 +742,7 @@ export function HomePage({
         if (cancelled) return;
         const cards = mergeSimilarResults(recs?.results, similar?.results, seedId, 20)
           .filter(item => item.poster_path && (item.title || item.name) &&
-            isMediaAvailable({ id: item.id, title: item.title || item.name }))
+            isMediaAvailable({ id: item.id, title: item.title || item.name, type: item.media_type === 'tv' ? 'series' : item.media_type === 'movie' ? 'movie' : seedType }))
           .map(item => {
             const isSeries = item.media_type ? item.media_type === 'tv' : seedType === 'series';
             const title = String(item.title || item.name || '');
@@ -913,11 +925,13 @@ export function HomePage({
         ];
 
         if (pool.length > 0 && isMounted) {
-          const seen = new Set<number>();
+          const seen = new Set<string>();
           // 1. Filtra por validade básica (sem checar disponibilidade ainda)
+          // Dedupe tipado: filme e série de mesmo id são títulos distintos.
           const validItems = pool.filter((item: TMDBItem) => {
-            if (!item.id || seen.has(item.id)) return false;
-            seen.add(item.id);
+            const seenKey = `${item.media_type === 'tv' || item.first_air_date ? 'tv' : 'movie'}:${item.id}`;
+            if (!item.id || seen.has(seenKey)) return false;
+            seen.add(seenKey);
             return (
               item.backdrop_path &&
               item.backdrop_path.trim() !== "" &&
@@ -955,7 +969,10 @@ export function HomePage({
               return { id: item.id, type: isSeries ? 'tv' : 'movie' };
             })
           );
-          const liveConfirmed = itemsToCheck.filter((item) => confirmedIds.has(item.id));
+          const liveConfirmed = itemsToCheck.filter((item) => {
+              const isSeriesItem = item.media_type === 'tv' || !!item.first_air_date || !!item.name;
+              return confirmedIds.has(`${isSeriesItem ? 'tv' : 'movie'}:${item.id}`);
+            });
 
           // 4. Junta: definitivos do snapshot + confirmados via live check
           //    Mantém ordem original (definitivos primeiro, depois live confirmed)
@@ -1062,7 +1079,7 @@ export function HomePage({
               .filter((a: TMDBItem) => 
                 a.poster_path && 
                 (a.name || a.title) && 
-                isMediaAvailable({ id: a.id, title: a.name || a.title })
+                isMediaAvailable({ id: a.id, title: a.name || a.title, type: 'series' })
               )
               .map((a: TMDBItem) => ({
                 id: a.id,
@@ -1086,7 +1103,7 @@ export function HomePage({
           // Processamento dinâmico de Doramas
           if (showDoramaSection && doramasRes?.results && doramasRes.results.length > 0) {
             const tmdbFiltered = doramasRes.results
-              .filter((d: TMDBItem) => d.poster_path && (d.name || d.title) && isMediaAvailable({ id: d.id, title: d.name || d.title }))
+              .filter((d: TMDBItem) => d.poster_path && (d.name || d.title) && isMediaAvailable({ id: d.id, title: d.name || d.title, type: 'series' }))
               .map((d: TMDBItem) => ({
                 id: d.id,
                 tmdbId: d.id,
@@ -1112,7 +1129,7 @@ export function HomePage({
               .filter((m: TMDBItem) => 
                 m.poster_path && 
                 (m.title || m.name) && 
-                isMediaAvailable({ id: m.id, title: m.title || m.name }) &&
+                isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }) &&
                 isKidsSafe(m)
               )
               .map((m: TMDBItem) => ({
@@ -1139,7 +1156,7 @@ export function HomePage({
               .filter((s: TMDBItem) => 
                 s.poster_path && 
                 (s.name || s.title) && 
-                isMediaAvailable({ id: s.id, title: s.name || s.title }) &&
+                isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }) &&
                 isKidsSafe(s)
               )
               .map((s: TMDBItem) => ({
@@ -1170,7 +1187,7 @@ export function HomePage({
                 return (
                   hasTmdbArtwork(m) &&
                   !!(m.title || m.name) &&
-                  isMediaAvailable({ id: m.id, title: m.title || m.name })
+                  isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' })
                 );
               })
               .map((m: TMDBItem) => mapTmdbToLgbtCard(m, 'movie'))
@@ -1184,7 +1201,7 @@ export function HomePage({
                 return (
                   hasTmdbArtwork(s) &&
                   !!(s.name || s.title) &&
-                  isMediaAvailable({ id: s.id, title: s.name || s.title })
+                  isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' })
                 );
               })
               .map((s: TMDBItem) => mapTmdbToLgbtCard(s, 'tv'))
@@ -1263,25 +1280,26 @@ export function HomePage({
     // após o primeiro paint/idle para não congestionar LCP e conexão mobile no boot.
     // AGORA: só dispara fetchReleases quando a seção correspondente entra no viewport.
     let cancelDeferred: (() => void) | null = null;
+    const observerCleanups: Array<() => void> = [];
+    const startObservers = () => {
+      for (const [key, setter] of [
+        ["anime", setShowAnimeSection],
+        ["dorama", setShowDoramaSection],
+        ["kids", setShowKidsSection],
+        ["lgbt", setShowLgbtSection],
+      ] as const) {
+        const cleanup = observeSection(key, setter);
+        if (cleanup) observerCleanups.push(cleanup);
+      }
+    };
     if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
       const idleId = (window as any).requestIdleCallback(() => {
-        if (isMounted) {
-          // Inicia observers para lazy-load das seções
-          observeSection("anime", setShowAnimeSection);
-          observeSection("dorama", setShowDoramaSection);
-          observeSection("kids", setShowKidsSection);
-          observeSection("lgbt", setShowLgbtSection);
-        }
+        if (isMounted) startObservers();
       }, { timeout: 900 });
       cancelDeferred = () => (window as any).cancelIdleCallback(idleId);
     } else {
       const timerId = setTimeout(() => {
-        if (isMounted) {
-          observeSection("anime", setShowAnimeSection);
-          observeSection("dorama", setShowDoramaSection);
-          observeSection("kids", setShowKidsSection);
-          observeSection("lgbt", setShowLgbtSection);
-        }
+        if (isMounted) startObservers();
       }, 600);
       cancelDeferred = () => clearTimeout(timerId);
     }
@@ -1289,6 +1307,8 @@ export function HomePage({
     return () => {
       isMounted = false;
       cancelDeferred?.();
+      // Sem isto cada troca de snapshot empilhava 4 observers novos.
+      for (const cleanup of observerCleanups) cleanup();
     };
   }, [observeSection, availabilitySnapshotVersion]);
 
@@ -1427,17 +1447,17 @@ export function HomePage({
         <div className="absolute inset-0 bg-gradient-to-r from-[#0a0a0a]/90 via-[#0a0a0a]/40 to-transparent hidden md:block pointer-events-none"></div>
 
         {/* Botões Laterais de Navegação do Destaque (Desktop & Tablet) */}
-        {heroItems.length > 1 && (
+        {visibleHeroItems.length > 1 && (
           <>
             <button
-              onClick={() => setHeroIndex(prev => (prev - 1 + heroItems.length) % heroItems.length)}
+              onClick={() => setHeroIndex(prev => (prev - 1 + visibleHeroItems.length) % visibleHeroItems.length)}
               className="hidden md:flex absolute left-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 group-hover/hero:opacity-100 transition-all cursor-pointer hover:scale-110 shadow-xl"
               aria-label="Destaque anterior"
             >
               <ChevronLeft className="w-6 h-6 stroke-[2.5]" />
             </button>
             <button
-              onClick={() => setHeroIndex(prev => (prev + 1) % heroItems.length)}
+              onClick={() => setHeroIndex(prev => (prev + 1) % visibleHeroItems.length)}
               className="hidden md:flex absolute right-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 group-hover/hero:opacity-100 transition-all cursor-pointer hover:scale-110 shadow-xl"
               aria-label="Próximo destaque"
             >
@@ -1505,7 +1525,9 @@ export function HomePage({
                   tabIndex={0}
                   role="button"
                   data-tv-primary="true"
-                  onClick={() => onPlay?.(
+                  onClick={() => kidsProfile
+                    ? onItemClick(heroItem?.id || 0, heroItem)
+                    : onPlay?.(
                     heroItem?.title,
                     heroItem?.playerUrl || (heroItem?.type === 'series' ? `https://v1.watchplay.shop/tvshow/${heroItem?.id}/1/1` : `https://v1.watchplay.shop/movie/${heroItem?.id}`),
                     heroItem?.type || 'movie',
@@ -1540,15 +1562,15 @@ export function HomePage({
               </div>
 
               {/* Indicadores de Destaques / Capas do Carrossel Hero */}
-              {heroItems.length > 1 && (
+              {visibleHeroItems.length > 1 && (
                 <div className="flex items-center gap-2 pt-2 md:pt-0">
-                  {heroItems.map((item, idx) => (
+                  {visibleHeroItems.map((item, idx) => (
                     <button
                       key={`hero-ind-${item.id || idx}`}
                       tabIndex={-1}
                       onClick={() => setHeroIndex(idx)}
                       className={`h-2 rounded-full transition-all duration-300 cursor-pointer ${
-                        idx === heroIndex 
+                        idx === heroIndex % Math.max(1, visibleHeroItems.length)
                           ? "w-8 bg-orange-500 shadow-lg shadow-orange-500/50" 
                           : "w-2 bg-white/30 hover:bg-white/60"
                       }`}
@@ -1680,10 +1702,10 @@ export function HomePage({
         )}
 
         {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px) */}
-        {personalContinueItems.length > 0 && (
+        {kidsFilter(personalContinueItems).length > 0 && (
           <ContinueWatchingRow
-            items={personalContinueItems}
-            onPlay={onPlay}
+            items={kidsFilter(personalContinueItems)}
+            onPlay={kidsProfile ? undefined : onPlay}
             onItemClick={onItemClick}
             onRemoveItem={handleRemoveHistoryItem}
             onMarkWatched={handleMarkHistoryWatched}
@@ -1704,8 +1726,8 @@ export function HomePage({
         {/* Porque você assistiu X (TMDB recommendations + similar) */}
         {becauseRow && becauseItems.length > 0 && (
           <ContentRow
-            title={`Porque você assistiu ${becauseRow.seedTitle}`}
-            items={kidsFilter(becauseItems)}
+            title={kidsProfile ? "Recomendado para você" : `Porque você assistiu ${becauseRow.seedTitle}`}
+            items={catalogFilter(becauseItems)}
             aspect="portait"
             onItemClick={onItemClick}
           />
@@ -1723,45 +1745,41 @@ export function HomePage({
           />
         )}
 
-        {/* Animações & Família */}
-        <ContentRow 
-          title="Animações & Família" 
-          items={displayedKidsItems} 
-          aspect="portait" 
-          onItemClick={onItemClick} 
-        />
+        {/* Animações & Família (ref aqui: o observer lazy da seção Kids
+            observa esta fileira; havia uma segunda idêntica mais abaixo) */}
+        <div ref={(el) => { sectionRefs.current.kids = el; }}>
+          <ContentRow
+            title="Animações & Família"
+            items={catalogFilter(displayedKidsItems)}
+            aspect="portait"
+            onItemClick={onItemClick}
+          />
+        </div>
 
         {/* Lançamentos Filmes */}
-        <ContentRow title="Lançamentos Filmes" items={kidsFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Filmes" items={catalogFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Lançamentos Séries */}
-        <ContentRow title="Lançamentos Séries" items={kidsFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Séries" items={catalogFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Animes (lazy-load) */}
         {showAnimeSection && (
           <div ref={(el) => { sectionRefs.current.anime = el; }}>
-            <ContentRow title="Animes" items={kidsFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="Animes" items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
 
         {/* Doramas (lazy-load) */}
         {showDoramaSection && (
           <div ref={(el) => { sectionRefs.current.dorama = el; }}>
-            <ContentRow title="Doramas" items={kidsFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
-          </div>
-        )}
-
-        {/* Kids (lazy-load) */}
-        {showKidsSection && (
-          <div ref={(el) => { sectionRefs.current.kids = el; }}>
-            <ContentRow title="Animações & Família" items={displayedKidsItems} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="Doramas" items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
 
         {/* LGBT+ (lazy-load) */}
         {showLgbtSection && (
           <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
-            <ContentRow title="LGBT+" items={kidsFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="LGBT+" items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
       </main>

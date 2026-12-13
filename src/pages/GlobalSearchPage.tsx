@@ -36,7 +36,8 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, getAudioHint, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";
+import { audioBadgeLabel } from "../services/availabilityHints";
 import { searchCatalog } from "../services/catalogSearch";
 import { 
   searchMulti, 
@@ -129,15 +130,18 @@ import { OnPlayHandler } from "../types";
 const SearchResultCard = React.memo(function SearchResultCard({
   item,
   onItemClick,
-  onPlay
+  onPlay,
+  kidsProfile = false
 }: {
   item: CatalogItem;
   onItemClick: (id: number, item?: CatalogItem) => void;
   onPlay?: OnPlayHandler;
+  kidsProfile?: boolean;
 }) {
   return (
     <div 
-      tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
+      tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
+      onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
       className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
     >
       <img 
@@ -161,6 +165,11 @@ const SearchResultCard = React.memo(function SearchResultCard({
               CAM
             </span>
           )}
+          {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) && (
+            <span className={`px-1.5 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow ${audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+              {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type))}
+            </span>
+          )}
         </div>
         <span className="px-2 py-0.5 rounded bg-orange-600/90 text-[10px] font-bold text-white shadow">
           {item.rating}
@@ -172,6 +181,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
         <div 
           tabIndex={0} role="button" onClick={(e) => {
             e.stopPropagation();
+            if (kidsProfile) { onItemClick(item.id, item); return; }
             onPlay?.(
               item.title, 
               item.playerUrl, 
@@ -451,7 +461,8 @@ export function GlobalSearchPage({
                   {filterForKidsProfile<CatalogItem>(allCatalogs, kidsProfile).slice(0, 12).map((item, idx) => (
                     <div 
                       key={`rec-${item.id}-${idx}`} 
-                      tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
+                      tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
+                      onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
                       className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
                     >
                       <img 
@@ -478,6 +489,7 @@ export function GlobalSearchPage({
                         <div 
                           tabIndex={0} role="button" onClick={(e) => {
                             e.stopPropagation();
+                            if (kidsProfile) { onItemClick(item.id, item); return; }
                             onPlay?.(
                               item.title, 
                               item.playerUrl, 
@@ -531,6 +543,7 @@ export function GlobalSearchPage({
                     item={item}
                     onItemClick={onItemClick}
                     onPlay={onPlay}
+                    kidsProfile={kidsProfile}
                   />
                 ))}
               </div>

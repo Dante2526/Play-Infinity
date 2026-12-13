@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, onSnapshot } from "firebase/firestore";
+import { doc, getDoc, setDoc, onSnapshot, arrayUnion, arrayRemove, deleteField } from "firebase/firestore";
 import { db } from "./firebase";
 import {
   LiveChannel,
@@ -116,27 +116,23 @@ export function subscribeLiveChannelSettings(callback: (settings: LiveChannelSet
  * Alterna bloqueio / ocultação de canal no Firestore
  */
 export async function toggleChannelBlock(channelId: string, blocked: boolean, adminEmail?: string): Promise<void> {
-  const current = await fetchLiveChannelSettings();
-  let updatedBlocked = [...current.blockedChannelIds];
-
-  if (blocked) {
-    if (!updatedBlocked.includes(channelId)) {
-      updatedBlocked.push(channelId);
-    }
-  } else {
-    updatedBlocked = updatedBlocked.filter(id => id !== channelId);
-  }
-
-  const newSettings: LiveChannelSettings = {
-    ...current,
-    blockedChannelIds: updatedBlocked,
+  // Atômico e só neste campo: o read-modify-write antigo gravava o doc
+  // inteiro a partir de leitura/cache possivelmente velho e ressuscitava
+  // canal que o Byte tinha acabado de remover (ou apagava customServers
+  // de outro admin).
+  const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
+  await setDoc(ref, {
+    blockedChannelIds: blocked ? arrayUnion(channelId) : arrayRemove(channelId),
     updatedAt: new Date().toISOString(),
     updatedBy: adminEmail || "admin"
-  };
-
-  const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
-  await setDoc(ref, newSettings, { merge: true });
-  saveLocalChannelSettings(newSettings);
+  }, { merge: true });
+  const current = getLocalChannelSettings();
+  saveLocalChannelSettings({
+    ...current,
+    blockedChannelIds: blocked
+      ? Array.from(new Set([...current.blockedChannelIds, channelId]))
+      : current.blockedChannelIds.filter(id => id !== channelId),
+  });
 }
 
 /**
@@ -147,25 +143,21 @@ export async function saveChannelCustomServers(
   servers: LiveChannelServer[],
   adminEmail?: string
 ): Promise<void> {
-  const current = await fetchLiveChannelSettings();
-  const updatedCustomServers = { ...current.customServers };
-
-  if (servers && servers.length > 0) {
-    updatedCustomServers[channelId] = servers;
-  } else {
-    delete updatedCustomServers[channelId];
-  }
-
-  const newSettings: LiveChannelSettings = {
-    ...current,
-    customServers: updatedCustomServers,
+  // Só a chave deste canal (merge profundo de mapa): gravar o doc inteiro
+  // a partir de cache velho desfazia remoção do Byte e edição alheia.
+  const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
+  await setDoc(ref, {
+    customServers: {
+      [channelId]: servers && servers.length > 0 ? servers : deleteField(),
+    },
     updatedAt: new Date().toISOString(),
     updatedBy: adminEmail || "admin"
-  };
-
-  const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
-  await setDoc(ref, newSettings, { merge: true });
-  saveLocalChannelSettings(newSettings);
+  }, { merge: true });
+  const current = getLocalChannelSettings();
+  const updatedCustomServers = { ...current.customServers };
+  if (servers && servers.length > 0) updatedCustomServers[channelId] = servers;
+  else delete updatedCustomServers[channelId];
+  saveLocalChannelSettings({ ...current, customServers: updatedCustomServers });
 }
 
 /**

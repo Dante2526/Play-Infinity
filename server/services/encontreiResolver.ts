@@ -33,6 +33,11 @@ const ENC_FETCH_TIMEOUT_MS = 4000;        // 4s timeout em cada fetch
 let _encCookieDownUntil = 0;
 const _encInflight = new Map<string, Promise<any>>();
 const _encNeg = new Map<string, number>();
+function setEncNeg(key: string) {
+  if (_encNeg.has(key)) _encNeg.delete(key);
+  while (_encNeg.size >= 2000) _encNeg.delete(_encNeg.keys().next().value!);
+  _encNeg.set(key, Date.now() + ENC_NEG_TTL_MS);
+}
 
 /** fetch com timeout (AbortController) — evita requisição pendurada prender o once() */
 function fetchWithTimeout(
@@ -64,10 +69,10 @@ export async function once<T>(
   const p = (async () => {
     try {
       const r = await fn();
-      if (r === null) _encNeg.set(key, Date.now() + ENC_NEG_TTL_MS);
+      if (r === null) setEncNeg(key);
       return r;
     } catch (e) {
-      _encNeg.set(key, Date.now() + ENC_NEG_TTL_MS);
+      setEncNeg(key);
       throw e;
     } finally {
       _encInflight.delete(key);

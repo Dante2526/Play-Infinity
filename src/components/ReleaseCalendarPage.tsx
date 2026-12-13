@@ -15,7 +15,9 @@ import {
   Bell,
   AlertCircle
 } from "lucide-react";
-import { CatalogItem } from "../utils/mediaUtils";
+import { CatalogItem, isKidsSafe } from "../utils/mediaUtils";
+import { useKidsProfile } from "../hooks/useKidsProfile";
+import { isAllowedForKids } from "../services/profileScope";
 import {
   SeriesScheduleEpisode,
   getFavoriteIds,
@@ -54,6 +56,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
   onPlay,
   onNavigateToSeries
 }) => {
+  const kidsProfile = useKidsProfile();
   const CACHE_KEY = "playinfinity_schedule_cache_v2";
 
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
@@ -131,7 +134,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
   const allSeries = allCatalog.filter(item => item.type === 'series');
 
   // Episódios com dados reais do TMDB filtrados pelos favoritos ativos
-  const scheduledEpisodes = dynamicEpisodes.filter(
+  const rawScheduledEpisodes = dynamicEpisodes.filter(
     ep => favoriteIds.includes(ep.seriesId) || (ep.tmdbId ? favoriteIds.includes(ep.tmdbId) : false)
   );
 
@@ -148,7 +151,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
         map.set(Number(item.tmdbId || item.id), item);
       }
     }
-    for (const ep of scheduledEpisodes) {
+    for (const ep of rawScheduledEpisodes) {
       const key = Number(ep.tmdbId || ep.seriesId);
       if (!map.has(key)) {
         map.set(key, {
@@ -171,7 +174,20 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
       }
     }
     return Array.from(map.values());
-  }, [allSeries, favoriteIds, favoriteItems, scheduledEpisodes]);
+  }, [allSeries, favoriteIds, favoriteItems, rawScheduledEpisodes]);
+
+  // Perfil criança: episódio só entra se a série seguida passa no
+  // filtro kids pelo metadado conhecido; play passa pelos detalhes.
+  const visibleFollowedSeries = kidsProfile
+    ? followedSeries.filter((series) => isAllowedForKids(series as any) && isKidsSafe(series as any))
+    : followedSeries;
+  const scheduledEpisodes = kidsProfile
+    ? rawScheduledEpisodes.filter((ep) =>
+        visibleFollowedSeries.some(
+          (series) => series.id === ep.seriesId || (ep.tmdbId && (series.tmdbId === ep.tmdbId || series.id === ep.tmdbId)),
+        ),
+      )
+    : rawScheduledEpisodes;
 
   const handleSeriesClick = (ep: SeriesScheduleEpisode) => {
     const existing =
@@ -268,7 +284,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
           {/* Cards de Métricas */}
           <div className="grid grid-cols-3 sm:flex items-center justify-center gap-3 w-full md:w-auto shrink-0">
             <div className="bg-[#121212] border border-white/10 rounded-2xl px-3 py-3.5 sm:px-5 sm:py-3 text-center min-w-0 sm:min-w-[105px] flex flex-col items-center justify-center">
-              <span className="block text-2xl sm:text-3xl font-black text-orange-500">{followedSeries.length}</span>
+              <span className="block text-2xl sm:text-3xl font-black text-orange-500">{visibleFollowedSeries.length}</span>
               <span className="text-[11px] text-neutral-400 font-medium whitespace-nowrap mt-0.5">Séries Seguidas</span>
             </div>
             <div className="bg-[#121212] border border-white/10 rounded-2xl px-3 py-3.5 sm:px-5 sm:py-3 text-center min-w-0 sm:min-w-[105px] flex flex-col items-center justify-center">
@@ -283,7 +299,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
         </div>
 
         {/* SE HOUVER SÉRIES SEGUIDAS */}
-        {followedSeries.length > 0 ? (
+        {visibleFollowedSeries.length > 0 ? (
           <>
             {/* BARRA DE FILTROS & ABAS */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 my-8">
@@ -552,6 +568,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  if (kidsProfile) { handleSeriesClick(ep); return; }
                                   onPlay?.(
                                     ep.seriesTitle,
                                     ep.playerUrl,
@@ -672,7 +689,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
-                {allSeries.map(series => {
+                {(kidsProfile ? allSeries.filter((series) => isAllowedForKids(series as any) && isKidsSafe(series as any)) : allSeries).map(series => {
                   const isFav = isItemFavorite(series.id, series.tmdbId);
                   const hasSchedule = !!SERIES_EPISODE_SCHEDULE[series.id];
 
@@ -684,6 +701,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                       {/* Pôster com Overlay */}
                       <div
                         tabIndex={0} role="button" onClick={() => onItemClick(series.id, series)}
+                        onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(series.id, series); } }}
                         className="relative aspect-[2/3] w-full overflow-hidden cursor-pointer"
                       >
                         <img
@@ -710,6 +728,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                         <div>
                           <h4
                             tabIndex={0} role="button" onClick={() => onItemClick(series.id, series)}
+                        onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(series.id, series); } }}
                             className="font-bold text-xs sm:text-sm text-white hover:text-orange-400 transition-colors cursor-pointer truncate"
                           >
                             {series.title}

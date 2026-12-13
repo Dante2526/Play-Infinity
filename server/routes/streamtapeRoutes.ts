@@ -98,7 +98,7 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
     res.setHeader("Cache-Control", "no-store");
     let directUrl: string | null = null, source = 'direct';
     if (identity) {
-      const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 4);
+      const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 32);
       if (exclude.some(value => !/^[a-zA-Z0-9_-]{1,100}$/.test(value))) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
       const selected = await selectIdentitySource(identity, exclude, 'prepare');
       if (!selected) return res.status(502).json({ success: false, error: 'Nenhuma fonte StreamTape verificada para este conteúdo.', diagnostic: { stage: 'sources', code: 'no_verified_source' } });

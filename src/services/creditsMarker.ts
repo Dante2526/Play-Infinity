@@ -95,6 +95,10 @@ export interface CreditsMarkerQuery {
 export const CREDITS_MARKER_TIMEOUT_MS = 2_500;
 export const CREDITS_MARKER_POSITIVE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CREDITS_MARKER_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Consenso PARCIAL (alguma fonte falhou/timeout): TTL curto — a fonte
+ * que faltou pode ter o segmento que falta (positivo incompleto) ou
+ * desmentir o negativo; não vira verdade de 30d/7d. */
+export const CREDITS_MARKER_PARTIAL_TTL_MS = 6 * 60 * 60 * 1000;
 const STORAGE_KEY = "playinfinity_credits_markers_v1";
 const MAX_STORED_ENTRIES = 300;
 
@@ -578,6 +582,8 @@ interface CacheEntry {
   responseDurationMs?: number | null;
   /** Espelho legado do crédito (leitura por versões antigas). */
   marker: CreditsMarker | null;
+  /** Nem todas as fontes responderam: TTL curto (ver constante). */
+  partial?: boolean;
   savedAt: number;
 }
 
@@ -618,7 +624,8 @@ function entryHasSegment(entry: CacheEntry): boolean {
 }
 
 function entryFresh(entry: CacheEntry, now: number): boolean {
-  const ttl = entryHasSegment(entry) ? CREDITS_MARKER_POSITIVE_TTL_MS : CREDITS_MARKER_NEGATIVE_TTL_MS;
+  const baseTtl = entryHasSegment(entry) ? CREDITS_MARKER_POSITIVE_TTL_MS : CREDITS_MARKER_NEGATIVE_TTL_MS;
+  const ttl = entry.partial ? Math.min(baseTtl, CREDITS_MARKER_PARTIAL_TTL_MS) : baseTtl;
   return now - entry.savedAt >= 0 && now - entry.savedAt <= ttl;
 }
 
@@ -687,6 +694,7 @@ export function writeEpisodeSegmentsCache(
   now: number = Date.now(),
   storage: StorageLike | null = defaultStorage(),
   sourcesAgreeing?: Record<SegmentKind, number>,
+  partial = false,
 ) {
   const key = creditsMarkerCacheKey(query);
   if (!key) return;
@@ -695,6 +703,7 @@ export function writeEpisodeSegmentsCache(
     sourcesAgreeing,
     responseDurationMs,
     marker: segments?.credits ?? null,
+    ...(partial ? { partial: true } : {}),
     savedAt: now,
   };
   setMemoryCache(key, entry);
@@ -798,6 +807,10 @@ export async function fetchEpisodeSegments(
     now,
     storage,
     consensus.sourcesAgreeing,
+    // Parcial: alguma fonte não respondeu — consenso incompleto não
+    // pode virar cache definitivo (positivo sem o segmento da fonte
+    // caída, ou negativo que ela desmentiria).
+    results.length < sources.length,
   );
   return validateEpisodeSegments(consensus.segments, query.durationSec, null, consensus.sourcesAgreeing);
 }

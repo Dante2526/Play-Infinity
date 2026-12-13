@@ -25,6 +25,8 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
+import { useKidsProfile } from '../hooks/useKidsProfile';
+import { filterLiveChannelsForKids, isLiveChannelAllowedForKids } from '../services/profileScope';
 import { LiveChannel, INITIAL_LIVE_CHANNELS, liveChannelMatchesSearch, mergeEditedLiveChannel, normalizeLiveSearchText } from '../data/liveChannels';
 import { subscribeLiveChannelSettings } from '../services/liveChannelService';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
@@ -63,6 +65,8 @@ interface LiveChannelItemProps {
   onToggleFav: (channelId: string, e: React.MouseEvent) => void;
   onEdit: (channel: LiveChannel) => void;
   onDelete: (channelId: string, e: React.MouseEvent) => void;
+  /** Perfil criança não edita/exclui canais (nem os oficiais). */
+  canManage?: boolean;
 }
 
 const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
@@ -72,10 +76,12 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
   onToggleFav,
   onEdit,
   onDelete,
+  canManage = true,
 }: LiveChannelItemProps) {
   return (
     <div
       tabIndex={0} role="button" onClick={() => onPlay(channel)}
+      onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onPlay(channel); } }}
       className="group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-3.5 transition-all duration-200 flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden shadow-sm active:scale-[0.99]"
     >
       <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1">
@@ -125,6 +131,7 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
           <Star className={`w-4 h-4 ${isFav ? 'fill-yellow-400' : ''}`} />
         </button>
 
+        {canManage && (
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -135,8 +142,9 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
         >
           <Settings2 className="w-4 h-4" />
         </button>
+        )}
 
-        {channel.isCustom && (
+        {canManage && channel.isCustom && (
           <button
             type="button"
             onClick={(e) => onDelete(channel.id, e)}
@@ -166,10 +174,12 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
   onToggleFav,
   onEdit,
   onDelete,
+  canManage = true,
 }: LiveChannelItemProps) {
   return (
     <div
       tabIndex={0} role="button" onClick={() => onPlay(channel)}
+      onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onPlay(channel); } }}
       className="group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 transition-all duration-300 hover:shadow-xl hover:shadow-orange-600/10 flex flex-col justify-between cursor-pointer overflow-hidden active:scale-[0.98] min-w-0"
     >
       {/* Efeito sutil ao passar o mouse */}
@@ -204,7 +214,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
               <Star className={`w-4 h-4 ${isFav ? 'fill-yellow-400' : ''}`} />
             </button>
 
-            {channel.isCustom && (
+            {canManage && channel.isCustom && (
               <button
                 type="button"
                 onClick={(e) => onDelete(channel.id, e)}
@@ -241,6 +251,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
         </span>
 
         <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+          {canManage && (
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -251,6 +262,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
           >
             <Settings2 className="w-3.5 h-3.5" />
           </button>
+          )}
 
           <span className="flex items-center gap-1 font-semibold text-orange-500 group-hover:translate-x-0.5 transition-transform text-[11px] sm:text-xs">
             <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-orange-500" />
@@ -263,6 +275,9 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
 });
 
 export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayChannel, onCloseActiveChannel, pendingEditChannelId, onPendingEditHandled }) => {
+  // Perfil criança: só canais oficiais da categoria Infantil — busca,
+  // voz, favoritos, hero e play passam todos por visibleChannels.
+  const kidsProfile = useKidsProfile();
   const [channels, setChannels] = useState<LiveChannel[]>([]);
   const [catalogueError, setCatalogueError] = useState('');
   const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
@@ -341,12 +356,17 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     setFavoriteIds(getFavoriteChannelIds());
   }, []);
 
-  const channelsRef = useRef<LiveChannel[]>(channels);
-  channelsRef.current = channels;
   const activeChannelIdRef = useRef<string | null>(activeChannel?.id ?? null);
   activeChannelIdRef.current = activeChannel?.id ?? null;
 
   const favoriteIdSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+
+  const visibleChannels = useMemo(
+    () => (kidsProfile ? filterLiveChannelsForKids(channels) : channels),
+    [channels, kidsProfile],
+  );
+  const visibleChannelsRef = useRef<LiveChannel[]>(visibleChannels);
+  visibleChannelsRef.current = visibleChannels;
 
   useEffect(() => {
     refreshChannels();
@@ -362,7 +382,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     return () => { mounted = false; clearInterval(catalogueTimer); unsubscribe(); };
   }, []);
 
-  const categories = [
+  const allCategories = [
     { id: 'Todos', label: 'Todos os Canais', icon: <Tv className="w-4 h-4" /> },
     { id: 'Esportes', label: 'Esportes & Premiere', icon: <Trophy className="w-4 h-4" /> },
     { id: 'TV Aberta', label: 'TV Aberta', icon: <Radio className="w-4 h-4" /> },
@@ -372,10 +392,13 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     { id: 'Variedades', label: 'Variedades & Docs', icon: <LayoutGrid className="w-4 h-4" /> },
     { id: 'Favoritos', label: 'Meus Favoritos', icon: <Star className="w-4 h-4" /> },
   ];
+  const categories = kidsProfile
+    ? allCategories.filter((cat) => cat.id === 'Todos' || cat.id === 'Infantil' || cat.id === 'Favoritos')
+    : allCategories;
 
   // Filtro de canais
   const filteredChannels = useMemo(() => {
-    return channels.filter(ch => {
+    return visibleChannels.filter(ch => {
       const matchesSearch = liveChannelMatchesSearch(ch, searchQuery) ||
         normalizeLiveSearchText(formatCategoryLabel(ch.category)).includes(normalizeLiveSearchText(searchQuery));
 
@@ -385,7 +408,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       if (selectedCategory === 'Favoritos') return favoriteIdSet.has(ch.id);
       return ch.category === selectedCategory;
     });
-  }, [channels, searchQuery, selectedCategory, favoriteIdSet]);
+  }, [visibleChannels, searchQuery, selectedCategory, favoriteIdSet]);
 
   // Performance Optimization: Progressive Rendering for large M3U playlists
   const [visibleCount, setVisibleCount] = useState(36);
@@ -417,13 +440,14 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   const heroChannel = useMemo(() => {
     const lastId = getLastPlayedChannelId();
     if (lastId) {
-      const found = channels.find(c => c.id === lastId);
+      const found = visibleChannels.find(c => c.id === lastId);
       if (found) return found;
     }
-    return channels.find(c => c.id === 'premiere-1') || channels[0];
-  }, [channels]);
+    return visibleChannels.find(c => c.id === 'premiere-1') || visibleChannels[0];
+  }, [visibleChannels]);
 
   const handlePlayChannel = useCallback((channel: LiveChannel) => {
+    if (kidsProfile && !isLiveChannelAllowedForKids(channel)) return;
     // Entra em tela cheia imediatamente após o clique do usuário
     try {
       if (document.documentElement.requestFullscreen) {
@@ -436,8 +460,8 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     }
 
     setLastPlayedChannelId(channel.id);
-    onPlayChannel(channel, channelsRef.current);
-  }, [onPlayChannel]);
+    onPlayChannel(channel, visibleChannelsRef.current);
+  }, [onPlayChannel, kidsProfile]);
 
   const handleToggleFav = useCallback((channelId: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -446,6 +470,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   }, []);
 
   const openAddModal = useCallback((channelToEdit?: LiveChannel) => {
+    if (kidsProfile) return;
     if (channelToEdit) {
       setEditingChannel(channelToEdit);
       setFormName(channelToEdit.name);
@@ -462,7 +487,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       setFormQuality('720p');
     }
     setIsAddModalOpen(true);
-  }, []);
+  }, [kidsProfile]);
 
   // Atende pedidos de edição feitos a partir do player minimizado em outra página do app:
   // o App.tsx navega de volta para a Live TV e sinaliza qual canal deve abrir no modal de edição.
@@ -477,6 +502,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
   const handleSaveChannel = (e: React.FormEvent) => {
     e.preventDefault();
+    if (kidsProfile) { setIsAddModalOpen(false); return; }
     if (!formName.trim() || !formStreamUrl.trim()) return;
 
     const channelId = editingChannel ? editingChannel.id : 'custom-' + Date.now();
@@ -497,7 +523,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
     // Se estiver assistindo esse canal, atualiza a reprodução
     if (activeChannel?.id === channelId) {
-      onPlayChannel(newChannel, channels);
+      onPlayChannel(newChannel, visibleChannelsRef.current);
     }
   };
 
@@ -508,6 +534,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   }, [channels]);
 
   const handleClearAllCustom = () => {
+    if (kidsProfile) return;
     clearAllCustomChannels();
     refreshChannels();
     setToastMsg('Todos os canais personalizados foram removidos!');
@@ -515,6 +542,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   };
 
   const handleDeleteChannel = useCallback((channelId: string, e: React.MouseEvent) => {
+    if (kidsProfile) return;
     e.stopPropagation();
     e.preventDefault();
     deleteCustomChannel(channelId);
@@ -524,7 +552,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     }
     setToastMsg('Canal removido com sucesso!');
     setTimeout(() => setToastMsg(''), 2500);
-  }, [refreshChannels, onCloseActiveChannel]);
+  }, [refreshChannels, onCloseActiveChannel, kidsProfile]);
 
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-white pt-[calc(var(--pi-safe-top)+3.5rem)] sm:pt-[calc(var(--pi-safe-top)+5rem)] pb-28 md:pb-16 px-3 sm:px-4 md:px-8 max-w-7xl mx-auto w-full overflow-x-hidden">
@@ -613,7 +641,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
           <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
-            placeholder={isVoiceListening ? "Ouvindo canal desejado..." : "Buscar canais de TV, Premiere, SporTV, notícias..."}
+            placeholder={isVoiceListening ? "Ouvindo canal desejado..." : kidsProfile ? "Buscar desenho ou canal infantil..." : "Buscar canais de TV, Premiere, SporTV, notícias..."}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className={`w-full pl-10 ${searchQuery ? 'pr-20' : 'pr-12'} py-2.5 sm:py-3 rounded-xl sm:rounded-2xl bg-neutral-900/80 border text-white placeholder-neutral-500 text-xs sm:text-sm focus:outline-none transition-all shadow-inner min-h-[44px] ${
@@ -660,7 +688,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
         <div className="flex items-center gap-2">
 
 
-          {customChannelsCount > 0 && (
+          {!kidsProfile && customChannelsCount > 0 && (
             <button
               onClick={handleClearAllCustom}
               className="flex items-center gap-1.5 px-3 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 font-semibold text-xs transition-all cursor-pointer min-h-[44px] shrink-0"
@@ -733,7 +761,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
                 </p>
               ) : (
                 <p className="text-neutral-400 text-xs truncate mt-0.5">
-                  Diga "Globo", "SporTV", "Premiere", "ESPN", "Band"...
+                  {kidsProfile ? 'Diga o nome do desenho ou do canal infantil...' : 'Diga "Globo", "SporTV", "Premiere", "ESPN", "Band"...'}
                 </p>
               )}
             </div>
@@ -783,9 +811,9 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
             >
               {cat.icon}
               <span>{cat.label}</span>
-              {cat.id === 'Favoritos' && favoriteIds.length > 0 && (
+              {cat.id === 'Favoritos' && visibleChannels.some((c) => favoriteIdSet.has(c.id)) && (
                 <span className="ml-1 px-1.5 py-0.2 text-[10px] rounded-full bg-white/20 text-white font-bold">
-                  {favoriteIds.length}
+                  {visibleChannels.filter((c) => favoriteIdSet.has(c.id)).length}
                 </span>
               )}
             </button>
@@ -828,6 +856,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               onToggleFav={handleToggleFav}
               onEdit={openAddModal}
               onDelete={handleDeleteChannel}
+              canManage={!kidsProfile}
             />
           ))}
         </div>
@@ -843,6 +872,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               onToggleFav={handleToggleFav}
               onEdit={openAddModal}
               onDelete={handleDeleteChannel}
+              canManage={!kidsProfile}
             />
           ))}
         </div>
