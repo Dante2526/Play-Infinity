@@ -172,6 +172,9 @@ export interface NetflixPlayerSkinProps {
    * próximo episódio p/ não duplicar. Ausente = comportamento histórico
    * (card nos créditos, clique manual). */
   nextEpisodePromptSuppressed?: boolean;
+  /** Usuário dispensou o card de próximo episódio (X): modal registra
+   * p/ o countdown de autoplay não reabrir o outro card neste episódio. */
+  onNextEpisodePromptDismissed?: () => void;
   /** Início real dos créditos (marcador validado, opcional): antecipa o
    * card discreto "A seguir". Ausente/null = janela por tempo restante. */
   creditsStartSec?: number | null;
@@ -265,6 +268,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onPlayNextMovie,
   onPlaybackPausedChange,
   nextEpisodePromptSuppressed,
+  onNextEpisodePromptDismissed,
   creditsStartSec = null,
   skipSegments = EMPTY_SKIP_SEGMENTS,
   autoSkipIntro,
@@ -2098,7 +2102,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const handleDismissNextPrompt = useCallback(() => {
     setShowNextEpisodePrompt(false);
     setIsPromptDismissed(true);
-  }, []);
+    onNextEpisodePromptDismissed?.();
+  }, [onNextEpisodePromptDismissed]);
 
   // Monitora o progresso para ativar o card nos créditos finais (séries ou filmes de franquia)
   // Sem avanço automático: o card fica visível aguardando o clique do usuário

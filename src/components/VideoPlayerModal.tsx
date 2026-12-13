@@ -3,7 +3,7 @@ import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, REARM_REMAINING_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume } from "../services/playbackHistory";
@@ -205,6 +205,17 @@ export function VideoPlayerModal({
   // renovação/retry sem martelar — ver shouldAttemptPrepare.
   const nearEndPrepareAttemptRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
   const countdownDismissedForRef = useRef<string>("");
+  // Card único anti-piscada: latch do episódio em que o countdown assumiu
+  // (ou foi cancelado/dispensado) — suprime o card da skin de forma
+  // estável, sem depender do tick; countdown congela na pausa em vez de
+  // sumir e reiniciar em 10s alternando com o card da skin.
+  const [nextCardLatchKey, setNextCardLatchKey] = useState<string>("");
+  const [countdownFrozen, setCountdownFrozen] = useState(false);
+  const countdownFrozenRef = useRef(false);
+  const seekBackStreakRef = useRef(0);
+  const setCountdownFrozenStable = (v: boolean) => {
+    if (countdownFrozenRef.current !== v) { countdownFrozenRef.current = v; setCountdownFrozen(v); }
+  };
   const creditsMarkerRef = useRef<{ key: string; startSec: number | null; requested: boolean }>({ key: "", startSec: null, requested: false });
   // Espelho em state só p/ a skin antecipar o card no marcador.
   const [creditsStartSec, setCreditsStartSec] = useState<number | null>(null);
@@ -1308,10 +1319,17 @@ export function VideoPlayerModal({
     const remaining = remainingSeconds(currentTime, duration);
     if (remaining === null) return;
     // Seek p/ longe do fim: rearma countdown cancelado e descarta plano
-    // preparado (ticket venceria antes do novo fim).
-    if (remaining > REARM_REMAINING_SECONDS) {
+    // preparado (ticket venceria antes do novo fim). Histerese: só com
+    // ticks consecutivos longe do fim — um tick espúrio (tempo 0,
+    // duração oscilando, buffering) não derruba o countdown nem faz o
+    // card da skin piscar no vão. Enquanto não confirma, congela.
+    seekBackStreakRef.current = nextSeekBackStreak(seekBackStreakRef.current, remaining);
+    if (isSeekBackConfirmed(seekBackStreakRef.current)) {
+      seekBackStreakRef.current = 0;
       if (countdownDismissedForRef.current === `${season}:${episode}`) countdownDismissedForRef.current = "";
+      setNextCardLatchKey((prev) => (prev === `${season}:${episode}` ? "" : prev));
       if (autoplayCountdownRef.current) setAutoplayCountdown(null);
+      setCountdownFrozenStable(false);
     }
     if (shouldDiscardPrepared({ currentTime, duration, hasPrepared: Boolean(preparedNextRef.current) })) {
       preparedNextRef.current = null;
@@ -1361,9 +1379,23 @@ export function VideoPlayerModal({
         prepareNextEpisodeStartup(target);
       }
     }
-    // Pausar nos últimos segundos congela o autoplay: countdown some e
-    // rearma ao retomar (sem marcar como cancelado pelo usuário).
-    if (isPaused === true && autoplayCountdownRef.current) setAutoplayCountdown(null);
+    // Pausar nos últimos segundos CONGELA o countdown no lugar (card
+    // continua, conta parada) — sumir aqui fazia o card da skin aparecer
+    // e o tick seguinte reiniciar a conta em 10s, alternando os dois.
+    if (autoplayCountdownRef.current) {
+      setCountdownFrozenStable(shouldFreezeCountdown({
+        paused: isPaused === true,
+        seekBackStreak: seekBackStreakRef.current,
+      }));
+      // Retomou já bem perto do fim: a conta nunca fica maior que o
+      // tempo real restante (só ajusta p/ baixo, sem reiniciar).
+      if (isPaused !== true && remaining <= COUNTDOWN_LEAD_SECONDS) {
+        const cap = Math.max(1, Math.ceil(remaining));
+        if (autoplayCountdownRef.current.secondsLeft > cap) {
+          setAutoplayCountdown((prev) => (prev && prev.secondsLeft > cap ? { ...prev, secondsLeft: cap } : prev));
+        }
+      }
+    }
     if (shouldStartCountdown({
       currentTime,
       duration,
@@ -1378,6 +1410,8 @@ export function VideoPlayerModal({
         ? Math.max(1, Math.ceil(remaining))
         : COUNTDOWN_LEAD_SECONDS;
       setAutoplayCountdown({ ...target, secondsLeft });
+      setNextCardLatchKey(`${season}:${episode}`);
+      setCountdownFrozenStable(false);
       setShowEndScreen(false);
       // Garante fonte preparada mesmo se a janela de prepare foi pulada
       // (seek direto p/ o fim, marcador tardio, plano vencido).
@@ -2260,9 +2294,9 @@ export function VideoPlayerModal({
           if (typeof data.volume === "number" && data.muted !== true && Math.abs(data.volume - playerPrefsRef.current.volume) > 0.01) patch.volume = data.volume;
           if (Object.keys(patch).length) updatePrefs(patch);
         }
-        if (autoplayCountdownRef.current && lastKnownDurationRef.current > 0 && lastKnownDurationRef.current - incomingTime > 30) {
-          setAutoplayCountdown(null); // usuário voltou: countdown não faz mais sentido
-        }
+        // Seek p/ trás cancela o countdown só com confirmação por ticks
+        // consecutivos no maybeNearEnd (histerese anti-piscada) — um tick
+        // espúrio aqui derrubava o card e alternava com o da skin.
         const resumeTargetBeforeUpdate = lastKnownTimeRef.current;
         // Status esparso, 2x e resume longo também provam reprodução; os
         // guards de transição/epoch acima já descartaram status stale.
@@ -2398,6 +2432,8 @@ export function VideoPlayerModal({
           // Sem countdown prévio (duration desconhecida/status esparso):
           // conta a partir do ended, cancelável, como antes.
           setAutoplayCountdown({ ...target, secondsLeft: AUTOPLAY_COUNTDOWN_SECONDS });
+          setNextCardLatchKey(`${season}:${episode}`);
+          setCountdownFrozenStable(false);
           setShowEndScreen(false);
           prepareNextEpisodeRef.current(target);
         } else {
@@ -2721,6 +2757,9 @@ export function VideoPlayerModal({
   // Trocar de episódio/temporada ou fechar limpa countdown/tela de fim.
   useEffect(() => {
     setAutoplayCountdown(null);
+    setNextCardLatchKey("");
+    setCountdownFrozenStable(false);
+    seekBackStreakRef.current = 0;
     setShowEndScreen(false);
     setSlow(false);
     lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
@@ -2747,7 +2786,7 @@ export function VideoPlayerModal({
   episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
   // Frente C: countdown do autoplay (cancelável nos botões do card).
   useEffect(() => {
-    if (!autoplayCountdown) return;
+    if (!autoplayCountdown || countdownFrozen) return;
     if (autoplayCountdown.secondsLeft <= 0) {
       const target = autoplayCountdown;
       setAutoplayCountdown(null);
@@ -2763,7 +2802,7 @@ export function VideoPlayerModal({
     // handleEpisode/SeasonChange são estáveis o bastante p/ este efeito;
     // incluí-los reiniciaria o countdown a cada render do modal.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoplayCountdown]);
+  }, [autoplayCountdown, countdownFrozen]);
 
 
   // Frente C: restaura a legenda preferida (por rótulo) uma vez por
@@ -3242,9 +3281,9 @@ export function VideoPlayerModal({
                 <div className="h-1 bg-white/10 rounded-full mt-3 overflow-hidden"><div className="h-full bg-orange-500 transition-all duration-1000" style={{ width: `${Math.min(100, (autoplayCountdown.secondsLeft / AUTOPLAY_COUNTDOWN_SECONDS) * 100)}%` }} /></div>
                 <div className="flex gap-2 mt-3">
                   <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
-                  <button onClick={() => { countdownDismissedForRef.current = `${season}:${episode}`; setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
+                  <button onClick={() => { countdownDismissedForRef.current = `${season}:${episode}`; setNextCardLatchKey(`${season}:${episode}`); setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
                 </div>
-                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = `${season}:${episode}`; setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
+                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = `${season}:${episode}`; setNextCardLatchKey(`${season}:${episode}`); setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
               </div>
             )}
             {showEndScreen && !autoplayCountdown && (
@@ -3493,7 +3532,21 @@ export function VideoPlayerModal({
                 nextMovieInfo={nextMovieInfo}
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
-                nextEpisodePromptSuppressed={Boolean(autoplayCountdown)}
+                nextEpisodePromptSuppressed={shouldSuppressSkinNextPrompt({
+                  countdownActive: Boolean(autoplayCountdown),
+                  latchKey: nextCardLatchKey,
+                  currentKey: `${season}:${episode}`,
+                  endScreen: showEndScreen,
+                  transitioning: Boolean(transitionCover),
+                })}
+                onNextEpisodePromptDismissed={() => {
+                  // Dispensar o card da skin vale p/ os dois: countdown
+                  // não reabre neste episódio (rearma só seek p/ trás).
+                  if (!isSeries) return;
+                  countdownDismissedForRef.current = `${season}:${episode}`;
+                  setNextCardLatchKey(`${season}:${episode}`);
+                  setAutoplayCountdown(null);
+                }}
                 creditsStartSec={creditsStartSec}
                 skipSegments={effectiveSkipSegments}
                 autoSkipIntro={playerPrefs.autoSkipIntro}

@@ -249,6 +249,53 @@ export function shouldStartCountdown(input: CountdownStartInput): boolean {
   );
 }
 
+/**
+ * Card único de próximo episódio (anti-piscada): o countdown do modal e
+ * o card discreto da skin NÃO podem alternar a cada tick de status.
+ * Tick de pausa/buffering derrubava o countdown, o card da skin aparecia
+ * no vão e o tick seguinte reiniciava a conta em 10s — alternando os
+ * dois cards. Regras estáveis:
+ * - countdown congela na pausa (não some nem reinicia);
+ * - uma vez que o countdown assumiu neste episódio (latch), o card da
+ *   skin fica suprimido até trocar de episódio ou seek p/ trás
+ *   confirmado — inclusive após Cancelar (cancelar não reabre o outro);
+ * - seek p/ trás só cancela/rearma com ticks consecutivos longe do fim
+ *   (um tick espúrio de tempo/duração não derruba o card).
+ */
+export const COUNTDOWN_SEEK_BACK_CONFIRM_TICKS = 3;
+
+/** Streak de ticks consecutivos longe do fim (remaining > rearme). */
+export function nextSeekBackStreak(previousStreak: number, remaining: number | null): number {
+  if (remaining === null || remaining <= REARM_REMAINING_SECONDS) return 0;
+  const prev = Number.isFinite(previousStreak) && previousStreak > 0 ? Math.floor(previousStreak) : 0;
+  return Math.min(prev + 1, COUNTDOWN_SEEK_BACK_CONFIRM_TICKS);
+}
+
+export function isSeekBackConfirmed(streak: number): boolean {
+  return streak >= COUNTDOWN_SEEK_BACK_CONFIRM_TICKS;
+}
+
+/** Countdown ativo congela (pausa ou seek p/ trás ainda não confirmado). */
+export function shouldFreezeCountdown(input: { paused?: boolean; seekBackStreak?: number }): boolean {
+  return input.paused === true || (input.seekBackStreak ?? 0) > 0;
+}
+
+/**
+ * Card da skin suprimido de forma estável: countdown ativo, latch deste
+ * episódio (countdown já assumiu/cancelado/dispensado), tela de fim ou
+ * transição em andamento. Não depende do tick atual.
+ */
+export function shouldSuppressSkinNextPrompt(input: {
+  countdownActive: boolean;
+  latchKey?: string;
+  currentKey: string;
+  endScreen?: boolean;
+  transitioning?: boolean;
+}): boolean {
+  if (input.countdownActive || input.endScreen || input.transitioning) return true;
+  return Boolean(input.latchKey) && input.latchKey === input.currentKey;
+}
+
 export function isPreparedFresh(preparedAt: number, now: number): boolean {
   return Number.isFinite(preparedAt) && now - preparedAt >= 0 && now - preparedAt <= PREPARED_NEXT_TTL_MS;
 }

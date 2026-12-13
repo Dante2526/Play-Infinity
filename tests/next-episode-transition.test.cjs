@@ -297,7 +297,10 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(modal, /fetchEpisodeSegments\(\{/, 'marcadores por consenso multi-fonte, assíncrono');
   assert.match(modal, /countdownDismissedForRef/, 'cancelar não reabre no ended');
   assert.match(modal, /transitionLabel=\{transitionCover/, 'cobertura A seguir no overlay');
-  assert.match(modal, /nextEpisodePromptSuppressed=\{Boolean\(autoplayCountdown\)\}/, 'card da skin não duplica o countdown');
+  assert.match(modal, /nextEpisodePromptSuppressed=\{shouldSuppressSkinNextPrompt\(\{/, 'card da skin suprimido de forma estável (latch), não pelo tick');
+  assert.match(modal, /onNextEpisodePromptDismissed=/, 'dispensar card da skin não reabre countdown');
+  assert.match(skin, /onNextEpisodePromptDismissed\?: \(\) => void/, 'prop opcional de dispensa');
+  assert.doesNotMatch(modal, /isPaused === true && autoplayCountdownRef\.current\) setAutoplayCountdown\(null\)/, 'pausa congela countdown, não derruba p/ alternar cards');
   assert.match(modal, /TRANSITION_TELEMETRY_EVENT/, 'telemetria por evento custom');
   assert.match(nav, /consumePreparedStartup\?\.\(season,newEpisode\)/, 'swap consome plano preparado');
   assert.match(nav, /beginEpisodeTransition\?\.\(season, newEpisode\)/, 'drawer/manual também cobre');
@@ -315,4 +318,29 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(skin, /case 'NEXT_EPISODE':[\s\S]{0,120}handlePlayNextRef\.current\(\)/, 'voz próximo episódio usa o plano preparado');
   // Sem iframe oculto: nenhum segundo <iframe> de pré-carga no modal.
   assert.equal((modal.match(/<iframe/g) || []).length, 1, 'um único iframe (sem pré-carga oculta)');
+});
+
+test('card único anti-piscada: latch suprime skin, pausa congela, seek-back exige confirmação', () => {
+  const { nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt } = transition;
+  // Um tick espúrio longe do fim não confirma seek p/ trás; 3 seguidos sim.
+  let streak = 0;
+  streak = nextSeekBackStreak(streak, 600);
+  assert.equal(isSeekBackConfirmed(streak), false, 'tick isolado não cancela countdown');
+  streak = nextSeekBackStreak(streak, 5);
+  assert.equal(streak, 0, 'voltou p/ perto do fim: streak zera');
+  streak = nextSeekBackStreak(nextSeekBackStreak(nextSeekBackStreak(0, 600), 590), 580);
+  assert.equal(isSeekBackConfirmed(streak), true, 'seek p/ trás sustentado confirma');
+  assert.equal(nextSeekBackStreak(2, null), 0, 'remaining inválido não confirma');
+  // Pausa/buffering congela a conta em vez de derrubar o card.
+  assert.equal(shouldFreezeCountdown({ paused: true }), true);
+  assert.equal(shouldFreezeCountdown({ paused: false, seekBackStreak: 1 }), true, 'seek não confirmado congela');
+  assert.equal(shouldFreezeCountdown({ paused: false, seekBackStreak: 0 }), false);
+  // Supressão estável: latch deste episódio segura mesmo sem countdown
+  // ativo (cancelado/dispensado não reabre o card da skin).
+  const base = { countdownActive: false, latchKey: '3:3', currentKey: '3:3' };
+  assert.equal(shouldSuppressSkinNextPrompt(base), true, 'latch suprime após cancelar');
+  assert.equal(shouldSuppressSkinNextPrompt({ ...base, currentKey: '3:4' }), false, 'outro episódio libera');
+  assert.equal(shouldSuppressSkinNextPrompt({ countdownActive: true, currentKey: '3:3' }), true);
+  assert.equal(shouldSuppressSkinNextPrompt({ countdownActive: false, currentKey: '3:3', endScreen: true }), true, 'tela de fim não duplica');
+  assert.equal(shouldSuppressSkinNextPrompt({ countdownActive: false, currentKey: '3:3' }), false, 'sem latch/countdown o card discreto aparece');
 });
