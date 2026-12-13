@@ -18,9 +18,16 @@ on:
         default: false
         type: boolean
 
+# Deploy serializado SEM cancelar o que já está rodando: cancelar no meio
+# do SSH deixa o resultado remoto desconhecido (nem deploy nem rollback
+# confirmados). O run pendente mais novo substitui o pendente antigo e
+# roda depois do atual — o estado final é sempre o commit mais novo.
 concurrency:
   group: oracle-production
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   build-and-deploy:
@@ -35,13 +42,17 @@ jobs:
       - name: ⚙️ Configurar Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: 'npm'
 
       - name: 📦 Instalar Dependências
         run: npm ci --no-audit --no-fund
 
       - name: Validar tipos e suíte completa de testes
+        # Timeout do passo + timeout por teste no script (package.json:
+        # --test-timeout=120000 --test-force-exit): teste pendurado falha
+        # rápido em vez de segurar o gate até o timeout do job (15min).
+        timeout-minutes: 10
         run: |
           npm run lint
           npm test

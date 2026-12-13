@@ -1,0 +1,68 @@
+name: Smoke pós-deploy (Byte)
+
+# Roda DEPOIS do deploy na VPS terminar com sucesso e valida a produção
+# de fora: /api/health + candidates/health de 3 títulos conhecidos, sem
+# reproduzir stream. Resultado vai pro Byte (alerta + push se falhar) e
+# pro log/summary desta Action.
+#
+# Nunca derruba deploy: é workflow separado (workflow_run) e o passo do
+# smoke é continue-on-error — falha aqui é alerta, não bloqueio.
+#
+# Para o report chegar ao Byte a partir do runner, crie o secret
+# PLAY_SMOKE_TOKEN (Settings > Secrets and variables > Actions) com o
+# mesmo valor da env PLAY_SMOKE_TOKEN na VPS. Sem o secret, o smoke roda
+# e o resultado fica só no log/summary (o report leva 403 e avisa).
+# Alternativa já embutida: scripts/deploy-release.sh roda o mesmo smoke
+# na VPS (report via loopback, sem token). Usar os dois é opcional —
+# este aqui cobre o caminho público a partir de fora da VPS.
+
+on:
+  workflow_run:
+    workflows: ["Deploy Automático para Oracle VPS"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    name: Smoke de produção (health + 3 títulos)
+    steps:
+      - name: 📥 Clonar Repositório
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: ⚙️ Configurar Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: 🧪 Smoke pós-deploy (não bloqueante)
+        id: smoke
+        continue-on-error: true
+        env:
+          PLAY_SMOKE_TOKEN: ${{ secrets.PLAY_SMOKE_TOKEN }}
+        run: |
+          set +e
+          node scripts/smoke-post-deploy.cjs \
+            --base https://play-infinity.stream \
+            --report 2>&1 | tee /tmp/smoke.log
+          status=${PIPESTATUS[0]}
+          {
+            echo "## Smoke pós-deploy"
+            echo ""
+            echo '```'
+            cat /tmp/smoke.log
+            echo '```'
+            if [ "$status" -eq 0 ]; then
+              echo "Resultado: **OK**"
+            else
+              echo "Resultado: **FALHOU** — alerta enviado ao Byte (deploy mantido, sem rollback automático)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

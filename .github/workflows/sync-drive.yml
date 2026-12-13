@@ -5,10 +5,19 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+# Só a sincronização mais nova importa; cancela a anterior em andamento.
+concurrency:
+  group: sync-drive
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   sync-to-drive:
     name: Gerar Markdowns e Enviar ao Google Drive
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: 📥 Clonar Repositório
@@ -17,7 +26,7 @@ jobs:
       - name: ⚙️ Configurar Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version-file: .nvmrc
 
       - name: 📝 Gerar Markdowns Leves (Frontend, Backend, Arquitetura)
         run: node scripts/generate-drive-markdown.cjs

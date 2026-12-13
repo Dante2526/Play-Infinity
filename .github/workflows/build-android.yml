@@ -7,10 +7,24 @@ on:
       - main
       - master
 
+# Publicação serializada: nunca dois builds publicando ao mesmo tempo.
+# cancel-in-progress: false = o run em andamento termina (publica) e o
+# pendente roda depois; um pendente mais novo substitui o pendente antigo.
+# Assim um APK velho nunca sobrescreve um novo já publicado. O guard de
+# SHA no passo de publicação cobre ainda o caso de a main ter avançado
+# durante o build (run velho não publica; o run novo publica).
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Android Packages (AAB + APK)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout Code
@@ -19,10 +33,22 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Mesma versão do deploy (.nvmrc = 24), não mais 22 divergente.
+          node-version-file: .nvmrc
+          cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        # npm ci (lockfile exato), não npm install (pode derivar versões).
+        run: npm ci --no-audit --no-fund
+
+      - name: Gate — tipos e suíte completa de testes
+        # Mesmo gate do deploy: Android não builda/publica código que
+        # não passou em lint+testes (inclui tests/android-version.test.cjs,
+        # que confere versionCode/versionName vs package.json).
+        timeout-minutes: 12
+        run: |
+          npm run lint
+          npm test
 
       - name: Build Web App
         run: npm run build
@@ -42,30 +68,46 @@ jobs:
           chmod +x ./gradlew
           ./gradlew bundleRelease assembleRelease
 
+      - name: Conferir artefatos gerados
+        run: |
+          test -s android/app/build/outputs/bundle/release/app-release.aab
+          test -s android/app/build/outputs/apk/release/app-release.apk
+
       - name: Upload AAB (Google Play Store)
         uses: actions/upload-artifact@v4
         with:
           name: app-release-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
 
       - name: Upload APK (Instalação Direta)
         uses: actions/upload-artifact@v4
         with:
           name: app-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
 
       - name: 🚀 Publicar APK Direto na VPS Oracle
         env:
           ORACLE_SSH_KEY_VAL: ${{ secrets.ORACLE_SSH_KEY }}
           ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
         run: |
+          # Sem secret = falha (antes: exit 0, workflow verde sem publicar).
           if [ -z "$ORACLE_SSH_KEY_VAL" ]; then
-            echo "ORACLE_SSH_KEY não configurada; pulando upload direto para a VPS."
-            exit 0
+            echo "::error::Secret ORACLE_SSH_KEY não configurado; APK NÃO publicado. Configure em Settings > Secrets and variables > Actions."
+            exit 1
           fi
           if [ -z "$ORACLE_HOST" ]; then
             echo "::error::Secret ORACLE_HOST não configurado. Configure o host da VPS em Settings > Secrets and variables > Actions antes de publicar o APK."
             exit 1
+          fi
+          # Guard anti-APK-velho: se a main avançou durante o build, este
+          # run não publica por cima do novo; o run do commit novo publica.
+          git fetch --no-tags --depth=1 origin "${GITHUB_REF_NAME}" || true
+          REMOTE_SHA="$(git rev-parse "origin/${GITHUB_REF_NAME}" 2>/dev/null || echo '')"
+          if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$GITHUB_SHA" ]; then
+            echo "::warning::A branch ${GITHUB_REF_NAME} avançou (${REMOTE_SHA}) durante o build deste commit (${GITHUB_SHA}); não publicando APK velho. O run do commit novo publica."
+            exit 0
           fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -80,5 +122,17 @@ jobs:
 
           # Cria diretório de releases na VPS e garante permissões corretas
           ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "sudo mkdir -p /home/ubuntu/play-infinity/uploads/releases && sudo chown -R ${USER}:${USER} /home/ubuntu/play-infinity/uploads"
-          scp "${SSH_OPTS[@]}" android/app/build/outputs/apk/release/app-release.apk "${USER}@${HOST}:/home/ubuntu/play-infinity/uploads/releases/PlayInfinity-latest.apk"
-          echo "APK publicado com sucesso na VPS Oracle em /home/ubuntu/play-infinity/uploads/releases/PlayInfinity-latest.apk"
+          # Upload para nome temporário único + rename atômico: cliente
+          # nunca baixa APK parcial e um run velho não pisa no novo.
+          APK_LOCAL="android/app/build/outputs/apk/release/app-release.apk"
+          APK_TMP="PlayInfinity-latest.apk.tmp-${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          LOCAL_SHA="$(sha256sum "$APK_LOCAL" | awk '{print $1}')"
+          scp "${SSH_OPTS[@]}" "$APK_LOCAL" "${USER}@${HOST}:/home/ubuntu/play-infinity/uploads/releases/${APK_TMP}"
+          REMOTE_SHA_FILE="$(ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "sha256sum /home/ubuntu/play-infinity/uploads/releases/${APK_TMP} | awk '{print \$1}'")"
+          if [ "$REMOTE_SHA_FILE" != "$LOCAL_SHA" ]; then
+            echo "::error::SHA256 do APK na VPS diverge do local; publicação abortada (latest intacto)."
+            ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "rm -f /home/ubuntu/play-infinity/uploads/releases/${APK_TMP}" || true
+            exit 1
+          fi
+          ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "mv /home/ubuntu/play-infinity/uploads/releases/${APK_TMP} /home/ubuntu/play-infinity/uploads/releases/PlayInfinity-latest.apk && test -s /home/ubuntu/play-infinity/uploads/releases/PlayInfinity-latest.apk"
+          echo "APK publicado e verificado (sha256 ${LOCAL_SHA}) na VPS Oracle em /home/ubuntu/play-infinity/uploads/releases/PlayInfinity-latest.apk"
