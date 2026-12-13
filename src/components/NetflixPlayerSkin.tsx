@@ -32,6 +32,7 @@ import { computeNextEpisode, formatTime } from "../utils/playerIntegration";
 import { useControlsVisibility } from "../hooks/useControlsVisibility";
 import { useVerticalSlider } from "../hooks/useVerticalSlider";
 import { useSubtitleCues } from "../hooks/useSubtitleCues";
+import type { SubtitleAlternative } from "../utils/subtitleSync";
 import { usePlayerGestures } from "../hooks/usePlayerGestures";
 import { useProgressScrubber } from "../hooks/useProgressScrubber";
 import { useScrubThumbnails } from "../hooks/useScrubThumbnails";
@@ -169,7 +170,7 @@ export interface NetflixPlayerSkinProps {
   passThroughClicks?: boolean;
   isAnime?: boolean;
   subtitleUrl?: string | null;
-  subtitleAlternatives?: Array<{ url: string; label: string }>;
+  subtitleAlternatives?: SubtitleAlternative[];
   activeSubtitleIndex?: number;
   onSelectSubtitleAlternative?: (index: number) => void;
   subtitleStatus?: 'idle' | 'loading' | 'ready' | 'unavailable';
@@ -179,6 +180,12 @@ export interface NetflixPlayerSkinProps {
   preferredSubtitleEnabled?: boolean;
   /** Usuário ligou/desligou a legenda na skin: modal persiste a pref. */
   onSubtitleEnabledChange?: (enabled: boolean) => void;
+  /** Servidor ativo já entrega legenda (hardsub/embutida): a externa
+   *  não auto-liga por cima. Ausente = sem legenda própria conhecida. */
+  serverHasOwnSubtitle?: boolean;
+  /** Duração real do stream conhecida: lookup escolhe a alternativa
+   *  cujo último cue encaixa nela (sem vencer escolha manual). */
+  onSubtitleDurationKnown?: (durationSec: number) => void;
   nextMovieInfo?: NextMovieInfo | null;
   onPlayNextMovie?: (movie: NextMovieInfo) => void;
   onPlaybackPausedChange?: (paused: boolean) => void;
@@ -290,6 +297,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onRetrySubtitle,
   preferredSubtitleEnabled,
   onSubtitleEnabledChange,
+  serverHasOwnSubtitle = false,
+  onSubtitleDurationKnown,
   activeServerKey = "srv_watchplay",
   onServerChange,
   serversList,
@@ -658,12 +667,17 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     activeCue,
     subtitleOffset,
     updateSubtitleOffset,
+    subtitleScaleMode,
+    updateSubtitleScaleMode,
     handleSnapSubtitleToSpeech,
     hasActiveSubtitlesRef,
   } = useSubtitleCues({
     isAnime,
     preferredEnabled: preferredSubtitleEnabled,
     subtitleVersionKey: subtitleAlternatives[activeSubtitleIndex]?.label ?? null,
+    serverKey: activeServerKey,
+    hasEmbeddedSubtitle: serverHasOwnSubtitle,
+    subtitleFpsMilli: subtitleAlternatives[activeSubtitleIndex]?.fpsMilli ?? null,
     subtitleUrl,
     tmdbId,
     mediaId,
@@ -679,6 +693,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     chooseSubtitleRaw(value);
     onSubtitleEnabledChange?.(value === "on");
   }, [chooseSubtitleRaw, onSubtitleEnabledChange]);
+
+  // Duração real conhecida -> seleção de alternativa por encaixe de
+  // timing no lookup (dedupe/manual tratados lá).
+  useEffect(() => {
+    if (playerStatus.duration > 0) onSubtitleDurationKnown?.(playerStatus.duration);
+  }, [playerStatus.duration, onSubtitleDurationKnown]);
 
   useEffect(() => {
     if (iframeRef && iframeRef.current && iframeRef.current.contentWindow) {
@@ -3251,6 +3271,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         vttLoadFailed={vttLoadFailed}
         subtitleOffset={subtitleOffset}
         updateSubtitleOffset={updateSubtitleOffset}
+        subtitleScaleMode={subtitleScaleMode}
+        updateSubtitleScaleMode={updateSubtitleScaleMode}
+        subtitleFpsMilli={subtitleAlternatives[activeSubtitleIndex]?.fpsMilli ?? null}
         handleSnapSubtitleToSpeech={handleSnapSubtitleToSpeech}
       />
 

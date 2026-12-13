@@ -45,8 +45,8 @@ test('useSubtitleCues preserva seleção manual, fetch com timeout, offset e sna
   assert.match(subtitleCues, /playinfinity_sub_offset_tv_/);
   assert.match(subtitleCues, /playinfinity_sub_offset_movie_/);
   assert.match(subtitleCues, /\}, 10000\);/);
-  assert.match(subtitleCues, /computeSnapOffsetToSpeech\(vttCues, exactTime, subtitleOffset, 12\)/);
-  assert.match(subtitleCues, /findActiveSubtitleText\(vttCues, exactTime, subtitleOffset\)/);
+  assert.match(subtitleCues, /computeSnapOffsetToSpeech\(vttCues, exactTime, subtitleOffset, 12, subtitleScale\)/);
+  assert.match(subtitleCues, /findActiveSubtitleText\(vttCues, exactTime, subtitleOffset, subtitleScale\)/);
   // Relógio interpolado limita extrapolação a 0.65s
   assert.match(subtitleCues, /Math\.min\(0\.65,/);
 });

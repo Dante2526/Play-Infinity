@@ -11,6 +11,7 @@ import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 import type { useSubtitleCues } from "../../hooks/useSubtitleCues";
 import { SubtitleAppearanceControls } from "./SubtitleAppearanceControls";
 import type { SubtitleAppearance } from "../../utils/subtitleAppearance";
+import type { SubtitleScaleMode } from "../../utils/subtitleSync";
 
 // Modal de áudio (servidores) e legendas, com sincronia.
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -38,6 +39,10 @@ interface AudioSubtitleModalProps {
   vttLoadFailed: boolean;
   subtitleOffset: number;
   updateSubtitleOffset: ReturnType<typeof useSubtitleCues>['updateSubtitleOffset'];
+  /** Correção de drift (escala): modo atual + fps conhecido da legenda. */
+  subtitleScaleMode?: SubtitleScaleMode;
+  updateSubtitleScaleMode?: (mode: SubtitleScaleMode) => void;
+  subtitleFpsMilli?: number | null;
   handleSnapSubtitleToSpeech: ReturnType<typeof useSubtitleCues>['handleSnapSubtitleToSpeech'];
   /** Opcionais: aparência da legenda controlada. Sem eles, o controle
    *  persiste sozinho e avisa a skin via evento (useSubtitleAppearance). */
@@ -66,6 +71,9 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   vttLoadFailed,
   subtitleOffset,
   updateSubtitleOffset,
+  subtitleScaleMode = "auto",
+  updateSubtitleScaleMode,
+  subtitleFpsMilli,
   handleSnapSubtitleToSpeech,
   subtitleAppearance,
   onSubtitleAppearanceChange,
@@ -249,9 +257,9 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                   {subtitleAlternatives.length > 1 && onSelectSubtitleAlternative && (
                     <div>
                       <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide mb-1.5">
-                        Versão da Legenda ({activeSubtitleIndex + 1}/{subtitleAlternatives.length})
+                        Legenda — fonte/release ({activeSubtitleIndex + 1}/{subtitleAlternatives.length})
                       </p>
-                      <div className="flex gap-1.5">
+                      <div className="flex flex-col gap-1.5">
                         {subtitleAlternatives.map((alt, idx) => (
                           <button
                             key={alt.url}
@@ -264,7 +272,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                               // atual E o da temporada ao só trocar.
                               onSelectSubtitleAlternative(idx);
                             }}
-                            className={`flex-1 min-h-[44px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
+                            className={`w-full min-h-[44px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-left border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
                               idx === activeSubtitleIndex
                                 ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
                                 : "bg-white/5 hover:bg-white/10 border-white/10 text-neutral-300"
@@ -334,6 +342,41 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                       +1s
                     </button>
                   </div>
+                  {updateSubtitleScaleMode && (
+                    <div>
+                      <p className="text-[10px] text-neutral-400 font-medium uppercase tracking-wide mb-1.5">
+                        Ritmo (drift de fps)
+                        {subtitleScaleMode === "auto" && subtitleFpsMilli === 25000
+                          ? " — auto: 25→23,976"
+                          : subtitleScaleMode === "auto" && subtitleFpsMilli === 24000
+                            ? " — auto: 24→23,976"
+                            : ""}
+                      </p>
+                      <div className="grid grid-cols-4 gap-1.5" role="radiogroup" aria-label="Correção de ritmo da legenda">
+                        {([
+                          ["auto", "Auto"],
+                          ["25-to-23976", "25→23,976"],
+                          ["24-to-23976", "24→23,976"],
+                          ["none", "Sem"],
+                        ] as Array<[SubtitleScaleMode, string]>).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            role="radio"
+                            aria-checked={subtitleScaleMode === mode}
+                            aria-label={`Correção de ritmo: ${label}`}
+                            onClick={() => updateSubtitleScaleMode(mode)}
+                            className={`min-h-[44px] px-1 py-1.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
+                              subtitleScaleMode === mode
+                                ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                                : "bg-white/5 hover:bg-white/10 border-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[9px] text-neutral-500 text-center leading-tight">
                     Toque em "Sincronizar na fala" quando ouvir a frase começar, ou ajuste fino (±0.2s).
                   </div>

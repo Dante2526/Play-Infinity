@@ -11,14 +11,21 @@ import path from "path";
 import * as cheerio from "cheerio";
 import { normalizeSupportedSubtitleLang, validateSubtitleParams } from "../utils/subtitleValidation";
 import {
+  buildSubtitleAlternativeLabel,
   buildSubtitleSearchQueries,
   countVttCues,
   decodeSubtitleBuffer,
-  pickOpenSubtitlesV3Urls,
-  pickSubtitleCatDownloadLinks,
+  parseSubtitleFpsMilli,
+  parseSubtitleRelease,
+  rankOpenSubtitlesV3Entries,
+  rankSubtitleCatDownloadLinks,
   rankSubtitleCatResults,
   srtToVtt,
+  staleSubtitleAlternativeFileNames,
+  subtitleAlternativeFileName,
   subtitleMissTtlMs,
+  subtitleTimingSignature,
+  subtitleTimingStats,
 } from "../utils/subtitleHelpers";
 
 export const subtitlesRouter = Router();
@@ -44,6 +51,59 @@ const subtitleMissCache = new Map<string, { expires: number; reason: string }>()
 
 function buildSubtitleKeyUrl(cacheKey: string): string {
   return `/api/subtitle-file?key=${encodeURIComponent(cacheKey)}`;
+}
+
+/** Track coletada de uma fonte, com metadados p/ rótulo/seleção. */
+interface CollectedSubtitleTrack {
+  vtt: string;
+  label: string;
+  source: string;
+  lang?: string | null;
+  release?: string | null;
+  fpsMilli?: number | null;
+}
+
+/** Alternativa devolvida ao cliente (cache ou coleta nova). */
+interface SubtitleAlternativeResponse {
+  url: string;
+  label: string;
+  source?: string;
+  release?: string;
+  fpsMilli?: number;
+  lastCueEndSec?: number;
+  cueCount?: number;
+}
+
+/** Sidecar de metadados ao lado do .vtt em cache (`<chave>.meta.json`). */
+function subtitleMetaPath(cachePath: string): string {
+  return cachePath.replace(/\.vtt$/i, ".meta.json");
+}
+
+function readSubtitleMeta(cachePath: string): Partial<CollectedSubtitleTrack> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(subtitleMetaPath(cachePath), "utf-8"));
+    if (!parsed || typeof parsed !== "object") return {};
+    return {
+      label: typeof parsed.label === "string" ? parsed.label : undefined,
+      source: typeof parsed.source === "string" ? parsed.source : undefined,
+      lang: typeof parsed.lang === "string" ? parsed.lang : undefined,
+      release: typeof parsed.release === "string" ? parsed.release : undefined,
+      fpsMilli: typeof parsed.fpsMilli === "number" ? parsed.fpsMilli : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** Rótulos duplicados ganham sufixo estável por posição (identidade da
+ *  versão p/ offset/preferência não pode colidir entre alternativas). */
+function uniquifyAlternativeLabels(alts: SubtitleAlternativeResponse[]): SubtitleAlternativeResponse[] {
+  const seen = new Map<string, number>();
+  return alts.map((alt) => {
+    const count = (seen.get(alt.label) || 0) + 1;
+    seen.set(alt.label, count);
+    return count > 1 ? { ...alt, label: `${alt.label} #${count}` } : alt;
+  });
 }
 
 // Cache negativo curto e transitório (ver subtitleMissTtlMs): falha de
@@ -110,10 +170,10 @@ async function tryFetchTracksFromOpenSubtitlesV3(
   maxTracks = 3,
   state?: { transientFailure: boolean },
   deadlineAt: number = Date.now() + SUBTITLE_LOOKUP_DEADLINE_MS
-): Promise<Array<{ vtt: string; label: string; source: string }>> {
+): Promise<CollectedSubtitleTrack[]> {
   if (!/^tt\d{5,12}$/.test(imdbId)) return [];
-  const tracks: Array<{ vtt: string; label: string; source: string }> = [];
-  const seenTextSig = new Set<string>();
+  const tracks: CollectedSubtitleTrack[] = [];
+  const seenTimingSig = new Set<string>();
   try {
     const endpoint =
       mediaType === "movie"
@@ -130,8 +190,9 @@ async function tryFetchTracksFromOpenSubtitlesV3(
       return [];
     }
     const data: any = await listRes.json().catch(() => null);
-    const urls = pickOpenSubtitlesV3Urls(Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 5);
-    for (const subUrl of urls) {
+    const ranked = rankOpenSubtitlesV3Entries(Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 8);
+    for (const entry of ranked) {
+      const subUrl = entry.url;
       if (tracks.length >= maxTracks) break;
       const subTimeout = subtitleStageTimeoutMs(deadlineAt, 8000);
       if (!subTimeout) { if (state) state.transientFailure = true; break; }
@@ -148,10 +209,22 @@ async function tryFetchTracksFromOpenSubtitlesV3(
         const text = decodeSubtitleBuffer(buf);
         const vtt = stripCreditCues(srtToVtt(text));
         if (countVttCues(vtt) < MIN_VALID_CUES) continue;
-        const sig = `${vtt.length}:${vtt.slice(0, 220)}`;
-        if (seenTextSig.has(sig)) continue;
-        seenTextSig.add(sig);
-        tracks.push({ vtt, label: `OpenSubtitles #${tracks.length + 1}`, source: "opensubtitles-v3" });
+        // Dedupe por assinatura de timing: mesma sincronia repostada
+        // não vira "versão alternativa" falsa.
+        const sig = subtitleTimingSignature(vtt);
+        if (seenTimingSig.has(sig)) continue;
+        seenTimingSig.add(sig);
+        tracks.push({
+          vtt,
+          label: buildSubtitleAlternativeLabel({
+            source: "opensubtitles-v3", lang: entry.lang,
+            release: entry.release, fpsMilli: entry.fpsMilli,
+          }),
+          source: "opensubtitles-v3",
+          lang: entry.lang,
+          release: entry.release,
+          fpsMilli: entry.fpsMilli,
+        });
       } catch {
         if (state) state.transientFailure = true;
         continue;
@@ -164,12 +237,15 @@ async function tryFetchTracksFromOpenSubtitlesV3(
   return tracks;
 }
 
-// Tenta baixar a legenda PT-BR de um resultado específico do SubtitleCat
+// Tenta baixar a legenda PT-BR de um resultado específico do SubtitleCat.
+// `resultText` é o nome do release na busca (fonte de fps/release quando
+// o link de download não os declara).
 async function tryFetchSubtitleFromResult(
   resultHref: string,
+  resultText: string,
   state?: { transientFailure: boolean },
   deadlineAt: number = Date.now() + SUBTITLE_LOOKUP_DEADLINE_MS
-): Promise<string | null> {
+): Promise<CollectedSubtitleTrack | null> {
   try {
     const cleanHref = resultHref.replace(/^\/+/, "");
     const detailUrl = `https://www.subtitlecat.com/${cleanHref}`;
@@ -189,9 +265,9 @@ async function tryFetchSubtitleFromResult(
       if (href) anchors.push({ href, id: $detail(el).attr("id") });
     });
 
-    const candidateLinks = pickSubtitleCatDownloadLinks(anchors);
-    for (const downloadHref of candidateLinks) {
-      const downloadUrl = `https://www.subtitlecat.com/${downloadHref}`;
+    const candidateLinks = rankSubtitleCatDownloadLinks(anchors);
+    for (const link of candidateLinks) {
+      const downloadUrl = `https://www.subtitlecat.com/${link.href}`;
       const downloadTimeout = subtitleStageTimeoutMs(deadlineAt, 10000);
       if (!downloadTimeout) { if (state) state.transientFailure = true; break; }
       const srtRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(downloadTimeout) });
@@ -202,7 +278,20 @@ async function tryFetchSubtitleFromResult(
       const srtBuffer = await srtRes.arrayBuffer();
       const srtText = decodeSubtitleBuffer(srtBuffer);
       const vttText = stripCreditCues(srtToVtt(srtText));
-      if (countVttCues(vttText) >= MIN_VALID_CUES) return vttText;
+      if (countVttCues(vttText) >= MIN_VALID_CUES) {
+        const release = link.release || parseSubtitleRelease(resultText);
+        const fpsMilli = link.fpsMilli ?? parseSubtitleFpsMilli(resultText);
+        return {
+          vtt: vttText,
+          label: buildSubtitleAlternativeLabel({
+            source: "subtitlecat", lang: link.lang, release, fpsMilli,
+          }),
+          source: "subtitlecat",
+          lang: link.lang,
+          release,
+          fpsMilli,
+        };
+      }
     }
     return null;
   } catch {
@@ -244,11 +333,11 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
       return res.status(400).json({ error: "Parâmetros inválidos." });
     }
 
-    const altCacheKey = (idx: number) =>
-      idx === 0 ? cacheKey : `${mediaType}_${tmdbId}_s${s}_e${e}_${langStr}_v${idx + 1}.vtt`;
+    const cacheBase = { mediaType, tmdbId, season: s, episode: e, lang: langStr };
+    const altCacheKey = (idx: number) => subtitleAlternativeFileName(cacheBase, idx);
 
-    const readCachedAlternatives = (): Array<{ url: string; label: string }> => {
-      const list: Array<{ url: string; label: string }> = [];
+    const readCachedAlternatives = (): SubtitleAlternativeResponse[] => {
+      const list: SubtitleAlternativeResponse[] = [];
       for (let i = 0; i < 3; i++) {
         const k = altCacheKey(i);
         const p = path.join(CACHE_DIR, k);
@@ -257,14 +346,30 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
         if (Date.now() - st.mtimeMs > 30 * 24 * 60 * 60 * 1000) continue;
         const txt = fs.readFileSync(p, "utf-8");
         if (countVttCues(txt) >= MIN_VALID_CUES) {
-          list.push({ url: buildSubtitleKeyUrl(k), label: `Versão ${i + 1}` });
+          // Metadados do sidecar (rótulo real/fps/release); cache legado
+          // sem sidecar ganha stats de timing do próprio arquivo.
+          const meta = readSubtitleMeta(p);
+          const stats = subtitleTimingStats(txt);
+          list.push({
+            url: buildSubtitleKeyUrl(k),
+            label: meta.label || buildSubtitleAlternativeLabel({
+              source: meta.source || "", lang: meta.lang,
+              release: meta.release, fpsMilli: meta.fpsMilli,
+            }),
+            ...(meta.source ? { source: meta.source } : {}),
+            ...(meta.release ? { release: meta.release } : {}),
+            ...(meta.fpsMilli ? { fpsMilli: meta.fpsMilli } : {}),
+            ...(stats.lastCueEndSec !== null ? { lastCueEndSec: stats.lastCueEndSec } : {}),
+            cueCount: stats.cueCount,
+          });
         } else if (i === 0) {
           console.warn(`[Subtitles] Cache inválido para ${cacheKey} (${countVttCues(txt)} cues < ${MIN_VALID_CUES}), rebuscando...`);
           fs.unlinkSync(p);
+          try { fs.unlinkSync(subtitleMetaPath(p)); } catch {}
           return [];
         }
       }
-      return list;
+      return uniquifyAlternativeLabels(list);
     };
 
     const forceRefresh = refresh === "1";
@@ -310,7 +415,7 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
     }
 
     // 3. Fonte 1: OpenSubtitles v3 por IMDb ID (busca exata ~250ms, priorizando WEB-DL 23.976fps PT-BR)
-    const collectedTracks: Array<{ vtt: string; label: string; source: string }> = [];
+    const collectedTracks: CollectedSubtitleTrack[] = [];
     const upstreamState = { transientFailure: false };
     if (imdbId) {
       const osTracks = await tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3, upstreamState, lookupDeadlineAt);
@@ -349,12 +454,16 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
           : searchTitle;
         const rankedLinks = rankSubtitleCatResults(rawResults, targetShowTitle, mediaType, s, e).slice(0, 5);
 
+        const seenTimingSig = new Set<string>();
         for (const item of rankedLinks) {
           if (collectedTracks.length >= 3) break;
-          const vtt = await tryFetchSubtitleFromResult(item.href, upstreamState, lookupDeadlineAt);
-          if (vtt) {
-            collectedTracks.push({ vtt, label: `SubtitleCat #${collectedTracks.length + 1}`, source: "subtitlecat" });
-            console.log(`[Subtitles] Legenda válida (${countVttCues(vtt)} cues): ${item.href}`);
+          const track = await tryFetchSubtitleFromResult(item.href, item.text, upstreamState, lookupDeadlineAt);
+          if (track) {
+            const sig = subtitleTimingSignature(track.vtt);
+            if (seenTimingSig.has(sig)) continue;
+            seenTimingSig.add(sig);
+            collectedTracks.push(track);
+            console.log(`[Subtitles] Legenda válida (${countVttCues(track.vtt)} cues): ${item.href}`);
           }
         }
         if (collectedTracks.length > 0) break;
@@ -367,21 +476,48 @@ subtitlesRouter.get("/api/subtitles", async (req, res) => {
       return res.json({ success: false, found: false, url: null, reason });
     }
 
-    // 5. Salvar até 3 versões em cache e retornar URL principal + alternativas
-    const alternatives: Array<{ url: string; label: string }> = [];
-    for (let i = 0; i < Math.min(3, collectedTracks.length); i++) {
+    // 5. Salvar até 3 versões em cache (+ sidecar de metadados) e
+    // retornar URL principal + alternativas com rótulo real e timing.
+    // Alternativas obsoletas (_v2/_v3 de coleta anterior) são apagadas:
+    // refresh com menos versões não ressuscita versão velha na leitura.
+    const keepCount = Math.min(3, collectedTracks.length);
+    const alternatives: SubtitleAlternativeResponse[] = [];
+    for (let i = 0; i < keepCount; i++) {
       const k = altCacheKey(i);
       const p = path.join(CACHE_DIR, k);
-      fs.writeFileSync(p, collectedTracks[i].vtt, "utf-8");
-      alternatives.push({ url: buildSubtitleKeyUrl(k), label: `Versão ${i + 1}` });
+      const track = collectedTracks[i];
+      fs.writeFileSync(p, track.vtt, "utf-8");
+      fs.writeFileSync(subtitleMetaPath(p), JSON.stringify({
+        label: track.label,
+        source: track.source,
+        lang: track.lang ?? null,
+        release: track.release ?? null,
+        fpsMilli: track.fpsMilli ?? null,
+      }), "utf-8");
+      const stats = subtitleTimingStats(track.vtt);
+      alternatives.push({
+        url: buildSubtitleKeyUrl(k),
+        label: track.label,
+        source: track.source,
+        ...(track.release ? { release: track.release } : {}),
+        ...(track.fpsMilli ? { fpsMilli: track.fpsMilli } : {}),
+        ...(stats.lastCueEndSec !== null ? { lastCueEndSec: stats.lastCueEndSec } : {}),
+        cueCount: stats.cueCount,
+      });
     }
+    for (const staleName of staleSubtitleAlternativeFileNames(cacheBase, keepCount)) {
+      const stalePath = path.join(CACHE_DIR, staleName);
+      try { fs.unlinkSync(stalePath); } catch {}
+      try { fs.unlinkSync(subtitleMetaPath(stalePath)); } catch {}
+    }
+    const labeledAlternatives = uniquifyAlternativeLabels(alternatives);
     subtitleMissCache.delete(cacheKey);
     return res.json({
       success: true,
       found: true,
       source: collectedTracks[0].source,
-      url: alternatives[0].url,
-      alternatives,
+      url: labeledAlternatives[0].url,
+      alternatives: labeledAlternatives,
     });
 
   } catch (err: any) {

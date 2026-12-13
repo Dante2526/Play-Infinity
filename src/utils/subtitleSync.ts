@@ -1,0 +1,206 @@
+/**
+ * Lógica pura do motor de legendas externas: contexto do servidor
+ * (hardsub/embutida), correção de drift por fps, offset por servidor e
+ * escolha de alternativa pela duração real do stream.
+ * Sem React/DOM — testável em Node puro (tests/subtitle-helpers.test.cjs).
+ */
+
+export interface SubtitleAlternative {
+  url: string;
+  label: string;
+  /** Fonte da legenda: "opensubtitles-v3" | "subtitlecat" (quando conhecida). */
+  source?: string;
+  /** Release de origem: "WEB-DL", "HDTV", "BluRay"... (quando conhecido). */
+  release?: string;
+  /** fps da legenda x1000 (23976, 24000, 25000) quando conhecido. */
+  fpsMilli?: number;
+  /** Fim do último cue (s): proxy da duração para a qual a legenda foi sincronizada. */
+  lastCueEndSec?: number;
+  cueCount?: number;
+}
+
+export type SubtitleServerAudio = "dub" | "leg" | "unknown" | string | null | undefined;
+
+export interface ServerSubtitleContext {
+  serverKey?: string | null;
+  /** Áudio confirmado do servidor neste título: dub | leg | unknown. */
+  audio?: SubtitleServerAudio;
+  /** Faixa embutida conhecida (ex.: subtitle do provedor no anime direto). */
+  hasEmbeddedSubtitle?: boolean;
+}
+
+/**
+ * O servidor já entrega legenda própria (hardsub ou faixa embutida)?
+ * - faixa embutida conhecida => sim;
+ * - áudio "leg"/legendado confirmado => sim (legendado = PT no stream:
+ *   hardsub do AnimesDigital, faixa embutida do Saimo, etc.);
+ * - AnimesDigital/anime direto com áudio ainda desconhecido => sim
+ *   (conservador: o resolver cai p/ legendado hardsub sem avisar o
+ *   cliente; auto-ligar a externa sobreporia. Manual continua valendo);
+ * - dublado confirmado ou servidor comum sem sinal => não.
+ */
+export function serverProvidesOwnSubtitle(ctx: ServerSubtitleContext): boolean {
+  if (ctx.hasEmbeddedSubtitle) return true;
+  const audio = String(ctx.audio || "").trim().toLowerCase();
+  if (audio === "leg" || audio === "sub" || audio === "legendado" || audio === "legendada") {
+    return true;
+  }
+  const key = String(ctx.serverKey || "").trim().toLowerCase();
+  if ((key === "srv_anidigital" || key === "srv_consumet") && audio !== "dub" && audio !== "dublado") {
+    return true;
+  }
+  // Saimo só com legendado confirmado (acima): multi-áudio desconhecido
+  // não pode apagar a legenda externa de quem depende dela.
+  return false;
+}
+
+/** Modos de correção de ritmo (drift) oferecidos no modal. */
+export type SubtitleScaleMode = "auto" | "none" | "25-to-23976" | "24-to-23976";
+
+export const SUBTITLE_SCALE_25_TO_23976 = 23.976 / 25;
+export const SUBTITLE_SCALE_24_TO_23976 = 23.976 / 24;
+
+/**
+ * Escala aplicada ao tempo do stream antes do lookup nos cues
+ * (`lookup = currentTime * scale + offset`). Legenda sincronizada a
+ * 25fps num stream 23.976fps: os cues "acabam antes" (drift crescente);
+ * escalar por 23.976/25 realinha começo, meio e fim. No modo auto a
+ * escala nasce do fps conhecido da legenda (stream VOD padrão 23.976);
+ * fps desconhecido/23.976 => sem correção.
+ */
+export function subtitleScaleForMode(mode: SubtitleScaleMode, fpsMilli?: number | null): number {
+  if (mode === "none") return 1;
+  if (mode === "25-to-23976") return SUBTITLE_SCALE_25_TO_23976;
+  if (mode === "24-to-23976") return SUBTITLE_SCALE_24_TO_23976;
+  if (fpsMilli === 25000) return SUBTITLE_SCALE_25_TO_23976;
+  if (fpsMilli === 24000) return SUBTITLE_SCALE_24_TO_23976;
+  return 1;
+}
+
+export function isSubtitleScaleMode(value: unknown): value is SubtitleScaleMode {
+  return value === "auto" || value === "none" || value === "25-to-23976" || value === "24-to-23976";
+}
+
+/** Teto do offset que propaga p/ a temporada: offset grande é correção
+ *  daquele episódio/servidor, não da temporada inteira. */
+export const MAX_SEASON_PROPAGATED_OFFSET_SECONDS = 3;
+
+export function shouldPropagateOffsetToSeason(offsetSeconds: number): boolean {
+  return Number.isFinite(offsetSeconds)
+    && offsetSeconds !== 0
+    && Math.abs(offsetSeconds) <= MAX_SEASON_PROPAGATED_OFFSET_SECONDS;
+}
+
+/** Offset de temporada restaurável: legado grande (> teto) não volta. */
+export function seasonOffsetToRestore(raw: unknown): number | null {
+  if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || Math.abs(n) > MAX_SEASON_PROPAGATED_OFFSET_SECONDS) return null;
+  return n;
+}
+
+export interface SubtitleOffsetKeyInput {
+  isSeries: boolean;
+  id: string | number;
+  season?: number;
+  episode?: number;
+  /** Sufixo da versão da legenda (hash do rótulo), "" quando ausente. */
+  versionSuffix?: string;
+  /** Servidor ativo: offset é por servidor (sincronia muda entre eles). */
+  serverKey?: string | null;
+}
+
+function serverSuffix(serverKey?: string | null): string {
+  const clean = String(serverKey || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+  return clean ? `_srv_${clean}` : "";
+}
+
+/** Chave do offset do episódio/filme (por versão E por servidor). */
+export function subtitleOffsetStorageKey(input: SubtitleOffsetKeyInput): string {
+  const version = input.versionSuffix || "";
+  const server = serverSuffix(input.serverKey);
+  return input.isSeries
+    ? `playinfinity_sub_offset_tv_${input.id}_s${input.season || 1}_e${input.episode || 1}${version}${server}`
+    : `playinfinity_sub_offset_movie_${input.id}${version}${server}`;
+}
+
+/** Chave do offset propagado da temporada (só séries; por versão+servidor). */
+export function subtitleSeasonOffsetStorageKey(input: SubtitleOffsetKeyInput): string | null {
+  if (!input.isSeries) return null;
+  return `playinfinity_sub_offset_tv_${input.id}_s${input.season || 1}${input.versionSuffix || ""}${serverSuffix(input.serverKey)}`;
+}
+
+/**
+ * Penalidade (s) de uma alternativa frente à duração real do stream.
+ * O último cue termina antes dos créditos: divergência dentro da
+ * tolerância (créditos) não penaliza; além dela, penaliza o excesso —
+ * é a assinatura de legenda 25fps/corte errado (último cue muito cedo)
+ * ou de corte estendido (último cue depois do fim do stream).
+ * null = sem metadados/duração curta demais p/ julgar.
+ */
+export function subtitleDurationFitPenalty(
+  alternative: Pick<SubtitleAlternative, "lastCueEndSec">,
+  durationSec: number,
+): number | null {
+  const last = Number(alternative?.lastCueEndSec);
+  if (!Number.isFinite(last) || last <= 0) return null;
+  if (!Number.isFinite(durationSec) || durationSec < 240) return null;
+  const diff = durationSec - last;
+  if (diff < -30) return Math.abs(diff) + 120;
+  const tolerance = Math.max(75, durationSec * 0.035);
+  return Math.max(0, diff - tolerance);
+}
+
+/** Índices ordenados por encaixe na duração (empate = ordem do servidor). */
+export function rankSubtitleAlternativesByDuration(
+  alternatives: readonly Pick<SubtitleAlternative, "lastCueEndSec">[],
+  durationSec: number,
+): number[] {
+  return alternatives
+    .map((alt, idx) => ({ idx, penalty: subtitleDurationFitPenalty(alt, durationSec) }))
+    .sort((a, b) => {
+      const pa = a.penalty === null ? Number.POSITIVE_INFINITY : a.penalty;
+      const pb = b.penalty === null ? Number.POSITIVE_INFINITY : b.penalty;
+      return pa - pb || a.idx - b.idx;
+    })
+    .map((entry) => entry.idx);
+}
+
+/**
+ * Alternativa a escolher conhecendo a duração: só troca a atual quando
+ * outra encaixa MUITO melhor (>= 45s de penalidade a menos) — diferença
+ * pequena não vence idioma/release que o servidor já ordenou.
+ */
+export function chooseSubtitleAlternativeForDuration(
+  alternatives: readonly Pick<SubtitleAlternative, "lastCueEndSec">[],
+  durationSec: number,
+  currentIdx: number,
+): number {
+  if (!alternatives.length) return currentIdx;
+  const current = Math.min(Math.max(currentIdx, 0), alternatives.length - 1);
+  const currentPenalty = subtitleDurationFitPenalty(alternatives[current], durationSec);
+  if (currentPenalty === null) return current;
+  const bestIdx = rankSubtitleAlternativesByDuration(alternatives, durationSec)[0];
+  const bestPenalty = subtitleDurationFitPenalty(alternatives[bestIdx], durationSec);
+  if (bestPenalty === null) return current;
+  return currentPenalty - bestPenalty >= 45 ? bestIdx : current;
+}
+
+/** Rótulo real da alternativa a partir dos metadados (fallback do cliente
+ *  quando o servidor só mandou "Versão N"). */
+export function formatSubtitleAlternativeLabel(
+  alternative: Partial<SubtitleAlternative>,
+  index: number,
+): string {
+  const label = String(alternative.label || "").trim();
+  const parts: string[] = [];
+  if (alternative.source === "opensubtitles-v3") parts.push("OpenSubtitles");
+  else if (alternative.source === "subtitlecat") parts.push("SubtitleCat");
+  if (alternative.release) parts.push(alternative.release);
+  if (alternative.fpsMilli) {
+    parts.push(`${(alternative.fpsMilli / 1000).toString().replace(".", ",")}fps`);
+  }
+  if (!parts.length) return label || `Versão ${index + 1}`;
+  if (label && !/^vers[aã]o\s+\d+$/i.test(label)) return label;
+  return parts.join(" • ");
+}

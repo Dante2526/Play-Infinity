@@ -48,6 +48,7 @@ import { fetchBlockedServers } from "../services/serverBlocksClient";
 import { useNextMovieInfo } from "../hooks/useNextMovieInfo";
 import { useProviderFileIds } from "../hooks/useProviderFileIds";
 import { useSubtitleLookup } from "../hooks/useSubtitleLookup";
+import { serverProvidesOwnSubtitle } from "../utils/subtitleSync";
 import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
@@ -878,7 +879,7 @@ export function VideoPlayerModal({
   // O fallback de ID do VIP é resolvido no backend pelo nome (catálogo em
   // disco), sem credencial no cliente.
   // Busca de legenda PT-BR (hook extraído na Fase 2)
-  const { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative } =
+  const { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative, handleSubtitleDurationKnown } =
     useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode });
 
   // Busca blocks dinâmicos (admin panel) pra esse tmdbId
@@ -1257,6 +1258,24 @@ export function VideoPlayerModal({
   const healthIdentity = `${isSeries ? 'tv' : 'movie'}:${healthContentId}:${isSeries ? `${season}:${episode}` : ''}`;
   const healthIdentityRef = useRef(healthIdentity);
   healthIdentityRef.current = healthIdentity;
+  // Legenda externa não auto-liga sobre legenda do próprio servidor
+  // (AnimesDigital legendado = hardsub PT, Saimo legendado = faixa
+  // embutida, anime direto = subtitle do provedor). Áudio confirmado
+  // vem do health/hints deste título; manual do usuário vence na skin.
+  const activeServerAudio = serverHealth.identity === healthIdentity
+    ? serverHealth.servers[selectedServerKey]?.audio
+    : startupHints.identity === healthIdentity
+      ? (startupHints.hints[selectedServerKey]?.audioPriority === 0
+          ? 'dub' as const
+          : startupHints.hints[selectedServerKey]?.audioPriority === 2
+            ? 'leg' as const
+            : 'unknown' as const)
+      : 'unknown' as const;
+  const serverHasOwnSubtitle = serverProvidesOwnSubtitle({
+    serverKey: selectedServerKey,
+    audio: activeServerAudio,
+    hasEmbeddedSubtitle: (activeIframeUrl || '').includes('/api/anime-stream'),
+  });
   // Ref para leitura da lista de servidores sem forçar re-execução de effects
   const serversRef = useRef(servers);
   serversRef.current = servers;
@@ -3542,7 +3561,7 @@ export function VideoPlayerModal({
     const lang = playerPrefsRef.current.subtitleLanguage;
     if (!playerPrefsRef.current.subtitleEnabled || !lang) return;
     const idx = subtitleAlternatives.findIndex((alt) => alt.label === lang);
-    if (idx >= 0 && idx !== activeSubtitleIdx) handleSelectSubtitleAlternative(idx);
+    if (idx >= 0 && idx !== activeSubtitleIdx) handleSelectSubtitleAlternative(idx, { manual: false });
   }, [isOpen, season, episode, subtitleAlternatives, activeSubtitleIdx, handleSelectSubtitleAlternative]);
 
 
@@ -4308,6 +4327,8 @@ export function VideoPlayerModal({
                 subtitleStatus={subtitleStatus}
                 onRetrySubtitle={handleRetrySubtitle}
                 preferredSubtitleEnabled={playerPrefs.subtitleLanguage ? playerPrefs.subtitleEnabled : undefined}
+                serverHasOwnSubtitle={serverHasOwnSubtitle}
+                onSubtitleDurationKnown={handleSubtitleDurationKnown}
                 onSubtitleEnabledChange={(enabled) => updatePrefs({
                   subtitleEnabled: enabled,
                   // Grava o idioma também ao desligar: sem ele a pref

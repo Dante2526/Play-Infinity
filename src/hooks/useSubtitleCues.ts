@@ -1,5 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, clampSubtitleOffset, type VttCue } from "../utils/vttParser";
+import {
+  isSubtitleScaleMode,
+  seasonOffsetToRestore,
+  shouldPropagateOffsetToSeason,
+  subtitleOffsetStorageKey as buildSubtitleOffsetStorageKey,
+  subtitleScaleForMode,
+  subtitleSeasonOffsetStorageKey as buildSubtitleSeasonOffsetStorageKey,
+  type SubtitleScaleMode,
+} from "../utils/subtitleSync";
 
 // Legendas da skin: seleção on/off (escolha manual vence o auto de anime),
 // fetch/parse dos cues VTT, relógio interpolado 60fps, offset persistente
@@ -16,6 +25,14 @@ interface UseSubtitleCuesOptions {
   /** Versão da legenda (rótulo da alternativa): offset é por versão,
    * não vaza p/ outra sincronia do mesmo episódio. */
   subtitleVersionKey?: string | null;
+  /** Servidor ativo: offset/escala são por servidor e a escolha manual
+   *  on/off é lembrada por contexto de servidor. */
+  serverKey?: string | null;
+  /** Servidor já entrega legenda (hardsub/embutida): externa não
+   *  auto-liga por cima; escolha manual do usuário continua valendo. */
+  hasEmbeddedSubtitle?: boolean;
+  /** fps x1000 da alternativa ativa: correção automática de drift. */
+  subtitleFpsMilli?: number | null;
   subtitleUrl?: string | null;
   tmdbId?: number;
   mediaId?: string | number;
@@ -32,6 +49,9 @@ export function useSubtitleCues({
   isAnime,
   preferredEnabled,
   subtitleVersionKey,
+  serverKey,
+  hasEmbeddedSubtitle = false,
+  subtitleFpsMilli,
   subtitleUrl,
   tmdbId,
   mediaId,
@@ -43,21 +63,27 @@ export function useSubtitleCues({
   buffering,
   playbackRate,
 }: UseSubtitleCuesOptions) {
+  // Auto-ligar (anime/preferência) nunca sobrepõe legenda que o servidor
+  // já entrega (hardsub/embutida sincronizada).
+  const autoEnabled = (preferredEnabled ?? isAnime) && !hasEmbeddedSubtitle;
   const [selectedSubtitle, setSelectedSubtitle] = useState<string>(
-    (preferredEnabled ?? isAnime) ? "on" : "off",
+    autoEnabled ? "on" : "off",
   );
-  // Escolha manual do usuário vence a sincronização automática com isAnime
-  // (que pode resolver tarde, após os detalhes da série carregarem).
+  // Escolha manual vence o auto — lembrada POR contexto de servidor:
+  // ligar num servidor sem legenda própria não sobrepõe o hardsub ao
+  // trocar p/ um servidor legendado, e voltar restaura a escolha.
+  const subtitleContextKey = `${serverKey || ""}|${hasEmbeddedSubtitle ? "own" : "ext"}`;
+  const subtitleManualChoicesRef = useRef<Map<string, string>>(new Map());
   const subtitleManuallyChosenRef = useRef(false);
   const chooseSubtitle = useCallback((value: string) => {
     subtitleManuallyChosenRef.current = true;
+    subtitleManualChoicesRef.current.set(subtitleContextKey, value);
     setSelectedSubtitle(value);
-  }, []);
+  }, [subtitleContextKey]);
   useEffect(() => {
-    if (!subtitleManuallyChosenRef.current) {
-      setSelectedSubtitle((preferredEnabled ?? isAnime) ? "on" : "off");
-    }
-  }, [isAnime, preferredEnabled]);
+    const manual = subtitleManualChoicesRef.current.get(subtitleContextKey);
+    setSelectedSubtitle(manual ?? (autoEnabled ? "on" : "off"));
+  }, [autoEnabled, subtitleContextKey]);
 
   // Estado dos cues VTT, carregamento, relógio interpolado 60fps e offset persistente por título
   const [vttCues, setVttCues] = useState<VttCue[]>([]);
@@ -65,6 +91,10 @@ export function useSubtitleCues({
   const [vttLoadFailed, setVttLoadFailed] = useState<boolean>(false);
   const [activeCue, setActiveCue] = useState<string | null>(null);
   const [subtitleOffset, setSubtitleOffset] = useState<number>(0);
+  // Correção de drift (escala além do offset): auto pelo fps conhecido
+  // da legenda, com presets manuais no modal.
+  const [subtitleScaleMode, setSubtitleScaleMode] = useState<SubtitleScaleMode>("auto");
+  const subtitleScale = subtitleScaleForMode(subtitleScaleMode, subtitleFpsMilli);
   const hasActiveSubtitlesRef = useRef<boolean>(false);
   hasActiveSubtitlesRef.current = selectedSubtitle === "on" && vttCues.length > 0;
 
@@ -79,19 +109,42 @@ export function useSubtitleCues({
     return `_v${(hash >>> 0).toString(36)}`;
   }, [subtitleVersionKey]);
 
+  // Offset por versão E por servidor (playinfinity_sub_offset_tv_… /
+  // playinfinity_sub_offset_movie_… + _srv_<chave>): sincronia ajustada
+  // num servidor não vaza p/ outro com timing diferente.
   const subtitleOffsetStorageKey = useMemo(() => {
     const idPart = tmdbId || mediaId;
     if (!idPart) return null;
-    return isSeries
-      ? `playinfinity_sub_offset_tv_${idPart}_s${season || 1}_e${episode || 1}${versionSuffix}`
-      : `playinfinity_sub_offset_movie_${idPart}${versionSuffix}`;
-  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix]);
+    return buildSubtitleOffsetStorageKey({
+      isSeries, id: idPart, season, episode, versionSuffix, serverKey,
+    });
+  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix, serverKey]);
 
   const subtitleSeasonOffsetKey = useMemo(() => {
     const idPart = tmdbId || mediaId;
-    if (!idPart || !isSeries) return null;
-    return `playinfinity_sub_offset_tv_${idPart}_s${season || 1}${versionSuffix}`;
-  }, [tmdbId, mediaId, isSeries, season, versionSuffix]);
+    if (!idPart) return null;
+    return buildSubtitleSeasonOffsetStorageKey({
+      isSeries, id: idPart, season, episode, versionSuffix, serverKey,
+    });
+  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix, serverKey]);
+
+  // Chaves legadas (sem servidor): só leitura de migração, p/ offset já
+  // salvo não sumir na atualização; escrita nova é sempre por servidor.
+  const legacyOffsetStorageKey = useMemo(() => {
+    const idPart = tmdbId || mediaId;
+    if (!idPart || !serverKey) return null;
+    return buildSubtitleOffsetStorageKey({
+      isSeries, id: idPart, season, episode, versionSuffix, serverKey: null,
+    });
+  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix, serverKey]);
+
+  const legacySeasonOffsetKey = useMemo(() => {
+    const idPart = tmdbId || mediaId;
+    if (!idPart || !serverKey) return null;
+    return buildSubtitleSeasonOffsetStorageKey({
+      isSeries, id: idPart, season, episode, versionSuffix, serverKey: null,
+    });
+  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix, serverKey]);
 
   const updateSubtitleOffset = useCallback((nextVal: number | ((prev: number) => number)) => {
     setSubtitleOffset((prev) => {
@@ -107,13 +160,27 @@ export function useSubtitleCues({
           localStorage.setItem(subtitleOffsetStorageKey, String(rounded));
         }
         if (subtitleSeasonOffsetKey) {
-          if (rounded === 0) localStorage.removeItem(subtitleSeasonOffsetKey);
-          else localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
+          // Propagação p/ temporada só p/ offset pequeno: correção
+          // grande é daquele episódio/servidor, não da temporada.
+          if (shouldPropagateOffsetToSeason(rounded)) {
+            localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
+          } else {
+            localStorage.removeItem(subtitleSeasonOffsetKey);
+          }
         }
       } catch {}
       return rounded;
     });
   }, [subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
+
+  const updateSubtitleScaleMode = useCallback((mode: SubtitleScaleMode) => {
+    setSubtitleScaleMode(mode);
+    try {
+      if (subtitleOffsetStorageKey) {
+        localStorage.setItem(`${subtitleOffsetStorageKey}_scalemode`, mode);
+      }
+    } catch {}
+  }, [subtitleOffsetStorageKey]);
 
   // Relógio interpolado de alta precisão (~16ms) para eliminar o jitter de 300ms do postMessage
   const subtitleClockRef = useRef({
@@ -145,16 +212,29 @@ export function useSubtitleCues({
   // Carrega e parseia o arquivo VTT quando subtitleUrl muda (restaura offset salvo do episódio/temporada)
   useEffect(() => {
     let restoredOffset = 0;
+    let restoredScaleMode: SubtitleScaleMode = "auto";
     try {
       const rawEp = subtitleOffsetStorageKey ? localStorage.getItem(subtitleOffsetStorageKey) : null;
-      const rawSeason = !rawEp && subtitleSeasonOffsetKey ? localStorage.getItem(subtitleSeasonOffsetKey) : null;
-      const raw = rawEp ?? rawSeason;
-      // Valor salvo fora do teto (versão antiga) clampa, não zera.
+      const rawLegacyEp = !rawEp && legacyOffsetStorageKey
+        ? localStorage.getItem(legacyOffsetStorageKey) : null;
+      const raw = rawEp ?? rawLegacyEp;
       if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+        // Valor salvo fora do teto (versão antiga) clampa, não zera.
         restoredOffset = clampSubtitleOffset(raw);
+      } else {
+        // Temporada só propaga offset pequeno (legado grande é ignorado).
+        const rawSeason = subtitleSeasonOffsetKey
+          ? localStorage.getItem(subtitleSeasonOffsetKey) : null;
+        const rawLegacySeason = rawSeason === null && legacySeasonOffsetKey
+          ? localStorage.getItem(legacySeasonOffsetKey) : null;
+        restoredOffset = seasonOffsetToRestore(rawSeason ?? rawLegacySeason) ?? 0;
       }
+      const rawScaleMode = subtitleOffsetStorageKey
+        ? localStorage.getItem(`${subtitleOffsetStorageKey}_scalemode`) : null;
+      if (isSubtitleScaleMode(rawScaleMode)) restoredScaleMode = rawScaleMode;
     } catch {}
     setSubtitleOffset(restoredOffset);
+    setSubtitleScaleMode(restoredScaleMode);
 
     // Troca de versão/episódio: cues da versão anterior saem da tela já,
     // não quando o fetch novo terminar (nem para sempre, se ele pendurar).
@@ -198,7 +278,7 @@ export function useSubtitleCues({
       clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [subtitleUrl, subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
+    }, [subtitleUrl, subtitleOffsetStorageKey, subtitleSeasonOffsetKey, legacyOffsetStorageKey, legacySeasonOffsetKey]);
 
   // Motor de sincronização 60fps: atualiza activeCue somente quando o texto muda (zero re-render extra)
   useEffect(() => {
@@ -211,7 +291,7 @@ export function useSubtitleCues({
 
     const tick = () => {
       const exactTime = getInterpolatedSubtitleTime();
-      const nextText = findActiveSubtitleText(vttCues, exactTime, subtitleOffset);
+      const nextText = findActiveSubtitleText(vttCues, exactTime, subtitleOffset, subtitleScale);
       if (nextText !== lastText) {
         lastText = nextText;
         setActiveCue(nextText);
@@ -225,16 +305,16 @@ export function useSubtitleCues({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [vttCues, selectedSubtitle, subtitleOffset, currentTime, paused, buffering, getInterpolatedSubtitleTime]);
+  }, [vttCues, selectedSubtitle, subtitleOffset, subtitleScale, currentTime, paused, buffering, getInterpolatedSubtitleTime]);
 
   const handleSnapSubtitleToSpeech = useCallback(() => {
     if (!vttCues.length) return;
     const exactTime = getInterpolatedSubtitleTime();
-    const snapped = computeSnapOffsetToSpeech(vttCues, exactTime, subtitleOffset, 12);
+    const snapped = computeSnapOffsetToSpeech(vttCues, exactTime, subtitleOffset, 12, subtitleScale);
     if (snapped !== null) {
       updateSubtitleOffset(snapped);
     }
-  }, [vttCues, getInterpolatedSubtitleTime, subtitleOffset, updateSubtitleOffset]);
+  }, [vttCues, getInterpolatedSubtitleTime, subtitleOffset, subtitleScale, updateSubtitleOffset]);
 
   return {
     selectedSubtitle,
@@ -245,6 +325,9 @@ export function useSubtitleCues({
     activeCue,
     subtitleOffset,
     updateSubtitleOffset,
+    subtitleScale,
+    subtitleScaleMode,
+    updateSubtitleScaleMode,
     handleSnapSubtitleToSpeech,
     hasActiveSubtitlesRef,
   };

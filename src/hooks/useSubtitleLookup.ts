@@ -1,6 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { CLIENT_LOOKUP_DEADLINE_MS, createDeadlineSignal } from "../services/playbackRecovery";
+import {
+  chooseSubtitleAlternativeForDuration,
+  formatSubtitleAlternativeLabel,
+  type SubtitleAlternative,
+} from "../utils/subtitleSync";
 
 // Busca de legenda PT-BR do backend (alternativas, retry manual e status).
 // Extraído de VideoPlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
@@ -18,24 +23,46 @@ interface UseSubtitleLookupOptions {
 export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode }: UseSubtitleLookupOptions) {
   // Legenda PT-BR: URL do arquivo VTT gerado pelo backend, versões alternativas e status para feedback da UI
   const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
-  const [subtitleAlternatives, setSubtitleAlternatives] = useState<Array<{ url: string; label: string }>>([]);
+  const [subtitleAlternatives, setSubtitleAlternatives] = useState<SubtitleAlternative[]>([]);
   const [activeSubtitleIdx, setActiveSubtitleIdx] = useState(0);
   const [subtitleStatus, setSubtitleStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [subtitleRetrySeq, setSubtitleRetrySeq] = useState(0);
   const subtitleRefreshRef = useRef(false);
+  // Escolha manual de versão vence a seleção automática por duração.
+  const subtitleManuallySelectedRef = useRef(false);
+  const durationSelectionKeyRef = useRef("");
 
   const handleRetrySubtitle = useCallback(() => {
     subtitleRefreshRef.current = true;
     setSubtitleRetrySeq((n) => n + 1);
   }, []);
 
-  const handleSelectSubtitleAlternative = useCallback((idx: number) => {
+  const handleSelectSubtitleAlternative = useCallback((idx: number, opts?: { manual?: boolean }) => {
     const picked = subtitleAlternatives[idx];
     if (!picked) return;
+    if (opts?.manual !== false) subtitleManuallySelectedRef.current = true;
     setActiveSubtitleIdx(idx);
     setSubtitleUrl(picked.url);
     setSubtitleStatus('ready');
   }, [subtitleAlternatives]);
+
+  // Duração real do stream conhecida (skin): escolhe a alternativa cujo
+  // último cue encaixa nela quando a atual diverge muito (ex.: 25fps).
+  // Uma vez por conjunto de alternativas+duração; manual nunca é vencido.
+  const handleSubtitleDurationKnown = useCallback((durationSec: number) => {
+    if (subtitleManuallySelectedRef.current || subtitleAlternatives.length < 2) return;
+    if (!Number.isFinite(durationSec) || durationSec < 240) return;
+    const key = `${subtitleAlternatives.map((a) => a.url).join("|")}:${Math.round(durationSec / 30)}`;
+    if (durationSelectionKeyRef.current === key) return;
+    durationSelectionKeyRef.current = key;
+    const bestIdx = chooseSubtitleAlternativeForDuration(
+      subtitleAlternatives, durationSec, activeSubtitleIdx);
+    if (bestIdx !== activeSubtitleIdx && subtitleAlternatives[bestIdx]) {
+      setActiveSubtitleIdx(bestIdx);
+      setSubtitleUrl(subtitleAlternatives[bestIdx].url);
+      setSubtitleStatus('ready');
+    }
+  }, [subtitleAlternatives, activeSubtitleIdx]);
 
   // Busca legenda PT-BR do backend sempre que o modal abre, o episódio muda ou há retry manual
   useEffect(() => {
@@ -69,6 +96,8 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     setSubtitleUrl(null);
     setSubtitleAlternatives([]);
     setActiveSubtitleIdx(0);
+    subtitleManuallySelectedRef.current = false;
+    durationSelectionKeyRef.current = "";
     setSubtitleStatus('loading');
 
     fetch(`${apiBase}/api/subtitles?${params}`, { signal: deadline.signal })
@@ -78,11 +107,23 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
         if (data?.url && typeof data.url === 'string') {
           const resolveUrl = (u: string) => (u.startsWith('/') ? `${apiBase}${u}` : u);
           const fullUrl = resolveUrl(data.url);
-          const alts: Array<{ url: string; label: string }> = Array.isArray(data.alternatives) && data.alternatives.length > 0
+          const alts: SubtitleAlternative[] = Array.isArray(data.alternatives) && data.alternatives.length > 0
             ? data.alternatives
                 .filter((a: any) => a && typeof a.url === 'string')
-                .map((a: any, i: number) => ({ url: resolveUrl(a.url), label: String(a.label || `Versão ${i + 1}`) }))
-            : [{ url: fullUrl, label: 'Versão 1' }];
+                .map((a: any, i: number) => {
+                  const alt: SubtitleAlternative = {
+                    url: resolveUrl(a.url),
+                    label: String(a.label || ""),
+                    ...(typeof a.source === 'string' ? { source: a.source } : {}),
+                    ...(typeof a.release === 'string' ? { release: a.release } : {}),
+                    ...(typeof a.fpsMilli === 'number' ? { fpsMilli: a.fpsMilli } : {}),
+                    ...(typeof a.lastCueEndSec === 'number' ? { lastCueEndSec: a.lastCueEndSec } : {}),
+                    ...(typeof a.cueCount === 'number' ? { cueCount: a.cueCount } : {}),
+                  };
+                  alt.label = formatSubtitleAlternativeLabel(alt, i);
+                  return alt;
+                })
+            : [{ url: fullUrl, label: 'Legenda PT-BR' }];
           setSubtitleAlternatives(alts);
           setActiveSubtitleIdx(0);
           setSubtitleUrl(alts[0]?.url || fullUrl);
@@ -110,5 +151,5 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
       controller.abort();
     };
   }, [isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode, subtitleRetrySeq]);
-  return { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative };
+  return { subtitleUrl, subtitleAlternatives, activeSubtitleIdx, subtitleStatus, handleRetrySubtitle, handleSelectSubtitleAlternative, handleSubtitleDurationKnown };
 }

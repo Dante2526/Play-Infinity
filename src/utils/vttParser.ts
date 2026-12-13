@@ -96,19 +96,31 @@ export function parseVtt(vttText: string): VttCue[] {
   return cues;
 }
 
+/** Escala de drift válida (25->23.976 = 0,959; 23.976->25 = 1,043);
+ *  fora da faixa é erro de chamada e volta p/ 1 (sem correção). */
+export function clampSubtitleScale(scale: unknown): number {
+  const n = Number(scale);
+  return Number.isFinite(n) && n >= 0.9 && n <= 1.1 ? n : 1;
+}
+
 /**
- * Retorna o texto das falas ativas no instante `currentTime + offsetSeconds`.
- * Usa busca binária O(log n) para rodar a 60fps sem overhead em celulares.
+ * Retorna o texto das falas ativas no instante
+ * `currentTime * scale + offsetSeconds`. Usa busca binária O(log n)
+ * para rodar a 60fps sem overhead em celulares.
  * Offset positivo adianta a legenda (exibe mais cedo quando a voz vem antes);
- * offset negativo atrasa a legenda. Cues simultâneos são combinados.
+ * offset negativo atrasa a legenda. `scale` corrige drift de fps
+ * (legenda 25fps em stream 23.976fps: scale = 23.976/25). Cues
+ * simultâneos são combinados.
  */
 export function findActiveSubtitleText(
   cues: readonly VttCue[],
   currentTime: number,
   offsetSeconds = 0,
+  scale = 1,
 ): string | null {
   if (!cues.length || !Number.isFinite(currentTime)) return null;
-  const lookupTime = currentTime + (Number.isFinite(offsetSeconds) ? offsetSeconds : 0);
+  const lookupTime = currentTime * clampSubtitleScale(scale)
+    + (Number.isFinite(offsetSeconds) ? offsetSeconds : 0);
 
   // Busca binária pelo último cue com start <= lookupTime
   let lo = 0;
@@ -159,9 +171,11 @@ export function computeSnapOffsetToSpeech(
   currentTime: number,
   currentOffset = 0,
   windowSeconds = 12,
+  scale = 1,
 ): number | null {
   if (!cues.length || !Number.isFinite(currentTime)) return null;
-  const lookup = currentTime + (Number.isFinite(currentOffset) ? currentOffset : 0);
+  const lookup = currentTime * clampSubtitleScale(scale)
+    + (Number.isFinite(currentOffset) ? currentOffset : 0);
   let bestCue: VttCue | null = null;
   let bestDist = Infinity;
 
@@ -173,7 +187,7 @@ export function computeSnapOffsetToSpeech(
     }
   }
   if (!bestCue) return null;
-  // Novo offset faz `currentTime + newOffset === bestCue.start`
-  const rawOffset = bestCue.start - currentTime;
+  // Novo offset faz `currentTime * scale + newOffset === bestCue.start`
+  const rawOffset = bestCue.start - currentTime * clampSubtitleScale(scale);
   return clampSubtitleOffset(Math.round(rawOffset * 10) / 10);
 }

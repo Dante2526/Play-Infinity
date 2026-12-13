@@ -355,7 +355,7 @@ test('4b: deadline total atravessa as etapas de legenda e extract', () => {
   const subs = read('server/routes/subtitlesRoutes.ts');
   assert.ok(subs.includes('lookupDeadlineAt'));
   assert.ok(subs.includes('tryFetchTracksFromOpenSubtitlesV3(imdbId, mediaType, s, e, 3, upstreamState, lookupDeadlineAt)'));
-  assert.ok(subs.includes('tryFetchSubtitleFromResult(item.href, upstreamState, lookupDeadlineAt)'));
+  assert.ok(subs.includes('tryFetchSubtitleFromResult(item.href, item.text, upstreamState, lookupDeadlineAt)'));
   assert.ok(!/AbortSignal\.timeout\((5000|8000|10000)\)/.test(subs), 'nenhuma etapa de legenda sem teto do lookup');
   const diag = read('server/routes/diagnostics.ts');
   assert.ok(diag.includes('extractDeadlineAt'));

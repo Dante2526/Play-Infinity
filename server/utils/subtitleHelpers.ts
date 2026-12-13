@@ -68,6 +68,159 @@ export function countVttCues(vtt: string): number {
   return (String(vtt || "").match(/(?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3}\s+-->/g) || []).length;
 }
 
+export interface SubtitleTimingStats {
+  cueCount: number;
+  firstCueStartSec: number | null;
+  /** Fim do último cue (s): proxy da duração p/ a qual a legenda foi
+   *  sincronizada — o cliente compara com a duração real do stream. */
+  lastCueEndSec: number | null;
+}
+
+function timestampToSeconds(raw: string): number | null {
+  const normalized = normalizeSubtitleTimestamp(raw);
+  if (!normalized) return null;
+  const [h, m, s] = normalized.split(":");
+  return Number(h) * 3600 + Number(m) * 60 + Number(s);
+}
+
+/** Estatísticas de timing de um VTT/SRT convertido (metadados da alternativa). */
+export function subtitleTimingStats(vtt: string): SubtitleTimingStats {
+  const re = /((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})\s+-->\s+((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})/g;
+  let cueCount = 0;
+  let firstCueStartSec: number | null = null;
+  let lastCueEndSec: number | null = null;
+  for (const match of String(vtt || "").matchAll(re)) {
+    const start = timestampToSeconds(match[1]);
+    const end = timestampToSeconds(match[2]);
+    if (start === null || end === null) continue;
+    cueCount++;
+    if (firstCueStartSec === null || start < firstCueStartSec) firstCueStartSec = start;
+    if (lastCueEndSec === null || end > lastCueEndSec) lastCueEndSec = end;
+  }
+  return { cueCount, firstCueStartSec, lastCueEndSec };
+}
+
+/**
+ * Assinatura de timing p/ dedupe: mesma sincronia com texto/tradução
+ * diferentes colide (contagem + inícios amostrados + último fim,
+ * arredondados a 0,5s); sincronia de outro fps/corte não colide.
+ */
+export function subtitleTimingSignature(vtt: string): string {
+  const re = /((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})\s+-->\s+((?:\d{1,3}:)?\d{1,3}:\d{2}[,.]\d{3})/g;
+  const starts: number[] = [];
+  let lastEnd = 0;
+  for (const match of String(vtt || "").matchAll(re)) {
+    const start = timestampToSeconds(match[1]);
+    const end = timestampToSeconds(match[2]);
+    if (start === null || end === null) continue;
+    starts.push(start);
+    if (end > lastEnd) lastEnd = end;
+  }
+  if (!starts.length) return "empty";
+  starts.sort((a, b) => a - b);
+  const sampleIdx = [0, 0.25, 0.5, 0.75, 1].map((f) =>
+    Math.min(starts.length - 1, Math.floor(f * starts.length)));
+  const round = (n: number) => Math.round(n * 2) / 2;
+  return [
+    starts.length,
+    ...sampleIdx.map((i) => round(starts[i])),
+    round(lastEnd),
+  ].join(":");
+}
+
+/** fps declarado no nome do release/arquivo ("25fps", "23.976", "23,976fps"). */
+export function parseSubtitleFpsMilli(text: string): number | null {
+  const raw = String(text || "");
+  if (/\b23[.,]976\s*(?:fps)?\b/i.test(raw)) return 23976;
+  if (/\b25\s*fps\b/i.test(raw) || /(?:^|[\s._-])25fps(?:$|[\s._-])/i.test(raw)) return 25000;
+  if (/\b24\s*fps\b/i.test(raw) || /(?:^|[\s._-])24fps(?:$|[\s._-])/i.test(raw)) return 24000;
+  if (/\b29[.,]97\s*(?:fps)?\b/i.test(raw)) return 29970;
+  return null;
+}
+
+/** Release de origem reconhecível no nome ("WEB-DL", "HDTV", "BluRay"...). */
+export function parseSubtitleRelease(text: string): string | null {
+  const raw = String(text || "");
+  if (/\bweb[\s._-]?dl\b/i.test(raw)) return "WEB-DL";
+  if (/\bwebrip\b/i.test(raw)) return "WEBRip";
+  if (/\b(?:bluray|bdrip|brrip)\b/i.test(raw)) return "BluRay";
+  if (/\bhdtv\b/i.test(raw)) return "HDTV";
+  if (/\b(?:cam|hdcam|telesync)\b/i.test(raw)) return "CAM";
+  if (/\bdvdrip\b/i.test(raw)) return "DVDRip";
+  if (/\bweb\b/i.test(raw)) return "WEB";
+  return null;
+}
+
+/**
+ * Score de release/fps compartilhado (OpenSubtitles v3 e SubtitleCat).
+ * Penalidade de 25fps/HDTV ACIMA do bônus de idioma (PT-BR x PT = 500):
+ * legenda PT 23.976 sincronizada vence PT-BR 25fps/HDTV com drift —
+ * idioma certo na sincronia errada perde p/ idioma próximo no tempo
+ * certo. A alternativa penalizada continua na lista (com correção de
+ * escala no cliente), só não é a principal quando há opção melhor.
+ */
+export function subtitleReleaseScore(metaText: string, fpsMilli?: number | null): number {
+  const meta = String(metaText || "");
+  const fps = fpsMilli ?? parseSubtitleFpsMilli(meta);
+  let score = 0;
+  if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(meta)) score += 120;
+  else if (/\b(?:bluray|bdrip|brrip)\b/i.test(meta)) score += 50;
+  if (/\b(?:cam|ts|hdcam|telesync)\b/i.test(meta)) score -= 650;
+  else if (/\bhdtv\b/i.test(meta)) score -= 650;
+  if (/(?:^|[\s._-])(?:hi|sdh)(?:$|[\s._-])/i.test(meta)) score -= 35;
+  if (fps === 23976) score += 60;
+  else if (fps === 24000) score += 40;
+  else if (fps === 25000) score -= 650;
+  return score;
+}
+
+export interface SubtitleAlternativeMeta {
+  source: string;
+  /** "pt-BR" | "pt" quando conhecido. */
+  lang?: string | null;
+  release?: string | null;
+  fpsMilli?: number | null;
+}
+
+/** Rótulo real da alternativa (fonte/idioma/release/fps), não "Versão N". */
+export function buildSubtitleAlternativeLabel(meta: SubtitleAlternativeMeta): string {
+  const parts: string[] = [];
+  if (meta.lang === "pt-BR") parts.push("PT-BR");
+  else if (meta.lang === "pt") parts.push("PT");
+  if (meta.source === "opensubtitles-v3") parts.push("OpenSubtitles");
+  else if (meta.source === "subtitlecat") parts.push("SubtitleCat");
+  else if (meta.source) parts.push(meta.source);
+  if (meta.release) parts.push(meta.release);
+  if (meta.fpsMilli) parts.push(`${(meta.fpsMilli / 1000).toString().replace(".", ",")}fps`);
+  return parts.join(" • ") || "Legenda PT-BR";
+}
+
+/** Nome do arquivo de cache da alternativa `idx` (0 = principal). */
+export function subtitleAlternativeFileName(
+  base: { mediaType: string; tmdbId: string; season: string; episode: string; lang: string },
+  idx: number,
+): string {
+  const stem = `${base.mediaType}_${base.tmdbId}_s${base.season}_e${base.episode}_${base.lang}`;
+  return idx === 0 ? `${stem}.vtt` : `${stem}_v${idx + 1}.vtt`;
+}
+
+/**
+ * Arquivos de alternativas obsoletas a apagar ao gravar `keepCount`
+ * versões: refresh que volta com menos versões NÃO pode deixar _v2/_v3
+ * antigos p/ a leitura de cache ressuscitar como alternativas atuais.
+ */
+export function staleSubtitleAlternativeFileNames(
+  base: { mediaType: string; tmdbId: string; season: string; episode: string; lang: string },
+  keepCount: number,
+  maxAlternatives = 3,
+): string[] {
+  const stale: string[] = [];
+  for (let idx = Math.max(0, keepCount); idx < maxAlternatives; idx++) {
+    stale.push(subtitleAlternativeFileName(base, idx));
+  }
+  return stale;
+}
+
 /**
  * TTL do cache negativo de legendas: miss por falha transitória de
  * upstream expira rápido (1 min) para não esconder legenda que existe;
@@ -206,6 +359,11 @@ export function rankSubtitleCatResults(
   for (const item of items) {
     const raw = (item.text || "").replace(/^(\s*\[[^\]]+\]\s*)+/, "");
     if (!raw) continue;
+    // Mesmo critério fps/release do OpenSubtitles v3 (subtitleReleaseScore),
+    // com teto p/ não vencer o match de título: dentro do mesmo título,
+    // WEB 23.976 > sem metadados > HDTV/25fps.
+    const releaseBonus = Math.max(-90, Math.min(90,
+      Math.round(subtitleReleaseScore(`${raw} ${item.href || ""}`) / 8)));
 
     let titleSegment = raw;
     if (mediaType === "tv") {
@@ -220,7 +378,7 @@ export function rankSubtitleCatResults(
     // Se o segmento já coincide exatamente com o título alvo (ex: "Blade Runner 2099", "1917", "1899"),
     // pontua imediatamente antes de remover tags de ano/release que fariam parte do próprio nome.
     if (normSegment === normTarget) {
-      scored.push({ item, score: 1000 });
+      scored.push({ item, score: 1000 + releaseBonus });
       continue;
     }
 
@@ -240,14 +398,6 @@ export function rankSubtitleCatResults(
     lead = lead.replace(/\s+(?:us|uk|au|br)$/i, "").trim();
 
     if (!lead) continue;
-    const releaseBonus = (() => {
-      let b = 0;
-      if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(raw)) b += 30;
-      else if (/\b(?:bluray|bdrip|brrip)\b/i.test(raw)) b += 15;
-      if (/\b(?:cam|ts|hdcam|telesync|hdtv)\b/i.test(raw)) b -= 40;
-      if (/(?:^|[\s._-])(?:hi|sdh)(?:$|[\s._-])/i.test(raw)) b -= 15;
-      return b;
-    })();
     if (lead === normTarget) {
       scored.push({ item, score: 1000 + releaseBonus });
       continue;
@@ -271,13 +421,24 @@ export function rankSubtitleCatResults(
   return scored.sort((a, b) => b.score - a.score).map((entry) => entry.item);
 }
 
+export interface SubtitleCatDownloadLink {
+  href: string;
+  lang: "pt-BR" | "pt";
+  release: string | null;
+  fpsMilli: number | null;
+  score: number;
+}
+
 /**
- * Seleciona e ordena links `.srt` na página de detalhe do SubtitleCat:
- * prioriza explicitamente PT-BR antes de PT genérico e normaliza `/` inicial.
+ * Seleciona e ordena links `.srt` na página de detalhe do SubtitleCat
+ * com o MESMO score do OpenSubtitles v3: PT-BR (1000) antes de PT
+ * genérico (500), mas 25fps/HDTV (-650) perde p/ PT 23.976 sincronizada.
+ * fps/release são parseados do nome do arquivo/id do link.
  */
-export function pickSubtitleCatDownloadLinks(anchors: readonly SubtitleCatAnchor[]): string[] {
-  const ptBr: string[] = [];
-  const ptGeneric: string[] = [];
+export function rankSubtitleCatDownloadLinks(
+  anchors: readonly SubtitleCatAnchor[],
+): SubtitleCatDownloadLink[] {
+  const scored: SubtitleCatDownloadLink[] = [];
   const seen = new Set<string>();
 
   for (const anchor of anchors) {
@@ -299,17 +460,24 @@ export function pickSubtitleCatDownloadLinks(anchors: readonly SubtitleCatAnchor
       (id === "download_pt" ||
         /(?:^|[-_.])pt\.srt$/i.test(cleanPath) ||
         /portuguese/i.test(cleanPath));
+    if (!isPtBr && !isPtGeneric) continue;
 
-    if (isPtBr) {
-      seen.add(normalizedHref);
-      ptBr.push(normalizedHref);
-    } else if (isPtGeneric) {
-      seen.add(normalizedHref);
-      ptGeneric.push(normalizedHref);
-    }
+    seen.add(normalizedHref);
+    const fpsMilli = parseSubtitleFpsMilli(`${cleanPath} ${id}`);
+    scored.push({
+      href: normalizedHref,
+      lang: isPtBr ? "pt-BR" : "pt",
+      release: parseSubtitleRelease(cleanPath),
+      fpsMilli,
+      score: (isPtBr ? 1000 : 500) + subtitleReleaseScore(cleanPath, fpsMilli),
+    });
   }
 
-  return [...ptBr, ...ptGeneric];
+  return scored.sort((a, b) => b.score - a.score);
+}
+
+export function pickSubtitleCatDownloadLinks(anchors: readonly SubtitleCatAnchor[]): string[] {
+  return rankSubtitleCatDownloadLinks(anchors).map((link) => link.href);
 }
 
 export interface OpenSubtitlesV3Entry {
@@ -321,15 +489,26 @@ export interface OpenSubtitlesV3Entry {
   fpsMilli?: number;
 }
 
+export interface RankedOpenSubtitlesV3Entry {
+  url: string;
+  lang: "pt-BR" | "pt";
+  release: string | null;
+  fpsMilli: number | null;
+  score: number;
+}
+
 const ALLOWED_OPENSUBTITLES_V3_HOST_RE = /(?:^|\.)(?:strem\.io|opensubtitles\.org)$/i;
 
 /**
- * Pontua e ordena URLs de legenda PT-BR / PT do OpenSubtitles v3 (Stremio):
- * prioriza `pob` (PT-BR) antes de `por`/`pt`, prefere releases `WEB-DL`/`WEBRip`
- * a `23.976fps` (mesmo padrão dos streams VOD) e penaliza `25fps`/`HDTV`/`CAM`/`HI`.
+ * Pontua e ordena legendas PT-BR / PT do OpenSubtitles v3 (Stremio) com
+ * metadados: `pob` (PT-BR, 1000) antes de `por`/`pt` (500), mas
+ * 25fps/HDTV (-650, acima do bônus de idioma) perde p/ PT 23.976/WEB.
+ * fps ausente no campo é parseado do nome do arquivo/release.
  */
-export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]): string[] {
-  const scored: Array<{ url: string; score: number }> = [];
+export function rankOpenSubtitlesV3Entries(
+  entries: readonly OpenSubtitlesV3Entry[],
+): RankedOpenSubtitlesV3Entry[] {
+  const scored: RankedOpenSubtitlesV3Entry[] = [];
   const seen = new Set<string>();
 
   for (const entry of entries) {
@@ -352,17 +531,21 @@ export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]
 
     seen.add(rawUrl);
     const meta = `${entry.subtitleFileName || ""} ${entry.movieReleaseName || ""} ${entry.releaseFormat || ""}`;
-    let score = isPob ? 1000 : 500;
-    if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(meta)) score += 120;
-    else if (/\b(?:bluray|bdrip|brrip)\b/i.test(meta)) score += 50;
-    if (/\b(?:cam|ts|hdcam|telesync)\b/i.test(meta)) score -= 180;
-    else if (/\bhdtv\b/i.test(meta)) score -= 60;
-    if (/(?:^|[\s._-])(?:hi|sdh)(?:$|[\s._-])/i.test(meta)) score -= 35;
-    if (entry.fpsMilli === 23976) score += 60;
-    else if (entry.fpsMilli === 25000) score -= 110;
-
-    scored.push({ url: rawUrl, score });
+    const fpsMilli = typeof entry.fpsMilli === "number" && entry.fpsMilli > 0
+      ? entry.fpsMilli
+      : parseSubtitleFpsMilli(meta);
+    scored.push({
+      url: rawUrl,
+      lang: isPob ? "pt-BR" : "pt",
+      release: parseSubtitleRelease(meta),
+      fpsMilli,
+      score: (isPob ? 1000 : 500) + subtitleReleaseScore(meta, fpsMilli),
+    });
   }
 
-  return scored.sort((a, b) => b.score - a.score).map((s) => s.url);
+  return scored.sort((a, b) => b.score - a.score);
+}
+
+export function pickOpenSubtitlesV3Urls(entries: readonly OpenSubtitlesV3Entry[]): string[] {
+  return rankOpenSubtitlesV3Entries(entries).map((entry) => entry.url);
 }
