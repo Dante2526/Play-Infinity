@@ -2,6 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Safe-area imersiva (status bar transparente sobre a capa, estilo HBO Max).
+   --pi-native-* vem do Android (StatusBarPlugin, dp); env() cobre
+   web/PWA/iOS com viewport-fit=cover. Header e topos de tela usam
+   --pi-safe-top pra não ficar sob o relógio/ícones do sistema. */
+:root {
+  --pi-native-top: 0px;
+  --pi-native-left: 0px;
+  --pi-native-right: 0px;
+  --pi-safe-top: max(env(safe-area-inset-top, 0px), var(--pi-native-top));
+  --pi-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --pi-safe-left: max(env(safe-area-inset-left, 0px), var(--pi-native-left));
+  --pi-safe-right: max(env(safe-area-inset-right, 0px), var(--pi-native-right));
+}
+
 /* Prevenção de overflow horizontal indesejado mantendo scroll vertical livre e fluido */
 html {
   background-color: #0a0a0a;

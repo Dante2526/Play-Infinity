@@ -232,7 +232,7 @@ export function AppUpdateBanner() {
   return (
     <>
       {/* BANNER FIXADO NO TOPO */}
-      <div className="fixed top-0 left-0 right-0 z-[120] bg-gradient-to-r from-emerald-600 via-green-600 to-teal-700 text-white px-3 sm:px-4 py-2 pt-[calc(env(safe-area-inset-top,0px)+0.5rem)] shadow-2xl flex items-center justify-between gap-2.5 text-xs sm:text-sm animate-in slide-in-from-top-full duration-300">
+      <div className="fixed top-0 left-0 right-0 z-[120] bg-gradient-to-r from-emerald-600 via-green-600 to-teal-700 text-white px-3 sm:px-4 py-2 pt-[calc(var(--pi-safe-top)+0.5rem)] shadow-2xl flex items-center justify-between gap-2.5 text-xs sm:text-sm animate-in slide-in-from-top-full duration-300">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-black/25 flex items-center justify-center shrink-0">
             <Sparkles className="w-4 h-4 text-emerald-200 animate-pulse" />

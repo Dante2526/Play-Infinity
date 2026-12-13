@@ -182,12 +182,16 @@ test('renovação: limiar de 15min e gate de instância primária', () => {
 test('renovação: sync antes de renovar enxerga token já renovado e não duplica PoW', () => {
   const fileId = 'renew_recheck_file';
   // Token expirando em 10min (dentro do limiar de 15) entra no cache local.
-  seedSharedCache({ [fileId]: warmEntry(fileId, 10 * 60 * 1000) });
+  const initial = warmEntry(fileId, 10 * 60 * 1000);
+  seedSharedCache({ [fileId]: initial });
   api.syncByseSharedCache();
   assert.ok(api.getWarmByseStream(fileId), 'sync de boot carregou o token');
 
   // Outro processo renova e grava token novo (2h) no arquivo compartilhado.
-  const renewed = warmEntry(fileId, 2 * 60 * 60 * 1000);
+  // resolvedAt idêntico de propósito: dois workers no mesmo ms não podem
+  // fazer o merge ignorar o token renovado (era o flake do CI — esperado
+  // 0 renovações, vinha 1 quando as duas escritas caíam no mesmo ms).
+  const renewed = { ...warmEntry(fileId, 2 * 60 * 60 * 1000), resolvedAt: initial.resolvedAt };
   seedSharedCache({ [fileId]: renewed });
 
   // A varredura sincroniza antes e recheca o expiresAt: nada a renovar,

@@ -255,7 +255,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
   };
 
   return (
-    <div className={`fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 overflow-y-auto ${isNativeApp ? "bg-black/95" : "bg-black/60 backdrop-blur-md"}`}>
+    <div className={`fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 pt-[calc(var(--pi-safe-top)+0.75rem)] sm:pt-[calc(var(--pi-safe-top)+1.5rem)] overflow-y-auto ${isNativeApp ? "bg-black/95" : "bg-black/60 backdrop-blur-md"}`}>
       <div
         className={`${isNativeApp ? "bg-[#1c1c1e]/95" : "bg-[#1c1c1e]/80 backdrop-blur-3xl"} border border-white/10 w-full max-w-sm sm:max-w-md relative shadow-[0_8px_32px_rgba(0,0,0,0.5)] animate-fade-in my-auto max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-3rem)] overflow-y-auto overflow-x-hidden`}
         style={{ borderRadius: '28px' }}

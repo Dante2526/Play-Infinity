@@ -1145,6 +1145,8 @@ export function HomePage({
         />
         {/* Gradients to blend with background */}
         <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0a] via-[#0a0a0a]/60 to-black/40 pointer-events-none"></div>
+        {/* Topo imersivo: capa continua sob a status bar; gradiente só p/ legibilidade dos ícones */}
+        <div className="absolute inset-x-0 top-0 h-44 bg-gradient-to-b from-black/60 via-black/25 to-transparent pointer-events-none"></div>
         <div className="absolute inset-0 bg-gradient-to-r from-[#0a0a0a]/90 via-[#0a0a0a]/40 to-transparent hidden md:block pointer-events-none"></div>
 
         {/* Botões Laterais de Navegação do Destaque (Desktop & Tablet) */}

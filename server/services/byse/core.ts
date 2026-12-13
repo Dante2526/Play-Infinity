@@ -634,7 +634,11 @@ function syncFromSharedByseCache(force = false): void {
           const existing = byseResolveCache.get(k);
           // Merge por entrada (resolução mais nova vence), nunca o
           // arquivo inteiro sobrescrevendo o outro worker.
-          if (!existing || (existing.resolvedAt || 0) < (v.resolvedAt || 0)) {
+          // Empate de resolvedAt (dois workers no mesmo ms): vence o
+          // expiresAt maior — senão o token já renovado era ignorado
+          // e a varredura duplicava o PoW (flake do CI no mesmo ms).
+          if (!existing || (existing.resolvedAt || 0) < (v.resolvedAt || 0)
+            || ((existing.resolvedAt || 0) === (v.resolvedAt || 0) && (existing.expiresAt || 0) < v.expiresAt)) {
             byseResolveCache.set(k, v);
           }
         }

@@ -448,7 +448,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
   }
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] pb-10 sm:pb-16 pt-20 px-4 sm:px-8 relative">
+    <div className="min-h-screen bg-[#0a0a0a] pb-10 sm:pb-16 pt-[calc(var(--pi-safe-top)+5rem)] px-4 sm:px-8 relative">
       {/* Toast de Notificação de Renovação / Ação */}
       {actionSuccessToast && (
         <div className="fixed top-6 right-6 z-50 p-4 bg-emerald-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-emerald-500/40 flex items-center gap-3 animate-fade-in border border-emerald-400/30">

@@ -40,6 +40,24 @@ public class StatusBarPlugin extends Plugin {
     private static volatile Integer customPaddingBottom = null;
     private static volatile Integer customPaddingLeft = null;
     private static volatile Integer customPaddingRight = null;
+    // Insets reais das barras do sistema em dp (edge-to-edge imersivo):
+    // o topo NÃO vira padding nativo; o JS usa pra descer o header.
+    private static volatile int insetTopDp = 0;
+    private static volatile int insetBottomDp = 0;
+    private static volatile int insetLeftDp = 0;
+    private static volatile int insetRightDp = 0;
+
+    public static void setSystemBarInsetsDp(int top, int bottom, int left, int right) {
+        insetTopDp = top;
+        insetBottomDp = bottom;
+        insetLeftDp = left;
+        insetRightDp = right;
+    }
+
+    public static int getInsetTopDp() { return insetTopDp; }
+    public static int getInsetBottomDp() { return insetBottomDp; }
+    public static int getInsetLeftDp() { return insetLeftDp; }
+    public static int getInsetRightDp() { return insetRightDp; }
 
     public static boolean isBarsHidden() {
         return barsHidden;
@@ -118,8 +136,37 @@ public class StatusBarPlugin extends Plugin {
 
     @PluginMethod
     public void setStyle(PluginCall call) {
-        // Modern no-op: tema escuro/claro respeitado nativamente pelas barras do sistema
-        call.resolve();
+        // DARK = fundo escuro/capa => ícones do sistema CLAROS (HBO Max).
+        // LIGHT = fundo claro => ícones escuros.
+        if (getActivity() == null) {
+            call.resolve();
+            return;
+        }
+        String style = call.getString("style", "DARK");
+        boolean lightIcons = !"LIGHT".equalsIgnoreCase(style);
+        getActivity().runOnUiThread(() -> {
+            try {
+                Window window = getActivity().getWindow();
+                WindowInsetsControllerCompat controller =
+                        WindowCompat.getInsetsController(window, window.getDecorView());
+                if (controller != null) {
+                    controller.setAppearanceLightStatusBars(!lightIcons);
+                    controller.setAppearanceLightNavigationBars(!lightIcons);
+                }
+            } catch (Exception ignored) {}
+            call.resolve();
+        });
+    }
+
+    /** Insets das barras do sistema em dp p/ o JS posicionar o header. */
+    @PluginMethod
+    public void getInsets(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("top", insetTopDp);
+        ret.put("bottom", insetBottomDp);
+        ret.put("left", insetLeftDp);
+        ret.put("right", insetRightDp);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -468,8 +515,10 @@ public class StatusBarPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("visible", !barsHidden);
         ret.put("style", "DARK");
-        ret.put("color", "#000000");
+        ret.put("color", "#00000000");
         ret.put("overlays", true);
+        ret.put("insetTop", insetTopDp);
+        ret.put("insetBottom", insetBottomDp);
         ret.put("versionCode", getInstalledVersionCode());
         ret.put("versionName", getInstalledVersionName());
         call.resolve(ret);

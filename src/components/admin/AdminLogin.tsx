@@ -46,7 +46,7 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
   };
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] flex items-center justify-center p-4">
+    <div className="min-h-screen bg-[#0a0a0a] flex items-center justify-center p-4 pt-[calc(var(--pi-safe-top)+1rem)]">
       <div className="bg-[#1c1c1e]/80 backdrop-blur-3xl border border-white/10 w-full max-w-sm rounded-[28px] overflow-hidden shadow-[0_8px_32px_rgba(0,0,0,0.5)] p-8 sm:p-10 animate-fade-in">
         <div className="flex justify-center mb-6">
           <div className="w-16 h-16 bg-orange-500/10 rounded-full flex items-center justify-center">

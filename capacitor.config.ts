@@ -14,6 +14,14 @@ const config: CapacitorConfig = {
       // (sem isso, push com app aberto nunca aparece na status bar).
       presentationOptions: ["alert", "badge", "sound"]
     },
+    // Status bar imersiva (plugin local StatusBar): transparente sobre a
+    // capa, ícones claros. O efeito real é nativo (MainActivity
+    // EdgeToEdge + sem padding-top); aqui fica a intenção declarada.
+    StatusBar: {
+      style: "DARK",
+      overlaysWebView: true,
+      backgroundColor: "#00000000"
+    },
     SplashScreen: {
       launchShowDuration: 1500,
       launchAutoHide: true,

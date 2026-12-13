@@ -38,6 +38,7 @@ export interface StatusBarPluginInterface {
   setStyle?(options: any): Promise<void>;
   setBackgroundColor?(options: any): Promise<void>;
   getInfo?(): Promise<StatusBarInfo>;
+  getInsets?(): Promise<{ top: number; bottom: number; left: number; right: number }>;
   hideActionBar?(): Promise<void>;
   setWindowPadding?(options: { top?: number; bottom?: number; left?: number; right?: number; reset?: boolean }): Promise<void>;
   clearWebViewCache?(options?: { reload?: boolean }): Promise<void>;
@@ -52,7 +53,8 @@ export const StatusBar = registerPlugin<StatusBarPluginInterface>("StatusBar", {
     show: async () => {},
     setStyle: async () => {},
     setBackgroundColor: async () => {},
-    getInfo: async () => ({ visible: true, style: "DARK", color: "#000000", overlays: true, versionCode: 123, versionName: "1.4.91" }),
+    getInfo: async () => ({ visible: true, style: "DARK", color: "#00000000", overlays: true, versionCode: 123, versionName: "1.4.91" }),
+    getInsets: async () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
     hideActionBar: async () => {},
     setWindowPadding: async () => {},
     clearWebViewCache: async () => {},

@@ -527,7 +527,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   }, [refreshChannels, onCloseActiveChannel]);
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white pt-14 sm:pt-20 pb-28 md:pb-16 px-3 sm:px-4 md:px-8 max-w-7xl mx-auto w-full overflow-x-hidden">
+    <div className="min-h-screen bg-[#0a0a0a] text-white pt-[calc(var(--pi-safe-top)+3.5rem)] sm:pt-[calc(var(--pi-safe-top)+5rem)] pb-28 md:pb-16 px-3 sm:px-4 md:px-8 max-w-7xl mx-auto w-full overflow-x-hidden">
       {catalogueError && <p role="alert" className="text-amber-300 text-sm py-2">{catalogueError}</p>}
       {/* Toast de Notificação / Feedback de Ação */}
       {toastMsg && (

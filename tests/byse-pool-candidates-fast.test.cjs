@@ -39,9 +39,15 @@ test('pool: loaded warm source yields to a cold candidate (balancing preserved)'
 });
 
 test('pool: PT-BR tier beats warm legendado; warm latency comparison preserved',async()=>{
-  const pool=createMediaSourcePool({expensiveColdResolution:true,
+  // Relógio fake: a latência medida é wall-clock (now()-started) e delays
+  // reais de 1ms vs 40ms invertem sob runner lento/paralelo (o timer de 1ms
+  // dispara com dezenas de ms de atraso e o "fast" pontua pior que o
+  // "slow"). Avançar o relógio dentro do probe torna a latência exata
+  // (40 vs 1) sem esperar tempo real — invariante idêntica, determinística.
+  let clock=0;
+  const pool=createMediaSourcePool({expensiveColdResolution:true,now:()=>clock,
     resolve:async id=>'https://cdn.invalid/'+id+'.m3u8',
-    probe:async url=>{await delay(String(url).includes('slow')?40:1);return true},
+    probe:async url=>{clock+=String(url).includes('slow')?40:1;return true},
   });
   assert.equal((await pool.select([src('leg','Legendado')])).fileId,'leg');
   assert.equal((await pool.select([src('leg','Legendado'),src('dub')])).fileId,'dub','dublado cold is resolved before accepting warm legendado');

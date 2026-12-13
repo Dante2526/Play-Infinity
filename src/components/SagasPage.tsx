@@ -48,6 +48,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0a] via-[#0a0a0a]/80 to-transparent" />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0a0a0a] via-[#0a0a0a]/60 to-transparent" />
+          <div className="absolute inset-x-0 top-0 h-44 bg-gradient-to-b from-black/60 via-black/25 to-transparent" />
         </div>
 
         <div className="relative w-full p-4 sm:p-8 lg:p-12 pb-16 sm:pb-20 lg:pb-24 z-10 flex flex-col md:flex-row gap-6 sm:gap-8 items-start md:items-end">

@@ -78,6 +78,7 @@ import { safeSessionStorage, safeLocalStorage, clearLocalUserData } from "./util
 import { useSmartTV } from "./hooks/useSmartTV";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
+import { applyNativeInsets } from "./utils/safeArea";
 import { setupFcmTokenRefreshListener } from "./services/pushNotifications";
 import { captureReferralFromUrl, captureAcquisitionSourceFromUrl } from "./services/referralService";
 import {
@@ -317,6 +318,24 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     StatusBar.hideActionBar?.().catch(() => {});
+    // Status bar imersiva estilo HBO Max: transparente sobre a capa,
+    // ícones claros; a altura da barra vira --pi-native-top pro header
+    // descer abaixo do relógio/ícones sem faixa escura separada.
+    StatusBar.setStyle?.({ style: "DARK" }).catch(() => {});
+    const syncInsets = (detail?: any) => {
+      if (detail && typeof detail.top === "number") {
+        applyNativeInsets(document.documentElement, detail);
+        return;
+      }
+      StatusBar.getInsets?.()
+        .then((insets) => applyNativeInsets(document.documentElement, insets))
+        .catch(() => {});
+    };
+    syncInsets();
+    const onInsets = (e: Event) => syncInsets((e as CustomEvent).detail);
+    window.addEventListener("piInsetsChanged", onInsets);
+    window.addEventListener("resize", syncInsets);
+    window.addEventListener("orientationchange", syncInsets);
     const handleFullscreen = async () => {
       if (document.fullscreenElement) {
         await StatusBar.hide().catch(() => {});
@@ -329,6 +348,9 @@ export default function App() {
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreen);
       document.removeEventListener('webkitfullscreenchange', handleFullscreen);
+      window.removeEventListener("piInsetsChanged", onInsets);
+      window.removeEventListener("resize", syncInsets);
+      window.removeEventListener("orientationchange", syncInsets);
     };
   }, []);
 
@@ -1006,7 +1028,7 @@ export default function App() {
         </div>
 
         {/* Top Branding (Visível apenas na tela de bloqueio) */}
-        <div className="relative z-10 w-full py-6 px-8 flex justify-between items-center">
+        <div className="relative z-10 w-full px-8 pb-6 pt-[calc(var(--pi-safe-top)+1.5rem)] flex justify-between items-center">
           <div className="font-black text-2xl tracking-tighter flex items-center select-none">
             <span className="text-white">Play</span>
             <span className="text-orange-500 ml-1">Infinity</span>
@@ -1170,7 +1192,7 @@ export default function App() {
 
       {/* MOBILE BRANDING ON TOP */}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
-      <div className="lg:hidden absolute top-3 left-0 w-full flex justify-between items-center px-4 z-50 pointer-events-none max-w-full">
+      <div className="lg:hidden absolute top-0 left-0 w-full flex justify-between items-center px-4 pb-7 pt-[calc(var(--pi-safe-top)+0.75rem)] z-50 pointer-events-none max-w-full bg-gradient-to-b from-black/60 via-black/25 to-transparent">
         <div 
           tabIndex={-1}
           data-no-tv-focus="true"
@@ -1386,7 +1408,7 @@ export default function App() {
 
       {/* MOBILE BOTTOM NAVIGATION (iOS FROSTED GLASS DOCK) */}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
-      <div className="lg:hidden fixed bottom-3 sm:bottom-6 left-1/2 -translate-x-1/2 w-[94%] max-w-sm sm:max-w-md z-50 pointer-events-none">
+      <div className="lg:hidden fixed bottom-[calc(var(--pi-safe-bottom)+0.75rem)] sm:bottom-[calc(var(--pi-safe-bottom)+1.5rem)] left-1/2 -translate-x-1/2 w-[94%] max-w-sm sm:max-w-md z-50 pointer-events-none">
         <nav className="relative bg-black/40 backdrop-blur-2xl backdrop-saturate-150 border border-white/15 rounded-full px-2 py-1.5 flex items-center justify-around shadow-[0_12px_36px_rgba(0,0,0,0.5),inset_0_1px_1px_rgba(255,255,255,0.2)] pointer-events-auto">
           <div className="flex items-center justify-between w-full">
             <NavItem onClick={() => navigateTo({ type: 'home' })} icon={<Home />} label="Início" isActive={viewState.type === 'home' || viewState.type === 'provider'} />

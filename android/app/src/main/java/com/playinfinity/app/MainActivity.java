@@ -20,6 +20,8 @@ import android.webkit.WebChromeClient;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
+import androidx.activity.SystemBarStyle;
+import android.graphics.Color;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.ViewCompat;
@@ -76,8 +78,12 @@ public class MainActivity extends BridgeActivity {
         // Assegura tema limpo sem ActionBar nativa duplicada
         setTheme(R.style.AppTheme_NoActionBar);
 
-        // Habilita Edge-to-Edge nativo para todas as versões do Android suportadas
-        EdgeToEdge.enable(this);
+        // Edge-to-Edge imersivo estilo HBO Max: capa continua por trás da
+        // status bar (transparente, ícones claros sobre a imagem).
+        // SystemBarStyle.dark = fundo escuro => ícones do sistema claros.
+        EdgeToEdge.enable(this,
+                SystemBarStyle.dark(Color.TRANSPARENT),
+                SystemBarStyle.dark(Color.TRANSPARENT));
 
         // Canal de notificacoes push (status bar): IMPORTANCE_HIGH pra aparecer
         // na bandeja com som/heads-up. O channelId casa com o payload do
@@ -113,16 +119,36 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Exception ignored) {}
 
-        // Ajusta insets no container de conteúdo para evitar sobreposição da UI
-        // em modo normal, zerando insets durante PiP e reprodução em tela cheia
+        // Insets edge-to-edge imersivo: TOPO SEM PADDING — o conteúdo (capa
+        // do hero) desenha por trás da status bar transparente, borda
+        // infinita estilo HBO Max. A altura da barra vai pro JS
+        // (--pi-native-top) pra header/logo/botões descerem abaixo dos
+        // ícones do sistema. Laterais (notch em paisagem) e base (nav bar /
+        // gesto) seguem com padding nativo: teclado e navegação intactos.
+        // PiP/fullscreen do player: tudo zero, como antes.
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content), (view, windowInsets) -> {
+            androidx.core.graphics.Insets insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+            );
+            float density = getResources().getDisplayMetrics().density;
+            StatusBarPlugin.setSystemBarInsetsDp(
+                    Math.round(insets.top / density),
+                    Math.round(insets.bottom / density),
+                    Math.round(insets.left / density),
+                    Math.round(insets.right / density));
+            try {
+                if (bridge != null) {
+                    bridge.triggerWindowJSEvent("piInsetsChanged",
+                            "{ \"top\": " + StatusBarPlugin.getInsetTopDp()
+                            + ", \"bottom\": " + StatusBarPlugin.getInsetBottomDp()
+                            + ", \"left\": " + StatusBarPlugin.getInsetLeftDp()
+                            + ", \"right\": " + StatusBarPlugin.getInsetRightDp() + " }");
+                }
+            } catch (Exception ignored) {}
             if (isInPictureInPictureMode() || StatusBarPlugin.isBarsHidden()) {
                 view.setPadding(0, 0, 0, 0);
             } else {
-                androidx.core.graphics.Insets insets = windowInsets.getInsets(
-                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
-                );
-                int top = StatusBarPlugin.getCustomPaddingTop() != null ? StatusBarPlugin.getCustomPaddingTop() : insets.top;
+                int top = StatusBarPlugin.getCustomPaddingTop() != null ? StatusBarPlugin.getCustomPaddingTop() : 0;
                 int bottom = StatusBarPlugin.getCustomPaddingBottom() != null ? StatusBarPlugin.getCustomPaddingBottom() : insets.bottom;
                 int left = StatusBarPlugin.getCustomPaddingLeft() != null ? StatusBarPlugin.getCustomPaddingLeft() : insets.left;
                 int right = StatusBarPlugin.getCustomPaddingRight() != null ? StatusBarPlugin.getCustomPaddingRight() : insets.right;
