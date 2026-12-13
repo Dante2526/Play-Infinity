@@ -162,11 +162,9 @@ import { triggerBysePrewarm, selectHomeBysePrewarmCandidates, shouldSkipHomeByse
 import {
   filterPersonalRecommendations,
   normalizePersonalType,
-  partitionContinueAndFinish,
   personalTitleKey,
   personalTitleKeys,
   pickBecauseYouWatchedSeeds,
-  selectFinishSoon,
   selectNewEpisodeCandidates,
 } from "../services/personalRows";
 
@@ -573,8 +571,8 @@ export function HomePage({
   // ─── Fileiras pessoais ────────────────────────────────────────────────
   // Sem histórico de reprodução: nenhuma fileira nova (Home intacta).
   // Um título em UMA fileira pessoal só (ver services/personalRows.ts):
-  // "terminar em ~30 min" sai do Continuar; novos episódios e "porque
-  // você assistiu" excluem histórico/favoritos/fileiras anteriores.
+  // novos episódios e "porque você assistiu" excluem
+  // histórico/favoritos/fileiras anteriores.
   const personalHistory = React.useMemo(
     () => (personalTick >= 0 ? getPlaybackHistory() : []),
     [personalTick, continueWatchingList]
@@ -585,16 +583,11 @@ export function HomePage({
     [hasPersonalHistory, personalTick]
   );
 
-  const { continueItems: personalContinueItems, finishItems: finishSoonItems } = React.useMemo(
-    () => partitionContinueAndFinish(
-      continueWatchingList,
-      hasPersonalHistory ? personalTitleKeys(selectFinishSoon(personalHistory)) : new Set<string>()
-    ),
-    [continueWatchingList, personalHistory, hasPersonalHistory]
-  );
+  // Sem fileira "pra terminar": tudo em andamento fica no Continuar.
+  const personalContinueItems = continueWatchingList;
   const displayedPersonalKeys = React.useMemo(
-    () => personalTitleKeys([...personalContinueItems, ...finishSoonItems]),
-    [personalContinueItems, finishSoonItems]
+    () => personalTitleKeys(personalContinueItems),
+    [personalContinueItems]
   );
 
   // Novos episódios: favoritos via notificações/cronograma existentes +
@@ -1672,9 +1665,7 @@ export function HomePage({
           </div>
         )}
 
-        {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px).
-            Títulos a ~30 min do fim saem daqui para a fileira própria
-            abaixo (mesmo card), sem duplicar título entre fileiras. */}
+        {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px) */}
         {personalContinueItems.length > 0 && (
           <ContinueWatchingRow
             items={personalContinueItems}
@@ -1686,18 +1677,6 @@ export function HomePage({
           />
         )}
 
-        {/* Pra terminar em ~30 min (mesmo card/play/menu do Continuar) */}
-        {finishSoonItems.length > 0 && (
-          <ContinueWatchingRow
-            title="Pra terminar em ~30 min"
-            items={finishSoonItems}
-            onPlay={onPlay}
-            onItemClick={onItemClick}
-            onRemoveItem={handleRemoveHistoryItem}
-            onMarkWatched={handleMarkHistoryWatched}
-            onPosterError={handlePosterError}
-          />
-        )}
 
         {/* Novos episódios das suas séries (favoritas + do histórico) */}
         {newEpisodeItems.length > 0 && (

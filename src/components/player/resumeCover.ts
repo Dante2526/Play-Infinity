@@ -71,7 +71,7 @@ export function resumeStageLabel(elapsedMs: number): string {
   if (elapsedMs < 2_500) return "Retomando…";
   if (elapsedMs < 6_000) return "Reconectando ao servidor…";
   if (elapsedMs < 12_000) return "Ainda carregando…";
-  return "A conexão está demorando mais que o normal…";
+  return "Só mais um instante, já vai começar…";
 }
 
 export function pauseBucket(pauseMs: number): string {

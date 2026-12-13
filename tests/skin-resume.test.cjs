@@ -52,7 +52,7 @@ test('pausa longa, limiar de spinner e estágio da retomada', async () => {
   assert.match(m.resumeStageLabel(700), /Retomando/);
   assert.match(m.resumeStageLabel(3_000), /Reconectando/);
   assert.match(m.resumeStageLabel(9_000), /carregando/i);
-  assert.match(m.resumeStageLabel(30_000), /demorando/);
+  assert.match(m.resumeStageLabel(30_000), /Só mais um instante/);
   assert.equal(m.pauseBucket(5_000), '<10s');
   assert.equal(m.pauseBucket(30_000), '10-60s');
   assert.equal(m.pauseBucket(120_000), '1-5m');

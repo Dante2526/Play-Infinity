@@ -141,18 +141,17 @@ test('mergeSimilarResults: recommendations primeiro, sem self/duplicado, com tet
 
 test('wiring Home: fileiras, ordem e dedup entre pessoais', () => {
   const home = read('src/pages/HomePage.tsx');
-  assert.match(home, /title="Pra terminar em ~30 min"/);
+  assert.doesNotMatch(home, /Pra terminar em ~30 min/);
   assert.match(home, /title="Novos episódios das suas séries"/);
   assert.match(home, /Porque você assistiu \$\{becauseRow\.seedTitle\}/);
-  assert.match(home, /partitionContinueAndFinish\(/);
+  assert.doesNotMatch(home, /partitionContinueAndFinish|finishSoonItems/);
   assert.match(home, /excludeKeys: displayedPersonalKeys/);
   assert.match(home, /getFavoriteEpisodeNotifications\(personalFavoriteIds\)/);
   assert.match(home, /fetchDynamicScheduleForFavorites\(historySeriesIds\)/);
   assert.match(home, /getSimilarRecommendations\(seedId, tmdbType\)/);
   assert.match(home, /getSimilarTitles\(seedId, tmdbType\)/);
-  // Continuar reaproveitado, sem duplicar com a fileira de terminar.
+  // Continuar com tudo em andamento (sem fileira de terminar).
   assert.match(home, /items=\{personalContinueItems\}/);
-  assert.match(home, /items=\{finishSoonItems\}/);
 });
 
 test('wiring Details: Parecido com esse só TMDB, clique abre detalhes', () => {

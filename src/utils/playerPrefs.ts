@@ -138,7 +138,7 @@ export function loadingStageLabel(elapsedMs: number, opts: { verifyingServers?: 
   if (elapsedMs < 2500) return "Conectando ao servidor…";
   if (elapsedMs < 6000) return "Carregando o vídeo…";
   if (elapsedMs < 12000) return "Quase lá — preparando a reprodução…";
-  return "A conexão está demorando mais que o normal…";
+  return "Só mais um instante, já vai começar…";
 }
 
 export function isSlowConnectionStall(stallMs: number): boolean {

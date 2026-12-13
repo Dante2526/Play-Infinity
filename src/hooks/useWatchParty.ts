@@ -2,14 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   WatchPartyError,
   createWatchRoom,
+  currentPartyUser,
   joinWatchRoom,
   leaveWatchRoom,
   publishWatchRoom,
+  sendWatchChatMessage,
+  subscribeWatchChat,
   subscribeWatchRoom,
 } from "../services/watchParty";
 import {
   WATCH_PARTY_PENDING_KEY,
   buildPartyLink,
+  canSendChatMessage,
   decideGuestSync,
   hostStateFromLocal,
   isRoomStale,
@@ -20,6 +24,7 @@ import {
   type LocalPlaybackSnapshot,
   type WatchPartyMedia,
   type WatchPartyPlaybackState,
+  type WatchPartyChatMessage,
   type WatchPartyRole,
   type WatchRoom,
 } from "../services/watchPartyLogic";
@@ -63,6 +68,12 @@ export interface WatchPartyUi {
   role: WatchPartyRole | null;
   error: string | null;
   notice: string | null;
+  /** Chat da sala (vazio fora da sala). */
+  messages: WatchPartyChatMessage[];
+  chatError: string | null;
+  /** uid próprio p/ alinhar as próprias mensagens; null fora da sala. */
+  selfUid: string | null;
+  sendChat: (text: string) => Promise<boolean>;
   create: () => Promise<void>;
   join: (codeInput: string) => Promise<void>;
   leave: () => Promise<void>;
@@ -94,6 +105,10 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   const [role, setRole] = useState<WatchPartyRole | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [messages, setMessages] = useState<WatchPartyChatMessage[]>([]);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [selfUid, setSelfUid] = useState<string | null>(null);
+  const lastChatSentAtRef = useRef(0);
 
   const codeRef = useRef<string | null>(null);
   const roleRef = useRef<WatchPartyRole | null>(null);
@@ -125,6 +140,10 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     setCode(null);
     setRoom(null);
     setRole(null);
+    setMessages([]);
+    setChatError(null);
+    setSelfUid(null);
+    lastChatSentAtRef.current = 0;
     setStatus("idle");
     if (message) setNotice(message);
   }, []);
@@ -146,6 +165,7 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       attemptedServerKeyRef.current = "";
       lastSeekAtRef.current = 0;
     }
+    void currentPartyUser().then((u) => setSelfUid(u.uid)).catch(() => setSelfUid(null));
     setCode(nextCode);
     setRoom(nextRoom);
     setRole(nextRole);
@@ -238,6 +258,40 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     );
     return unsubscribe;
   }, [code, resetLocal]);
+
+  // Chat: assina só dentro da sala; sair/trocar de sala desinscreve.
+  useEffect(() => {
+    if (!code) return;
+    const unsubscribe = subscribeWatchChat(
+      code,
+      (next) => { setMessages(next); setChatError(null); },
+      (err) => setChatError(err.message),
+    );
+    return unsubscribe;
+  }, [code]);
+
+  const sendChat = useCallback(async (rawText: string): Promise<boolean> => {
+    const currentCode = codeRef.current;
+    if (!currentCode) return false;
+    const decision = canSendChatMessage({
+      text: rawText,
+      nowMs: Date.now(),
+      lastSentAtMs: lastChatSentAtRef.current,
+    });
+    if (!decision.ok) {
+      if (decision.reason === "too-fast") setChatError("Calma aí — espera um instante pra mandar outra.");
+      return false;
+    }
+    lastChatSentAtRef.current = Date.now();
+    try {
+      await sendWatchChatMessage(currentCode, decision.text);
+      setChatError(null);
+      return true;
+    } catch (err) {
+      setChatError(err instanceof WatchPartyError ? err.message : "Não foi possível enviar a mensagem agora.");
+      return false;
+    }
+  }, []);
 
   // Anfitrião: publica ações + heartbeat (poll leve, sem tocar nos
   // handlers do player).
@@ -393,5 +447,5 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     ? buildPartyLink(window.location.origin, code)
     : null;
 
-  return { status, code, link, room, role, error, notice, create, join, leave };
+  return { status, code, link, room, role, error, notice, messages, chatError, selfUid, sendChat, create, join, leave };
 }

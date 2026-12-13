@@ -546,3 +546,90 @@ export function decideGuestSync(input: {
     status: actions.length ? "catching-up" : "synced",
   };
 }
+
+// ── Chat da sala ──────────────────────────────────────────────────────
+// Subcoleção watch_rooms/{code}/messages/{id}: mensagem é documento
+// próprio (não array na sala) p/ não disputar escrita com o heartbeat
+// do anfitrião nem reler a sala inteira a cada mensagem. Leitura é
+// limitada às últimas N (query desc + limit); documentos antigos
+// expiram com a sala (expiresAt p/ política TTL do Firestore, se
+// ativada) e nunca são listados além da janela.
+
+export const WATCH_PARTY_CHAT_MAX_CHARS = 500;
+export const WATCH_PARTY_CHAT_HISTORY_LIMIT = 50;
+/** Anti-spam por cliente: intervalo mínimo entre envios. */
+export const WATCH_PARTY_CHAT_MIN_INTERVAL_MS = 800;
+
+export interface WatchPartyChatMessage {
+  id: string;
+  uid: string;
+  name: string;
+  text: string;
+  /** serverTimestamp em ms; 0 enquanto o servidor não confirma. */
+  createdAtMs: number;
+  /** Escrita local ainda não confirmada pelo servidor. */
+  pending?: boolean;
+}
+
+/** Texto seguro p/ enviar/exibir: sem controle, espaços colapsados nas
+ *  bordas, teto de tamanho. Vazio => não envia. */
+export function sanitizeChatText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, WATCH_PARTY_CHAT_MAX_CHARS);
+}
+
+export function sanitizeChatMessage(id: unknown, raw: unknown): WatchPartyChatMessage | null {
+  if (typeof id !== "string" || !id || id.length > 128) return null;
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as Record<string, unknown>;
+  const uid = cleanString(m.uid, 128);
+  const text = sanitizeChatText(m.text);
+  if (!uid || !text) return null;
+  return {
+    id,
+    uid,
+    name: sanitizeDisplayName(m.name, "Convidado"),
+    text,
+    createdAtMs: clamp(timestampToMs(m.createdAt), 0, 4_102_444_800_000, 0),
+  };
+}
+
+/** Ordena (antiga -> nova), deduplica por id e mantém só a janela. */
+export function orderChatMessages(
+  messages: readonly WatchPartyChatMessage[],
+  limit: number = WATCH_PARTY_CHAT_HISTORY_LIMIT,
+): WatchPartyChatMessage[] {
+  const byId = new Map<string, WatchPartyChatMessage>();
+  for (const message of messages) {
+    if (!message?.id) continue;
+    const existing = byId.get(message.id);
+    // Confirmação do servidor (createdAtMs > 0) vence a cópia pendente.
+    if (!existing || (existing.createdAtMs === 0 && message.createdAtMs > 0)) {
+      byId.set(message.id, message);
+    }
+  }
+  const sorted = [...byId.values()].sort((a, b) => {
+    const at = a.createdAtMs || Number.MAX_SAFE_INTEGER;
+    const bt = b.createdAtMs || Number.MAX_SAFE_INTEGER;
+    return at === bt ? a.id.localeCompare(b.id) : at - bt;
+  });
+  const cap = Math.max(1, Math.floor(limit) || WATCH_PARTY_CHAT_HISTORY_LIMIT);
+  return sorted.slice(-cap);
+}
+
+/** Anti-spam puro: texto válido + intervalo mínimo desde o último envio. */
+export function canSendChatMessage(input: {
+  text: string;
+  nowMs: number;
+  lastSentAtMs: number;
+}): { ok: boolean; text: string; reason?: "empty" | "too-fast" } {
+  const text = sanitizeChatText(input.text);
+  if (!text) return { ok: false, text, reason: "empty" };
+  if (input.lastSentAtMs > 0 && input.nowMs - input.lastSentAtMs < WATCH_PARTY_CHAT_MIN_INTERVAL_MS) {
+    return { ok: false, text, reason: "too-fast" };
+  }
+  return { ok: true, text };
+}

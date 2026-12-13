@@ -1,6 +1,7 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useBackInterceptor } from "../../hooks/useBackInterceptor";
-import { Check, Copy, Link2, LogOut, Users, X } from "lucide-react";
+import { Check, Copy, Link2, LogOut, MessageCircle, Send, Users, X } from "lucide-react";
+import { WATCH_PARTY_CHAT_MAX_CHARS } from "../../services/watchPartyLogic";
 import type { WatchPartyUi } from "../../hooks/useWatchParty";
 
 // UI mínima da watch party dentro do palco do player: pílula discreta
@@ -18,6 +19,48 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPar
   useBackInterceptor(open, () => setOpen(false));
   const [joinCode, setJoinCode] = useState("");
   const [copied, setCopied] = useState<"code" | "link" | null>(null);
+  const [tab, setTab] = useState<"room" | "chat">("room");
+  const [draft, setDraft] = useState("");
+  const [unread, setUnread] = useState(0);
+  const [toast, setToast] = useState<{ id: string; name: string; text: string } | null>(null);
+  const seenMessageIdsRef = useRef<Set<string> | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatVisible = open && tab === "chat";
+
+  // Mensagem nova de outra pessoa: badge na pílula + toast curto sobre
+  // o vídeo (canto superior, longe de legenda/controles) quando o chat
+  // não está visível. Histórico inicial não vira toast/badge.
+  useEffect(() => {
+    const messages = party.messages;
+    if (seenMessageIdsRef.current === null) {
+      seenMessageIdsRef.current = new Set(messages.map((m) => m.id));
+      return;
+    }
+    const fresh = messages.filter((m) => !seenMessageIdsRef.current!.has(m.id));
+    for (const m of messages) seenMessageIdsRef.current.add(m.id);
+    const fromOthers = fresh.filter((m) => m.uid !== party.selfUid);
+    if (!fromOthers.length || chatVisible) return;
+    setUnread((n) => n + fromOthers.length);
+    const last = fromOthers[fromOthers.length - 1];
+    setToast({ id: last.id, name: last.name, text: last.text });
+    const timer = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(timer);
+  }, [party.messages, party.selfUid, chatVisible]);
+
+  useEffect(() => {
+    if (chatVisible) {
+      setUnread(0);
+      setToast(null);
+      const el = chatScrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [chatVisible, party.messages]);
+
+  const sendDraft = async () => {
+    const text = draft.trim();
+    if (!text) return;
+    if (await party.sendChat(text)) setDraft("");
+  };
   const inRoom = party.status === "host" || party.status === "guest";
   const busy = party.status === "busy";
   const participants = party.room?.participants ?? [];
@@ -44,24 +87,40 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPar
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-label={inRoom ? "Watch party ativa" : "Assistir junto"}
-        className="flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+        title={inRoom ? "Watch party ativa" : "Assistir junto"}
+        className="flex min-h-[36px] min-w-[36px] items-center justify-center gap-1.5 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
       >
         <Users className="h-4 w-4" aria-hidden="true" />
         {inRoom ? (
           <>
             <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
             <span>{participants.length || 1}</span>
+            {unread > 0 && (
+              <span className="flex min-w-[18px] items-center justify-center rounded-full bg-orange-600 px-1 text-[10px] font-black" aria-label={`${unread} mensagens não lidas`}>
+                {unread > 9 ? "9+" : unread}
+              </span>
+            )}
           </>
-        ) : (
-          <span className="hidden sm:inline">Assistir junto</span>
-        )}
+        ) : null}
       </button>
+
+      {!open && toast && (
+        <button
+          type="button"
+          onClick={() => { setOpen(true); setTab("chat"); }}
+          className="max-w-[260px] rounded-2xl border border-white/15 bg-black/80 px-3 py-2 text-left text-xs text-white shadow-2xl motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200 cursor-pointer"
+          aria-label={`Mensagem de ${toast.name}: ${toast.text}. Abrir chat`}
+        >
+          <span className="font-bold text-orange-300">{toast.name}: </span>
+          <span className="line-clamp-2">{toast.text}</span>
+        </button>
+      )}
 
       {open && (
         <div
           role="region"
           aria-label="Assistir junto"
-          className="w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-white/15 bg-neutral-950 p-3.5 text-white shadow-2xl"
+          className="max-h-[calc(100dvh-5rem)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950 p-3.5 text-white shadow-2xl"
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <p className="text-sm font-bold">Assistir junto</p>
@@ -162,6 +221,92 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPar
                   ))}
                 </ul>
               )}
+              <div className="mb-3 flex rounded-xl bg-white/5 p-1" role="tablist" aria-label="Sala e chat">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "room"}
+                  onClick={() => setTab("room")}
+                  className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-bold cursor-pointer ${tab === "room" ? "bg-white/15 text-white" : "text-neutral-400 hover:text-white"}`}
+                >
+                  Sala
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "chat"}
+                  onClick={() => setTab("chat")}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold cursor-pointer ${tab === "chat" ? "bg-white/15 text-white" : "text-neutral-400 hover:text-white"}`}
+                >
+                  <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  Chat{unread > 0 ? ` (${unread > 9 ? "9+" : unread})` : ""}
+                </button>
+              </div>
+
+              {tab === "chat" && (
+                <div className="mb-3">
+                  <div
+                    ref={chatScrollRef}
+                    className="mb-2 max-h-56 space-y-2 overflow-y-auto pr-1"
+                    aria-live="polite"
+                    aria-label="Mensagens da sala"
+                  >
+                    {party.messages.length === 0 && (
+                      <p className="py-3 text-center text-xs text-neutral-400">
+                        Nenhuma mensagem ainda. Manda um oi pra sala!
+                      </p>
+                    )}
+                    {party.messages.map((message) => {
+                      const mine = message.uid === party.selfUid;
+                      const time = message.createdAtMs > 0
+                        ? new Date(message.createdAtMs).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })
+                        : "";
+                      return (
+                        <div key={message.id} className={`flex ${mine ? "justify-end" : "justify-start"}`}>
+                          <div className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${mine ? "bg-orange-600 text-white" : "bg-white/10 text-neutral-100"}`}>
+                            {!mine && <p className="mb-0.5 font-bold text-orange-300">{message.name}</p>}
+                            <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                            {(time || message.pending) && (
+                              <p className={`mt-0.5 text-right text-[9px] ${mine ? "text-orange-100" : "text-neutral-400"}`}>
+                                {message.pending ? "enviando…" : time}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {party.chatError && (
+                    <p className="mb-2 text-xs leading-relaxed text-red-300" role="alert">{party.chatError}</p>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <label className="sr-only" htmlFor="watch-party-chat-input">Mensagem para a sala</label>
+                    <input
+                      id="watch-party-chat-input"
+                      value={draft}
+                      maxLength={WATCH_PARTY_CHAT_MAX_CHARS}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter") void sendDraft();
+                      }}
+                      placeholder="Mensagem…"
+                      autoComplete="off"
+                      className="min-w-0 flex-1 rounded-xl border border-white/15 bg-white/5 px-3 py-2.5 text-base text-white placeholder:text-neutral-500 focus:border-orange-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!draft.trim()}
+                      onClick={() => void sendDraft()}
+                      aria-label="Enviar mensagem"
+                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl bg-orange-600 text-white transition-colors hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                    >
+                      <Send className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => void party.leave()}

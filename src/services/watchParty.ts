@@ -11,17 +11,23 @@
 // mostra o erro no painel, nunca quebra a reprodução.
 
 import {
+  addDoc,
+  collection,
   deleteDoc,
   deleteField,
   doc,
   getDoc,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
 } from "firebase/firestore";
 import { auth, db } from "./firebase";
 import {
+  WATCH_PARTY_CHAT_HISTORY_LIMIT,
   WATCH_PARTY_COLLECTION,
   WATCH_PARTY_MAX_PARTICIPANTS,
   WATCH_PARTY_TTL_MS,
@@ -30,7 +36,10 @@ import {
   isRoomExpired,
   isValidPartyCode,
   normalizePartyCode,
+  orderChatMessages,
   participantEntry,
+  sanitizeChatMessage,
+  sanitizeChatText,
   sanitizeDisplayName,
   sanitizeWatchPartyMedia,
   sanitizeWatchPartyState,
@@ -38,6 +47,7 @@ import {
   type LocalPlaybackSnapshot,
   type WatchPartyMedia,
   type WatchPartyPlaybackState,
+  type WatchPartyChatMessage,
   type WatchPartyRole,
   type WatchRoom,
 } from "./watchPartyLogic";
@@ -263,6 +273,59 @@ export function subscribeWatchRoom(
         return;
       }
       onRoom(sanitizeWatchRoom(snap.data(), code));
+    },
+    (err) => onError(mapFirestoreError(err)),
+  );
+}
+
+
+// ── Chat da sala ──────────────────────────────────────────────────────
+// Subcoleção messages: escrita não disputa com o heartbeat da sala e
+// a leitura é só a janela das últimas mensagens. Regras exigem
+// participante da sala viva; sem regra publicada, erro honesto no
+// painel e o player segue normal.
+
+const chatRef = (code: string) => collection(db, WATCH_PARTY_COLLECTION, code, "messages");
+
+export async function sendWatchChatMessage(code: string, rawText: string): Promise<void> {
+  const text = sanitizeChatText(rawText);
+  if (!text || !isValidPartyCode(code)) return;
+  const { uid, name } = await currentPartyUser();
+  try {
+    await addDoc(chatRef(code), {
+      uid,
+      name,
+      text,
+      createdAt: serverTimestamp(),
+      expiresAt: new Date(Date.now() + WATCH_PARTY_TTL_MS),
+    });
+  } catch (err) {
+    throw mapFirestoreError(err);
+  }
+}
+
+export function subscribeWatchChat(
+  code: string,
+  onMessages: (messages: WatchPartyChatMessage[]) => void,
+  onError: (error: WatchPartyError) => void,
+): () => void {
+  if (!isValidPartyCode(code)) return () => {};
+  const q = query(
+    chatRef(code),
+    orderBy("createdAt", "desc"),
+    limit(WATCH_PARTY_CHAT_HISTORY_LIMIT),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const messages: WatchPartyChatMessage[] = [];
+      snap.forEach((docSnap) => {
+        const message = sanitizeChatMessage(docSnap.id, docSnap.data());
+        if (message) {
+          messages.push({ ...message, pending: docSnap.metadata.hasPendingWrites });
+        }
+      });
+      onMessages(orderChatMessages(messages));
     },
     (err) => onError(mapFirestoreError(err)),
   );

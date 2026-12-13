@@ -180,7 +180,7 @@ test('cobertura: spinner só após 600ms, sem failsafe de tempo e rótulo A segu
   // Sem expiração: em conexão lenta a imagem segura até playing/erro.
   assert.equal(transition.transitionCoverExpired, undefined);
   assert.equal(transition.TRANSITION_COVER_MAX_MS, undefined);
-  assert.match(transition.transitionStageLabel(30_000), /demorando/);
+  assert.match(transition.transitionStageLabel(30_000), /Só mais um instante/);
   assert.equal(transition.transitionCoverLabel(2, 3, 'O Começo'), 'A seguir: S2E3 — O Começo');
   assert.equal(transition.transitionCoverLabel(1, 2), 'A seguir: S1E2');
 });

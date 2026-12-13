@@ -237,5 +237,5 @@ export function seekStageLabel(elapsedMs: number): string {
   if (elapsedMs < 2_500) return "Carregando…";
   if (elapsedMs < 6_000) return "Buscando o trecho…";
   if (elapsedMs < 12_000) return "Ainda carregando…";
-  return "A conexão está demorando mais que o normal…";
+  return "Só mais um instante, já vai começar…";
 }

@@ -294,3 +294,55 @@ test('glue: Firestore realtime, sem e-mail no payload, degrada com erro tipado',
   assert.match(hook, /decideGuestSync\(/);
   assert.match(hook, /shouldPublishHostState\(/);
 });
+
+test('chat: sanitização limita tamanho e remove controle', () => {
+  assert.equal(party.sanitizeChatText('  oi sala  '), 'oi sala');
+  assert.equal(party.sanitizeChatText('a\u0000b\u001fc'), 'abc');
+  assert.equal(party.sanitizeChatText('x'.repeat(600)).length, party.WATCH_PARTY_CHAT_MAX_CHARS);
+  assert.equal(party.sanitizeChatText('   '), '');
+  assert.equal(party.sanitizeChatText(42), '');
+});
+
+test('chat: mensagem inválida é descartada, nome nunca é e-mail', () => {
+  assert.equal(party.sanitizeChatMessage('id1', { uid: '', text: 'oi' }), null);
+  assert.equal(party.sanitizeChatMessage('id1', { uid: 'u1', text: '  ' }), null);
+  const msg = party.sanitizeChatMessage('id1', {
+    uid: 'u1', name: 'alguem@exemplo.com', text: 'oi', createdAt: { seconds: 1700000000 },
+  });
+  assert.equal(msg.name, 'Convidado');
+  assert.equal(msg.createdAtMs, 1700000000000);
+});
+
+test('chat: ordenação antiga->nova, dedupe e janela limitada', () => {
+  const mk = (id, at) => ({ id, uid: 'u', name: 'N', text: id, createdAtMs: at });
+  const ordered = party.orderChatMessages([mk('c', 3), mk('a', 1), mk('b', 2), mk('b', 0)]);
+  assert.deepEqual(ordered.map((m) => m.id), ['a', 'b', 'c']);
+  const many = Array.from({ length: 80 }, (_, i) => mk(`m${i}`, i + 1));
+  const windowed = party.orderChatMessages(many);
+  assert.equal(windowed.length, party.WATCH_PARTY_CHAT_HISTORY_LIMIT);
+  assert.equal(windowed[0].id, 'm30');
+  // Pendente (sem timestamp) vai pro fim, não some.
+  assert.equal(party.orderChatMessages([mk('p', 0), mk('a', 1)]).at(-1).id, 'p');
+});
+
+test('chat: anti-spam por intervalo mínimo e texto vazio', () => {
+  assert.equal(party.canSendChatMessage({ text: 'oi', nowMs: 1000, lastSentAtMs: 0 }).ok, true);
+  const fast = party.canSendChatMessage({ text: 'oi', nowMs: 1200, lastSentAtMs: 1000 });
+  assert.equal(fast.ok, false);
+  assert.equal(fast.reason, 'too-fast');
+  assert.equal(party.canSendChatMessage({ text: 'oi', nowMs: 2000, lastSentAtMs: 1000 }).ok, true);
+  assert.equal(party.canSendChatMessage({ text: '  ', nowMs: 2000, lastSentAtMs: 0 }).reason, 'empty');
+});
+
+test('chat: regras só participante, campos fechados, imutável', () => {
+  const rules = read('firestore.rules');
+  assert.match(rules, /match \/messages\/\{messageId\}/);
+  assert.match(rules, /request\.auth\.uid in partyRoom\(\)\.participants/);
+  assert.match(rules, /hasOnly\(\["uid", "name", "text", "createdAt", "expiresAt"\]\)/);
+  assert.match(rules, /request\.resource\.data\.text\.size\(\) <= 500/);
+  assert.match(rules, /allow update, delete: if false;/);
+  assert.match(rules, /match \/system_settings\/\{docId\}/);
+  const glue = read('src/services/watchParty.ts');
+  assert.match(glue, /subscribeWatchChat/);
+  assert.match(glue, /orderBy\("createdAt", "desc"\)/);
+});

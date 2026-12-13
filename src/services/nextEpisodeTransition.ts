@@ -331,7 +331,7 @@ export function transitionStageLabel(elapsedMs: number): string {
   if (elapsedMs < 2_500) return "Preparando o próximo episódio…";
   if (elapsedMs < 6_000) return "Conectando ao servidor…";
   if (elapsedMs < 12_000) return "Quase lá — carregando o vídeo…";
-  return "A conexão está demorando mais que o normal…";
+  return "Só mais um instante, já vai começar…";
 }
 
 export function episodeCode(season: number, episode: number): string {

@@ -55,7 +55,7 @@ test('estágios de loading e stall de conexão lenta', () => {
   assert.match(loadingStageLabel(100, { verifyingServers: true }), /Verificando servidores/);
   assert.match(loadingStageLabel(100), /Conectando/);
   assert.match(loadingStageLabel(4000), /Carregando/);
-  assert.match(loadingStageLabel(20000), /demorando/);
+  assert.match(loadingStageLabel(20000), /Só mais um instante/);
   assert.equal(isSlowConnectionStall(7999), false);
   assert.equal(isSlowConnectionStall(8000), true);
 });
