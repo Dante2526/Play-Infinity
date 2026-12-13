@@ -37,6 +37,8 @@ interface LivePlayerControlsProps {
   volume: number;
   isFullscreen: boolean;
   showCastButton: boolean;
+  /** Embed cross-origin: play/mudo/volume não são controláveis daqui. */
+  isEmbedStream?: boolean;
   serverMenuProps: LiveServerMenuProps;
   onClose: () => void;
   onToggleChannelList: () => void;
@@ -65,6 +67,7 @@ export const LivePlayerControls: React.FC<LivePlayerControlsProps> = ({
   volume,
   isFullscreen,
   showCastButton,
+  isEmbedStream = false,
   serverMenuProps,
   onClose,
   onToggleChannelList,
@@ -173,8 +176,9 @@ style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
 
     <button
       onClick={onTogglePlay}
-      className="p-2 sm:p-3 rounded-full bg-orange-600 hover:bg-orange-500 text-white transition-all shadow-lg shadow-orange-600/40 hover:scale-105 cursor-pointer shrink-0"
-      title={isPlaying ? 'Pausar' : 'Reproduzir'}
+      disabled={isEmbedStream}
+      className="p-2 sm:p-3 rounded-full bg-orange-600 hover:bg-orange-500 text-white transition-all shadow-lg shadow-orange-600/40 hover:scale-105 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:scale-100"
+      title={isEmbedStream ? 'Play/pausa pelo player da fonte (embed)' : isPlaying ? 'Pausar' : 'Reproduzir'}
     >
       {isPlaying ? <Pause className="w-4 h-4 sm:w-5 sm:h-5 fill-white" /> : <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-white ml-0.5" />}
     </button>
@@ -191,8 +195,9 @@ style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
     <div className="flex items-center gap-1 sm:gap-2 ml-0.5 sm:ml-2 bg-white/5 hover:bg-white/10 px-1.5 sm:px-2.5 py-1.5 rounded-xl border border-white/5 transition-all shrink-0">
       <button
         onClick={onToggleMute}
-        className="p-1 rounded-lg hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0"
-        title={isMuted || volume === 0 ? 'Desmutar (M)' : 'Mutar (M)'}
+        disabled={isEmbedStream}
+        className="p-1 rounded-lg hover:bg-white/15 text-neutral-300 hover:text-white transition-all cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+        title={isEmbedStream ? 'Som pelo player da fonte (embed)' : isMuted || volume === 0 ? 'Desmutar (M)' : 'Mutar (M)'}
       >
         {isMuted || volume === 0 ? (
           <VolumeX className="w-4 h-4 sm:w-5 sm:h-5 text-red-400" />
@@ -209,13 +214,14 @@ style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
           min="0"
           max="1"
           step="0.01"
+          disabled={isEmbedStream}
           value={isMuted ? 0 : volume}
           onChange={onVolumeChange}
           style={{
             background: `linear-gradient(to right, #ea580c ${isMuted ? 0 : Math.round(volume * 100)}%, #404040 ${isMuted ? 0 : Math.round(volume * 100)}%)`
           }}
-          className="w-16 sm:w-20 md:w-32 accent-orange-500 cursor-pointer h-2 rounded-lg appearance-none transition-all"
-          title={`Volume: ${isMuted ? 0 : Math.round(volume * 100)}% (Use ↑ e ↓ para ajustar)`}
+          className="w-16 sm:w-20 md:w-32 accent-orange-500 cursor-pointer h-2 rounded-lg appearance-none transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+          title={isEmbedStream ? 'Volume pelo player da fonte (embed)' : `Volume: ${isMuted ? 0 : Math.round(volume * 100)}% (Use ↑ e ↓ para ajustar)`}
         />
 
         <span className="text-xs font-bold text-neutral-300 min-w-[34px] text-right tabular-nums select-none">

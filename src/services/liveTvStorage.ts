@@ -1,4 +1,4 @@
-import { LiveChannel, INITIAL_LIVE_CHANNELS, dedupeLiveServers, normalizeLiveSearchText } from '../data/liveChannels';
+import { LiveChannel, INITIAL_LIVE_CHANNELS, dedupeLiveServers, mergeCustomLiveServers, normalizeLiveSearchText } from '../data/liveChannels';
 import { getLocalChannelSettings, mergeChannelsWithSettings } from './liveChannelService';
 import { resolveChannelLogo } from '../utils/channelLogos';
 import { getLiveCatalogue } from './liveCatalogue';
@@ -133,16 +133,28 @@ export function getAllChannels(): LiveChannel[] {
       return false;
     }
     const hasBrokenUrl = c.servers?.some(s => typeof s.url === 'string' && (s.url.includes('plu-6102e04e9ab1db0007a980a1') || s.url.includes('mediatailor')));
-    // Se o canal estiver no catálogo oficial e tiver apenas 1 servidor antigo ou url problemática, prioriza o catálogo oficial atualizado
-    if (initialMap.has(c.id) && (hasBrokenUrl || (c.servers && c.servers.length < 2))) {
+    // URL descontinuada conhecida: descarta a cópia e usa o catálogo.
+    // (Servidor único custom não é mais descartado: o merge com refresh
+    // abaixo impede a cópia de congelar URL antiga.)
+    if (initialMap.has(c.id) && hasBrokenUrl) {
       return false;
     }
     return true;
   });
 
-  const customIds = new Set(validCustom.map(c => c.id));
-  const initialFiltered = baseChannels.filter(c => !customIds.has(c.id));
-  const combined = [...validCustom, ...initialFiltered];
+  // Cópia custom local de canal do catálogo NÃO substitui o canal
+  // inteiro (congelava URLs/tokens antigos para sempre): o catálogo
+  // atual é a base e os servidores custom entram mesclados com refresh
+  // (mergeCustomLiveServers). Canal só-custom continua entrando como
+  // está, na frente.
+  const customById = new Map(validCustom.map(c => [c.id, c]));
+  const mergedBase = baseChannels.map(base => {
+    const local = customById.get(base.id);
+    if (!local) return base;
+    return { ...base, servers: mergeCustomLiveServers(base.servers, local.servers), isCustom: true };
+  });
+  const customOnly = validCustom.filter(c => !initialMap.has(c.id));
+  const combined = [...customOnly, ...mergedBase];
 
   // Aplica bloqueios e servidores customizados configurados pelo admin no Firestore
   const settings = getLocalChannelSettings();

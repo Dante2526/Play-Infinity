@@ -13,8 +13,14 @@ const router = Router();
 router.get("/api/native-player", async (req, res) => {
   const videoUrl = req.query.url as string;
   if (!videoUrl) return res.status(400).send("Missing url parameter");
-
-  const encodedUrl = encodeURIComponent(videoUrl);
+  let parsedVideoUrl: URL;
+  try { parsedVideoUrl = new URL(videoUrl); } catch { return res.status(400).send("Invalid url parameter"); }
+  if (parsedVideoUrl.protocol !== "https:" && parsedVideoUrl.protocol !== "http:") {
+    return res.status(400).send("Invalid url parameter");
+  }
+  // JSON.stringify + escape de <: encodeURIComponent NÃO escapa apóstrofo
+  // e a URL era injetada entre aspas simples (XSS same-origin).
+  const encodedUrl = JSON.stringify(videoUrl).replace(/</g, "\\u003c");
 
   const html = `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -73,7 +79,7 @@ router.get("/api/native-player", async (req, res) => {
       sendStatus();
     }
 
-    var rawUrl = decodeURIComponent('${encodedUrl}');
+    var rawUrl = ${encodedUrl};
     window.__PI_SCRUB_SOURCE__ = { url: rawUrl, kind: /\\.m3u8(\\?|$)/i.test(rawUrl) ? 'hls' : 'mp4' };
     ${SCRUB_CAPTURE_SCRIPT}
     initVideo(rawUrl);

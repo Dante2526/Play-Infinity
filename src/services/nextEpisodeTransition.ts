@@ -398,3 +398,60 @@ export function buildTransitionTelemetry(input: {
     markerUsed: input.markerUsed === true,
   };
 }
+
+/** Janela em que um `ended` após troca de episódio/servidor é residual do
+ * frame anterior (o novo ainda nem confirmou playing). */
+export const ENDED_TRANSITION_GUARD_MS = 2_500;
+/** Seek p/ trás recente: `ended` tardio do ponto antigo não avança/marca. */
+export const ENDED_SEEK_BACK_GUARD_MS = 15_000;
+/** Clique/voz/N repetidos neste intervalo = mesmo avanço, não dois. */
+export const NEXT_ADVANCE_LATCH_MS = 2_500;
+
+export interface EndedAcceptanceInput {
+  /** Mesmo episódio+epoch já processou um ended (duplicado pula countdown). */
+  alreadyHandled: boolean;
+  msSinceTransition: number;
+  playbackConfirmed: boolean;
+  /** Restante no destino do último seek p/ trás (null = sem seek recente). */
+  seekBackRemainingSec: number | null;
+  msSinceSeekBack: number | null;
+  /** Restante conhecido pela última posição (null = duração desconhecida). */
+  remainingSec: number | null;
+}
+
+/**
+ * Aceita um `ended`? Não quando: duplicado do mesmo episódio/epoch;
+ * residual logo após a troca sem playing confirmado do frame novo; ou
+ * tardio após seek p/ trás p/ longe do fim (posição atual longe do fim
+ * também prova que o ended é do ponto antigo). Sem duração conhecida e
+ * sem seek, o ended continua sendo o sinal de fallback histórico.
+ */
+export function shouldAcceptEnded(input: EndedAcceptanceInput): boolean {
+  if (input.alreadyHandled) return false;
+  if (!input.playbackConfirmed && input.msSinceTransition < ENDED_TRANSITION_GUARD_MS) return false;
+  if (
+    input.seekBackRemainingSec !== null && input.seekBackRemainingSec > COUNTDOWN_LEAD_SECONDS + 5 &&
+    input.msSinceSeekBack !== null && input.msSinceSeekBack < ENDED_SEEK_BACK_GUARD_MS
+  ) return false;
+  // Restante isolado só prova stale quando é enorme (status esparso
+  // legítimo pode estar dezenas de segundos atrás do fim real).
+  if (input.remainingSec !== null && input.remainingSec > 180) return false;
+  return true;
+}
+
+/**
+ * Bloqueia avanço p/ próximo episódio durante countdown/transição
+ * (suprimido pelo modal: ele já vai avançar sozinho) e repetições do
+ * mesmo alvo dentro da janela do latch (clique duplo, voz+N, etc.).
+ */
+export function shouldBlockNextAdvance(input: {
+  suppressed?: boolean;
+  targetKey: string;
+  lastTargetKey: string;
+  lastAdvanceAtMs: number;
+  nowMs: number;
+}): boolean {
+  if (input.suppressed) return true;
+  return input.targetKey !== "" && input.targetKey === input.lastTargetKey &&
+    input.nowMs - input.lastAdvanceAtMs < NEXT_ADVANCE_LATCH_MS;
+}

@@ -6,6 +6,7 @@ const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const root = path.resolve(__dirname, '..');
 let transition;
 let credits;
@@ -26,8 +27,8 @@ before(async () => {
     credits = await load('src/services/creditsMarker');
   } catch {
     // Sem node_modules (checkout limpo): type-stripping nativo do Node.
-    transition = await import(path.join(root, 'src/services/nextEpisodeTransition.ts'));
-    credits = await import(path.join(root, 'src/services/creditsMarker.ts'));
+    transition = await import(pathToFileURL(path.join(root, 'src/services/nextEpisodeTransition.ts')).href);
+    credits = await import(pathToFileURL(path.join(root, 'src/services/creditsMarker.ts')).href);
   }
 });
 
@@ -247,7 +248,7 @@ test('sanidade: cedo demais, longo demais, end incoerente e duração divergente
   assert.equal(credits.validateCreditsMarker({ startSec: 1290, endSec: 1380 }, NaN), null);
 });
 
-test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem martelar', async () => {
+test('fetch mockado: sucesso valida e cacheia; falha transitória NÃO vira negativo', async () => {
   credits.clearCreditsMarkerMemoryCache();
   const store = new Map();
   const storage = {
@@ -275,13 +276,19 @@ test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem 
   const q2 = { tmdbId: 43, season: 1, episode: 1, durationSec: 1380 };
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 }), null);
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 2000 }), null);
-  assert.equal(failCalls, 1, 'negativo cacheado: fontes fora não são marteladas');
-  // Negativo vence em 7 dias e pode tentar de novo.
+  assert.equal(failCalls, 2, 'falha transitória não grava negativo de 7d: tenta de novo');
+  // Vazio definitivo (HTTP ok, sem segmento) cacheia negativo por 7 dias.
+  credits.clearCreditsMarkerMemoryCache();
+  let emptyCalls = 0;
+  const emptyFetcher = async () => { emptyCalls++; return { ok: true, json: async () => ({ segments: [] }) }; };
+  assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 3000 }), null);
+  assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 4000 }), null);
+  assert.equal(emptyCalls, 1, 'negativo definitivo cacheado não martela');
   assert.equal(
-    await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 + 8 * 24 * 3600 * 1000 }),
+    await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 3000 + 8 * 24 * 3600 * 1000 }),
     null,
   );
-  assert.equal(failCalls, 2, 'negativo vencido tenta a fonte de novo');
+  assert.equal(emptyCalls, 2, 'negativo vencido tenta a fonte de novo');
 });
 
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────

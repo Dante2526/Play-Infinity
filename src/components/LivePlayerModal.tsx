@@ -13,7 +13,7 @@ import {
   AlertCircle,
   Mic
 } from 'lucide-react';
-import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery } from '../data/liveChannels';
+import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
 import { CastModal } from './CastModal';
 import { detectConnectionQuality } from '../services/networkQuality';
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
@@ -76,6 +76,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const freezeReloadsRef = useRef(0);
   const lastFreezeReloadAtRef = useRef(0);
+  // Servidor único morto: reload com teto/backoff (nunca infinito).
+  const singleServerReloadsRef = useRef(0);
+  const lastSingleServerReloadAtRef = useRef(0);
+  const singleServerReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Embed 'dead' escolhido manualmente: auto-troca não desfaz na hora.
+  const manualEmbedOverrideRef = useRef<number | null>(null);
+  // Última posição conhecida na lista (prev/next com canal fora da lista).
+  const lastKnownChannelIndexRef = useRef(-1);
 
   // Ajuste automático de estabilidade para conexão (sem notificações intrusivas)
   const [isLowBandwidthMode, setIsLowBandwidthMode] = useState<boolean>(false);
@@ -91,9 +99,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Aviso transitório sobre troca automática de servidor (ex.: áudio Dolby
   // AC-3 sem suporte) — pill escura no topo do player, some sozinha.
   const [serverNotice, setServerNotice] = useState<string>('');
+  // Aviso de servidor (AC-3 etc.) não aparece sobre embed; aviso QUE É
+  // sobre o embed (controle indisponível, servidor morto) aparece.
+  const [serverNoticeOnEmbed, setServerNoticeOnEmbed] = useState<boolean>(false);
   const serverNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showServerNotice = useCallback((message: string, ms = 7000) => {
+  const showServerNotice = useCallback((message: string, ms = 7000, onEmbed = false) => {
     setServerNotice(message);
+    setServerNoticeOnEmbed(onEmbed);
     if (serverNoticeTimer.current) clearTimeout(serverNoticeTimer.current);
     serverNoticeTimer.current = setTimeout(() => setServerNotice(''), ms);
   }, []);
@@ -148,7 +160,21 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Limpa histórico de falhas ao trocar de canal
   useEffect(() => {
     failedServersRef.current.clear();
+    freezeReloadsRef.current = 0;
+    lastFreezeReloadAtRef.current = 0;
+    singleServerReloadsRef.current = 0;
+    lastSingleServerReloadAtRef.current = 0;
+    manualEmbedOverrideRef.current = null;
+    if (singleServerReloadTimerRef.current) {
+      clearTimeout(singleServerReloadTimerRef.current);
+      singleServerReloadTimerRef.current = null;
+    }
   }, [channel.id]);
+
+  // Desmonte: nenhum timer de reload pendente sobrevive ao modal.
+  useEffect(() => () => {
+    if (singleServerReloadTimerRef.current) clearTimeout(singleServerReloadTimerRef.current);
+  }, []);
 
   // Auto-hide controls
   const resetControlsTimeout = useCallback(() => {
@@ -184,7 +210,43 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Função centralizada para alternar de servidor automaticamente em caso de queda ou erro
   const switchToNextServer = useCallback((reason?: string) => {
     if (servers.length <= 1) {
+      // Servidor único morto NÃO recarrega para sempre: teto de 3
+      // reloads com backoff crescente (mesma política do freeze) e
+      // depois erro final com saída (tentar de novo / trocar de canal).
+      const action = decideLiveFreezeRecovery({
+        reloadsUsed: singleServerReloadsRef.current,
+        lastReloadAt: lastSingleServerReloadAtRef.current,
+        now: Date.now(),
+        hasAlternative: false,
+      });
+      if (action === 'error') {
+        console.warn(`[LivePlayer] Servidor único falhou repetidamente (${reason}). Parando reload automático.`);
+        setHasError(true);
+        setStreamHealth('error');
+        setIsLoading(false);
+        setIsBuffering(false);
+        setErrorMessage('O único servidor desta emissora está fora do ar no momento. Tente novamente em instantes ou troque de canal.');
+        return;
+      }
+      if (action === 'wait') {
+        // Backoff entre reloads: agenda o próximo em vez de martelar.
+        if (!singleServerReloadTimerRef.current) {
+          const waitMs = Math.max(1000, 30000 * singleServerReloadsRef.current - (Date.now() - lastSingleServerReloadAtRef.current));
+          console.log(`[LivePlayer] Servidor único falhou (${reason}). Novo reload em ${Math.round(waitMs / 1000)}s (backoff).`);
+          setIsLoading(true);
+          singleServerReloadTimerRef.current = setTimeout(() => {
+            singleServerReloadTimerRef.current = null;
+            singleServerReloadsRef.current += 1;
+            lastSingleServerReloadAtRef.current = Date.now();
+            setReloadNonce(prev => prev + 1);
+          }, waitMs);
+        }
+        return;
+      }
       console.log(`[LivePlayer] Servidor único falhou (${reason}). Recarregando master playlist...`);
+      singleServerReloadsRef.current += 1;
+      lastSingleServerReloadAtRef.current = Date.now();
+      setIsLoading(true);
       setReloadNonce(prev => prev + 1);
       return;
     }
@@ -232,6 +294,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       console.log('[LivePlayer] Conexão restaurada. Tentando reconectar transmissão...');
       failedServersRef.current.clear();
       freezeReloadsRef.current = 0;
+      singleServerReloadsRef.current = 0;
+      lastSingleServerReloadAtRef.current = 0;
       setHasError(false);
       setIsLoading(true);
       setSelectedServerIndex(0);
@@ -243,6 +307,25 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, []);
+
+  // Troca de canal EXTERNA (página de TV/mini player aberto, sem passar
+  // pelos handlers internos que resetavam o índice): servidor, status
+  // de embed e erro do canal anterior NÃO vazam para o novo. Ajuste em
+  // fase de render (padrão React) — re-renderiza antes do commit, sem
+  // iniciar o stream do servidor errado e sem remontar o elemento de vídeo.
+  const [serverChannelId, setServerChannelId] = useState<string>(channel.id);
+  if (serverChannelId !== channel.id) {
+    setServerChannelId(channel.id);
+    setSelectedServerIndex(0);
+    setEmbedStatus({});
+    setHasError(false);
+    setErrorMessage('');
+    setIsLoading(true);
+    setIsBuffering(false);
+    setIsPlaying(true);
+    setShowServerMenu(false);
+    setStreamHealth('connecting');
+  }
 
   // Determina a URL atual baseada no servidor selecionado e status de proxy
   const currentServer = servers[selectedServerIndex] || servers[0];
@@ -263,6 +346,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     failedServersRef,
     showServerNotice,
     switchToNextServer,
+    manualOverrideIndexRef: manualEmbedOverrideRef,
   });
 
   // Inicializa e carrega o stream com Hls.js com ABR 100% automático baseado na conexão
@@ -273,9 +357,18 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setErrorMessage('');
     setStreamHealth('connecting');
 
+    // Embed primeiro: com iframe montado o elemento de vídeo não existe e o
+    // retorno antecipado por video null deixava isLoading=true para
+    // sempre ("Sintonizando..." eterno após pausar HLS e trocar p/ embed).
+    if (isEmbedStream) {
+      setStreamHealth("online");
+      setIsLoading(false);
+      setIsBuffering(false);
+      setIsPlaying(true);
+      return;
+    }
     const video = videoRef.current;
     if (!video || !streamUrl) return;
-    if (isEmbedStream) { setStreamHealth("online"); setIsLoading(false); return; }
 
     // Só esquece os servidores que falharam após reprodução estável
     // comprovada (fragmento bufferizado + currentTime avançando ~10s).
@@ -309,6 +402,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       })) {
         liveFailuresCleared = true;
         failedServersRef.current.clear();
+        singleServerReloadsRef.current = 0;
+        lastSingleServerReloadAtRef.current = 0;
       }
     };
 
@@ -1005,23 +1100,63 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
   }, [streamUrl, channel.id, selectedServerIndex, reloadNonce, isDashStream]);
 
-  // Autoplay / Pause listener
-  const togglePlay = () => {
+  // Embed (iframe cross-origin): play/pausa/mudo/volume NÃO são
+  // controláveis daqui. Nada de no-op anunciando sucesso — avisa e
+  // devolve false para voz/teclado não confirmarem o que não fizeram.
+  const embedControlNotice = 'Neste servidor o controle é pelo player da fonte (embed).';
+  const togglePlay = (): boolean => {
+    if (isEmbedStream) {
+      showServerNotice(embedControlNotice, 5000, true);
+      return false;
+    }
     const video = videoRef.current;
-    if (!video) return;
+    if (!video) return false;
     if (video.paused) {
       video.play().then(() => setIsPlaying(true)).catch(() => {});
     } else {
       video.pause();
       setIsPlaying(false);
     }
+    return true;
+  };
+  const handleToggleMute = (): boolean => {
+    if (isEmbedStream) {
+      showServerNotice(embedControlNotice, 5000, true);
+      return false;
+    }
+    toggleMute();
+    return true;
+  };
+  const handleVolumeChangeGuarded = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isEmbedStream) return;
+    handleVolumeChange(e);
+  };
+  const adjustVolumeGuarded = (delta: number): boolean => {
+    if (isEmbedStream) {
+      showServerNotice(embedControlNotice, 5000, true);
+      return false;
+    }
+    adjustVolume(delta);
+    return true;
   };
 
   const { toggleFullscreen } = useLiveFullscreen({ containerRef, setIsFullscreen });
 
   const reloadStream = () => {
     failedServersRef.current.clear();
-    if (servers.length > 1) {
+    // Reload manual é a saída do teto automático: zera os contadores.
+    singleServerReloadsRef.current = 0;
+    lastSingleServerReloadAtRef.current = 0;
+    freezeReloadsRef.current = 0;
+    if (singleServerReloadTimerRef.current) {
+      clearTimeout(singleServerReloadTimerRef.current);
+      singleServerReloadTimerRef.current = null;
+    }
+    if (isEmbedStream) {
+      // Recarrega o MESMO embed (nonce entra no src do iframe) em vez
+      // de trocar de servidor ou ser no-op com servidor único.
+      setReloadNonce(prev => prev + 1);
+    } else if (servers.length > 1) {
       setSelectedServerIndex(prev => (prev + 1) % servers.length);
     } else {
       setReloadNonce(prev => prev + 1);
@@ -1032,21 +1167,30 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setStreamHealth('connecting');
   };
 
-  // Navegação de canais (Anterior / Próximo)
+  // Navegação de canais (Anterior / Próximo). Canal atual fora da
+  // lista (removido pelo Byte com o player aberto e snapshot já
+  // atualizado): resolve pela última posição conhecida, sem salto
+  // arbitrário para o primeiro/penúltimo da lista.
   const currentIndex = allChannels.findIndex(c => c.id === channel.id);
-  const handlePrevChannel = () => {
-    if (allChannels.length <= 1) return;
-    const nextIdx = (currentIndex - 1 + allChannels.length) % allChannels.length;
+  useEffect(() => {
+    if (currentIndex >= 0) lastKnownChannelIndexRef.current = currentIndex;
+  }, [currentIndex]);
+  const goAdjacentChannel = (direction: 1 | -1): boolean => {
+    if (allChannels.length === 0) return false;
+    if (allChannels.length === 1 && allChannels[0].id === channel.id) return false;
+    const nextIdx = resolveAdjacentChannelIndex({
+      listLength: allChannels.length,
+      currentIndex,
+      lastKnownIndex: lastKnownChannelIndexRef.current,
+      direction,
+    });
+    if (nextIdx < 0 || !allChannels[nextIdx]) return false;
     setSelectedServerIndex(0);
     onSelectChannel(allChannels[nextIdx]);
+    return true;
   };
-
-  const handleNextChannel = () => {
-    if (allChannels.length <= 1) return;
-    const nextIdx = (currentIndex + 1) % allChannels.length;
-    setSelectedServerIndex(0);
-    onSelectChannel(allChannels[nextIdx]);
-  };
+  const handlePrevChannel = () => { goAdjacentChannel(-1); };
+  const handleNextChannel = () => { goAdjacentChannel(1); };
 
   // ─────────────────────────────────────────────────────────────────────────
   // Voz no Live (one-shot pelo botão mic; NÃO remonta o elemento de vídeo: overlay
@@ -1076,12 +1220,19 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   }, []);
 
   const executeLiveVoiceCommand = (cmd: ParsedLiveVoiceCommand) => {
+    // Embed: play/pausa/mudo/volume não executam daqui — feedback
+    // honesto em vez de anunciar sucesso de um no-op.
+    if (isEmbedStream && ['PLAY', 'PAUSE', 'MUTE_ON', 'MUTE_OFF', 'VOLUME_UP', 'VOLUME_DOWN'].includes(cmd.action)) {
+      showVoiceFeedback(embedControlNotice, 'error');
+      resetControlsTimeout();
+      return;
+    }
     switch (cmd.action) {
       case 'NEXT_CHANNEL':
-        handleNextChannel();
+        if (!goAdjacentChannel(1)) { showVoiceFeedback('Sem outro canal na lista', 'error'); return; }
         break;
       case 'PREV_CHANNEL':
-        handlePrevChannel();
+        if (!goAdjacentChannel(-1)) { showVoiceFeedback('Sem outro canal na lista', 'error'); return; }
         break;
       case 'CHANNEL_BY_NAME': {
         const target = allChannels.find((c) => c.id === cmd.channelId);
@@ -1096,10 +1247,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
       case 'MUTE_ON':
         // Direcional: só silencia se ainda não estiver mudo (não é toggle)
-        if (!isMuted) toggleMute();
+        if (!isMuted) handleToggleMute();
         break;
       case 'MUTE_OFF':
-        if (isMuted) toggleMute();
+        if (isMuted) handleToggleMute();
         break;
       case 'FULLSCREEN':
         if (!isFullscreen) void toggleFullscreen();
@@ -1115,10 +1266,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         handleClose();
         break;
       case 'VOLUME_UP':
-        adjustVolume(0.1);
+        adjustVolumeGuarded(0.1);
         break;
       case 'VOLUME_DOWN':
-        adjustVolume(-0.1);
+        adjustVolumeGuarded(-0.1);
         break;
       case 'PLAY':
         if (!isPlaying) togglePlay();
@@ -1188,13 +1339,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         e.preventDefault();
         togglePlay();
       } else if (e.key === 'm') {
-        toggleMute();
+        handleToggleMute();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        adjustVolume(0.05);
+        adjustVolumeGuarded(0.05);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        adjustVolume(-0.05);
+        adjustVolumeGuarded(-0.05);
       } else if (e.key === 'f') {
         toggleFullscreen();
       } else if (e.key === 'ArrowLeft') {
@@ -1316,7 +1467,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             // detectores de sandbox e adapta o layout da página deles ao
             // nosso player. O fallback do proxy redireciona para a URL
             // original quando o servidor não consegue buscar a página.
-            src={`${proxyBase}/api/embed-player?url=${encodeURIComponent(currentServer.url || '')}`}
+            src={`${proxyBase}/api/embed-player?url=${encodeURIComponent(currentServer.url || '')}${reloadNonce > 0 ? `&_r=${reloadNonce}` : ''}`}
             className="w-full h-full"
             allow="autoplay; encrypted-media; picture-in-picture"
             // Sem allow-popups e sem allow-top-navigation: pop-ups e
@@ -1369,7 +1520,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         )}
 
         {/* Aviso transitório de troca automática de servidor (áudio AC-3 etc.) */}
-        {serverNotice && !isEmbedStream && (
+        {serverNotice && (!isEmbedStream || serverNoticeOnEmbed) && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-[90%] rounded-lg bg-black/85 border border-white/15 px-4 py-2 text-xs sm:text-sm text-white/90 shadow-lg pointer-events-none backdrop-blur-sm">
             {serverNotice}
           </div>
@@ -1385,7 +1536,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       </div>
 
       {/* Botão flutuante para ativar áudio se o navegador iniciar em mudo */}
-      {!isMiniPlayer && !isNativePiP && isMuted && !isLoading && !hasError && (
+      {!isMiniPlayer && !isNativePiP && !isEmbedStream && isMuted && !isLoading && !hasError && (
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -1399,7 +1550,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       )}
 
       {/* Spinner de Carregamento Inicial (Sintonizando canal) - Apenas antes do início do vídeo */}
-      {!isMiniPlayer && !isNativePiP && isLoading && !isPlaying && (
+      {!isMiniPlayer && !isNativePiP && !isEmbedStream && isLoading && !isPlaying && (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-xs pointer-events-none z-20">
           <div className="relative">
             <div className="w-16 h-16 rounded-full border-4 border-orange-500/20 border-t-orange-500 animate-spin"></div>
@@ -1443,6 +1594,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
               Tentar Novamente
             </button>
 
+            {allChannels.length > 1 && (
+              <button
+                onClick={handleNextChannel}
+                className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-neutral-200 font-semibold text-sm transition-all border border-white/10 cursor-pointer"
+              >
+                <Tv className="w-4 h-4 text-neutral-400" />
+                Trocar de Canal
+              </button>
+            )}
+
 
             {onEditChannel && (
               <button
@@ -1471,6 +1632,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         volume={volume}
         isFullscreen={isFullscreen}
         showCastButton={!isEmbedStream && !isDashStream && Boolean(streamUrl)}
+        isEmbedStream={isEmbedStream}
         serverMenuProps={{
           servers,
           currentServer,
@@ -1480,10 +1642,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           onToggleMenu: () => setShowServerMenu(prev => !prev),
           onSelectServer: (idx, isDead) => {
             freezeReloadsRef.current = 0;
+            singleServerReloadsRef.current = 0;
+            // Escolha manual de embed morto é respeitada (override);
+            // qualquer outra escolha limpa o override anterior.
+            manualEmbedOverrideRef.current = isDead ? idx : null;
             setSelectedServerIndex(idx);
             setShowServerMenu(false);
             if (isDead) {
-              showServerNotice(`Servidor ${idx + 1} sem sinal — tentando mesmo assim...`, 6000);
+              showServerNotice(`Servidor ${idx + 1} sem sinal — tentando mesmo assim...`, 6000, true);
             }
           },
         }}
@@ -1492,8 +1658,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         onPrevChannel={handlePrevChannel}
         onTogglePlay={togglePlay}
         onNextChannel={handleNextChannel}
-        onToggleMute={toggleMute}
-        onVolumeChange={handleVolumeChange}
+        onToggleMute={handleToggleMute}
+        onVolumeChange={handleVolumeChangeGuarded}
         onReloadStream={reloadStream}
         onOpenCast={() => setShowCastModal(true)}
         onToggleMiniPlayer={handleToggleMiniPlayer}

@@ -56,7 +56,14 @@ test('JSX movido não ficou duplicado na skin', () => {
 
 test('componentes novos são presentacionais (sem estado/efeitos/postMessage próprios)', () => {
   for (const [name, src] of Object.entries(components)) {
-    assert.doesNotMatch(src, /useState|useEffect|useRef|useCallback|useMemo/, `${name} sem hooks`);
+    // Overlays (Áudio/drawer/velocidade) podem ter ref + focus-trap
+    // (Escape/Voltar fecha só o overlay); estado/efeitos do núcleo, não.
+    assert.doesNotMatch(src, /useState|useEffect|useCallback|useMemo/, `${name} sem hooks de estado/efeito`);
+    if (!['SpeedMenu', 'EpisodeDrawer', 'AudioSubtitleModal'].includes(name)) {
+      assert.doesNotMatch(src, /useRef/, `${name} sem hooks`);
+    } else {
+      assert.match(src, /useFocusTrap\(dialogRef/, `${name} com focus-trap do overlay`);
+    }
     assert.doesNotMatch(src, /\.postMessage\(/, `${name} não fala postMessage`);
     assert.doesNotMatch(src, /const \[playerStatus|const sendCommand|const handleMessage/, `${name} sem núcleo`);
   }

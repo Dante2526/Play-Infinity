@@ -9,21 +9,26 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const esbuild = require('esbuild');
 const Module = require('node:module');
 
 const root = path.resolve(__dirname, '..');
-const cacheFile = path.join(root, 'data', 'byse-resolve-cache.json');
-let cacheBackup = null;
+// Isolamento: o core resolve o cache compartilhado a partir de
+// process.cwd() na carga do módulo. Compilar com cwd num tmp exclusivo
+// isola este arquivo do data/byse-resolve-cache.json real e do
+// byse-shared-cache.test.cjs em paralelo — sem tocar no produto nem
+// apagar/restaurar arquivo real (antes os dois disputavam o mesmo JSON).
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'byse-prewarm-cache-'));
+const cacheFile = path.join(tmpDir, 'data', 'byse-resolve-cache.json');
 let api;
 
 before(async () => {
   // isTestEnv do core só libera o cache compartilhado com esta flag.
   process.env.TEST_SHARED_CACHE = '1';
   delete process.env.NODE_APP_INSTANCE;
-  try { cacheBackup = fs.readFileSync(cacheFile, 'utf8'); } catch { cacheBackup = null; }
-  try { fs.unlinkSync(cacheFile); } catch {}
+  assert.ok(!cacheFile.startsWith(root), 'cache de teste fora do repo');
 
   const out = await esbuild.build({
     stdin: {
@@ -56,17 +61,16 @@ before(async () => {
   const mod = new Module(filename, module);
   mod.filename = filename;
   mod.paths = module.paths;
-  mod._compile(out.outputFiles[0].text, filename);
+  const prevCwd = process.cwd();
+  process.chdir(tmpDir);
+  try { mod._compile(out.outputFiles[0].text, filename); } finally { process.chdir(prevCwd); }
   api = mod.exports;
 });
 
 after(() => {
   delete process.env.TEST_SHARED_CACHE;
   delete process.env.NODE_APP_INSTANCE;
-  try {
-    if (cacheBackup === null) fs.unlinkSync(cacheFile);
-    else fs.writeFileSync(cacheFile, cacheBackup);
-  } catch {}
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 function seedSharedCache(entries) {

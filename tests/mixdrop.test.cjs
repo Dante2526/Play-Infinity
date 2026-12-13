@@ -395,9 +395,17 @@ test('ended or paused videos are not reloaded by the recovery timer', () => {
   }
 });
 
+// Embed no formato packer Dean Edwards REAL (payload + dicionário):
+// o servidor não executa mais JS do upstream (parser puro), então a
+// fixture sintética antiga `eval(...{return "..."})` não resolve.
+// Tokens y/z (índices 34/35 em base 36) viram wurl/MDCore no unpack.
+function packedEmbed(url) {
+  const dict = '|'.repeat(34) + 'wurl|MDCore';
+  return `<script>eval(function(p,a,c,k,e,d){return p}('z.y=${JSON.stringify(url)};',36,36,'${dict}'.split('|'),0,{}))</script>`;
+}
+
 async function playerHtml() {
-  const source = 'MDCore.wurl=' + JSON.stringify(mediaUrl) + ';';
-  const packed = '<title>MixDrop - Watch fixture</title><script>eval(function(p,a,c,k,e,d){return ' + JSON.stringify(source) + ';}("x",1,1,"",0,{}))</script>';
+  const packed = '<title>MixDrop - Watch fixture</title>' + packedEmbed(mediaUrl);
   global.fetch = async url => {
     assert.ok(new URL(url).pathname.endsWith('/originalEmbedId'));
     return new Response(packed);
@@ -417,8 +425,7 @@ test('generated iframe keeps the original embed ID when the CDN filename differs
 test('router renews using the explicit original embed ID, sharing concurrent refreshes', async () => {
   let embedRequests = 0;
   const freshUrl = 'https://renewed.mxcontent.net/v2/different-object.mp4?fresh=1';
-  const source = 'MDCore.wurl=' + JSON.stringify(freshUrl) + ';';
-  const packed = '<script>eval(function(p,a,c,k,e,d){return ' + JSON.stringify(source) + ';}("x",1,1,"",0,{}))</script>';
+  const packed = packedEmbed(freshUrl);
   global.fetch = async url => {
     const parsed = new URL(url);
     if (parsed.hostname === 'mxdrop.top') {

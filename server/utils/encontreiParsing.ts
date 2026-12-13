@@ -50,22 +50,38 @@ export function cleanCatalogFileId(v: unknown): string | null {
   return t;
 }
 
-/** Extrai servidores de um playerData JSON com prioridade estrita PT-BR (servers_dub antes de servers_leg). */
-export function pickMixdrop(d: any): { mixdrop: string; streamtape?: string | null; doodstream?: string | null; byse?: string | null; audio: "Dublado" | "Legendado" } | null {
+/** Extrai servidores de um playerData JSON com prioridade estrita PT-BR
+ * POR PROVEDOR: servers_dub vence, mas provedor que só existe em
+ * servers_leg NÃO é descartado (antes o conjunto dub inteiro escondia
+ * byse/streamtape legendados). server_audio diz o áudio de cada um;
+ * `audio` é o melhor áudio presente (compat). */
+export function pickMixdrop(d: any): { mixdrop: string; streamtape?: string | null; doodstream?: string | null; byse?: string | null; audio: "Dublado" | "Legendado"; server_audio: Record<string, "Dublado" | "Legendado"> } | null {
   if (!d || typeof d !== "object") return null;
   const extract = (raw: unknown) => {
     const s = String(raw || "").replace(/&amp;/g, "&");
-    const mixdrop = cleanCatalogFileId(s.match(/(?:^|&)mixdrop=([a-zA-Z0-9_-]+)/i)?.[1]) || "";
-    const streamtape = cleanCatalogFileId(s.match(/(?:^|&)streamtape=([a-zA-Z0-9_-]+)/i)?.[1]);
-    const doodstream = cleanCatalogFileId(s.match(/(?:^|&)doodstream=([a-zA-Z0-9_-]+)/i)?.[1]);
-    const byse = cleanCatalogFileId(s.match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1]);
-    return (mixdrop || streamtape || doodstream || byse) ? { mixdrop, streamtape, doodstream, byse } : null;
+    return {
+      mixdrop: cleanCatalogFileId(s.match(/(?:^|&)mixdrop=([a-zA-Z0-9_-]+)/i)?.[1]) || "",
+      streamtape: cleanCatalogFileId(s.match(/(?:^|&)streamtape=([a-zA-Z0-9_-]+)/i)?.[1]),
+      doodstream: cleanCatalogFileId(s.match(/(?:^|&)doodstream=([a-zA-Z0-9_-]+)/i)?.[1]),
+      byse: cleanCatalogFileId(s.match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1]),
+    };
   };
   const dub = extract(d.servers_dub);
-  if (dub) return { ...dub, audio: "Dublado" };
   const leg = extract(d.servers_leg);
-  if (leg) return { ...leg, audio: "Legendado" };
-  return null;
+  const merged = {
+    mixdrop: dub.mixdrop || leg.mixdrop,
+    streamtape: dub.streamtape || leg.streamtape,
+    doodstream: dub.doodstream || leg.doodstream,
+    byse: dub.byse || leg.byse,
+  };
+  if (!merged.mixdrop && !merged.streamtape && !merged.doodstream && !merged.byse) return null;
+  const server_audio: Record<string, "Dublado" | "Legendado"> = {};
+  for (const provider of ["mixdrop", "streamtape", "doodstream", "byse"] as const) {
+    if (dub[provider]) server_audio[provider] = "Dublado";
+    else if (leg[provider]) server_audio[provider] = "Legendado";
+  }
+  const anyDub = Object.values(server_audio).includes("Dublado");
+  return { ...merged, audio: anyDub ? "Dublado" : "Legendado", server_audio };
 }
 
 /** Detecta o interstitial "Entre no nosso Discord" (wcchallenge) do encontrei.me sem confundir com cookie expirado do AJAX. */

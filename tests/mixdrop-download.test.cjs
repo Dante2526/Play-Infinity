@@ -38,9 +38,14 @@ const media = Buffer.from('0123456789abcdefghij');
 const mediaUrl = 'https://video.mxcontent.net/v2/download-object.mp4?fixture=1';
 // ATENÇÃO: mixdropMemoryCache é module-level e vive entre testes — cada teste
 // usa um fileId PRÓPRIO pra começar com cache frio (determinístico).
+// Embed no formato packer Dean Edwards REAL (payload + dicionário):
+// o servidor não executa mais JS do upstream (parser puro em
+// server/utils/packer.ts), então a fixture sintética antiga
+// `eval(...{return "..."})` não resolve. Tokens y/z (índices 34/35 em
+// base 36) viram wurl/MDCore no unpack — mesmo padrão de mixdrop.test.cjs.
 const packerFor = (url) => {
-  const source = 'MDCore.wurl=' + JSON.stringify(url) + ';';
-  return '<script>eval(function(p,a,c,k,e,d){return ' + JSON.stringify(source) + ';}("x",1,1,"",0,{}))</script>';
+  const dict = '|'.repeat(34) + 'wurl|MDCore';
+  return `<script>eval(function(p,a,c,k,e,d){return p}('z.y=${JSON.stringify(url)};',36,36,'${dict}'.split('|'),0,{}))</script>`;
 };
 
 let router, server, baseUrl;

@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { execFileSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 let markers;
@@ -28,12 +29,12 @@ before(async () => {
     } catch {
       try {
         // Sem node_modules: bun empacota (resolve imports relativos).
-        const tmp = path.join(os.tmpdir(), `playinfinity-${entry.replace(/\W/g, '-')}.cjs`);
+        const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'playinfinity-bun-')), 'bundle.cjs');
         execFileSync('bun', ['build', path.join(root, `${entry}.ts`), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
         delete require.cache[tmp];
         return require(tmp);
       } catch {
-        return import(path.join(root, `${entry}.ts`));
+        return import(pathToFileURL(path.join(root, `${entry}.ts`)).href);
       }
     }
   };
@@ -265,7 +266,7 @@ test('fetch: fontes em paralelo, uma fora do ar não derruba as outras; cache do
   assert.equal(entry.sourcesAgreeing.credits, 1);
 });
 
-test('fetch: todas as fontes falhando = vazio silencioso + negativo cacheado', async () => {
+test('fetch: todas as fontes falhando = vazio silencioso SEM cache negativo (transitório)', async () => {
   markers.clearEpisodeSegmentsMemoryCache();
   const store = new Map();
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
@@ -277,7 +278,7 @@ test('fetch: todas as fontes falhando = vazio silencioso + negativo cacheado', a
   assert.equal(result.credits, null);
   assert.equal(calls, 1, 'TMDB: só theintrodb');
   await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 2000 });
-  assert.equal(calls, 1, 'negativo cacheado não martela as fontes');
+  assert.equal(calls, 2, 'falha transitória não grava negativo de 7d: tenta de novo');
 });
 
 // ── Botão/anti-seek/auto-skip (tracker puro) ─────────────────────────────

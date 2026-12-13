@@ -64,9 +64,18 @@ export const SCRUB_CAPTURE_SCRIPT = `
       } catch (e) {}
     }
 
-    function cachePut(bucket, dataUrl) {
-      if (!cache[bucket]) cacheOrder.push(bucket);
-      cache[bucket] = dataUrl;
+    // Chave inclui a identidade da fonte: trocar de cópia/encode/
+    // episódio no mesmo iframe não pode servir frame da fonte anterior.
+    function cacheKey(bucket) {
+      var src = currentSource();
+      return (src ? src.kind + "|" + src.url : "none") + "|" + bucket;
+    }
+    // A chave é a da fonte do INÍCIO da captura (calculada no pump,
+    // síncrono com a leitura da fonte em capture): se a fonte trocar
+    // durante a captura, o frame antigo não entra sob a chave nova.
+    function cachePut(key, dataUrl) {
+      if (!cache[key]) cacheOrder.push(key);
+      cache[key] = dataUrl;
       while (cacheOrder.length > MAX_CACHE_ENTRIES) {
         delete cache[cacheOrder.shift()];
       }
@@ -81,6 +90,9 @@ export const SCRUB_CAPTURE_SCRIPT = `
         var u = new URL(s.url, window.location.href);
         if (u.origin !== window.location.origin) return null;
         if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+        // Marcador de scrub: proxies não penalizam/pinam a cópia
+        // principal por stall/abort desta captura descartável.
+        u.searchParams.set("__pi_scrub", "1");
         return { url: u.href, kind: s.kind === "hls" ? "hls" : "mp4" };
       } catch (e) {
         return null;
@@ -275,11 +287,13 @@ export const SCRUB_CAPTURE_SCRIPT = `
       if (busy || !pending) return;
       var req = pending;
       pending = null;
-      if (cache[req.bucket]) { reply(req, true, cache[req.bucket]); pump(); return; }
+      var key = cacheKey(req.bucket);
+      var hit = cache[key];
+      if (hit) { reply(req, true, hit); pump(); return; }
       busy = true;
       capture(req, function (ok, dataUrl) {
         busy = false;
-        if (ok && dataUrl) cachePut(req.bucket, dataUrl);
+        if (ok && dataUrl) cachePut(key, dataUrl);
         reply(req, ok, dataUrl);
         pump();
       });
@@ -294,7 +308,8 @@ export const SCRUB_CAPTURE_SCRIPT = `
         if (!isFinite(bucket) || bucket < 0 || Math.floor(bucket) !== bucket) return;
         if (typeof d.requestId !== "string" || !d.requestId || d.requestId.length > 64) return;
         var req = { bucket: bucket, requestId: d.requestId };
-        if (cache[bucket]) { reply(req, true, cache[bucket]); return; }
+        var hit = cache[cacheKey(bucket)];
+        if (hit) { reply(req, true, hit); return; }
         // Fila só do último pedido: substitui o pendente (descartado
         // em silêncio) sem interromper a captura em andamento.
         pending = req;

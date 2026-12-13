@@ -1,5 +1,8 @@
 export type CatalogueMediaSource = { fileId: string; source: 'encontrei' | 'vizer' | 'direct'; audio: string };
-type Measurement = { valid: boolean; latencyMs: number; directUrl: string | null; checkedAt: number };
+type Measurement = { valid: boolean; latencyMs: number; directUrl: string | null; checkedAt: number;
+  /** Admissão cheia: NÃO é fonte inválida — não penaliza, não cacheia
+   * como negativo e não autoriza trocar de camada de áudio. */
+  busy?: boolean };
 type Stats = { active: number; failures: number; cooldown: number; latencyMs: number; touched: number };
 const audioPriority = (audio: string) => /dublad|nacional|portugu|pt[-_ ]?br/i.test(audio) ? 0 : audio ? 2 : 1;
 
@@ -26,6 +29,8 @@ export function createMediaSourcePool(options: {
    * StreamTape) leave this off and keep the full parallel measurement —
    * racing copies and picking the fastest verified one is correct there. */
   expensiveColdResolution?: boolean;
+  /** Espera curta por slot de admissão antes de declarar busy. Padrão 2,5s. */
+  admissionWaitMs?: number;
 }) {
   const now = options.now || Date.now;
   const stats = new Map<string, Stats>();
@@ -34,6 +39,35 @@ export function createMediaSourcePool(options: {
   type Selected = CatalogueMediaSource & { directUrl: string };
   const prepared = new Map<string, { selected: Selected; expiresAt: number }>();
   let probing = 0, sequence = 0;
+  const admissionWaiters: Array<() => void> = [];
+  function releaseAdmission() {
+    probing--;
+    const next = admissionWaiters.shift();
+    if (next) next();
+  }
+  async function acquireAdmission(): Promise<boolean> {
+    if (probing < 6) { probing++; return true; }
+    const waitMs = Math.max(0, options.admissionWaitMs ?? 2500);
+    if (!waitMs) return false;
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const waiter = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        probing++;
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = admissionWaiters.indexOf(waiter);
+        if (idx >= 0) admissionWaiters.splice(idx, 1);
+        resolve(false);
+      }, waitMs);
+      admissionWaiters.push(waiter);
+    });
+  }
   function entry(id: string) {
     let value = stats.get(id);
     if (!value) {
@@ -65,9 +99,22 @@ export function createMediaSourcePool(options: {
     const cached = cache.get(id);
     if (cached && now() - cached.checkedAt < (cached.valid ? (options.ttlMs ?? 30000) : 5000)) return cached;
     if (pending.has(id)) return pending.get(id)!;
-    // Admission control: do not turn a burst of viewers into a scraping queue.
-    if (probing >= 6) return { valid: false, directUrl: null, latencyMs: 0, checkedAt: now() };
-    probing++;
+    // Admission control: fila curta por slot; cheia de verdade = busy
+    // (transitório), nunca "fonte inválida" — antes isso penalizava a
+    // cópia, cacheava negativo e derrubava a seleção pra camada de
+    // áudio errada/502 mesmo com fonte boa na camada certa.
+    const request = (async (): Promise<Measurement> => {
+      if (!(await acquireAdmission())) {
+        return { valid: false, busy: true, directUrl: null, latencyMs: 0, checkedAt: now() };
+      }
+      return measureAdmitted(id);
+    })();
+    pending.set(id, request);
+    try { return await request; } finally {
+      if (pending.get(id) === request) pending.delete(id);
+    }
+  }
+  async function measureAdmitted(id: string): Promise<Measurement> {
     const started = now(), controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = (async () => {
@@ -87,8 +134,8 @@ export function createMediaSourcePool(options: {
       report(id, result.valid, result.latencyMs);
       if (cache.size >= 1000) cache.delete(cache.keys().next().value!);
       cache.set(id, result); return result;
-    }).finally(() => { clearTimeout(timer); controller.abort(); pending.delete(id); probing--; });
-    pending.set(id, request); return request;
+    }).finally(() => { clearTimeout(timer); controller.abort(); releaseAdmission(); });
+    return request;
   }
   async function select(sources: CatalogueMediaSource[], exclude: string[] = []): Promise<Selected | null> {
     const unique = new Map<string, CatalogueMediaSource>();
@@ -141,6 +188,7 @@ export function createMediaSourcePool(options: {
         const capped = [...candidates]
           .sort((a, b) => score(a.fileId) - score(b.fileId))
           .slice(0, Math.max(1, options.maxCandidates ?? 6));
+        let sawBusy = false;
         const working = await new Promise<Array<{ source: CatalogueMediaSource; measurement: Measurement }>>(resolve => {
           const valid: Array<{ source: CatalogueMediaSource; measurement: Measurement }> = [];
           let settled = 0;
@@ -155,6 +203,7 @@ export function createMediaSourcePool(options: {
           for (const source of capped) {
             measure(source.fileId).then(measurement => {
               settled++;
+              if (measurement.busy) sawBusy = true;
               if (measurement.valid && measurement.directUrl) {
                 valid.push({ source, measurement });
                 if (valid.length === 1 && settled < capped.length) {
@@ -169,7 +218,9 @@ export function createMediaSourcePool(options: {
           }
           if (!capped.length) finish();
         });
-        if (!working.length) continue;
+        // Admissão cheia nesta camada ≠ camada inválida: erro transitório
+        // (null → 502/retry do chamador), nunca descer pra áudio errado.
+        if (!working.length) { if (sawBusy) return null; continue; }
         // Rotate close scores to distribute simultaneous starts rather than
         // routing every viewer to the first catalogue in an array.
         const offset = sequence++ % working.length;
@@ -182,6 +233,7 @@ export function createMediaSourcePool(options: {
       const cold = candidates.filter(source => !isWarm(source.fileId))
         .sort((a, b) => score(a.fileId) - score(b.fileId));
       const results = await Promise.all(warm.map(async source => ({ source, measurement: await measure(source.fileId) })));
+      let sawBusy = results.some(result => result.measurement.busy);
       const working = results.filter(result => result.measurement.valid && result.measurement.directUrl);
       // Rotate close scores to distribute simultaneous starts rather than
       // routing every viewer to the first catalogue in an array.
@@ -198,6 +250,7 @@ export function createMediaSourcePool(options: {
       // Serial cold resolution: one PoW at a time, stop at first valid.
       for (const source of cold) {
         const measurement = await measure(source.fileId);
+        if (measurement.busy) { sawBusy = true; break; }
         if (!measurement.valid || !measurement.directUrl) continue;
         if (bestWarm && score(bestWarm.source.fileId) <= score(source.fileId)) {
           return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
@@ -205,6 +258,7 @@ export function createMediaSourcePool(options: {
         return { ...source, directUrl: measurement.directUrl };
       }
       if (bestWarm) return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
+      if (sawBusy) return null; // transitório: não troca de camada de áudio
     }
     return null;
   }

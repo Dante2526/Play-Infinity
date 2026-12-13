@@ -40,8 +40,13 @@ function providerFetch(failing = new Set()) {
     if (url.hostname === 'mxdrop.top') {
       const id = url.pathname.split('/').at(-1);
       if (failing.has(id)) return new Response('Removed', { status: 404 });
-      const source = 'MDCore.wurl=' + JSON.stringify('https://video.mxcontent.net/' + id + '.mp4') + ';';
-      return new Response('<script>eval(function(p,a,c,k,e,d){return ' + JSON.stringify(source) + ';}("x",1,1,"",0,{}))</script>');
+      // Packer Dean Edwards REAL (payload + dicionário): o servidor usa
+      // parser puro (sem new Function), a fixture sintética antiga
+      // `eval(...{return "..."})` não resolve. Tokens y/z (34/35 base 36)
+      // viram wurl/MDCore — mesmo padrão de mixdrop.test.cjs.
+      const dict = '|'.repeat(34) + 'wurl|MDCore';
+      const mediaUrl = 'https://video.mxcontent.net/' + id + '.mp4';
+      return new Response(`<script>eval(function(p,a,c,k,e,d){return p}('z.y=${JSON.stringify(mediaUrl)};',36,36,'${dict}'.split('|'),0,{}))</script>`);
     }
     assert.equal(url.hostname, 'video.mxcontent.net'); assert.equal(options.headers.Range, 'bytes=0-1023');
     return new Response(mp4, { status: 206 });

@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { execFileSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 let seek;
@@ -29,12 +30,12 @@ before(async () => {
     } catch {
       try {
         // Sem node_modules: bun empacota (resolve imports relativos).
-        const tmp = path.join(os.tmpdir(), `playinfinity-${entry.replace(/\W/g, '-')}.cjs`);
+        const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'playinfinity-bun-')), 'bundle.cjs');
         execFileSync('bun', ['build', path.join(root, `${entry}.ts`), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
         delete require.cache[tmp];
         return require(tmp);
       } catch {
-        return import(path.join(root, `${entry}.ts`));
+        return import(pathToFileURL(path.join(root, `${entry}.ts`)).href);
       }
     }
   };

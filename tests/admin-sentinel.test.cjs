@@ -16,51 +16,35 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.match(content, /export function startAdminSentinel/, "Deve exportar startAdminSentinel");
   });
 
-  test("2. Lógica de cálculo de humor do Mascote Byte (Happy, Warning, Alert)", () => {
-    // Simulação pura da função de humor
-    function calculateMood(alerts) {
-      if (alerts.some((a) => a.level === "error")) return "alert";
-      if (alerts.length > 0) return "warning";
-      return "happy";
-    }
-
-    assert.strictEqual(calculateMood([]), "happy", "Sem alertas deve retornar happy");
-    assert.strictEqual(
-      calculateMood([{ id: "1", level: "warning" }]),
-      "warning",
-      "Alerta de warning deve retornar warning"
-    );
-    assert.strictEqual(
-      calculateMood([{ id: "1", level: "warning" }, { id: "2", level: "error" }]),
-      "alert",
-      "Qualquer erro deve priorizar humor alert"
-    );
+  test("2. Humor do Mascote Byte vem do status real (happy/warning/alert)", () => {
+    // Religado à produção: antes reimplementava calculateMood localmente.
+    // O mood é calculado em getSentinelStatus (adminSentinel.ts), sem
+    // função pura exportada — wiring sobre o fonte real, na ordem certa:
+    // error -> alert, qualquer alerta -> warning, senão happy.
+    const content = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(content, /let mood: SentinelStatus\["mood"\] = "happy";\s*if \(sorted\.some\(\(a\) => a\.level === "error"\)\) mood = "alert";\s*else if \(sorted\.length > 0\) mood = "warning";/);
   });
 
-  test("3. Prevenção de duplicidade e anti-spam (Cooldown de 2 horas)", () => {
-    const COOLDOWN_MS = 2 * 60 * 60 * 1000;
-    const history = new Map();
-
-    function shouldNotify(alertId, now, force = false) {
-      if (force) return true;
-      if (!history.has(alertId)) {
-        history.set(alertId, now);
-        return true;
-      }
-      const last = history.get(alertId) || 0;
-      if (now - last > COOLDOWN_MS) {
-        history.set(alertId, now);
-        return true;
-      }
-      return false;
-    }
-
-    const t0 = 1000000;
-    assert.strictEqual(shouldNotify("channel:premiere-1", t0), true, "Primeira notificação deve disparar");
-    assert.strictEqual(shouldNotify("channel:premiere-1", t0 + 1000 * 60 * 20), false, "Após 20 min (próxima bateria) deve bloquear anti-spam");
-    assert.strictEqual(shouldNotify("channel:premiere-1", t0 + 1000 * 60 * 60), false, "Após 1h deve bloquear anti-spam");
-    assert.strictEqual(shouldNotify("channel:premiere-1", t0 + 1000 * 60 * 121 * 1000), true, "Após 2h1min deve liberar novo push");
-    assert.strictEqual(shouldNotify("channel:premiere-1", t0 + 1000 * 60 * 122 * 1000, true), true, "Com forcePush deve liberar imediatamente");
+  test("3. Anti-spam por assinatura de estado (sem cooldown): mesmo estado não re-pusha", () => {
+    // Religado à produção: o cooldown de 2h foi substituído por assinatura
+    // de estado (letra E). alertStateSignature real é extraída e executada;
+    // needsPush é verificado por wiring.
+    const { loadProduction } = require("./_prod-extract.cjs");
+    const { alertStateSignature } = loadProduction("server/services/sentinelShared.ts", ["alertStateSignature"]);
+    const channel = { id: "channel:premiere-1", category: "tv", level: "error", metadata: {} };
+    assert.strictEqual(alertStateSignature(channel), "tv|error");
+    // Mesmo episódio/estado -> mesma assinatura -> needsPush falso.
+    assert.strictEqual(alertStateSignature({ ...channel }), alertStateSignature(channel));
+    // Mudança de nível/domínio/contagem muda a assinatura -> novo push.
+    assert.notStrictEqual(alertStateSignature({ ...channel, level: "warning" }), alertStateSignature(channel));
+    assert.strictEqual(
+      alertStateSignature({ id: "bug:pending_reports", category: "bug", level: "warning", metadata: { count: 3 } }),
+      "bug|warning|count:3"
+    );
+    const content = fs.readFileSync(path.join(__dirname, "..", "server", "services", "adminSentinel.ts"), "utf-8");
+    assert.match(content, /function needsPush\(alert: SentinelAlert, forcePush: boolean\): boolean \{\s*if \(forcePush\) return true;\s*const stored = notifiedState\.get\(alert\.id\);\s*if \(!stored\) return true;/);
+    assert.match(content, /return stored !== alertStateSignature\(alert\);/);
+    assert.strictEqual(/PUSH_COOLDOWN_MS/.test(content), false, "Sem re-push por cooldown");
   });
 
   test("4. Service Worker possui tratador de clique para abrir o painel admin na aba certa", () => {
@@ -308,9 +292,9 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     return exports;
   }
 
-  test("18. (A) Agrupamento por fonte/base e badge canais/grupos", () => {
+  test("18. (A) Agrupamento por fonte/base e badge canais/grupos", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const mk = (id, source, label, code, detectedAt) => ({
       id: `channel:${id}`, category: "tv", level: "error", title: id, message: "",
       detectedAt, metadata: { channelId: id, source, sourceLabel: label, statusCode: code, lastSeenAt: detectedAt + 1000 },
@@ -339,7 +323,7 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.doesNotMatch(widget, /Filtrar por fonte|Filtrar por status|Dispensar grupo/, "Sem categorias/filtros na UI");
   });
 
-  test("19. (B) Probe justo: hairpin local com timeout, 403/timeout inconclusivos, orçamento do proxy", async () => {
+  test("19. (B) Probe justo: hairpin local com timeout, 403/timeout inconclusivos, orçamento do proxy", async (t) => {
     const probeMod = loadTsModule("server/services/liveChannelProbe.ts", {
       process: { env: { PORT: "3000" } },
       AbortSignal,
@@ -349,7 +333,7 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
         return { ok: true, status: 200, json: async () => ({ success: true, url: "/api/live-stream-proxy?url=x&sig=y" }) };
       },
     });
-    if (!probeMod) return;
+    if (!probeMod) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     assert.ok(probeMod.PROBE_BUDGETS_MS.resolveLocalProxy >= 8000, "Timeout de resolução cobre deadline do resolver (8s)");
     assert.ok(probeMod.PROBE_BUDGETS_MS.viaLiveStreamProxy >= 8000, "Timeout via proxy cobre upstream do live-stream-proxy (8s)");
 

@@ -958,6 +958,140 @@ export function classifyDashError(detail: any): DashErrorClassification {
   return { critical: severity !== 1, manifestOrToken };
 }
 
+/**
+ * Chave de identidade do canal resistente a rename de sync: sem acento,
+ * sem pontuação/espaço e sem tokens de qualidade ("Globo HD", "Globo",
+ * "GloboNews" x "Globo News" colapsam; número do canal é mantido —
+ * "SporTV" ≠ "SporTV 2"). Bloqueio/removido gravado por id antigo
+ * (`saimo-<nome normalizado>`) continua casando depois que o sync
+ * renomeia o canal e o id muda — sem isso o canal bloqueado ressuscitava.
+ */
+const BLOCKED_KEY_QUALITY_TOKENS = new Set(['hd', 'fhd', 'full', 'uhd', '4k', 'sd', '1080p', '720p', 'ao', 'vivo', 'tv']);
+export function liveChannelIdentityKey(name: string): string {
+  return normalizeLiveSearchText(name || '')
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t && !BLOCKED_KEY_QUALITY_TOKENS.has(t))
+    .join('');
+}
+
+/** Nome embutido num id externo (`saimo-<nome url-encoded>`); null p/ id estático. */
+export function liveChannelNameFromExternalId(id: string): string | null {
+  if (!id || !id.startsWith('saimo-')) return null;
+  try {
+    return decodeURIComponent(id.slice('saimo-'.length));
+  } catch {
+    return id.slice('saimo-'.length);
+  }
+}
+
+/**
+ * Canal está bloqueado/oculto? Casa por id exato OU pela identidade do
+ * nome derivada de ids externos bloqueados (rename do sync muda o id,
+ * não a identidade). Id estático bloqueado só casa exato (o nome não é
+ * derivável do slug com segurança — "premiere-1" é "Premiere Clubes").
+ */
+export function isLiveChannelBlocked(
+  channel: { id: string; name: string },
+  blockedChannelIds: Iterable<string> | null | undefined,
+): boolean {
+  if (!channel || !blockedChannelIds) return false;
+  const blockedKeys = new Set<string>();
+  for (const blockedId of blockedChannelIds) {
+    if (blockedId === channel.id) return true;
+    const blockedName = liveChannelNameFromExternalId(blockedId);
+    if (blockedName) {
+      const key = liveChannelIdentityKey(blockedName);
+      if (key) blockedKeys.add(key);
+    }
+  }
+  const key = liveChannelIdentityKey(channel.name);
+  return !!key && blockedKeys.has(key);
+}
+
+/**
+ * Mescla a cópia custom de servidores (admin/local) com o catálogo
+ * atual SEM congelar URL antiga: a cópia salva é a lista inteira do
+ * momento da edição; quando o catálogo gira token/renomeia parâmetro,
+ * a entrada custom correspondente (mesmo nome) herda a URL/headers
+ * frescos do catálogo. Edição de verdade (outro host/path, servidor
+ * novo, ordem) é preservada.
+ *  - mesma rota interna (/api/external-channel, /api/bolodechocolate…):
+ *    URL do catálogo (parâmetro name/canal fresco após rename).
+ *  - mesmo host+path http(s): URL do catálogo (query/token fresco) +
+ *    referer/userAgent frescos, mantendo flags da cópia.
+ *  - resto: cópia como está.
+ */
+export function mergeCustomLiveServers(
+  catalogueServers: LiveServer[] | undefined | null,
+  customServers: LiveServer[] | undefined | null,
+): LiveServer[] {
+  const catalogue = dedupeLiveServers(catalogueServers);
+  const custom = dedupeLiveServers(customServers);
+  if (custom.length === 0) return catalogue;
+  if (catalogue.length === 0) return custom;
+  const usedCatalogue = new Set<number>();
+  const routeBase = (url: string) => (url.startsWith('/api/') ? url.split('?')[0] : null);
+  const hostPath = (url: string) => {
+    try {
+      const parsed = new URL(url);
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  return custom.map((entry) => {
+    const nameKey = normalizeLiveSearchText(entry.name || '');
+    const matchIndex = catalogue.findIndex(
+      (srv, idx) => !usedCatalogue.has(idx) && normalizeLiveSearchText(srv.name || '') === nameKey,
+    );
+    if (matchIndex < 0) return entry;
+    usedCatalogue.add(matchIndex);
+    const fresh = catalogue[matchIndex];
+    if (fresh.url === entry.url) {
+      // Mesma URL: headers/flags frescos do catálogo completam a cópia.
+      return {
+        ...entry,
+        ...(fresh.referer && !entry.referer ? { referer: fresh.referer } : {}),
+        ...(fresh.userAgent && !entry.userAgent ? { userAgent: fresh.userAgent } : {}),
+      };
+    }
+    const sameInternalRoute = routeBase(entry.url) && routeBase(entry.url) === routeBase(fresh.url);
+    const sameHostPath = hostPath(entry.url) && hostPath(entry.url) === hostPath(fresh.url);
+    if (sameInternalRoute || sameHostPath) {
+      return {
+        ...entry,
+        url: fresh.url,
+        ...(fresh.referer ? { referer: fresh.referer } : {}),
+        ...(fresh.userAgent ? { userAgent: fresh.userAgent } : {}),
+      };
+    }
+    return entry;
+  });
+}
+
+/**
+ * Índice do canal adjacente (prev/next). Canal atual FORA da lista
+ * (removido pelo Byte com o player aberto, snapshot atualizado): usa a
+ * última posição conhecida — next é quem ocupou o lugar dele, prev é o
+ * anterior a ele — em vez do salto arbitrário que currentIndex=-1
+ * produzia (next=primeiro da lista, prev=penúltimo).
+ */
+export function resolveAdjacentChannelIndex(input: {
+  listLength: number;
+  currentIndex: number;
+  lastKnownIndex: number;
+  direction: 1 | -1;
+}): number {
+  const { listLength, currentIndex, lastKnownIndex, direction } = input;
+  if (listLength <= 0) return -1;
+  if (currentIndex >= 0) {
+    return (currentIndex + direction + listLength) % listLength;
+  }
+  if (lastKnownIndex < 0) return direction === 1 ? 0 : listLength - 1;
+  if (direction === 1) return Math.min(lastKnownIndex, listLength - 1);
+  return lastKnownIndex <= 0 ? listLength - 1 : Math.min(lastKnownIndex - 1, listLength - 1);
+}
+
 export type EmbedProbeStatus = 'probing' | 'alive' | 'dead' | 'unknown';
 
 /** Falha do próprio probe (rede/HTTP inválido) é unknown, nunca dead. */

@@ -14,6 +14,7 @@ import {
   alertStateSignature,
   selectPruneNowTargets,
   selectAutoRemovalTargets,
+  AUTO_REMOVE_RECENT_WINDOW_MS,
   type AutoRemovalHeldSource,
   type PruneNowTarget,
   type AlertDismissal,
@@ -23,7 +24,7 @@ import {
 import { getEncontreiResolverStatus } from "./encontreiResolver";
 import { getVizerCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
-import { INITIAL_LIVE_CHANNELS } from "../../src/data/liveChannels";
+import { INITIAL_LIVE_CHANNELS, isLiveChannelBlocked } from "../../src/data/liveChannels";
 import { getPublicLiveChannels } from './externalCatalog';
 
 /**
@@ -178,6 +179,12 @@ const CHANNEL_FAILS_BEFORE_PUSH = 2;
 // da janela do breaker de fonte, letra B).
 const firstDetectedAt = new Map<string, number>();
 const confirmedDownSince = new Map<string, number>();
+// Última sondagem CONCLUSIVA de morte nesta instância (não persistido de
+// propósito): a remoção automática só remove quem foi re-sondado e
+// confirmado morto na bateria atual. Confirmação persistida restaurada
+// após restart/deploy NÃO está aqui — exige re-sondagem fresca antes de
+// remover (o canal pode ter voltado com o Sentinela fora).
+const lastConclusiveDeadAt = new Map<string, number>();
 const lastRealFailureAt = new Map<string, number>();
 const inconclusiveStreak = new Map<string, number>();
 const prunedRegistry = new Map<string, PrunedChannelRecord>();
@@ -272,6 +279,7 @@ function clearChannelEpisode(alertId: string): void {
   channelConsecutiveFails.delete(alertId);
   firstDetectedAt.delete(alertId);
   confirmedDownSince.delete(alertId);
+  lastConclusiveDeadAt.delete(alertId);
   lastRealFailureAt.delete(alertId);
   inconclusiveStreak.delete(alertId);
   notifiedState.delete(alertId);
@@ -1013,6 +1021,9 @@ function applyChannelOutcome(
   }
 
   if (res.inconclusive) {
+    // Inconclusivo revoga o frescor: sem prova conclusiva NESTA bateria,
+    // a remoção automática não usa confirmação de bateria anterior.
+    lastConclusiveDeadAt.delete(alertId);
     if (!firstDetectedAt.has(alertId)) firstDetectedAt.set(alertId, now);
     setSuspect(ch, res, "inconclusivo", now);
     if (res.reason === "breaker-fonte") {
@@ -1043,6 +1054,7 @@ function applyChannelOutcome(
   }
 
   // Morto conclusivo.
+  lastConclusiveDeadAt.set(alertId, now);
   inconclusiveStreak.delete(alertId);
   if (!firstDetectedAt.has(alertId)) firstDetectedAt.set(alertId, now);
   const detectedAt = firstDetectedAt.get(alertId) || now;
@@ -1205,22 +1217,124 @@ async function currentSourceTotals(): Promise<Record<string, number>> {
       // Sem leitura, denominador usa o catálogo inteiro (guarda mais frouxa).
     }
   }
-  const visible = getPublicLiveChannels().filter((ch) => !blockedIds.includes(ch.id));
+  const visible = getPublicLiveChannels().filter((ch) => !isLiveChannelBlocked(ch, blockedIds));
   return sourceTotalsOf(visible, customServersMap);
+}
+
+/** Alertas de canal com dispensa ativa do admin (auto-remoção respeita). */
+function dismissedChannelAlertIds(now: number): string[] {
+  const ids: string[] = [];
+  for (const alert of activeAlerts.values()) {
+    if (alert.category !== "tv" || !alert.id.startsWith("channel:")) continue;
+    if (isDismissalActive(dismissals.get(alert.id), alert, now)) ids.push(alert.id);
+  }
+  return ids;
+}
+
+/**
+ * Remoções automáticas recentes por fonte (guarda anti-tranches):
+ * registro reversível dentro da janela, exceto remoção manual do admin
+ * (decisão dele não segura a automação). Restaurado sai do registro.
+ */
+function recentlyRemovedBySource(now: number): Record<string, number> {
+  const bySource: Record<string, number> = {};
+  prunedRegistry.forEach((record) => {
+    if (record.manual) return;
+    if (now - record.prunedAt > AUTO_REMOVE_RECENT_WINDOW_MS) return;
+    bySource[record.source] = (bySource[record.source] || 0) + 1;
+  });
+  return bySource;
+}
+
+function autoRemovalSelection(sourceTotals: Record<string, number>, freshSince?: number) {
+  const now = Date.now();
+  enrichChannelAlertMetadata(Array.from(activeAlerts.values()));
+  return selectAutoRemovalTargets(Array.from(activeAlerts.values()), confirmedDownSince, {
+    sourceTotals,
+    alreadyPrunedIds: prunedRegistry.keys(),
+    dismissedAlertIds: dismissedChannelAlertIds(now),
+    recentlyRemovedBySource: recentlyRemovedBySource(now),
+    ...(typeof freshSince === "number"
+      ? {
+          freshAlertIds: Array.from(lastConclusiveDeadAt.entries())
+            .filter(([, at]) => at >= freshSince)
+            .map(([alertId]) => alertId),
+        }
+      : {}),
+  });
+}
+
+/**
+ * Re-sondagem fresca dos já confirmados persistidos ANTES da remoção no
+ * início da bateria: confirmação restaurada de restart/deploy não prova
+ * que o canal continua morto. Sonda só os alvos elegíveis (fora de
+ * fonte segurada/dispensados), concorrência maior que a bateria e
+ * deadline total — quem não for sondado a tempo NÃO é removido agora;
+ * a bateria normal sonda e a remoção do fim (com frescor) decide.
+ * Vivo na re-sondagem encerra o episódio; inconclusivo não remove.
+ */
+const REPROBE_CONCURRENCY = 6;
+const REPROBE_DEADLINE_MS = 120_000;
+async function reprobePersistedConfirmed(opts: {
+  channels: Array<{ id: string; name: string; servers?: Array<{ url: string; isEmbed?: boolean }> }>;
+  customServersMap: Record<string, Array<{ name: string; url: string }>>;
+  sourceTotals: Record<string, number>;
+  recovered: RecoveredChannel[];
+}): Promise<number> {
+  const startedAt = Date.now();
+  if (!pruneConfig.autoRemove || !isPrimaryInstance()) return startedAt;
+  const selection = autoRemovalSelection(opts.sourceTotals);
+  const byId = new Map(opts.channels.map((ch) => [ch.id, ch]));
+  const queue = selection.targets.filter((t) => byId.has(t.channelId));
+  if (queue.length === 0) return startedAt;
+  console.log(
+    `[AdminSentinel] Re-sondando ${queue.length} canal(is) já confirmado(s) antes da remoção automática (confirmação persistida não remove sem prova fresca).`
+  );
+  let probed = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(REPROBE_CONCURRENCY, queue.length) }, async () => {
+      while (queue.length > 0) {
+        if (Date.now() - startedAt > REPROBE_DEADLINE_MS) return;
+        const target = queue.shift();
+        if (!target) break;
+        const ch = byId.get(target.channelId);
+        if (!ch) continue;
+        const servers =
+          opts.customServersMap[ch.id] && opts.customServersMap[ch.id].length > 0
+            ? opts.customServersMap[ch.id]
+            : ch.servers || [];
+        if (!servers.some((s) => s.url && !s.isEmbed)) continue;
+        const res = await probeChannelServers(servers, probeLiveStreamUrl, false);
+        probed++;
+        if (res.providerDown || res.inconclusive || res.unknown) {
+          // Sem prova fresca de morte: não remove nesta rodada.
+          lastConclusiveDeadAt.delete(target.alert.id);
+          continue;
+        }
+        // Online encerra o episódio; morto conclusivo marca o frescor
+        // (modo manual: não infla o streak do ciclo de 20 min).
+        applyChannelOutcome({ id: ch.id, name: ch.name, servers }, res, "manual", Date.now(), opts.recovered);
+      }
+    })
+  );
+  if (queue.length > 0) {
+    console.warn(
+      `[AdminSentinel] Re-sondagem pré-remoção atingiu o deadline (${REPROBE_DEADLINE_MS / 1000}s): ${queue.length} canal(is) não removido(s) agora — a bateria decide com sondagem fresca.`
+    );
+  }
+  console.log(`[AdminSentinel] Re-sondagem pré-remoção concluída: ${probed} sondado(s).`);
+  return startedAt;
 }
 
 async function runAutoRemoval(opts: {
   skipPush: boolean;
   sourceTotals: Record<string, number>;
+  /** Só remove quem teve morte conclusiva sondada desde este instante. */
+  freshSince?: number;
 }): Promise<number> {
   if (!pruneConfig.autoRemove || !isPrimaryInstance()) return 0;
   const now = Date.now();
-  enrichChannelAlertMetadata(Array.from(activeAlerts.values()));
-  const selection = selectAutoRemovalTargets(
-    Array.from(activeAlerts.values()),
-    confirmedDownSince,
-    { sourceTotals: opts.sourceTotals, alreadyPrunedIds: prunedRegistry.keys() }
-  );
+  const selection = autoRemovalSelection(opts.sourceTotals, opts.freshSince);
 
   // Guarda anti-catástrofe: fonte inteira fora = alerta agregado, sem poda em massa.
   const heldKeys = new Set(selection.heldSources.map((h) => h.source));
@@ -1230,7 +1344,7 @@ async function runAutoRemoval(opts: {
         id: `system:source_outage:${held.source}`,
         category: "system",
         title: `🌐 Fonte ${held.sourceLabel} fora do ar`,
-        message: `${held.confirmedDown} de ${held.total} canais da fonte confirmados fora (${Math.round(held.ratio * 100)}%). Remoção automática segurada: parece queda da fonte, não canais mortos individuais.`,
+        message: `${held.confirmedDown} de ${held.total} canais da fonte confirmados fora (${Math.round(held.ratio * 100)}%${held.recentRemoved ? `, incluindo ${held.recentRemoved} removidos nas últimas 24h` : ""}). Remoção automática segurada: parece queda da fonte, não canais mortos individuais.`,
         level: "error",
         actionTab: "channels",
         actionUrl: "/admin?tab=channels",
@@ -1252,6 +1366,11 @@ async function runAutoRemoval(opts: {
   }
 
   if (selection.targets.length === 0) {
+    if (selection.deferredStale > 0) {
+      console.log(
+        `[AdminSentinel] Remoção automática: ${selection.deferredStale} confirmado(s) sem re-sondagem fresca nesta bateria — não removido(s) por confirmação antiga.`
+      );
+    }
     if (selection.heldSources.length > 0) {
       lastAutoRemoval = {
         count: lastAutoRemoval?.count || 0,
@@ -1298,7 +1417,7 @@ async function runAutoRemoval(opts: {
   return records.length;
 }
 
-async function runPruneSweep(skipPush: boolean): Promise<void> {
+async function runPruneSweep(skipPush: boolean, freshSince = 0): Promise<void> {
   if (!pruneConfig.enabled || pruneConfig.afterDays <= 0) return;
   const now = Date.now();
   const threshold = pruneConfig.afterDays * 24 * 60 * 60 * 1000;
@@ -1309,6 +1428,9 @@ async function runPruneSweep(skipPush: boolean): Promise<void> {
       if (!alert) return false;
       // Canal dispensado pelo admin não é podado por baixo dos panos.
       if (isDismissalActive(dismissals.get(alertId), alert, now)) return false;
+      // Nem por confirmação velha: exige morte conclusiva sondada nesta
+      // bateria (mesmo frescor da remoção automática).
+      if ((lastConclusiveDeadAt.get(alertId) || 0) < freshSince) return false;
       return true;
     })
     .sort((a, b) => a[1] - b[1])
@@ -1550,12 +1672,12 @@ interface DeferredRecheck {
   firstResult: SignalResult;
 }
 
-async function processDeferredRechecks(items: DeferredRecheck[], skipPush = false): Promise<void> {
+async function processDeferredRechecks(items: DeferredRecheck[], skipPush = false, freshSince = Date.now()): Promise<void> {
   if (items.length === 0) return;
   if (probingActive()) {
     // Outra bateria em curso: adia sem perder a re-sondagem.
     deferredRecheckTimer = setTimeout(() => {
-      processDeferredRechecks(items, skipPush).catch((err) =>
+      processDeferredRechecks(items, skipPush, freshSince).catch((err) =>
         console.warn("[AdminSentinel] Falha na re-sondagem diferida:", err)
       );
     }, 30_000);
@@ -1575,6 +1697,7 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
           if (!item) break;
           const res = await probeChannelServers(item.ch.servers, probeLiveStreamUrl, false);
           if (res.providerDown) {
+            lastConclusiveDeadAt.delete(`channel:${item.ch.id}`);
             console.log(`[AdminSentinel] Re-sondagem de ${item.ch.name}: provedor indisponível (inconclusivo).`);
             continue;
           }
@@ -1585,9 +1708,9 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
         }
       })
     );
-    await runAutoRemoval({ skipPush, sourceTotals: await currentSourceTotals() });
+    await runAutoRemoval({ skipPush, sourceTotals: await currentSourceTotals(), freshSince });
     await dispatchPushes({ forcePush: false, skipPush, recovered });
-    await runPruneSweep(skipPush);
+    await runPruneSweep(skipPush, freshSince);
   } catch (err: any) {
     console.warn("[AdminSentinel] Erro na re-sondagem diferida:", err?.message || err);
   } finally {
@@ -1596,13 +1719,13 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
   }
 }
 
-function scheduleDeferredRechecks(items: DeferredRecheck[], skipPush = false): void {
+function scheduleDeferredRechecks(items: DeferredRecheck[], skipPush = false, freshSince = Date.now()): void {
   if (items.length === 0) return;
   if (deferredRecheckTimer) clearTimeout(deferredRecheckTimer);
   console.log(`[AdminSentinel] ${items.length} canal(is) aguardando re-sondagem fora da janela do cache negativo (52s).`);
   deferredRecheckTimer = setTimeout(() => {
     deferredRecheckTimer = null;
-    processDeferredRechecks(items, skipPush).catch((err) =>
+    processDeferredRechecks(items, skipPush, freshSince).catch((err) =>
       console.warn("[AdminSentinel] Falha na re-sondagem diferida:", err)
     );
   }, RECHECK_AFTER_NEGATIVE_CACHE_MS);
@@ -1672,7 +1795,10 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     for (const alertId of Array.from(activeAlerts.keys())) {
       if (!alertId.startsWith("channel:")) continue;
       const chId = alertId.substring("channel:".length);
-      if (blockedIds.includes(chId) || !activeChannelIds.has(chId)) {
+      const chObj = liveChannels.find((c) => c.id === chId);
+      // Bloqueado casa também por identidade do nome: rename do sync muda
+      // o id e o canal bloqueado não ressuscita na sondagem/remoção.
+      if ((chObj && isLiveChannelBlocked(chObj, blockedIds)) || blockedIds.includes(chId) || !activeChannelIds.has(chId)) {
         clearChannelEpisode(alertId);
         ghostCleared++;
       }
@@ -1706,13 +1832,24 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       console.log("[AdminSentinel] Leitura de canais ocultos restaurada.");
     }
 
-    let visibleChannels = liveChannels.filter((ch) => !blockedIds.includes(ch.id));
+    let visibleChannels = liveChannels.filter((ch) => !isLiveChannelBlocked(ch, blockedIds));
     if (blockedIdsLoaded && pruneConfig.autoRemove) {
       // Já confirmados persistidos (ex.: os 73 atuais no primeiro deploy):
-      // saem logo no início da bateria, sem esperar re-sondagem nem botão.
+      // re-sondagem fresca direcionada ANTES de remover — confirmação de
+      // bateria anterior/restart não remove canal que já voltou. Quem
+      // confirmar morto agora sai já no início, sem esperar a bateria
+      // inteira nem botão; vivo/inconclusivo fica para a bateria normal.
+      const sourceTotals = sourceTotalsOf(visibleChannels, customServersMap);
+      const reprobeStartedAt = await reprobePersistedConfirmed({
+        channels: visibleChannels,
+        customServersMap,
+        sourceTotals,
+        recovered,
+      });
       await runAutoRemoval({
         skipPush,
-        sourceTotals: sourceTotalsOf(visibleChannels, customServersMap),
+        sourceTotals,
+        freshSince: reprobeStartedAt,
       });
       visibleChannels = visibleChannels.filter((ch) => !prunedRegistry.has(ch.id));
     }
@@ -1792,6 +1929,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
                   if (chObj && (chObj.servers?.[0]?.url || "").startsWith("/api/iptv/")) {
                     activeAlerts.delete(staleId);
                     notifiedState.delete(staleId);
+                    lastConclusiveDeadAt.delete(staleId);
                     clearedChannelAlerts++;
                   }
                 }
@@ -2018,13 +2156,18 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     // 4. PUSH (resumo + mudança de estado) E PODA
     // =========================================================================
     if (blockedIdsLoaded) {
+      // Fim da bateria: só remove quem esta bateria sondou e confirmou
+      // morto (freshSince = início da bateria). Confirmado antigo que
+      // ficou inconclusivo/sem sondagem agora não sai por confirmação
+      // velha; os diferidos decidem na re-sondagem fora do cache.
       await runAutoRemoval({
         skipPush,
         sourceTotals: sourceTotalsOf(visibleChannels, customServersMap),
+        freshSince: now0,
       });
     }
     await dispatchPushes({ forcePush, skipPush, recovered });
-    if (!manual) await runPruneSweep(skipPush);
+    if (!manual) await runPruneSweep(skipPush, now0);
 
     const adminTokens = await getAdminPushTokens();
     lastMonitoredCounts.activeAdmins = adminTokens.length;
@@ -2041,7 +2184,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     persistCycleState().catch(() => undefined);
   }
 
-  if (!manual && deferred.length > 0) scheduleDeferredRechecks(deferred, skipPush);
+  if (!manual && deferred.length > 0) scheduleDeferredRechecks(deferred, skipPush, now0);
   return getSentinelStatus();
 }
 

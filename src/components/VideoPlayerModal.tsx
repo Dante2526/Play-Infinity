@@ -3,7 +3,7 @@ import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume } from "../services/playbackHistory";
@@ -161,6 +161,8 @@ export function VideoPlayerModal({
   const [episodeAvailabilityInfo, setEpisodeAvailabilityInfo] = useState<EpisodeAvailabilityInfo | null>(null);
   const [isCheckingEpisodes, setIsCheckingEpisodes] = useState<boolean>(false);
   const startupClockRef=useRef(createStartupMediaClock());
+  const watchdogClockRef=useRef(createStartupMediaClock());
+  const noMetaClockRef=useRef(createStartupMediaClock());
   const startupExpandedRef=useRef(false);
   const startupControllerRef=useRef<AbortController|null>(null);
   const startupPlanRef=useRef<{identity:string;candidates:string[];urls:Record<string,string>;hints?:Record<string,CatalogueHint>}|null>(null);
@@ -213,6 +215,11 @@ export function VideoPlayerModal({
   const [countdownFrozen, setCountdownFrozen] = useState(false);
   const countdownFrozenRef = useRef(false);
   const seekBackStreakRef = useRef(0);
+  // Dedupe de `ended` por episódio+epoch: duplicado não pula o
+  // countdown nem avança de novo; seek p/ trás recente invalida o
+  // ended tardio do ponto antigo (não avança nem marca assistido).
+  const handledEndedKeyRef = useRef<string>("");
+  const lastSeekBackRef = useRef<{ at: number; remainingSec: number } | null>(null);
   const setCountdownFrozenStable = (v: boolean) => {
     if (countdownFrozenRef.current !== v) { countdownFrozenRef.current = v; setCountdownFrozen(v); }
   };
@@ -669,11 +676,13 @@ export function VideoPlayerModal({
     };
   }, [isOpen]);
 
-  // Reseta a correção quando o modal abre com outro conteúdo
+  // Reseta a correção quando o modal abre com outro conteúdo.
+  // urlInput NÃO entra: ele muda a cada troca de servidor e resetava
+  // a correção, fazendo filme corrigido de série voltar a ser série.
   useEffect(() => {
     setResolvedAsMovie(false);
     setCorrectedMovieId(null);
-  }, [isOpen, tmdbId, mediaType, urlInput]);
+  }, [isOpen, tmdbId, mediaType]);
 
   // Determine if content is a series
   const isSeries = useMemo(() => {
@@ -1290,7 +1299,10 @@ export function VideoPlayerModal({
     // assíncrona por episódio quando a duração real é conhecida, mesmo
     // sem próximo episódio (abertura/recap existem no último também);
     // falha silenciosa e playback nunca espera por ela.
-    const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
+    // Servidor/corte entram na chave: trocar de servidor (outro corte/
+    // duração) invalida intro/créditos do anterior em vez de reusar
+    // marcador de outra versão. Duração em bucket de 5s anti-jitter.
+    const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}:${selectedServerKey}:${Number.isFinite(duration) && duration > 0 ? Math.round(duration / 5) : 0}`;
     if (creditsMarkerRef.current.key !== markerKey) {
       creditsMarkerRef.current = { key: markerKey, startSec: null, requested: false };
       setCreditsStartSec(null);
@@ -1326,6 +1338,8 @@ export function VideoPlayerModal({
     seekBackStreakRef.current = nextSeekBackStreak(seekBackStreakRef.current, remaining);
     if (isSeekBackConfirmed(seekBackStreakRef.current)) {
       seekBackStreakRef.current = 0;
+      lastSeekBackRef.current = { at: nowMs, remainingSec: remaining };
+      handledEndedKeyRef.current = "";
       if (countdownDismissedForRef.current === `${season}:${episode}`) countdownDismissedForRef.current = "";
       setNextCardLatchKey((prev) => (prev === `${season}:${episode}` ? "" : prev));
       if (autoplayCountdownRef.current) setAutoplayCountdown(null);
@@ -1650,8 +1664,9 @@ export function VideoPlayerModal({
     pausedMsAtIntent: number;
     positionAtIntent: number;
     serverKeyAtIntent: string;
+    identityAtIntent: string;
     timer: ReturnType<typeof setInterval> | null;
-  }>({ lastRenewAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", timer: null });
+  }>({ lastRenewAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", identityAtIntent: "", timer: null });
   const resumeIdentityRef = useRef({ isOpen, error, selectedServerKey, id: 0, type: "movie" as "movie" | "tv", season, episode, name: "" });
   resumeIdentityRef.current = {
     isOpen,
@@ -1716,6 +1731,7 @@ export function VideoPlayerModal({
     })) return;
     const url = buildRenewalUrl(identity.selectedServerKey, identity);
     if (!url) return;
+    const renewIdentityKey = `${identity.id}:${identity.type}:${identity.season}:${identity.episode}:${identity.selectedServerKey}`;
     r.renewInFlight = true;
     r.lastRenewAt = now;
     const controller = new AbortController();
@@ -1731,7 +1747,11 @@ export function VideoPlayerModal({
       // Manifesto/Range: só os headers importam; abortar o corpo evita
       // baixar mídia em background.
       try { await res.body?.cancel(); } catch { /* corpo já encerrado */ }
-      if (res.ok || res.status === 206) r.renewedOk = true;
+      const cur = resumeIdentityRef.current;
+      if ((res.ok || res.status === 206) &&
+          `${cur.id}:${cur.type}:${cur.season}:${cur.episode}:${cur.selectedServerKey}` === renewIdentityKey) {
+        r.renewedOk = true;
+      }
     } catch {
       // Falha de aquecimento não é erro do player: o watchdog de retomada
       // decide no PLAY. Não marcar servidor como indisponível por isto.
@@ -1751,11 +1771,21 @@ export function VideoPlayerModal({
     r.pausedMsAtIntent = pausedMs;
     r.positionAtIntent = lastKnownTimeRef.current;
     r.serverKeyAtIntent = serverKey;
+    const idn = resumeIdentityRef.current;
+    r.identityAtIntent = `${idn.id}:${idn.type}:${idn.season}:${idn.episode}:${serverKey}`;
     const renewedRecently = r.renewedOk && !!r.lastRenewAt && Date.now() - r.lastRenewAt < resumeProfileFor(serverKey).renewalCooldownMs;
     const deadlineMs = resumeDeadlineMs(serverKey, renewedRecently);
     publishResumeState(true, serverKey);
     r.timer = setInterval(() => {
       if (!r.intentAt) return;
+      // Troca de episódio/servidor/título durante a retomada: watchdog
+      // do conteúdo anterior morre aqui, sem fallback no conteúdo novo
+      // (antes ele sobrevivia e comutava o episódio recém-aberto).
+      const cur = resumeIdentityRef.current;
+      if (!cur.isOpen || `${cur.id}:${cur.type}:${cur.season}:${cur.episode}:${cur.selectedServerKey}` !== r.identityAtIntent) {
+        stopResumeWatchdog();
+        return;
+      }
       const decision = decideResumeWatchdog({
         elapsedMs: Date.now() - r.intentAt,
         deadlineMs,
@@ -1834,6 +1864,19 @@ export function VideoPlayerModal({
       if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
         armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
       }
+      // Seek p/ trás pela skin: registra já (antes dos ticks de status
+      // confirmarem) p/ um ended tardio do ponto antigo ser descartado.
+      if (type === "SEEK_ABSOLUTE" || type === "SEEK" || type === "SEEK_RELATIVE") {
+        const target = typeof event.data.time === "number" ? event.data.time
+          : typeof event.data.targetTime === "number" ? event.data.targetTime
+          : typeof event.data.seconds === "number" ? lastKnownTimeRef.current + event.data.seconds
+          : null;
+        const duration = lastKnownDurationRef.current;
+        if (target !== null && target < lastKnownTimeRef.current - 5 && duration > 0) {
+          lastSeekBackRef.current = { at: Date.now(), remainingSec: Math.max(0, duration - target) };
+          handledEndedKeyRef.current = "";
+        }
+      }
     };
     window.addEventListener("message", onIntent);
     return () => window.removeEventListener("message", onIntent);
@@ -1848,6 +1891,33 @@ export function VideoPlayerModal({
       resumeRef.current.episodeRetried = false;
     }
   }, [isOpen, stopResumeWatchdog]);
+
+  // Trocar episódio/servidor com watchdog armado: cancela já (o
+  // interval também confere identidade, mas não espera o tick).
+  const resumeWatchdogIdentity = `${season}:${episode}:${selectedServerKey}`;
+  const prevResumeWatchdogIdentityRef = useRef(resumeWatchdogIdentity);
+  useEffect(() => {
+    if (prevResumeWatchdogIdentityRef.current === resumeWatchdogIdentity) return;
+    prevResumeWatchdogIdentityRef.current = resumeWatchdogIdentity;
+    if (resumeRef.current.timer) stopResumeWatchdog();
+    resumeRef.current.episodeRetried = false;
+    resumeRef.current.renewedOk = false;
+  }, [resumeWatchdogIdentity, stopResumeWatchdog]);
+
+  // Troca de servidor invalida marcadores da versão anterior já no
+  // render (providerIntro/créditos/segmentos), sem esperar o próximo
+  // tick de status do frame novo; o consenso re-busca pela nova chave.
+  const prevMarkerServerRef = useRef(selectedServerKey);
+  useEffect(() => {
+    if (prevMarkerServerRef.current === selectedServerKey) return;
+    prevMarkerServerRef.current = selectedServerKey;
+    creditsMarkerRef.current = { key: "", startSec: null, requested: false };
+    setCreditsStartSec(null);
+    setMarkerSkipSegments([]);
+    setProviderIntro(null);
+    introMarkerRef.current = null;
+    setIsIntroActive(false);
+  }, [selectedServerKey]);
 
   // Guarda reativa: se blockedServerKeys atualizar e o servidor ativo estiver bloqueado,
   // troca imediatamente para o primeiro servidor elegível válido.
@@ -1902,8 +1972,10 @@ export function VideoPlayerModal({
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey]);
+    const frameClockKey=`${activeIframeUrl}:${transitionEpochRef.current}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
-      ? startupClockRef.current.remaining(`${activeIframeUrl}:${transitionEpochRef.current}`,limit):providerTimeout;
+      ? startupClockRef.current.remaining(frameClockKey,limit)
+      : watchdogClockRef.current.remaining(frameClockKey,providerTimeout);
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
@@ -1914,13 +1986,13 @@ export function VideoPlayerModal({
           graceTimer = setTimeout(() => {
             if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
-              handleSilentFallback();
+              silentFallbackRef.current();
             }
           }, 6000);
           return;
         }
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${timeoutDuration / 1000}s sem iniciar. Tentando fallback automático.`);
-        handleSilentFallback();
+        silentFallbackRef.current();
       }
     }, timeoutDuration);
     // Sem metadados: prazo encurta quando há alternativa já verificada
@@ -1928,18 +2000,21 @@ export function VideoPlayerModal({
     const noMetaLimit = alternative
       ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health)
       : 10500;
-    const fastMetaTimer = alternative && timeoutDuration > noMetaLimit ? setTimeout(() => {
+    // Prazo sem-metadados contado do nascimento do frame (relógio por
+    // frame): re-render/recriação do efeito não reinicia a conta.
+    const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
+    const fastMetaTimer = alternative && timeoutDuration > noMetaRemaining ? setTimeout(() => {
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
-        handleSilentFallback();
+        silentFallbackRef.current();
       }
-    }, noMetaLimit) : undefined;
+    }, noMetaRemaining) : undefined;
     return () => {
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       if (fastMetaTimer) clearTimeout(fastMetaTimer);
     };
-  }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia, handleSilentFallback]);
+  }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia]);
 
   // Um novo iframe commitado começa limpo: sincroniza a URL commitada (usada
   // para aceitar erros do frame NOVO mesmo dentro da janela de transição) e
@@ -2419,6 +2494,20 @@ export function VideoPlayerModal({
         (event.data.type === "PLAYER_EVENT" && event.data.data?.event === "ended");
 
       if (isEnded) {
+        // Dedupe + epoch + seek-back: duplicado não pula o countdown,
+        // residual da troca não marca/avança o episódio novo e ended
+        // tardio após seek p/ trás não avança nem marca assistido.
+        const endedKey = `${season}:${episode}:${selectedServerKey}:${serverSelectionEpochRef.current}`;
+        const endedDuration = lastKnownDurationRef.current;
+        if (!shouldAcceptEnded({
+          alreadyHandled: handledEndedKeyRef.current === endedKey,
+          msSinceTransition: Date.now() - transitionEpochRef.current,
+          playbackConfirmed: playbackConfirmedRef.current,
+          seekBackRemainingSec: lastSeekBackRef.current?.remainingSec ?? null,
+          msSinceSeekBack: lastSeekBackRef.current ? Date.now() - lastSeekBackRef.current.at : null,
+          remainingSec: endedDuration > 0 ? Math.max(0, endedDuration - lastKnownTimeRef.current) : null,
+        })) return;
+        handledEndedKeyRef.current = endedKey;
         if (isSeries && resolvedId) {
           markEpisodeWatched(resolvedId, season, episode, true);
         }
@@ -2765,6 +2854,8 @@ export function VideoPlayerModal({
     setNextCardLatchKey("");
     setCountdownFrozenStable(false);
     seekBackStreakRef.current = 0;
+    handledEndedKeyRef.current = "";
+    lastSeekBackRef.current = null;
     setShowEndScreen(false);
     setSlow(false);
     lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
@@ -2814,7 +2905,7 @@ export function VideoPlayerModal({
   // episódio, quando as alternativas chegam. Sem match, fica a padrão.
   const subtitleRestoredForRef = useRef<string>("");
   useEffect(() => {
-    const key = `${season}:${episode}:${subtitleAlternatives.length}`;
+    const key = `${season}:${episode}:${subtitleAlternatives.map((a) => a.label).join("|")}`;
     if (!isOpen || !subtitleAlternatives.length || subtitleRestoredForRef.current === key) return;
     subtitleRestoredForRef.current = key;
     const lang = playerPrefsRef.current.subtitleLanguage;
@@ -2922,6 +3013,11 @@ export function VideoPlayerModal({
   };
 
   const handleCloseModal = () => {
+    // Invalida já qualquer troca de episódio/servidor/startup em voo:
+    // resposta tardia após fechar não remonta iframe/áudio.
+    serverSelectionEpochRef.current++;
+    startupControllerRef.current?.abort();
+    try { iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*"); } catch {}
     cancelExpandAnimation();
     entranceAnimationRef.current?.cancel();
     entranceAnimationRef.current = null;
@@ -3406,19 +3502,25 @@ export function VideoPlayerModal({
                   referrerPolicy="strict-origin-when-cross-origin"
                   onLoad={() => {
                     const skinSupported = isSkinSupportedServerKey(selectedServerKey);
-
+                    // Timers capturam frame+epoch: onLoad do iframe antigo
+                    // não revela o frame novo (flash preto) 500ms/4s depois.
+                    const frameUrl = activeIframeUrl;
+                    const frameEpoch = transitionEpochRef.current;
+                    const stillCurrentFrame = () =>
+                      activeIframeUrlRef.current === frameUrl &&
+                      transitionEpochRef.current === frameEpoch;
                     if (skinSupported) {
-                      setTimeout(() => setPlayerSkinReady(true), 500);
+                      setTimeout(() => { if (stillCurrentFrame()) setPlayerSkinReady(true); }, 500);
                       // Só libera o spinner e revela o iframe se a reprodução foi efetivamente confirmada
                       setTimeout(() => {
-                        if (frameFatalRef.current) return;
+                        if (!stillCurrentFrame() || frameFatalRef.current) return;
                         if (playbackConfirmedRef.current || healthPlaybackStartedRef.current) {
                           setIsLoading(false);
                           setIframeVisible(true);
                         }
                       }, 4000);
                     } else {
-                      setTimeout(() => setPlayerSkinReady(true), 500);
+                      setTimeout(() => { if (stillCurrentFrame()) setPlayerSkinReady(true); }, 500);
                       if (!frameFatalRef.current) {
                         setIsLoading(false);
                         setIframeVisible(true);
@@ -3494,8 +3596,8 @@ export function VideoPlayerModal({
                 serversLoading={startupVerifiedIdentity !== healthIdentity}
                 serversList={startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
                 onSeasonChange={handleSeasonChange}
-                episodesList={filteredSeasonEpisodes.length > 0 ? filteredSeasonEpisodes : seasonData?.episodes}
-                catalogVerifiedEpisodes={seasonData?.catalogVerifiedEpisodes}
+                episodesList={filteredSeasonEpisodes.length > 0 ? filteredSeasonEpisodes : (seasonData?.season_number === season ? seasonData.episodes : undefined)}
+                catalogVerifiedEpisodes={seasonData?.season_number === season ? seasonData.catalogVerifiedEpisodes : undefined}
                 onClose={handleCloseModal}
                 onCastRequest={handleCastRequest}
                 onEpisodeChange={handleEpisodeChange}
@@ -3534,6 +3636,14 @@ export function VideoPlayerModal({
                 onSelectSubtitleAlternative={(idx) => { updatePrefs({ subtitleEnabled: true, subtitleLanguage: subtitleAlternatives[idx]?.label ?? null }); handleSelectSubtitleAlternative(idx); }}
                 subtitleStatus={subtitleStatus}
                 onRetrySubtitle={handleRetrySubtitle}
+                preferredSubtitleEnabled={playerPrefs.subtitleLanguage ? playerPrefs.subtitleEnabled : undefined}
+                onSubtitleEnabledChange={(enabled) => updatePrefs({
+                  subtitleEnabled: enabled,
+                  // Grava o idioma também ao desligar: sem ele a pref
+                  // "desligada" não era distinguível do default e o
+                  // auto de anime religava na próxima abertura.
+                  subtitleLanguage: subtitleAlternatives[activeSubtitleIdx]?.label ?? playerPrefs.subtitleLanguage,
+                })}
                 nextMovieInfo={nextMovieInfo}
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}

@@ -58,7 +58,7 @@ export interface StreamberryCatalogIds {
   byse?: string;
   mixdrop?: string;
   streamtape?: string;
-  audio: "Dublado" | "Legendado";
+  audio: "Dublado" | "Legendado" | "";
 }
 
 export interface StreamberryStreamResolution {
@@ -355,21 +355,8 @@ export function parseVidaraMirrorUrl(html: string, filecode: string): string | n
   }
 }
 
-export function unpackDeanEdwards(html: string): string {
-  const pm = html.match(/eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/);
-  if (!pm) return "";
-  let p = pm[1].replace(/\\'/g, "'");
-  const a = Number(pm[2]);
-  let c = Number(pm[3]);
-  const k = pm[4].split("|");
-  if (!Number.isFinite(a) || a < 2 || a > 36 || !Number.isFinite(c) || c > 2000) return "";
-  while (c--) {
-    if (k[c]) {
-      p = p.replace(new RegExp(`\\b${c.toString(a)}\\b`, "g"), k[c]);
-    }
-  }
-  return p;
-}
+import { unpackDeanEdwards } from "../utils/packer";
+export { unpackDeanEdwards };
 
 function setBounded<T>(
   map: { size: number; keys(): IterableIterator<string>; delete(key: string): unknown; set(key: string, value: T): unknown },
@@ -634,6 +621,11 @@ export async function fetchStreamberryPlayers(opts: {
   }
 
   const job = (async (): Promise<CachedCatalog> => {
+    // Stale-if-error: refresh forçado que falha transitório não destrói
+    // catálogo positivo ainda válido.
+    const previousCatalog = catalogCache.get(key);
+    const staleCatalog = previousCatalog?.data &&
+      Date.now() - previousCatalog.resolvedAt < CATALOG_TTL_OK ? previousCatalog : null;
     const slug = slugifyStreamberryTitle(cleanName);
     if (!slug) {
       const empty: CachedCatalog = { data: null, resolvedAt: Date.now(), failureKind: "definitive" };
@@ -642,7 +634,7 @@ export async function fetchStreamberryPlayers(opts: {
     }
     // Freio do catálogo: API em falha transitória repetida falha rápido.
     if (!streamberryBreaker.allow("streamberry-catalog", { force: opts.force })) {
-      return { data: null, resolvedAt: Date.now(), failureKind: "transient" };
+      return staleCatalog || { data: null, resolvedAt: Date.now(), failureKind: "transient" };
     }
 
     const section = opts.type === "movie" ? "movies" : "series";
@@ -707,6 +699,7 @@ export async function fetchStreamberryPlayers(opts: {
         : "definitive";
       if (failureKind === "transient") streamberryBreaker.recordTransientFailure("streamberry-catalog");
       else streamberryBreaker.recordDefinitive("streamberry-catalog");
+      if (failureKind === "transient" && staleCatalog) return staleCatalog;
       const empty: CachedCatalog = { data: null, resolvedAt: Date.now(), failureKind };
       catalogCache.delete(key);
       setBounded(catalogCache, key, empty);
@@ -749,8 +742,9 @@ export function extractStreamberryCatalogIds(players: StreamberryPlayerEntry[]):
       ...(byse ? { byse } : {}),
       ...(mixdrop ? { mixdrop } : {}),
       ...(streamtape ? { streamtape } : {}),
-      // Desconhecido nunca é rotulado "Dublado" (conservador: "Legendado").
-      audio: audio === "dub" ? "Dublado" : "Legendado",
+      // Desconhecido nunca é rotulado Dublado nem Legendado: '' = tier
+      // desconhecido (entre dub e leg na seleção).
+      audio: audio === "dub" ? "Dublado" : audio === "leg" ? "Legendado" : "",
     };
   };
   return pickForAudio("dub") || pickForAudio("unknown") || pickForAudio("leg");
@@ -1054,6 +1048,9 @@ export async function resolveStreamberryProviderStream(opts: {
       resolvedAt: Date.now(),
       failureKind: "transient",
     };
+    const previousStream = streamCache.get(key);
+    const staleStream = previousStream?.available && previousStream.m3u8 &&
+      Date.now() - previousStream.resolvedAt < STREAM_TTL_OK ? previousStream : null;
     // Deadline TOTAL do job; o abort propaga pra extração de cada candidato.
     const deadlineAt = Date.now() + Math.max(1, opts.deadlineMs ?? 10000);
     const controller = new AbortController();
@@ -1062,12 +1059,19 @@ export async function resolveStreamberryProviderStream(opts: {
       // Freio por provedor (vidara/lulu separados): extração transitória
       // repetida abre o breaker e falha rápido. Force fura.
       if (!streamberryBreaker.allow(opts.provider, { force: opts.force })) {
+        if (staleStream) return staleStream;
         setBounded(streamCache, key, fail);
         return fail;
       }
       const cat = await fetchStreamberryPlayers({ ...opts, deadlineAt });
       if (!cat.players.length) {
-        const definitiveFail = { ...fail, failureKind: cat.failureKind || ("transient" as const) };
+        const kind = cat.failureKind || ("transient" as const);
+        // Registrar SEMPRE: retornar sem record* vazava a sonda half-open
+        // e matava o provedor no worker até restart.
+        if (kind === "transient") streamberryBreaker.recordTransientFailure(opts.provider);
+        else streamberryBreaker.recordDefinitive(opts.provider);
+        if (kind === "transient" && staleStream) return staleStream;
+        const definitiveFail = { ...fail, failureKind: kind };
         streamCache.delete(key);
         setBounded(streamCache, key, definitiveFail);
         return definitiveFail;
@@ -1076,6 +1080,7 @@ export async function resolveStreamberryProviderStream(opts: {
       const matcher = opts.provider === "vidara" ? isVidaraEmbedUrl : isLuluEmbedUrl;
       const candidates = cat.players.filter((p) => matcher(p.embedUrl));
       if (!candidates.length) {
+        streamberryBreaker.recordDefinitive(opts.provider);
         const definitiveFail = { ...fail, failureKind: "definitive" as const };
         streamCache.delete(key);
         setBounded(streamCache, key, definitiveFail);
@@ -1147,6 +1152,7 @@ export async function resolveStreamberryProviderStream(opts: {
       // cache negativo de 45s e invalidação de hit positivo anterior.
       // 429 (rate-limit): negativo de 5min pra não martelar o upstream.
       streamberryBreaker.recordTransientFailure(opts.provider);
+      if (staleStream) return staleStream;
       const finalFail = sawRateLimited
         ? { ...fail, negativeTtlMs: STREAM_TTL_FAIL_RATE_LIMITED, rateLimited: true }
         : fail;

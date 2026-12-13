@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET } from "../utils/playerAudioBoost";
-import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
+import { validateSafeUrl, isSuperflixDetected, isPrivateOrLocalHost } from "../utils/helpers";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
@@ -24,6 +25,14 @@ const router = Router();
       
       const deadlineAt = Date.now() + WATCH_PLAYER_DEADLINE_MS;
       const remainingMs = () => Math.max(0, deadlineAt - Date.now());
+      const isAllowedWatchUrl = async (raw: string): Promise<boolean> => {
+        const check = validateSafeUrl(raw);
+        if (!check.valid || !check.parsedUrl) return false;
+        if (check.parsedUrl.protocol !== "https:") return false;
+        const host = check.parsedUrl.hostname.toLowerCase();
+        if (isServerBlacklisted(host) || isSuperflixDetected("", raw)) return false;
+        return !(await isPrivateOrLocalHost(host));
+      };
       const targetUrl = req.query.url as string;
       const validation = validateSafeUrl(targetUrl);
       if (!validation.valid) {
@@ -37,12 +46,20 @@ const router = Router();
         signTarget.searchParams.set("action_secure_sign", "1");
         if (rawUrl) signTarget.searchParams.set("raw_url", rawUrl);
 
-        const signRes = await fetch(signTarget.toString(), { signal: AbortSignal.timeout(Math.max(500, remainingMs())),
+        if (!(await isAllowedWatchUrl(signTarget.toString()))) return res.status(403).json({ error: "blocked" });
+        let signRes = await fetch(signTarget.toString(), { signal: AbortSignal.timeout(Math.max(500, remainingMs())),
+          redirect: "manual",
           headers: {
             "Referer": targetUrl,
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           },
         });
+        if (signRes.status >= 300 && signRes.status < 400) {
+          const location = new URL(signRes.headers.get("location") || "", signTarget).toString();
+          if (!(await isAllowedWatchUrl(location))) return res.status(403).json({ error: "blocked" });
+          signRes = await fetch(location, { signal: AbortSignal.timeout(Math.max(500, remainingMs())), redirect: "manual",
+            headers: { "Referer": targetUrl, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" } });
+        }
         const signData = await signRes.json();
         return res.json(signData);
       }
@@ -68,6 +85,7 @@ const router = Router();
         return false;
       };
 
+      const buildSilentChoiceUnavailable = () => `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}</style></head><body><script>try{window.parent.postMessage({type:"WATCHPLAY_UNAVAILABLE",reason:"choice_blocked",playerFrameUrl:window.location.href},"*");}catch(e){}</script></body></html>`;
       const parsedTarget = new URL(targetUrl);
       let effectiveTargetUrl = targetUrl;
 
@@ -83,17 +101,29 @@ const router = Router();
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           };
           let currentUrl = url;
+          if (!(await isAllowedWatchUrl(currentUrl))) {
+            return { status: 403, finalUrl: currentUrl, html: "", blockedRedirect: true };
+          }
           let pageRes = await fetch(currentUrl, {
             headers,
             redirect: "manual",
             signal: AbortSignal.timeout(Math.max(300, pageDeadlineAt - Date.now())),
           });
-          if (pageRes.status >= 300 && pageRes.status < 400) {
+          for (let hop = 0; pageRes.status >= 300 && pageRes.status < 400 && hop < 3; hop++) {
             const loc = pageRes.headers.get("location") || "";
             if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
               return { status: pageRes.status, finalUrl: currentUrl, html: "", blockedRedirect: true };
             }
-            currentUrl = new URL(loc, currentUrl).toString();
+            let nextUrl: string;
+            try { nextUrl = new URL(loc, currentUrl).toString(); } catch {
+              return { status: 403, finalUrl: currentUrl, html: "", blockedRedirect: true };
+            }
+            // Cada salto revalidado: allowlist + blacklist + não-privado.
+            if (!(await isAllowedWatchUrl(nextUrl))) {
+              return { status: 403, finalUrl: currentUrl, html: "", blockedRedirect: true };
+            }
+            try { await pageRes.body?.cancel(); } catch {}
+            currentUrl = nextUrl;
             pageRes = await fetch(currentUrl, {
               headers,
               redirect: "manual",
@@ -276,6 +306,10 @@ const router = Router();
 
         if (selectedHref) {
           const choiceUrl = new URL(selectedHref, effectiveTargetUrl).toString();
+          if (!(await isAllowedWatchUrl(choiceUrl))) {
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.status(404).send(buildSilentChoiceUnavailable());
+          }
           console.log(`[WatchPlayer Stream] Auto-resolvendo tela de opções para o player direto: ${choiceUrl}`);
           effectiveTargetUrl = choiceUrl;
           try {
@@ -1576,7 +1610,13 @@ const router = Router();
       const m3u8Match = html.match(/url:\s*["']([^"']+\.m3u8[^"']*)["']/i);
       if (m3u8Match && remainingMs() > 300) {
         let testUrl = m3u8Match[1].replace(/\\/g, "");
+        let cdnHostOk = false;
         try {
+          const cdnUrl = new URL(testUrl);
+          cdnHostOk = cdnUrl.protocol === "https:" && !isServerBlacklisted(cdnUrl.hostname) &&
+            !(await isPrivateOrLocalHost(cdnUrl.hostname));
+        } catch {}
+        if (cdnHostOk) try {
           const cdnCheck = await fetch(testUrl, {
             method: "HEAD",
             headers: { "Referer": effectiveTargetUrl, "User-Agent": "Mozilla/5.0" },
@@ -1604,7 +1644,28 @@ const router = Router();
         }
       }
 
+      // HTML de terceiro servido same-origin: remove vetores que não são
+      // o player (meta-refresh, form, object/embed, script externo fora
+      // do WatchPlay) e trava com CSP. Inline do player permanece —
+      // sandbox de origem opaca quebraria a API same-origin/localStorage
+      // e precisa de teste em aparelho antes de ligar.
+      html = html
+        .replace(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*>/gi, "")
+        .replace(/<\/?(?:form|object|embed|base)[^>]*>/gi, (tag) => tag.toLowerCase().includes("watchplay.shop") ? tag : "")
+        .replace(/<script[^>]+src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (tag, src) => {
+          try {
+            const u = new URL(src, effectiveTargetUrl);
+            return u.protocol === "https:" && /(?:^|\.)watchplay\.shop$/.test(u.hostname) && !isServerBlacklisted(u.hostname) ? tag : "";
+          } catch { return ""; }
+        });
       res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Security-Policy",
+        "default-src 'self' https://v2.watchplay.shop https://v1.watchplay.shop; " +
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://v2.watchplay.shop https://v1.watchplay.shop; " +
+        "style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; " +
+        "media-src 'self' blob: https:; connect-src 'self' https:; font-src 'self' data: https:; " +
+        "frame-src https:; object-src 'none'; base-uri https://v2.watchplay.shop; form-action 'none'");
       return res.send(html);
     } catch (err: any) {
       console.warn("[WatchPlayer Stream Error]:", err.message, "- Acionando fallback seguro.");

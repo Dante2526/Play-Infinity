@@ -1,12 +1,20 @@
 import { doc, getDoc, setDoc, onSnapshot } from "firebase/firestore";
 import { db } from "./firebase";
-import { LiveChannel } from "../data/liveChannels";
+import {
+  LiveChannel,
+  isLiveChannelBlocked,
+  liveChannelIdentityKey,
+  liveChannelNameFromExternalId,
+  mergeCustomLiveServers,
+} from "../data/liveChannels";
 
 export interface LiveChannelServer {
   name: string;
   url: string;
   isProxy?: boolean;
   isEmbed?: boolean;
+  referer?: string;
+  userAgent?: string;
 }
 
 export interface LiveChannelSettings {
@@ -168,24 +176,42 @@ export async function resetChannelCustomServers(channelId: string, adminEmail?: 
 }
 
 /**
- * Mescla catálogo original de canais com as configurações do admin (bloqueios e substituições)
+ * Mescla catálogo original de canais com as configurações do admin
+ * (bloqueios e substituições).
+ *  - Bloqueio casa por id OU identidade do nome: rename do sync muda o
+ *    id externo e o canal bloqueado não ressuscita.
+ *  - Servidores custom são mesclados com o catálogo atual
+ *    (mergeCustomLiveServers): a cópia salva não congela URL/token
+ *    antigo nem parâmetro de rota interna pré-rename; edição de verdade
+ *    do admin é preservada. Custom gravado sob id pré-rename também é
+ *    encontrado pela identidade do nome.
  */
 export function mergeChannelsWithSettings(
   rawChannels: LiveChannel[],
   settings: LiveChannelSettings,
   includeBlocked: boolean = false
 ): LiveChannel[] {
-  const blockedSet = new Set(settings.blockedChannelIds || []);
+  const blockedIds = settings.blockedChannelIds || [];
   const customMap = settings.customServers || {};
+  const customByIdentity = new Map<string, LiveChannelServer[]>();
+  for (const [customId, servers] of Object.entries(customMap)) {
+    if (!servers || servers.length === 0) continue;
+    const name = liveChannelNameFromExternalId(customId);
+    if (!name) continue;
+    const key = liveChannelIdentityKey(name);
+    if (key && !customByIdentity.has(key)) customByIdentity.set(key, servers);
+  }
 
   return rawChannels
-    .filter(ch => includeBlocked || !blockedSet.has(ch.id))
+    .filter(ch => includeBlocked || !isLiveChannelBlocked(ch, blockedIds))
     .map(ch => {
-      const custom = customMap[ch.id];
+      const custom =
+        (customMap[ch.id] && customMap[ch.id].length > 0 ? customMap[ch.id] : undefined) ||
+        customByIdentity.get(liveChannelIdentityKey(ch.name));
       if (custom && custom.length > 0) {
         return {
           ...ch,
-          servers: custom,
+          servers: mergeCustomLiveServers(ch.servers, custom),
           isCustom: true
         };
       }

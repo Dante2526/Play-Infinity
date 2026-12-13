@@ -44,9 +44,9 @@ describe("Byte: UI nova após deploy + Testar Agora", () => {
     assert.match(healthBlock, /Cache-Control", "no-store/, "/api/health responde no-store");
   });
 
-  test("a2. Watcher de release: baseline, confirmação dupla e alternância de cluster", () => {
+  test("a2. Watcher de release: baseline, confirmação dupla e alternância de cluster", (t) => {
     const mod = loadTsModule("src/services/appUpdateCheck.ts");
-    if (!mod) return;
+    if (!mod) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const { advanceReleaseWatch, INITIAL_RELEASE_WATCH } = mod;
     let s = INITIAL_RELEASE_WATCH;
     s = advanceReleaseWatch(s, "development");

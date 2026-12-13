@@ -186,7 +186,9 @@ test('MP4 same-origin: captura no centro do bucket, reply ok e cleanup total', a
   env.request(6, 'r1');
   assert.equal(env.videos.length, 1);
   const video = env.videos[0];
-  assert.equal(video.src, 'https://play-infinity.stream/api/md-proxy?url=x');
+  // Marcador __pi_scrub=1: proxy não penaliza/pina a cópia principal
+  // por stall/abort desta captura descartável.
+  assert.equal(video.src, 'https://play-infinity.stream/api/md-proxy?url=x&__pi_scrub=1');
   assert.equal(video.muted, true);
   assert.equal(video.volume, 0);
   env.completeCapture();
@@ -212,6 +214,26 @@ test('cache por bucket no iframe: segundo pedido não captura de novo', async ()
   assert.equal(env.replies.length, 2);
   assert.equal(env.replies[1].requestId, 'b');
   assert.equal(env.replies[1].ok, true);
+});
+
+test('cache é por fonte: frame não vaza pra outra cópia/episódio', async () => {
+  const env = await makeIframe({ source: { url: '/api/md-proxy?url=a', kind: 'mp4' } });
+  env.request(3, 'a1');
+  // Fonte troca DURANTE a captura: o frame é da fonte A e só pode
+  // entrar no cache sob a chave de A, nunca sob a de B.
+  env.window.__PI_SCRUB_SOURCE__ = { url: '/api/md-proxy?url=b', kind: 'mp4' };
+  env.completeCapture();
+  assert.equal(env.replies[0].ok, true);
+  // Mesmo bucket na fonte B: sem hit (captura de novo).
+  env.request(3, 'b1');
+  assert.equal(env.videos.length, 2);
+  env.completeCapture();
+  // De volta à fonte A: hit do frame original, sem capturar.
+  env.window.__PI_SCRUB_SOURCE__ = { url: '/api/md-proxy?url=a', kind: 'mp4' };
+  env.request(3, 'a2');
+  assert.equal(env.videos.length, 2);
+  assert.equal(env.replies[2].requestId, 'a2');
+  assert.equal(env.replies[2].ok, true);
 });
 
 test('fila só do último: pedido substituído é descartado em silêncio', async () => {
@@ -269,7 +291,7 @@ test('HLS: segundo Hls leve (startLevel 0, buffer curto, startPosition no bucket
   assert.equal(hls.config.startLevel, 0);
   assert.ok(hls.config.maxBufferLength <= 8);
   assert.equal(hls.config.startPosition, 125);
-  assert.equal(hls.loadedUrl, 'https://play-infinity.stream/api/byse-stream?ticket=x');
+  assert.equal(hls.loadedUrl, 'https://play-infinity.stream/api/byse-stream?ticket=x&__pi_scrub=1');
   env.completeCapture();
   assert.equal(env.replies[0].ok, true);
   assert.equal(hls.destroyed, true); // cleanup do Hls oculto

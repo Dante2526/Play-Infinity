@@ -5,6 +5,11 @@ import { findMovieByTmdbId, findEpisode } from "../services/encontreiCatalog";
 // in-flight e anti-reuso do fileId do episódio anterior).
 // Extraído de VideoPlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
 
+/** fileId null (não achou) só vale por este tempo: cachear null p/
+ * sempre na sessão escondia o episódio quando o catálogo ganhava o
+ * arquivo minutos depois. Positivo continua cacheado. */
+export const FILE_ID_NULL_TTL_MS = 60_000;
+
 interface UseProviderFileIdsOptions {
   isOpen: boolean;
   tmdbId?: number;
@@ -32,6 +37,11 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
   const streamtapeFileIdsRef = useRef(streamtapeFileIds);
   streamtapeFileIdsRef.current = streamtapeFileIds;
   const mixdropLookupInflightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const nullCachedAtRef = useRef<Map<string, number>>(new Map());
+  const isFreshNull = (key: string) => {
+    const at = nullCachedAtRef.current.get(key);
+    return at !== undefined && Date.now() - at < FILE_ID_NULL_TTL_MS;
+  };
   const mixdropFileId = useMemo(() => {
     const lookupId = effectiveMovieId || tmdbId;
     if (!lookupId) return null;
@@ -69,7 +79,11 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
       if (!lookupId) return null;
       const lookupMode = mediaType === "series" && !resolvedAsMovie ? "tv" : "movie";
       const key = lookupMode === "tv" ? `tv:${lookupId}:${s}:${e}` : `movie:${lookupId}`;
-      if (!refresh && key in mixdropFileIdsRef.current) return mixdropFileIdsRef.current[key];
+      if (!refresh && key in mixdropFileIdsRef.current) {
+        const cached = mixdropFileIdsRef.current[key];
+        if (cached || isFreshNull(key)) return cached;
+        // null vencido: tenta de novo (catálogo pode ter ganhado o arquivo)
+      }
       if (mixdropLookupInflightRef.current.has(key)) {
         return await mixdropLookupInflightRef.current.get(key)!;
       }
@@ -93,6 +107,8 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
           }
 
           // Awaiting callers must see the exact episode IDs before React renders.
+          if (result) nullCachedAtRef.current.delete(key);
+          else nullCachedAtRef.current.set(key, Date.now());
           mixdropFileIdsRef.current = { ...mixdropFileIdsRef.current, [key]: result };
           streamtapeFileIdsRef.current = { ...streamtapeFileIdsRef.current, [key]: stapeResult };
           setMixdropFileIds(prev => ({ ...prev, [key]: result }));
@@ -121,8 +137,9 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
     const lookupMode = mediaType === "series" && !resolvedAsMovie ? "tv" : "movie";
     const key = lookupMode === "tv" ? `tv:${lookupId}:${season}:${episode}` : `movie:${lookupId}`;
 
-    // Se o fileId deste episódio já foi resolvido, nada a fazer (evita refetch/spam)
-    if (key in mixdropFileIdsRef.current) return;
+    // Já resolvido (positivo, ou null ainda fresco): nada a fazer.
+    // Null vencido re-busca ao reabrir/voltar ao episódio.
+    if (key in mixdropFileIdsRef.current && (mixdropFileIdsRef.current[key] || isFreshNull(key))) return;
 
     const lookupMixdrop = async () => {
       const result = await lookupMixdropFileId(season, episode);

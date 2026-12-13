@@ -10,6 +10,12 @@ import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, type VttCu
 
 interface UseSubtitleCuesOptions {
   isAnime: boolean;
+  /** Legenda preferida do usuário (pref salva): liga ao abrir mesmo
+   * fora de anime. Ausente = auto só p/ anime, como antes. */
+  preferredEnabled?: boolean;
+  /** Versão da legenda (rótulo da alternativa): offset é por versão,
+   * não vaza p/ outra sincronia do mesmo episódio. */
+  subtitleVersionKey?: string | null;
   subtitleUrl?: string | null;
   tmdbId?: number;
   mediaId?: string | number;
@@ -24,6 +30,8 @@ interface UseSubtitleCuesOptions {
 
 export function useSubtitleCues({
   isAnime,
+  preferredEnabled,
+  subtitleVersionKey,
   subtitleUrl,
   tmdbId,
   mediaId,
@@ -35,7 +43,9 @@ export function useSubtitleCues({
   buffering,
   playbackRate,
 }: UseSubtitleCuesOptions) {
-  const [selectedSubtitle, setSelectedSubtitle] = useState<string>(isAnime ? "on" : "off");
+  const [selectedSubtitle, setSelectedSubtitle] = useState<string>(
+    (preferredEnabled ?? isAnime) ? "on" : "off",
+  );
   // Escolha manual do usuário vence a sincronização automática com isAnime
   // (que pode resolver tarde, após os detalhes da série carregarem).
   const subtitleManuallyChosenRef = useRef(false);
@@ -45,9 +55,9 @@ export function useSubtitleCues({
   }, []);
   useEffect(() => {
     if (!subtitleManuallyChosenRef.current) {
-      setSelectedSubtitle(isAnime ? "on" : "off");
+      setSelectedSubtitle((preferredEnabled ?? isAnime) ? "on" : "off");
     }
-  }, [isAnime]);
+  }, [isAnime, preferredEnabled]);
 
   // Estado dos cues VTT, carregamento, relógio interpolado 60fps e offset persistente por título
   const [vttCues, setVttCues] = useState<VttCue[]>([]);
@@ -58,19 +68,30 @@ export function useSubtitleCues({
   const hasActiveSubtitlesRef = useRef<boolean>(false);
   hasActiveSubtitlesRef.current = selectedSubtitle === "on" && vttCues.length > 0;
 
+  // Sufixo da versão: hash curto e estável do rótulo (URL assinada muda
+  // a cada busca e perderia o offset; rótulo é a identidade da versão).
+  const versionSuffix = useMemo(() => {
+    if (!subtitleVersionKey) return "";
+    let hash = 0;
+    for (let i = 0; i < subtitleVersionKey.length; i++) {
+      hash = ((hash << 5) - hash + subtitleVersionKey.charCodeAt(i)) | 0;
+    }
+    return `_v${(hash >>> 0).toString(36)}`;
+  }, [subtitleVersionKey]);
+
   const subtitleOffsetStorageKey = useMemo(() => {
     const idPart = tmdbId || mediaId;
     if (!idPart) return null;
     return isSeries
-      ? `playinfinity_sub_offset_tv_${idPart}_s${season || 1}_e${episode || 1}`
-      : `playinfinity_sub_offset_movie_${idPart}`;
-  }, [tmdbId, mediaId, isSeries, season, episode]);
+      ? `playinfinity_sub_offset_tv_${idPart}_s${season || 1}_e${episode || 1}${versionSuffix}`
+      : `playinfinity_sub_offset_movie_${idPart}${versionSuffix}`;
+  }, [tmdbId, mediaId, isSeries, season, episode, versionSuffix]);
 
   const subtitleSeasonOffsetKey = useMemo(() => {
     const idPart = tmdbId || mediaId;
     if (!idPart || !isSeries) return null;
-    return `playinfinity_sub_offset_tv_${idPart}_s${season || 1}`;
-  }, [tmdbId, mediaId, isSeries, season]);
+    return `playinfinity_sub_offset_tv_${idPart}_s${season || 1}${versionSuffix}`;
+  }, [tmdbId, mediaId, isSeries, season, versionSuffix]);
 
   const updateSubtitleOffset = useCallback((nextVal: number | ((prev: number) => number)) => {
     setSubtitleOffset((prev) => {
@@ -78,11 +99,14 @@ export function useSubtitleCues({
       const rounded = Math.round(computed * 100) / 100;
       try {
         if (subtitleOffsetStorageKey) {
-          if (rounded === 0) localStorage.removeItem(subtitleOffsetStorageKey);
-          else localStorage.setItem(subtitleOffsetStorageKey, String(rounded));
+          // Zero EXPLÍCITO ("0"), nunca removeItem: remover fazia a
+          // restauração cair na chave da temporada (offset antigo) e o
+          // zero "voltava" no episódio seguinte/reabertura.
+          localStorage.setItem(subtitleOffsetStorageKey, String(rounded));
         }
-        if (subtitleSeasonOffsetKey && rounded !== 0) {
-          localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
+        if (subtitleSeasonOffsetKey) {
+          if (rounded === 0) localStorage.removeItem(subtitleSeasonOffsetKey);
+          else localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
         }
       } catch {}
       return rounded;

@@ -48,15 +48,18 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
   // Healthcheck
   router.get("/api/myembed-stream", async (req, res) => {
     try {
-      const rawId = (req.query.id as string) || (req.query.url as string) || "tt22084616";
+      const rawId = (req.query.id as string) || (req.query.url as string) || "";
+      // Sem id nunca tocar um título padrão embutido.
+      if (!rawId) return res.status(400).send("Parâmetro 'id' é obrigatório.");
       const idMatch = rawId.match(/(?:filme|movie|serie|series|tvshow|tv)\/([a-zA-Z0-9_-]+)/i) || rawId.match(/(tt\d+|\d+)/);
       const id = idMatch ? idMatch[1] : rawId;
       const type = (req.query.type as string) || (rawId.includes("serie") ? "tv" : "movie");
       let season = req.query.s ? String(req.query.s) : "1";
       let episode = req.query.e ? String(req.query.e) : "1";
       
-      // Provedores geralmente jogam episódios de animes contínuos na Temporada 1
-      if (parseInt(episode) > 50) {
+      // Episódio absoluto de anime contínuo mora na T1 só quando a
+      // temporada pedida é a 1/ausente; temporada explícita é respeitada.
+      if (parseInt(episode) > 50 && parseInt(season) <= 1) {
         season = "1";
       }
 
@@ -139,7 +142,10 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         });
 
         if (!ajaxRes.ok) {
-          vipAjaxBreaker.recordFailure();
+          // 404/410 = título fora do catálogo, provedor de pé: não abre
+          // o breaker geral (antes 3 títulos ausentes derrubavam o VIP).
+          if (ajaxRes.status === 404 || ajaxRes.status === 410) vipAjaxBreaker.recordSuccess();
+          else vipAjaxBreaker.recordFailure();
           ajaxOutcome = "error";
         } else {
           const ajaxData = await ajaxRes.json();
@@ -225,7 +231,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VIP Player - ${ajaxData.data?.title || "Play Infinity"}</title>
+  <title>VIP Player - ${String(ajaxData.data?.title || "Play Infinity").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</title>
   <style>
     html, body {
       margin: 0;
@@ -777,15 +783,19 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       const playerflixHtmlGate = playerflixManuallyBlocked ? "open" : vipPlayerflixHtmlBreaker.tryAcquire();
       let primaryBlocked = playerflixHtmlGate === "open";
 
+      let primaryStatus = 0;
       if (!primaryBlocked) {
         try {
           const myembedRes = await fetch(targetUrl, { signal: AbortSignal.timeout(Math.max(500, Math.min(6000, remainingMs(routeDeadlineAt)))), headers: vipHeaders });
+          primaryStatus = myembedRes.status;
           playerHtml = await myembedRes.text();
           primaryBlocked = looksBlocked(playerHtml, myembedRes.status);
         } catch {
           primaryBlocked = true;
         }
-        if (primaryBlocked) {
+        if (primaryBlocked && (primaryStatus === 404 || primaryStatus === 410)) {
+          vipPlayerflixHtmlBreaker.recordSuccess(); // título ausente ≠ provedor caído
+        } else if (primaryBlocked) {
           vipPlayerflixHtmlBreaker.recordFailure();
           console.warn("[MyEmbed Stream] HTML playerflix bloqueado/sem stream — breaker próprio registrado, Ajax intacto. Tentando myembed.biz...");
         } else {
@@ -820,7 +830,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           (!fallbackLower.includes("<iframe") && !fallbackLower.includes("player") && !fallbackLower.includes("m3u8"));
 
         if (looksBlocked(fallbackHtml, fallbackStatus) || isRepurposedBlog) {
-          vipMyembedHtmlBreaker.recordFailure();
+          if (fallbackStatus === 404 || fallbackStatus === 410) vipMyembedHtmlBreaker.recordSuccess();
+          else vipMyembedHtmlBreaker.recordFailure();
           return sendVipUnavailablePage("no_valid_sources");
         }
 
@@ -1189,8 +1200,18 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         playerHtml = shieldScript + playerHtml;
       }
 
+      playerHtml = playerHtml
+        .replace(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*>/gi, "")
+        .replace(/<\/?(?:form|object|embed)[^>]*>/gi, "");
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Security-Policy",
+        "default-src 'self' https://playerflix.ink https://myembed.biz; " +
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://playerflix.ink https://myembed.biz; " +
+        "style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; " +
+        "media-src 'self' blob: https:; connect-src 'self' https:; font-src 'self' data: https:; " +
+        "frame-src https:; object-src 'none'; form-action 'none'");
       return res.send(playerHtml);
     } catch (err: any) {
       console.error("[MyEmbed Stream Proxy Error]:", err);

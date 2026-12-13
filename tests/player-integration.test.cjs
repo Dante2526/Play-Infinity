@@ -122,8 +122,13 @@ test('episode advancement remains available independently of the removed Vizer p
       filterServersWithContent(servers, 'srv_byse', {}, {}).map((s) => s.key),
       ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_lulu'],
     );
-    // Evidência mas filtro vazio (ativo fora da lista): nunca seletor vazio.
-    assertStrict.ok(filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {}).length > 0);
+    // Evidência mas filtro vazio (ativo fora da lista, ninguém com o
+    // conteúdo): devolve vazio — regra do dono, nunca volta pra lista
+    // completa mostrando servidor sem o episódio (caso Rauls).
+    assertStrict.deepEqual(
+      filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {}),
+      [],
+    );
   });
 
   nodeTest('VideoPlayerModal e NetflixPlayerSkin mantêm StreamTape após MixDrop e seletor visível', () => {

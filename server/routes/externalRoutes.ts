@@ -34,6 +34,10 @@ import { resolveExternalChannel, externalCatalogStats, getExternalSourceDetails,
 import { handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { syncSaimoAllDeduped } from "../services/saimoCatalogScraper";
 import { signProxyUrl } from "../utils/helpers";
+import { getAdminDb } from "../firebaseAdmin";
+import { requireAdminAuth } from "../middlewares/requireAdminAuth";
+import { isLiveChannelBlocked, liveChannelIdentityKey } from "../../src/data/liveChannels";
+import { BLOCKED_EXTERNAL_CHANNELS } from "../services/blockedLiveChannels";
 
 const router = Router();
 
@@ -220,9 +224,63 @@ router.get("/api/admin/external-catalog", (_req, res) => {
 });
 
 let activeSourceTests = 0;
-router.get('/api/live-channels', (_req, res) => {
+
+// Bloqueados (Firestore system_settings/live_channels) com cache curto:
+// a rota pública NÃO entrega canal bloqueado/removido pelo Byte — antes
+// o filtro era só no cliente e qualquer consumidor da API via o canal
+// oculto. Falha de leitura usa o último valor conhecido (nunca libera
+// tudo por erro transitório depois de já ter lido uma vez).
+let blockedIdsCache: { ids: string[]; at: number } | null = null;
+async function loadBlockedChannelIds(): Promise<string[]> {
+  if (blockedIdsCache && Date.now() - blockedIdsCache.at < 30_000) return blockedIdsCache.ids;
+  const db = getAdminDb();
+  if (!db) return blockedIdsCache?.ids || [];
+  try {
+    // Deadline curto: catálogo não pode pendurar esperando o Firestore.
+    const snap = await Promise.race([
+      db.collection("system_settings").doc("live_channels").get(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout lendo bloqueados")), 3000)),
+    ]);
+    const ids = snap.exists && Array.isArray(snap.data()?.blockedChannelIds)
+      ? snap.data().blockedChannelIds.filter((id: unknown) => typeof id === "string")
+      : [];
+    blockedIdsCache = { ids, at: Date.now() };
+    return ids;
+  } catch (err: any) {
+    console.warn("[live-channels] Falha ao ler bloqueados:", err?.message || err);
+    return blockedIdsCache?.ids || [];
+  }
+}
+// Lista estática de mortos confirmados também casa por identidade:
+// rename do sync ("Globo HD" -> "Globo") não ressuscita canal bloqueado.
+const BLOCKED_STATIC_KEYS = new Set(
+  Array.from(BLOCKED_EXTERNAL_CHANNELS, (name) => liveChannelIdentityKey(name)).filter(Boolean)
+);
+
+router.get('/api/live-channels', async (req, res) => {
+  const includeBlocked = req.query.includeBlocked === '1' || req.query.includeBlocked === 'true';
+  if (includeBlocked) {
+    // Catálogo completo (com bloqueados) é só do painel admin, que
+    // precisa enxergar o canal oculto para poder restaurar.
+    const authorized = await new Promise<boolean>((resolve) => {
+      void requireAdminAuth(req as any, res as any, () => resolve(true)).then(() => {
+        if (res.headersSent) resolve(false);
+      });
+    });
+    if (!authorized) return;
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.json({ success: true, channels: getPublicLiveChannels() });
+  }
+  const blockedIds = await loadBlockedChannelIds();
+  const channels = getPublicLiveChannels().filter(
+    (ch) =>
+      !isLiveChannelBlocked(ch, blockedIds) &&
+      // Só externo (saimo-*): canal estático curado homônimo a um nome
+      // da lista (ex.: BM&C News) é substituto intencional, não ressurreição.
+      !(ch.id.startsWith('saimo-') && BLOCKED_STATIC_KEYS.has(liveChannelIdentityKey(ch.name)))
+  );
   res.setHeader('Cache-Control', 'public, max-age=60');
-  return res.json({ success: true, channels: getPublicLiveChannels() });
+  return res.json({ success: true, channels });
 });
 // Player embed sanitizado das fontes MinhaTela: mata popunder/pop-ups,
 // remove detectores de sandbox e adapta o layout da página deles ao

@@ -250,14 +250,15 @@ test('falha de rede na busca vira cache negativo curto, não exceção', async (
   assert.ok(r2.m3u8);
 });
 
-test('temporada > 1 tenta numeração absoluta (12/13 eps por temporada)', async () => {
+test('temporada > 1 NÃO chuta numeração absoluta (12/13/24 eps por temporada)', async () => {
   mockSite({
     results: [card('99', 'Black Clover 2 Episódio 25')],
     episodeHtmls: { 99: episodeHtml('black-clover-2', 25) },
   });
-  // T3 E1 → absolutos candidatos [1, 25, 27, 49]: casa com 25 (1 + 12×2)
+  // T3 E1 não pode casar com o episódio 25 por chute de tamanho de temporada:
+  // sem evidência da numeração absoluta, melhor indisponível que episódio errado.
   const r = await api.resolveAnidigitalStream({ name: 'Black Clover 2', type: 'tv', season: 3, episode: 1 });
-  assert.ok(r.m3u8);
+  assert.ok(!r.m3u8);
 });
 
 // ── Validação de hosts / rewrite do manifesto ──

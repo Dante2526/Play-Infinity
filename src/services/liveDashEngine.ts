@@ -89,8 +89,11 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
 
   const startDash = async (attempt = 0): Promise<void> => {
     try {
-      // 1. Busca o MPD URL + ClearKey do backend
-      const canal = new URLSearchParams(streamUrl.split('?')[1] || '').get('canal') || 'premiereclubes';
+      // 1. Busca o MPD URL + ClearKey do backend. Sem parâmetro canal NÃO
+      // existe canal padrão: cair num fixo tocava o canal errado em
+      // silêncio. Erro aqui troca de servidor / mostra erro com saída.
+      const canal = new URLSearchParams(streamUrl.split('?')[1] || '').get('canal');
+      if (!canal) throw new Error('Stream DASH sem parâmetro canal');
       const cbSuffix = reloadNonce > 0 || attempt > 0 ? `&_cb=${reloadNonce}-${attempt}-${Date.now()}` : '';
       const res = await fetch(`${proxyBase}/api/bolodechocolate?canal=${encodeURIComponent(canal)}${cbSuffix}`);
       if (!res.ok) throw new Error(`Backend retornou ${res.status}`);

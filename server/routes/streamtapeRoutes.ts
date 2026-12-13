@@ -121,7 +121,8 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
 streamtapeRouter.get("/api/streamtape-stream", async (req: Request, res: Response) => {
   const url = String(req.query.url || "").trim();
   const fileId = String(req.query.fileId || directUrlToFileId.get(url) || "").trim();
-  const release = sourcePool.begin(fileId);
+  const isScrub = req.query.__pi_scrub === '1';
+  const release = isScrub ? () => {} : sourcePool.begin(fileId);
   res.once('close', release); res.once('finish', release);
   await proxyStreamtapeMedia(req, res, {
     url, fileId, refresh: id => resolveStreamTapeToken(id, true),
@@ -131,7 +132,7 @@ streamtapeRouter.get("/api/streamtape-stream", async (req: Request, res: Respons
       tokenResolver.invalidate(id, deadUrl, status);
       if (directUrlToFileId.get(deadUrl) === id) directUrlToFileId.delete(deadUrl);
     },
-    observe: (ok, latencyMs) => sourcePool.report(fileId, ok, latencyMs),
+    observe: isScrub ? () => {} : (ok, latencyMs) => sourcePool.report(fileId, ok, latencyMs),
   });
 });
 

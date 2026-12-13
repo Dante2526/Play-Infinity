@@ -5,7 +5,7 @@
 // públicas para preservar imports existentes.
 import fs from "fs";
 import path from "path";
-import { getVizerDomainOrder, rememberVizerDomain } from "./vizerDomains";
+import { getVizerDomainOrder, rememberVizerDomain, VIZER_DOMAINS } from "./vizerDomains";
 import {
   loadCatalogs,
   getEncontreiMovieIndex,
@@ -15,6 +15,7 @@ import {
   getVizerCatalog,
   tmdbToSerieIdMap as _tmdbToSerieIdMap,
 } from "./catalogueStore";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { parseEpisodesListSeason, parseVideoboxSearchLinks, pickMixdrop, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
 
 // Mesmo TTL do negative cache do encontrei (ENC_NEG_TTL_MS): o fresh do
@@ -98,15 +99,50 @@ export async function vizerFetchJson(
           ...(refererPath ? { "Referer": `${base}${refererPath}` } : {}),
         },
         signal: controller.signal,
+        redirect: "manual",
       });
       clearTimeout(timer);
+      if (res.status >= 300 && res.status < 400) {
+        // Redirect HTTP só dentro dos domínios Vizer configurados.
+        const location = res.headers.get("location") || "";
+        try { await res.body?.cancel(); } catch {}
+        let target: URL;
+        try { target = new URL(location, base); } catch { continue; }
+        if (!VIZER_DOMAINS.includes(target.origin)) continue;
+        const r2Controller = new AbortController();
+        const r2Timer = setTimeout(() => r2Controller.abort(), timeoutMs);
+        try {
+          const r2 = await fetch(target.toString(), {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "X-Requested-With": "XMLHttpRequest",
+              "Accept": "application/json",
+            },
+            signal: r2Controller.signal,
+            redirect: "manual",
+          });
+          clearTimeout(r2Timer);
+          if (!r2.ok) continue;
+          const data2 = await r2.json().catch(() => null);
+          if (!data2) continue;
+          rememberVizerDomain(target.origin);
+          return data2;
+        } catch { clearTimeout(r2Timer); continue; }
+      }
       if (!res.ok) continue;
       const data = await res.json().catch(() => null);
       if (!data) continue;
 
       // Domínio velho: HTTP 200 + redirect em nível de aplicação — persegue.
       if (typeof data.redirect === "string" && data.redirect && !data.episodes && !data.servers_dub) {
-        const redirBase = new URL(data.redirect).origin;
+        // Redirect de aplicação só pra domínio Vizer conhecido (https,
+        // sem credenciais, fora da blacklist) — qualquer host = SSRF.
+        let redirUrl: URL;
+        try { redirUrl = new URL(data.redirect); } catch { continue; }
+        if (redirUrl.protocol !== "https:" || redirUrl.username || redirUrl.password ||
+            !/^(?:www\.)?vizer\.[a-z]{2,}$/.test(redirUrl.hostname) ||
+            isServerBlacklisted(redirUrl.hostname)) continue;
+        const redirBase = redirUrl.origin;
         try {
           const r2Controller = new AbortController();
           const r2Timer = setTimeout(() => r2Controller.abort(), timeoutMs);
@@ -117,6 +153,7 @@ export async function vizerFetchJson(
               "Accept": "application/json",
             },
             signal: r2Controller.signal,
+            redirect: "manual",
           });
           clearTimeout(r2Timer);
           if (r2.ok) {
@@ -271,7 +308,16 @@ export async function resolveVizerEpisode(
   const eps = data.episodes || [];
   if (!eps.length) return null;
 
-  const target = eps.find((e: any) => parseInt(e.number, 10) === episode) || eps[episode - 1];
+  // Match por número E temporada (quando informada); posicional só se o
+  // item não tem número parseável — eps[episode-1] cego tocava episódio
+  // de outra temporada/índice quando a lista vinha filtrada/deslocada.
+  const seasonOk = (e: any) => {
+    const epSeason = parseEpisodesListSeason(e);
+    return epSeason === null || epSeason === season;
+  };
+  const positional = eps[episode - 1];
+  const target = eps.find((e: any) => parseInt(e.number, 10) === episode && seasonOk(e)) ||
+    (positional && !Number.isInteger(parseInt(positional.number, 10)) && seasonOk(positional) ? positional : undefined);
   if (!target) return null;
 
   const vidMatch = String(target.url || "").match(/-(\d+)\/?$/);
@@ -282,7 +328,7 @@ export async function resolveVizerEpisode(
   if (!pData) return null;
   const picked = pickMixdrop(pData);
   if (!picked) return null;
-  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio } = picked;
+  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio, server_audio } = picked;
 
   const epObj = {
     episode_id: parseInt(vid, 10),
@@ -291,6 +337,7 @@ export async function resolveVizerEpisode(
     episode,
     tmdb_id: tmdbId,
     audio,
+    server_audio,
     servers: { mixdrop: mixdrop || "", streamtape: streamtape || "", doodstream: doodstream || "", byse: byse || "" },
     source_url: target.url,
     _fetchedAt: Date.now()
@@ -312,6 +359,7 @@ export async function resolveVizerEpisode(
     doodstream,
     byse,
     audio: epObj.audio,
+    server_audio,
     server_name: "MixDrop",
     season,
     episode,
@@ -356,12 +404,13 @@ export async function resolveVizerMovie(tmdbId: number, name?: string) {
   if (!pData) return null;
   const picked = pickMixdrop(pData);
   if (!picked) return null;
-  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio } = picked;
+  const { mixdrop, streamtape = null, doodstream = null, byse = null, audio, server_audio } = picked;
 
   const movieObj = {
     video_id: vizerMovieId,
     tmdb_id: tmdbId,
     audio,
+    server_audio,
     servers: { mixdrop: mixdrop || "", streamtape: streamtape || "", doodstream: doodstream || "", byse: byse || "" },
     _fetchedAt: Date.now()
   };
@@ -375,6 +424,7 @@ export async function resolveVizerMovie(tmdbId: number, name?: string) {
     doodstream,
     byse,
     audio: movieObj.audio,
+    server_audio,
     server_name: "MixDrop",
     source: "vizer-live",
     mixdrop_vizer: mixdrop,

@@ -442,7 +442,9 @@ export function AdminLiveChannels() {
   const [catalogueError, setCatalogueError] = useState('');
   useEffect(() => {
     let mounted = true;
-    const load = () => { void fetchLiveCatalogue().then(channels => {
+    // Painel precisa enxergar canal bloqueado p/ restaurar: catálogo
+    // admin (includeBlocked, exige token) — o público já vem filtrado.
+    const load = () => { void fetchLiveCatalogue({ includeBlocked: true }).then(channels => {
       if (mounted) { setCatalogue(channels); setCatalogueError(''); }
     }).catch(() => { if (mounted) setCatalogueError('Catálogo remoto indisponível. Exibindo a última lista disponível.'); }); };
     load();

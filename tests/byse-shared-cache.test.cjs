@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const esbuild = require('esbuild');
 const Module = require('node:module');
@@ -8,8 +9,14 @@ const Module = require('node:module');
 test('BYSE shared cache syncs resolved streams between simulated cluster workers', async () => {
   process.env.TEST_SHARED_CACHE = '1';
   const root = path.resolve(__dirname, '..');
-  const cacheFile = path.join(root, 'data', 'byse-resolve-cache.json');
-  try { if (fs.existsSync(cacheFile)) fs.unlinkSync(cacheFile); } catch {}
+  // Isolamento: o core resolve o cache compartilhado a partir de
+  // process.cwd() na carga do módulo. Rodar com cwd num tmp exclusivo
+  // (antes do _compile) isola este arquivo do data/byse-resolve-cache.json
+  // real e do outro teste que usa o mesmo cache em paralelo — sem tocar
+  // no produto nem apagar/restaurar arquivo real.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'byse-shared-cache-'));
+  const cacheFile = path.join(tmpDir, 'data', 'byse-resolve-cache.json');
+  assert.ok(!cacheFile.startsWith(root), 'cache de teste fora do repo');
 
   const out = await esbuild.build({
     stdin: {
@@ -23,6 +30,8 @@ test('BYSE shared cache syncs resolved streams between simulated cluster workers
     write: false
   });
 
+  const prevCwd = process.cwd();
+  process.chdir(tmpDir);
   const worker1File = path.join(root, 'tests/worker1.cjs');
   const worker1 = new Module(worker1File, module);
   worker1.filename = worker1File;
@@ -34,6 +43,7 @@ test('BYSE shared cache syncs resolved streams between simulated cluster workers
   worker2.filename = worker2File;
   worker2.paths = module.paths;
   worker2._compile(out.outputFiles[0].text, worker2File);
+  process.chdir(prevCwd);
 
   // Directly seed an entry into cache file to simulate worker 1 writing it
   const dummyResolved = {
@@ -51,7 +61,7 @@ test('BYSE shared cache syncs resolved streams between simulated cluster workers
   assert.equal(warm.fileId, dummyResolved.fileId);
   assert.equal(warm.m3u8, dummyResolved.m3u8);
 
-  // Clean up
+  // Clean up: só o tmp deste teste (nunca o cache real do repo).
   delete process.env.TEST_SHARED_CACHE;
-  try { if (fs.existsSync(cacheFile)) fs.unlinkSync(cacheFile); } catch {}
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

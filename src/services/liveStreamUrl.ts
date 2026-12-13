@@ -2,6 +2,8 @@ export interface LiveStreamServerLike {
   url?: string;
   isProxy?: boolean;
   isEmbed?: boolean;
+  referer?: string;
+  userAgent?: string;
 }
 
 export interface LiveStreamUrlDerivation {
@@ -20,6 +22,13 @@ export interface LiveStreamUrlDerivation {
  *
  * Web usa a própria origem; um localhost de build nunca pode chegar aos
  * espectadores. Clientes Capacitor empacotados usam a API pública HTTPS.
+ *
+ * Referer/User-Agent do canal (import M3U #EXTVLCOPT, catálogo) NÃO são
+ * descartados: navegador não deixa setar esses headers, então fonte
+ * externa com referer/UA vai obrigatoriamente pelo proxy interno com
+ * &referer=/&agente= (parâmetros que o live-stream-proxy já honra e
+ * propaga aos segmentos). Rota interna (/api/...) resolve headers no
+ * servidor e fica como está.
  */
 export function deriveLiveStreamUrl(
   currentServer: LiveStreamServerLike | undefined,
@@ -32,11 +41,17 @@ export function deriveLiveStreamUrl(
     ? `${serverUrl}&retry=${reloadNonce}&_cb=${reloadNonce}`
     : serverUrl;
   const isInternalApi = rawUrl.startsWith('/api/');
-  const cacheBustSuffix = reloadNonce > 0 && rawUrl && !currentServer?.isEmbed && !serverUrl.startsWith('/api/external-channel?')
-    ? `${currentServer?.isProxy || rawUrl.includes('?') ? '&' : '?'}_cb=${reloadNonce}`
+  const needsHeaderProxy =
+    !isInternalApi && /^https?:\/\//i.test(rawUrl) && !!(currentServer?.referer || currentServer?.userAgent);
+  const useProxy = !!currentServer?.isProxy || needsHeaderProxy;
+  const headerParams = useProxy
+    ? `${currentServer?.referer ? `&referer=${encodeURIComponent(currentServer.referer)}` : ''}${currentServer?.userAgent ? `&agente=${encodeURIComponent(currentServer.userAgent)}` : ''}`
     : '';
-  const streamUrl = currentServer?.isProxy
-    ? `${proxyBase}/api/live-stream-proxy?url=${encodeURIComponent(rawUrl)}${cacheBustSuffix}`
+  const cacheBustSuffix = reloadNonce > 0 && rawUrl && !currentServer?.isEmbed && !serverUrl.startsWith('/api/external-channel?')
+    ? `${useProxy || rawUrl.includes('?') ? '&' : '?'}_cb=${reloadNonce}`
+    : '';
+  const streamUrl = useProxy
+    ? `${proxyBase}/api/live-stream-proxy?url=${encodeURIComponent(rawUrl)}${headerParams}${cacheBustSuffix}`
     : (isInternalApi ? `${proxyBase}${rawUrl}${cacheBustSuffix}` : rawUrl);
 
   // Detecta se é stream DASH (bolodechocolate) — usa dash.js em vez de hls.js

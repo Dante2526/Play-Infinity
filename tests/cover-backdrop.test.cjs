@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { execFileSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 let cover;
@@ -24,13 +25,13 @@ before(async () => {
     cover = mod.exports;
   } catch {
     try {
-      const tmp = path.join(os.tmpdir(), 'playinfinity-coverBackdrop.cjs');
+      const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'playinfinity-bun-')), 'bundle.cjs');
       execFileSync('bun', ['build', path.join(root, `${entry}.ts`), '--target=node', '--format=cjs', `--outfile=${tmp}`], { stdio: 'pipe' });
       delete require.cache[tmp];
       cover = require(tmp);
     } catch {
       // CI sem bun: Node importa o .ts direto (type stripping).
-      cover = await import(path.join(root, `${entry}.ts`));
+      cover = await import(pathToFileURL(path.join(root, `${entry}.ts`)).href);
     }
   }
 });

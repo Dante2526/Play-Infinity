@@ -83,6 +83,9 @@ export function useSeasonEpisodes({
 
     let isMounted = true;
     setLoadingSeason(true);
+    // Temporada anterior sai já: lista/total dela vazavam p/ a nova
+    // enquanto a busca não voltava (drawer e prewarm miravam errado).
+    setSeasonData((prev) => (prev?.season_number === season ? prev : null));
     setEpisodeAvailabilityInfo(null);
     setIsCheckingEpisodes(true);
 
@@ -129,9 +132,14 @@ export function useSeasonEpisodes({
   // Lista filtrada de episódios do TMDB contendo apenas os que realmente estão no servidor.
   // Só filtra quando a resposta é DEFINITIVA (catálogo local). Sondagens de rede
   // (verifiedFromCatalog === false) não devem esconder episódios declarados pelo TMDB.
+  const currentSeasonData = seasonData?.season_number === season ? seasonData : null;
+  const currentAvailability =
+    episodeAvailabilityInfo?.season === season ? episodeAvailabilityInfo : null;
+
   const filteredSeasonEpisodes = useMemo(() => {
-    if (!seasonData?.episodes) return [];
-    const eav = episodeAvailabilityInfo;
+    if (!currentSeasonData?.episodes) return [];
+    const seasonData = currentSeasonData;
+    const eav = currentAvailability;
     if (eav && eav.verifiedFromCatalog && Array.isArray(eav.episodes)) {
       return seasonData.episodes.filter(
         e =>
@@ -143,31 +151,33 @@ export function useSeasonEpisodes({
     return seasonData.episodes.filter(e =>
       isSeasonEpisodeReleased(e?.air_date, e.episode_number, seasonData.catalogVerifiedEpisodes, episode)
     );
-  }, [seasonData, episodeAvailabilityInfo, episode]);
+  }, [currentSeasonData, currentAvailability, episode]);
 
   // Maior NÚMERO de episódio da temporada (não a contagem): temporada com
   // buraco [1,2,3,5] tem limite 5 — com contagem (4), o botão Próximo
   // desabilitava antes do E5 e o prewarm mirava o episódio errado.
   const totalSeasonEpisodes = useMemo(() => {
-    if (seasonData?.catalogEpisodes) return maxEpisodeNumber(seasonData.episodes);
+    if (currentSeasonData?.catalogEpisodes) return maxEpisodeNumber(currentSeasonData.episodes);
     if (filteredSeasonEpisodes.length > 0) {
       return maxEpisodeNumber(filteredSeasonEpisodes);
     }
-    if (episodeAvailabilityInfo?.verifiedFromCatalog && episodeAvailabilityInfo.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
+    if (currentAvailability?.verifiedFromCatalog && currentAvailability.episodes && currentAvailability.episodes.length > 0) {
+      return maxEpisodeNumber(currentAvailability.episodes);
     }
-    if (seasonData?.episodes && seasonData.episodes.length > 0) {
-      return maxEpisodeNumber(seasonData.episodes);
+    if (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) {
+      return maxEpisodeNumber(currentSeasonData.episodes);
     }
     const sInfo = seriesDetails?.seasons?.find(s => s.season_number === season);
     if (sInfo?.episode_count && sInfo.episode_count > 0) {
       return sInfo.episode_count;
     }
-    if (episodeAvailabilityInfo?.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return maxEpisodeNumber(episodeAvailabilityInfo.episodes);
+    if (currentAvailability?.episodes && currentAvailability.episodes.length > 0) {
+      return maxEpisodeNumber(currentAvailability.episodes);
     }
-    return 8;
-  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, seriesDetails, season]);
+    // Desconhecido = 0, NUNCA um chute (o antigo 8 fazia E7 mirar
+    // E8/próxima temporada em temporada de 6, e escondia E9+).
+    return 0;
+  }, [filteredSeasonEpisodes, currentAvailability, currentSeasonData, seriesDetails, season]);
 
   // Memoriza contagens reais de episódios por temporada descobertas no catálogo/detalhes
   const [knownSeasonCounts, setKnownSeasonCounts] = useState<Record<number, number>>({});
@@ -205,17 +215,19 @@ export function useSeasonEpisodes({
 
   // Array numérico de episódios para o seletor (apenas episódios disponíveis no servidor)
   const episodeNumbers = useMemo(() => {
-    if (seasonData?.catalogEpisodes) return seasonData.episodes?.map(e => e.episode_number) || [];
+    if (currentSeasonData?.catalogEpisodes) return currentSeasonData.episodes?.map(e => e.episode_number) || [];
     if (filteredSeasonEpisodes.length > 0) {
       return filteredSeasonEpisodes.map(e => e.episode_number);
     }
-    if (episodeAvailabilityInfo?.episodes && episodeAvailabilityInfo.episodes.length > 0) {
-      return episodeAvailabilityInfo.episodes;
+    if (currentAvailability?.episodes && currentAvailability.episodes.length > 0) {
+      return currentAvailability.episodes;
     }
-    if (seasonData?.episodes && seasonData.episodes.length > 0) {
-      return seasonData.episodes.map(e => e.episode_number);
+    if (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) {
+      return currentSeasonData.episodes.map(e => e.episode_number);
     }
-    return Array.from({ length: totalSeasonEpisodes }, (_, i) => i + 1);
-  }, [filteredSeasonEpisodes, episodeAvailabilityInfo, seasonData, totalSeasonEpisodes]);
+    return totalSeasonEpisodes > 0
+      ? Array.from({ length: totalSeasonEpisodes }, (_, i) => i + 1)
+      : [];
+  }, [filteredSeasonEpisodes, currentAvailability, currentSeasonData, totalSeasonEpisodes]);
   return { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers };
 }

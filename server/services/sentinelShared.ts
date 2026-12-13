@@ -218,13 +218,24 @@ export function selectPruneNowTargets(
 export const AUTO_REMOVE_SOURCE_MIN_CHANNELS = 10;
 export const AUTO_REMOVE_SOURCE_HELD_RATIO = 0.8;
 export const AUTO_REMOVE_MAX_PER_BATTERY = 100;
+/**
+ * Janela da guarda anti-tranches: remoções automáticas recentes da mesma
+ * fonte entram no numerador E no denominador. Sem isso, uma queda de
+ * fonte era esvaziada aos poucos — cada bateria removia <80% do que
+ * RESTAVA (79 de 100, depois 16 de 21, …) sem nunca disparar a guarda.
+ */
+export const AUTO_REMOVE_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export interface AutoRemovalHeldSource {
   source: string;
   sourceLabel: string;
+  /** Confirmados fora agora + removidos recentes da janela. */
   confirmedDown: number;
+  /** Visíveis agora + removidos recentes da janela. */
   total: number;
   ratio: number;
+  /** Removidos automáticos recentes incluídos na conta (anti-tranches). */
+  recentRemoved?: number;
 }
 
 export interface AutoRemovalSelection {
@@ -232,6 +243,8 @@ export interface AutoRemovalSelection {
   heldSources: AutoRemovalHeldSource[];
   /** Confirmados além do teto da bateria (saem na próxima). */
   deferred: number;
+  /** Confirmados sem re-sondagem fresca nesta bateria (não removidos). */
+  deferredStale: number;
 }
 
 export function selectAutoRemovalTargets(
@@ -242,12 +255,35 @@ export function selectAutoRemovalTargets(
     sourceTotals?: Record<string, number>;
     alreadyPrunedIds?: Iterable<string>;
     maxPerBattery?: number;
+    /**
+     * Alertas dispensados pelo admin (dispensa ativa no episódio): a
+     * remoção automática NÃO passa por cima da dispensa — mesmo critério
+     * da poda por prazo. (O prune-now manual continua sendo ação
+     * explícita do admin e não usa esta seleção.)
+     */
+    dismissedAlertIds?: Iterable<string>;
+    /**
+     * Remoções automáticas recentes por fonte (janela
+     * AUTO_REMOVE_RECENT_WINDOW_MS): entram no numerador e no
+     * denominador da guarda, impedindo esvaziar a fonte em tranches.
+     */
+    recentlyRemovedBySource?: Record<string, number>;
+    /**
+     * Quando fornecido, só remove quem foi re-sondado e confirmado morto
+     * NESTA bateria (alertIds frescos). Confirmação persistida de
+     * bateria anterior/restart sem re-sondagem fresca nunca remove —
+     * o canal pode ter voltado enquanto o Sentinela estava fora.
+     * A guarda anti-catástrofe continua olhando TODOS os confirmados.
+     */
+    freshAlertIds?: Iterable<string>;
   } = {}
 ): AutoRemovalSelection {
+  const dismissed = new Set(opts.dismissedAlertIds || []);
   const all = selectPruneNowTargets(alerts, confirmedDownSince, {
     alreadyPrunedIds: opts.alreadyPrunedIds,
-  });
+  }).filter((t) => !dismissed.has(t.alert.id));
   const totals = opts.sourceTotals || {};
+  const recent = opts.recentlyRemovedBySource || {};
   const bySource = new Map<string, PruneNowTarget[]>();
   for (const target of all) {
     const source = target.alert.metadata?.source || "outra";
@@ -261,29 +297,35 @@ export function selectAutoRemovalTargets(
   // downlevelIteration vira loop por índice e nunca executa — a guarda
   // precisa segurar em qualquer alvo de transpilação.
   bySource.forEach((list, source) => {
-    const total = totals[source] || 0;
-    if (total >= AUTO_REMOVE_SOURCE_MIN_CHANNELS && list.length / total >= AUTO_REMOVE_SOURCE_HELD_RATIO) {
+    const recentRemoved = Math.max(0, Math.floor(recent[source] || 0));
+    const total = (totals[source] || 0) + recentRemoved;
+    const confirmedDown = list.length + recentRemoved;
+    if (total >= AUTO_REMOVE_SOURCE_MIN_CHANNELS && confirmedDown / total >= AUTO_REMOVE_SOURCE_HELD_RATIO) {
       held.add(source);
       heldSources.push({
         source,
         sourceLabel: list[0].alert.metadata?.sourceLabel || source,
-        confirmedDown: list.length,
+        confirmedDown,
         total,
-        ratio: list.length / total,
+        ratio: confirmedDown / total,
+        ...(recentRemoved > 0 ? { recentRemoved } : {}),
       });
     }
   });
   const eligible = all
     .filter((t) => !held.has(t.alert.metadata?.source || "outra"))
     .sort((a, b) => a.downSince - b.downSince);
+  const fresh = opts.freshAlertIds ? new Set(opts.freshAlertIds) : null;
+  const freshEligible = fresh ? eligible.filter((t) => fresh.has(t.alert.id)) : eligible;
   const max =
     typeof opts.maxPerBattery === "number" && opts.maxPerBattery > 0
       ? Math.floor(opts.maxPerBattery)
       : AUTO_REMOVE_MAX_PER_BATTERY;
   return {
-    targets: eligible.slice(0, max),
+    targets: freshEligible.slice(0, max),
     heldSources,
-    deferred: Math.max(0, eligible.length - max),
+    deferred: Math.max(0, freshEligible.length - max),
+    deferredStale: eligible.length - freshEligible.length,
   };
 }
 

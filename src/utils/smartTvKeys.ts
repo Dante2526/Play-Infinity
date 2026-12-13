@@ -98,8 +98,10 @@ export function decideRemoteKey(
     if (e.key === "Backspace" && !ctx.isSmartTV && !ctx.hasTvFocus) {
       return { handle: "ignore", reason: "backspace-desktop" };
     }
-    // Escape dentro de modal com trap: o trap fecha (dono único).
-    if (e.key === "Escape" && ctx.trapActive) {
+    // Voltar (Escape ou Back físico) dentro de modal com trap gerenciado:
+    // o trap fecha SÓ o overlay (dono único) — disparar tv_back aqui
+    // fechava o player inteiro atrás do modal Áudio/drawer/menu.
+    if (ctx.trapActive) {
       return { handle: "ignore", reason: "trap-owns-escape" };
     }
     return { handle: "back" };

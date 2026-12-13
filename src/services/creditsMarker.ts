@@ -752,9 +752,14 @@ export async function fetchEpisodeSegments(
     try {
       const res = await fetcher(url, { signal: controller.signal, headers: { Accept: "application/json" } });
       if (!res.ok) return null;
-      const data = await res.json().catch(() => null);
+      const data = await res.json().catch(() => undefined);
+      // JSON ilegível = transitório; HTTP ok + JSON válido sem segmento
+      // = resposta definitiva vazia (conta p/ cache negativo).
+      if (data === undefined) return null;
       const parsed = parseEpisodeSegments(data);
-      if (!parsed) return null;
+      if (!parsed) {
+        return { source, segments: { intro: null, recap: null, credits: null }, responseDurationMs: null };
+      }
       return { source, segments: parsed.segments, responseDurationMs: parsed.responseDurationMs };
     } catch {
       return null; // fonte fora do ar/timeout: as outras seguem
@@ -767,6 +772,13 @@ export async function fetchEpisodeSegments(
     .filter((r): r is MarkerSourceResult => r !== null);
   const consensus = consensusEpisodeSegments(results, query.durationSec);
   const hasAny = Boolean(consensus.segments.intro || consensus.segments.recap || consensus.segments.credits);
+  // Falha transitória (nenhuma fonte respondeu: rede/timeout/5xx) NÃO é
+  // "sem marcador": gravar negativo aqui escondia intro/créditos por
+  // 7 dias por um blip. Só cacheia negativo com ao menos uma fonte
+  // respondendo de forma definitiva (parse ok, sem segmento).
+  if (!hasAny && results.length === 0) {
+    return validateEpisodeSegments(consensus.segments, query.durationSec, null, consensus.sourcesAgreeing);
+  }
   writeEpisodeSegmentsCache(
     query,
     hasAny ? consensus.segments : null,

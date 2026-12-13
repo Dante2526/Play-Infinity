@@ -36,7 +36,8 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     for (let pass=0;pass<(id?2:1);pass++) {
       if(query.refresh==='1' && id)pool.refresh(String(query.fileId||''));
       let selected=await pool.select(sources,exclude);
-      if(!selected&&exclude.length&&query.refresh==='1')selected=await pool.select(sources,[]);
+      // Exclude é definitivo nesta chamada: nunca re-selecionar cópia
+      // excluída (morta) nem servidor bloqueado pelo admin.
       if(selected)return {...selected,m3u8:selected.directUrl,expiresAt:Date.now()+600000};
       for(const source of sources)tried.add(source.fileId);
       if(id&&pass===0)sources=(await deps.sources(id,season,episode,name,true)).filter(source=>!tried.has(source.fileId));
@@ -116,7 +117,8 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     let url: string, fileId = "";
     try { const media=deps.tickets().openMedia(String(req.query.ticket || '')); url=media.url;fileId=media.fileId; if (!allowedByseMediaUrl(url)) throw new Error('host'); }
     catch { return res.status(400).end('Recurso BYSE inválido.'); }
-    const done=pool.begin(fileId);
+    const isScrub=req.query.__pi_scrub==='1';
+    const done=isScrub?()=>{}:pool.begin(fileId);
     const ctl = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
     let clientDisconnected = false;
     const arm = (ms: number) => {clearTimeout(timer);timer=setTimeout(()=>ctl.abort(),ms)};
@@ -152,7 +154,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       await new Promise<void>(resolve=>{stream.once('end',resolve);stream.once('error',()=>{res.destroy();resolve()});res.once('close',()=>{stream.destroy();resolve()});stream.pipe(res)});
     } catch {
       const isClientCancellation = clientDisconnected || req.destroyed || res.destroyed || res.writableEnded;
-      if (!isClientCancellation) {
+      if (!isClientCancellation && !isScrub) {
         pool.report(fileId,false);
       }
       if (res.headersSent) {

@@ -44,7 +44,7 @@ router.get('/api/playback-candidates',async(req,res)=>{
       discovery.set(key,created);entry=created;
     }
     const mergeSources=(sources:any[])=>{
-      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
+      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:sources.every((v:any)=>/legendad|original|ingl/i.test(v.audio||''))?2:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
     };
     if(!hasCatalogueHoster&&entry){
       let timer:ReturnType<typeof setTimeout>|undefined;
@@ -241,7 +241,7 @@ router.get('/api/playback-health' , async (req, res) => {
       const result = await probeHealthMedia(mediaUrl, signal);
       return { ...result, audio };
     }
-    const watchUrl = type === 'tv' ? `https://v2.watchplay.shop/tvshow/${id}/${episode > 50 ? 1 : season}/${episode}` : `https://v2.watchplay.shop/movie/${id}`;
+    const watchUrl = type === 'tv' ? `https://v2.watchplay.shop/tvshow/${id}/${episode > 50 && season <= 1 ? 1 : season}/${episode}` : `https://v2.watchplay.shop/movie/${id}`;
     const url = key === 'srv_vip'
       ? origin + '/api/myembed-stream?' + params
       : origin + '/api/watchplayer-stream?' + new URLSearchParams({ url: watchUrl });

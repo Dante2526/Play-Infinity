@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useRef } from "react";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { X, Check } from "lucide-react";
 import { formatEpisodeAirDate } from "../../utils/playerIntegration";
 import { isEpisodeWatched } from "../../services/watchedEpisodes";
@@ -62,6 +63,12 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   episodeMeta,
   watchedSeriesId,
 }: EpisodeDrawerProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, {
+    active: showEpisodeDrawer,
+    initialFocus: activeDrawerEpisodeRef.current ?? undefined,
+    onEscape: () => setShowEpisodeDrawer(false),
+  });
   if (!showEpisodeDrawer) return null;
 
   const metaFor = (epNum: number): EpisodeDrawerMeta | undefined => episodeMeta?.[epNum];
@@ -137,6 +144,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
       className="absolute inset-0 z-50 bg-black/90 flex justify-end p-2.5 sm:p-4 md:p-6 [padding-top:max(0.625rem,env(safe-area-inset-top))] [padding-bottom:max(0.625rem,env(safe-area-inset-bottom))] [padding-right:max(0.625rem,env(safe-area-inset-right))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={`Episódios da temporada ${season}`}

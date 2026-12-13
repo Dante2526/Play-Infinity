@@ -19,6 +19,9 @@ export interface EpisodeAvailabilityInfo {
   episodes: number[];
   verifiedFromCatalog: boolean;
   requested: number;
+  /** Temporada a que esta disponibilidade pertence (anti-vazamento
+   * da temporada anterior ao trocar). */
+  season?: number;
 }
 
 function fullRange(count: number): number[] {
@@ -176,7 +179,7 @@ export async function getAvailableEpisodes(
 ): Promise<EpisodeAvailabilityInfo> {
   const idStr = String(tmdbId).trim();
   if (!idStr) {
-    return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes };
+    return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
   }
 
   const cacheKey = `${idStr}_${season}`;
@@ -186,6 +189,7 @@ export async function getAvailableEpisodes(
       episodes: cached.episodes,
       verifiedFromCatalog: cached.verifiedFromCatalog,
       requested: totalSeasonEpisodes,
+      season,
     };
   }
 
@@ -196,7 +200,7 @@ export async function getAvailableEpisodes(
 
     if (!res.ok) {
       // Fallback gracioso em caso de instabilidade: não filtra nada
-      return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes };
+      return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
     }
 
     const data: AvailableEpisodesResponse = await res.json();
@@ -205,6 +209,7 @@ export async function getAvailableEpisodes(
         episodes: data.availableEpisodes,
         verifiedFromCatalog: Boolean(data.verifiedFromCatalog),
         requested: totalSeasonEpisodes,
+        season,
       };
       clientAvailabilityCache.set(cacheKey, {
         timestamp: Date.now(),
@@ -218,5 +223,5 @@ export async function getAvailableEpisodes(
   }
 
   // Fallback padrão se não conseguir verificar: não filtra nada
-  return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes };
+  return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
 }

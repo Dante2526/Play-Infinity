@@ -62,7 +62,10 @@ router.get("/api/bolodechocolate", async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=60");
 
-    const canal = (req.query.canal as string) || "premiereclubes";
+    const canal = typeof req.query.canal === "string" ? req.query.canal.trim() : "";
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(canal)) {
+      return res.status(400).json({ error: "canal obrigatorio" });
+    }
 
     // 1. Prioridade: fonte DASH ClearKey oficial (ex.: aiv-cdn.net) direto do catálogo Saimo
     let saimoDash = getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);

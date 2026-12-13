@@ -29,8 +29,9 @@ router.get("/api/watchplay-proxy-iframe", async (req, res) => {
   let season = parseInt(s as string) || 1;
   let episode = parseInt(e as string) || 1;
 
-  // Se o episódio for absoluto (> 50), provedores sempre o jogam na Temporada 1
-  if (episode > 50) {
+  // Episódio absoluto (>50) só vira T1 quando nenhuma temporada >1 foi
+  // pedida: S3E60 é episódio real da T3, forçar T1 toca conteúdo errado.
+  if (episode > 50 && season <= 1) {
     season = 1;
   }
 
@@ -46,8 +47,9 @@ router.get("/api/vip-proxy-iframe", async (req, res) => {
   let season = parseInt(s as string) || 1;
   let episode = parseInt(e as string) || 1;
 
-  // Se o episódio for absoluto (> 50), provedores sempre o jogam na Temporada 1
-  if (episode > 50) {
+  // Episódio absoluto (>50) só vira T1 quando nenhuma temporada >1 foi
+  // pedida: S3E60 é episódio real da T3, forçar T1 toca conteúdo errado.
+  if (episode > 50 && season <= 1) {
     season = 1;
   }
 

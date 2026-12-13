@@ -146,7 +146,9 @@ test('playerRedirects: rotas preservadas e montagem após watchplayer', () => {
   assert.match(redirects, /res\.status\(403\)\.json/);
   assert.match(redirects, /router\.get\("\/api\/watchplay-proxy-iframe"/);
   assert.match(redirects, /router\.get\("\/api\/vip-proxy-iframe"/);
-  assert.match(redirects, /if \(episode > 50\)/);
+  // Episódio absoluto só vira T1 sem temporada >1 pedida (S3E60 é real
+  // da T3; forçar T1 tocava conteúdo errado) — nas duas rotas.
+  assert.equal((redirects.match(/if \(episode > 50 && season <= 1\)/g) || []).length, 2);
   const server = fs.readFileSync(path.join(ROOT, 'server.ts'), 'utf8');
   const scrapersAt = server.indexOf('app.use(watchplayerRouter);');
   const redirectsAt = server.indexOf('app.use(playerRedirectsRouter);');

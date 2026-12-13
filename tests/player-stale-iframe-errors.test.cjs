@@ -157,7 +157,7 @@ test('VideoPlayerModal: safety timers de revelação (4s onLoad e 4.5s overlay) 
   assert.ok(onLoadIdx !== -1, 'onLoad do iframe existe');
   const onLoadBlock = content.slice(onLoadIdx, onLoadIdx + 1200);
   assert.ok(
-    (onLoadBlock.match(/if \(frameFatalRef\.current\) return;/g) || []).length >= 1,
+    (onLoadBlock.match(/frameFatalRef\.current\) return;/g) || []).length >= 1 && /stillCurrentFrame/.test(onLoadBlock),
     'safety 4s do onLoad: frame que declarou morte nunca é revelado',
   );
 });

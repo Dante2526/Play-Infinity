@@ -124,7 +124,7 @@ test('guard: servidor único NÃO troca (evita loop infinito de reload)', () => 
 });
 
 test('guard: pill de aviso renderizada no player e timer limpo no desmonte', () => {
-  assert.ok(src.includes('{serverNotice && !isEmbedStream &&'), 'pill condicional no player (não em embeds)');
+  assert.ok(src.includes('{serverNotice && (!isEmbedStream || serverNoticeOnEmbed) &&'), 'pill condicional no player (AC-3 não em embeds; aviso de embed sim)');
   assert.ok(src.includes('serverNoticeTimer.current) clearTimeout(serverNoticeTimer.current)'), 'cleanup do timer');
   assert.ok(/useEffect\(\(\) => \{\s*return \(\) => \{\s*if \(serverNoticeTimer\.current\)/.test(src), 'cleanup no desmonte do modal');
 });

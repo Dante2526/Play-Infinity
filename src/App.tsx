@@ -63,7 +63,9 @@ import {
   TrailerVideo
 } from "./services/tmdb";
 
-import type { LiveChannel } from "./data/liveChannels";
+import { mergeCustomLiveServers, type LiveChannel } from "./data/liveChannels";
+import { subscribeLiveChannelSettings, mergeChannelsWithSettings, type LiveChannelSettings } from "./services/liveChannelService";
+import { fetchLiveCatalogue } from "./services/liveCatalogue";
 import { GlobalErrorModal } from "./components/GlobalErrorModal";
 const AuthModal = lazyWithRetry(() => import("./components/AuthModal").then(m => ({ default: m.AuthModal })));
 const PaywallModal = lazyWithRetry(() => import("./components/PaywallModal").then(m => ({ default: m.PaywallModal })));
@@ -216,11 +218,62 @@ export default function App() {
   const [activeLiveChannel, setActiveLiveChannel] = useState<LiveChannel | null>(null);
   const [liveChannelsList, setLiveChannelsList] = useState<LiveChannel[]>([]);
   const [pendingLiveEditChannelId, setPendingLiveEditChannelId] = useState<string | null>(null);
+  // Base do snapshot da lista do player: a lista exibida é recalculada
+  // dela a cada mudança de settings/catálogo (remoção do Byte some da
+  // gaveta/prev-next/voz sem fechar o player; restauração volta).
+  const liveChannelsBaseRef = useRef<LiveChannel[]>([]);
+  const liveSettingsRef = useRef<LiveChannelSettings | null>(null);
 
   const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]) => {
-    setLiveChannelsList(allChannels);
+    liveChannelsBaseRef.current = allChannels;
+    setLiveChannelsList(
+      liveSettingsRef.current ? mergeChannelsWithSettings(allChannels, liveSettingsRef.current) : allChannels
+    );
     setActiveLiveChannel(channel);
   }, []);
+
+  // Snapshot vivo enquanto o player está aberto: settings em tempo real
+  // (blockedChannelIds do Byte/admin) + catálogo a cada 60s (sync de
+  // canais/URLs). O canal TOCANDO não é substituído (não reinicia o
+  // stream); só a lista ao redor dele é atualizada.
+  const activeLiveChannelId = activeLiveChannel?.id ?? null;
+  useEffect(() => {
+    if (!activeLiveChannelId) return;
+    const recompute = () => {
+      const base = liveChannelsBaseRef.current;
+      if (!base.length) return;
+      setLiveChannelsList(
+        liveSettingsRef.current ? mergeChannelsWithSettings(base, liveSettingsRef.current) : base
+      );
+    };
+    const unsubscribe = subscribeLiveChannelSettings((settings) => {
+      liveSettingsRef.current = settings;
+      recompute();
+    });
+    const refreshCatalogue = () => {
+      void fetchLiveCatalogue().then((catalogue) => {
+        const catalogueIds = new Set(catalogue.map((c) => c.id));
+        // Canal custom local (fora do catálogo) é preservado; canal de
+        // catálogo removido no sync sai; URLs novas entram sem congelar
+        // a cópia custom (merge com refresh sobre o catálogo novo).
+        const baseById = new Map<string, LiveChannel>(liveChannelsBaseRef.current.map((c) => [c.id, c]));
+        const customOnly = liveChannelsBaseRef.current.filter((c) => c.isCustom && !catalogueIds.has(c.id));
+        const refreshed = catalogue.map((ch) => {
+          const base = baseById.get(ch.id);
+          return base?.isCustom
+            ? { ...ch, servers: mergeCustomLiveServers(ch.servers, base.servers), isCustom: true }
+            : ch;
+        });
+        liveChannelsBaseRef.current = [...customOnly, ...refreshed];
+        recompute();
+      }).catch(() => {});
+    };
+    const catalogueTimer = setInterval(refreshCatalogue, 60_000);
+    return () => {
+      unsubscribe();
+      clearInterval(catalogueTimer);
+    };
+  }, [activeLiveChannelId]);
 
   const closeLiveChannel = useCallback(() => {
     if (document.fullscreenElement) {

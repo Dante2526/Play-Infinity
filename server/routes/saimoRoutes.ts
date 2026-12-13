@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { getSaimoStore } from "../services/saimoSqliteStore";
@@ -546,6 +547,9 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
     streamParams.set("s", String(season));
     streamParams.set("e", String(episode));
   }
+  // Sessão por abertura do iframe: pin MP4 é desta reprodução, não do
+  // IP (outro aparelho/scrub no mesmo IP não contamina nem é contaminado).
+  streamParams.set("session", randomUUID());
   const streamUrl = `/api/saimo-stream?${streamParams}`;
 
   const html = `<!DOCTYPE html>
@@ -974,14 +978,15 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   // Pinning MP4 por título/episódio/cliente: a fonte que funcionou continua
   // sendo a dos próximos Ranges (nunca emendar encodes diferentes).
   const sessionKey = String(req.query.session || req.query.sid || "").slice(0, 64);
-  const forwardedFor = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  const clientKey = sessionKey || forwardedFor || (req as any).ip ||
-    (req as any).socket?.remoteAddress || "anon";
+  const isScrub = req.query.__pi_scrub === "1";
+  // Sem sessão explícita NÃO há pin: chave por IP misturava aparelhos e
+  // o scrub (mesmo IP) trocava a cópia do playback principal.
+  const clientKey = sessionKey;
   const pinKey = saimoMp4PinKey({
     type: params.isTv ? "tv" : "movie", id, season, episode, audio, prefer,
     clientKey: String(clientKey),
   });
-  const pin = saimoMp4Pins.get(pinKey);
+  const pin = clientKey && !isScrub ? saimoMp4Pins.get(pinKey) : undefined;
   const pinnedUrl = pin && pin.expiresAt > Date.now() && allowedCandidates.includes(pin.url)
     ? pin.url : null;
   if (pin && !pinnedUrl) saimoMp4Pins.delete(pinKey);
@@ -998,7 +1003,11 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   if (pinnedUrl && !finalCandidates.includes(pinnedUrl)) {
     finalCandidates[finalCandidates.length - 1] = pinnedUrl;
   }
-  const markSourceFailed = (url: string) => {
+  let sawTransientFailure = false;
+  let sawDefinitiveFailure = false;
+  const markSourceFailed = (url: string, definitive = false) => {
+    if (definitive) sawDefinitiveFailure = true; else sawTransientFailure = true;
+    if (isScrub) return; // stall do scrub não penaliza a cópia principal
     saimoFailedUrls.set(url, Date.now() + SAIMO_NEGATIVE_TTL_MS);
     try { saimoHostBreaker.recordTransientFailure(new URL(url).hostname); } catch {}
     // Fora de mid-range, fonte pinada que falhou perde o pin e a próxima
@@ -1006,9 +1015,10 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     if (!midRangePinned && saimoMp4Pins.get(pinKey)?.url === url) saimoMp4Pins.delete(pinKey);
   };
   const markSourceOk = (url: string, isMp4: boolean) => {
+    if (isScrub) return;
     saimoFailedUrls.delete(url);
     try { saimoHostBreaker.recordSuccess(new URL(url).hostname); } catch {}
-    if (isMp4) {
+    if (isMp4 && clientKey) {
       // Só grava o pin compartilhado quando muda ou está perto de vencer:
       // markSourceOk roda a cada Range e não pode virar escrita em disco
       // por request.
@@ -1079,7 +1089,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       clientAborted.signal.removeEventListener("abort", onAbort);
 
       if (!upstreamRes.ok && upstreamRes.status !== 206) {
-        markSourceFailed(streamUrl);
+        markSourceFailed(streamUrl, upstreamRes.status === 404 || upstreamRes.status === 410);
         continue;
       }
 
@@ -1122,8 +1132,11 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         return res.send(rewritten);
       }
 
-      // Se upstream retornou página HTML de erro, tenta a próxima fonte
-      if (contentType.includes("text/html")) {
+      // 200 não-vídeo (HTML/JSON/texto/erro disfarçado) nunca é servido
+      // nem pinado: só vídeo/octet-stream (CDNs variam o rótulo do MP4).
+      const ct = contentType.toLowerCase();
+      if (ct && !ct.startsWith("video/") && !ct.includes("octet-stream") && !ct.includes("mp4")) {
+        try { await upstreamRes.body?.cancel(); } catch {}
         markSourceFailed(streamUrl);
         continue;
       }
@@ -1239,7 +1252,14 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   }
 
   if (!res.headersSent) {
-    res.status(404).send("Stream not found in Saimo servers");
+    // Deadline/transitório não é "não existe": 502 (retry/fallback),
+    // 404 definitivo só quando toda fonte respondeu 404/410.
+    const deadlineHit = Date.now() >= selectionDeadlineAt;
+    if (deadlineHit || sawTransientFailure || !sawDefinitiveFailure) {
+      res.status(502).send("Saimo sources temporarily unavailable");
+    } else {
+      res.status(404).send("Stream not found in Saimo servers");
+    }
   }
 }
 saimoRouter.get("/api/saimo-stream", handleSaimoStream);

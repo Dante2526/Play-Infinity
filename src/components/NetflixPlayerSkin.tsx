@@ -58,7 +58,8 @@ import {
   type OptimisticSeekKind,
   type OptimisticSeekState,
 } from "./player/optimisticSeek";
-import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt } from "../services/nextEpisodeTransition";
+import { nextEpisodePromptWindowSeconds, shouldShowNextEpisodePrompt, shouldBlockNextAdvance } from "../services/nextEpisodeTransition";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import {
   RESUME_INTENT_EVENT,
   RESUME_SPINNER_DELAY_MS,
@@ -157,6 +158,11 @@ export interface NetflixPlayerSkinProps {
   onSelectSubtitleAlternative?: (index: number) => void;
   subtitleStatus?: 'idle' | 'loading' | 'ready' | 'unavailable';
   onRetrySubtitle?: () => void;
+  /** Legenda preferida salva: liga ao abrir (mesmo fora de anime).
+   * Ausente = auto só p/ anime, comportamento histórico. */
+  preferredSubtitleEnabled?: boolean;
+  /** Usuário ligou/desligou a legenda na skin: modal persiste a pref. */
+  onSubtitleEnabledChange?: (enabled: boolean) => void;
   nextMovieInfo?: NextMovieInfo | null;
   onPlayNextMovie?: (movie: NextMovieInfo) => void;
   onPlaybackPausedChange?: (paused: boolean) => void;
@@ -260,6 +266,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onSelectSubtitleAlternative,
   subtitleStatus = 'idle',
   onRetrySubtitle,
+  preferredSubtitleEnabled,
+  onSubtitleEnabledChange,
   activeServerKey = "srv_watchplay",
   onServerChange,
   serversList,
@@ -418,6 +426,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const [isDraggingBrightness, setIsDraggingBrightness] = useState<boolean>(false);
   const subtitleAppearance = useSubtitleAppearance();
   const [showShortcutsHelp, setShowShortcutsHelp] = useState<boolean>(false);
+  const shortcutsHelpRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(shortcutsHelpRef, {
+    active: showShortcutsHelp,
+    onEscape: () => setShowShortcutsHelp(false),
+  });
   const brightnessBarRef = useRef<HTMLDivElement>(null);
   const brightnessTrackRef = useRef<HTMLDivElement>(null); // ref da barra interna (trilho real)
 
@@ -493,6 +506,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     elapsedMs: number;
   } | null>(null);
   const optimisticSeekRef = useRef<OptimisticSeekState | null>(null);
+  // Seek ainda não confirmado pelo player: progresso NUNCA grava o
+  // destino otimista (seek que falha + fechar marcava o destino como
+  // assistido); flush usa a origem até confirmar.
+  const pendingSeekProgressRef = useRef<{ originSec: number; targetSec: number; atMs: number } | null>(null);
   const [seekWatchNonce, setSeekWatchNonce] = useState(0);
 
   const syncSeekCover = useCallback((state: OptimisticSeekState | null) => {
@@ -526,6 +543,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     seekOriginTimeRef.current = originSec;
     lastSeekTargetRef.current = targetSec;
     lastSeekTimeRef.current = Date.now();
+    pendingSeekProgressRef.current = { originSec, targetSec, atMs: Date.now() };
     // Cobertura nunca é imediata: só buffering real além do limiar liga
     // (syncSeekCover via observação/watchdog). Retomada longa já cobre a
     // tela e player externo não tem skin: sem segunda cobertura.
@@ -565,7 +583,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Legendas: seleção, cues VTT, offset e snap em useSubtitleCues
   const {
     selectedSubtitle,
-    chooseSubtitle,
+    chooseSubtitle: chooseSubtitleRaw,
     vttCues,
     vttFetching,
     vttLoadFailed,
@@ -576,6 +594,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     hasActiveSubtitlesRef,
   } = useSubtitleCues({
     isAnime,
+    preferredEnabled: preferredSubtitleEnabled,
+    subtitleVersionKey: subtitleAlternatives[activeSubtitleIndex]?.label ?? null,
     subtitleUrl,
     tmdbId,
     mediaId,
@@ -587,6 +607,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     buffering: playerStatus.buffering,
     playbackRate: playerStatus.playbackRate,
   });
+  const chooseSubtitle = useCallback((value: string) => {
+    chooseSubtitleRaw(value);
+    onSubtitleEnabledChange?.(value === "on");
+  }, [chooseSubtitleRaw, onSubtitleEnabledChange]);
 
   useEffect(() => {
     if (iframeRef && iframeRef.current && iframeRef.current.contentWindow) {
@@ -741,6 +765,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     resumeRef.current = null;
     setResumeCover(null);
     cancelOptimisticSeek();
+    pendingSeekProgressRef.current = null;
     pausedSinceRef.current = 0;
     firstSyncAtRef.current = 0;
     lastRealStatusAtRef.current = Date.now();
@@ -753,6 +778,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     resumeRef.current = null;
     setResumeCover(null);
     cancelOptimisticSeek();
+    pendingSeekProgressRef.current = null;
     pausedSinceRef.current = 0;
     setIsSeekingTransition(false);
     lastSeekTimeRef.current = 0;
@@ -844,6 +870,54 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const lastSavedTimeRef = useRef<number>(0);
   const lastSavedServerKeyRef = useRef<string | undefined>(undefined);
   const lastSavedIdentityRef = useRef<string | undefined>(undefined);
+  // Flush imediato (pausar/fechar/ocultar/desmontar): sem ele, os
+  // últimos <4s se perdiam. Com seek não confirmado, grava a ORIGEM,
+  // nunca o destino otimista.
+  const flushProgressRef = useRef<() => void>(() => {});
+  flushProgressRef.current = () => {
+    if (!mediaId || playerStatus.duration <= 0) return;
+    if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
+    const pending = pendingSeekProgressRef.current;
+    const timeToSave = pending ? pending.originSec : playerStatus.currentTime;
+    if (timeToSave < 2) return;
+    if (lastSavedIdentityRef.current === currentIdentity &&
+        Math.abs(timeToSave - lastSavedTimeRef.current) < 0.5 &&
+        activeServerKey === lastSavedServerKeyRef.current) return;
+    lastSavedIdentityRef.current = currentIdentity;
+    lastSavedTimeRef.current = timeToSave;
+    lastSavedServerKeyRef.current = activeServerKey;
+    savePlaybackProgress({
+      id: tmdbId || mediaId,
+      tmdbId,
+      imdbId,
+      title,
+      type: isSeries ? "series" : "movie",
+      season,
+      episode,
+      currentTime: timeToSave,
+      duration: playerStatus.duration,
+      imageUrl,
+      backdropUrl,
+      posterUrl,
+      quality,
+      isAnime,
+      serverKey: activeServerKey,
+    });
+  };
+  useEffect(() => {
+    if (playerStatus.paused) flushProgressRef.current();
+  }, [playerStatus.paused]);
+  useEffect(() => {
+    const onHidden = () => { if (document.visibilityState === "hidden") flushProgressRef.current(); };
+    const onPageHide = () => flushProgressRef.current();
+    document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onHidden);
+      window.removeEventListener("pagehide", onPageHide);
+      flushProgressRef.current();
+    };
+  }, []);
   useEffect(() => {
     // Troca de episódio/título: zera o marcador de save para o diff de 4s
     // não ser medido contra o tempo do conteúdo anterior.
@@ -856,6 +930,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     // Status ainda é do episódio/título anterior (props já trocaram, o
     // iframe novo ainda não reportou): nunca salvar neste registro.
     if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
+    // Destino de seek otimista não confirmado não é progresso real.
+    if (pendingSeekProgressRef.current) return;
     const serverChanged = Boolean(activeServerKey && activeServerKey !== lastSavedServerKeyRef.current);
     if (Math.abs(playerStatus.currentTime - lastSavedTimeRef.current) >= 4 || serverChanged) {
       lastSavedTimeRef.current = playerStatus.currentTime;
@@ -1201,6 +1277,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         return;
       case 'GO_TO_EPISODE': {
         pausedByWakeRef.current = false;
+        if (nextEpisodePromptSuppressed) return;
         const targetEpisode = command?.episode;
         if (
           isSeries &&
@@ -1215,6 +1292,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       }
       case 'CLOSE_PLAYER':
         pausedByWakeRef.current = false;
+        flushProgressRef.current();
         onClose();
         return;
       case 'SKIP_INTRO':
@@ -1345,7 +1423,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed]);
 
   const handleWakeWord = useCallback(() => {
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)
@@ -1554,6 +1632,17 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         if (isSeekingTransitionRef.current && !data.paused && reachedSeekTarget) {
           setIsSeekingTransition(false);
           if (seekTransitionTimerRef.current) clearTimeout(seekTransitionTimerRef.current);
+        }
+
+        // Seek confirmado no destino (ou falho: status segue na origem
+        // bem depois do lock) libera o salvamento de progresso.
+        if (pendingSeekProgressRef.current && incomingTime !== null) {
+          const pending = pendingSeekProgressRef.current;
+          if (reachedSeekTarget) {
+            pendingSeekProgressRef.current = null;
+          } else if (Date.now() - pending.atMs > 3000 && Math.abs(incomingTime - pending.originSec) <= 2) {
+            pendingSeekProgressRef.current = null;
+          }
         }
 
         const nowMs = Date.now();
@@ -1950,6 +2039,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // ação dupla. Resolve puro em playerKeyboardShortcuts.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Menu/modal aberto: atalhos do player não agem atrás dele
+      // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
+      // focus-trap; Enter segue nativo no botão focado.
+      if (showAudioSubtitleModal || showEpisodeDrawer || showSpeedMenu || showShortcutsHelp) return;
       if (e.key === "Enter") {
         if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
           e.preventDefault();
@@ -1995,7 +2088,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
         case "toggle-help": setShowShortcutsHelp((v) => !v); break;
         case "next-episode": handlePlayNextRef.current?.(); break;
-        case "previous-episode": if (episode > 1) onEpisodeChange?.(episode - 1); break;
+        case "previous-episode": if (!nextEpisodePromptSuppressed && episode > 1) onEpisodeChange?.(episode - 1); break;
         case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
         case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
         case "frame-step":
@@ -2069,6 +2162,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [hoverPosPercent]);
 
   const isMovieContinuation = !isSeries && !!nextMovieInfo;
+  const nextAdvanceLatchRef = useRef<{ targetKey: string; atMs: number }>({ targetKey: "", atMs: 0 });
   const [showNextEpisodePrompt, setShowNextEpisodePrompt] = useState<boolean>(false);
   const [isPromptDismissed, setIsPromptDismissed] = useState<boolean>(false);
 
@@ -2076,11 +2170,25 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     setShowNextEpisodePrompt(false);
     setIsPromptDismissed(false);
+    nextAdvanceLatchRef.current = { targetKey: "", atMs: 0 };
   }, [episode, season, tmdbId, mediaId, nextMovieInfo?.id]);
 
   // Handler unificado para avançar para o próximo episódio ou próximo filme
   const handlePlayNextRef = useRef<() => void>(() => {});
   const handlePlayNext = useCallback(() => {
+    // Countdown/transição do modal já vai avançar: voz/N/clique aqui
+    // avançava de novo (pulava um episódio). Clique duplo idem (latch).
+    const targetKey = isMovieContinuation && nextMovieInfo
+      ? `movie:${nextMovieInfo.id}`
+      : `${currentIdentity}->${nextEpisode ? `${nextEpisode.seasonNumber}:${nextEpisode.episode_number}` : episode + 1}`;
+    if (shouldBlockNextAdvance({
+      suppressed: nextEpisodePromptSuppressed,
+      targetKey,
+      lastTargetKey: nextAdvanceLatchRef.current.targetKey,
+      lastAdvanceAtMs: nextAdvanceLatchRef.current.atMs,
+      nowMs: Date.now(),
+    })) return;
+    nextAdvanceLatchRef.current = { targetKey, atMs: Date.now() };
     setShowNextEpisodePrompt(false);
     setIsPromptDismissed(true);
 
@@ -2095,7 +2203,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         onEpisodeChange(episode + 1);
       }
     }
-  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, onSeasonChange, onEpisodeChange]);
+  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, currentIdentity]);
   handlePlayNextRef.current = handlePlayNext;
 
   // Handler para dispensar o prompt e ver os créditos completos
@@ -2343,7 +2451,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         needsNativeFullscreenPrompt={needsNativeFullscreenPrompt}
         onRequestNativeFullscreen={onRequestNativeFullscreen}
         onToggleFullscreen={onToggleFullscreen}
-        onClose={onClose}
+        onClose={() => { flushProgressRef.current(); onClose(); }}
         handleLockScreen={handleLockScreen}
         quality={quality}
         isCam={isCam}
@@ -2621,7 +2729,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       />
 
       {showShortcutsHelp && (
-        <div role="dialog" aria-modal="true" aria-label="Atalhos de teclado" className="absolute inset-0 z-[70] bg-black/85 flex items-center justify-center p-6 pointer-events-auto" onClick={() => setShowShortcutsHelp(false)}>
+        <div ref={shortcutsHelpRef} role="dialog" aria-modal="true" aria-label="Atalhos de teclado" className="absolute inset-0 z-[70] bg-black/85 flex items-center justify-center p-6 pointer-events-auto" onClick={() => setShowShortcutsHelp(false)}>
           <div className="bg-neutral-950 border border-white/15 rounded-2xl p-6 max-w-md w-full max-h-[85%] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
             <h2 className="text-white font-bold text-base mb-4">Atalhos de teclado</h2>
             <ul className="space-y-2">

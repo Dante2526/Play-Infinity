@@ -517,6 +517,7 @@ export async function resolveEncontreiEpisode(
       episode,
       tmdb_id: tmdbId,
       audio: picked.audio,
+      server_audio: picked.server_audio,
       servers: { mixdrop: picked.mixdrop, streamtape: picked.streamtape || "", doodstream: picked.doodstream || "", byse: picked.byse || "" },
       source_url: `${ENC_BASE}/episodios/online/`,
       _fetchedAt: Date.now(),
@@ -536,6 +537,7 @@ export async function resolveEncontreiEpisode(
       mixdrop_encontrei: picked.mixdrop,
       mixdrop_vizer: null,
       audio: picked.audio,
+      server_audio: picked.server_audio,
       server_name: "MixDrop",
       season,
       episode,
@@ -574,11 +576,17 @@ export async function resolveEncontreiMovie(tmdbId: number, name?: string): Prom
     const picked = pickMixdrop(data);
     if (!picked) return null;
 
-    // Sobrescreve entrada antiga do catálogo, mantendo campos extras
+    // Fresco vence stale: entrada antiga só preenche provedor que o
+    // playerData novo não trouxe (antes ...(entry.servers) por último
+    // ressuscitava fileId morto por cima do recém-resolvido).
+    const freshServers = { mixdrop: picked.mixdrop, streamtape: picked.streamtape || "", doodstream: picked.doodstream || "", byse: picked.byse || "" };
+    const mergedServers: Record<string, string> = { ...(entry.servers || {}) };
+    for (const [provider, fileId] of Object.entries(freshServers)) if (fileId) mergedServers[provider] = fileId;
     getEncontreiMovieIndex().set(tmdbId, {
       ...entry,
       audio: picked.audio,
-      servers: { mixdrop: picked.mixdrop, streamtape: picked.streamtape || "", doodstream: picked.doodstream || "", byse: picked.byse || "", ...(entry.servers || {}) },
+      server_audio: { ...(entry.server_audio || {}), ...picked.server_audio },
+      servers: mergedServers,
       _fetchedAt: Date.now(),
     });
 
@@ -590,6 +598,7 @@ export async function resolveEncontreiMovie(tmdbId: number, name?: string): Prom
       mixdrop_encontrei: picked.mixdrop,
       mixdrop_vizer: null,
       audio: picked.audio,
+      server_audio: picked.server_audio,
       server_name: "MixDrop",
       source: "encontrei-live",
     };

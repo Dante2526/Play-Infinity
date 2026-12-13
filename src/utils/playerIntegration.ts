@@ -90,11 +90,14 @@ export interface ServerContentHealth {
  * `internalOnly` (StreamTape) APARECE quando há evidência de conteúdo —
  * internalOnly só esconde sem evidência.
  *
- * Guarda anti-lista-vazia: sem nenhuma evidência (hints e health vazios,
- * ex.: falha de rede nos candidates) mantém o comportamento histórico de
- * filterVisibleServers, pra não esconder tudo por falta de informação.
- * Com evidência, se o filtro esvaziar (ativo fora da lista), volta ao
- * comportamento histórico em vez de seletor vazio. Ordem preservada.
+ * Guarda sem-evidência: só mantém o comportamento histórico de
+ * filterVisibleServers quando NÃO há evidência nenhuma (nenhum hint
+ * listed true/false nem health available/unavailable — ex.: falha de
+ * rede nos candidates), pra não esconder tudo por falta de informação.
+ * Havendo evidência, NUNCA volta à lista completa (regra do dono):
+ * se o filtro esvaziar (ativo fora da lista e ninguém confirmado),
+ * devolve vazio e a UI mostra "nenhum confirmado", não sem-conteúdo.
+ * Ordem preservada.
  */
 export function filterServersWithContent<T extends SelectableServerItem>(
   servers: readonly T[],
@@ -102,14 +105,15 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
 ): T[] {
-  const hasEvidence = Object.keys(hints).length > 0 || Object.keys(health).length > 0;
+  const hasEvidence =
+    Object.values(hints).some((h) => typeof h?.listed === 'boolean') ||
+    Object.values(health).some((h) => h?.state === 'available' || h?.state === 'unavailable');
   if (!hasEvidence) return filterVisibleServers(servers, activeKey);
-  const filtered = servers.filter((server) => {
+  return servers.filter((server) => {
     if (server.key === activeKey) return true;
     if (health[server.key]?.state === 'unavailable') return false;
     return hints[server.key]?.listed === true || health[server.key]?.state === 'available';
   });
-  return filtered.length > 0 ? filtered : filterVisibleServers(servers, activeKey);
 }
 
 export interface EpisodeItem {
@@ -389,4 +393,16 @@ export function parseMediaFromUrl(url: string) {
     season: 1,
     episode: 1,
   };
+}
+
+/**
+ * Alvo de seek seguro: nunca exatamente `duration` (dispara ended e
+ * avança de episódio ao arrastar até o fim da barra) nem além dela.
+ * Sem duração conhecida, só garante >= 0.
+ */
+export function clampSeekTargetSec(targetSec: number, durationSec: number): number {
+  if (!Number.isFinite(targetSec)) return 0;
+  const floored = Math.max(0, targetSec);
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return floored;
+  return Math.min(floored, Math.max(0, durationSec - 0.5));
 }

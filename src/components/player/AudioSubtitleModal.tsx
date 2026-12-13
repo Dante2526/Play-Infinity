@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useRef } from "react";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 import {
   MessageSquareText,
   Subtitles,
@@ -69,6 +70,13 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   subtitleAppearance,
   onSubtitleAppearanceChange,
 }: AudioSubtitleModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  // Escape/Voltar TV fecha só este modal (trap gerenciado), nunca o player.
+  useFocusTrap(dialogRef, {
+    active: showAudioSubtitleModal,
+    initialFocus: selectedServerBtnRef.current ?? undefined,
+    onEscape: () => setShowAudioSubtitleModal(false),
+  });
   return (
     <>
   {/* ========================================================
@@ -83,6 +91,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
       className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Áudio, servidor e legendas"
@@ -132,6 +141,10 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                   ))}
                   <p role="status" aria-live="polite" className="text-[11px] text-neutral-400 px-0.5 pt-0.5">Verificando servidores…</p>
                 </>
+              ) : displayAudioServers.length === 0 ? (
+                <p role="status" className="text-[11px] text-neutral-400 px-0.5 pt-0.5">
+                  Nenhum servidor confirmado com este conteúdo no momento.
+                </p>
               ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
                 return (

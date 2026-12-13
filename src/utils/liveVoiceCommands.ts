@@ -140,6 +140,10 @@ export function matchLiveChannelByName(
   const qTokens = queryTokens(query);
   if (qTokens.length === 0 || !channels || channels.length === 0) return null;
   const qJoined = qTokens.join(' ');
+  // Número solto ("canal 5") não é nome de canal: sem isto casava o
+  // primeiro canal da lista com token "5" (SporTV 5, Premiere 5…) e
+  // trocava para um canal arbitrário. Só casa nome exatamente numérico.
+  const numericOnly = qTokens.every((t) => /^\d+$/.test(t));
 
   let best: LiveChannelMatch | null = null;
   for (const channel of channels) {
@@ -150,6 +154,8 @@ export function matchLiveChannelByName(
     let score = 0;
     if (nJoined === qJoined) {
       score = 100;
+    } else if (numericOnly) {
+      score = 0;
     } else if (qTokens.every((qt) => nTokens.some((nt) => tokenMatches(qt, nt)))) {
       // Todos os tokens falados estão no nome. Penaliza nome muito maior
       // ("globo" prefere "Globo" a "Globo News"/"Globo Internacional").
@@ -206,7 +212,7 @@ const LIVE_RULES: LiveRule[] = [
     // Mudo DIRECIONAL: desligar o mudo é comando próprio, não toggle.
     action: 'MUTE_OFF',
     label: 'Ativar som',
-    pattern: /\b(tirar do mudo|tira do mudo|desmutar|ativar som|ativa o som|ativar o som|colocar som|coloca o som|voltar o som|volta o som|ligar o som|liga o som|com som|som ligado)\b/
+    pattern: /\b(tirar do mudo|tira do mudo|tirar o mudo|tira o mudo|tirar esse mudo|tira esse mudo|remover o mudo|remove o mudo|sair do mudo|sai do mudo|desmutar|desmuta|ativar som|ativa o som|ativar o som|colocar som|coloca o som|voltar o som|volta o som|ligar o som|liga o som|com som|som ligado)\b/
   },
   {
     action: 'MUTE_ON',
@@ -287,21 +293,23 @@ export function parseLiveVoiceCommand(
 }
 
 /**
- * Avalia as hipóteses do STT: comando explícito em qualquer hipótese vence;
- * canal por nome só é aceito da hipótese primária ou com prefixo explícito
- * nas demais (evita troca de canal por hipótese secundária fantasiosa).
+ * Avalia as hipóteses do STT: comando explícito em qualquer hipótese
+ * vence; canal por NOME só é aceito da hipótese primária (a de maior
+ * confiança do STT). Hipótese secundária fantasiosa que por acaso casa
+ * um nome de canal NUNCA troca o canal — sem score de confiança por
+ * hipótese, a primária é a única evidência confiável de nome.
  */
 export function parseBestLiveVoiceAlternative(
   alternatives: string[],
   channels: LiveVoiceChannelRef[] = []
 ): ParsedLiveVoiceCommand | null {
-  let channelFallback: ParsedLiveVoiceCommand | null = null;
   for (let i = 0; i < (alternatives || []).length; i++) {
     const parsed = parseLiveVoiceCommand(alternatives[i] || '', channels);
     if (!parsed) continue;
     if (parsed.action !== 'CHANNEL_BY_NAME') return parsed;
-    if (!channelFallback) channelFallback = parsed;
     if (i === 0) return parsed;
+    // Nome só em hipótese secundária: ignora e segue procurando um
+    // comando explícito nas demais; sem ele, não entendi (null).
   }
-  return channelFallback;
+  return null;
 }

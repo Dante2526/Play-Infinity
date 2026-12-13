@@ -5,7 +5,7 @@ import { isPrivateOrLocalIp, isPrivateOrLocalHost, validateSafeUrl } from "../ut
 
 import { proxyMixdropVideo, isMixdropMediaUrl } from "../services/mixdropProxy";
 import { createMixdropRecovery } from "../services/mixdropRecovery";
-import { createMediaSourcePool } from "../services/mediaSourcePool";
+import { createMediaSourcePool, type CatalogueMediaSource } from "../services/mediaSourcePool";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readHealthPrefix } from "../services/playbackHealth";
@@ -13,6 +13,8 @@ import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "
 import { getMixdropSources } from "../services/catalogueSources";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
+import { unpackDeanEdwards } from "../utils/packer";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 
 type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
 const isMixdropCached = (value: unknown): value is MixdropCached => {
@@ -78,33 +80,59 @@ function noteMixdropResolutionFailure(fileId: string, status: number | null) {
   if (ttl > 0) mixdropNegativeCache.set(fileId, Date.now() + ttl);
 }
 
+export function isMixdropEmbedHost(host: string): boolean {
+  const h = String(host || "").toLowerCase();
+  return /^(?:[a-z0-9-]+\.)*(?:mixdrop|mxdrop)\.[a-z]{2,}$/.test(h) && !isServerBlacklisted(h);
+}
+
 async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.top"): Promise<{ videoUrl: string; posterUrl: string; title: string } | null> {
-  const embedUrl = `https://${host}/e/${fileId}`;
+  if (!isMixdropEmbedHost(host)) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
+  let embedUrl = `https://${host}/e/${fileId}`;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 12000);
 
   try {
-    const upstream = await fetch(embedUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-      },
-      signal: controller.signal,
-    });
+    // Redirect manual: cada salto revalidado (host MixDrop exato, fora da
+    // blacklist, não-privado) — antes o fetch seguia pra qualquer host.
+    let upstream: Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      upstream = await fetch(embedUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+        signal: controller.signal,
+        redirect: "manual",
+      });
+      if (upstream.status < 300 || upstream.status >= 400) break;
+      const location = upstream.headers.get("location") || "";
+      try { await upstream.body?.cancel(); } catch {}
+      let next: URL;
+      try { next = new URL(location, embedUrl); } catch { noteMixdropResolutionFailure(fileId, 502); return null; }
+      if (next.protocol !== "https:" || !isMixdropEmbedHost(next.hostname) ||
+          await isPrivateOrLocalHost(next.hostname)) {
+        noteMixdropResolutionFailure(fileId, 403);
+        return null;
+      }
+      embedUrl = next.toString();
+      upstream = null;
+    }
+    if (!upstream) { noteMixdropResolutionFailure(fileId, 502); return null; }
     if (!upstream.ok) { noteMixdropResolutionFailure(fileId, upstream.status); return null; }
 
     const html = await upstream.text();
-    const packerMatch = html.match(/eval\(function\(p,a,c,k,e,d\)[\s\S]+?\}\)\)/);
-    if (!packerMatch) return null;
-
-    const unpacked = new Function("return " + packerMatch[0].slice(4))() as string;
+    // Parser puro do packer — nunca executar JS do upstream no processo.
+    // Sem packer/wurl o upstream RESPONDEU: registra definitivo pra não
+    // vazar a sonda half-open (provedor morto no worker até restart).
+    const unpacked = unpackDeanEdwards(html);
+    if (!unpacked) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
     const wurlMatch = unpacked.match(/MDCore\.wurl\s*=\s*['"]([^'"]+)['"]/);
-    if (!wurlMatch || !wurlMatch[1]) return null;
+    if (!wurlMatch || !wurlMatch[1]) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
 
     let videoUrl = wurlMatch[1];
     if (videoUrl.startsWith("//")) videoUrl = "https:" + videoUrl;
-    if (!isMixdropMediaUrl(videoUrl)) return null;
+    if (!isMixdropMediaUrl(videoUrl)) { mixdropBreaker.recordDefinitive("mixdrop"); return null; }
 
     const posterMatch = unpacked.match(/MDCore\.poster\s*=\s*['"]([^'"]+)['"]/);
     const titleMatch = html.match(/<title>MixDrop - Watch ([^<]+)<\/title>/i);
@@ -205,9 +233,13 @@ const router = Router();
         let timer: ReturnType<typeof setTimeout> | undefined;
         const urlFileMatch = rawUrl.match(/\/(?:f|e)\/([a-zA-Z0-9_-]{6,100})/);
         const explicitUrlFileId = urlFileMatch ? urlFileMatch[1] : "";
-        const mergeExplicitCandidate = (list: Awaited<ReturnType<typeof getMixdropSources>>) => {
-          if (!explicitUrlFileId || list.some(item => item.fileId === explicitUrlFileId)) return list;
-          return [{ fileId: explicitUrlFileId, source: 'vizer' as const, audio: 'Dublado' }, ...list];
+        const mergeExplicitCandidate = (list: Awaited<ReturnType<typeof getMixdropSources>>): CatalogueMediaSource[] => {
+          // Hint explícito NÃO prova pertencimento ao título nem dublagem
+          // (o StreamTape ignora o fileId do cliente quando há identidade):
+          // com catálogo, só vale quem está nele; sem catálogo, entra como
+          // áudio DESCONHECIDO — nunca rotulado Dublado.
+          if (!explicitUrlFileId || list.length) return list;
+          return [{ fileId: explicitUrlFileId, source: 'direct' as const, audio: '' }];
         };
         // Ticket preparado: health/prewarm chamam format=json (prepare) e
         // o iframe consome a mesma seleção verificada sem resolver de novo.
@@ -248,8 +280,7 @@ const router = Router();
       }
 
       const host = safeCheck.parsedUrl.hostname.toLowerCase();
-      const isMixdrop = host.includes("mixdrop.") || host.includes("mxdrop.");
-      if (!isMixdrop) {
+      if (!isMixdropEmbedHost(host)) {
         return res.status(400).send("Domínio fornecido não pertence à rede MixDrop.");
       }
 
@@ -309,7 +340,7 @@ const router = Router();
           <meta charset="UTF-8">
           <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
           <meta name="referrer" content="no-referrer">
-          <title>${pageTitle}</title>
+          <title>${String(pageTitle).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</title>
           <style>
             html, body {
               margin: 0;
@@ -1103,7 +1134,8 @@ const router = Router();
       const cached = mixdropMemoryCache.get(fileId);
       if (cached && cached.expiresAt > Date.now() + 60000) videoUrl = cached.videoUrl;
     }
-    const release = mixdropPool.begin(fileId);
+    const isScrub = req.query.__pi_scrub === '1';
+    const release = isScrub ? () => {} : mixdropPool.begin(fileId);
     res.once('close', release); res.once('finish', release);
     await proxyMixdropVideo(req, res, {
       videoUrl,
@@ -1114,7 +1146,7 @@ const router = Router();
           mixdropMemoryCache.delete(fileId);
         }
       },
-      observe: (ok, latencyMs) => mixdropPool.report(fileId, ok, latencyMs),
+      observe: isScrub ? () => {} : (ok, latencyMs) => mixdropPool.report(fileId, ok, latencyMs),
       renewUrl: fileId ? () => refreshMixdropUrl(fileId, videoUrl) : undefined,
     });
   });

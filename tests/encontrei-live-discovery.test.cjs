@@ -81,16 +81,21 @@ test('pickMixdrop strictly prioritizes PT-BR servers_dub over servers_leg and ex
     streamtape: 'kLepWOKQ8ptOVQb',
     doodstream: '82rlxmh1zash',
     byse: 'd2klzroxhaww',
-    audio: 'Dublado'
+    audio: 'Dublado',
+    server_audio: { mixdrop: 'Dublado', streamtape: 'Dublado', doodstream: 'Dublado', byse: 'Dublado' }
   });
 
-  // Nunca mistura mixdrop legendado quando streamtape/byse dublado existe
+  // Prioridade PT-BR é POR PROVEDOR: mixdrop que só existe em servers_leg
+  // não é descartado, mas vem rotulado Legendado em server_audio — nunca
+  // como Dublado (o pool seleciona pela camada de áudio de cada fonte).
   const dubPartial = pickMixdrop({
     servers_dub: 'streamtape=onlyDubStape&byse=onlyDubByse',
     servers_leg: 'mixdrop=legMix'
   });
   assert.equal(dubPartial?.audio, 'Dublado');
-  assert.equal(dubPartial?.mixdrop, '');
+  assert.equal(dubPartial?.mixdrop, 'legMix');
+  assert.equal(dubPartial?.server_audio?.mixdrop, 'Legendado');
+  assert.equal(dubPartial?.server_audio?.byse, 'Dublado');
   assert.equal(dubPartial?.byse, 'onlyDubByse');
   assert.equal(dubPartial?.streamtape, 'onlyDubStape');
 
@@ -104,7 +109,8 @@ test('pickMixdrop strictly prioritizes PT-BR servers_dub over servers_leg and ex
     streamtape: null,
     doodstream: null,
     byse: 'legByse',
-    audio: 'Legendado'
+    audio: 'Legendado',
+    server_audio: { mixdrop: 'Legendado', byse: 'Legendado' }
   });
 
   // Descarta placeholders "hide" / "none" emitidos pelo vizer.diy quando provedor está oculto
@@ -116,7 +122,8 @@ test('pickMixdrop strictly prioritizes PT-BR servers_dub over servers_leg and ex
     streamtape: null,
     doodstream: null,
     byse: '9cki45cvicof',
-    audio: 'Dublado'
+    audio: 'Dublado',
+    server_audio: { mixdrop: 'Dublado', byse: 'Dublado' }
   });
 });
 

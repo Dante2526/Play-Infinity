@@ -6,6 +6,7 @@ const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const root = path.resolve(__dirname, '..');
 let api;
 
@@ -28,7 +29,7 @@ before(async () => {
     api = mod.exports;
   } catch {
     // Sem node_modules (ex.: checkout limpo): type-stripping nativo do Node.
-    api = await import(path.join(root, 'src/services/resumeAfterPause.ts'));
+    api = await import(pathToFileURL(path.join(root, 'src/services/resumeAfterPause.ts')).href);
   }
 });
 

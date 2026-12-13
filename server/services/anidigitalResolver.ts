@@ -1043,6 +1043,10 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
   }
 
   const job = (async (): Promise<AnidigitalResolution> => {
+    // Stale-if-error: refresh forçado transitório não destrói positivo válido.
+    const previous = resolutionCache.get(key);
+    const stale = previous?.m3u8 && !isAnidigitalUrlDead(previous.m3u8) &&
+      Date.now() - previous.resolvedAt < RESOLVE_TTL_OK ? previous : null;
     const wantAudio: "dub" | "leg" = opts.audio === "dub" ? "dub" : "leg";
     // Deadline TOTAL: slug probe + busca + páginas + episódio dividem o
     // mesmo orçamento, com abort propagado pra cada fetch.
@@ -1070,6 +1074,7 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
     try {
       // Freio por provedor: falha transitória repetida falha rápido.
       if (!anidigitalBreaker.allow("anidigital", { force: opts.force })) {
+        if (stale) return stale;
         const resolution: AnidigitalResolution = {
           audio: wantAudio, dub: false, leg: false,
           resolvedAt: Date.now(), failureKind: "transient",
@@ -1136,9 +1141,10 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
           const e = Math.max(1, opts.episode || 1);
           // Se encontrou resultados etiquetados com a temporada `s`, usa episódio relativo `e`;
           // senão prioriza numeração absoluta (evita tocar T1:E1 quando pediu T2:E1).
-          const candidates = (s === 1 || seasonResults.length > 0)
-            ? [e]
-            : [e + (s - 1) * 12, e + (s - 1) * 13, e + (s - 1) * 24];
+          // Sem resultado etiquetado da temporada s: NÃO chutar absoluto
+          // (s-1)*12/13/24 — tamanho de temporada varia e o chute toca
+          // episódio errado. Slug da temporada/página da série decidem.
+          const candidates = (s === 1 || seasonResults.length > 0) ? [e] : [];
           for (const epNum of candidates) {
             target = audioPool.find((r) => r.episode === epNum);
             if (target) break;
@@ -1214,11 +1220,13 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
       if (m3u8) anidigitalBreaker.recordSuccess("anidigital");
       else if (sawTransient || controller.signal.aborted) anidigitalBreaker.recordTransientFailure("anidigital");
       else anidigitalBreaker.recordDefinitive("anidigital");
+      if (!m3u8 && (sawTransient || controller.signal.aborted) && stale) return stale;
       if (!m3u8) resolutionCache.delete(key);
       resolutionCache.set(key, resolution);
       return resolution;
     } catch {
       anidigitalBreaker.recordTransientFailure("anidigital");
+      if (stale) return stale;
       // Falha de rede/site/token: cache negativo transitório (≤60s),
       // invalidando qualquer hit positivo anterior.
       const resolution: AnidigitalResolution = {

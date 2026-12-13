@@ -112,7 +112,18 @@ const KNOWN_EMBED_HOSTS = new Set([
   "meuplayeronlinehd.com",
 ]);
 
-const discoveredHosts = new Set<string>();
+// Host descoberto via redirect/iframe de fonte autorizada vale por
+// janela curta — antes entrava pra allowlist pra sempre (até restart),
+// virando entry point permanente pra host que só apareceu uma vez.
+const DISCOVERED_HOST_TTL_MS = 30 * 60 * 1000;
+const discoveredHosts = new Map<string, number>();
+function pruneDiscoveredHosts(now = Date.now()) {
+  for (const [host, expiresAt] of discoveredHosts) if (expiresAt <= now) discoveredHosts.delete(host);
+}
+function hasDiscoveredHost(host: string): boolean {
+  pruneDiscoveredHosts();
+  return discoveredHosts.has(host);
+}
 
 /** Host (ou subdomínio dele) está na lista de hosts mortos/quebrados? */
 export function isDeadOrBrokenEmbedHost(hostname: string): boolean {
@@ -138,12 +149,12 @@ export function recordDiscoveredEmbedHost(rawUrl: string): boolean {
     if (isDeadOrBrokenEmbedHost(host)) return false;
     if (isServerBlacklisted(host)) return false;
     if (u.protocol !== "https:" || !isSafePublicHttpsUrl(u.href)) return false;
-    if (discoveredHosts.has(host)) return true;
-    if (discoveredHosts.size >= 500) {
-      const first = discoveredHosts.values().next().value;
+    pruneDiscoveredHosts();
+    if (discoveredHosts.size >= 500 && !discoveredHosts.has(host)) {
+      const first = discoveredHosts.keys().next().value;
       if (first) discoveredHosts.delete(first);
     }
-    discoveredHosts.add(host);
+    discoveredHosts.set(host, Date.now() + DISCOVERED_HOST_TTL_MS);
     return true;
   } catch {
     return false;
@@ -163,7 +174,7 @@ export function isAllowedEmbedUrl(raw: string): boolean {
     if (isServerBlacklisted(host)) return false;
     if (getMinhaTelaEmbedHosts().has(host)) return true;
     if (KNOWN_EMBED_HOSTS.has(host)) return true;
-    if (discoveredHosts.has(host)) return true;
+    if (hasDiscoveredHost(host)) return true;
     return extraHosts().includes(host);
   } catch {
     return false;
@@ -190,7 +201,8 @@ export function getEmbedPlayerAllowedHosts(baseUrl?: string): string[] {
   };
   for (const h of getMinhaTelaEmbedHosts()) add(h);
   for (const h of KNOWN_EMBED_HOSTS) add(h);
-  for (const h of discoveredHosts) add(h);
+  pruneDiscoveredHosts();
+  for (const h of discoveredHosts.keys()) add(h);
   for (const h of extraHosts()) add(h);
   if (baseUrl && isAllowedEmbedUrl(baseUrl)) {
     try {
@@ -651,17 +663,37 @@ async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "user-agent": BROWSER_UA,
-        accept: "text/html,application/xhtml+xml",
-        "accept-language": "pt-BR,pt;q=0.9,en;q=0.8",
-        referer: referer || url,
-      },
-    });
-    const finalUrl = typeof res.url === "string" && res.url ? res.url : url;
+    // Redirect manual: cada salto precisa ser https público fora da
+    // blacklist/mortos — follow cego era SSRF pra host interno via 302.
+    let currentUrl = url;
+    let res: Awaited<ReturnType<typeof fetch>> | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      if (!isSafePublicHttpsUrl(currentUrl)) return { html: null, status: 403, finalUrl: currentUrl };
+      try {
+        const host = new URL(currentUrl).hostname.toLowerCase();
+        if (isDeadOrBrokenEmbedHost(host) || isServerBlacklisted(host)) {
+          return { html: null, status: 403, finalUrl: currentUrl };
+        }
+      } catch { return { html: null, status: 403, finalUrl: currentUrl }; }
+      res = await fetch(currentUrl, {
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "user-agent": BROWSER_UA,
+          accept: "text/html,application/xhtml+xml",
+          "accept-language": "pt-BR,pt;q=0.9,en;q=0.8",
+          referer: referer || url,
+        },
+      });
+      if (res.status < 300 || res.status >= 400) break;
+      const location = res.headers.get("location") || "";
+      try { await res.body?.cancel(); } catch {}
+      try { currentUrl = new URL(location, currentUrl).toString(); }
+      catch { return { html: null, status: 403, finalUrl: currentUrl }; }
+      res = null;
+    }
+    if (!res) return { html: null, status: 502, finalUrl: currentUrl };
+    const finalUrl = currentUrl;
     if (!res.ok) return { html: null, status: res.status, finalUrl };
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     if (ct && !/text\/html|application\/xhtml/.test(ct)) return { html: null, status: res.status, finalUrl };

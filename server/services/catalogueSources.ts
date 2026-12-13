@@ -70,7 +70,7 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
           lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); }),
         ]);
         const fileId = entryId || cleanCatalogFileId(live?.[provider]) || cleanCatalogFileId(lookup.entry?.servers?.[provider]);
-        return fileId ? { fileId, source: lookup.source, audio: entry?.audio || live?.audio || lookup.entry?.audio || 'Dublado' } : null;
+        return fileId ? { fileId, source: lookup.source, audio: (live as any)?.server_audio?.[provider] || entry?.server_audio?.[provider] || entry?.audio || live?.audio || lookup.entry?.audio || '' } : null;
       } catch { return null; }
       finally { clearTimeout(timer); }
     }));
@@ -89,7 +89,23 @@ export const getStreamtapeSources = (id: number, season?: number, episode?: numb
 export const getMixdropSources = (id: number, season?: number, episode?: number, name?: string, refresh = false) => getCatalogueMediaSources('mixdrop', id, season, episode, name, refresh);
 
 /** Cache persistente em memória para fileIds descobertos via playerData em runtime (sobrevive ao reload de 30m dos catálogos .db/.json) */
-const _liveDiscoveredServers = new Map<string, { servers: Record<string, string>; server_audio: Record<string, string> }>();
+const LIVE_DISCOVERED_TTL_MS = 6 * 60 * 60 * 1000;
+const _liveDiscoveredServers = new Map<string, { servers: Record<string, string>; server_audio: Record<string, string>; expiresAt: number }>();
+function getLiveDiscovered(key: string) {
+  const entry = _liveDiscoveredServers.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) { _liveDiscoveredServers.delete(key); return undefined; }
+  return entry;
+}
+function setLiveDiscovered(key: string, servers: Record<string,string>, serverAudio: Record<string,string>) {
+  const prev = getLiveDiscovered(key);
+  if (_liveDiscoveredServers.size >= 2000 && !_liveDiscoveredServers.has(key)) _liveDiscoveredServers.delete(_liveDiscoveredServers.keys().next().value!);
+  _liveDiscoveredServers.set(key, {
+    servers: { ...prev?.servers, ...servers },
+    server_audio: { ...prev?.server_audio, ...serverAudio },
+    expiresAt: Date.now() + LIVE_DISCOVERED_TTL_MS,
+  });
+}
 
 /**
  * Presença registrada sem rede nova: evidência de conteúdo que o backend já
@@ -180,17 +196,17 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   const tv = season !== undefined && episode !== undefined;
   const key = `${id}:${season}:${episode}`;
   const liveKey = tv ? `tv:${key}` : `movie:${id}`;
-  const cachedLive = !refresh ? _liveDiscoveredServers.get(liveKey) : undefined;
+  const cachedLive = !refresh ? getLiveDiscovered(liveKey) : undefined;
   const cachedByse = cleanCatalogFileId(cachedLive?.servers?.byse);
   if (cachedByse) {
-    return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || 'Dublado', source: 'encontrei' as const }];
+    return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || '', source: 'encontrei' as const }];
   }
   const found = (await Promise.all((['encontrei', 'vizer'] as const).map(async source => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = async () => {
       const entry = source === 'encontrei' ? (tv ? getEncontreiEpisodeIndex().get(key) : getEncontreiMovieIndex().get(id)) : (tv ? getVizerEpisodeIndex().get(key) : getVizerMovieIndex().get(id));
       const entryByse = cleanCatalogFileId(entry?.servers?.byse);
-      if (!refresh && entryByse) return { fileId: entryByse, audio: entry.audio || 'Dublado', source };
+      if (!refresh && entryByse) return { fileId: entryByse, audio: entry.server_audio?.byse || entry.audio || '', source };
       let raw: any;
       if (source === 'encontrei') {
         if (tv) {
@@ -232,18 +248,13 @@ export async function getByseSources(id: number, season?: number, episode?: numb
         const index=source==='encontrei'?(tv?getEncontreiEpisodeIndex():getEncontreiMovieIndex()):(tv?getVizerEpisodeIndex():getVizerMovieIndex());
         const target=index as Map<any,any>,identity=tv?key:id,previous=target.get(identity)||{};
         target.set(identity,{...previous,tmdb_id:id,season,episode,servers:{...previous.servers,...liveServers},server_audio:{...previous.server_audio,...serverAudio}});
-        const prevLive=_liveDiscoveredServers.get(liveKey)||{servers:{},server_audio:{}};
-        if(_liveDiscoveredServers.size>=2000)_liveDiscoveredServers.delete(_liveDiscoveredServers.keys().next().value!);
-        _liveDiscoveredServers.set(liveKey,{
-          servers:{...prevLive.servers,...liveServers},
-          server_audio:{...prevLive.server_audio,...serverAudio}
-        });
+        setLiveDiscovered(liveKey, liveServers, serverAudio);
       }
       for (const [field, audio] of [['servers_dub', 'Dublado'], ['servers_leg', 'Legendado']]) {
         const fileId = cleanCatalogFileId(String(raw?.[field] || '').replace(/&amp;/g, '&').match(/(?:^|&)byse=([a-zA-Z0-9_-]+)/i)?.[1]);
         if (fileId) return { fileId, audio, source };
       }
-      if (entryByse) return { fileId: entryByse, audio: entry.audio || 'Dublado', source };
+      if (entryByse) return { fileId: entryByse, audio: entry.server_audio?.byse || entry.audio || '', source };
       return null;
     };
     try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 12000); })]); }
@@ -276,12 +287,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
         if (sbIds.mixdrop) { liveServers.mixdrop = sbIds.mixdrop; serverAudio.mixdrop = sbIds.audio; }
         if (sbIds.streamtape) { liveServers.streamtape = sbIds.streamtape; serverAudio.streamtape = sbIds.audio; }
         if (Object.keys(liveServers).length) {
-          const prevLive = _liveDiscoveredServers.get(liveKey) || { servers: {}, server_audio: {} };
-          if (_liveDiscoveredServers.size >= 2000) _liveDiscoveredServers.delete(_liveDiscoveredServers.keys().next().value!);
-          _liveDiscoveredServers.set(liveKey, {
-            servers: { ...prevLive.servers, ...liveServers },
-            server_audio: { ...prevLive.server_audio, ...serverAudio },
-          });
+          setLiveDiscovered(liveKey, liveServers, serverAudio);
         }
         if (sbIds.byse) {
           return [{ fileId: sbIds.byse, audio: sbIds.audio, source: 'encontrei' as const }];
@@ -298,7 +304,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
 export function getPlaybackCataloguePresence(id: number, season?: number, episode?: number, name?: string) {
   loadCatalogs();
   const tv=season!==undefined&&episode!==undefined,key=`${id}:${season}:${episode}`;
-  const liveEntry=_liveDiscoveredServers.get(tv?`tv:${key}`:`movie:${id}`);
+  const liveEntry=getLiveDiscovered(tv?`tv:${key}`:`movie:${id}`);
   const entries=[tv?getEncontreiEpisodeIndex().get(key):getEncontreiMovieIndex().get(id),tv?getVizerEpisodeIndex().get(key):getVizerMovieIndex().get(id),liveEntry].filter(Boolean);
   // warm honesto por servidor: fileId de catálogo (mix/streamtape) ainda
   // exige resolução no resolver → warm=false; Byse é calculado na rota via

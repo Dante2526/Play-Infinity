@@ -74,7 +74,9 @@ test('fullscreen nativo não recebe FLIP manual (sem dupla animação)', () => {
 
 test('mini/PiP fora do FLIP e cleanup em fechar/resize/desmontar', () => {
   assert.match(modal, /!prev\.mini && !isMiniPlayer && !prev\.pip && !isNativePiP/);
-  assert.match(modal, /const handleCloseModal = \(\) => \{\s+cancelExpandAnimation\(\);/);
+  // Cleanup do FLIP dentro do fechar (após invalidar epoch/startup em
+  // voo — a ordem entre eles não importa, o cancel tem que existir).
+  assert.match(modal, /const handleCloseModal = \(\) => \{[\s\S]{0,500}?cancelExpandAnimation\(\);/);
   assert.match(modal, /window\.addEventListener\("resize", cancel\)/);
   assert.match(modal, /window\.addEventListener\("orientationchange", cancel\)/);
   assert.match(modal, /expandAnimationRef\.current\?\.cancel\(\)/);

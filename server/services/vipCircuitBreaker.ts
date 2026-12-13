@@ -30,6 +30,7 @@ export class CircuitBreaker {
   private openedUntil = 0;
   private currentCooldownMs: number;
   private halfOpenProbeInFlight = false;
+  private halfOpenSince = 0;
 
   private readonly options: CircuitBreakerOptions;
 
@@ -46,8 +47,10 @@ export class CircuitBreaker {
   tryAcquire(now: number = Date.now()): BreakerGate {
     if (this.openedUntil === 0) return "closed";
     if (now < this.openedUntil) return "open";
-    if (this.halfOpenProbeInFlight) return "open";
+    // Sonda sem registro além do lease vazou: libera nova sonda.
+    if (this.halfOpenProbeInFlight && now - this.halfOpenSince < 30000) return "open";
     this.halfOpenProbeInFlight = true;
+    this.halfOpenSince = now;
     return "half-open";
   }
 
@@ -56,11 +59,13 @@ export class CircuitBreaker {
     this.openedUntil = 0;
     this.currentCooldownMs = this.options.cooldownMs;
     this.halfOpenProbeInFlight = false;
+    this.halfOpenSince = 0;
   }
 
   recordFailure(now: number = Date.now()): void {
     const wasHalfOpenProbe = this.halfOpenProbeInFlight;
     this.halfOpenProbeInFlight = false;
+    this.halfOpenSince = 0;
     this.failures += 1;
     if (wasHalfOpenProbe) {
       // Sonda falhou: reabre já com cooldown dobrado (teto).
@@ -76,6 +81,7 @@ export class CircuitBreaker {
   /** Libera a sonda half-open sem contar sucesso/falha (ex.: cliente desistiu). */
   releaseProbe(): void {
     this.halfOpenProbeInFlight = false;
+    this.halfOpenSince = 0;
   }
 
   snapshot(now: number = Date.now()): { state: BreakerGate; failures: number; retryInMs: number } {

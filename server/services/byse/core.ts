@@ -580,7 +580,18 @@ export function isBysePrimaryInstance(env: Record<string, string | undefined> = 
 const BYSE_SHARED_CACHE_FILE = path.join(process.cwd(), "data", "byse-resolve-cache.json");
 
 let sharedCacheMtimeMs = 0;
-let sharedCacheSize = -1;
+let sharedCacheSize = -1;
+// Tombstones de invalidação (fileId -> instante): sem eles o outro
+// worker re-publicava token morto no próximo persist e a invalidação
+// ressuscitava. Persistidos como chaves "__del__:<fileId>" no mesmo
+// arquivo (formato legado de entradas continua legível). TTL cobre a
+// vida do token (2h30) com folga.
+const BYSE_TOMBSTONE_TTL_MS = 3 * 60 * 60 * 1000;
+const byseTombstones = new Map<string, number>();
+function noteByseTombstone(fileId: string, at = Date.now()) {
+  byseTombstones.set(fileId, at);
+  byseResolveCache.delete(fileId);
+}
 
 
 
@@ -603,26 +614,33 @@ function syncFromSharedByseCache(force = false): void {
 
     const now = Date.now();
 
-    if (raw && typeof raw === "object") {
-
-      for (const [k, v] of Object.entries(raw as Record<string, ByseResolved>)) {
-
-        if (v && typeof v.m3u8 === "string" && typeof v.expiresAt === "number" && v.expiresAt > now && allowedByseMediaUrl(v.m3u8)) {
-
-          const existing = byseResolveCache.get(k);
-
-          if (!existing || existing.expiresAt < v.expiresAt) {
-
-            byseResolveCache.set(k, v);
-
-          }
-
-        }
-
-      }
-
-    }
-
+    if (raw && typeof raw === "object") {
+      // Tombstones primeiro: invalidação de outro worker apaga a cópia
+      // local (se não for mais nova que a invalidação).
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!k.startsWith("__del__:")) continue;
+        const at = typeof v === "number" ? v : 0;
+        if (!at || now - at > BYSE_TOMBSTONE_TTL_MS) continue;
+        const fileId = k.slice("__del__:".length);
+        if ((byseTombstones.get(fileId) || 0) < at) byseTombstones.set(fileId, at);
+        const local = byseResolveCache.get(fileId);
+        if (local && (local.resolvedAt || 0) <= at) byseResolveCache.delete(fileId);
+      }
+      for (const [k, v] of Object.entries(raw as Record<string, ByseResolved>)) {
+        if (k.startsWith("__del__:")) continue;
+        if (v && typeof v.m3u8 === "string" && typeof v.expiresAt === "number" && v.expiresAt > now && allowedByseMediaUrl(v.m3u8)) {
+          const tombstoneAt = byseTombstones.get(k) || 0;
+          if (tombstoneAt && (v.resolvedAt || 0) <= tombstoneAt) continue;
+          const existing = byseResolveCache.get(k);
+          // Merge por entrada (resolução mais nova vence), nunca o
+          // arquivo inteiro sobrescrevendo o outro worker.
+          if (!existing || (existing.resolvedAt || 0) < (v.resolvedAt || 0)) {
+            byseResolveCache.set(k, v);
+          }
+        }
+      }
+    }
+
   } catch {
 
     /* ignora falha transitória de leitura concorrente */
@@ -645,15 +663,21 @@ export function syncByseSharedCache(): void {
 function persistSharedByseCache(): void {
   if (isTestEnv) return;
   try {
-
+    // Merge antes de escrever: enxerga entradas/tombstones do outro
+    // worker em vez de apagá-los com a foto local.
+    syncFromSharedByseCache(true);
     const now = Date.now();
-
-    const serializable: Record<string, ByseResolved> = {};
-
+    const serializable: Record<string, ByseResolved | number> = {};
     for (const [k, v] of byseResolveCache.entries()) {
-
-      if (v.expiresAt > now) serializable[k] = v;
-
+      if (v.expiresAt <= now) continue;
+      const tombstoneAt = byseTombstones.get(k) || 0;
+      if (tombstoneAt && (v.resolvedAt || 0) <= tombstoneAt) continue;
+      serializable[k] = v;
+    }
+    for (const [fileId, at] of byseTombstones) {
+      if (now - at > BYSE_TOMBSTONE_TTL_MS) { byseTombstones.delete(fileId); continue; }
+      const live = serializable[fileId] as ByseResolved | undefined;
+      if (!live || (live.resolvedAt || 0) <= at) serializable["__del__:" + fileId] = at;
     }
 
     fs.mkdirSync(path.dirname(BYSE_SHARED_CACHE_FILE), { recursive: true });
@@ -684,6 +708,8 @@ function persistSharedByseCache(): void {
  * varredura faz ela enxergar (e não duplicar) o que a secundária resolveu.
  * Retorna quantas renovações foram disparadas.
  */
+const BYSE_MAX_BACKGROUND_RENEWALS = 3;
+let byseBackgroundRenewalsInFlight = 0;
 export function renewExpiringByseTokens(): number {
   if (isTestEnv) return 0;
   if (!isBysePrimaryInstance()) return 0;
@@ -691,7 +717,12 @@ export function renewExpiringByseTokens(): number {
   const now = Date.now();
   const threshold = now + BYSE_RENEW_BEFORE_MS;
   let started = 0;
-  for (const [fileId, cached] of byseResolveCache.entries()) {
+  // Teto de concorrência: varredura com dezenas de tokens vencendo não
+  // dispara dezenas de PoW de uma vez (CPU + rate-limit do provedor).
+  // Quem não couber entra na próxima varredura (janela de 15min).
+  const sorted = [...byseResolveCache.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+  for (const [fileId, cached] of sorted) {
+    if (byseBackgroundRenewalsInFlight >= BYSE_MAX_BACKGROUND_RENEWALS) break;
     // Recheca o expiresAt já sincronizado: token renovado pelo outro
     // processo sai da janela e não gera PoW duplicado.
     if (cached.expiresAt <= threshold && cached.expiresAt > now && !byseResolveInflight.has(fileId)) {
@@ -699,7 +730,10 @@ export function renewExpiringByseTokens(): number {
       // um refresh explicito durante ela encadeia resolucao nova em vez de
       // receber o job de background, e nao nascem dois PoW pro mesmo arquivo.
       started++;
-      void startByseResolution(fileId, false, true).catch(() => { /* ignora falha silenciosa */ });
+      byseBackgroundRenewalsInFlight++;
+      void startByseResolution(fileId, false, true)
+        .catch(() => { /* ignora falha silenciosa */ })
+        .finally(() => { byseBackgroundRenewalsInFlight--; });
     }
   }
   return started;
@@ -1012,7 +1046,7 @@ export async function resolveByseStream(fileId: string, refresh = false): Promis
 
   if (refresh) {
 
-    byseResolveCache.delete(cleanId);
+    noteByseTombstone(cleanId);
 
     persistSharedByseCache();
 
@@ -1060,6 +1094,7 @@ function startByseResolution(cleanId: string, refresh: boolean, preserveCacheOnF
       byseNegativeCache.delete(cleanId);
       if (byseResolveCache.size >= 500) byseResolveCache.delete(byseResolveCache.keys().next().value!);
       byseResolveCache.set(cleanId, r);
+      if ((byseTombstones.get(cleanId) || 0) < r.resolvedAt) byseTombstones.delete(cleanId);
       persistSharedByseCache();
       return r;
     })
@@ -1067,7 +1102,8 @@ function startByseResolution(cleanId: string, refresh: boolean, preserveCacheOnF
       const status = byseFailureStatus(err);
       // Token/arquivo morto provado: nada dele fica em cache (memoria nem
       // arquivo compartilhado). Transitorio 429/5xx: negativo curto.
-      if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status) && byseResolveCache.delete(cleanId)) {
+      if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status)) {
+        noteByseTombstone(cleanId);
         persistSharedByseCache();
       }
       const negativeTtl = byseNegativeCacheTtlMs(status);
@@ -1100,7 +1136,7 @@ export function invalidateByseStream(fileId: string, m3u8?: string, status?: num
   const cached = byseResolveCache.get(cleanId);
   if (!cached) return false;
   if (m3u8 && cached.m3u8 !== m3u8) return false;
-  byseResolveCache.delete(cleanId);
+  noteByseTombstone(cleanId);
   persistSharedByseCache();
   return true;
 }

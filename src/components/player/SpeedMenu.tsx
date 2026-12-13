@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useRef } from "react";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 import {
   Gauge,
   X,
@@ -29,6 +30,11 @@ export const SpeedMenu = React.memo(function SpeedMenu({
   autoSkipIntro,
   onAutoSkipIntroChange,
 }: SpeedMenuProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, {
+    active: showSpeedMenu,
+    onEscape: () => setShowSpeedMenu(false),
+  });
   return (
     <>
   {/* ========================================================
@@ -43,6 +49,7 @@ export const SpeedMenu = React.memo(function SpeedMenu({
       className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-top:max(1rem,env(safe-area-inset-top))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Velocidade de reprodução"

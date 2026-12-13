@@ -33,9 +33,9 @@ const mk = (id, source, code = 502) => ({
 });
 
 describe("Byte: remover canais mortos agora (prune-now)", () => {
-  test("só confirmados (dupla bateria); suspeito/inconclusivo sem confirmação fora", () => {
+  test("só confirmados (dupla bateria); suspeito/inconclusivo sem confirmação fora", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [
       mk("morto1", "saimo-externo"),
       mk("morto2", "saimo-externo"),
@@ -55,9 +55,9 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.strictEqual(shared.selectPruneNowTargets(alerts, null, {}).length, 0);
   });
 
-  test("escopo por fonte e por channelIds; idempotente com já removidos", () => {
+  test("escopo por fonte e por channelIds; idempotente com já removidos", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [mk("a", "saimo-externo"), mk("b", "saimo-externo"), mk("c", "saimo")];
     const confirmed = { "channel:a": 1, "channel:b": 2, "channel:c": 3 };
     assert.deepStrictEqual(
@@ -91,7 +91,7 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.match(sentinel, /updateSharedField\("prunedRegistry"/, "Secundária mescla registro compartilhado");
     assert.match(sentinel, /prunedIds\.has\(/, "Status filtra podados na leitura (badge cai nas duas instâncias)");
     // Bateria não sonda oculto e sync não ressuscita: visibleChannels filtra blocked
-    assert.match(sentinel, /let visibleChannels = liveChannels\.filter\(\(ch\) => !blockedIds\.includes\(ch\.id\)\)/);
+    assert.match(sentinel, /let visibleChannels = liveChannels\.filter\(\(ch\) => !isLiveChannelBlocked\(ch, blockedIds\)\)/);
 
     const ops = fs.readFileSync(path.join(__dirname, "..", "server", "routes", "adminOps.ts"), "utf-8");
     assert.match(ops, /\/sentinel\/prune-now/, "Rota prune-now existe");
@@ -121,6 +121,6 @@ describe("Byte: remover canais mortos agora (prune-now)", () => {
     assert.match(ops, /\/sentinel\/pruned\/restore/, "Endpoint de restauração continua (sem UI)");
     // Cliente some com ocultado: merge filtra blockedChannelIds
     const svc = fs.readFileSync(path.join(__dirname, "..", "src", "services", "liveChannelService.ts"), "utf-8");
-    assert.match(svc, /filter\(ch => includeBlocked \|\| !blockedSet\.has\(ch\.id\)\)/);
+    assert.match(svc, /filter\(ch => includeBlocked \|\| !isLiveChannelBlocked\(ch, blockedIds\)\)/);
   });
 });

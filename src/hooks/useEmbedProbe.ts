@@ -17,8 +17,14 @@ interface UseEmbedProbeOptions {
   embedStatus: Record<number, EmbedServerStatus>;
   setEmbedStatus: Dispatch<SetStateAction<Record<number, EmbedServerStatus>>>;
   failedServersRef: MutableRefObject<Set<number>>;
-  showServerNotice: (message: string, ms?: number) => void;
+  showServerNotice: (message: string, ms?: number, onEmbed?: boolean) => void;
   switchToNextServer: (reason?: string) => void;
+  /**
+   * Índice que o usuário escolheu MANUALMENTE mesmo marcado 'dead'
+   * ("tentando mesmo assim"): a auto-troca não desfaz a escolha dele
+   * na hora. Limpo ao trocar de canal/servidor manualmente.
+   */
+  manualOverrideIndexRef?: MutableRefObject<number | null>;
 }
 
 export function useEmbedProbe({
@@ -32,6 +38,7 @@ export function useEmbedProbe({
   failedServersRef,
   showServerNotice,
   switchToNextServer,
+  manualOverrideIndexRef,
 }: UseEmbedProbeOptions) {
   // ─────────────────────────────────────────────────────────────────────────
   // Probe de vida dos servidores embed — dispara em paralelo quando o canal
@@ -78,13 +85,15 @@ export function useEmbedProbe({
     if (!currentServer?.isEmbed) return;
     const status = embedStatus[selectedServerIndex];
     if (status !== 'dead') return;
+    // Escolha manual explícita do servidor morto: respeita o usuário.
+    if (manualOverrideIndexRef?.current === selectedServerIndex) return;
     if (failedServersRef.current.has(selectedServerIndex)) return;
     if (servers.length <= 1) {
       // Servidor único: avisa e segue (não dá pra trocar).
-      showServerNotice('Este servidor não está respondendo agora — transmissão pode estar indisponível.', 12000);
+      showServerNotice('Este servidor não está respondendo agora — transmissão pode estar indisponível.', 12000, true);
       return;
     }
-    showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000);
+    showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000, true);
     switchToNextServer('embed morto (probe /api/embed-probe)');
   }, [embedStatus, selectedServerIndex, currentServer, servers, showServerNotice, switchToNextServer]);
 }

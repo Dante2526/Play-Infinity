@@ -198,6 +198,11 @@ const handleChangeSkipDuration = (newSec: number) => {
 // Handler to switch episode
 const handleEpisodeChange = async (newEpisode: number) => {
   if (newEpisode < 1) return;
+  // Epoch incrementa ANTES de qualquer await: clique rápido E5->E6 (ou
+  // fechar durante a consulta de limite) invalida esta navegação na
+  // hora — antes o epoch só subia depois do await e a resposta tardia
+  // do E5 remontava iframe/áudio por cima do E6/fechamento.
+  const selectionEpoch = ++serverSelectionEpochRef.current;
   const currentSeasonData = seasonData?.season_number === season ? seasonData : null;
   const hasConfirmedSeasonLimit = Boolean(
     currentSeasonData?.catalogEpisodes ||
@@ -223,6 +228,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
     if (numericId) {
       try {
         const freshSeason = await getSeasonDetails(numericId, season);
+        if (selectionEpoch !== serverSelectionEpochRef.current) return;
         const freshCount = freshSeason?.episodes?.length || freshSeason?.episode_count || 0;
         if (freshCount > 0 && newEpisode > freshCount) {
           const nextSeason = availableSeasons.find(s => s > season) || (season + 1);
@@ -231,7 +237,6 @@ const handleEpisodeChange = async (newEpisode: number) => {
       } catch {}
     }
   }
-  const selectionEpoch = ++serverSelectionEpochRef.current;
   // Marca como assistido só ao AVANÇAR já tendo visto ~90%+ (ended já
   // marca no handler próprio). Navegar/espiar/voltar não marca.
   if (isSeries && resolvedId && shouldMarkWatchedOnAdvance({
@@ -284,6 +289,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
     if (targetKey === "srv_mixdrop") fid = await lookupMixdropFileId(season, newEpisode);
     else if (targetKey === "srv_streamtape") await waitForPlayerLookup(lookupMixdropFileId(season, newEpisode));
     else void lookupMixdropFileId(season, newEpisode);
+    if (selectionEpoch !== serverSelectionEpochRef.current) return;
   }
 
   const activeServer = servers.find(s => s.key === targetKey) || servers[0];
@@ -348,11 +354,13 @@ const handleSeasonChange = async (newSeason: number) => {
   else{try{const chosen=await prepareStartup(newSeason,1,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen)return;targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, 1));
+  if (selectionEpoch !== serverSelectionEpochRef.current) return;
 
   const activeServer = servers.find(s => s.key === targetKey) || servers[0];
   let newUrl: string;
   if (targetKey === "srv_mixdrop" && tmdbId && !startupPlanRef.current) {
     const fid = await lookupMixdropFileId(newSeason, 1);
+    if (selectionEpoch !== serverSelectionEpochRef.current) return;
     newUrl = fid
       ? buildBalancedMixdropUrl(fid, newSeason, 1) || buildMixdropFallbackUrl()
       : buildMixdropFallbackUrl();

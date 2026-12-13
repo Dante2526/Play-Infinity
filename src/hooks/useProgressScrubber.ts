@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import type React from "react";
 import { getTimelinePreviewImages } from "../services/tmdb";
+import { clampSeekTargetSec } from "../utils/playerIntegration";
 
 // Scrubber da timeline da skin: estado de arraste/hover, previews TMDB
 // LAZY (só busca no primeiro hover/toque na timeline, sem pré-carregar
@@ -199,7 +200,8 @@ export function useProgressScrubber({
 
     const handleGlobalMouseUp = (e: MouseEvent) => {
       if (!isScrubbing) return;
-      const time = scrubTimeRef.current;
+      // Nunca seek == duration (ended/avanço ao arrastar até o fim).
+      const time = clampSeekTargetSec(scrubTimeRef.current, duration);
       seekOriginTimeRef.current = latestRef.current.getCurrentTime();
       lastSeekTargetRef.current = time;
       lastSeekTimeRef.current = Date.now();
@@ -220,7 +222,8 @@ export function useProgressScrubber({
 
     const handleGlobalTouchEnd = (e: TouchEvent) => {
       if (!isScrubbing) return;
-      const time = scrubTimeRef.current;
+      // Nunca seek == duration (ended/avanço ao arrastar até o fim).
+      const time = clampSeekTargetSec(scrubTimeRef.current, duration);
       seekOriginTimeRef.current = latestRef.current.getCurrentTime();
       lastSeekTargetRef.current = time;
       lastSeekTimeRef.current = Date.now();
@@ -239,12 +242,23 @@ export function useProgressScrubber({
       latestRef.current.handleUserActivity();
     };
 
+    // touchcancel (gesto interrompido pelo SO, chamada, scroll do
+    // sistema) CANCELA o scrub: confirmar seek aqui saltava o vídeo
+    // pra onde o dedo estava sem o usuário soltar de propósito.
+    const handleGlobalTouchCancel = () => {
+      if (!isScrubbing) return;
+      setIsScrubbing(false);
+      setHoverTime(null);
+      scrubTimeRef.current = latestRef.current.getCurrentTime();
+      setScrubTime(scrubTimeRef.current);
+    };
+
     if (isScrubbing) {
       window.addEventListener("mousemove", handleGlobalMouseMove);
       window.addEventListener("mouseup", handleGlobalMouseUp);
       window.addEventListener("touchmove", handleGlobalTouchMove, { passive: false });
       window.addEventListener("touchend", handleGlobalTouchEnd);
-      window.addEventListener("touchcancel", handleGlobalTouchEnd);
+      window.addEventListener("touchcancel", handleGlobalTouchCancel);
     }
 
     return () => {
@@ -252,7 +266,7 @@ export function useProgressScrubber({
       window.removeEventListener("mouseup", handleGlobalMouseUp);
       window.removeEventListener("touchmove", handleGlobalTouchMove);
       window.removeEventListener("touchend", handleGlobalTouchEnd);
-      window.removeEventListener("touchcancel", handleGlobalTouchEnd);
+      window.removeEventListener("touchcancel", handleGlobalTouchCancel);
     };
   }, [isScrubbing, getTimeFromEvent, duration]);
 

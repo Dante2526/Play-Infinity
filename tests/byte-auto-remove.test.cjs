@@ -31,9 +31,9 @@ const mk = (id, source, code = 502) => ({
 });
 
 describe("Byte: remoção automática de canal morto confirmado (letra H)", () => {
-  test("confirmado sai; suspeito/inconclusivo sem dupla bateria nunca sai", () => {
+  test("confirmado sai; suspeito/inconclusivo sem dupla bateria nunca sai", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [mk("morto", "saimo-externo"), mk("suspeito", "saimo-externo", 403), mk("inconclusivo", "saimo", 0)];
     const sel = shared.selectAutoRemovalTargets(
       alerts,
@@ -46,9 +46,9 @@ describe("Byte: remoção automática de canal morto confirmado (letra H)", () =
     assert.strictEqual(shared.selectAutoRemovalTargets(alerts, {}, { sourceTotals: {} }).targets.length, 0);
   });
 
-  test("caso do dono: 72 de 328 do Saimo (~22%) remove tudo, sem segurar", () => {
+  test("caso do dono: 72 de 328 do Saimo (~22%) remove tudo, sem segurar", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [];
     const confirmed = {};
     for (let i = 0; i < 72; i++) {
@@ -65,9 +65,9 @@ describe("Byte: remoção automática de canal morto confirmado (letra H)", () =
     assert.strictEqual(sel.deferred, 0);
   });
 
-  test("guarda anti-catástrofe: fonte >=80% fora (>=10 canais) é segurada", () => {
+  test("guarda anti-catástrofe: fonte >=80% fora (>=10 canais) é segurada", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [];
     const confirmed = {};
     for (let i = 0; i < 90; i++) {
@@ -95,9 +95,9 @@ describe("Byte: remoção automática de canal morto confirmado (letra H)", () =
     assert.strictEqual(shared.AUTO_REMOVE_SOURCE_MIN_CHANNELS, 10);
   });
 
-  test("teto por bateria: excedente fica pra próxima, mais antigos primeiro", () => {
+  test("teto por bateria: excedente fica pra próxima, mais antigos primeiro", (t) => {
     const shared = loadTsModule("server/services/sentinelShared.ts");
-    if (!shared) return;
+    if (!shared) return t.skip('typescript ausente (sem node_modules) — rode npm ci; no CI esta unidade executa');
     const alerts = [];
     const confirmed = {};
     for (let i = 0; i < 5; i++) {
@@ -123,8 +123,9 @@ describe("Byte: remoção automática de canal morto confirmado (letra H)", () =
     assert.match(sentinel, /system:source_outage:/, "Fonte segurada gera alerta agregado");
     assert.match(sentinel, /channel:auto_removed_/, "Push é resumo único da remoção");
     assert.match(sentinel, /lastAutoRemoval/, "Resumo persistido pro balão");
-    // Já confirmados persistidos saem no início da bateria (sem botão).
-    assert.match(sentinel, /Já confirmados persistidos[\s\S]{0,200}runAutoRemoval/, "Primeira bateria após deploy remove os atuais");
+    // Já confirmados persistidos: re-sondagem fresca no início da
+    // bateria e só então remoção (sem botão, sem remover quem voltou).
+    assert.match(sentinel, /reprobePersistedConfirmed\(\{[\s\S]{0,300}runAutoRemoval/, "Primeira bateria re-sonda e remove os atuais confirmados mortos");
     // Recém-confirmados saem antes do push de queda (sem alerta individual).
     const autoIdx = sentinel.lastIndexOf("await runAutoRemoval({");
     const pushIdx = sentinel.lastIndexOf("await dispatchPushes({ forcePush, skipPush, recovered });");

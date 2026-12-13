@@ -181,7 +181,12 @@ export function createFocusTrap(container: HTMLElement, options: FocusTrapOption
     },
     handleKeyDown(e: KeyboardEvent): boolean {
       if (!active) return false;
-      if (e.key === "Escape" && options.onEscape) {
+      const target = e.target as HTMLElement | null;
+      const editableTarget = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (
+        (e.key === "Escape" || e.key === "BrowserBack" || e.key === "GoBack" || (e.key === "Backspace" && !editableTarget)) &&
+        options.onEscape
+      ) {
         e.preventDefault();
         e.stopPropagation();
         options.onEscape();

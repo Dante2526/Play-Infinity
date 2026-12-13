@@ -29,7 +29,7 @@ test('useProviderFileIds: chaves tv:/movie:, in-flight e anti-reuso preservados'
   assert.match(provider, /`tv:\$\{lookupId\}:\$\{season\}:\$\{episode\}`/);
   assert.match(provider, /`movie:\$\{lookupId\}`/);
   assert.match(provider, /mixdropLookupInflightRef\.current\.has\(key\)/);
-  assert.match(provider, /if \(!refresh && key in mixdropFileIdsRef\.current\) return mixdropFileIdsRef\.current\[key\];/);
+  assert.match(provider, /if \(cached \|\| isFreshNull\(key\)\) return cached;/); // positivo ou null fresco (TTL)
   assert.match(provider, /findEpisode\(lookupId, s, e, refresh/);
   assert.match(provider, /findMovieByTmdbId\(lookupId, refresh/);
   // refs atualizados antes do render pros chamadores aguardando
