@@ -151,7 +151,7 @@ export function useLiveMiniPlayer({
     const pauseForBackground = (e: Event) => {
       const video = videoRef.current;
       if (!video) return;
-      const inPip = Boolean((e as CustomEvent).detail?.isPiP);
+      const inPip = Boolean((e as any)?.detail?.isPiP ?? (e as any)?.isPiP);
       if (!shouldPauseOnBackground({ playing: !video.paused, inPip })) return;
       video.pause();
       setIsPlaying(false);

@@ -172,7 +172,7 @@ test('Bluetooth: normalizador de áudio sem buffer de playback', () => {
 
 test('Live: troca manual por nextLevel, sem currentLevel nem cap por CSS', () => {
   const live = read('../src/components/LivePlayerModal.tsx');
-  assert.match(live, /hls\.nextLevel = resolvePreferredLevelIndex/);
+  assert.match(live, /hls\.nextLevel = idx >= 0 && cap >= 0 \? Math\.min\(idx, cap\) : idx/);
   assert.doesNotMatch(live, /\.currentLevel\s*=/);
   assert.match(live, /capLevelToPlayerSize: false/);
   assert.doesNotMatch(live, /qualityRecoveryInterval/);

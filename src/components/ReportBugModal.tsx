@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useBackInterceptor } from '../hooks/useBackInterceptor';
 import { createPortal } from 'react-dom';
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
@@ -27,6 +28,8 @@ export function ReportBugModal({
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
+  // Voltar fecha só o report, não a tela/player atrás.
+  useBackInterceptor(isOpen, onClose);
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;

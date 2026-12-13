@@ -116,7 +116,7 @@ export interface NetflixPlayerSkinProps {
   episode?: number;
   totalEpisodes?: number;
   availableSeasons?: number[];
-  onSeasonChange?: (newSeason: number) => void;
+  onSeasonChange?: (newSeason: number, targetEpisode?: number) => void;
   episodesList?: Array<{
     episode_number: number;
     name?: string;
@@ -1367,7 +1367,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     // pausa preservando posição — sem áudio atrás da tela de bloqueio
     // sem nenhum controle. Em PiP nunca pausa (guarda no decide).
     const pauseForBackground = (e: Event) => {
-      const inPip = Boolean((e as CustomEvent).detail?.isPiP);
+      const inPip = Boolean((e as any)?.detail?.isPiP ?? (e as any)?.isPiP);
       const playing = isEffectiveExternalRef.current && !hasEverSyncedRef.current
         ? true
         : !isPausedRef.current;
@@ -3240,7 +3240,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         showEpisodeDrawer={showEpisodeDrawer}
         setShowEpisodeDrawer={setShowEpisodeDrawer}
         availableSeasons={availableSeasons}
-        onSeasonChange={onSeasonChange ? (s) => { setShowEpisodeDrawer(false); flushProgressRef.current(); onSeasonChange(s); } : undefined}
+        onSeasonEpisodeChange={onSeasonChange ? (s, e) => { setShowEpisodeDrawer(false); flushProgressRef.current(); onSeasonChange(s, e); } : undefined}
+        tmdbId={tmdbId}
         season={season}
         episode={episode}
         episodesList={episodesList}

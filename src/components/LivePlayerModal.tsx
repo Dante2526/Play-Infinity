@@ -96,6 +96,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const preferredQualityRef = useRef(preferredQualityHeight);
   preferredQualityRef.current = preferredQualityHeight;
   const [qualityOptions, setQualityOptions] = useState<LiveQualityOption[]>([]);
+  // Teto de codec do manifesto atual: autoLevelCapping so limita o ABR;
+  // selecao manual (nextLevel) precisa do mesmo teto.
+  const qualityCapIndexRef = useRef(-1);
   const [currentQualityHeight, setCurrentQualityHeight] = useState<number | null>(null);
   const activeResolutionLabel = liveQualityLabel({
     preferredHeight: preferredQualityHeight,
@@ -110,7 +113,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     preferredQualityRef.current = saved;
     const hls = hlsRef.current;
     if (hls) {
-      try { hls.nextLevel = resolvePreferredLevelIndex(hls.levels, saved); } catch {}
+      const idx = resolvePreferredLevelIndex(hls.levels, saved);
+      const cap = qualityCapIndexRef.current;
+      try { hls.nextLevel = idx >= 0 && cap >= 0 ? Math.min(idx, cap) : idx; } catch {}
     }
   }, []);
 
@@ -670,7 +675,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           // preta). Preferência manual entra por nextLevel (próximo
           // fragmento); Auto deixa o ABR escolher.
           const levels = data?.levels || [];
-          setQualityOptions(liveQualityOptions(levels));
           // Codec declarado sem suporte (HEVC/AV1/AC-3 via MSE): teto
           // do ABR no maior nível decodificável; nenhum decodificável
           // troca de servidor com aviso verdadeiro em vez de tela
@@ -702,6 +706,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             }
             return;
           }
+          qualityCapIndexRef.current = verdict.capIndex;
+          // Menu so com niveis decodificaveis: nao oferecer 1080p HEVC
+          // em aparelho que so decodifica ate 720p AVC.
+          setQualityOptions(liveQualityOptions(
+            verdict.capIndex >= 0 ? levels.slice(0, verdict.capIndex + 1) : levels,
+          ));
           if (verdict.capIndex >= 0) {
             try { hls.autoLevelCapping = verdict.capIndex; } catch {}
           }

@@ -58,7 +58,12 @@ test('componentes novos são presentacionais (sem estado/efeitos/postMessage pr�
   for (const [name, src] of Object.entries(components)) {
     // Overlays (Áudio/drawer/velocidade) podem ter ref + focus-trap
     // (Escape/Voltar fecha só o overlay); estado/efeitos do núcleo, não.
-    assert.doesNotMatch(src, /useState|useEffect|useCallback|useMemo/, `${name} sem hooks de estado/efeito`);
+    // EpisodeDrawer: exceção deliberada — estado de NAVEGAÇÃO de
+    // temporada (browseSeason + busca da temporada navegada) mora nele;
+    // reprodução/commit continua na skin/modal.
+    if (name !== 'EpisodeDrawer') {
+      assert.doesNotMatch(src, /useState|useEffect|useCallback|useMemo/, `${name} sem hooks de estado/efeito`);
+    }
     if (!['SpeedMenu', 'EpisodeDrawer', 'AudioSubtitleModal'].includes(name)) {
       assert.doesNotMatch(src, /useRef/, `${name} sem hooks`);
     } else {

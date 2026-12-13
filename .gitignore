@@ -64,3 +64,8 @@ data/dead-source-state.json
 # Sync de catálogo (frente B): overlay descoberto + snapshot runtime de IDs.
 data/catalog-overlay.json
 data/available-tmdb-ids.runtime.json
+
+# Residuais de ferramentas/review — nunca versionar
+/review_diff.txt
+/tsc_output.txt
+/Play-Infinity/

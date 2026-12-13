@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useBackInterceptor } from '../hooks/useBackInterceptor';
 import { Cast, Tv, Smartphone, QrCode, MonitorUp, X, MonitorSmartphone, ChevronLeft, Copy, Check, Play } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { Chromecast } from '@caprockapps/capacitor-chromecast';
@@ -28,6 +29,8 @@ interface CastModalProps {
 }
 
 export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title, mediaDetails, isLive = false, videoElement }) => {
+  // Voltar fecha só o Cast, não o player atrás.
+  useBackInterceptor(true, onClose);
   const [showQR, setShowQR] = useState(false);
   const [copied, setCopied] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);

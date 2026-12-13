@@ -1,4 +1,5 @@
 import React from 'react';
+import { useBackInterceptor } from '../../hooks/useBackInterceptor';
 import { Tv, X } from 'lucide-react';
 import type { LiveChannel } from '../../data/liveChannels';
 
@@ -18,6 +19,8 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
   onClose,
   onSelectChannel,
 }) => {
+  // Voltar fecha só a gaveta de canais, não o player ao vivo.
+  useBackInterceptor(true, onClose);
   return (
     <>
 {/* GAVETA LATERAL DE CANAIS RÁPIDA (QUICK CHANNEL SWITCHER) */}

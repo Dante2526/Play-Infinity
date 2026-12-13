@@ -403,7 +403,7 @@ export default function App() {
         .catch(() => {});
     };
     syncInsets();
-    const onInsets = (e: Event) => syncInsets((e as CustomEvent).detail);
+    const onInsets = (e: Event) => syncInsets((e as any)?.detail ?? e);
     window.addEventListener("piInsetsChanged", onInsets);
     window.addEventListener("resize", syncInsets);
     window.addEventListener("orientationchange", syncInsets);
@@ -434,6 +434,9 @@ export default function App() {
   // isso o VirtualRemote chamava history.back() junto e o popstate
   // mexia na view embaixo do player que acabara de fechar.
   const lastBackAtRef = useRef(0);
+  // handleBack (voltar um passo na pilha) é definido mais abaixo;
+  // o ref sempre aponta pra versão atual sem TDZ no efeito.
+  const backStepRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (Capacitor.isNativePlatform()) {
       PiP.setBackHandlerReady?.().catch(() => {});
@@ -458,7 +461,7 @@ export default function App() {
       }
       const shell = getPlayerShellState();
       const action = decideBackAction({
-        appModalOpen: isAuthModalOpen || isPaywallOpen || notificationModalOpen || webhookModalOpen,
+        appModalOpen: isAuthModalOpen || isPaywallOpen || notificationModalOpen || webhookModalOpen || profileSwitcherOpen,
         playerOpen: playerModal.isOpen,
         playerMini: shell.playerMini,
         liveOpen: Boolean(activeLiveChannel),
@@ -472,6 +475,7 @@ export default function App() {
           else if (isPaywallOpen) setIsPaywallOpen(false);
           else if (notificationModalOpen) setNotificationModalOpen(false);
           else if (webhookModalOpen) setWebhookModalOpen(false);
+          else if (profileSwitcherOpen) setProfileSwitcherOpen(false);
           break;
         case 'close-player':
           // O modal limpa fullscreen/orientação/PiP no efeito de
@@ -481,8 +485,11 @@ export default function App() {
         case 'close-live':
           closeLiveChannel();
           break;
-        case 'navigate-home':
-          navigateTo({ type: 'home' });
+        case 'navigate-back':
+          // Um passo na pilha (Busca -> Filme A -> Filme B volta pro A),
+          // via history.back()/popstate; markHandled acima impede o
+          // VirtualRemote/useSmartTV de chamar history.back() junto.
+          backStepRef.current();
           break;
         case 'minimize-app':
           // Raiz: minimiza como o Home (nunca mata o app/posição).
@@ -500,7 +507,7 @@ export default function App() {
       window.removeEventListener('playinfinity:tv_back', handleBack);
       window.removeEventListener('playinfinity:android_back', handleBack);
     };
-  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, viewState.type, closeLiveChannel]);
+  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, profileSwitcherOpen, viewState.type, closeLiveChannel]);
 
   useEffect(() => {
     // Fallback de segurança para redes móveis: aguarda até 8s se houver indício de login prévio
@@ -898,6 +905,7 @@ export default function App() {
       navigateTo(viewStateRef.current.previous || { type: 'home' }, true);
     }
   }, [navigateTo]);
+  backStepRef.current = handleBack;
 
   const handleToggleProfile = useCallback(() => {
     if (!currentUser && !isDevEnvironment) {

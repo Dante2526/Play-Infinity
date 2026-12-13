@@ -22,15 +22,15 @@ before(async () => {
 });
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
-test('voltar: ordem modal -> player card -> home (mini tocando) -> minimizar', () => {
+test('voltar: ordem modal -> player card -> um passo na pilha (mini tocando) -> minimizar', () => {
   const base = { appModalOpen: false, playerOpen: false, playerMini: false, liveOpen: false, liveMini: false, viewType: 'home' };
   assert.equal(shell.decideBackAction(base), 'minimize-app');
-  assert.equal(shell.decideBackAction({ ...base, viewType: 'details' }), 'navigate-home');
+  assert.equal(shell.decideBackAction({ ...base, viewType: 'details' }), 'navigate-back');
   assert.equal(shell.decideBackAction({ ...base, playerOpen: true, viewType: 'details' }), 'close-player');
   assert.equal(shell.decideBackAction({ ...base, liveOpen: true, viewType: 'details' }), 'close-live');
   // Mini tocando: voltar navega a view, não mata o mini.
-  assert.equal(shell.decideBackAction({ ...base, playerOpen: true, playerMini: true, viewType: 'details' }), 'navigate-home');
-  assert.equal(shell.decideBackAction({ ...base, liveOpen: true, liveMini: true, viewType: 'live-tv' }), 'navigate-home');
+  assert.equal(shell.decideBackAction({ ...base, playerOpen: true, playerMini: true, viewType: 'details' }), 'navigate-back');
+  assert.equal(shell.decideBackAction({ ...base, liveOpen: true, liveMini: true, viewType: 'live-tv' }), 'navigate-back');
   // Na home, mini fecha antes de minimizar.
   assert.equal(shell.decideBackAction({ ...base, playerOpen: true, playerMini: true }), 'close-player');
   // Modal do App vence tudo (player atrás não fecha junto).
@@ -96,7 +96,7 @@ test('nativo: voltar, onStop e fone desconectado chegam ao JS', () => {
   assert.match(main, /playinfinity:android_back/);
   assert.match(main, /registerOnBackInvokedCallback/);
   assert.match(main, /jsBackHandlerReady/); // sem JS pronto, padrão do sistema
-  assert.match(main, /protected void onStop\(\)/);
+  assert.match(main, /public void onStop\(\)/); // BridgeActivity.onStop é public; protected quebra o javac
   assert.match(main, /playinfinity:app_stopped/);
   assert.match(main, /ACTION_AUDIO_BECOMING_NOISY/);
   assert.match(main, /playinfinity:audio_noisy/);
@@ -113,6 +113,27 @@ test('App é dono do voltar e marca handled (sem history.back duplicado)', () =>
   assert.match(app, /detail\.handled = true/);
   assert.match(app, /decideBackAction/);
   assert.match(app, /setBackHandlerReady/);
+  // ProfileSwitcher é modal do App: voltar fecha ele, não o que está atrás.
+  assert.match(app, /webhookModalOpen \|\| profileSwitcherOpen/);
+  assert.match(app, /else if \(profileSwitcherOpen\) setProfileSwitcherOpen\(false\)/);
+  // navigate-back: um passo na pilha via handleBack, sem descartar p/ home.
+  assert.match(app, /case 'navigate-back':[\s\S]{0,400}backStepRef\.current\(\)/);
+  assert.doesNotMatch(app, /case 'navigate-home'/);
+});
+
+test('sub-modais são donos do voltar (fecham só eles, não o player)', () => {
+  for (const f of [
+    'src/components/CastModal.tsx',
+    'src/components/ReportBugModal.tsx',
+    'src/components/live/LiveQualityMenu.tsx',
+    'src/components/live/LiveChannelDrawer.tsx',
+    'src/components/player/WatchPartyPanel.tsx',
+  ]) {
+    assert.match(read(f), /useBackInterceptor\(/, f);
+  }
+  const hook = read('src/hooks/useBackInterceptor.ts');
+  assert.match(hook, /registerBackInterceptor/);
+  assert.match(hook, /return true/);
 });
 
 test('players: background pausa, MediaSession completa, sem escrita direta no PiP', () => {

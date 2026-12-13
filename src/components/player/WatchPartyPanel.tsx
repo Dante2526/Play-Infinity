@@ -1,4 +1,5 @@
 import { memo, useState } from "react";
+import { useBackInterceptor } from "../../hooks/useBackInterceptor";
 import { Check, Copy, Link2, LogOut, Users, X } from "lucide-react";
 import type { WatchPartyUi } from "../../hooks/useWatchParty";
 
@@ -13,6 +14,8 @@ interface WatchPartyPanelProps {
 
 export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPartyPanelProps) {
   const [open, setOpen] = useState(false);
+  // Voltar fecha só o painel da sala, não o player.
+  useBackInterceptor(open, () => setOpen(false));
   const [joinCode, setJoinCode] = useState("");
   const [copied, setCopied] = useState<"code" | "link" | null>(null);
   const inRoom = party.status === "host" || party.status === "guest";

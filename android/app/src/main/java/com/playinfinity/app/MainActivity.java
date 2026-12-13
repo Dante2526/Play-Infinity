@@ -4,6 +4,7 @@ import android.os.Bundle;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
@@ -15,9 +16,9 @@ import android.media.AudioManager;
 import android.graphics.drawable.Icon;
 import android.util.Rational;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
 import android.content.res.Configuration;
 import android.webkit.PermissionRequest;
-import android.webkit.WebChromeClient;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
@@ -209,11 +210,36 @@ public class MainActivity extends BridgeActivity {
                     webSettings.setUserAgentString(baseUa + " PlayInfinityApp/" + pInfo.versionName + " (vc:" + vc + ")");
                 } catch (Exception ignored) {}
 
-                webView.setWebChromeClient(new WebChromeClient() {
+                // BridgeWebChromeClient do Capacitor (não um WebChromeClient
+                // cru): preserva <input type="file">, fullscreen nativo de
+                // vídeo e o resto do comportamento da bridge. Só a concessão
+                // de permissão é nossa: captura de áudio/vídeo apenas pra
+                // origem do próprio app (comando de voz via getUserMedia);
+                // iframe de terceiro (embed de servidor etc.) recebe deny —
+                // antes qualquer origem ganhava qualquer recurso.
+                webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                     @Override
                     public void onPermissionRequest(final PermissionRequest request) {
                         runOnUiThread(() -> {
-                            request.grant(request.getResources());
+                            String host = request.getOrigin() != null
+                                    ? request.getOrigin().getHost() : null;
+                            boolean ownOrigin = "play-infinity.stream".equals(host)
+                                    || "localhost".equals(host)
+                                    || "127.0.0.1".equals(host);
+                            java.util.List<String> allowed = new java.util.ArrayList<>();
+                            if (ownOrigin) {
+                                for (String resource : request.getResources()) {
+                                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
+                                            || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                                        allowed.add(resource);
+                                    }
+                                }
+                            }
+                            if (allowed.isEmpty()) {
+                                request.deny();
+                            } else {
+                                request.grant(allowed.toArray(new String[0]));
+                            }
                         });
                     }
                 });
@@ -293,7 +319,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onStop() {
+    public void onStop() {
         super.onStop();
         // Tela bloqueada / Home sem PiP / chamada em tela cheia: em PiP o
         // activity segue started e onStop NÃO dispara. O JS pausa se
@@ -301,8 +327,13 @@ public class MainActivity extends BridgeActivity {
         // tela de bloqueio e sem controles.
         try {
             if (bridge != null) {
+                // Power com PiP aberto: tela apagada nao e PiP assistivel;
+                // sem isInteractive, pausa mesmo em PiP.
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                boolean screenOn = pm == null || pm.isInteractive();
+                boolean inPip = isInPictureInPictureMode() && screenOn;
                 bridge.triggerWindowJSEvent("playinfinity:app_stopped",
-                        "{ \"isPiP\": " + isInPictureInPictureMode() + " }");
+                        "{ \"isPiP\": " + inPip + " }");
             }
         } catch (Exception ignored) {}
     }

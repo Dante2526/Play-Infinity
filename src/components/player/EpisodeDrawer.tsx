@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { X, Check } from "lucide-react";
 import { formatEpisodeAirDate } from "../../utils/playerIntegration";
@@ -6,9 +6,19 @@ import { isEpisodeWatched } from "../../services/watchedEpisodes";
 import { getEpisodeResume, getPlaybackHistory } from "../../services/playbackHistory";
 import { findHistoryEntry, isResumeCompleted } from "../ContinueWatchingRow";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
+import { getSeasonDetails } from "../../services/tmdb";
+import {
+  browseToSeason,
+  initialBrowseSeason,
+  isCurrentDrawerEpisode,
+  resolveEpisodeCommit,
+  shouldFetchBrowseSeason,
+} from "../../utils/episodeDrawerNav";
 
-// Drawer de episódios (lista da temporada). Presentacional: estado e
-// lógica continuam na skin. Duração/progresso/assistido entram por
+// Drawer de episódios (modelo Netflix): tocar numa temporada só
+// NAVEGA (lista os episódios dela, vídeo atual continua); só tocar num
+// episódio fecha e troca a reprodução (commit temporada+episódio via
+// onSeasonEpisodeChange). Duração/progresso/assistido entram por
 // props OPCIONAIS (episodeMeta/watchedSeriesId) — sem elas, o drawer
 // se comporta como antes. Sem backdrop-blur sobre o vídeo.
 
@@ -25,7 +35,10 @@ interface EpisodeDrawerProps {
   showEpisodeDrawer: boolean;
   setShowEpisodeDrawer: React.Dispatch<React.SetStateAction<boolean>>;
   availableSeasons: NetflixPlayerSkinProps["availableSeasons"];
-  onSeasonChange: NetflixPlayerSkinProps["onSeasonChange"];
+  /** Commit temporada+episódio (único caminho que troca a reprodução). */
+  onSeasonEpisodeChange?: (season: number, episode: number) => void;
+  /** TMDB da série p/ buscar episódios da temporada navegada. */
+  tmdbId?: number;
   season: number;
   episode: number;
   episodesList: NetflixPlayerSkinProps["episodesList"];
@@ -55,8 +68,9 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   showEpisodeDrawer,
   setShowEpisodeDrawer,
   availableSeasons,
-  onSeasonChange,
-  season,
+  onSeasonEpisodeChange,
+  tmdbId,
+  season: playingSeason,
   episode,
   episodesList,
   totalEpisodes,
@@ -66,6 +80,46 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   watchedSeriesId,
 }: EpisodeDrawerProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // Temporada NAVEGADA (exibida) != temporada tocando. Abrir/fechar ou
+  // trocar a reprodução reseta a navegação pra temporada tocando;
+  // Escape/fechar sem escolher episódio não muda nada.
+  const [browseSeason, setBrowseSeason] = useState(() => initialBrowseSeason(playingSeason));
+  const season = browseSeason;
+  const [fetchedSeasons, setFetchedSeasons] = useState<
+    Record<number, NonNullable<NetflixPlayerSkinProps["episodesList"]>>
+  >({});
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState(false);
+  const [browseRetryNonce, setBrowseRetryNonce] = useState(0);
+  useEffect(() => {
+    if (showEpisodeDrawer) setBrowseSeason(initialBrowseSeason(playingSeason));
+  }, [showEpisodeDrawer, playingSeason]);
+  useEffect(() => {
+    if (!showEpisodeDrawer || !shouldFetchBrowseSeason({
+      playingSeason, browseSeason, cachedSeasons: Object.keys(fetchedSeasons).map(Number), tmdbId,
+    })) return;
+    let cancelled = false;
+    setBrowseLoading(true);
+    setBrowseError(false);
+    getSeasonDetails(tmdbId!, browseSeason)
+      .then((data) => {
+        if (cancelled) return;
+        const eps = (data?.episodes || []).map((ep) => ({
+          episode_number: ep.episode_number,
+          name: ep.name,
+          overview: ep.overview,
+          still_path: ep.still_path || undefined,
+          air_date: ep.air_date,
+        }));
+        setFetchedSeasons((prev) => ({ ...prev, [browseSeason]: eps }));
+      })
+      .catch(() => { if (!cancelled) setBrowseError(true); })
+      .finally(() => { if (!cancelled) setBrowseLoading(false); });
+    return () => { cancelled = true; };
+    // fetchedSeasons fora das deps: cache lido na abertura da busca;
+    // retry manual entra pelo nonce.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showEpisodeDrawer, playingSeason, browseSeason, tmdbId, browseRetryNonce]);
   useFocusTrap(dialogRef, {
     active: showEpisodeDrawer,
     initialFocus: activeDrawerEpisodeRef.current ?? undefined,
@@ -77,11 +131,11 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   // episódio com progresso próprio, não só o mais recente do pointer).
   // Com episodeMeta explícito, ele manda. Fallback pelo pointer cobre
   // casamento só por imdbId/id divergente do watchedSeriesId.
-  const historyEntry = !episodeMeta && watchedSeriesId
+  const historyEntry = !(episodeMeta && season === playingSeason) && watchedSeriesId
     ? findHistoryEntry(getPlaybackHistory(), { tmdbId: watchedSeriesId }, "series")
     : null;
   const metaFor = (epNum: number): EpisodeDrawerMeta | undefined => {
-    if (episodeMeta?.[epNum]) return episodeMeta[epNum];
+    if (season === playingSeason && episodeMeta?.[epNum]) return episodeMeta[epNum];
     const epEntry = watchedSeriesId
       ? getEpisodeResume(watchedSeriesId, "series", season, epNum)
       : null;
@@ -109,7 +163,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   };
   const ariaFor = (epNum: number, name?: string): string => {
     const parts = [`Episódio ${epNum}${name ? `: ${name}` : ""}`];
-    if (episode === epNum) parts.push("reproduzindo agora");
+    if (isCurrentDrawerEpisode({ playingSeason, browseSeason: season, playingEpisode: episode, episode: epNum })) parts.push("reproduzindo agora");
     const runtime = formatRuntime(metaFor(epNum));
     if (runtime) parts.push(runtime);
     const progress = progressFor(epNum);
@@ -159,9 +213,19 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
     }`;
 
   const choose = (epNum: number) => {
-    if (onEpisodeChange) onEpisodeChange(epNum);
+    const commit = resolveEpisodeCommit({ playingSeason, browseSeason: season, episode: epNum });
+    if (!commit) return;
+    if (commit.kind === "episode") {
+      if (onEpisodeChange) onEpisodeChange(commit.episode);
+    } else if (onSeasonEpisodeChange) {
+      onSeasonEpisodeChange(commit.season, commit.episode);
+    } else {
+      return; // sem caminho de commit: não fecha fingindo que trocou
+    }
     setShowEpisodeDrawer(false);
   };
+  const browsingOtherSeason = season !== playingSeason;
+  const visibleEpisodes = browsingOtherSeason ? fetchedSeasons[season] : episodesList;
 
   return (
     <div
@@ -183,14 +247,15 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
         <div className="p-4 sm:p-5 border-b border-neutral-800 flex items-start justify-between gap-2">
           <div className="flex-1 min-w-0">
             <h3 className="text-white font-bold text-base sm:text-lg">Episódios</h3>
-            {availableSeasons && availableSeasons.length > 1 && onSeasonChange ? (
+            {availableSeasons && availableSeasons.length > 1 && onSeasonEpisodeChange ? (
               <div role="group" aria-label="Temporadas" className="mt-2 flex items-center gap-1.5 flex-wrap">
                 <span className="text-xs text-neutral-400 mr-1">Temporada:</span>
                 {availableSeasons.map((s) => (
                   <button
                     key={s}
-                    onClick={() => onSeasonChange(s)}
-                    aria-label={`Temporada ${s}`}
+                    onClick={() => setBrowseSeason((cur) => browseToSeason(cur, s))}
+                    aria-label={`Ver episódios da temporada ${s}${playingSeason === s ? " (tocando)" : ""}`}
+                    aria-pressed={season === s}
                     aria-current={season === s ? "true" : undefined}
                     className={`min-h-[44px] min-w-[44px] px-2.5 py-1 rounded-lg text-xs font-bold transition-all motion-reduce:transition-none cursor-pointer ${FOCUS} ${
                       season === s
@@ -198,7 +263,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
                         : "bg-neutral-800 text-neutral-400 hover:text-white hover:bg-neutral-700"
                     }`}
                   >
-                    T{s}
+                    T{s}{playingSeason === s && season !== s ? " •" : ""}
                   </button>
                 ))}
               </div>
@@ -216,11 +281,29 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
         </div>
 
         {/* Lista de Episódios */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar">
-          {episodesList && episodesList.length > 0
-            ? episodesList.map((ep) => {
+        <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar" aria-busy={browseLoading || undefined}>
+          {browsingOtherSeason && browseLoading ? (
+            <div role="status" aria-label={`Carregando episódios da temporada ${season}`} className="space-y-2">
+              {Array.from({ length: 6 }, (_, i) => (
+                <div key={i} aria-hidden="true" className="h-[62px] rounded-xl sm:rounded-2xl bg-neutral-900 border border-neutral-800/80 animate-pulse motion-reduce:animate-none" />
+              ))}
+            </div>
+          ) : browsingOtherSeason && browseError ? (
+            <div className="text-center py-8 space-y-3">
+              <p className="text-sm text-neutral-400">Não foi possível carregar os episódios da temporada {season}.</p>
+              <button
+                onClick={() => setBrowseRetryNonce((n) => n + 1)}
+                className={`min-h-[44px] px-4 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white text-sm font-bold cursor-pointer ${FOCUS}`}
+              >
+                Tentar de novo
+              </button>
+            </div>
+          ) : browsingOtherSeason && visibleEpisodes && visibleEpisodes.length === 0 ? (
+            <p className="text-sm text-neutral-400 text-center py-8">Nenhum episódio listado na temporada {season}.</p>
+          ) : visibleEpisodes && visibleEpisodes.length > 0
+            ? visibleEpisodes.map((ep) => {
                 const epNum = ep.episode_number;
-                const isCurrent = episode === epNum;
+                const isCurrent = isCurrentDrawerEpisode({ playingSeason, browseSeason: season, playingEpisode: episode, episode: epNum });
                 return (
                   <button
                     key={epNum}
@@ -278,8 +361,8 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
                   </button>
                 );
               })
-            : Array.from({ length: totalEpisodes || 0 }, (_, i) => i + 1).map((epNum) => {
-                const isCurrent = episode === epNum;
+            : Array.from({ length: browsingOtherSeason ? 0 : totalEpisodes || 0 }, (_, i) => i + 1).map((epNum) => {
+                const isCurrent = isCurrentDrawerEpisode({ playingSeason, browseSeason: season, playingEpisode: episode, episode: epNum });
                 return (
                   <button
                     key={epNum}

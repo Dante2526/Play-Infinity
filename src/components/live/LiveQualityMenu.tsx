@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useBackInterceptor } from '../../hooks/useBackInterceptor';
 import { Gauge } from 'lucide-react';
 import type { LiveQualityOption } from '../../services/liveQuality';
 
@@ -25,6 +26,8 @@ export const LiveQualityMenu: React.FC<LiveQualityMenuProps> = ({
   onSelectQuality,
 }) => {
   const [open, setOpen] = useState(false);
+  // Voltar fecha só o menu de qualidade, não o player ao vivo.
+  useBackInterceptor(open, () => setOpen(false));
   if (options.length < 2) return null;
   const preferredUnavailable =
     preferredHeight !== null && !options.some((o) => o.height === preferredHeight);

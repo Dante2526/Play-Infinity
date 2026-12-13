@@ -14,7 +14,7 @@ export type BackAction =
   | "close-modal"
   | "close-player"
   | "close-live"
-  | "navigate-home"
+  | "navigate-back"
   | "minimize-app";
 
 export interface BackContext {
@@ -31,8 +31,9 @@ export interface BackContext {
 /**
  * Ordem do voltar DEPOIS dos interceptores (drawer/trap aberto e
  * fullscreen expandido são tratados antes, via registerBackInterceptor):
- * modal do App → player/live em card (não-mini) → navegar p/ home
- * (mini segue tocando) → fechar mini na home → minimizar o app.
+ * modal do App → player/live em card (não-mini) → voltar UM passo
+ * na pilha de navegação (mini segue tocando) → fechar mini na home
+ * → minimizar o app.
  * Nunca "sair matando": na raiz minimiza (estado e posição preservados;
  * se há mini tocando, o onUserLeaveHint/minimize tenta PiP e, se não
  * entrar, o app_stopped pausa sem áudio descontrolado).
@@ -41,7 +42,7 @@ export function decideBackAction(ctx: BackContext): BackAction {
   if (ctx.appModalOpen) return "close-modal";
   if (ctx.playerOpen && !ctx.playerMini) return "close-player";
   if (ctx.liveOpen && !ctx.liveMini) return "close-live";
-  if (ctx.viewType !== "home") return "navigate-home";
+  if (ctx.viewType !== "home") return "navigate-back";
   if (ctx.playerOpen) return "close-player";
   if (ctx.liveOpen) return "close-live";
   return "minimize-app";
