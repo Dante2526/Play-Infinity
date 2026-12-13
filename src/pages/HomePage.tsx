@@ -49,7 +49,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 import { featured, featuredCarousel, providers, releases, newest, animes, doramas, mostWatched, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion } from "../utils/mediaUtils";;
 import {
   buildDisplayedLgbtItems,
   getLgbtItemKey,
@@ -119,9 +119,12 @@ function releaseCards(items: TMDBItem[], type: 'movie' | 'tv') {
     backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path),
     type: type === 'movie' ? 'movie' as const : 'series' as const,
     quality: type === 'movie' && checkIsCam(item.title || item.name) ? 'CAM' as const : 'HD' as const,
+    audioHint: item.audioHint ?? getAudioHint(item.id, type) ?? undefined,
     rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
     year: (item.release_date || item.first_air_date || '').substring(0, 4) || new Date().getFullYear().toString(),
-    playerUrl: type === 'movie' ? `https://v1.watchplay.shop/movie/${item.id}` : `https://v1.watchplay.shop/tvshow/${item.id}/1/1`,
+    playerUrl: type === 'movie'
+      ? `https://v1.watchplay.shop/movie/${item.id}`
+      : `https://v1.watchplay.shop/tvshow/${item.id}/${item.releaseSeason || 1}/${item.releaseEpisode || 1}`,
   }));
 }
 
@@ -259,6 +262,13 @@ export function HomePage({
   };
 
   const [heroItems, setHeroItems] = useState<any[]>(loadCachedHero);
+  // Snapshot runtime de disponibilidade: quando muda em background, as
+  // fileiras re-buscam/re-filtram (sem spinner, sem bloquear a home).
+  const [availabilitySnapshotVersion, setAvailabilitySnapshotVersion] = useState<number>(getAvailabilitySnapshotVersion);
+  useEffect(() => {
+    void ensureRuntimeSnapshot();
+    return subscribeAvailabilitySnapshot(() => setAvailabilitySnapshotVersion(getAvailabilitySnapshotVersion()));
+  }, []);
   const [heroIndex, setHeroIndex] = useState<number>(0);
   // Perfil criança: catálogo filtrado por classificação indicativa
   // (quando o TMDB informa) + heurísticas da Área Kids. Histórico/
@@ -917,7 +927,10 @@ export function HomePage({
           const definitelyAvailable: TMDBItem[] = [];
           const needsLiveCheck: TMDBItem[] = [];
           for (const item of validItems) {
-            const status = quickAvailabilityCheck({ id: item.id, title: item.title || item.name });
+            const status = quickAvailabilityCheck({
+              id: item.id, title: item.title || item.name,
+              type: item.media_type === 'tv' || item.first_air_date ? 'tv' : 'movie',
+            });
             if (status === 'available') {
               definitelyAvailable.push(item);
             } else if (status === 'unknown') {
@@ -926,8 +939,9 @@ export function HomePage({
             // 'unavailable' é descartado
           }
 
-          // 3. Check live em lote único (/api/check-playable-batch) pra até 8 items não-no-snapshot
-          const itemsToCheck = needsLiveCheck.slice(0, 8);
+          // 3. Confirmação unificada em lote leve: até 20 fora dos snapshots,
+          // qualquer servidor homologado confirma (não só hosters)
+          const itemsToCheck = needsLiveCheck.slice(0, 20);
           const confirmedIds = await checkLiveAvailabilityBatch(
             itemsToCheck.map((item) => {
               const isSeries = item.media_type === 'tv' || !!item.first_air_date || !!item.name;
@@ -956,6 +970,7 @@ export function HomePage({
               duration: isSeries ? "Série" : "Filme",
               rating: item.vote_average ? Number(item.vote_average.toFixed(1)) : 4.8,
               quality: checkIsCam(rawTitle) ? "CAM" : "HD",
+              audioHint: getAudioHint(item.id, isSeries ? 'tv' : 'movie') ?? undefined,
               genres: genres.length > 0 ? genres.slice(0, 3) : ["Em Alta", "Destaque"],
               description: item.overview,
               imageUrl: formatResponsiveBackdropUrl(item.backdrop_path),
@@ -1268,7 +1283,7 @@ export function HomePage({
       isMounted = false;
       cancelDeferred?.();
     };
-  }, [observeSection]);
+  }, [observeSection, availabilitySnapshotVersion]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1308,7 +1323,8 @@ export function HomePage({
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
     };
-  }, []);
+    // Snapshot runtime novo revalida lançamentos (mortos saem, novos entram)
+  }, [availabilitySnapshotVersion]);
 
   // Hero retoma: se o destaque tem progresso, o CTA vira "Continuar T:E"
   // (ou próximo episódio, se concluiu) e o clique não força T1E1 — quem

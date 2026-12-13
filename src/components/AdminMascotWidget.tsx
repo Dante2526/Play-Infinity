@@ -54,6 +54,13 @@ export interface SentinelStatusData {
     avgStartSec: number | null;
     lastSmoke: { ok: boolean; at: number } | null;
   };
+  /** Revalidação de fonte morta da home (backend, letra J). */
+  deadSources?: {
+    deadTotal: number;
+    suspects: number;
+    lastCycleAt: number | null;
+    degradation: boolean;
+  } | null;
 }
 
 interface AdminMascotWidgetProps {
@@ -559,6 +566,13 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-[10px] text-white/40 block mt-1">
                     Smoke pós-deploy: {status.playHealth.lastSmoke.ok ? "OK" : "FALHOU"}
                     {" "}({new Date(status.playHealth.lastSmoke.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })})
+                  </span>
+                ) : null}
+                {status?.deadSources?.lastCycleAt ? (
+                  <span className="text-[10px] text-white/40 block mt-1">
+                    {status.deadSources.degradation
+                      ? "Revalidação da home degradada (provável outage) — nada removido em massa, monitorando."
+                      : `Fontes mortas removidas da home: ${status.deadSources.deadTotal} · revalidação ok${status.deadSources.suspects > 0 ? ` · ${status.deadSources.suspects} em confirmação` : ""}`}
                   </span>
                 ) : null}
                 {actionMsg ? (

@@ -3,6 +3,7 @@ import path from "path";
 import { getAdminMessaging, getAdminDb } from "../firebaseAdmin";
 import { buildPushPayload } from "./pushPayload";
 import { selectNewEpisodeRecipients } from "./newEpisodeAudience";
+import { readCatalogOverlay, atomicWriteJsonSync, type OverlayEpisode } from "./catalogueSync";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const CATALOG_PATH = path.join(DATA_DIR, "encontrei-catalog.json");
@@ -47,6 +48,40 @@ function prettySeriesNameFromSlug(slug: string): string {
     .join(" ");
 }
 
+/**
+ * Contagem de episódios por tmdb_id do catálogo base + overlay runtime do
+ * sync (episódios descobertos/verificados fora do snapshot). Overlay só
+ * soma episódio que o base ainda não tem — sem dupla contagem quando o
+ * snapshot oficial alcança a descoberta. Pura/testável.
+ */
+export function countEpisodesWithOverlay(
+  episodes: CatalogEpisode[],
+  overlayEpisodes: OverlayEpisode[],
+): { counts: Record<string, number>; tmdbToSerieId: Map<number, number> } {
+  const counts: Record<string, number> = {};
+  const tmdbToSerieId = new Map<number, number>();
+  const seen = new Set<string>();
+  for (const ep of episodes) {
+    if (typeof ep.tmdb_id === "number" && ep.tmdb_id > 0) {
+      counts[ep.tmdb_id] = (counts[ep.tmdb_id] || 0) + 1;
+      seen.add(`${ep.tmdb_id}:${ep.season}:${ep.episode}`);
+      if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
+        tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
+      }
+    }
+  }
+  for (const ep of overlayEpisodes || []) {
+    const key = `${ep.tmdb_id}:${ep.season}:${ep.episode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    counts[ep.tmdb_id] = (counts[ep.tmdb_id] || 0) + 1;
+    if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
+      tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
+    }
+  }
+  return { counts, tmdbToSerieId };
+}
+
 export function startCatalogWatcher() {
   console.log("[CatalogWatcher] Iniciando serviço de monitoramento automático de novos episódios...");
   
@@ -62,30 +97,26 @@ export function startCatalogWatcher() {
 async function checkCatalogUpdates() {
   try {
     const activeCatalogPath = fs.existsSync(CATALOG_PATH) ? CATALOG_PATH : PUBLIC_CATALOG_PATH;
+    const overlay = readCatalogOverlay();
 
-    if (!fs.existsSync(activeCatalogPath)) {
+    if (!fs.existsSync(activeCatalogPath) && overlay.episodes.length === 0) {
       console.warn("[CatalogWatcher] Arquivo encontrei-catalog.json não encontrado.");
       return;
     }
 
-    const catalogRaw = fs.readFileSync(activeCatalogPath, "utf-8");
-    const catalogData: CatalogData = JSON.parse(catalogRaw);
-
-    const episodes = catalogData.episodes || [];
+    const catalogData: CatalogData = fs.existsSync(activeCatalogPath)
+      ? JSON.parse(fs.readFileSync(activeCatalogPath, "utf-8"))
+      : { episodes: [], series: [] };
 
     // IMPORTANTE: contagem por tmdb_id — mesmo espaço de IDs usado no array "favoritos"
     // dos usuários no Firestore. (A versão anterior lia um campo `seriesId` inexistente,
     // o que fazia o watcher nunca detectar nenhuma atualização.)
-    const currentCounts: Record<string, number> = {};
-    const tmdbToSerieId = new Map<number, number>();
-    for (const ep of episodes) {
-      if (typeof ep.tmdb_id === "number" && ep.tmdb_id > 0) {
-        currentCounts[ep.tmdb_id] = (currentCounts[ep.tmdb_id] || 0) + 1;
-        if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
-          tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
-        }
-      }
-    }
+    // Base + overlay runtime do sync: episódio novo descoberto/verificado
+    // pelo sync conta como novidade real, sem esperar snapshot novo.
+    const { counts: currentCounts, tmdbToSerieId } = countEpisodesWithOverlay(
+      catalogData.episodes || [],
+      overlay.episodes,
+    );
 
     // Ler estado antigo
     let previousCounts: Record<string, number> = {};
@@ -95,6 +126,16 @@ async function checkCatalogUpdates() {
       } catch {
         previousCounts = {}; // estado corrompido: recomeça baseline sem disparar push
       }
+    }
+
+    // Guarda anti-catástrofe: catálogo que encolhe >50% de uma vez é
+    // arquivo quebrado/trocado, não remoção real — mantém baseline e não
+    // anuncia nada (senão o próximo arquivo bom viraria flood de push).
+    const totalOf = (counts: Record<string, number>) => Object.values(counts).reduce((a, b) => a + b, 0);
+    const previousTotal = totalOf(previousCounts);
+    if (previousTotal > 1000 && totalOf(currentCounts) < previousTotal * 0.5) {
+      console.warn(`[CatalogWatcher] Catálogo encolheu demais (${previousTotal} -> ${totalOf(currentCounts)} eps) — mantendo baseline, sem push.`);
+      return;
     }
 
     // Comparar e descobrir séries atualizadas
@@ -115,11 +156,8 @@ async function checkCatalogUpdates() {
       await sendNotificationsForUpdatedSeries(updatedTmdbIds, catalogData, tmdbToSerieId);
     }
 
-    // Salvar o novo estado
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(STATE_PATH, JSON.stringify(currentCounts), "utf-8");
+    // Salvar o novo estado (atômico: outro worker nunca lê parcial)
+    atomicWriteJsonSync(STATE_PATH, currentCounts);
 
   } catch (error) {
     console.error("[CatalogWatcher] Erro ao checar catálogo:", error);

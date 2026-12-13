@@ -1,11 +1,43 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { getMovieReleases, getSeriesReleases, TMDBItem } from './tmdb';
-import { isMediaAvailable, UNAVAILABLE_TITLES_OR_IDS } from '../utils/mediaUtils';
+import {
+  getDetails,
+  getMovieReleases,
+  getMovieReleasesByDate,
+  getSeriesRecentEpisodes,
+  getSeriesReleases,
+  getSeriesReleasesByDate,
+  TMDBItem,
+} from './tmdb';
+import {
+  getAudioHint,
+  isMediaAvailable,
+  isMediaConfirmedDead,
+  rememberAudioHint,
+  UNAVAILABLE_TITLES_OR_IDS,
+} from '../utils/mediaUtils';
+import {
+  CandidateEntry,
+  RELEASE_CHECK_LIMIT,
+  RELEASE_NEGATIVE_TTL_MS,
+  RELEASE_POSITIVE_TTL_MS,
+  SeasonTarget,
+  hintKey,
+  lookupResponseHasSource,
+  mergeCandidates,
+  normalizeAudioHint,
+  parsePlayableBatch,
+  pickCheckQueue,
+  recentSeasonTarget,
+} from './availabilityHints';
 
 type ReleaseType = 'movie' | 'tv';
+
+// Cache de confirmação por título: positivo 10min, negativo 10min (antes 60s
+// fazia a fila re-checar os mesmos mortos a cada ciclo e famintar o resto).
 const availability = new Map<string, { available: boolean; expires: number }>();
-const pending = new Map<string, Promise<boolean>>();
 const lastAttempt = new Map<string, number>();
+// Temporada recente conhecida por série (evita refetch de detalhes no ciclo).
+const seasonTargets = new Map<number, { target: SeasonTarget | null; expires: number }>();
 const storageKey = (type: ReleaseType) => `playinfinity:home-releases:v1:${type}`;
 
 function allowed(item: TMDBItem) {
@@ -16,7 +48,13 @@ function allowed(item: TMDBItem) {
 export function readHomeReleases(type: ReleaseType): TMDBItem[] {
   try {
     const data = JSON.parse(localStorage.getItem(storageKey(type)) || 'null');
-    if (data && Date.now() - data.savedAt < 24 * 60 * 60 * 1000 && Array.isArray(data.items)) return data.items.filter(allowed).slice(0, 20);
+    if (data && Date.now() - data.savedAt < 24 * 60 * 60 * 1000 && Array.isArray(data.items)) {
+      // Morto confirmado (dead*Ids) não volta nem pelo cache local.
+      return data.items
+        .filter((item: TMDBItem) => allowed(item)
+          && !isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type }))
+        .slice(0, 20);
+    }
   } catch { /* Storage can be disabled in private browsing. */ }
   return [];
 }
@@ -26,72 +64,196 @@ export function saveHomeReleases(type: ReleaseType, items: TMDBItem[]) {
   try { localStorage.setItem(storageKey(type), JSON.stringify({ savedAt: Date.now(), items })); } catch { /* Keep the in-memory list. */ }
 }
 
-async function confirmNewRelease(item: TMDBItem, type: ReleaseType): Promise<boolean> {
-  const key = `${type}:${item.id}`;
-  const cached = availability.get(key);
-  if (cached && cached.expires > Date.now()) return cached.available;
-  if (pending.has(key)) return pending.get(key)!;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
-  const request = (async () => {
-    try {
-      const origin = getApiBaseUrl();
-      const params = new URLSearchParams({ tmdb_id: String(item.id), type, name: item.title || item.name || '' });
-      if (type === 'tv') { params.set('season', '1'); params.set('episode', '1'); }
-      const response = await fetch(origin + '/api/encontrei-lookup?' + params, { signal: controller.signal });
-      if (!response.ok) return false;
-      const data = await response.json();
-      if (data.error) return false;
-      const available = !!(data.mixdrop || data.mixdrop_encontrei || data.mixdrop_vizer || data.streamtape || data.byse);
-      if (availability.size >= 500) availability.delete(availability.keys().next().value!);
-      availability.set(key, { available, expires: Date.now() + (available ? 10 * 60 * 1000 : 60000) });
-      return available;
-    } catch { return false; }
-    finally { clearTimeout(timer); pending.delete(key); }
-  })();
-  pending.set(key, request);
-  return request;
+function rememberResult(type: ReleaseType, id: number, available: boolean) {
+  if (availability.size >= 500) availability.delete(availability.keys().next().value!);
+  availability.set(hintKey(type, id), {
+    available,
+    expires: Date.now() + (available ? RELEASE_POSITIVE_TTL_MS : RELEASE_NEGATIVE_TTL_MS),
+  });
 }
 
-/** Keep recent candidates in TMDB order, including new titles outside the build snapshot. */
-export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, onUpdate: (items: TMDBItem[]) => void): Promise<void> {
-  const getPage = type === 'movie' ? getMovieReleases : getSeriesReleases;
-  const pages = await Promise.allSettled([getPage(1), getPage(2), getPage(3)]);
-  if (signal.aborted) return;
-  const seen = new Set<number>();
-  const candidates: TMDBItem[] = [];
-  for (const page of pages) {
-    if (page.status !== 'fulfilled') continue;
-    for (const item of page.value.results || []) {
-      if (!allowed(item) || seen.has(item.id)) continue;
-      seen.add(item.id); candidates.push(item);
+/**
+ * Temporada/episódio recente de uma série candidata (temporada nova de série
+ * antiga). Só busca detalhes de quem veio da fonte de episódios recentes ou
+ * estreou há mais de 1 ano; série nova confirma no S1E1 mesmo.
+ */
+async function resolveSeasonTarget(
+  entry: CandidateEntry<TMDBItem>,
+  recentEpisodesSource: number,
+): Promise<SeasonTarget | null> {
+  const item = entry.item;
+  const firstAir = Date.parse(item.first_air_date || '');
+  const oldSeries = Number.isFinite(firstAir) && Date.now() - firstAir > 365 * 24 * 60 * 60 * 1000;
+  if (entry.source !== recentEpisodesSource && !oldSeries) return null;
+  const cached = seasonTargets.get(item.id);
+  if (cached && cached.expires > Date.now()) return cached.target;
+  let target: SeasonTarget | null = null;
+  try {
+    const details = await getDetails(item.id, 'tv');
+    target = recentSeasonTarget(details, Date.now());
+  } catch { target = null; }
+  if (seasonTargets.size >= 300) seasonTargets.delete(seasonTargets.keys().next().value!);
+  seasonTargets.set(item.id, { target, expires: Date.now() + 30 * 60 * 1000 });
+  return target;
+}
+
+/** Fallback unitário quando o batch falha: qualquer servidor confirma. */
+async function confirmViaLookup(item: TMDBItem, type: ReleaseType, target: SeasonTarget | null): Promise<boolean | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const params = new URLSearchParams({ tmdb_id: String(item.id), type, name: item.title || item.name || '' });
+    if (type === 'tv') {
+      params.set('season', String(target?.season || 1));
+      params.set('episode', String(target?.episode || 1));
     }
+    const response = await fetch(`${getApiBaseUrl()}/api/encontrei-lookup?${params}`, { signal: controller.signal });
+    if (!response.ok) return null; // sem veredito: não cacheia negativo
+    const data = await response.json();
+    if (data?.error) return null;
+    const available = lookupResponseHasSource(data);
+    if (available) {
+      const hint = normalizeAudioHint(data?.audio ?? data?.audioHint);
+      if (hint) { item.audioHint = hint; rememberAudioHint(type, item.id, hint); }
+    }
+    return available;
+  } catch { return null; }
+  finally { clearTimeout(timer); }
+}
+
+/**
+ * Lançamentos da Home: candidatos por popularidade/provider BR E por data de
+ * estreia recente (série: também episódios recentes = temporada nova), dedupe
+ * entre fontes, confirmação unificada em batch leve — qualquer servidor
+ * homologado confirma (Saimo/Vidara/Lulu/VIP/Watch/Ani incluídos). Até 20
+ * desconhecidos por fileira/ciclo, round-robin entre fontes; publicação
+ * progressiva, sem spinner e sem esconder o que já estava confirmado.
+ */
+export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, onUpdate: (items: TMDBItem[]) => void): Promise<void> {
+  const sourceFns = type === 'movie'
+    ? [() => getMovieReleases(1), () => getMovieReleases(2), () => getMovieReleases(3),
+       () => getMovieReleasesByDate(1), () => getMovieReleasesByDate(2)]
+    : [() => getSeriesReleases(1), () => getSeriesReleases(2), () => getSeriesReleases(3),
+       () => getSeriesReleasesByDate(1), () => getSeriesRecentEpisodes(1), () => getSeriesRecentEpisodes(2)];
+  const recentEpisodesSource = type === 'tv' ? 4 : -1;
+  const pages = await Promise.allSettled(sourceFns.map((fn) => fn()));
+  if (signal.aborted) return;
+  const entries = mergeCandidates(
+    pages.map((page) => (page.status === 'fulfilled' ? (page.value.results || []).filter(allowed) : [])),
+  );
+  if (!entries.length) throw new Error('No release metadata available');
+  const candidates = entries.map((entry) => entry.item);
+
+  const now = Date.now();
+  const confirmed = new Set<number>();
+  const negativeUntil = new Map<number, number>();
+  const attempts = new Map<number, number>();
+  for (const item of candidates) {
+    const key = hintKey(type, item.id);
+    const cached = availability.get(key);
+    const dead = isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type });
+    if (!dead && (isMediaAvailable({ ...item, type }) || (cached?.available && cached.expires > now))) {
+      confirmed.add(item.id);
+      // Selo só de hint confirmado conhecido (snapshot/batch anterior).
+      if (!item.audioHint) item.audioHint = getAudioHint(item.id, type);
+    }
+    if (cached && !cached.available && cached.expires > now) negativeUntil.set(item.id, cached.expires);
+    const attempt = lastAttempt.get(key);
+    if (attempt) attempts.set(item.id, attempt);
   }
-  if (!candidates.length) throw new Error('No release metadata available');
-  const confirmed = new Set(candidates.filter(item => {
-    const cached = availability.get(`${type}:${item.id}`);
-    return isMediaAvailable(item) || (cached?.available && cached.expires > Date.now());
-  }).map(item => item.id));
+
   const publish = () => {
     if (signal.aborted) return;
-    const items = candidates.filter(item => confirmed.has(item.id)).slice(0, 20);
+    const items = candidates
+      .filter((item) => confirmed.has(item.id)
+        && !isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type }))
+      .slice(0, 20);
     if (items.length) { saveHomeReleases(type, items); onUpdate(items); }
   };
   publish();
-  // At most eight new titles per row/cycle, two simultaneous lookups per row.
-  // Metadata listing never initiates full playback/health probes for every card.
-  // New/unexamined candidates go first; later cycles must not keep checking
-  // the same eight missing files and starve the rest of the recent list.
-  const unknown = candidates.filter(item => !confirmed.has(item.id)).sort((a, b) =>
-    (lastAttempt.get(`${type}:${a.id}`) || 0) - (lastAttempt.get(`${type}:${b.id}`) || 0)
-  ).slice(0, 8);
-  let cursor = 0;
-  await Promise.all([0, 1].map(async () => {
-    while (!signal.aborted && cursor < unknown.length) {
-      const item = unknown[cursor++];
-      if (lastAttempt.size >= 500) lastAttempt.delete(lastAttempt.keys().next().value!);
-      lastAttempt.set(`${type}:${item.id}`, Date.now());
-      if (await confirmNewRelease(item, type)) { confirmed.add(item.id); publish(); }
+
+  const queue = pickCheckQueue(entries, {
+    limit: RELEASE_CHECK_LIMIT,
+    confirmedIds: confirmed,
+    negativeUntil,
+    lastAttempt: attempts,
+    now,
+  });
+  if (!queue.length) return;
+  for (const entry of queue) {
+    if (lastAttempt.size >= 500) lastAttempt.delete(lastAttempt.keys().next().value!);
+    lastAttempt.set(hintKey(type, entry.item.id), Date.now());
+  }
+
+  // Temporada recente das séries da fila (concorrência 2, só quem precisa).
+  const targets = new Map<number, SeasonTarget | null>();
+  if (type === 'tv') {
+    let cursor = 0;
+    await Promise.all([0, 1].map(async () => {
+      while (!signal.aborted && cursor < queue.length) {
+        const entry = queue[cursor++];
+        targets.set(entry.item.id, await resolveSeasonTarget(entry, recentEpisodesSource));
+      }
+    }));
+    if (signal.aborted) return;
+  }
+
+  const applyResult = (item: TMDBItem, available: boolean, audio?: 'dub' | 'sub' | null) => {
+    rememberResult(type, item.id, available);
+    if (!available) return;
+    const target = targets.get(item.id);
+    if (target && target.season > 1) {
+      item.releaseSeason = target.season;
+      item.releaseEpisode = target.episode;
     }
-  }));
+    if (audio) { item.audioHint = audio; rememberAudioHint(type, item.id, audio); }
+    confirmed.add(item.id);
+  };
+
+  // Batch leve em blocos de 10 (publica entre blocos); falha do batch cai
+  // para lookup unitário com concorrência 2, sem cachear negativo de rede.
+  for (let start = 0; start < queue.length && !signal.aborted; start += 10) {
+    const chunk = queue.slice(start, start + 10);
+    const requestItems = chunk.map((entry) => {
+      const target = targets.get(entry.item.id);
+      return {
+        id: entry.item.id,
+        type,
+        name: entry.item.title || entry.item.name || '',
+        ...(type === 'tv'
+          ? { season: target?.season || 1, episode: target?.episode || 1 }
+          : {}),
+      };
+    });
+    let batchOk = false;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const response = await fetch(`${getApiBaseUrl()}/api/check-playable-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: requestItems }),
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+      if (response.ok) {
+        const parsed = parsePlayableBatch(await response.json(), requestItems);
+        for (const entry of chunk) {
+          const result = parsed.get(hintKey(type, entry.item.id));
+          applyResult(entry.item, !!result?.playable, result?.audio);
+        }
+        batchOk = true;
+      }
+    } catch { batchOk = false; }
+    if (!batchOk && !signal.aborted) {
+      let cursor = 0;
+      await Promise.all([0, 1].map(async () => {
+        while (!signal.aborted && cursor < chunk.length) {
+          const entry = chunk[cursor++];
+          const verdict = await confirmViaLookup(entry.item, type, targets.get(entry.item.id) || null);
+          if (verdict !== null) applyResult(entry.item, verdict);
+        }
+      }));
+    }
+    publish();
+  }
 }

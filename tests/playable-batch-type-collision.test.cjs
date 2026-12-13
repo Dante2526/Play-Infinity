@@ -5,40 +5,22 @@ const path = require('node:path');
 
 test('encontreiLookup check-playable-batch isola verificação de filme e série com mesmo TMDB ID', () => {
   const content = fs.readFileSync(path.join(__dirname, '../server/routes/encontreiLookup.ts'), 'utf-8');
+  const batch = fs.readFileSync(path.join(__dirname, '../server/services/playableBatch.ts'), 'utf-8');
 
-  // 1. Deve declarar _playableProbeCache como Map<string, ...>
-  assert.match(
-    content,
-    /const\s+_playableProbeCache\s*=\s*new\s+Map<string,\s*\{/,
-    '_playableProbeCache deve usar chave string tipada'
-  );
+  // Cache de sonda tipado (positivo/negativo + dedupe inflight) no núcleo puro
+  assert.match(content, /const _playableProbeCache = new PlayableProbeCache\(\);/);
+  assert.match(batch, /export function getProbeCacheKey\(id: number, type\?: string, season\?: unknown, episode\?: unknown\)/);
+  assert.match(batch, /if \(type === "movie"\) return `movie:\$\{id\}`;/);
+  assert.match(batch, /const base = type === "tv" \|\| type === "series" \? "tv" : "any";/);
 
-  // 2. Deve conter helper getProbeCacheKey
-  assert.match(
-    content,
-    /function\s+getProbeCacheKey\s*\(id:\s*number,\s*type\?:\s*string\)/,
-    'Deve implementar getProbeCacheKey'
-  );
+  // Evidência local por tipo: filme só confirma filme, série só confirma série
+  assert.match(content, /const types: BatchType\[\] = item\.type \? \[item\.type\] : \["movie", "tv"\];/);
+  assert.match(content, /confirmed\.set\(`\$\{type\}:\$\{id\}`/);
+  assert.match(content, /playableMovieIds = confirmedItems\.filter\(\(i\) => i\.type === "movie"\)/);
+  assert.match(content, /playableSeriesIds = confirmedItems\.filter\(\(i\) => i\.type === "tv"\)/);
 
-  // 3. Verificação de índice estático deve respeitar isExplicitMovie e isExplicitTv
-  assert.match(
-    content,
-    /if\s*\(\s*isExplicitMovie\s*\)\s*\{[\s\S]*?if\s*\(\s*inMovieIndex\s*\)\s*\{[\s\S]*?playableMovieIds\.push\(id\);/m,
-    'Item do tipo movie só pode alimentar playableMovieIds e checar inMovieIndex'
-  );
-
-  assert.match(
-    content,
-    /else\s+if\s*\(\s*isExplicitTv\s*\)\s*\{[\s\S]*?if\s*\(\s*inSeriesIndex\s*\)\s*\{[\s\S]*?playableSeriesIds\.push\(id\);/m,
-    'Item do tipo tv/series só pode alimentar playableSeriesIds e checar inSeriesIndex'
-  );
-
-  // 4. Gravação do cache de probe deve usar a chave tipada
-  assert.match(
-    content,
-    /_playableProbeCache\.set\(\s*cacheKey,\s*\{/,
-    'Gravação do cache de probe deve usar cacheKey tipada'
-  );
+  // Sonda grava/lê pela chave tipada (com alvo S/E quando informado)
+  assert.match(content, /_playableProbeCache\.run\(\s*getProbeCacheKey\(item\.id, item\.type, item\.season, item\.episode\)/);
 });
 
 test('episodeAvailability checkPlayableBatch usa chave tipada e separa playableMovieIds de playableSeriesIds', () => {

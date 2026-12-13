@@ -35,7 +35,15 @@ const router = Router();
 
   router.post("/api/novo-episodio", webhookLimiter, (req, res) => {
     // 1. Verificação de Chave de Autenticação
-    const webhookSecret = process.env.WEBHOOK_SECRET?.trim() || "playinfinity-webhook-2025";
+    const webhookSecret = process.env.WEBHOOK_SECRET?.trim();
+    if (!webhookSecret) {
+      // Sem fallback hardcoded: webhook recusado até configurar a env na VPS.
+      console.warn("[Webhook] WEBHOOK_SECRET não configurada — /api/novo-episodio recusado (503).");
+      return res.status(503).json({
+        success: false,
+        error: "Webhook não configurado no servidor.",
+      });
+    }
 
     const authHeader = req.headers["authorization"] || "";
     const customHeader = req.headers["x-webhook-secret"] || "";

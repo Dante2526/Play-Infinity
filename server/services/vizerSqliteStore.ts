@@ -165,6 +165,17 @@ export class SqliteMovieIndex {
     return v;
   }
 
+  /** Todos os tmdb_ids de filmes (base + overrides − tombstones). Snapshot runtime. */
+  allTmdbIds(): number[] {
+    const ids = new Set<number>();
+    for (const row of this.db.prepare("SELECT tmdb_id FROM movies").iterate()) {
+      if (Number.isSafeInteger(row.tmdb_id) && row.tmdb_id > 0) ids.add(row.tmdb_id);
+    }
+    for (const k of this.overrides.keys()) ids.add(k);
+    for (const k of this.tombstones) ids.delete(k);
+    return [...ids];
+  }
+
   /** Itera APENAS entradas da base (sem overrides) que têm mixdrop. Usado por /api/downloads-catalog. */
   forEachBaseWithMixdrop(cb: (m: any) => void): void {
     const stmt = this.db.prepare(
@@ -357,6 +368,16 @@ export class SqliteSeriesSeasonsIndex {
   clear(): void {
     this.overrides.clear();
     this.baseCache.clear();
+  }
+
+  /** Todos os tmdb_ids de séries (base + overrides). Snapshot runtime. */
+  allTmdbIds(): number[] {
+    const ids = new Set<number>();
+    for (const row of this.db.prepare("SELECT DISTINCT tmdb_id FROM episodes").iterate()) {
+      if (Number.isSafeInteger(row.tmdb_id) && row.tmdb_id > 0) ids.add(row.tmdb_id);
+    }
+    for (const k of this.overrides.keys()) ids.add(k);
+    return [...ids];
   }
 
   get size(): number {

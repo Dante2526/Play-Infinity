@@ -1,4 +1,20 @@
 import availableTmdbIdsData from "../../data/available-tmdb-ids.json";
+import { getApiBaseUrl } from "./apiBaseUrl";
+import {
+  AudioHint,
+  BATCH_NEGATIVE_TTL_MS,
+  BATCH_POSITIVE_TTL_MS,
+  MediaKind,
+  RuntimeSnapshot,
+  hintKey,
+  lookupResponseHasSource,
+  normalizeAudioHint,
+  parsePlayableBatch,
+  parseRuntimeSnapshot,
+  runtimeAvailability,
+} from "../services/availabilityHints";
+
+export type { AudioHint };
 
 export type CatalogItem = {
   id: number;
@@ -24,6 +40,8 @@ export type CatalogItem = {
   /** Classificação indicativa TMDB quando conhecida (perfil criança). */
   certification?: string;
   adult?: boolean;
+  /** Selo de áudio confirmado pelo backend; ausente/null = desconhecido, sem selo. */
+  audioHint?: AudioHint | null;
 };
 
 // Set O(1) de todos os tmdb_ids disponíveis no catálogo encontrei (movies + episodes).
@@ -36,6 +54,163 @@ const availableTmdbIds: Set<number> = new Set(
     ? (availableTmdbIdsData as any).ids
     : []
 );
+
+// ============================================================================
+// SNAPSHOT RUNTIME (/api/available-tmdb-ids)
+// O embutido envelhece a cada build; o runtime traz títulos novos e os mortos
+// confirmados (dead*Ids) sem esperar release. Sem spinner e sem bloquear a
+// home: aplica o cache local na hora, busca em background e avisa assinantes
+// só quando algo muda. Falha/offline = segue no embutido (degradação graciosa).
+// Semântica de união: runtime adiciona e mata; omissão no runtime nunca
+// esconde título que o embutido confirmava.
+// ============================================================================
+const RUNTIME_SNAPSHOT_KEY = "playinfinity:available-tmdb-ids:v1";
+const RUNTIME_SNAPSHOT_TTL_MS = 60 * 60 * 1000; // fresco por 1h
+const RUNTIME_SNAPSHOT_MAX_STALE_MS = 24 * 60 * 60 * 1000; // cache velho ainda serve offline
+
+let runtimeSnapshot: RuntimeSnapshot | null = null;
+let runtimeSnapshotVersion = 0;
+let runtimeSnapshotFetchedAt = 0;
+let runtimeSnapshotInflight: Promise<void> | null = null;
+const runtimeSnapshotListeners = new Set<() => void>();
+
+// Hints de áudio confirmados (batch/lookup/snapshot). Desconhecido = ausente.
+const confirmedAudioHints = new Map<string, AudioHint>();
+
+export function rememberAudioHint(type: MediaKind, id: number, hint: AudioHint | null | undefined): void {
+  if (!hint || !id) return;
+  if (confirmedAudioHints.size >= 2000) confirmedAudioHints.delete(confirmedAudioHints.keys().next().value!);
+  confirmedAudioHints.set(hintKey(type, id), hint);
+}
+
+/** Selo só de hint confirmado; sem confirmação retorna null (sem selo). */
+export function getAudioHint(id: number, type?: string | null): AudioHint | null {
+  if (!id) return null;
+  const kind: MediaKind | null = type === 'movie' ? 'movie'
+    : (type === 'tv' || type === 'series') ? 'tv' : null;
+  if (kind) {
+    return confirmedAudioHints.get(hintKey(kind, id))
+      ?? runtimeSnapshot?.audio.get(hintKey(kind, id))
+      ?? null;
+  }
+  return confirmedAudioHints.get(hintKey('movie', id))
+    ?? confirmedAudioHints.get(hintKey('tv', id))
+    ?? runtimeSnapshot?.audio.get(hintKey('movie', id))
+    ?? runtimeSnapshot?.audio.get(hintKey('tv', id))
+    ?? null;
+}
+
+function snapshotSignature(snapshot: RuntimeSnapshot): string {
+  // Checksum barato dos conjuntos: mesmo tamanho com ids trocados também muda.
+  let hash = 0;
+  const mix = (set: Set<number>, salt: number) => {
+    for (const id of set) hash = (Math.imul(hash ^ (id + salt), 2654435761) >>> 0);
+  };
+  mix(snapshot.movieIds, 1);
+  mix(snapshot.seriesIds, 2);
+  mix(snapshot.deadMovieIds, 3);
+  mix(snapshot.deadSeriesIds, 4);
+  return [
+    snapshot.version ?? '',
+    snapshot.updatedAt ?? '',
+    snapshot.movieIds.size,
+    snapshot.seriesIds.size,
+    snapshot.deadMovieIds.size,
+    snapshot.deadSeriesIds.size,
+    snapshot.audio.size,
+    hash,
+  ].join('|');
+}
+
+function applyRuntimeSnapshot(snapshot: RuntimeSnapshot): boolean {
+  if (runtimeSnapshot && snapshotSignature(runtimeSnapshot) === snapshotSignature(snapshot)) {
+    // Mesma assinatura: troca o objeto (ids podem ter mudado com mesmo tamanho
+    // só se version/updatedAt também forem iguais — aí é o mesmo snapshot).
+    runtimeSnapshot = snapshot;
+    return false;
+  }
+  runtimeSnapshot = snapshot;
+  runtimeSnapshotVersion += 1;
+  for (const listener of [...runtimeSnapshotListeners]) {
+    try { listener(); } catch { /* assinante quebrado não derruba os demais */ }
+  }
+  return true;
+}
+
+export function getAvailabilitySnapshotVersion(): number {
+  return runtimeSnapshotVersion;
+}
+
+/** Assina mudanças do snapshot runtime (re-render das fileiras). */
+export function subscribeAvailabilitySnapshot(listener: () => void): () => void {
+  runtimeSnapshotListeners.add(listener);
+  return () => { runtimeSnapshotListeners.delete(listener); };
+}
+
+function readCachedRuntimeSnapshot(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(RUNTIME_SNAPSHOT_KEY);
+    if (!raw) return;
+    const cached = JSON.parse(raw);
+    if (!cached || typeof cached.savedAt !== 'number') return;
+    if (Date.now() - cached.savedAt > RUNTIME_SNAPSHOT_MAX_STALE_MS) return;
+    const snapshot = parseRuntimeSnapshot(cached.data);
+    if (!snapshot) return;
+    runtimeSnapshotFetchedAt = cached.savedAt;
+    applyRuntimeSnapshot(snapshot);
+  } catch { /* storage indisponível: segue no embutido */ }
+}
+
+/**
+ * Garante o snapshot runtime: cache local imediato + refresh em background
+ * quando vencido. Nunca rejeita e nunca bloqueia a renderização.
+ */
+export function ensureRuntimeSnapshot(force = false): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!runtimeSnapshot && !runtimeSnapshotFetchedAt) readCachedRuntimeSnapshot();
+  const fresh = runtimeSnapshot && Date.now() - runtimeSnapshotFetchedAt < RUNTIME_SNAPSHOT_TTL_MS;
+  if (fresh && !force) return Promise.resolve();
+  if (runtimeSnapshotInflight) return runtimeSnapshotInflight;
+  runtimeSnapshotInflight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${getApiBaseUrl()}/api/available-tmdb-ids`, { signal: controller.signal })
+        .finally(() => clearTimeout(timer));
+      if (!res.ok) return;
+      const data = await res.json();
+      const snapshot = parseRuntimeSnapshot(data);
+      if (!snapshot) return; // resposta inutilizável: mantém embutido/cache
+      runtimeSnapshotFetchedAt = Date.now();
+      try {
+        localStorage.setItem(RUNTIME_SNAPSHOT_KEY, JSON.stringify({ savedAt: runtimeSnapshotFetchedAt, data }));
+      } catch { /* quota/privacidade */ }
+      applyRuntimeSnapshot(snapshot);
+    } catch { /* offline/timeout: fallback embutido */ }
+    finally { runtimeSnapshotInflight = null; }
+  })();
+  return runtimeSnapshotInflight;
+}
+
+// Boot preguiçoso no navegador: cache local síncrono já vale para o primeiro
+// filtro; a rede roda em background sem travar o primeiro paint.
+if (typeof window !== 'undefined') {
+  readCachedRuntimeSnapshot();
+  const kick = () => { void ensureRuntimeSnapshot(); };
+  if (typeof (window as any).requestIdleCallback === 'function') {
+    (window as any).requestIdleCallback(kick, { timeout: 2500 });
+  } else {
+    setTimeout(kick, 1200);
+  }
+}
+
+const itemMediaKind = (item: { type?: string; media_type?: string; mediaType?: string }): MediaKind | null => {
+  const t = String(item.type ?? item.media_type ?? item.mediaType ?? '').toLowerCase();
+  if (t === 'movie') return 'movie';
+  if (t === 'tv' || t === 'series') return 'tv';
+  return null;
+};
 
 /** Extrai o nome de um gênero de forma segura (lidando com string ou objeto {id, name}) */
 export function getGenreName(g: any): string {
@@ -122,16 +297,32 @@ export const UNAVAILABLE_SEASONS: Record<number, number[]> = {
   // map de ids para seasons indisponíveis ou banidas
 };
 
-export const isMediaAvailable = (item: { id?: number; tmdbId?: number; title?: string; name?: string }): boolean => {
+/** Morto confirmado (blacklist/doraemon/dead*Ids): exclui em qualquer fileira. */
+export const isMediaConfirmedDead = (item: {
+  id?: number; tmdbId?: number; title?: string; name?: string;
+  type?: string; media_type?: string; mediaType?: string;
+}): boolean => {
+  const id = Number(item.tmdbId || item.id || 0);
+  if (id && UNAVAILABLE_TITLES_OR_IDS.includes(id)) return true;
+  if ((item.title || item.name || "").toLowerCase().includes("doraemon")) return true;
+  return runtimeAvailability(runtimeSnapshot, itemMediaKind(item), id) === false;
+};
+
+export const isMediaAvailable = (item: {
+  id?: number; tmdbId?: number; title?: string; name?: string;
+  type?: string; media_type?: string; mediaType?: string;
+}): boolean => {
   const id = Number(item.tmdbId || item.id || 0);
   if (id && UNAVAILABLE_TITLES_OR_IDS.includes(id)) return false;
   const name = (item.title || item.name || "").toLowerCase();
   if (name.includes("doraemon")) return false;
-  // Filtro real por catálogo: se temos a lista de tmdb_ids disponíveis carregada
-  // (snapshot do encontrei-catalog.json), só deixa passar items que tenham
-  // servidor de vídeo pronto (mixdrop/streamtape/doodstream).
-  // Se a lista estiver vazia (arquivo não gerado / primeiro load), deixa tudo
-  // passar pra não quebrar o app (degradação graciosa).
+  // Snapshot runtime quando carregado: dead*Ids exclui mesmo se o embutido
+  // tinha o título; presença no runtime confirma título novo sem rebuild.
+  const runtime = runtimeAvailability(runtimeSnapshot, itemMediaKind(item), id);
+  if (runtime !== null) return runtime;
+  // Filtro real por catálogo embutido: só deixa passar quem tem servidor de
+  // vídeo pronto. Lista vazia (arquivo não gerado) deixa tudo passar pra não
+  // quebrar o app (degradação graciosa).
   if (availableTmdbIds.size > 0 && id && !availableTmdbIds.has(id)) {
     return false;
   }
@@ -141,176 +332,160 @@ export const isMediaAvailable = (item: { id?: number; tmdbId?: number; title?: s
 // ============================================================================
 // CHECK LIVE AVAILABILITY (Hybrid Mode)
 // ============================================================================
-// Para items do trending/carrossel que NÃO estão no snapshot (9.107 IDs),
-// permite verificar disponibilidade em tempo real via /api/encontrei-lookup.
-// Ex: Carrie a Estranha (TMDB 288673) estreou 07/10/2026, snapshot é de 22/09.
-// Sem este check, ela sumiria do carrossel mesmo tendo mixdrop disponível.
-//
-// Cache em memória (1h) pra não re-bater API em cada render da home.
-// Máx 8 checks paralelos por carregamento da home pra não estressar o encontrei.
+// Para itens do hero/lançamentos fora dos snapshots, confirma em tempo real
+// via POST /api/check-playable-batch (batch leve, qualquer servidor
+// homologado confirma — Saimo/Vidara/Lulu/VIP/Watch/Ani incluídos, não só
+// hosters). Fallback unitário /api/encontrei-lookup com concorrência 2.
+// Cache: positivo 1h, negativo 10min (título novo não fica escondido 1h).
+// Erro de rede/timeout NÃO vira negativo.
 // ============================================================================
 
-// Itens confirmados disponíveis via check live (TTL 1h)
-const liveCheckedAvailable = new Set<number>();
-// Itens confirmados indisponíveis via check live (TTL 1h)
-const liveCheckedUnavailable = new Set<number>();
-// Promise por tmdb_id (evita 2 checks simultâneos do mesmo item)
-const pendingLiveChecks = new Map<number, Promise<boolean>>();
-// Timestamp de cada check (pra expirar após 1h)
-const checkTimestamps = new Map<number, number>();
-const LIVE_CHECK_TTL = 60 * 60 * 1000; // 1 hora
+const liveCheckedAvailable = new Set<string>();
+const liveCheckedUnavailable = new Set<string>();
+const pendingLiveChecks = new Map<string, Promise<boolean>>();
+// Expiração por chave (positivo e negativo têm TTLs diferentes)
+const checkExpirations = new Map<string, number>();
 
 function cleanupExpiredLiveChecks() {
   const now = Date.now();
-  for (const [id, ts] of checkTimestamps) {
-    if (now - ts > LIVE_CHECK_TTL) {
-      liveCheckedAvailable.delete(id);
-      liveCheckedUnavailable.delete(id);
-      checkTimestamps.delete(id);
+  for (const [key, expires] of checkExpirations) {
+    if (expires <= now) {
+      liveCheckedAvailable.delete(key);
+      liveCheckedUnavailable.delete(key);
+      checkExpirations.delete(key);
     }
   }
 }
 
+function rememberLiveResult(type: MediaKind, id: number, available: boolean): void {
+  const key = hintKey(type, id);
+  if (checkExpirations.size >= 1000) cleanupExpiredLiveChecks();
+  checkExpirations.set(key, Date.now() + (available ? BATCH_POSITIVE_TTL_MS : BATCH_NEGATIVE_TTL_MS));
+  if (available) {
+    liveCheckedAvailable.add(key);
+    liveCheckedUnavailable.delete(key);
+  } else {
+    liveCheckedUnavailable.add(key);
+    liveCheckedAvailable.delete(key);
+  }
+}
+
+function liveCacheHit(type: MediaKind, id: number): boolean | null {
+  const key = hintKey(type, id);
+  const expires = checkExpirations.get(key);
+  if (!expires || expires <= Date.now()) return null;
+  if (liveCheckedAvailable.has(key)) return true;
+  if (liveCheckedUnavailable.has(key)) return false;
+  return null;
+}
+
 /**
- * Faz check live no encontrei.me pra ver se um tmdb_id tem mixdrop disponível.
- * Usa cache em memória (1h) pra evitar re-bater a API em cada render.
- * Retorna true se confirmado disponível, false caso contrário.
- *
- * Não faz check se o item tá no snapshot (rápido, sem rede).
- * Não faz check se o item tá na blacklist UNAVAILABLE_TITLES_OR_IDS.
- *
- * @param tmdbId TMDB ID do item
- * @param type 'tv' | 'movie' (default 'tv')
- * @param season só pra 'tv' (default 1)
- * @param episode só pra 'tv' (default 1)
+ * Check live unitário (fallback do batch): qualquer servidor homologado com
+ * fonte confirma. Snapshot/blacklist/morto respondem sem rede.
  */
 export async function checkLiveAvailability(
   tmdbId: number,
   type: 'tv' | 'movie' = 'tv',
   season: number = 1,
-  episode: number = 1
+  episode: number = 1,
+  name?: string
 ): Promise<boolean> {
   if (!tmdbId) return false;
-  
-  // Blacklist: não perde tempo fazendo check
   if (UNAVAILABLE_TITLES_OR_IDS.includes(tmdbId)) return false;
-  
-  // Snapshot: se tá no catálogo estático, retorna true sem rede
+  const runtime = runtimeAvailability(runtimeSnapshot, type, tmdbId);
+  if (runtime !== null) return runtime;
   if (availableTmdbIds.has(tmdbId)) return true;
-  
-  // Limpeza periódica de checks expirados
-  if (checkTimestamps.size > 100) {
-    cleanupExpiredLiveChecks();
-  }
-  
-  // Cache hit?
-  if (liveCheckedAvailable.has(tmdbId)) return true;
-  if (liveCheckedUnavailable.has(tmdbId)) return false;
-  
-  // Tem check em andamento? Aguarda
-  const pending = pendingLiveChecks.get(tmdbId);
+
+  const cached = liveCacheHit(type, tmdbId);
+  if (cached !== null) return cached;
+  const key = hintKey(type, tmdbId);
+  const pending = pendingLiveChecks.get(key);
   if (pending) return pending;
-  
-  // Dispara check novo
+
   const promise = (async () => {
     try {
-      const params = new URLSearchParams({
-        tmdb_id: String(tmdbId),
-        type,
-      });
+      const params = new URLSearchParams({ tmdb_id: String(tmdbId), type });
+      if (name) params.set('name', name);
       if (type === 'tv') {
         params.set('season', String(season || 1));
         params.set('episode', String(episode || 1));
       }
-      const url = `/api/encontrei-lookup?${params.toString()}`;
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000); // 8s timeout
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (!res.ok) return false;
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${getApiBaseUrl()}/api/encontrei-lookup?${params.toString()}`, { signal: controller.signal })
+        .finally(() => clearTimeout(timeout));
+      if (!res.ok) return false; // sem veredito: não cacheia negativo
       const data = await res.json();
-      const hasMixdrop = !!data.mixdrop || !!data.mixdrop_encontrei || !!data.mixdrop_vizer;
-      
-      // Atualiza cache
-      checkTimestamps.set(tmdbId, Date.now());
-      if (hasMixdrop) {
-        liveCheckedAvailable.add(tmdbId);
-      } else {
-        liveCheckedUnavailable.add(tmdbId);
-      }
-      return hasMixdrop;
+      if (data?.error) return false;
+      const available = lookupResponseHasSource(data);
+      rememberLiveResult(type, tmdbId, available);
+      if (available) rememberAudioHint(type, tmdbId, normalizeAudioHint(data?.audio ?? data?.audioHint));
+      return available;
     } catch {
-      // Erro (timeout, rede, etc): não marca como indisponível (pode ser temporário)
-      // deixa pra próxima render tentar de novo
-      return false;
+      return false; // timeout/rede: próxima tentativa decide
     } finally {
-      pendingLiveChecks.delete(tmdbId);
+      pendingLiveChecks.delete(key);
     }
   })();
-  
-  pendingLiveChecks.set(tmdbId, promise);
+
+  pendingLiveChecks.set(key, promise);
   return promise;
 }
 
 /**
- * Verifica disponibilidade em lote via 1 único POST /api/check-playable-batch
- * (substituindo até 8+ requisições /api/encontrei-lookup no cold-boot da Home).
- * Respeita blacklist, snapshot local e cache em memória de 1h, com fallback automático.
+ * Confirmação unificada em lote (hero/lançamentos): 1 POST leve, qualquer
+ * servidor confirma, audio confirmado vira hint de selo. Respeita blacklist,
+ * snapshots (runtime/embutido) e cache positivo/negativo. Batch fora do ar
+ * cai para checks unitários com concorrência limitada a 2.
  */
 export async function checkLiveAvailabilityBatch(
-  items: Array<{ id: number; type: 'tv' | 'movie' }>
+  items: Array<{ id: number; type: 'tv' | 'movie'; season?: number; episode?: number; name?: string }>
 ): Promise<Set<number>> {
   const confirmed = new Set<number>();
   if (!Array.isArray(items) || items.length === 0) return confirmed;
+  if (checkExpirations.size > 100) cleanupExpiredLiveChecks();
 
-  if (checkTimestamps.size > 100) {
-    cleanupExpiredLiveChecks();
-  }
-
-  const toFetch: Array<{ id: number; type: 'tv' | 'movie' }> = [];
-  const seen = new Set<number>();
-
+  const toFetch: Array<{ id: number; type: 'tv' | 'movie'; season?: number; episode?: number; name?: string }> = [];
+  const seen = new Set<string>();
   for (const item of items) {
     const id = Number(item.id);
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-
+    const key = hintKey(item.type, id);
+    if (!id || seen.has(key)) continue;
+    seen.add(key);
     if (UNAVAILABLE_TITLES_OR_IDS.includes(id)) continue;
-    if (availableTmdbIds.has(id) || liveCheckedAvailable.has(id)) {
+    const runtime = runtimeAvailability(runtimeSnapshot, item.type, id);
+    if (runtime === false) continue; // morto confirmado nunca entra
+    if (runtime === true || availableTmdbIds.has(id)) {
       confirmed.add(id);
       continue;
     }
-    if (liveCheckedUnavailable.has(id)) continue;
-
-    toFetch.push({ id, type: item.type });
+    const cached = liveCacheHit(item.type, id);
+    if (cached === true) { confirmed.add(id); continue; }
+    if (cached === false) continue;
+    toFetch.push({ ...item, id });
   }
-
   if (toFetch.length === 0) return confirmed;
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6500);
-    const res = await fetch('/api/check-playable-batch', {
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(`${getApiBaseUrl()}/api/check-playable-batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: toFetch }),
       signal: controller.signal,
-    });
-    clearTimeout(timeout);
+    }).finally(() => clearTimeout(timeout));
 
     if (res.ok) {
       const data = await res.json();
-      const playableSet = new Set<number>(
-        Array.isArray(data?.playableIds) ? data.playableIds.map(Number) : []
-      );
-      const now = Date.now();
+      const parsed = parsePlayableBatch(data, toFetch);
       for (const reqItem of toFetch) {
-        checkTimestamps.set(reqItem.id, now);
-        if (playableSet.has(reqItem.id)) {
-          liveCheckedAvailable.add(reqItem.id);
+        const result = parsed.get(hintKey(reqItem.type, reqItem.id));
+        const playable = !!result?.playable;
+        rememberLiveResult(reqItem.type, reqItem.id, playable);
+        if (playable) {
           confirmed.add(reqItem.id);
-        } else {
-          liveCheckedUnavailable.add(reqItem.id);
+          rememberAudioHint(reqItem.type, reqItem.id, result?.audio);
         }
       }
       return confirmed;
@@ -319,35 +494,47 @@ export async function checkLiveAvailabilityBatch(
     // Fallback silencioso para checks unitários abaixo
   }
 
-  const fallbackResults = await Promise.all(
-    toFetch.map(async (reqItem) => {
-      const ok = await checkLiveAvailability(reqItem.id, reqItem.type, 1, 1).catch(() => false);
-      return ok ? reqItem.id : null;
-    })
-  );
-  for (const id of fallbackResults) {
-    if (id !== null) confirmed.add(id);
-  }
+  let cursor = 0;
+  await Promise.all([0, 1].map(async () => {
+    while (cursor < toFetch.length) {
+      const reqItem = toFetch[cursor++];
+      const ok = await checkLiveAvailability(
+        reqItem.id, reqItem.type, reqItem.season || 1, reqItem.episode || 1, reqItem.name,
+      ).catch(() => false);
+      if (ok) confirmed.add(reqItem.id);
+    }
+  }));
   return confirmed;
 }
 
 /**
  * Versão síncrona do check (não faz live lookup).
- * Retorna:
- *   - 'available': tá no snapshot, definitivamente tem
- *   - 'unavailable': tá na blacklist ou é doraemon, definitivamente NÃO tem
- *   - 'unknown': não tá no snapshot, precisa de check live
+ *  - 'available': snapshot runtime/embutido ou cache live positivo
+ *  - 'unavailable': blacklist, doraemon ou morto confirmado (dead*Ids)
+ *  - 'unknown': fora dos snapshots, precisa de confirmação live
  */
-export function quickAvailabilityCheck(item: { id?: number; tmdbId?: number; title?: string; name?: string }): 'available' | 'unavailable' | 'unknown' {
+export function quickAvailabilityCheck(item: {
+  id?: number; tmdbId?: number; title?: string; name?: string;
+  type?: string; media_type?: string; mediaType?: string;
+}): 'available' | 'unavailable' | 'unknown' {
   const id = Number(item.tmdbId || item.id || 0);
   if (id && UNAVAILABLE_TITLES_OR_IDS.includes(id)) return 'unavailable';
   const name = (item.title || item.name || "").toLowerCase();
   if (name.includes("doraemon")) return 'unavailable';
+  const runtime = runtimeAvailability(runtimeSnapshot, itemMediaKind(item), id);
+  if (runtime === false) return 'unavailable';
+  if (runtime === true) return 'available';
   if (availableTmdbIds.size === 0) return 'available'; // degradação graciosa
   if (availableTmdbIds.has(id)) return 'available';
-  // Se já checou live antes, usa resultado cacheado
-  if (liveCheckedAvailable.has(id)) return 'available';
-  if (liveCheckedUnavailable.has(id)) return 'unavailable';
+  const kind = itemMediaKind(item);
+  const kinds: MediaKind[] = kind ? [kind] : ['movie', 'tv'];
+  let sawNegative = false;
+  for (const k of kinds) {
+    const cached = liveCacheHit(k, id);
+    if (cached === true) return 'available';
+    if (cached === false) sawNegative = true;
+  }
+  if (sawNegative) return 'unavailable';
   return 'unknown';
 }
 

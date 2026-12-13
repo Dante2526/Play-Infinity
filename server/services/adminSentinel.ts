@@ -33,6 +33,10 @@ import {
   type SmokeResult,
 } from "./playTelemetry";
 import { evaluatePlayDegradation } from "../../src/services/playTelemetryShared";
+import {
+  getDeadSourceSummary,
+  type DeadSourceSummary,
+} from "./deadSourceRevalidation";
 
 /**
  * Guardião Byte / Sentinela — letras A–F do plano:
@@ -74,6 +78,12 @@ import { evaluatePlayDegradation } from "../../src/services/playTelemetryShared"
  *     real (amostra mínima + limiar + atividade recente), push pela
  *     assinatura de estado (letra E). Smoke pós-deploy reporta aqui:
  *     falha vira alerta de deploy, sucesso limpa — nunca derruba deploy.
+ *  J. Fonte morta da home: revalidação periódica do snapshot de IDs
+ *     (deadSourceRevalidation) remove da fileira título sem fonte
+ *     confirmada (2 ciclos distintos; transitório nunca conta) e
+ *     ressuscita automaticamente. Aqui só o resumo de 1 linha no
+ *     status e alerta agregado anti-spam em degradação real (guarda
+ *     anti-catástrofe/outage upstream) — sem categoria/filtro/botão.
  */
 
 export interface SentinelAlert {
@@ -151,6 +161,8 @@ export interface SentinelStatus {
   autoRemoved: AutoRemovalSummary | null;
   /** Saúde do cliente hoje (plays/falha%/mais falho/início médio) + smoke. */
   playHealth?: PlayHealthStatus;
+  /** Revalidação de fonte morta da home (letra J); null = nenhum ciclo ainda. */
+  deadSources?: DeadSourceSummary | null;
   lastCheckTime: number;
   monitoredCounts: {
     channelsTotal: number;
@@ -585,7 +597,10 @@ function buildStatus(
   pruned: PrunedChannelRecord[],
   config: PruneConfig,
   autoRemoved: AutoRemovalSummary | null = lastAutoRemoval,
-  playHealth: PlayHealthStatus = getPlayHealthStatus()
+  playHealth: PlayHealthStatus = getPlayHealthStatus(),
+  // Lido do arquivo de estado compartilhado: primária e secundária
+  // mostram o mesmo resumo (letra J), sem depender do snapshot.
+  deadSources: DeadSourceSummary | null = getDeadSourceSummary()
 ): SentinelStatus {
   const now = Date.now();
   enrichChannelAlertMetadata(alerts);
@@ -626,6 +641,7 @@ function buildStatus(
     pruneConfig: { ...config },
     autoRemoved,
     playHealth,
+    deadSources,
     lastCheckTime: checkTime,
     monitoredCounts: {
       ...counts,
@@ -1019,6 +1035,59 @@ export async function reportSmokeResultToByte(result: SmokeResult): Promise<void
   if (alert && needsPush(alert, false) && !isDismissalActive(dismissals.get(SMOKE_ALERT_ID), alert, Date.now())) {
     await sendPushToAdmins(alert);
     notifiedState.set(SMOKE_ALERT_ID, alertStateSignature(alert));
+  }
+  persistCycleState().catch(() => undefined);
+}
+
+// ==========================================================================
+// FONTE MORTA DA HOME (letra J): a revalidação (deadSourceRevalidation)
+// reporta o resumo a cada ciclo. Remoção normal de fonte morta NÃO
+// alerta (só a linha de resumo no balão); alerta agregado anti-spam só
+// em degradação real — guarda anti-catástrofe disparada (provável
+// outage upstream, strikes descartados, nada removido em massa).
+// Assinatura de estado (letra E) segura o push: mesmo episódio não
+// re-notifica; ciclo limpo apaga o episódio e o próximo alerta de novo.
+// ==========================================================================
+
+const DEAD_SOURCE_ALERT_ID = "system:dead_source_degradation";
+
+export async function reportDeadSourceDegradationToByte(
+  summary: DeadSourceSummary
+): Promise<void> {
+  const now = Date.now();
+  if (!summary.degradation) {
+    if (activeAlerts.has(DEAD_SOURCE_ALERT_ID)) {
+      activeAlerts.delete(DEAD_SOURCE_ALERT_ID);
+      notifiedState.delete(DEAD_SOURCE_ALERT_ID);
+      dismissals.delete(DEAD_SOURCE_ALERT_ID);
+      console.log("[AdminSentinel] Revalidação de fonte morta normalizada — alerta limpo.");
+      persistCycleState().catch(() => undefined);
+    }
+    return;
+  }
+  const alert = upsertAlert(
+    {
+      id: DEAD_SOURCE_ALERT_ID,
+      category: "system",
+      title: "⚠️ Byte: revalidação da home degradada",
+      message:
+        `A revalidação de fontes da home detectou degradação (${summary.degradationReason || "outage upstream provável"}). ` +
+        "Nenhum título foi removido em massa: os strikes do ciclo foram descartados até normalizar.",
+      level: "warning",
+      actionTab: "health",
+      actionUrl: "/admin?tab=health",
+      detectedAt: now,
+      metadata: {
+        degradationKind: "dead_source_outage",
+        deadTotal: summary.deadTotal,
+        suspects: summary.suspects,
+      },
+    },
+    now
+  );
+  if (needsPush(alert, false) && !isDismissalActive(dismissals.get(DEAD_SOURCE_ALERT_ID), alert, now)) {
+    await sendPushToAdmins(alert);
+    notifiedState.set(DEAD_SOURCE_ALERT_ID, alertStateSignature(alert));
   }
   persistCycleState().catch(() => undefined);
 }

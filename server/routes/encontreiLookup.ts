@@ -55,7 +55,14 @@ import { checkVizerSeason, resolveVizerEpisode, resolveVizerMovie } from "../ser
 export { checkVizerSeason, resolveVizerEpisode, resolveVizerMovie } from "../services/vizerResolver";
 import { resolveEncontreiEpisode, resolveEncontreiMovie, ENC_BASE, ENC_UA, once, getEncCookieDownUntil } from "../services/encontreiResolver";
 export { resolveEncontreiEpisode, resolveEncontreiMovie, getEncontreiResolverStatus } from "../services/encontreiResolver";
-import { getByseSources } from "../services/catalogueSources";
+import { getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
+import { getAnidigitalStore } from "../services/anidigitalSqliteStore";
+import {
+  PlayableProbeCache, getProbeCacheKey, normalizeBatchItems, evidenceFromPresence,
+  evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
+  type BatchConfirmedItem, type BatchItemInput, type BatchType, type PresenceEvidence, type ProbeOutcome,
+} from "../services/playableBatch";
+import { applyCatalogOverlay, getAvailableIdsSnapshot, readDeadSourceIds } from "../services/catalogueSync";
 export { getVizerCatalogStatus, getEncontreiCatalogStatus, getStreamtapeSources, getMixdropSources, getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 
 const router = Router();
@@ -290,172 +297,172 @@ router.get("/api/series-seasons-available", async (req, res) => {
   }
 });
 
-const _playableProbeCache = new Map<string, { playable: boolean; type?: 'movie' | 'tv'; timestamp: number }>();
-function getProbeCacheKey(id: number, type?: string): string {
-  if (type === 'movie') return `movie:${id}`;
-  if (type === 'tv' || type === 'series') return `tv:${id}`;
-  return `any:${id}`;
-}
-const PLAYABLE_PROBE_TTL = 30 * 60 * 1000;
+// Batch unificado leve: confirma por qualquer servidor a partir de índices
+// locais + hints de presença já pagos (sem rede, sem baixar mídia). A única
+// sonda continua sendo VIP/Watch (a que já existia), com teto de 25 por
+// requisição, concorrência 4, dedupe inflight e cache positivo/negativo.
+// Resposta legada preservada (playableMovieIds/playableSeriesIds/
+// playableIds) + `items` por item confirmado: {id,type,audio,servers},
+// audio 'dub'|'sub'|null (null = desconhecido, nunca inventado).
+// Item de série pode trazer season/episode alvo (temporada nova): presença,
+// índices locais e sonda VIP avaliam aquele episódio/temporada, não o 1x1
+// (série com temporada nova mas S1 fora do catálogo não fica de fora).
+const _playableProbeCache = new PlayableProbeCache();
+const BATCH_PROBE_MAX = 25;
+const BATCH_PROBE_CONCURRENCY = 4;
 
 router.all("/api/check-playable-batch", async (req, res) => {
   try {
     loadCatalogs();
-    interface RequestItem {
-      id: number;
-      type?: 'movie' | 'tv' | 'series';
-    }
-    let items: RequestItem[] = [];
-
-    if (req.method === "POST" && req.body) {
-      if (Array.isArray(req.body.items)) {
-        items = req.body.items
-          .map((i: any) => ({
-            id: Number(i.id || i),
-            type: i.type ? (i.type === 'series' ? 'tv' : i.type) : undefined,
-          }))
-          .filter((i: RequestItem) => Boolean(i.id));
-      } else if (Array.isArray(req.body.ids)) {
-        items = req.body.ids.map(Number).filter(Boolean).map((id: number) => ({ id }));
-      }
-    } else if (req.query.ids) {
-      const rawIds = String(req.query.ids).split(",").map(Number).filter(Boolean);
-      items = rawIds.map(id => ({ id }));
-    }
-
-    const playableMovieIds: number[] = [];
-    const playableSeriesIds: number[] = [];
-    const unverifiedItems: RequestItem[] = [];
-
-    const now = Date.now();
+    applyCatalogOverlay();
+    const queryIds = typeof req.query.ids === "string" ? req.query.ids.split(",") : undefined;
+    const items = normalizeBatchItems(req.body?.items, req.body?.ids ?? queryIds);
     const saimoStore = getSaimoStore();
 
-    for (const item of items) {
-      const id = item.id;
-      const isExplicitMovie = item.type === 'movie';
-      const isExplicitTv = item.type === 'tv' || item.type === 'series';
-      let found = false;
+    const confirmed = new Map<string, BatchConfirmedItem>();
+    const unverified: BatchItemInput[] = [];
 
-      // 1. Checa índice de filmes e séries locais respeitando o tipo solicitado
-      const inMovieIndex = getVizerMovieIndex().has(id) || getEncontreiMovieIndex().has(id) || Boolean(saimoStore?.findMovie(id));
-      const inSeriesIndex = getVizerSeriesSeasonsIndex().has(id) || getEncontreiSeriesSeasonsIndex().has(id) || Boolean(saimoStore?.findEpisode(id, 1, 1));
-
-      if (isExplicitMovie) {
-        if (inMovieIndex) {
-          playableMovieIds.push(id);
-          found = true;
-        }
-      } else if (isExplicitTv) {
-        if (inSeriesIndex) {
-          playableSeriesIds.push(id);
-          found = true;
-        }
-      } else {
-        // Tipo não especificado: checa ambos
-        if (inMovieIndex) {
-          playableMovieIds.push(id);
-          found = true;
-        }
-        if (inSeriesIndex) {
-          playableSeriesIds.push(id);
-          found = true;
-        }
-      }
-
-      // 2. Se já achou em catálogo estático correspondente, segue
-      if (found) continue;
-
-      // 3. Checa cache de sondagem em memória com chave tipada
-      const cacheKey = getProbeCacheKey(id, item.type);
-      const cached = _playableProbeCache.get(cacheKey);
-      if (cached && now - cached.timestamp < PLAYABLE_PROBE_TTL) {
-        if (cached.playable) {
-          if (cached.type === 'movie') playableMovieIds.push(id);
-          else playableSeriesIds.push(id);
-        }
-        continue;
-      }
-
-      unverifiedItems.push(item);
-    }
-
-    // 4. Sonda itens não encontrados em lote rápido (máximo 25 por requisição)
-    const itemsToProbe = unverifiedItems.slice(0, 25);
-    if (itemsToProbe.length > 0) {
-      await Promise.all(
-        itemsToProbe.map(async (item) => {
-          const id = item.id;
-          const isExplicitMovie = item.type === 'movie';
-          const isExplicitTv = item.type === 'tv' || item.type === 'series';
-
-          let isPlayable = false;
-          let verifiedType: 'movie' | 'tv' = isExplicitTv ? 'tv' : 'movie';
-
-          if (isExplicitTv) {
-            // Sonda VIP Player para Série (Season 1 Ep 1)
-            const vipOk = await checkVipSeason(id, 1);
-            if (vipOk) {
-              isPlayable = true;
-              verifiedType = 'tv';
-            }
-          } else if (isExplicitMovie) {
-            // Sonda VIP Player para Filme
-            const vipOk = await checkVipMovie(id);
-            if (vipOk) {
-              isPlayable = true;
-              verifiedType = 'movie';
-            } else {
-              const wpOk = await checkWatchPlayerMovie(id);
-              if (wpOk) {
-                isPlayable = true;
-                verifiedType = 'movie';
-              }
-            }
-          } else {
-            // Tipo não informado: testa TV primeiro
-            const vipTv = await checkVipSeason(id, 1);
-            if (vipTv) {
-              isPlayable = true;
-              verifiedType = 'tv';
-            } else {
-              const vipMovie = await checkVipMovie(id);
-              if (vipMovie) {
-                isPlayable = true;
-                verifiedType = 'movie';
-              } else {
-                const wpMovie = await checkWatchPlayerMovie(id);
-                if (wpMovie) {
-                  isPlayable = true;
-                  verifiedType = 'movie';
-                }
-              }
-            }
-          }
-
-          const cacheKey = getProbeCacheKey(id, item.type);
-          _playableProbeCache.set(cacheKey, {
-            playable: isPlayable,
-            type: verifiedType,
-            timestamp: now,
-          });
-
-          if (isPlayable) {
-            if (verifiedType === 'movie') playableMovieIds.push(id);
-            else playableSeriesIds.push(id);
-          }
-        })
+    // Evidência local (sem rede) para um tipo: hints de presença de todos
+    // os servidores + índices Vizer/Encontrei/Saimo/AniDigital. TV avalia o
+    // episódio alvo (season/episode do item, já validados/clampados no
+    // normalize; ausente = 1x1 legado). getPlaybackCataloguePresence aceita
+    // S/E e resolve episódio exato (catálogo/Saimo/AniDigital/peeks VIP por
+    // temporada/presença registrada) só lendo caches/stores — sem rede.
+    const localEvidence = (item: BatchItemInput, type: BatchType) => {
+      const season = item.season ?? 1;
+      const episode = item.episode ?? 1;
+      const presence = getPlaybackCataloguePresence(
+        item.id, type === "tv" ? season : undefined, type === "tv" ? episode : undefined, item.name,
       );
+      const parts: PresenceEvidence[] = [evidenceFromPresence(presence)];
+      let inIndex = parts[0].servers.length > 0;
+      if (type === "movie") {
+        for (const entry of [getVizerMovieIndex().get(item.id), getEncontreiMovieIndex().get(item.id)]) {
+          if (entry) { inIndex = true; parts.push(evidenceFromCatalogEntry(entry)); }
+        }
+        const saimo = evidenceFromSaimoEntry(saimoStore?.findMovie(item.id));
+        if (saimo.listed) { inIndex = true; parts.push(saimo); }
+        try {
+          if (getAnidigitalStore()?.movieIndex.has(item.id)) inIndex = true;
+        } catch { /* store indisponível */ }
+      } else {
+        for (const entry of [getVizerEpisodeIndex().get(`${item.id}:${season}:${episode}`), getEncontreiEpisodeIndex().get(`${item.id}:${season}:${episode}`)]) {
+          if (entry) { inIndex = true; parts.push(evidenceFromCatalogEntry(entry)); }
+        }
+        // Temporada alvo presente no índice confirma a temporada nova mesmo
+        // se o episódio exato ainda não chegou (dublagem atrasada); sem alvo
+        // (1x1) mantém o legado: qualquer temporada indexada confirma.
+        // Com alvo, temporada antiga indexada NÃO confirma a nova.
+        const seasonListed = (index: { get(id: number): number[] | undefined; has(id: number): boolean }) => {
+          const seasons = index.get(item.id);
+          if (Array.isArray(seasons) && seasons.includes(season)) return true;
+          return season === 1 && episode === 1 && index.has(item.id);
+        };
+        if (seasonListed(getVizerSeriesSeasonsIndex()) || seasonListed(getEncontreiSeriesSeasonsIndex())) inIndex = true;
+        const saimo = evidenceFromSaimoEntry(saimoStore?.findEpisode(item.id, season, episode));
+        if (saimo.listed) { inIndex = true; parts.push(saimo); }
+        try {
+          if (saimoStore && seasonListed(saimoStore.seriesSeasonsIndex)) inIndex = true;
+          const anidigitalStore = getAnidigitalStore();
+          if (anidigitalStore && seasonListed(anidigitalStore.seriesSeasonsIndex)) inIndex = true;
+        } catch { /* store indisponível */ }
+      }
+      return { inIndex, ...mergeEvidence(...parts) };
+    };
+
+    // Mesma série pode vir com alvos S/E distintos: a resposta mantém um
+    // item por tipo:id, fundindo servidores/áudio das confirmações.
+    const confirm = (type: BatchType, id: number, evidence: PresenceEvidence) => {
+      const previous = confirmed.get(`${type}:${id}`);
+      const merged = previous ? mergeEvidence(previous, evidence) : evidence;
+      confirmed.set(`${type}:${id}`, { id, type, audio: merged.audio, servers: merged.servers });
+    };
+
+    for (const item of items) {
+      const types: BatchType[] = item.type ? [item.type] : ["movie", "tv"];
+      let found = false;
+      for (const type of types) {
+        const evidence = localEvidence(item, type);
+        if (evidence.inIndex) {
+          confirm(type, item.id, evidence);
+          found = true;
+        }
+      }
+      if (!found) unverified.push(item);
     }
 
-    res.setHeader("Cache-Control", "public, max-age=1800");
+    // Sonda leve existente (VIP/Watch) só p/ não confirmados, com limite.
+    // TV sonda a temporada alvo via checkVipSeason (caminho leve já existente,
+    // avalia o episódio 1 daquela temporada — sem baixar mídia). Watch TV não
+    // tem caminho leve equivalente (só filme), então não entra na sonda.
+    const probeOne = async (item: BatchItemInput): Promise<ProbeOutcome> => {
+      // VIP/Watch são dublados PT-BR (mesma evidência dos hints).
+      if (item.type === "tv") {
+        const ok = await checkVipSeason(item.id, item.season ?? 1).catch(() => false);
+        return { playable: ok, type: "tv", servers: ok ? ["srv_vip"] : [], audio: ok ? "dub" : null };
+      }
+      if (item.type === "movie") {
+        if (await checkVipMovie(item.id).catch(() => false)) {
+          return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
+        }
+        const ok = await checkWatchPlayerMovie(item.id).catch(() => false);
+        return { playable: ok, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
+      }
+      if (await checkVipSeason(item.id, item.season ?? 1).catch(() => false)) {
+        return { playable: true, type: "tv", servers: ["srv_vip"], audio: "dub" };
+      }
+      if (await checkVipMovie(item.id).catch(() => false)) {
+        return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
+      }
+      const ok = await checkWatchPlayerMovie(item.id).catch(() => false);
+      return { playable: ok, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
+    };
+
+    await mapWithConcurrency(unverified.slice(0, BATCH_PROBE_MAX), BATCH_PROBE_CONCURRENCY, async (item) => {
+      const outcome = await _playableProbeCache.run(
+        getProbeCacheKey(item.id, item.type, item.season, item.episode), () => probeOne(item),
+      );
+      if (outcome.playable) confirm(outcome.type, item.id, outcome);
+    });
+
+    const confirmedItems = [...confirmed.values()];
+    const playableMovieIds = confirmedItems.filter((i) => i.type === "movie").map((i) => i.id);
+    const playableSeriesIds = confirmedItems.filter((i) => i.type === "tv").map((i) => i.id);
+    res.setHeader("Cache-Control", "private, max-age=60");
     return res.json({
       success: true,
-      playableMovieIds: [...new Set(playableMovieIds)],
-      playableSeriesIds: [...new Set(playableSeriesIds)],
+      playableMovieIds,
+      playableSeriesIds,
       playableIds: [...new Set([...playableMovieIds, ...playableSeriesIds])],
+      items: confirmedItems,
     });
   } catch (err: any) {
     console.error("[check-playable-batch] Erro:", err);
+    return res.status(500).json({ error: "Erro interno" });
+  }
+});
+
+// Snapshot de IDs disponíveis regenerado em runtime pelo sync de catálogo
+// (fallback: coleta dos índices / snapshot commitado do build) + IDs mortos
+// lidos tolerante de data/dead-source-ids.json (outra frente escreve).
+router.get("/api/available-tmdb-ids", (req, res) => {
+  try {
+    const snapshot = getAvailableIdsSnapshot();
+    const dead = readDeadSourceIds();
+    const etag = `"${snapshot.version}-${dead.deadMovieIds.length}-${dead.deadSeriesIds.length}"`;
+    res.setHeader("ETag", etag);
+    res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+    if (req.headers["if-none-match"] === etag) return res.status(304).end();
+    return res.json({
+      movieIds: snapshot.movieIds,
+      seriesIds: snapshot.seriesIds,
+      deadMovieIds: dead.deadMovieIds,
+      deadSeriesIds: dead.deadSeriesIds,
+      updatedAt: snapshot.updatedAt,
+      version: snapshot.version,
+    });
+  } catch (err: any) {
+    console.error("[available-tmdb-ids] Erro:", err);
     return res.status(500).json({ error: "Erro interno" });
   }
 });

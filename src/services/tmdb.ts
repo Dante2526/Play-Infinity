@@ -28,6 +28,11 @@ export interface TMDBItem {
   genre_ids: number[];
   popularity?: number;
   adult?: boolean;
+  /** Selo confirmado pelo backend (batch/snapshot); ausente = desconhecido. */
+  audioHint?: 'dub' | 'sub' | null;
+  /** Temporada/episódio recente confirmado (lançamento de temporada nova). */
+  releaseSeason?: number;
+  releaseEpisode?: number;
 }
 
 export interface TMDBResponse {
@@ -57,6 +62,7 @@ export interface Season {
   season_number: number;
   episode_count: number;
   poster_path: string;
+  air_date?: string | null;
   episodes?: Episode[];
 }
 
@@ -75,6 +81,8 @@ export interface TMDBDetails {
   genres: { id: number; name: string }[];
   seasons?: Season[];
   number_of_seasons?: number;
+  last_episode_to_air?: { season_number?: number; episode_number?: number; air_date?: string | null } | null;
+  last_air_date?: string;
   imdb_id?: string;
   origin_country?: string[];
   original_language?: string;
@@ -857,6 +865,33 @@ export const getSeriesReleases = async (page: number = 1): Promise<TMDBResponse>
   const providers = "8|119|337|1899|350|531|307";
   const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
   const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&first_air_date.gte=${oneYearAgo}&first_air_date.lte=${today}&vote_count.gte=3&include_adult=false&with_watch_providers=${providers}&watch_region=BR&page=${page}`;
+  return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+};
+
+// Fonte extra de lançamentos por data de estreia (sem filtro de provider BR):
+// título recém-lançado ainda sem popularidade/provider não fica invisível —
+// quem decide se entra na fileira é a confirmação de fonte no backend.
+export const getMovieReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
+  const today = new Date().toISOString().split('T')[0];
+  const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=primary_release_date.desc&primary_release_date.gte=${sixMonthsAgo}&primary_release_date.lte=${today}&vote_count.gte=5&include_adult=false&page=${page}`;
+  return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+};
+
+export const getSeriesReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
+  const today = new Date().toISOString().split('T')[0];
+  const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=first_air_date.desc&first_air_date.gte=${sixMonthsAgo}&first_air_date.lte=${today}&vote_count.gte=3&include_adult=false&page=${page}`;
+  return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+};
+
+// Séries com episódio no ar nos últimos 90 dias (air_date do episódio, não a
+// estreia da série): temporada nova de série antiga vira candidata a
+// lançamento. A confirmação usa a temporada/episódio recente, não só S1E1.
+export const getSeriesRecentEpisodes = async (page: number = 1): Promise<TMDBResponse> => {
+  const today = new Date().toISOString().split('T')[0];
+  const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&air_date.gte=${ninetyDaysAgo}&air_date.lte=${today}&vote_count.gte=10&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 

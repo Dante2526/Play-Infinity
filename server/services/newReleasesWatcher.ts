@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
 import { buildPushPayload } from "./pushPayload";
+import { readCatalogOverlay, atomicWriteJsonSync, type CatalogOverlay } from "./catalogueSync";
 
 /**
  * Watcher de NOVOS LANÇAMENTOS (filmes e séries) → push para todos os
@@ -134,15 +135,46 @@ export function diffReleases(
 // Execução (disco + rede + Firestore)
 // ---------------------------------------------------------------------------
 
+/**
+ * Catálogo base + overlay runtime do sync: só título VERIFICADO (lookup
+ * leve confirmou fonte) entra como lançamento anunciável; pendente não
+ * vira push. Dedupe por video_id/serie_id quando o snapshot alcança.
+ * Pura/testável.
+ */
+export function mergeReleasesCatalog(
+  base: { movies: any[]; series: any[] },
+  overlay: CatalogOverlay,
+): { movies: any[]; series: any[] } {
+  const movies = [...base.movies];
+  const movieVideoIds = new Set(movies.map((m) => m?.video_id).filter((v) => typeof v === "number"));
+  const movieTmdbIds = new Set(movies.map((m) => m?.tmdb_id).filter((v) => typeof v === "number"));
+  for (const m of overlay.movies || []) {
+    if (!m.verified || movieTmdbIds.has(m.tmdb_id)) continue;
+    if (typeof m.video_id === "number" && movieVideoIds.has(m.video_id)) continue;
+    movies.push({ video_id: m.video_id, tmdb_id: m.tmdb_id, title: m.title });
+  }
+  const series = [...base.series];
+  const serieIds = new Set(series.map((s) => s?.serie_id).filter((v) => typeof v === "number"));
+  for (const s of overlay.series || []) {
+    if (!s.verified || serieIds.has(s.serie_id)) continue;
+    series.push({ serie_id: s.serie_id, tmdb_id: s.tmdb_id });
+  }
+  return { movies, series };
+}
+
 function loadCatalog(): { movies: any[]; series: any[] } | null {
   const activePath = fs.existsSync(CATALOG_PATH) ? CATALOG_PATH : PUBLIC_CATALOG_PATH;
+  const overlay = readCatalogOverlay();
   if (!fs.existsSync(activePath)) {
-    console.warn("[NewReleases] encontrei-catalog.json não encontrado.");
-    return null;
+    if (overlay.movies.length === 0 && overlay.series.length === 0) {
+      console.warn("[NewReleases] encontrei-catalog.json não encontrado.");
+      return null;
+    }
+    return mergeReleasesCatalog({ movies: [], series: [] }, overlay);
   }
   try {
     const raw = JSON.parse(fs.readFileSync(activePath, "utf-8"));
-    return { movies: raw.movies || [], series: raw.series || [] };
+    return mergeReleasesCatalog({ movies: raw.movies || [], series: raw.series || [] }, overlay);
   } catch (err) {
     console.warn("[NewReleases] Falha ao ler o catálogo:", (err as Error).message);
     return null;
@@ -162,28 +194,28 @@ function loadState(): ReleaseState | null {
 
 function saveState(state: ReleaseState): void {
   try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(STATE_PATH, JSON.stringify(state), "utf-8");
+    atomicWriteJsonSync(STATE_PATH, state);
   } catch (err) {
     console.warn("[NewReleases] Falha ao salvar estado:", (err as Error).message);
   }
 }
 
-/** Resolve o título pt-BR de um filme via TMDB (best effort, timeout 4s). */
-async function resolveMovieTitle(tmdbId: number): Promise<string | null> {
+/** Resolve o título pt-BR via TMDB (best effort, timeout 4s). */
+async function resolveTmdbTitle(kind: "movie" | "tv", tmdbId: number): Promise<string | null> {
   const apiKey = process.env.TMDB_API_KEY || process.env.VITE_TMDB_API_KEY;
   if (!apiKey) return null;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     const res = await fetch(
-      `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${apiKey}&language=pt-BR`,
+      `https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${apiKey}&language=pt-BR`,
       { signal: controller.signal }
     );
     clearTimeout(timer);
     if (!res.ok) return null;
     const data: any = await res.json();
-    return typeof data?.title === "string" && data.title.trim() ? data.title.trim() : null;
+    const title = kind === "movie" ? data?.title : data?.name;
+    return typeof title === "string" && title.trim() ? title.trim() : null;
   } catch {
     return null;
   }
@@ -291,6 +323,15 @@ export async function checkNewReleases(): Promise<void> {
       return;
     }
 
+    // Guarda anti-catástrofe: encolhimento >50% é catálogo quebrado —
+    // mantém baseline sem anunciar (senão a volta do arquivo bom flooda).
+    const previousTotal = previous.movieIds.length + previous.seriesIds.length;
+    const currentTotal = currentMovieIds.length + currentSeriesIds.length;
+    if (previousTotal > 1000 && currentTotal < previousTotal * 0.5) {
+      console.warn(`[NewReleases] Catálogo encolheu demais (${previousTotal} -> ${currentTotal}) — mantendo baseline, sem push.`);
+      return;
+    }
+
     const { newMovieIds, newSeriesIds } = diffReleases(currentMovieIds, currentSeriesIds, previous);
     if (newMovieIds.length === 0 && newSeriesIds.length === 0) {
       // Nada novo — só sincroniza remoções do catálogo no estado.
@@ -325,17 +366,31 @@ export async function checkNewReleases(): Promise<void> {
     const newMovies: ReleaseItem[] = [];
     for (const videoId of newMovieIds.slice(0, MAX_TMDB_LOOKUPS)) {
       const tmdbId = movieTmdbById.get(videoId);
-      const title = tmdbId ? await resolveMovieTitle(tmdbId) : null;
+      const title = tmdbId ? await resolveTmdbTitle("movie", tmdbId) : null;
       newMovies.push({ kind: "movie", title });
     }
     for (const videoId of newMovieIds.slice(MAX_TMDB_LOOKUPS)) {
       newMovies.push({ kind: "movie", title: null });
     }
 
-    const newSeries: ReleaseItem[] = newSeriesIds.map((serieId) => ({
-      kind: "series",
-      title: prettySeriesNameFromSlug(seriesById.get(serieId) || "") || null,
-    }));
+    // Série do overlay não tem slug: título via TMDB (mesmo teto de lookups).
+    const seriesTmdbById = new Map<number, number>();
+    for (const s of catalog.series) {
+      if (typeof s.serie_id === "number" && typeof s.tmdb_id === "number" && !seriesTmdbById.has(s.serie_id)) {
+        seriesTmdbById.set(s.serie_id, s.tmdb_id);
+      }
+    }
+    const newSeries: ReleaseItem[] = [];
+    let seriesLookups = 0;
+    for (const serieId of newSeriesIds) {
+      let title = prettySeriesNameFromSlug(seriesById.get(serieId) || "") || null;
+      const tmdbId = seriesTmdbById.get(serieId);
+      if (!title && tmdbId && seriesLookups < MAX_TMDB_LOOKUPS) {
+        seriesLookups++;
+        title = await resolveTmdbTitle("tv", tmdbId);
+      }
+      newSeries.push({ kind: "series", title });
+    }
 
     const message = buildReleaseMessage(newMovies, newSeries);
     if (message) {

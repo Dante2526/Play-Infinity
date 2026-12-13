@@ -19,7 +19,8 @@ import { verifyFirebaseUserToken } from "./server/middlewares/requireAdminAuth";
 import { checkVipSeason, checkVizerSeason } from "./server/routes/encontreiLookup";
 import { configureServerLifecycle } from "./server/utils/serverLifecycle";
 import { startCatalogWatcher } from "./server/services/catalogWatcher";
-import { startAdminSentinel } from "./server/services/adminSentinel";
+import { startAdminSentinel, reportDeadSourceDegradationToByte } from "./server/services/adminSentinel";
+import { startDeadSourceRevalidation } from "./server/services/deadSourceRevalidation";
 import { startNewReleasesWatcher } from "./server/services/newReleasesWatcher";
 import { startDunningWatcher } from "./server/services/dunningWatcher";
 
@@ -51,6 +52,7 @@ import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
 import { startSaimoLiveTokenWatcher } from "./server/services/saimoLiveTokenWatcher";
 import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
+import { startCatalogSyncCron } from "./server/services/catalogueSync";
 import { renewExpiringByseTokens, syncByseSharedCache } from "./server/services/byse/core";
 import { startByseTopWatchedPrewarm } from "./server/services/byse/prewarmTopWatched";
 
@@ -643,9 +645,15 @@ app.use(saimoLiveRouter);
       if (process.env.APP_PROBE !== "1") {
         startCatalogWatcher();
         startAdminSentinel();
+        // Revalidação de fonte morta da home (Byte letra J): só primária,
+        // degradação reportada ao Sentinela (alerta agregado anti-spam).
+        startDeadSourceRevalidation(reportDeadSourceDegradationToByte);
         // Sync do catálogo externo de canais (Saimo) no boot + cron 6h.
         // APP_PROBE=1 pula (mesma condição dos demais services de background).
         startSaimoSyncCron();
+        // Sync incremental Encontrei/Vizer (6–12h, só primária) + snapshot
+        // runtime de IDs; secundárias só aplicam o overlay em disco.
+        startCatalogSyncCron();
         startSaimoLiveTokenWatcher();
         // Push de lançamentos (filmes/séries novas) para usuários com notif ON.
         startNewReleasesWatcher();

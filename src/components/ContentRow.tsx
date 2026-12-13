@@ -1,6 +1,7 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { checkIsCam } from "../utils/mediaUtils";
+import { checkIsCam, getAudioHint } from "../utils/mediaUtils";
+import { audioBadgeLabel } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -255,6 +256,20 @@ function ContentRowInner({
   );
 }
 
+// Selo de áudio só de hint confirmado (batch/snapshot); desconhecido = sem
+// selo. Não é focável nem clicável: layout/mobile/TV foco intactos.
+const AudioBadge = ({ item, className }: { item: any; className: string }) => {
+  const label = audioBadgeLabel(item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.type));
+  if (!label) return null;
+  return (
+    <span className={`absolute z-20 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${label === 'Dublado'
+      ? 'bg-emerald-500/95 text-black'
+      : 'bg-black/85 text-neutral-200 border border-white/10'} ${className}`}>
+      {label}
+    </span>
+  );
+};
+
 const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick, hasDraggedRef }: any) => {
   const prewarmCard = () => {
     if (hasDraggedRef.current) return;
@@ -314,6 +329,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
                  CAM
                </span>
              )}
+             <AudioBadge item={item} className="bottom-2 right-2" />
              <img 
                src={item.imageUrl} 
                alt={item.title} 
@@ -337,6 +353,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
               {item.provider}
             </span>
           )}
+          <AudioBadge item={item} className={item.provider ? "top-8 left-2" : "top-2 left-2"} />
           {checkIsCam(item.title, item.quality) && (
             <span className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md flex items-center gap-1">
               CAM
@@ -369,6 +386,7 @@ export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
          prev.item.posterUrl === next.item.posterUrl &&
          prev.item.quality === next.item.quality &&
          prev.item.provider === next.item.provider &&
+         prev.item.audioHint === next.item.audioHint &&
          prev.idx === next.idx &&
          prev.isTop10 === next.isTop10 &&
          prev.aspect === next.aspect &&

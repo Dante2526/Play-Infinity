@@ -55,3 +55,12 @@ data/anidigital-resolve-cache.json
 data/anidigital-dead-urls.json
 data/saimo-mp4-pins.json
 data/saimo-failed-urls.json
+
+# Revalidação de fonte morta da home (Byte letra J) — runtime da primária:
+# dead list do contrato + estado (strikes/cursor). Nunca commitar.
+data/dead-source-ids.json
+data/dead-source-state.json
+
+# Sync de catálogo (frente B): overlay descoberto + snapshot runtime de IDs.
+data/catalog-overlay.json
+data/available-tmdb-ids.runtime.json
