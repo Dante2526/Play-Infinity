@@ -13,7 +13,10 @@ import {
   HardDrive,
   Zap,
   Sparkles,
-  CheckCircle2
+  CheckCircle2,
+  Plane,
+  RefreshCw,
+  AlertTriangle
 } from "lucide-react";
 import {
   getDownloadHistory,
@@ -29,6 +32,20 @@ import {
 import { CatalogItem } from "../utils/mediaUtils";
 import { OnPlayHandler } from "../types";
 import { BidirectionalProgressBar } from "../components/BidirectionalProgressBar";
+import {
+  addToTravelQueue,
+  downloadTravelItemNow,
+  getOfflinePrefs,
+  getTravelQueue,
+  getTravelWarnings,
+  isInTravelQueue,
+  OfflinePrefs,
+  removeFromTravelQueue,
+  renewTravelItem,
+  setOfflinePrefs,
+  travelItemStatus,
+  TravelQueueItem
+} from "../services/smartDownloads";
 
 export function DownloadsPage({
 
@@ -45,6 +62,51 @@ export function DownloadsPage({
   const [searchQuery, setSearchQuery] = useState("");
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(() => getDownloadHistory());
   const [activeDownload, setActiveDownload] = useState<ActiveDownload | null>(() => getActiveDownload());
+  // (5/7/8) Preferências offline + fila de viagem
+  const [offlinePrefs, setOfflinePrefsState] = useState<OfflinePrefs>(() => getOfflinePrefs());
+  const [travelQueue, setTravelQueue] = useState<TravelQueueItem[]>(() => getTravelQueue());
+  const [travelWarnings, setTravelWarnings] = useState(() => getTravelWarnings());
+
+  useEffect(() => {
+    const syncOffline = () => {
+      setOfflinePrefsState(getOfflinePrefs());
+      setTravelQueue(getTravelQueue());
+      setTravelWarnings(getTravelWarnings());
+    };
+    window.addEventListener("playinfinity:offline_prefs_updated", syncOffline);
+    window.addEventListener("playinfinity:travel_queue_updated", syncOffline);
+    window.addEventListener("playinfinity:travel_expiring", syncOffline);
+    window.addEventListener("playinfinity:downloads_updated", syncOffline);
+    return () => {
+      window.removeEventListener("playinfinity:offline_prefs_updated", syncOffline);
+      window.removeEventListener("playinfinity:travel_queue_updated", syncOffline);
+      window.removeEventListener("playinfinity:travel_expiring", syncOffline);
+      window.removeEventListener("playinfinity:downloads_updated", syncOffline);
+    };
+  }, []);
+
+  const toggleOfflinePref = (key: keyof OfflinePrefs) => {
+    setOfflinePrefsState(setOfflinePrefs({ [key]: !offlinePrefs[key] } as Partial<OfflinePrefs>));
+  };
+
+  const handleToggleTravel = (item: DownloadHistoryItem) => {
+    if (isInTravelQueue(item.id)) {
+      removeFromTravelQueue(item.id);
+    } else {
+      addToTravelQueue({
+        tmdbId: item.tmdbId,
+        title: item.title,
+        type: item.type,
+        season: item.season,
+        episode: item.episode,
+        posterUrl: item.posterUrl,
+        backdropUrl: item.backdropUrl,
+        quality: item.quality
+      });
+    }
+    setTravelQueue(getTravelQueue());
+    setTravelWarnings(getTravelWarnings());
+  };
 
   // Escuta atualizações do histórico de downloads
   useEffect(() => {
@@ -328,6 +390,144 @@ export function DownloadsPage({
           </div>
         )}
 
+
+        {/* (5/7/8) DOWNLOADS INTELIGENTES + MODO VIAGEM + AVISO DIRECIONADO */}
+        <div className="bg-[#121212] border border-white/5 rounded-2xl p-4 md:p-5 mb-8 space-y-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-orange-400" />
+            <h2 className="font-bold text-sm sm:text-base text-white">Downloads inteligentes</h2>
+          </div>
+
+          {travelWarnings.length > 0 && (
+            <div className="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 text-amber-300 text-xs leading-relaxed flex gap-2 items-start">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {travelWarnings.some(w => w.status === "expired")
+                  ? "Um download do modo viagem expirou e foi removido do aparelho. Renove quando estiver online para baixar de novo."
+                  : "Um download do modo viagem vence em até 3 dias. Ele renova sozinho quando você estiver online, ou toque em Renovar."}
+              </span>
+            </div>
+          )}
+
+          {([
+            {
+              key: "smartNextEpisode" as const,
+              label: "Próximo episódio automático",
+              desc: isNativeApp
+                ? "Ao terminar um episódio baixado, o próximo baixa sozinho no Wi-Fi (respeita economia de dados e espaço livre)."
+                : "Disponível no aplicativo: ao terminar um episódio baixado, o próximo baixa sozinho no Wi-Fi."
+            },
+            {
+              key: "deleteWatchedDownloads" as const,
+              label: "Apagar assistidos",
+              desc: "Remove o download depois que você assiste, liberando espaço. Itens do modo viagem não são apagados."
+            },
+            {
+              key: "newEpisodePush" as const,
+              label: "Aviso de episódio novo",
+              desc: "Push só das séries que você assiste ou favorita. Desligue para não receber esses avisos."
+            }
+          ]).map(row => (
+            <div key={row.key} className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <span className="font-semibold text-neutral-200 block text-sm">{row.label}</span>
+                <span className="text-xs text-neutral-400 block mt-0.5">{row.desc}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => toggleOfflinePref(row.key)}
+                className={`relative w-12 h-7 rounded-full transition-colors shrink-0 cursor-pointer ${offlinePrefs[row.key] ? "bg-orange-600" : "bg-neutral-700"}`}
+                aria-label={`${offlinePrefs[row.key] ? "Desligar" : "Ligar"}: ${row.label}`}
+                aria-pressed={!!offlinePrefs[row.key]}
+              >
+                <span className={`absolute top-0.5 left-0.5 w-6 h-6 bg-white rounded-full shadow transition-transform ${offlinePrefs[row.key] ? "translate-x-5" : "translate-x-0"}`} />
+              </button>
+            </div>
+          ))}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/5">
+            <div className="flex items-center gap-2 min-w-0">
+              <Plane className="w-4 h-4 text-orange-400 shrink-0" />
+              <div>
+                <span className="font-semibold text-neutral-200 block text-sm">Modo viagem</span>
+                <span className="text-xs text-neutral-400 block mt-0.5">
+                  Toque em “Viagem” num download para ele entrar na fila offline com validade. Vencendo, avisamos e renovamos quando online.
+                </span>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-neutral-400 shrink-0">
+              Validade
+              <select
+                value={offlinePrefs.travelValidityDays}
+                onChange={(e) => setOfflinePrefsState(setOfflinePrefs({ travelValidityDays: Number(e.target.value) }))}
+                className="bg-black/50 border border-white/10 rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none focus:border-orange-500/60 cursor-pointer"
+                aria-label="Validade padrão do modo viagem"
+              >
+                {[7, 15, 30, 60].map(days => (
+                  <option key={days} value={days}>{days} dias</option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {travelQueue.length > 0 && (
+            <div className="space-y-2">
+              {travelQueue.map(item => {
+                const downloaded = downloadHistory.find(d => d.id === item.id);
+                const status = travelItemStatus(item, Date.now(), !!downloaded?.hasOfflineBlob, activeDownload?.id === item.id);
+                const statusLabel =
+                  status === "ready" ? `Offline até ${item.expiresAt ? formatDate(item.expiresAt) : ""}` :
+                  status === "expiring" ? `Vence em breve (${item.expiresAt ? formatDate(item.expiresAt) : ""})` :
+                  status === "expired" ? "Expirado — renove quando online" :
+                  status === "downloading" ? "Baixando…" :
+                  "Na fila — baixa no Wi-Fi";
+                return (
+                  <div key={item.id} className="flex items-center justify-between gap-3 bg-black/30 border border-white/5 rounded-xl px-3 py-2.5">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-neutral-200 block text-xs sm:text-sm truncate">
+                        {item.title}
+                        {item.type === "series" && item.season && item.episode ? ` · S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}` : ""}
+                      </span>
+                      <span className={`text-[11px] block mt-0.5 ${status === "expired" || status === "expiring" ? "text-amber-400" : "text-neutral-400"}`}>{statusLabel}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {(status === "expired" || status === "expiring") && (
+                        <button
+                          type="button"
+                          onClick={() => { void renewTravelItem(item.id, { manual: true }); }}
+                          className="px-3 py-1.5 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Renovar
+                        </button>
+                      )}
+                      {status === "queued" && (
+                        <button
+                          type="button"
+                          onClick={() => { void downloadTravelItemNow(item.id); }}
+                          className="px-3 py-1.5 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Baixar agora
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { removeFromTravelQueue(item.id); setTravelQueue(getTravelQueue()); }}
+                        className="p-2 rounded-xl bg-white/5 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-white/5 transition-all cursor-pointer"
+                        title="Tirar do modo viagem (o download fica)"
+                        aria-label={`Tirar ${item.title} do modo viagem`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Barra de Filtros e Busca */}
         <div className="bg-[#121212] border border-white/5 rounded-2xl p-3 md:p-4 mb-8 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg">
           {/* Filtro por tipo */}
@@ -506,6 +706,21 @@ export function DownloadsPage({
                       >
                         <Play className="w-3.5 h-3.5" />
                         <span>Reproduzir</span>
+                      </button>
+
+                      {/* Modo viagem (7): fila offline com validade */}
+                      <button
+                        onClick={() => handleToggleTravel(item)}
+                        className={`px-4 py-2 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                          travelQueue.some(q => q.id === item.id)
+                            ? "bg-sky-600/25 text-sky-300 border-sky-500/40"
+                            : "bg-white/5 hover:bg-sky-600/20 text-neutral-300 hover:text-sky-300 border-white/10"
+                        }`}
+                        title={travelQueue.some(q => q.id === item.id) ? "Tirar do modo viagem" : "Adicionar ao modo viagem (offline com validade)"}
+                        aria-pressed={travelQueue.some(q => q.id === item.id)}
+                      >
+                        <Plane className="w-3.5 h-3.5" />
+                        <span>Viagem</span>
                       </button>
 
                       {/* Baixar Novamente */}

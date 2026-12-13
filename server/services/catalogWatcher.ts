@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { getAdminMessaging, getAdminDb } from "../firebaseAdmin";
 import { buildPushPayload } from "./pushPayload";
+import { selectNewEpisodeRecipients } from "./newEpisodeAudience";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const CATALOG_PATH = path.join(DATA_DIR, "encontrei-catalog.json");
@@ -28,25 +29,6 @@ interface CatalogData {
   movies?: any[];
   series?: CatalogSeries[];
   episodes?: CatalogEpisode[];
-}
-
-/**
- * Extrai todos os tokens FCM de um doc de usuário.
- * Suporta o campo legado `fcmToken` (string única) e o array `fcmTokens` (multi-dispositivo).
- */
-function extractTokensFromUserDoc(data: any): string[] {
-  const tokens = new Set<string>();
-  if (typeof data.fcmToken === "string" && data.fcmToken.trim()) {
-    tokens.add(data.fcmToken);
-  }
-  if (Array.isArray(data.fcmTokens)) {
-    for (const t of data.fcmTokens) {
-      if (typeof t === "string" && t.trim()) {
-        tokens.add(t);
-      }
-    }
-  }
-  return [...tokens];
 }
 
 /**
@@ -172,34 +154,49 @@ async function sendNotificationsForUpdatedSeries(
       const seriesName = serieId ? (seriesNameBySerieId.get(serieId) || "") : "";
       const seriesLabel = seriesName || "sua série favorita";
 
-      // 2. Buscar usuários que favoritaram essa série.
-      // O array "favoritos" no Firestore armazena TMDB IDs numéricos.
-      const snapshot = await db.collection("usuarios")
-        .where("favoritos", "array-contains", tmdbId)
-        .get();
+      // 2. Audiência DIRECIONADA (item 8), nunca broadcast: quem
+      // favorita (array legado "favoritos") OU assiste a série
+      // (array "seriesAssistindo", gravado pelo cliente a partir do
+      // histórico/assistidos; ausente em cliente antigo = só
+      // favoritos, como antes). Duas consultas indexadas, sem
+      // varrer a coleção.
+      const [favSnapshot, watchingSnapshot] = await Promise.all([
+        db.collection("usuarios").where("favoritos", "array-contains", tmdbId).get(),
+        db.collection("usuarios").where("seriesAssistindo", "array-contains", tmdbId).get(),
+      ]);
 
-      if (snapshot.empty) continue;
+      const candidateDocs: Array<{ id: string; data: any }> = [];
+      favSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data() }));
+      watchingSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data() }));
+      if (candidateDocs.length === 0) continue;
 
-      // 3. Coletar tokens de todos os dispositivos dos fãs
-      const tokens: string[] = [];
-      snapshot.forEach((docSnap: any) => {
-        tokens.push(...extractTokensFromUserDoc(docSnap.data()));
-      });
-
-      if (tokens.length === 0) continue;
+      // 3. Seleção final confere cada doc (assiste/favorita de fato +
+      // preferência ligada), deduplica usuário/token. Contadores
+      // agregados para log — nenhum dado pessoal.
+      const recipients = selectNewEpisodeRecipients(candidateDocs, tmdbId);
+      const uniqueTokens = recipients.tokens;
+      if (uniqueTokens.length === 0) {
+        console.log(`[CatalogWatcher] Sem destinatários p/ TMDB ${tmdbId} (pref desligada: ${recipients.skippedByPref}, não assiste: ${recipients.skippedNotWatching}).`);
+        continue;
+      }
 
       const title = `Novo Episódio! 🍿`;
       const body = seriesName
         ? `Novo episódio de "${seriesName}" acaba de ficar disponível. Vem assistir no Play Infinity!`
-        : `Acabou de sair um episódio inédito de uma série que está na sua Lista de Favoritos. Vem assistir!`;
+        : `Acabou de sair um episódio inédito de uma série que você acompanha. Vem assistir!`;
 
-      // 4. Enviar PUSH em lotes de 500 (limite do sendEachForMulticast)
-      const uniqueTokens = [...new Set(tokens)];
+      // 4. Enviar PUSH em lotes de 500 (limite do sendEachForMulticast),
+      // reaproveitando o payload/canal existentes (sem custo novo).
       for (let i = 0; i < uniqueTokens.length; i += 500) {
         const chunk = uniqueTokens.slice(i, i + 500);
-        await messaging.sendEachForMulticast(buildPushPayload(title, body, chunk) as any);
+        await messaging.sendEachForMulticast(
+          buildPushPayload(title, body, chunk, {
+            type: "new_episode",
+            tmdbId: String(tmdbId),
+          }) as any
+        );
       }
-      console.log(`[CatalogWatcher] Push enviado para ${uniqueTokens.length} dispositivos (TMDB ID: ${tmdbId}, Série: ${seriesLabel}).`);
+      console.log(`[CatalogWatcher] Push direcionado: ${recipients.eligibleUsers} usuários/${uniqueTokens.length} dispositivos (TMDB ID: ${tmdbId}, Série: ${seriesLabel}; pref desligada: ${recipients.skippedByPref}).`);
 
     } catch (err) {
       console.error(`[CatalogWatcher] Erro ao notificar série TMDB ${tmdbId}:`, err);

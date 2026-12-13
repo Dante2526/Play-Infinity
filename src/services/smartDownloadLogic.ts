@@ -1,0 +1,472 @@
+/**
+ * smartDownloadLogic.ts — lógica PURA dos itens 5/7/8 (sem imports,
+ * sem rede/disco): download inteligente, modo viagem e audiência de
+ * episódio novo. O motor com efeitos vive em smartDownloads.ts.
+ * Funções puras = testes determinísticos sem bun/esbuild
+ * (tests/smart-downloads-travel-push.test.cjs via _prod-extract).
+ *
+ * Retrocompatibilidade: toda preferência é opcional; documento/estado
+ * antigo sem os campos cai nos defaults abaixo e continua válido.
+ */
+
+export interface OfflinePrefs {
+  /** (5) Baixar o próximo episódio automaticamente (só Wi-Fi). */
+  smartNextEpisode: boolean;
+  /** (5) Apagar o download depois de assistido. Default desligado:
+   *  apagar é destrutivo, só com opt-in explícito. */
+  deleteWatchedDownloads: boolean;
+  /** (8) Push de episódio novo só de séries que assiste/favorita.
+   *  Default ligado = comportamento histórico (quem já recebia
+   *  continua recebendo); a preferência serve para desligar. */
+  newEpisodePush: boolean;
+  /** (7) Validade padrão de um item do modo viagem, em dias. */
+  travelValidityDays: number;
+}
+
+export const DEFAULT_OFFLINE_PREFS: OfflinePrefs = {
+  smartNextEpisode: true,
+  deleteWatchedDownloads: false,
+  newEpisodePush: true,
+  travelValidityDays: 30,
+};
+
+export const TRAVEL_WARN_BEFORE_MS = 3 * 24 * 60 * 60 * 1000;
+export const SMART_ATTEMPT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_EPISODE_BYTES = 800 * 1024 * 1024;
+export const STORAGE_RESERVE_BYTES = 500 * 1024 * 1024;
+
+/** Normaliza preferências vindas de storage/nuvem (qualquer formato
+ *  antigo/parcial) para o formato atual, sem perder o que já existe. */
+export function normalizeOfflinePrefs(raw: unknown): OfflinePrefs {
+  const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const days = Number(src.travelValidityDays);
+  return {
+    smartNextEpisode:
+      typeof src.smartNextEpisode === "boolean"
+        ? src.smartNextEpisode
+        : DEFAULT_OFFLINE_PREFS.smartNextEpisode,
+    deleteWatchedDownloads:
+      typeof src.deleteWatchedDownloads === "boolean"
+        ? src.deleteWatchedDownloads
+        : DEFAULT_OFFLINE_PREFS.deleteWatchedDownloads,
+    newEpisodePush:
+      typeof src.newEpisodePush === "boolean"
+        ? src.newEpisodePush
+        : DEFAULT_OFFLINE_PREFS.newEpisodePush,
+    travelValidityDays:
+      Number.isFinite(days) && days >= 1 && days <= 90
+        ? Math.floor(days)
+        : DEFAULT_OFFLINE_PREFS.travelValidityDays,
+  };
+}
+
+export interface AutoDownloadGateInput {
+  online: boolean;
+  /** navigator.connection.type: "wifi" | "ethernet" | "cellular" | ... */
+  connectionType?: string | null;
+  effectiveType?: string | null;
+  saveData?: boolean;
+  /** Download automático de blob offline só existe no app nativo;
+   *  na web o download é arquivo do SO e nunca dispara sozinho. */
+  isNative: boolean;
+  /** Bytes livres estimados; null/undefined = desconhecido. */
+  storageFreeBytes?: number | null;
+  estimatedBytes?: number | null;
+  /** Já existe um download em andamento (um por vez). */
+  downloadInProgress?: boolean;
+}
+
+export type AutoDownloadBlockReason =
+  | "ok"
+  | "offline"
+  | "not-native"
+  | "save-data"
+  | "not-wifi"
+  | "slow-connection"
+  | "no-space"
+  | "busy";
+
+/**
+ * Portão do download automático (5) e da renovação automática (7):
+ * só Wi-Fi/ethernet comprovado — tipo desconhecido NÃO conta como
+ * Wi-Fi (4G rápido continua sendo rede móvel e não pode gastar o
+ * plano do cliente). saveData sempre bloqueia. Espaço: exige o
+ * tamanho estimado do episódio + reserva; estimativa desconhecida
+ * não bloqueia (o download existente já falha sem quebrar nada).
+ */
+export function evaluateAutoDownloadGate(
+  input: AutoDownloadGateInput,
+): { allowed: boolean; reason: AutoDownloadBlockReason } {
+  if (!input.isNative) return { allowed: false, reason: "not-native" };
+  if (!input.online) return { allowed: false, reason: "offline" };
+  if (input.saveData) return { allowed: false, reason: "save-data" };
+  const type = String(input.connectionType || "").toLowerCase();
+  if (type !== "wifi" && type !== "ethernet") {
+    return { allowed: false, reason: "not-wifi" };
+  }
+  const effective = String(input.effectiveType || "").toLowerCase();
+  if (effective === "slow-2g" || effective === "2g") {
+    return { allowed: false, reason: "slow-connection" };
+  }
+  if (input.downloadInProgress) return { allowed: false, reason: "busy" };
+  const free = input.storageFreeBytes;
+  if (typeof free === "number" && Number.isFinite(free) && free >= 0) {
+    const needed =
+      (typeof input.estimatedBytes === "number" && input.estimatedBytes > 0
+        ? input.estimatedBytes
+        : DEFAULT_EPISODE_BYTES) + STORAGE_RESERVE_BYTES;
+    if (free < needed) return { allowed: false, reason: "no-space" };
+  }
+  return { allowed: true, reason: "ok" };
+}
+
+/** Candidatos a "próximo episódio": mesmo temporada +1 e, se a
+ *  temporada acabou (sem fonte), a estreia da próxima. A existência
+ *  real é provada pela checagem de disponibilidade existente —
+ *  nunca se baixa no escuro. */
+export function nextEpisodeCandidates(
+  season: number,
+  episode: number,
+): Array<{ season: number; episode: number }> {
+  const s = Math.floor(Number(season));
+  const e = Math.floor(Number(episode));
+  if (!Number.isFinite(s) || !Number.isFinite(e) || s <= 0 || e <= 0) return [];
+  return [
+    { season: s, episode: e + 1 },
+    { season: s + 1, episode: 1 },
+  ];
+}
+
+export interface SmartDownloadSeed {
+  tmdbId: number;
+  title: string;
+  season: number;
+  episode: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  quality?: string;
+  blobSize?: number;
+}
+
+export interface SmartPlanDownloadItem {
+  id: string;
+  tmdbId: number;
+  title: string;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+  hasOfflineBlob?: boolean;
+  blobSize?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  quality?: string;
+}
+
+export interface SmartQueueEntry extends SmartDownloadSeed {
+  /** Ordem de tentativa: E+1 da mesma temporada, depois S+1E1. */
+  candidates: Array<{ season: number; episode: number }>;
+}
+
+export interface SmartPlan {
+  /** Séries cujo próximo episódio deve ser tentado agora. */
+  queue: SmartQueueEntry[];
+  /** Downloads assistidos para apagar (só com a preferência ligada). */
+  deleteIds: string[];
+  /** Sementes atualizadas (sobrevivem ao apagar-assistido). */
+  seeds: Record<string, SmartDownloadSeed>;
+}
+
+/**
+ * Plano do download inteligente (5), puro e determinístico:
+ * - semente = episódio baixado mais avançado de cada série (ou a
+ *   semente salva, quando o assistido já foi apagado);
+ * - só enfileira o próximo se a semente foi assistida/concluída, o
+ *   próximo ainda não está baixado nem assistido e a última
+ *   tentativa não está em cooldown;
+ * - apagar-assistido só com preferência ligada e nunca o episódio
+ *   que é a semente de um próximo ainda não baixado sem antes
+ *   registrar a semente (o plano já devolve as sementes novas).
+ */
+export function planSmartDownloads(input: {
+  prefs: OfflinePrefs;
+  downloads: SmartPlanDownloadItem[];
+  /** Chaves `${tmdbId}_s{season}_e{episode}` assistidas. */
+  watchedKeys: string[];
+  /** Chaves de episódio concluídas no histórico (mesmo formato). */
+  completedKeys?: string[];
+  seeds?: Record<string, SmartDownloadSeed>;
+  /** id do próximo episódio -> timestamp da última tentativa. */
+  attempts?: Record<string, number>;
+  now: number;
+}): SmartPlan {
+  const watched = new Set([
+    ...(input.watchedKeys || []),
+    ...(input.completedKeys || []),
+  ]);
+  const keyOf = (tmdbId: number, season: number, episode: number) =>
+    `${tmdbId}_s${season}_e${episode}`;
+  const downloadIdOf = (tmdbId: number, season: number, episode: number) =>
+    `tv:${tmdbId}:${season}:${episode}`;
+
+  const seeds: Record<string, SmartDownloadSeed> = { ...(input.seeds || {}) };
+  const downloadedIds = new Set((input.downloads || []).map((d) => d.id));
+
+  for (const item of input.downloads || []) {
+    if (item.type !== "series" || !item.season || !item.episode) continue;
+    const k = String(item.tmdbId);
+    const prev = seeds[k];
+    const isFurther =
+      !prev ||
+      item.season > prev.season ||
+      (item.season === prev.season && item.episode > prev.episode);
+    if (isFurther) {
+      seeds[k] = {
+        tmdbId: item.tmdbId,
+        title: item.title,
+        season: item.season,
+        episode: item.episode,
+        posterUrl: item.posterUrl,
+        backdropUrl: item.backdropUrl,
+        quality: item.quality,
+        blobSize: item.blobSize,
+      };
+    }
+  }
+
+  const queue: SmartQueueEntry[] = [];
+  if (input.prefs.smartNextEpisode) {
+    for (const seed of Object.values(seeds)) {
+      if (!watched.has(keyOf(seed.tmdbId, seed.season, seed.episode))) continue;
+      const candidates = nextEpisodeCandidates(seed.season, seed.episode).filter(
+        (c) =>
+          !downloadedIds.has(downloadIdOf(seed.tmdbId, c.season, c.episode)) &&
+          !watched.has(keyOf(seed.tmdbId, c.season, c.episode)),
+      );
+      if (candidates.length === 0) continue;
+      const next = candidates[0];
+      const attemptKey = downloadIdOf(seed.tmdbId, next.season, next.episode);
+      const lastAttempt = Number(input.attempts?.[attemptKey] || 0);
+      if (lastAttempt > 0 && input.now - lastAttempt < SMART_ATTEMPT_COOLDOWN_MS) {
+        continue;
+      }
+      queue.push({ ...seed, season: next.season, episode: next.episode, candidates });
+    }
+  }
+
+  const deleteIds: string[] = [];
+  if (input.prefs.deleteWatchedDownloads) {
+    for (const item of input.downloads || []) {
+      if (item.type === "series" && item.season && item.episode) {
+        if (watched.has(keyOf(item.tmdbId, item.season, item.episode))) {
+          deleteIds.push(item.id);
+        }
+      } else if (item.type === "movie") {
+        if ((input.completedKeys || []).includes(`movie:${item.tmdbId}`)) {
+          deleteIds.push(item.id);
+        }
+      }
+    }
+  }
+
+  return { queue, deleteIds, seeds };
+}
+
+// ---------------------------------------------------------------------------
+// (7) Modo viagem: fila offline com validade
+// ---------------------------------------------------------------------------
+
+export type TravelItemStatus =
+  | "queued"
+  | "downloading"
+  | "ready"
+  | "expiring"
+  | "expired";
+
+export interface TravelQueueItem {
+  /** Mesmo id do download (`tv:{tmdb}:{s}:{e}` / `movie:{tmdb}`). */
+  id: string;
+  tmdbId: number;
+  title: string;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  quality?: string;
+  addedAt: number;
+  /** Validade em dias escolhida para este item. */
+  validityDays: number;
+  /** Quando o blob ficou pronto (a validade conta daqui). */
+  readyAt?: number;
+  expiresAt?: number;
+  /** Último aviso de expiração mostrado (1x/dia no máximo). */
+  warnedAt?: number;
+  renewedAt?: number;
+}
+
+export function travelExpiryFrom(readyAt: number, validityDays: number): number {
+  const days =
+    Number.isFinite(validityDays) && validityDays >= 1
+      ? Math.min(90, Math.floor(validityDays))
+      : DEFAULT_OFFLINE_PREFS.travelValidityDays;
+  return readyAt + days * 24 * 60 * 60 * 1000;
+}
+
+export function travelItemStatus(
+  item: TravelQueueItem,
+  now: number,
+  hasOfflineBlob: boolean,
+  isDownloading: boolean,
+): TravelItemStatus {
+  if (isDownloading) return "downloading";
+  if (!hasOfflineBlob || !item.expiresAt) {
+    return item.expiresAt && now >= item.expiresAt ? "expired" : "queued";
+  }
+  if (now >= item.expiresAt) return "expired";
+  if (item.expiresAt - now <= TRAVEL_WARN_BEFORE_MS) return "expiring";
+  return "ready";
+}
+
+export interface TravelPlan {
+  /** Expirados com blob: apagar o blob, manter o metadado p/ renovar. */
+  expireIds: string[];
+  /** Vencendo em <= 3 dias e ainda não avisados hoje. */
+  warnIds: string[];
+  /** Expirando/expirados elegíveis a renovação quando online. */
+  renewIds: string[];
+  /** Na fila aguardando download (sem blob, sem validade vencida). */
+  pendingIds: string[];
+}
+
+export function planTravelQueue(input: {
+  items: TravelQueueItem[];
+  /** id -> tem blob offline pronto. */
+  offlineReady: Record<string, boolean>;
+  downloadingId?: string | null;
+  now: number;
+}): TravelPlan {
+  const plan: TravelPlan = { expireIds: [], warnIds: [], renewIds: [], pendingIds: [] };
+  for (const item of input.items || []) {
+    const hasBlob = !!input.offlineReady[item.id];
+    const status = travelItemStatus(
+      item,
+      input.now,
+      hasBlob,
+      input.downloadingId === item.id,
+    );
+    if (status === "expired") {
+      if (hasBlob) plan.expireIds.push(item.id);
+      plan.renewIds.push(item.id);
+    } else if (status === "expiring") {
+      plan.renewIds.push(item.id);
+      const warnedAt = Number(item.warnedAt || 0);
+      if (!warnedAt || input.now - warnedAt >= 24 * 60 * 60 * 1000) {
+        plan.warnIds.push(item.id);
+      }
+    } else if (status === "queued") {
+      plan.pendingIds.push(item.id);
+    }
+  }
+  return plan;
+}
+
+/** Normaliza a fila de viagem vinda do storage (retrocompatível:
+ *  item antigo sem validade ganha o default; lixo é descartado). */
+export function normalizeTravelQueue(raw: unknown): TravelQueueItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TravelQueueItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id : "";
+    const tmdbId = Number(item.tmdbId);
+    if (!id || !Number.isFinite(tmdbId) || tmdbId <= 0 || seen.has(id)) continue;
+    seen.add(id);
+    const validityDays = Number(item.validityDays);
+    out.push({
+      id,
+      tmdbId,
+      title: typeof item.title === "string" ? item.title : "",
+      type: item.type === "series" ? "series" : "movie",
+      season: Number(item.season) > 0 ? Number(item.season) : undefined,
+      episode: Number(item.episode) > 0 ? Number(item.episode) : undefined,
+      posterUrl: typeof item.posterUrl === "string" ? item.posterUrl : undefined,
+      backdropUrl: typeof item.backdropUrl === "string" ? item.backdropUrl : undefined,
+      quality: typeof item.quality === "string" ? item.quality : undefined,
+      addedAt: Number(item.addedAt) > 0 ? Number(item.addedAt) : 0,
+      validityDays:
+        Number.isFinite(validityDays) && validityDays >= 1
+          ? Math.min(90, Math.floor(validityDays))
+          : DEFAULT_OFFLINE_PREFS.travelValidityDays,
+      readyAt: Number(item.readyAt) > 0 ? Number(item.readyAt) : undefined,
+      expiresAt: Number(item.expiresAt) > 0 ? Number(item.expiresAt) : undefined,
+      warnedAt: Number(item.warnedAt) > 0 ? Number(item.warnedAt) : undefined,
+      renewedAt: Number(item.renewedAt) > 0 ? Number(item.renewedAt) : undefined,
+    });
+  }
+  return out.slice(0, 100);
+}
+
+// ---------------------------------------------------------------------------
+// (8) Séries que o usuário assiste (para audiência direcionada)
+// ---------------------------------------------------------------------------
+
+/**
+ * IDs TMDB das séries em andamento/concluídas pelo histórico e pelos
+ * episódios assistidos. Favoritos NÃO entram aqui: o servidor já
+ * consulta o array `favoritos` existente, e favorito pode ser filme
+ * com o mesmo TMDB id de uma série (push errado). Este conjunto é
+ * gravado em `seriesAssistindo` no doc do usuário (campo novo,
+ * opcional) para o catalogWatcher consultar por array-contains,
+ * sem varrer a coleção e sem broadcast.
+ */
+export function seriesIdsFromWatching(input: {
+  historyItems: Array<{ id?: unknown; tmdbId?: unknown; type?: unknown; mediaType?: unknown }>;
+  watchedKeys: string[];
+}): number[] {
+  const ids = new Set<number>();
+  for (const item of input.historyItems || []) {
+    const type = String(item?.type || item?.mediaType || "").toLowerCase();
+    if (type !== "series" && type !== "tv") continue;
+    const id = Number(item.tmdbId ?? item.id);
+    if (Number.isFinite(id) && id > 0) ids.add(Math.floor(id));
+  }
+  for (const key of input.watchedKeys || []) {
+    const match = /^(\d+)_s\d+_e\d+$/.exec(String(key));
+    if (match) ids.add(Number(match[1]));
+  }
+  return [...ids].sort((a, b) => a - b).slice(0, 500);
+}
+
+// ---------------------------------------------------------------------------
+// Telemetria agregada (só contadores, nenhum dado pessoal)
+// ---------------------------------------------------------------------------
+
+export const OFFLINE_TELEMETRY_EVENTS = [
+  "smart_queued",
+  "smart_downloaded",
+  "smart_blocked_not_wifi",
+  "smart_blocked_save_data",
+  "smart_blocked_no_space",
+  "watched_deleted",
+  "travel_added",
+  "travel_ready",
+  "travel_warned",
+  "travel_expired",
+  "travel_renewed",
+] as const;
+
+export type OfflineTelemetryEvent = (typeof OFFLINE_TELEMETRY_EVENTS)[number];
+
+/** Incrementa contador agregado; evento fora da whitelist é ignorado
+ *  (nunca grava título/id/usuário — só o nome do evento e o total). */
+export function bumpAggregateCounter(
+  counters: Record<string, number>,
+  event: string,
+): Record<string, number> {
+  if (!(OFFLINE_TELEMETRY_EVENTS as readonly string[]).includes(event)) {
+    return counters;
+  }
+  return { ...counters, [event]: (Number(counters[event]) || 0) + 1 };
+}

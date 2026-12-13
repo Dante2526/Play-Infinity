@@ -337,5 +337,16 @@ export function alertStateSignature(alert: SentinelAlertLike): string {
     parts.push(`domain:${meta.detectedNewDomain}`);
   }
   if (typeof meta.provider === "string" && meta.provider) parts.push(`provider:${meta.provider}`);
+  // Saúde do cliente: re-notifica só se o TIPO de degradação mudar
+  // (failure_rate -> slow_start) ou o nível escalar — não a cada bateria
+  // com a taxa oscilando 31% -> 33%.
+  if (typeof meta.degradationKind === "string" && meta.degradationKind) {
+    parts.push(`degradation:${meta.degradationKind}`);
+  }
+  // Smoke pós-deploy: mesma release falhando de novo não re-pusha;
+  // release nova falhando é episódio novo e notifica.
+  if (typeof meta.smokeRelease === "string" && meta.smokeRelease) {
+    parts.push(`smoke:${meta.smokeRelease}`);
+  }
   return parts.join("|");
 }

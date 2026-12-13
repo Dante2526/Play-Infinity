@@ -85,6 +85,9 @@ import {
   getPopularSeries,
   getPopularMovies,
   getTrailer,
+  getSimilarRecommendations,
+  getSimilarTitles,
+  mergeSimilarResults,
   TrailerVideo
 } from "../services/tmdb";
 
@@ -134,7 +137,8 @@ import {
   getCatalogByIdMap,
   getCatalogByTitleMap,
   SERIES_EPISODE_SCHEDULE,
-  getScheduleForFavorites
+  getScheduleForFavorites,
+  fetchDynamicScheduleForFavorites
 } from "../services/favorites";
 import {
   getFavoriteEpisodeNotifications,
@@ -149,7 +153,19 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, listContinueWatching, markPlaybackEpisodeCompleted, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
+import { isKidsProfileActive } from "../services/profiles";
+import { isAllowedForKids, PROFILES_UPDATED_EVENT } from "../services/profileScope";
 import { triggerBysePrewarm, selectHomeBysePrewarmCandidates, shouldSkipHomeBysePrewarm } from "../services/bysePrewarm";
+import {
+  filterPersonalRecommendations,
+  normalizePersonalType,
+  partitionContinueAndFinish,
+  personalTitleKey,
+  personalTitleKeys,
+  pickBecauseYouWatchedSeeds,
+  selectFinishSoon,
+  selectNewEpisodeCandidates,
+} from "../services/personalRows";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -244,10 +260,26 @@ export function HomePage({
 
   const [heroItems, setHeroItems] = useState<any[]>(loadCachedHero);
   const [heroIndex, setHeroIndex] = useState<number>(0);
+  // Perfil criança: catálogo filtrado por classificação indicativa
+  // (quando o TMDB informa) + heurísticas da Área Kids. Histórico/
+  // continuar assistindo já são do próprio perfil, sem filtro extra.
+  const [kidsProfile, setKidsProfile] = useState<boolean>(() => isKidsProfileActive());
+  useEffect(() => {
+    const syncKids = () => setKidsProfile(isKidsProfileActive());
+    window.addEventListener(PROFILES_UPDATED_EVENT, syncKids);
+    return () => window.removeEventListener(PROFILES_UPDATED_EVENT, syncKids);
+  }, []);
+  const kidsFilter = <T,>(list: T[]): T[] =>
+    kidsProfile ? (list || []).filter((item: any) => item && isAllowedForKids(item) && isKidsSafe(item)) : list;
+  const visibleHeroItems = kidsProfile
+    ? (kidsFilter(heroItems).length > 0 ? kidsFilter(heroItems) : kidsFilter(kidsContent as any[]))
+    : heroItems;
   // Se heroItems está vazio (primeira visita / cache expirou), heroItem é null
   // e o render abaixo mostra o skeleton em vez de itens hardcoded.
-  const heroItem = heroItems[heroIndex] || null;
-  const isHeroLoading = heroItems.length === 0;
+  const heroItem = visibleHeroItems.length > 0
+    ? visibleHeroItems[heroIndex % visibleHeroItems.length]
+    : null;
+  const isHeroLoading = visibleHeroItems.length === 0;
 
   // Gestos touch e drag no Banner Destaque Principal
   const heroTouchStartXRef = useRef(0);
@@ -455,6 +487,9 @@ export function HomePage({
   const [continueWatchingList, setContinueWatchingList] = useState<any[]>(() =>
     buildContinueWatchingList()
   );
+  // Fileiras pessoais (terminar ~30min / novos episódios / porque você
+  // assistiu): recalculam quando histórico, favoritos ou cronograma mudam.
+  const [personalTick, setPersonalTick] = useState(0);
 
   const handleRemoveHistoryItem = React.useCallback((e: React.MouseEvent | React.TouchEvent, item: any) => {
     e.stopPropagation();
@@ -474,15 +509,24 @@ export function HomePage({
         return !(sameId && iType === targetType);
       })
     );
+    setPersonalTick(t => t + 1);
   }, []);
 
   useEffect(() => {
     const syncHistory = () => {
       setContinueWatchingList(buildContinueWatchingList());
+      setPersonalTick(t => t + 1);
     };
+    const syncPersonal = () => setPersonalTick(t => t + 1);
 
     window.addEventListener('playinfinity:history_updated', syncHistory);
-    return () => window.removeEventListener('playinfinity:history_updated', syncHistory);
+    window.addEventListener('playinfinity:favorites_updated', syncPersonal);
+    window.addEventListener('playinfinity:notifications_updated', syncPersonal);
+    return () => {
+      window.removeEventListener('playinfinity:history_updated', syncHistory);
+      window.removeEventListener('playinfinity:favorites_updated', syncPersonal);
+      window.removeEventListener('playinfinity:notifications_updated', syncPersonal);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -511,9 +555,219 @@ export function HomePage({
       });
     }
     setContinueWatchingList(buildContinueWatchingList());
+    setPersonalTick(t => t + 1);
     // buildContinueWatchingList lê o store fresco; deps vazias de propósito.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ─── Fileiras pessoais ────────────────────────────────────────────────
+  // Sem histórico de reprodução: nenhuma fileira nova (Home intacta).
+  // Um título em UMA fileira pessoal só (ver services/personalRows.ts):
+  // "terminar em ~30 min" sai do Continuar; novos episódios e "porque
+  // você assistiu" excluem histórico/favoritos/fileiras anteriores.
+  const personalHistory = React.useMemo(
+    () => (personalTick >= 0 ? getPlaybackHistory() : []),
+    [personalTick, continueWatchingList]
+  );
+  const hasPersonalHistory = personalHistory.length > 0;
+  const personalFavoriteIds = React.useMemo(
+    () => (hasPersonalHistory ? getFavoriteIds() : []),
+    [hasPersonalHistory, personalTick]
+  );
+
+  const { continueItems: personalContinueItems, finishItems: finishSoonItems } = React.useMemo(
+    () => partitionContinueAndFinish(
+      continueWatchingList,
+      hasPersonalHistory ? personalTitleKeys(selectFinishSoon(personalHistory)) : new Set<string>()
+    ),
+    [continueWatchingList, personalHistory, hasPersonalHistory]
+  );
+  const displayedPersonalKeys = React.useMemo(
+    () => personalTitleKeys([...personalContinueItems, ...finishSoonItems]),
+    [personalContinueItems, finishSoonItems]
+  );
+
+  // Novos episódios: favoritos via notificações/cronograma existentes +
+  // séries do histórico (não favoritas) via cronograma dinâmico TMDB,
+  // limitado às 8 mais recentes (getDetails tem cache de 10 min).
+  const historySeriesIds = React.useMemo(() => {
+    if (!hasPersonalHistory) return [] as number[];
+    const favSet = new Set(personalFavoriteIds.map(Number));
+    const ids: number[] = [];
+    for (const item of personalHistory) {
+      if (normalizePersonalType(item.mediaType || item.type) !== 'series') continue;
+      const id = Number(item.tmdbId || item.id);
+      if (Number.isInteger(id) && id > 0 && !favSet.has(id) && !ids.includes(id)) ids.push(id);
+      if (ids.length >= 8) break;
+    }
+    return ids;
+  }, [personalHistory, personalFavoriteIds, hasPersonalHistory]);
+  const historySeriesSignature = historySeriesIds.join(',');
+  // Assinatura junto do resultado: troca de conta/histórico não exibe
+  // cronograma da conta anterior enquanto o fetch novo não volta.
+  const [historyScheduleState, setHistoryScheduleState] = useState<{ signature: string; episodes: any[] }>({ signature: '', episodes: [] });
+  const historySchedule = historyScheduleState.signature === historySeriesSignature
+    ? historyScheduleState.episodes
+    : [];
+  useEffect(() => {
+    if (!historySeriesIds.length) {
+      setHistoryScheduleState({ signature: '', episodes: [] });
+      return;
+    }
+    let cancelled = false;
+    const signature = historySeriesSignature;
+    fetchDynamicScheduleForFavorites(historySeriesIds)
+      .then(episodes => { if (!cancelled) setHistoryScheduleState({ signature, episodes: Array.isArray(episodes) ? episodes : [] }); })
+      .catch(() => { if (!cancelled) setHistoryScheduleState({ signature, episodes: [] }); });
+    return () => { cancelled = true; };
+    // historySeriesIds é derivado da assinatura.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historySeriesSignature]);
+
+  const newEpisodeItems = React.useMemo(() => {
+    if (!hasPersonalHistory) return [] as any[];
+    const fromFavorites = getFavoriteEpisodeNotifications(personalFavoriteIds).map(ep => ({
+      seriesId: ep.seriesId,
+      tmdbId: ep.tmdbId,
+      title: ep.seriesTitle,
+      imageUrl: ep.seriesBackdrop || ep.seriesPoster,
+      posterUrl: ep.seriesPoster,
+      seasonNumber: ep.seasonNumber,
+      episodeNumber: ep.episodeNumber,
+      episodeTitle: ep.episodeTitle,
+      airDate: ep.airDate,
+      status: ep.isToday ? 'today' : 'released',
+      isWatched: ep.isWatched,
+    }));
+    const fromHistory = historySchedule.map(ep => ({
+      seriesId: ep.seriesId,
+      tmdbId: ep.tmdbId,
+      title: ep.seriesTitle,
+      imageUrl: ep.seriesBackdrop || ep.seriesPoster,
+      posterUrl: ep.seriesPoster,
+      seasonNumber: ep.seasonNumber,
+      episodeNumber: ep.episodeNumber,
+      episodeTitle: ep.episodeTitle,
+      airDate: ep.airDate,
+      status: ep.status,
+      isWatched:
+        isEpisodeWatched(ep.tmdbId || ep.seriesId, ep.seasonNumber, ep.episodeNumber) ||
+        isEpisodeWatched(ep.seriesId, ep.seasonNumber, ep.episodeNumber),
+    }));
+    const available = [...fromFavorites, ...fromHistory].filter(ep =>
+      ep.imageUrl && isMediaAvailable({ id: ep.seriesId, tmdbId: ep.tmdbId, title: ep.title })
+    );
+    return selectNewEpisodeCandidates(available, {
+      history: personalHistory,
+      excludeKeys: displayedPersonalKeys,
+    }).map(ep => {
+      const tmdbId = Number(ep.tmdbId || ep.seriesId);
+      return {
+        id: tmdbId,
+        tmdbId,
+        title: String(ep.title || '').toUpperCase(),
+        type: 'series' as const,
+        imageUrl: ep.imageUrl,
+        backdropUrl: ep.imageUrl,
+        posterUrl: ep.posterUrl,
+        provider: `T${ep.seasonNumber}:E${ep.episodeNumber} • Novo`,
+        season: ep.seasonNumber,
+        episodeNumber: ep.episodeNumber,
+        playerUrl: `https://v1.watchplay.shop/tvshow/${tmdbId}/${ep.seasonNumber}/${ep.episodeNumber}`,
+      };
+    });
+  }, [hasPersonalHistory, personalFavoriteIds, historySchedule, personalHistory, displayedPersonalKeys, personalTick]);
+
+  // Porque você assistiu X: TMDB recommendations+similar da semente
+  // realmente assistida mais recente (tenta até 3 sementes; o rótulo
+  // nomeia a que rendeu a fileira). Sem spinner: a fileira só aparece
+  // pronta, com pelo menos 3 títulos disponíveis e não vistos.
+  const becauseSeeds = React.useMemo(
+    () => (hasPersonalHistory ? pickBecauseYouWatchedSeeds(personalHistory, 3) : []),
+    [personalHistory, hasPersonalHistory]
+  );
+  const becauseSeedSignature = becauseSeeds.map(seed => personalTitleKey(seed) || '').join('|');
+  // seedKey junto do resultado: troca de conta/semente não exibe a
+  // fileira anterior enquanto o fetch novo não volta.
+  const [becauseRow, setBecauseRow] = useState<{ seedKey: string; seedTitle: string; items: any[] } | null>(null);
+  useEffect(() => {
+    if (!becauseSeeds.length) {
+      setBecauseRow(null);
+      return;
+    }
+    let cancelled = false;
+    const excludeAtFetch = new Set<string>([
+      ...personalTitleKeys(personalHistory),
+      ...personalFavoriteIds.flatMap(id => [`movie:${id}`, `series:${id}`]),
+    ]);
+    void (async () => {
+      let best: { seedKey: string; seedTitle: string; items: any[] } | null = null;
+      for (const seed of becauseSeeds) {
+        const seedId = Number(seed.tmdbId || seed.id);
+        const seedType = normalizePersonalType(seed.mediaType || seed.type);
+        const tmdbType = seedType === 'series' ? 'tv' as const : 'movie' as const;
+        const [recs, similar] = await Promise.all([
+          getSimilarRecommendations(seedId, tmdbType).catch(() => null),
+          getSimilarTitles(seedId, tmdbType).catch(() => null),
+        ]);
+        if (cancelled) return;
+        const cards = mergeSimilarResults(recs?.results, similar?.results, seedId, 20)
+          .filter(item => item.poster_path && (item.title || item.name) &&
+            isMediaAvailable({ id: item.id, title: item.title || item.name }))
+          .map(item => {
+            const isSeries = item.media_type ? item.media_type === 'tv' : seedType === 'series';
+            const title = String(item.title || item.name || '');
+            return {
+              id: item.id,
+              tmdbId: item.id,
+              title: title.toUpperCase(),
+              type: isSeries ? 'series' as const : 'movie' as const,
+              imageUrl: formatImageUrl(item.poster_path, 'w500'),
+              posterUrl: formatImageUrl(item.poster_path, 'w500'),
+              backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path),
+              quality: checkIsCam(title) ? 'CAM' as const : 'HD' as const,
+              rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
+              year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
+              playerUrl: isSeries
+                ? `https://v1.watchplay.shop/tvshow/${item.id}/1/1`
+                : `https://v1.watchplay.shop/movie/${item.id}`,
+            };
+          });
+        const items = filterPersonalRecommendations(cards, excludeAtFetch);
+        const rawSeedTitle = seedType === 'series'
+          ? stripSeriesEpisodeSuffix(seed.title || '') || seed.title || ''
+          : seed.title || '';
+        const seedTitle = rawSeedTitle.trim().length > 42
+          ? `${rawSeedTitle.trim().slice(0, 42).trimEnd()}…`
+          : rawSeedTitle.trim();
+        if (seedTitle && items.length >= 4) {
+          if (!cancelled) setBecauseRow({ seedKey: personalTitleKey(seed) || '', seedTitle, items });
+          return;
+        }
+        if (seedTitle && items.length >= 3 && (!best || items.length > best.items.length)) {
+          best = { seedKey: personalTitleKey(seed) || '', seedTitle, items };
+        }
+      }
+      if (!cancelled) setBecauseRow(best);
+    })();
+    return () => { cancelled = true; };
+    // Sementes/exclusões são derivadas da assinatura; refetch só quando
+    // a semente muda (o filtro final abaixo reaplica exclusões atuais).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [becauseSeedSignature]);
+
+  const becauseItems = React.useMemo(() => {
+    if (!becauseRow || !hasPersonalHistory) return [] as any[];
+    if (!becauseSeeds.some(seed => personalTitleKey(seed) === becauseRow.seedKey)) return [] as any[];
+    const excludeNow = new Set<string>([
+      ...personalTitleKeys(personalHistory),
+      ...personalFavoriteIds.flatMap(id => [`movie:${id}`, `series:${id}`]),
+      ...displayedPersonalKeys,
+      ...personalTitleKeys(newEpisodeItems),
+    ]);
+    const items = filterPersonalRecommendations(becauseRow.items, excludeNow);
+    return items.length >= 3 ? items : [];
+  }, [becauseRow, becauseSeeds, hasPersonalHistory, personalHistory, personalFavoriteIds, displayedPersonalKeys, newEpisodeItems]);
 
   // Pré-aquece no BYSE o item #1 de "Continuar Assistindo" logo ao abrir a Home
   useEffect(() => {
@@ -1402,10 +1656,12 @@ export function HomePage({
           </div>
         )}
 
-        {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px) */}
-        {continueWatchingList.length > 0 && (
+        {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px).
+            Títulos a ~30 min do fim saem daqui para a fileira própria
+            abaixo (mesmo card), sem duplicar título entre fileiras. */}
+        {personalContinueItems.length > 0 && (
           <ContinueWatchingRow
-            items={continueWatchingList}
+            items={personalContinueItems}
             onPlay={onPlay}
             onItemClick={onItemClick}
             onRemoveItem={handleRemoveHistoryItem}
@@ -1414,11 +1670,43 @@ export function HomePage({
           />
         )}
 
+        {/* Pra terminar em ~30 min (mesmo card/play/menu do Continuar) */}
+        {finishSoonItems.length > 0 && (
+          <ContinueWatchingRow
+            title="Pra terminar em ~30 min"
+            items={finishSoonItems}
+            onPlay={onPlay}
+            onItemClick={onItemClick}
+            onRemoveItem={handleRemoveHistoryItem}
+            onMarkWatched={handleMarkHistoryWatched}
+            onPosterError={handlePosterError}
+          />
+        )}
+
+        {/* Novos episódios das suas séries (favoritas + do histórico) */}
+        {newEpisodeItems.length > 0 && (
+          <ContentRow
+            title="Novos episódios das suas séries"
+            items={kidsFilter(newEpisodeItems)}
+            onItemClick={onItemClick}
+          />
+        )}
+
+        {/* Porque você assistiu X (TMDB recommendations + similar) */}
+        {becauseRow && becauseItems.length > 0 && (
+          <ContentRow
+            title={`Porque você assistiu ${becauseRow.seedTitle}`}
+            items={kidsFilter(becauseItems)}
+            aspect="portait"
+            onItemClick={onItemClick}
+          />
+        )}
+
 
         {/* 10 Mais Assistidos (Decidido pela audiência real dos usuários) */}
         <ContentRow 
           title="10 Mais Assistidos" 
-          items={mostWatchedItems} 
+          items={kidsFilter(mostWatchedItems)} 
           isTop10 
           startNumber={1} 
           onItemClick={onItemClick} 
@@ -1433,22 +1721,22 @@ export function HomePage({
         />
 
         {/* Lançamentos Filmes */}
-        <ContentRow title="Lançamentos Filmes" items={movieReleases} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Filmes" items={kidsFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Lançamentos Séries */}
-        <ContentRow title="Lançamentos Séries" items={seriesReleases} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Séries" items={kidsFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Animes (lazy-load) */}
         {showAnimeSection && (
           <div ref={(el) => { sectionRefs.current.anime = el; }}>
-            <ContentRow title="Animes" items={animeReleases} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="Animes" items={kidsFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
 
         {/* Doramas (lazy-load) */}
         {showDoramaSection && (
           <div ref={(el) => { sectionRefs.current.dorama = el; }}>
-            <ContentRow title="Doramas" items={doramaReleases} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="Doramas" items={kidsFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
 
@@ -1462,7 +1750,7 @@ export function HomePage({
         {/* LGBT+ (lazy-load) */}
         {showLgbtSection && (
           <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
-            <ContentRow title="LGBT+" items={displayedLgbtItems} aspect="portait" onItemClick={onItemClick} />
+            <ContentRow title="LGBT+" items={kidsFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
           </div>
         )}
       </main>

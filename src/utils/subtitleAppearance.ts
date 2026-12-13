@@ -5,7 +5,7 @@
 // e o evento "storage" cobre outras abas.
 import type React from "react";
 
-export type SubtitleFontSize = "small" | "medium" | "large" | "xlarge";
+export type SubtitleFontSize = "small" | "medium" | "large" | "xlarge" | "xxlarge";
 export type SubtitleBackground = "none" | "translucent" | "solid";
 
 export interface SubtitleAppearance {
@@ -21,7 +21,7 @@ export const DEFAULT_SUBTITLE_APPEARANCE: SubtitleAppearance = {
   background: "none",
 };
 
-const FONT_SIZES: SubtitleFontSize[] = ["small", "medium", "large", "xlarge"];
+const FONT_SIZES: SubtitleFontSize[] = ["small", "medium", "large", "xlarge", "xxlarge"];
 const BACKGROUNDS: SubtitleBackground[] = ["none", "translucent", "solid"];
 
 /** Aceita qualquer lixo (storage antigo/editado) e devolve prefs válidas. */
@@ -64,6 +64,8 @@ const FONT_SIZE_CSS: Record<SubtitleFontSize, string> = {
   medium: "clamp(18px, 3vw, 32px)",
   large: "clamp(22px, 3.8vw, 42px)",
   xlarge: "clamp(26px, 4.6vw, 52px)",
+  // Legenda bem grande (acessibilidade/baixa visão), configurável.
+  xxlarge: "clamp(32px, 5.8vw, 68px)",
 };
 
 /**

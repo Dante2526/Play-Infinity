@@ -87,6 +87,15 @@ function loadViaStripTypes() {
   const guards = new Function(
     `${guardsSrc.replace(/^export\s+/gm, '')}\nreturn { ${guardsNames.join(', ')} };`,
   )();
+  // Escopo de perfil (módulo puro importado pelos serviços): idem.
+  const scopeSrc = stripTypeScriptTypes(
+    fs.readFileSync(path.join(root, 'src/services/profileScope.ts'), 'utf8'),
+  );
+  const scopeNames = [...scopeSrc.matchAll(/export\s+(?:async\s+)?function\s+(\w+)|export\s+const\s+(\w+)/g)]
+    .map((m) => m[1] || m[2]);
+  const scope = new Function(
+    `${scopeSrc.replace(/^export\s+/gm, '')}\nreturn { ${scopeNames.join(', ')} };`,
+  )();
   const load = (rel) => {
     const src = stripTypeScriptTypes(fs.readFileSync(path.join(root, rel), 'utf8'));
     const names = [...src.matchAll(/export\s+(?:async\s+)?function\s+(\w+)|export\s+const\s+(\w+)/g)]
@@ -99,6 +108,7 @@ function loadViaStripTypes() {
       'getAllCatalogItems', 'getDetails', 'db', 'auth',
       'doc', 'getDoc', 'setDoc', 'updateDoc', 'runTransaction', 'serverTimestamp',
       'isCompletedPosition',
+      'DEFAULT_PROFILE_ID', 'readActiveProfileId', 'sanitizeProfileId', 'scopedStorageKey',
       `${code}\nreturn { ${names.join(', ')} };`,
     );
     const loaded = factory(
@@ -106,6 +116,8 @@ function loadViaStripTypes() {
       mocks.doc, mocks.getDoc, mocks.setDoc, mocks.updateDoc,
       mocks.runTransaction, mocks.serverTimestamp,
       guards.isCompletedPosition,
+      scope.DEFAULT_PROFILE_ID, scope.readActiveProfileId,
+      scope.sanitizeProfileId, scope.scopedStorageKey,
     );
     // Reexport de playbackHistory (removido acima junto dos imports).
     if (rel.includes('playbackHistory')) loaded.isCompletedPosition = guards.isCompletedPosition;

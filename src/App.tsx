@@ -81,6 +81,7 @@ import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
 import { setupFcmTokenRefreshListener } from "./services/pushNotifications";
 import { captureReferralFromUrl, captureAcquisitionSourceFromUrl } from "./services/referralService";
+import { extrapolatedPosition, parsePartyCodeFromSearch } from "./services/watchPartyLogic";
 import {
   requestMicrophonePermission,
   isMicrophonePermissionGranted
@@ -119,7 +120,13 @@ import {
   fetchWatchedFromCloud,
   clearLocalWatchedEpisodesState
 } from "./services/watchedEpisodes";
-import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState } from "./services/playbackHistory";
+import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState, flushPlaybackHistoryCloud } from "./services/playbackHistory";
+import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
+import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, readActiveProfileId } from "./services/profileScope";
+import { clearLocalFavoritesState } from "./services/favorites";
+import { ProfileSwitcherModal } from "./components/ProfileSettings";
+import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
+import { Users } from "lucide-react";
 import { findHistoryEntry, resolveResumeTarget } from "./components/ContinueWatchingRow";
 import { registerDeviceSession } from "./services/deviceSessionService";
 
@@ -156,6 +163,8 @@ import { NavItem } from './components/NavItem';
 import { FloatingDownloadWidget } from './components/FloatingDownloadWidget';
 const WhatsNewModal = lazyWithRetry(() => import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
 import { AppUpdateBanner } from './components/AppUpdateBanner';
+import { TravelExpiryBanner } from './components/TravelExpiryBanner';
+import { startSmartDownloads } from './services/smartDownloads';
 
 const AdminPage = lazyWithRetry(() => import("./pages/AdminPage").then(m => ({ default: m.AdminPage })));
 
@@ -170,6 +179,65 @@ export default function App() {
   };
 
   const { isSmartTV } = useSmartTV();
+
+  // Perfil de visualização ativo (adulto/criança) + troca rápida.
+  const [activeProfile, setActiveProfile] = useState(() => getActiveProfile());
+  const [profileSwitcherOpen, setProfileSwitcherOpen] = useState(false);
+  useEffect(() => {
+    const syncProfile = () => setActiveProfile(getActiveProfile());
+    window.addEventListener(PROFILES_UPDATED_EVENT, syncProfile);
+    window.addEventListener("storage", syncProfile);
+    return () => {
+      window.removeEventListener(PROFILES_UPDATED_EVENT, syncProfile);
+      window.removeEventListener("storage", syncProfile);
+    };
+  }, []);
+
+  const activeProfileIdRef = useRef(activeProfile.id);
+  useEffect(() => {
+    if (activeProfileIdRef.current === activeProfile.id) return;
+    activeProfileIdRef.current = activeProfile.id;
+    // Envia o que ficou sujo do perfil anterior e baixa o escopo do novo.
+    void flushPlaybackHistoryCloud();
+    if (auth.currentUser) {
+      fetchHistoryFromCloud();
+      fetchFavoritesFromCloud();
+      fetchWatchedFromCloud();
+    }
+  }, [activeProfile.id]);
+
+  // Acessibilidade do aparelho: contraste alto + narração do menu TV
+  // (speechSynthesis local, desligada por padrão; só narra foco de
+  // navegação TV/teclado, nunca clique de mouse/toque).
+  useEffect(() => {
+    let prefs = loadAccessibilityPrefs();
+    applyAccessibilityPrefs(prefs);
+    const onPrefs = (e: Event) => {
+      prefs = (e as CustomEvent).detail || loadAccessibilityPrefs();
+      applyAccessibilityPrefs(prefs);
+      if (!prefs.tvNarration) stopNarration();
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (!prefs.tvNarration) return;
+      const el = e.target as HTMLElement | null;
+      if (!el || el === document.body) return;
+      const tvFocus =
+        el.getAttribute?.("data-tv-focused") === "true" ||
+        document.body.classList.contains("is-smart-tv") ||
+        document.body.classList.contains("using-keyboard");
+      if (!tvFocus) return;
+      if (el.closest?.(".virtual-remote-container")) return;
+      const text = narrationTextForElement(el);
+      if (text) narrateText(text);
+    };
+    window.addEventListener(ACCESSIBILITY_EVENT, onPrefs);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.removeEventListener(ACCESSIBILITY_EVENT, onPrefs);
+      document.removeEventListener("focusin", onFocusIn);
+      stopNarration();
+    };
+  }, []);
 
   const [viewState, setViewState] = useState<ViewState>(() => {
     const pathUpper = window.location.pathname.toUpperCase();
@@ -210,6 +278,7 @@ export default function App() {
     backdropUrl?: string;
     posterUrl?: string;
     serverKey?: string;
+    partyCode?: string;
   }>({
     isOpen: false,
     title: "",
@@ -413,15 +482,21 @@ export default function App() {
           setUserDisplayName(user.displayName);
         }
         registerDeviceSession(user.uid); // Registra aparelho conectado no Firestore
-        fetchHistoryFromCloud(); // Baixa histórico e mescla no login
-        fetchFavoritesFromCloud(); // Baixa favoritos da nuvem
-        fetchWatchedFromCloud(); // Baixa episódios assistidos
+        // Perfis primeiro: histórico/favoritos/assistidos são por perfil.
+        void fetchProfilesFromCloud().then(() => {
+          fetchHistoryFromCloud(); // Baixa histórico e mescla no login
+          fetchFavoritesFromCloud(); // Baixa favoritos da nuvem
+          fetchWatchedFromCloud(); // Baixa episódios assistidos
+        });
         fetchReadNotificationsFromCloud(); // Baixa notificações lidas
       } else {
         setUserDisplayName("");
         clearLocalUserData();
         clearLocalPlaybackHistoryState();
         clearLocalWatchedEpisodesState();
+        clearLocalFavoritesState();
+        clearLocalProfilesState();
+        setActiveProfile(getActiveProfile());
       }
     });
     return () => {
@@ -432,6 +507,10 @@ export default function App() {
 
   // Mantém o token FCM atualizado no Firestore quando o FCM o rotaciona (app nativo Android)
   useEffect(() => setupFcmTokenRefreshListener(), []);
+
+  // (5/7/8) Download inteligente + modo viagem + audiência de
+  // episódio novo: motor em background, sem bloquear a abertura.
+  useEffect(() => startSmartDownloads(), []);
 
   // Captura código de indicação da URL (?ref=, ?ind=, ?r=) e persiste com segurança.
   // Também captura o canal de aquisição (?src=saimon|embedtv ou referrer embedtv.cc).
@@ -558,6 +637,8 @@ export default function App() {
         clearLocalUserData();
         clearLocalPlaybackHistoryState();
         clearLocalWatchedEpisodesState();
+        clearLocalFavoritesState();
+        clearLocalProfilesState();
         
         // Fecha player e paywall se estiverem abertos
         setPlayerModal(prev => ({ ...prev, isOpen: false }));
@@ -587,20 +668,39 @@ export default function App() {
       // escrita própria chega com hasPendingWrites e é ignorada, a
       // assinatura impede reaplicar o mesmo snapshot, e o merge só
       // empurra de volta se difere da nuvem (converge no push seguinte).
+      // Perfis em tempo real (lista criada em outro aparelho aparece).
+      if (isSubscribed && !snap.metadata?.hasPendingWrites && data.perfis) {
+        applyRemoteProfiles(data.perfis);
+      }
       if (isSubscribed && !snap.metadata?.hasPendingWrites &&
-          (data.historicoReproducao || data.historicoRemovido)) {
+          (data.historicoReproducao || data.historicoRemovido || data.historicoReproducaoPorPerfil)) {
         const remoteHistory = data.historicoReproducao || {};
         const remoteItems: any[] = Array.isArray(remoteHistory)
           ? remoteHistory
           : Object.values(remoteHistory);
-        const signature = remoteItems
-          .map((h: any) => `${h?.id}:${h?.season ?? ''}:${h?.episode ?? ''}:${h?.currentTime ?? ''}:${h?.updatedAt ?? ''}:${h?.completed ? 1 : 0}:${h?.episodeTitle ?? ''}`)
+        const byProfile = data.historicoReproducaoPorPerfil || {};
+        const byProfileItems: any[] = Object.entries(byProfile).flatMap(([pid, map]: [string, any]) =>
+          Object.values(map || {}).map((h: any) => ({ ...h, __pid: pid })),
+        );
+        const signature = [...remoteItems, ...byProfileItems]
+          .map((h: any) => `${h?.__pid || ''}:${h?.id}:${h?.season ?? ''}:${h?.episode ?? ''}:${h?.currentTime ?? ''}:${h?.updatedAt ?? ''}:${h?.completed ? 1 : 0}:${h?.episodeTitle ?? ''}`)
           .sort()
           .join('|') + '#' + Object.entries(data.historicoRemovido || {})
-            .map(([k, v]) => `${k}:${v}`).sort().join('|');
+            .map(([k, v]) => `${k}:${v}`).sort().join('|')
+          + '#' + Object.entries(data.historicoRemovidoPorPerfil || {})
+            .flatMap(([pid, map]: [string, any]) => Object.entries(map || {}).map(([k, v]) => `${pid}:${k}:${v}`))
+            .sort().join('|');
         if (signature !== appliedRemoteHistoryRef.current) {
           appliedRemoteHistoryRef.current = signature;
-          applyRemoteHistory(remoteHistory, data.historicoRemovido || {}, currentUser.uid);
+          const activeId = readActiveProfileId();
+          applyRemoteHistory(remoteHistory, data.historicoRemovido || {}, currentUser.uid, DEFAULT_PROFILE_ID, {
+            pushBack: activeId === DEFAULT_PROFILE_ID,
+          });
+          for (const [pid, map] of Object.entries(byProfile)) {
+            applyRemoteHistory(map || {}, data.historicoRemovidoPorPerfil?.[pid] || {}, currentUser.uid, pid, {
+              pushBack: activeId === pid,
+            });
+          }
         }
       }
 
@@ -637,7 +737,10 @@ export default function App() {
     };
   }, [currentUser, userDocEpoch]);
 
-  const userInitial = (userDisplayName || currentUser?.displayName || currentUser?.email || (isDevEnvironment ? 'DEV' : 'N')).trim().charAt(0).toUpperCase() || 'P';
+  const userInitial = (activeProfile.id !== DEFAULT_PROFILE_ID
+    ? activeProfile.name
+    : userDisplayName || currentUser?.displayName || currentUser?.email || (isDevEnvironment ? 'DEV' : 'N')
+  ).trim().charAt(0).toUpperCase() || 'P';
 
   // Heartbeat para rastrear "Pessoas Assistindo Agora" (Ignora administradores e tela de adm)
   useEffect(() => {
@@ -1001,6 +1104,54 @@ export default function App() {
     }
   }, []);
 
+  // Watch party por link (?party=CODIGO): depois do login, busca a
+  // sala e abre direto no título/episódio/servidor do anfitrião; o
+  // modal entra na sala sozinho via initialPartyCode. Sala inválida/
+  // expirada ou regras ainda não publicadas: limpa o parâmetro e o
+  // app segue solo, sem bloquear nada.
+  const partyLinkConsumedRef = useRef(false);
+  useEffect(() => {
+    if (!currentUser || partyLinkConsumedRef.current) return;
+    const code = parsePartyCodeFromSearch(window.location.search);
+    if (!code) return;
+    partyLinkConsumedRef.current = true;
+    const stripParam = () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("party");
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      } catch { /* URL estranha: parâmetro fica, consumo já marcado */ }
+    };
+    void (async () => {
+      try {
+        const { fetchWatchRoom } = await import("./services/watchParty");
+        const room = await fetchWatchRoom(code);
+        stripParam();
+        openPlayer(
+          room.media.title,
+          undefined,
+          room.media.mediaType,
+          room.media.tmdbId,
+          room.media.imdbId,
+          room.state.season,
+          room.state.episode,
+          undefined,
+          undefined,
+          extrapolatedPosition(room.state, Date.now(), Date.now()),
+          false,
+          room.media.imageUrl,
+          room.media.backdropUrl,
+          room.media.posterUrl,
+          room.media.isAnime,
+          room.state.serverKey || undefined,
+        );
+        setPlayerModal((prev) => ({ ...prev, partyCode: code }));
+      } catch {
+        stripParam();
+      }
+    })();
+  }, [currentUser, openPlayer]);
+
   if (!isAuthInitialized) {
     return (
       <div className="bg-[#0a0a0a] min-h-screen flex items-center justify-center">
@@ -1173,14 +1324,24 @@ export default function App() {
             )}
           </button>
 
-          <button 
+          {/* TROCA RÁPIDA DE PERFIL (adulto/criança) */}
+          <button
+            onClick={() => setProfileSwitcherOpen(true)}
+            className="relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
+            title={`Perfil: ${activeProfile.name} — trocar`}
+            aria-label={`Trocar de perfil (atual: ${activeProfile.name})`}
+          >
+            <Users className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
+          </button>
+
+          <button
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-gradient-to-tr from-orange-600 to-orange-400 border-[2px] flex items-center justify-center font-bold text-xs lg:text-sm cursor-pointer hover:scale-105 transition-all outline-none overflow-hidden ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
+            className={`w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs lg:text-sm cursor-pointer hover:scale-105 transition-all outline-none overflow-hidden ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
             title={viewState.type === 'profile' || viewState.type === 'favorites' ? 'Fechar Perfil' : 'Meu Perfil'}
           >
-            {currentUser?.photoURL ? (
+            {activeProfile.id === DEFAULT_PROFILE_ID && currentUser?.photoURL ? (
               <img src={currentUser.photoURL} alt="Avatar" className="w-full h-full object-cover" />
             ) : (
               userInitial
@@ -1239,18 +1400,29 @@ export default function App() {
             )}
           </button>
 
-          <button 
+          {/* TROCA RÁPIDA DE PERFIL (MOBILE) */}
+          <button
+            tabIndex={0}
+            onClick={() => setProfileSwitcherOpen(true)}
+            className="p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white active:scale-95 transition-all shadow-md cursor-pointer"
+            title={`Perfil: ${activeProfile.name} — trocar`}
+            aria-label={`Trocar de perfil (atual: ${activeProfile.name})`}
+          >
+            <Users className="w-4 h-4" />
+          </button>
+
+          <button
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-9 h-9 rounded-full bg-gradient-to-tr from-orange-600 to-orange-400 border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-all active:scale-95 outline-none overflow-hidden ${
+            className={`w-9 h-9 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-all active:scale-95 outline-none overflow-hidden ${
               viewState.type === 'profile' || viewState.type === 'favorites' 
                 ? 'border-white ring-2 ring-orange-500 shadow-[0_0_15px_rgba(234,88,12,0.8)] scale-105' 
                 : 'border-white/20 hover:border-orange-500'
             }`}
             title={viewState.type === 'profile' || viewState.type === 'favorites' ? 'Fechar Perfil' : 'Meu Perfil'}
           >
-            {currentUser?.photoURL ? (
+            {activeProfile.id === DEFAULT_PROFILE_ID && currentUser?.photoURL ? (
               <img src={currentUser.photoURL} alt="Avatar" className="w-full h-full object-cover" />
             ) : (
               userInitial
@@ -1427,6 +1599,7 @@ export default function App() {
       )}
       
       {/* Auth & Paywall Modals (Carregados sob demanda) */}
+      <ProfileSwitcherModal isOpen={profileSwitcherOpen} onClose={() => setProfileSwitcherOpen(false)} />
       {isAuthModalOpen && (
         <React.Suspense fallback={null}>
           <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />
@@ -1444,6 +1617,7 @@ export default function App() {
             <WhatsNewModal />
           </React.Suspense>
           <FloatingDownloadWidget onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+          <TravelExpiryBanner onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
         </>
       )}
 
@@ -1469,6 +1643,7 @@ export default function App() {
             backdropUrl={playerModal.backdropUrl}
             posterUrl={playerModal.posterUrl}
             initialServerKey={playerModal.serverKey}
+            initialPartyCode={playerModal.partyCode}
             onPlayMovie={openPlayer}
           /></React.Suspense>
         )}

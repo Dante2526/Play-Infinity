@@ -107,6 +107,7 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -271,12 +272,13 @@ export function GlobalSearchPage({
 
   // Filtrar resultados por tipo (Todos, Filmes, Séries) usando valor diferido para manter input a 60fps
   // Availability was confirmed by searchCatalog, including sources added after the snapshot.
+  const kidsProfile = useKidsProfile();
   const displayedResults = React.useMemo(() => {
-    let list = tmdbResults;
+    let list = filterForKidsProfile<CatalogItem>(tmdbResults, kidsProfile);
     if (deferredFilter === 'movie') return list.filter(i => i.type === 'movie');
     if (deferredFilter === 'tv') return list.filter(i => i.type === 'series');
     return list;
-  }, [tmdbResults, deferredFilter]);
+  }, [tmdbResults, deferredFilter, kidsProfile]);
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 px-4 md:px-12 bg-[#0a0a0a]">
@@ -446,7 +448,7 @@ export function GlobalSearchPage({
                   Mais Buscados
                 </h2>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                  {allCatalogs.slice(0, 12).map((item, idx) => (
+                  {filterForKidsProfile<CatalogItem>(allCatalogs, kidsProfile).slice(0, 12).map((item, idx) => (
                     <div 
                       key={`rec-${item.id}-${idx}`} 
                       tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 

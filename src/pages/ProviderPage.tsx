@@ -112,6 +112,7 @@ import {
   getSeasonWatchedCount
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -292,10 +293,12 @@ export function ProviderPage({
     return Array.from(new Set<string>(items.flatMap(item => item.genres || []))).sort();
   }, [items]);
 
+  const kidsProfile = useKidsProfile();
   const filteredItems = React.useMemo(() => {
-    if (filterGenre === 'all') return items;
-    return items.filter(item => Boolean(item.genres && item.genres.includes(filterGenre)));
-  }, [items, filterGenre]);
+    const visible = filterForKidsProfile<CatalogItem>(items, kidsProfile);
+    if (filterGenre === 'all') return visible;
+    return visible.filter(item => Boolean(item.genres && item.genres.includes(filterGenre)));
+  }, [items, filterGenre, kidsProfile]);
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">

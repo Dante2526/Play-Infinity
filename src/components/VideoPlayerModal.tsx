@@ -34,6 +34,9 @@ import { ModalSeasonEpisodePicker } from "./player/ModalSeasonEpisodePicker";
 import { ModalNotices } from "./player/ModalNotices";
 import { ModalLoadingOverlay } from "./player/ModalLoadingOverlay";
 import { CoverBackdrop } from "./player/CoverBackdrop";
+import { WatchPartyPanel } from "./player/WatchPartyPanel";
+import { useWatchParty } from "../hooks/useWatchParty";
+import { canFollowServer, extrapolatedPosition } from "../services/watchPartyLogic";
 export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
@@ -60,6 +63,7 @@ import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
 import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../services/playbackHealth";
+import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { Capacitor } from '@capacitor/core';
 import { PiP } from '../utils/pipPlugin';
@@ -86,6 +90,9 @@ interface VideoPlayerModalProps {
   backdropUrl?: string;
   posterUrl?: string;
   initialServerKey?: string;
+  /** Watch party: código da sala vindo do link ?party= (opcional;
+   *  ausente = player solo, comportamento histórico). */
+  initialPartyCode?: string;
   onPlayMovie?: (
     title: string,
     url?: string,
@@ -125,6 +132,7 @@ export function VideoPlayerModal({
   backdropUrl,
   posterUrl,
   initialServerKey,
+  initialPartyCode,
   onPlayMovie,
 }: VideoPlayerModalProps) {
   const isCamMovie = isCam || checkIsCam(title, quality);
@@ -263,6 +271,24 @@ export function VideoPlayerModal({
   const [playerSkinReady, setPlayerSkinReady] = useState<boolean>(false);
   // Ref para confirmar que o vídeo realmente iniciou a reprodução (usado pelo watchdog e seek)
   const playbackConfirmedRef = useRef<boolean>(false);
+  // Telemetria agregada do Byte (saúde do cliente): só sucesso/falha +
+  // servidor + faixa de tempo até tocar. A identidade abaixo é chave
+  // LOCAL de dedupe em memória — nunca é enviada nem gravada.
+  const playTelemetryRef = useRef(createPlayTelemetrySession(sendPlayTelemetry));
+  useEffect(() => {
+    if (isOpen && activeIframeUrl) {
+      playTelemetryRef.current.noteAttempt(
+        `${effectiveMovieId || tmdbId || "local"}:${season}:${episode}`,
+        selectedServerKey
+      );
+    }
+  }, [isOpen, activeIframeUrl, selectedServerKey, effectiveMovieId, tmdbId, season, episode]);
+  useEffect(() => {
+    if (error) playTelemetryRef.current.noteTerminalFailure();
+  }, [error]);
+  useEffect(() => {
+    if (!isOpen) playTelemetryRef.current.noteClosed();
+  }, [isOpen]);
   const metadataStartedRef = useRef(false);
   const healthPlaybackStartedRef = useRef(false);
   const serverSelectionEpochRef = useRef(0);
@@ -2685,6 +2711,9 @@ export function VideoPlayerModal({
             }
 
             playbackConfirmedRef.current = true;
+            if (!isOfflineMediaRef.current) {
+              playTelemetryRef.current.noteSuccess(selectedServerKey);
+            }
             // Frente C: restaura velocidade/volume salvos uma vez por
             // episódio+servidor. Volume 100% não é enviado (não desmuta
             // autoplay mudo); rate 1x idem.
@@ -3164,6 +3193,91 @@ export function VideoPlayerModal({
       applyResumeTimeParam: withResumeTimeParam,
     });
   episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
+
+  // Watch party (assistir junto): sala por código/link com o anfitrião
+  // controlando play/pause/seek/episódio. Só lê refs/handlers já
+  // existentes e aplica comandos pelo mesmo postMessage da skin —
+  // sem sala, o player solo é exatamente o histórico; com falha de
+  // rede/regras, degrada p/ solo com aviso no painel (sem spinner).
+  const watchParty = useWatchParty({
+    isOpen,
+    initialPartyCode,
+    media: {
+      mediaType: isSeries ? "series" : "movie",
+      tmdbId: effectiveMovieId || tmdbId || undefined,
+      imdbId: imdbId || undefined,
+      title,
+      imageUrl,
+      backdropUrl,
+      posterUrl,
+      isAnime: isAnimeMedia || undefined,
+    },
+    getLocalState: () => ({
+      season,
+      episode,
+      serverKey: selectedServerKey,
+      positionSec: pendingSeekRef.current?.targetSec ?? lastKnownTimeRef.current,
+      paused: pausedAtRef.current != null || !hasPlayedRef.current,
+      hasPlayed: hasPlayedRef.current,
+      durationSec: lastKnownDurationRef.current,
+    }),
+    applySeek: (positionSec) => {
+      try { iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: positionSec }, "*"); } catch { /* frame trocando */ }
+      window.postMessage({ type: "SEEK_ABSOLUTE", time: positionSec }, "*");
+    },
+    applyPlay: () => {
+      try { iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*"); } catch { /* frame trocando */ }
+      window.postMessage({ type: "PLAY" }, "*");
+    },
+    applyPause: () => {
+      try { iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*"); } catch { /* frame trocando */ }
+      window.postMessage({ type: "PAUSE" }, "*");
+    },
+    switchEpisode: (targetSeason, targetEpisode) => {
+      if (targetSeason !== season) void handleSeasonChange(targetSeason);
+      else void handleEpisodeChange(targetEpisode);
+    },
+    switchServer: (serverKey) => {
+      // Automático: não grava preferência do convidado e preserva a
+      // posição pela retomada; fallback existente protege se falhar.
+      fallbackAttemptsRef.current.delete(serverKey);
+      void handleServerSwitch(serverKey, true);
+    },
+    switchTitle: (room) => {
+      onPlayMovie?.(
+        room.media.title,
+        undefined,
+        room.media.mediaType,
+        room.media.tmdbId,
+        room.media.imdbId,
+        room.state.season,
+        room.state.episode,
+        undefined,
+        undefined,
+        extrapolatedPosition(room.state, Date.now(), Date.now()),
+        false,
+        room.media.imageUrl,
+        room.media.backdropUrl,
+        room.media.posterUrl,
+        room.media.isAnime,
+        room.state.serverKey || undefined,
+      );
+    },
+    canFollowHostServer: (hostServerKey) => canFollowServer({
+      hostServerKey,
+      localServerKey: selectedServerKey,
+      eligibleServerKeys: servers
+        .filter((server) => !server.internalOnly && !isBlockedByAdmin(server.key, blockedServerKeys))
+        .map((server) => server.key),
+      hintsVerified: startupVerifiedIdentity === healthIdentity,
+      hintListed: startupHints.identity === healthIdentity
+        ? startupHints.hints[hostServerKey]?.listed
+        : undefined,
+      healthState: serverHealth.identity === healthIdentity
+        ? playbackHealthState(serverHealth.servers, hostServerKey)
+        : undefined,
+    }),
+  });
   // Frente C: countdown do autoplay (cancelável nos botões do card).
   useEffect(() => {
     if (!autoplayCountdown || countdownFrozen) return;
@@ -3648,6 +3762,10 @@ export function VideoPlayerModal({
               isNativePiP={isNativePiP}
               handleUndoSkip={handleUndoSkip}
             />
+
+            {/* Watch party: pílula/painel mínimos sobre o palco, sem
+                overlay nem spinner; some no mini-player/PiP. */}
+            {!isMiniPlayer && !isNativePiP && <WatchPartyPanel party={watchParty} />}
 
             {/* Frente C: banners offline/lenta, estágio de loading,
                 countdown de autoplay e tela de fim (no modal, sem tocar

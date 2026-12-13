@@ -3,6 +3,7 @@ import { AnimatePresence } from "motion/react";
 import { Capacitor } from "@capacitor/core";
 import { removeFcmTokenFromCloud, registerFcmToken, markNotifGranted, markNotifDismissed, markNotifDenied, getNativeNotifPermission } from "../services/pushNotifications";
 import { clearLocalUserData } from "../utils/safeStorage";
+import { getOfflinePrefs, setOfflinePrefs } from "../services/smartDownloads";
 import {
   Play,
   Bookmark,
@@ -118,6 +119,7 @@ import {
   clearLocalWatchedEpisodesState
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, clearLocalPlaybackHistoryState } from "../services/playbackHistory";
+import { AccessibilitySettingsSection, ProfileSettingsSection } from "../components/ProfileSettings";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -197,6 +199,13 @@ export function UserProfilePage({
     return typeof Notification !== "undefined" && Notification.permission === "granted" && !!localStorage.getItem("playinfinity_fcm_token");
   });
   const [pushBusy, setPushBusy] = useState(false);
+  // (8) Aviso de episódio novo direcionado (só séries que assiste/favorita)
+  const [newEpisodePush, setNewEpisodePush] = useState<boolean>(() => getOfflinePrefs().newEpisodePush);
+  useEffect(() => {
+    const sync = () => setNewEpisodePush(getOfflinePrefs().newEpisodePush);
+    window.addEventListener("playinfinity:offline_prefs_updated", sync);
+    return () => window.removeEventListener("playinfinity:offline_prefs_updated", sync);
+  }, []);
   // Mensagem de aviso exibida quando o navegador bloqueou as notificações
   // (não dá pra re-promptar nativo — usuário precisa desbloquear nas settings).
   const [pushBlockedMessage, setPushBlockedMessage] = useState<string | null>(null);
@@ -659,6 +668,10 @@ export function UserProfilePage({
           </div>
         )}
 
+        {/* Perfis adulto/criança + acessibilidade (legenda/contraste/narração) */}
+        <ProfileSettingsSection />
+        <AccessibilitySettingsSection />
+
         {/* PRÉVIA DOS FAVORITOS NO PERFIL */}
         <div className="mb-10">
           <div className="flex items-center justify-between mb-4">
@@ -848,6 +861,34 @@ export function UserProfilePage({
                   <span className="w-4 h-4 border-2 border-white/60 border-t-transparent rounded-full animate-spin" />
                 </span>
               )}
+            </button>
+          </div>
+
+          {/* (8) Episódio novo: push só de séries que assiste/favorita */}
+          <div className="bg-white/5 hover:bg-white/10 border border-white/5 rounded-2xl p-4 sm:p-5 flex items-center justify-between transition-colors group mt-3">
+            <div className="flex items-center gap-4">
+              <div className="p-2.5 rounded-xl bg-black/40 border border-white/5 shrink-0">
+                <Bell className={`w-5 h-5 ${newEpisodePush ? "text-orange-500" : "text-neutral-500"}`} />
+              </div>
+              <div>
+                <span className="font-semibold text-neutral-200 group-hover:text-white transition-colors block text-sm sm:text-base">
+                  Episódio novo das minhas séries
+                </span>
+                <span className="text-xs text-neutral-400 block mt-0.5">
+                  {newEpisodePush ? "Avisamos só das séries que você assiste ou favorita" : "Desativado — sem aviso de episódio novo"}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNewEpisodePush(setOfflinePrefs({ newEpisodePush: !newEpisodePush }).newEpisodePush)}
+              className={`relative w-12 h-7 rounded-full transition-colors shrink-0 cursor-pointer ${newEpisodePush ? "bg-orange-600" : "bg-neutral-700"}`}
+              aria-label={newEpisodePush ? "Desativar aviso de episódio novo" : "Ativar aviso de episódio novo"}
+              aria-pressed={newEpisodePush}
+            >
+              <span
+                className={`absolute top-0.5 left-0.5 w-6 h-6 bg-white rounded-full shadow transition-transform ${newEpisodePush ? "translate-x-5" : "translate-x-0"}`}
+              />
             </button>
           </div>
 

@@ -145,7 +145,7 @@ test('wiring: onSnapshot aplica histórico sem loop de escrita', () => {
   const app = read('src/App.tsx');
   assert.match(app, /hasPendingWrites/);
   assert.match(app, /appliedRemoteHistoryRef/);
-  assert.match(app, /applyRemoteHistory\(remoteHistory, data\.historicoRemovido \|\| \{\}, currentUser\.uid\);/, 'merge direto do snapshot, sem getDoc extra');
+  assert.match(app, /applyRemoteHistory\(remoteHistory, data\.historicoRemovido \|\| \{\}, currentUser\.uid, DEFAULT_PROFILE_ID/, 'merge direto do snapshot, sem getDoc extra');
 });
 
 test('wiring: hero/detalhes não forçam T1E1 e CTA mostra Continuar T:E', () => {

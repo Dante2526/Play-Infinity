@@ -1,0 +1,376 @@
+import { db, auth } from "./firebase";
+import { doc, getDoc, setDoc } from "firebase/firestore";
+import {
+  DEFAULT_PROFILE_ID,
+  PROFILES_STORAGE_KEY,
+  PROFILES_UPDATED_EVENT,
+  PROFILE_SWITCHED_EVENT,
+  sanitizeProfileId,
+  resetActiveProfileCache,
+} from "./profileScope";
+
+export {
+  DEFAULT_PROFILE_ID,
+  PROFILES_STORAGE_KEY,
+  PROFILES_UPDATED_EVENT,
+  PROFILE_SWITCHED_EVENT,
+} from "./profileScope";
+
+/**
+ * Perfis de visualização (adulto/criança) da conta — nome + avatar
+ * simples (preset de cor/ícone, sem upload e sem custo).
+ *
+ * Migração/retrocompatibilidade: sem nenhum dado gravado, existe só o
+ * perfil padrão "Principal" (adulto), que herda histórico/favoritos/
+ * onde-parei atuais porque os serviços usam as chaves/campos legados
+ * para ele (ver profileScope). A lista de perfis sincroniza na nuvem
+ * no campo irmão `perfis` (cliente antigo ignora e não apaga: writes
+ * dele são merge por campo). O perfil ATIVO é por aparelho (TV da sala
+ * pode estar na criança enquanto o celular está no adulto).
+ */
+
+export type ProfileKind = "adult" | "kids";
+
+export interface ViewerProfile {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  /** Preset de avatar (cor+ícone) — ver PROFILE_AVATARS. */
+  avatar: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProfilesStore {
+  profiles: ViewerProfile[];
+  activeId: string;
+  /** Tombstones de perfis apagados (id -> ts), p/ merge não ressuscitar. */
+  deleted: Record<string, number>;
+  updatedAt: number;
+}
+
+export const MAX_VIEWER_PROFILES = 5;
+
+export const PROFILE_AVATARS: Array<{ id: string; label: string; gradient: string }> = [
+  { id: "laranja", label: "Laranja", gradient: "from-orange-600 to-amber-400" },
+  { id: "azul", label: "Azul", gradient: "from-blue-600 to-cyan-400" },
+  { id: "verde", label: "Verde", gradient: "from-emerald-600 to-lime-400" },
+  { id: "roxo", label: "Roxo", gradient: "from-violet-600 to-fuchsia-400" },
+  { id: "rosa", label: "Rosa", gradient: "from-pink-600 to-rose-400" },
+  { id: "vermelho", label: "Vermelho", gradient: "from-red-600 to-orange-400" },
+];
+
+export function profileAvatarGradient(avatar: string | undefined): string {
+  return PROFILE_AVATARS.find((a) => a.id === avatar)?.gradient || PROFILE_AVATARS[0].gradient;
+}
+
+export function defaultViewerProfile(now = 0): ViewerProfile {
+  return {
+    id: DEFAULT_PROFILE_ID,
+    name: "Principal",
+    kind: "adult",
+    avatar: "laranja",
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function sanitizeProfile(raw: any): ViewerProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const id = sanitizeProfileId(raw.id);
+  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 24) : "";
+  return {
+    id,
+    name: name || (id === DEFAULT_PROFILE_ID ? "Principal" : "Perfil"),
+    kind: raw.kind === "kids" ? "kids" : "adult",
+    avatar: PROFILE_AVATARS.some((a) => a.id === raw.avatar) ? raw.avatar : "laranja",
+    createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : 0,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
+  };
+}
+
+/** Normaliza qualquer formato gravado; sempre existe o perfil padrão. */
+export function sanitizeProfilesStore(raw: unknown): ProfilesStore {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
+  const deleted: Record<string, number> = {};
+  if (obj.deleted && typeof obj.deleted === "object") {
+    for (const [id, ts] of Object.entries(obj.deleted)) {
+      const cleanId = sanitizeProfileId(id);
+      if (cleanId !== DEFAULT_PROFILE_ID && Number(ts) > 0) deleted[cleanId] = Number(ts);
+    }
+  }
+  const byId = new Map<string, ViewerProfile>();
+  const list = Array.isArray(obj.profiles) ? obj.profiles : [];
+  for (const rawProfile of list) {
+    const profile = sanitizeProfile(rawProfile);
+    if (!profile) continue;
+    // Tombstone mais novo que a última edição = perfil apagado.
+    if (deleted[profile.id] && deleted[profile.id] >= profile.updatedAt) continue;
+    const current = byId.get(profile.id);
+    if (!current || profile.updatedAt >= current.updatedAt) byId.set(profile.id, profile);
+  }
+  if (!byId.has(DEFAULT_PROFILE_ID)) byId.set(DEFAULT_PROFILE_ID, defaultViewerProfile());
+  const profiles = [...byId.values()]
+    .sort((a, b) =>
+      a.id === DEFAULT_PROFILE_ID ? -1 : b.id === DEFAULT_PROFILE_ID ? 1 : a.createdAt - b.createdAt,
+    )
+    .slice(0, MAX_VIEWER_PROFILES);
+  const activeId = profiles.some((p) => p.id === obj.activeId)
+    ? sanitizeProfileId(obj.activeId)
+    : DEFAULT_PROFILE_ID;
+  return {
+    profiles,
+    activeId,
+    deleted,
+    updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
+  };
+}
+
+/**
+ * Merge local x nuvem por perfil (updatedAt vence; tombstone vence
+ * edição antiga). O perfil ativo local é preservado (é por aparelho).
+ */
+export function mergeProfilesStores(localRaw: unknown, remoteRaw: unknown): ProfilesStore {
+  const local = sanitizeProfilesStore(localRaw);
+  const remote = sanitizeProfilesStore(remoteRaw);
+  const deleted: Record<string, number> = { ...local.deleted };
+  for (const [id, ts] of Object.entries(remote.deleted)) {
+    deleted[id] = Math.max(deleted[id] || 0, ts);
+  }
+  const byId = new Map<string, ViewerProfile>();
+  for (const profile of [...remote.profiles, ...local.profiles]) {
+    const current = byId.get(profile.id);
+    if (!current || profile.updatedAt >= current.updatedAt) byId.set(profile.id, profile);
+  }
+  const merged = sanitizeProfilesStore({
+    profiles: [...byId.values()],
+    activeId: local.activeId,
+    deleted,
+    updatedAt: Math.max(local.updatedAt, remote.updatedAt),
+  });
+  return merged;
+}
+
+// ---------------------------------------------------------------------------
+// Storage local + eventos
+// ---------------------------------------------------------------------------
+
+let cachedRaw: string | null | undefined = undefined;
+let cachedStore: ProfilesStore = sanitizeProfilesStore(null);
+
+export function getProfilesStore(): ProfilesStore {
+  try {
+    const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
+    if (raw === cachedRaw) return cachedStore;
+    cachedRaw = raw;
+    cachedStore = sanitizeProfilesStore(raw ? JSON.parse(raw) : null);
+    return cachedStore;
+  } catch {
+    return cachedStore;
+  }
+}
+
+export function listViewerProfiles(): ViewerProfile[] {
+  return getProfilesStore().profiles;
+}
+
+export function getActiveProfile(): ViewerProfile {
+  const store = getProfilesStore();
+  return store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
+}
+
+export function isKidsProfileActive(): boolean {
+  return getActiveProfile().kind === "kids";
+}
+
+function persistProfilesStore(store: ProfilesStore, opts: { switched?: boolean; sync?: boolean } = {}): ProfilesStore {
+  const clean = sanitizeProfilesStore(store);
+  cachedStore = clean;
+  try {
+    const serialized = JSON.stringify(clean);
+    localStorage.setItem(PROFILES_STORAGE_KEY, serialized);
+    cachedRaw = serialized;
+  } catch { /* segue em memória */ }
+  resetActiveProfileCache();
+  try {
+    window.dispatchEvent(new CustomEvent(PROFILES_UPDATED_EVENT, { detail: clean }));
+    if (opts.switched) {
+      window.dispatchEvent(new CustomEvent(PROFILE_SWITCHED_EVENT, { detail: clean }));
+      // Superfícies de histórico/favoritos/assistidos relêem do escopo
+      // do novo perfil sem precisar conhecer perfis.
+      window.dispatchEvent(new CustomEvent("playinfinity:history_updated"));
+      window.dispatchEvent(new CustomEvent("playinfinity:favorites_updated"));
+      window.dispatchEvent(new CustomEvent("playinfinity:watched_updated"));
+    }
+  } catch {}
+  if (opts.sync !== false) syncProfilesToCloud(clean);
+  return clean;
+}
+
+/** Zera caches em memória (troca de conta; storage limpo pelo safeStorage). */
+export function clearLocalProfilesState(): void {
+  cachedRaw = undefined;
+  cachedStore = sanitizeProfilesStore(null);
+  resetActiveProfileCache();
+}
+
+function newProfileId(): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `p${Date.now().toString(36)}${rand}`.slice(0, 40);
+}
+
+export function createViewerProfile(input: {
+  name: string;
+  kind: ProfileKind;
+  avatar?: string;
+}): ViewerProfile | null {
+  const store = getProfilesStore();
+  if (store.profiles.length >= MAX_VIEWER_PROFILES) return null;
+  const now = Date.now();
+  const profile: ViewerProfile = {
+    id: newProfileId(),
+    name: (input.name || "").trim().slice(0, 24) || (input.kind === "kids" ? "Criança" : "Perfil"),
+    kind: input.kind === "kids" ? "kids" : "adult",
+    avatar: PROFILE_AVATARS.some((a) => a.id === input.avatar)
+      ? (input.avatar as string)
+      : input.kind === "kids"
+        ? "verde"
+        : "azul",
+    createdAt: now,
+    updatedAt: now,
+  };
+  persistProfilesStore({
+    ...store,
+    profiles: [...store.profiles, profile],
+    updatedAt: now,
+  });
+  return profile;
+}
+
+export function updateViewerProfile(
+  id: string,
+  patch: Partial<Pick<ViewerProfile, "name" | "kind" | "avatar">>,
+): ViewerProfile | null {
+  const store = getProfilesStore();
+  const targetId = sanitizeProfileId(id);
+  const existing = store.profiles.find((p) => p.id === targetId);
+  if (!existing) return null;
+  const now = Date.now();
+  const updated: ViewerProfile = {
+    ...existing,
+    name: typeof patch.name === "string" && patch.name.trim()
+      ? patch.name.trim().slice(0, 24)
+      : existing.name,
+    // O perfil padrão herda os dados legados: virar criança filtraria o
+    // catálogo dele, então o tipo dele é fixo adulto.
+    kind: targetId === DEFAULT_PROFILE_ID ? "adult" : patch.kind === "kids" ? "kids" : patch.kind === "adult" ? "adult" : existing.kind,
+    avatar: PROFILE_AVATARS.some((a) => a.id === patch.avatar) ? (patch.avatar as string) : existing.avatar,
+    updatedAt: now,
+  };
+  persistProfilesStore({
+    ...store,
+    profiles: store.profiles.map((p) => (p.id === targetId ? updated : p)),
+    updatedAt: now,
+  });
+  return updated;
+}
+
+/**
+ * Apaga um perfil (nunca o padrão) e os dados locais escopados dele.
+ * Dados na nuvem do perfil ficam órfãos no campo por-perfil (sem o
+ * perfil na lista, nenhum cliente os lê); apagar de lá exigiria
+ * reescrever os mapas inteiros e arriscar os outros perfis.
+ */
+export function deleteViewerProfile(id: string): boolean {
+  const targetId = sanitizeProfileId(id);
+  if (targetId === DEFAULT_PROFILE_ID) return false;
+  const store = getProfilesStore();
+  if (!store.profiles.some((p) => p.id === targetId)) return false;
+  const now = Date.now();
+  try {
+    const suffix = `__p_${targetId}`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.endsWith(suffix)) localStorage.removeItem(key);
+    }
+  } catch {}
+  const wasActive = store.activeId === targetId;
+  persistProfilesStore(
+    {
+      profiles: store.profiles.filter((p) => p.id !== targetId),
+      activeId: wasActive ? DEFAULT_PROFILE_ID : store.activeId,
+      deleted: { ...store.deleted, [targetId]: now },
+      updatedAt: now,
+    },
+    { switched: wasActive },
+  );
+  return true;
+}
+
+/** Troca rápida de perfil neste aparelho. */
+export function switchViewerProfile(id: string): ViewerProfile {
+  const store = getProfilesStore();
+  const targetId = sanitizeProfileId(id);
+  const target = store.profiles.find((p) => p.id === targetId) || store.profiles[0];
+  if (target.id === store.activeId) return target;
+  // Ativo é por aparelho: não sincroniza a troca para a nuvem.
+  persistProfilesStore({ ...store, activeId: target.id }, { switched: true, sync: false });
+  return target;
+}
+
+// ---------------------------------------------------------------------------
+// Nuvem: campo irmão `perfis` (cliente antigo ignora, não apaga)
+// ---------------------------------------------------------------------------
+
+let syncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function syncProfilesToCloud(store: ProfilesStore): void {
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => {
+    syncTimer = null;
+    const user = auth?.currentUser;
+    if (!user) return;
+    try {
+      const { activeId: _activeId, ...cloudStore } = store;
+      await setDoc(doc(db, "usuarios", user.uid), { perfis: cloudStore }, { merge: true });
+    } catch (e) {
+      console.warn("[Firestore Sync] Falha ao sincronizar perfis:", e);
+    }
+  }, 800);
+}
+
+/** Aplica a lista de perfis vinda da nuvem (snapshot/fetch), sem loop. */
+export function applyRemoteProfiles(remoteRaw: unknown): boolean {
+  if (!remoteRaw || typeof remoteRaw !== "object") return false;
+  const merged = mergeProfilesStores(getProfilesStore(), remoteRaw);
+  const local = getProfilesStore();
+  if (JSON.stringify(merged.profiles) === JSON.stringify(local.profiles) &&
+      JSON.stringify(merged.deleted) === JSON.stringify(local.deleted)) {
+    return false;
+  }
+  const activeChanged = merged.activeId !== local.activeId;
+  persistProfilesStore(merged, { switched: activeChanged, sync: false });
+  return true;
+}
+
+export async function fetchProfilesFromCloud(): Promise<void> {
+  const user = auth?.currentUser;
+  if (!user) return;
+  const capturedUid = user.uid;
+  try {
+    let snap = await getDoc(doc(db, "usuarios", user.uid));
+    if (auth?.currentUser?.uid !== capturedUid) return;
+    if (!snap.exists()) snap = await getDoc(doc(db, "users", user.uid));
+    if (auth?.currentUser?.uid !== capturedUid || !snap.exists()) return;
+    const data = snap.data() || {};
+    if (data.perfis) {
+      applyRemoteProfiles(data.perfis);
+    } else if (getProfilesStore().profiles.length > 1) {
+      // Conta antiga sem campo perfis, mas este aparelho já criou
+      // perfis: sobe a lista (migração) sem tocar nos campos legados.
+      syncProfilesToCloud(getProfilesStore());
+    }
+  } catch (e) {
+    console.warn("[Firestore Fetch] Erro ao baixar perfis:", e);
+  }
+}

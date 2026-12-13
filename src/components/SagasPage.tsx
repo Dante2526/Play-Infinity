@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { Play, Loader2, Film } from 'lucide-react';
 import { sagas, Saga } from '../data/sagas';
-import { getDetails, formatImageUrl, FALLBACK_POSTER_IMAGE } from '../services/tmdb';
+import { getDetails, formatImageUrl, FALLBACK_POSTER_IMAGE, type TMDBDetails } from '../services/tmdb';
 import { checkIsCam } from '../utils/mediaUtils';
 import { OnPlayHandler } from '../types';
+import { filterForKidsProfile, useKidsProfile } from '../hooks/useKidsProfile';
+import { extractTmdbCertification } from '../services/profileScope';
 
 interface SagasPageProps {
   onItemClick: (id: number, item?: any) => void;
@@ -12,8 +14,13 @@ interface SagasPageProps {
 
 export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
   const [activeSaga, setActiveSaga] = useState<Saga>(sagas[0]);
-  const [sagaMovies, setSagaMovies] = useState<any[]>([]);
+  const [sagaMovies, setSagaMovies] = useState<TMDBDetails[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const kidsProfile = useKidsProfile();
+  const visibleSagaMovies = filterForKidsProfile<TMDBDetails & { certification: string | null }>(
+    sagaMovies.map((movie) => ({ ...movie, certification: extractTmdbCertification(movie) })),
+    kidsProfile,
+  );
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -103,7 +110,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
               <span className="w-1.5 h-6 bg-blue-500 rounded-full"></span>
               Ordem Cronológica
             </h2>
-            <span className="text-sm font-bold text-neutral-500">{sagaMovies.length} Filmes</span>
+            <span className="text-sm font-bold text-neutral-500">{visibleSagaMovies.length} Filmes</span>
           </div>
 
           {isLoading ? (
@@ -112,7 +119,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4 md:gap-6">
-              {sagaMovies.map((movie, index) => (
+              {visibleSagaMovies.map((movie, index) => (
                 <div key={movie.id} className="relative group flex flex-col">
                   {/* Badge numérico para ordem */}
                   <div className="absolute -left-2 -top-2 w-8 h-8 rounded-full bg-blue-600 text-white font-black flex items-center justify-center text-sm shadow-lg shadow-blue-900/50 z-20 border-[3px] border-[#0a0a0a]">
@@ -125,7 +132,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
                   >
                     <img 
                       src={formatImageUrl(movie.poster_path, 'w500') || FALLBACK_POSTER_IMAGE} 
-                      alt={movie.title} 
+                      alt={movie.title || movie.name || ''}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 bg-neutral-900" 
                       loading="lazy" 
                     />
@@ -133,7 +140,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
                     
                     {/* Badge de nota e CAM */}
                     <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
-                      {checkIsCam(movie.title) ? (
+                      {checkIsCam(movie.title || movie.name || '') ? (
                         <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md">
                           CAM
                         </span>
@@ -148,7 +155,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
                       <div 
                         onClick={(e) => {
                           e.stopPropagation();
-                          onPlay?.(movie.title, `https://v1.watchplay.shop/movie/${movie.id}`, 'movie', movie.id, movie.imdb_id);
+                          onPlay?.(movie.title || movie.name || '', `https://v1.watchplay.shop/movie/${movie.id}`, 'movie', movie.id, movie.imdb_id);
                         }}
                         className="w-12 h-12 bg-blue-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_20px_rgba(59,130,246,0.6)] text-white hover:scale-110"
                         title="Assistir agora"

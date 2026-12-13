@@ -6,6 +6,7 @@ import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp } from 
 // ciclo — guards não importa nada daqui); reexportada p/ quem já
 // importava isCompletedPosition/CompletedPositionOptions deste módulo.
 import { isCompletedPosition } from "../hooks/playerProgressGuards";
+import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 export { isCompletedPosition };
 export type { CompletedPositionOptions } from "../hooks/playerProgressGuards";
 const CHAIR_PHOTO_ID = "photo-1489599849927-2ee91cede3ba";
@@ -173,6 +174,8 @@ export interface PlaybackHistoryItem {
   /** Conta que gravou o item (guarda anti-vazamento entre contas no mesmo
    *  aparelho). Itens legados não têm uid e são aceitos na migração. */
   uid?: string;
+  /** Perfil de visualização dono do item (ausente = legado/principal). */
+  profileId?: string;
   updatedAt: number;
 }
 
@@ -325,6 +328,7 @@ function sanitizeHistoryItem(raw: any): PlaybackHistoryItem | null {
     progressPercent,
     completed: raw.completed === true || (type === 'series' && isCompletedPosition(currentTime, duration)),
     uid: typeof raw.uid === 'string' && raw.uid ? raw.uid : undefined,
+    profileId: typeof raw.profileId === 'string' && raw.profileId ? sanitizeProfileId(raw.profileId) : undefined,
     updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
   };
   return item;
@@ -464,7 +468,7 @@ export function mergePlaybackHistoryStores(
   localRaw: unknown,
   remoteRaw: unknown,
   deletedInput: Record<string, number>,
-  options?: { currentUid?: string | null; maxTitles?: number; now?: number },
+  options?: { currentUid?: string | null; maxTitles?: number; now?: number; profileId?: string },
 ): PlaybackHistoryMergeResult {
   const now = options?.now ?? Date.now();
   let deleted = capDeletedStore({ ...(deletedInput || {}) });
@@ -490,9 +494,18 @@ export function mergePlaybackHistoryStores(
   // Candidatos por chave canônica (pointer e episódio), com origem
   // para saber se um tombstone filtrou algo que veio da nuvem.
   const candidates = new Map<string, { item: PlaybackHistoryItem; fromRemote: boolean }>();
+  const targetProfileId = sanitizeProfileId(options?.profileId);
   const consider = (store: Record<string, PlaybackHistoryItem>, fromRemote: boolean) => {
     for (const item of Object.values(store)) {
       if (!fromRemote && currentUid && item.uid && item.uid !== currentUid) continue;
+      // Item carimbado com outro perfil nunca entra neste escopo
+      // (legado sem carimbo só existe no perfil principal).
+      if (item.profileId && sanitizeProfileId(item.profileId) !== targetProfileId) continue;
+      if (!item.profileId && fromRemote && targetProfileId !== DEFAULT_PROFILE_ID) {
+        // Mapa por-perfil gravado por cliente novo sempre carimba;
+        // sem carimbo num mapa não-principal é resíduo — ignora.
+        continue;
+      }
       const keys = [playbackTitleKey(item.id, item.type)];
       if (item.type === 'series' && isValidSeasonEpisode(item.season, item.episode)) {
         keys.push(playbackEpisodeKey(item.id, item.type, item.season, item.episode));
@@ -561,38 +574,68 @@ export function mergePlaybackHistoryStores(
 // o cache em memória vira a fonte durante a sessão)
 // ---------------------------------------------------------------------------
 
-let cachedDeletedRaw: string | null | undefined = undefined;
-let cachedDeletedStore: Record<string, number> = {};
-let deletedMemoryAuthoritative = false;
-let cachedHistoryRaw: string | null | undefined = undefined;
-let cachedHistoryStore: Record<string, PlaybackHistoryItem> = {};
-let historyMemoryAuthoritative = false;
+// Caches por perfil: perfil principal usa as chaves legadas; os demais
+// usam chaves sufixadas (scopedStorageKey). Trocar de perfil não mistura
+// histórico/onde-parei nem tombstones entre perfis.
+interface HistoryCacheEntry {
+  raw: string | null | undefined;
+  store: Record<string, PlaybackHistoryItem>;
+  authoritative: boolean;
+}
+interface DeletedCacheEntry {
+  raw: string | null | undefined;
+  store: Record<string, number>;
+  authoritative: boolean;
+}
+const historyCaches = new Map<string, HistoryCacheEntry>();
+const deletedCaches = new Map<string, DeletedCacheEntry>();
 
-function getDeletedStore(): Record<string, number> {
-  if (deletedMemoryAuthoritative) return cachedDeletedStore;
+function historyCache(profileId: string): HistoryCacheEntry {
+  let entry = historyCaches.get(profileId);
+  if (!entry) {
+    entry = { raw: undefined, store: {}, authoritative: false };
+    historyCaches.set(profileId, entry);
+  }
+  return entry;
+}
+function deletedCache(profileId: string): DeletedCacheEntry {
+  let entry = deletedCaches.get(profileId);
+  if (!entry) {
+    entry = { raw: undefined, store: {}, authoritative: false };
+    deletedCaches.set(profileId, entry);
+  }
+  return entry;
+}
+
+function getDeletedStore(profileId: string = readActiveProfileId()): Record<string, number> {
+  const pid = sanitizeProfileId(profileId);
+  const cache = deletedCache(pid);
+  if (cache.authoritative) return cache.store;
   try {
-    const raw = localStorage.getItem(DELETED_STORAGE_KEY);
-    if (raw === cachedDeletedRaw) return cachedDeletedStore;
+    const raw = localStorage.getItem(scopedStorageKey(DELETED_STORAGE_KEY, pid));
+    if (raw === cache.raw) return cache.store;
     const parsed = raw ? JSON.parse(raw) : {};
-    cachedDeletedRaw = raw;
-    cachedDeletedStore = parsed && typeof parsed === 'object' ? capDeletedStore(parsed) : {};
-    return cachedDeletedStore;
+    cache.raw = raw;
+    cache.store = parsed && typeof parsed === 'object' ? capDeletedStore(parsed) : {};
+    return cache.store;
   } catch {
-    return cachedDeletedStore;
+    return cache.store;
   }
 }
 
-function saveDeletedStore(store: Record<string, number>): boolean {
+function saveDeletedStore(store: Record<string, number>, profileId: string = readActiveProfileId()): boolean {
+  const pid = sanitizeProfileId(profileId);
+  const cache = deletedCache(pid);
   const capped = capDeletedStore(store);
-  cachedDeletedStore = capped;
+  cache.store = capped;
   try {
     const serialized = JSON.stringify(capped);
-    localStorage.setItem(DELETED_STORAGE_KEY, serialized);
-    cachedDeletedRaw = serialized;
-    deletedMemoryAuthoritative = false;
+    localStorage.setItem(scopedStorageKey(DELETED_STORAGE_KEY, pid), serialized);
+    cache.raw = serialized;
+    cache.authoritative = false;
     return true;
   } catch (e) {
-    deletedMemoryAuthoritative = true;
+    cache.authoritative = true;
     console.warn("Erro ao salvar itens removidos do historico (segue em memória + nuvem):", e);
     return false;
   }
@@ -613,11 +656,12 @@ function markAsDeletedLocally(
   type?: 'movie' | 'series',
   season?: number | null,
   episode?: number | null,
+  profileId: string = readActiveProfileId(),
 ) {
-  const store = { ...getDeletedStore() };
+  const store = { ...getDeletedStore(profileId) };
   store[makeDeletedKey(id, type, season, episode)] = Date.now();
-  saveDeletedStore(store);
-  return getDeletedStore();
+  saveDeletedStore(store, profileId);
+  return getDeletedStore(profileId);
 }
 
 function unmarkAsDeletedLocally(
@@ -625,8 +669,9 @@ function unmarkAsDeletedLocally(
   type?: 'movie' | 'series',
   season?: number | null,
   episode?: number | null,
+  profileId: string = readActiveProfileId(),
 ) {
-  const current = getDeletedStore();
+  const current = getDeletedStore(profileId);
   const keys = [makeDeletedKey(id, type), String(id)];
   if (type && isValidSeasonEpisode(season, episode)) {
     keys.push(makeDeletedKey(id, type, season, episode));
@@ -634,40 +679,47 @@ function unmarkAsDeletedLocally(
   if (keys.some((k) => current[k])) {
     const store = { ...current };
     for (const k of keys) delete store[k];
-    saveDeletedStore(store);
+    saveDeletedStore(store, profileId);
   }
 }
 
-function persistHistoryStore(store: Record<string, PlaybackHistoryItem>): boolean {
-  cachedHistoryStore = store;
+function persistHistoryStore(
+  store: Record<string, PlaybackHistoryItem>,
+  profileId: string = readActiveProfileId(),
+): boolean {
+  const pid = sanitizeProfileId(profileId);
+  const cache = historyCache(pid);
+  cache.store = store;
   try {
     const serialized = JSON.stringify(store);
-    localStorage.setItem(STORAGE_KEY, serialized);
-    cachedHistoryRaw = serialized;
-    historyMemoryAuthoritative = false;
+    localStorage.setItem(scopedStorageKey(STORAGE_KEY, pid), serialized);
+    cache.raw = serialized;
+    cache.authoritative = false;
     return true;
   } catch (e) {
-    historyMemoryAuthoritative = true;
+    cache.authoritative = true;
     console.warn("Erro ao salvar histórico local (segue em memória + nuvem):", e);
     return false;
   }
 }
 
-function getStore(): Record<string, PlaybackHistoryItem> {
-  if (historyMemoryAuthoritative) return cachedHistoryStore;
+function getStore(profileId: string = readActiveProfileId()): Record<string, PlaybackHistoryItem> {
+  const pid = sanitizeProfileId(profileId);
+  const cache = historyCache(pid);
+  if (cache.authoritative) return cache.store;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(STORAGE_KEY, pid));
     if (!raw) {
-      cachedHistoryRaw = raw;
-      cachedHistoryStore = {};
-      return cachedHistoryStore;
+      cache.raw = raw;
+      cache.store = {};
+      return cache.store;
     }
-    if (raw === cachedHistoryRaw) return cachedHistoryStore;
+    if (raw === cache.raw) return cache.store;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') {
-      cachedHistoryRaw = raw;
-      cachedHistoryStore = {};
-      return cachedHistoryStore;
+      cache.raw = raw;
+      cache.store = {};
+      return cache.store;
     }
     // Purgar IDs fantasmas conhecidos (ex: 1101412) do store local
     let hasGhost = false;
@@ -684,14 +736,14 @@ function getStore(): Record<string, PlaybackHistoryItem> {
     const migrated = migratePlaybackHistoryStore(parsed);
     const serialized = JSON.stringify(migrated);
     if (hasGhost || serialized !== raw) {
-      persistHistoryStore(migrated);
-      return cachedHistoryStore;
+      persistHistoryStore(migrated, pid);
+      return cache.store;
     }
-    cachedHistoryRaw = raw;
-    cachedHistoryStore = migrated;
-    return cachedHistoryStore;
+    cache.raw = raw;
+    cache.store = migrated;
+    return cache.store;
   } catch {
-    return cachedHistoryStore;
+    return cache.store;
   }
 }
 
@@ -712,6 +764,7 @@ let syncTimer: any = null;
 let syncInFlight: Promise<void> | null = null;
 let flushQueuedImmediate = false;
 let dirtyUid: string | null = null;
+let dirtyProfileId: string = DEFAULT_PROFILE_ID;
 let dirtySince = 0;
 let mutationGen = 0;
 let syncedGen = 0;
@@ -720,11 +773,16 @@ let retryAttempt = 0;
 // Recupera a flag "sujo" de uma sessão anterior (fechou offline, por
 // exemplo). A flag carrega o uid: nunca envia para outra conta.
 try {
-  const rawDirty = typeof localStorage !== 'undefined' ? localStorage.getItem(DIRTY_STORAGE_KEY) : null;
+  const bootProfileId = readActiveProfileId();
+  const rawDirty = typeof localStorage !== 'undefined'
+    ? (localStorage.getItem(scopedStorageKey(DIRTY_STORAGE_KEY, bootProfileId)) ||
+       localStorage.getItem(DIRTY_STORAGE_KEY))
+    : null;
   if (rawDirty) {
     const parsedDirty = JSON.parse(rawDirty);
     if (parsedDirty && typeof parsedDirty.uid === 'string' && parsedDirty.uid) {
       dirtyUid = parsedDirty.uid;
+      dirtyProfileId = sanitizeProfileId(parsedDirty.profileId || bootProfileId);
       dirtySince = Number(parsedDirty.at) || Date.now();
       mutationGen = 1;
       syncedGen = 0;
@@ -734,10 +792,11 @@ try {
 
 function persistDirtyFlag() {
   try {
+    const key = scopedStorageKey(DIRTY_STORAGE_KEY, dirtyProfileId);
     if (dirtyUid && mutationGen > syncedGen) {
-      localStorage.setItem(DIRTY_STORAGE_KEY, JSON.stringify({ uid: dirtyUid, at: dirtySince || Date.now() }));
+      localStorage.setItem(key, JSON.stringify({ uid: dirtyUid, profileId: dirtyProfileId, at: dirtySince || Date.now() }));
     } else {
-      localStorage.removeItem(DIRTY_STORAGE_KEY);
+      localStorage.removeItem(key);
     }
   } catch {}
 }
@@ -751,12 +810,24 @@ function scheduleHistoryCloudSync(delayMs?: number) {
   }, delay);
 }
 
-function markHistoryDirty(uid: string | null | undefined, mode: 'throttle' | 'immediate' | 'none' = 'throttle') {
+function markHistoryDirty(
+  uid: string | null | undefined,
+  mode: 'throttle' | 'immediate' | 'none' = 'throttle',
+  profileId: string = readActiveProfileId(),
+) {
   if (!uid) return;
-  if (!dirtyUid || dirtyUid !== uid || mutationGen <= syncedGen) {
+  const pid = sanitizeProfileId(profileId);
+  // Sujo pendente de OUTRO perfil: tenta enviar o dele antes de trocar
+  // o dono da flag (a flag escopada dele continua persistida de todo
+  // jeito e é recuperada no fetch/troca de volta).
+  if (dirtyUid && mutationGen > syncedGen && dirtyProfileId !== pid && !syncInFlight) {
+    void flushHistoryCloud(true);
+  }
+  if (!dirtyUid || dirtyUid !== uid || dirtyProfileId !== pid || mutationGen <= syncedGen) {
     dirtySince = Date.now();
   }
   dirtyUid = uid;
+  dirtyProfileId = pid;
   mutationGen++;
   persistDirtyFlag();
   if (mode === 'immediate') {
@@ -801,7 +872,34 @@ async function pushHistoryToCloud(
   localStore: Record<string, PlaybackHistoryItem>,
   localDeleted: Record<string, number>,
   legacyMirror: boolean,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<PlaybackHistoryMergeResult> {
+  const pid = sanitizeProfileId(profileId);
+  const isDefault = pid === DEFAULT_PROFILE_ID;
+  // Perfil principal = campos legados (cliente antigo lê igual);
+  // demais perfis = campos irmãos por perfil (cliente antigo ignora).
+  const remoteFromData = (data: any) => isDefault
+    ? {
+        history: data.historicoReproducao || data.playbackHistory || {},
+        deleted: data.historicoRemovido || {},
+      }
+    : {
+        history: data.historicoReproducaoPorPerfil?.[pid] || {},
+        deleted: data.historicoRemovidoPorPerfil?.[pid] || {},
+      };
+  const cloudFields = (result: PlaybackHistoryMergeResult) => isDefault
+    ? {
+        historicoReproducao: sanitizeForFirestore(result.store as unknown as Record<string, any>),
+        historicoRemovido: result.deleted,
+        historicoAtualizadoEm: serverTimestampValue(),
+      }
+    : {
+        historicoReproducaoPorPerfil: {
+          [pid]: sanitizeForFirestore(result.store as unknown as Record<string, any>),
+        },
+        historicoRemovidoPorPerfil: { [pid]: result.deleted },
+        historicoAtualizadoEm: serverTimestampValue(),
+      };
   if (typeof runTransaction === 'function') {
     try {
       const merged = await runTransaction(db, async (tx) => {
@@ -811,32 +909,32 @@ async function pushHistoryToCloud(
         let remoteDeleted: Record<string, number> = {};
         let legacyExists = false;
         if (snap.exists()) {
-          const data = snap.data() || {};
-          remoteHistory = data.historicoReproducao || data.playbackHistory || {};
-          remoteDeleted = data.historicoRemovido || {};
+          const remote = remoteFromData(snap.data() || {});
+          remoteHistory = remote.history;
+          remoteDeleted = remote.deleted;
         } else {
           // Documento legado em `users`: usa como base e migra para
           // `usuarios` nesta escrita (sem perder o histórico antigo).
           const legacySnap = await tx.get(doc(db, "users", capturedUid));
           if (legacySnap.exists()) {
             legacyExists = true;
-            const data = legacySnap.data() || {};
-            remoteHistory = data.historicoReproducao || data.playbackHistory || {};
-            remoteDeleted = data.historicoRemovido || {};
+            const remote = remoteFromData(legacySnap.data() || {});
+            remoteHistory = remote.history;
+            remoteDeleted = remote.deleted;
           }
         }
         const result = mergePlaybackHistoryStores(
           localStore,
           remoteHistory,
           mergeDeletedStores(localDeleted, remoteDeleted),
-          { currentUid: capturedUid },
+          { currentUid: capturedUid, profileId: pid },
         );
-        tx.set(userRef, {
+        tx.set(userRef, isDefault ? {
           historicoReproducao: sanitizeForFirestore(result.store as unknown as Record<string, any>),
           historicoRemovido: result.deleted,
           historicoAtualizadoEm: serverTimestampValue(),
-        }, { merge: true });
-        if (legacyExists) {
+        } : cloudFields(result), { merge: true });
+        if (legacyExists && isDefault) {
           // Mantém o documento legado em sincronia na mesma transação,
           // para cliente antigo que só leia de lá não ressuscitar item.
           tx.set(doc(db, "users", capturedUid), {
@@ -846,7 +944,7 @@ async function pushHistoryToCloud(
         }
         return result;
       });
-      if (legacyMirror) {
+      if (legacyMirror && isDefault) {
         // Espelha na coleção legada `users` SE ela existir (updateDoc
         // falha sem criar documento), para um cliente antigo que só
         // leia de lá não ressuscitar item removido. Só em flush
@@ -865,12 +963,17 @@ async function pushHistoryToCloud(
   // Último recurso (SDK/WebView sem transação): escrita direta do mapa
   // local mesclado só com os tombstones locais. mergeFields garante
   // que chaves removidas do mapa não ressuscitem no Firestore.
-  const merged = mergePlaybackHistoryStores(localStore, {}, localDeleted, { currentUid: capturedUid });
-  await setDoc(doc(db, "usuarios", capturedUid), {
-    historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
-    historicoRemovido: merged.deleted,
-  }, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
-  if (legacyMirror) {
+  const merged = mergePlaybackHistoryStores(localStore, {}, localDeleted, { currentUid: capturedUid, profileId: pid });
+  if (isDefault) {
+    await setDoc(doc(db, "usuarios", capturedUid), {
+      historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
+      historicoRemovido: merged.deleted,
+    }, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
+  } else {
+    // merge profundo: não apaga o mapa dos outros perfis.
+    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged), { merge: true });
+  }
+  if (legacyMirror && isDefault) {
     updateDoc(doc(db, "users", capturedUid), {
       historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
       historicoRemovido: merged.deleted,
@@ -879,21 +982,29 @@ async function pushHistoryToCloud(
   return merged;
 }
 
-function applyMergedHistoryLocally(merged: PlaybackHistoryMergeResult, capturedUid: string) {
-  // Mescla de novo com o local atual: save que entrou durante a
-  // transação não pode regredir ao aplicar o resultado dela.
+function applyMergedHistoryLocally(
+  merged: PlaybackHistoryMergeResult,
+  capturedUid: string,
+  profileId: string = DEFAULT_PROFILE_ID,
+) {
+  const pid = sanitizeProfileId(profileId);
+  // Mescla de novo com o local atual DO MESMO PERFIL: save que entrou
+  // durante a transação não pode regredir ao aplicar o resultado dela,
+  // e troca de perfil no meio não recebe o histórico do outro.
   const final = mergePlaybackHistoryStores(
-    getStore(),
+    getStore(pid),
     merged.store,
-    mergeDeletedStores(getDeletedStore(), merged.deleted),
-    { currentUid: capturedUid },
+    mergeDeletedStores(getDeletedStore(pid), merged.deleted),
+    { currentUid: capturedUid, profileId: pid },
   );
-  saveDeletedStore(final.deleted);
-  if (stableStringify(final.store) !== stableStringify(getStore())) {
-    persistHistoryStore(final.store);
-    try {
-      window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: final.store }));
-    } catch {}
+  saveDeletedStore(final.deleted, pid);
+  if (stableStringify(final.store) !== stableStringify(getStore(pid))) {
+    persistHistoryStore(final.store, pid);
+    if (pid === readActiveProfileId()) {
+      try {
+        window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: final.store }));
+      } catch {}
+    }
   }
   return final;
 }
@@ -912,27 +1023,34 @@ async function flushHistoryCloud(immediate: boolean): Promise<void> {
     return syncInFlight;
   }
   const capturedUid = user.uid;
+  const capturedProfileId = dirtyProfileId;
   const genAtStart = mutationGen;
   const cycleStartedAt = Date.now();
   syncInFlight = (async () => {
     try {
-      const merged = await pushHistoryToCloud(capturedUid, getStore(), getDeletedStore(), immediate);
+      const merged = await pushHistoryToCloud(capturedUid, getStore(capturedProfileId), getDeletedStore(capturedProfileId), immediate, capturedProfileId);
       retryAttempt = 0;
       if (shouldSyncForUid(capturedUid, auth?.currentUser?.uid)) {
-        const final = applyMergedHistoryLocally(merged, capturedUid);
+        const final = applyMergedHistoryLocally(merged, capturedUid, capturedProfileId);
         if (mutationGen === genAtStart && stableStringify(final.store) === stableStringify(merged.store)) {
           syncedGen = genAtStart;
-          dirtyUid = null;
-          dirtySince = 0;
+          if (dirtyProfileId === capturedProfileId) {
+            dirtyUid = null;
+            dirtySince = 0;
+          }
           persistDirtyFlag();
-        } else {
+        } else if (dirtyProfileId === capturedProfileId) {
           // Entrou save durante a transação (ou o merge local gerou
           // algo novo): próximo ciclo conta do início deste flush,
           // mantendo o teto de ~30s de atraso sem virar loop.
           if (mutationGen === genAtStart) mutationGen++;
           dirtyUid = capturedUid;
+          dirtyProfileId = capturedProfileId;
           dirtySince = cycleStartedAt;
           persistDirtyFlag();
+          scheduleHistoryCloudSync();
+        } else {
+          // Sujo agora é de outro perfil: agenda o envio dele.
           scheduleHistoryCloudSync();
         }
       }
@@ -941,7 +1059,7 @@ async function flushHistoryCloud(immediate: boolean): Promise<void> {
       // backoff; o evento `online` também força o reenvio.
       retryAttempt++;
       console.warn("[Firestore Sync] Falha ao sincronizar histórico (retry agendado):", e);
-      if (dirtyUid === capturedUid) {
+      if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
         scheduleHistoryCloudSync(playbackCloudRetryDelayMs(retryAttempt));
       }
     } finally {
@@ -986,26 +1104,29 @@ export function clearLocalPlaybackHistoryState(): void {
   }
   flushQueuedImmediate = false;
   dirtyUid = null;
+  dirtyProfileId = DEFAULT_PROFILE_ID;
   dirtySince = 0;
   mutationGen = 0;
   syncedGen = 0;
   retryAttempt = 0;
-  cachedHistoryRaw = undefined;
-  cachedHistoryStore = {};
-  historyMemoryAuthoritative = false;
-  cachedDeletedRaw = undefined;
-  cachedDeletedStore = {};
-  deletedMemoryAuthoritative = false;
+  historyCaches.clear();
+  deletedCaches.clear();
   regressionGuards.clear();
   try {
-    localStorage.removeItem(DIRTY_STORAGE_KEY);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(DIRTY_STORAGE_KEY)) localStorage.removeItem(key);
+    }
   } catch {}
 }
 
-function syncStoreToCloud(_store?: Record<string, PlaybackHistoryItem>) {
+function syncStoreToCloud(
+  _store?: Record<string, PlaybackHistoryItem>,
+  profileId: string = readActiveProfileId(),
+) {
   // O flush lê o store atual (mais novo que qualquer snapshot); aqui
   // só marca sujo e agenda pelo throttle de max-wait.
-  markHistoryDirty(auth?.currentUser?.uid, 'throttle');
+  markHistoryDirty(auth?.currentUser?.uid, 'throttle', profileId);
 }
 
 // Garante que o progresso final chegue ao Firebase mesmo se o usuário
@@ -1035,7 +1156,10 @@ export function applyRemoteHistory(
   remoteHistory: unknown,
   remoteDeletedInput?: Record<string, number> | null,
   capturedUid?: string | null,
+  profileId: string = readActiveProfileId(),
+  options?: { pushBack?: boolean },
 ): boolean {
+  const pid = sanitizeProfileId(profileId);
   const uid = capturedUid ?? auth?.currentUser?.uid ?? null;
   if (capturedUid && auth?.currentUser?.uid && !shouldSyncForUid(capturedUid, auth.currentUser.uid)) {
     return false;
@@ -1043,10 +1167,10 @@ export function applyRemoteHistory(
   const remoteDeleted: Record<string, number> =
     remoteDeletedInput && typeof remoteDeletedInput === 'object' ? remoteDeletedInput : {};
   const merged = mergePlaybackHistoryStores(
-    getStore(),
+    getStore(pid),
     remoteHistory || {},
-    mergeDeletedStores(getDeletedStore(), remoteDeleted),
-    { currentUid: uid },
+    mergeDeletedStores(getDeletedStore(pid), remoteDeleted),
+    { currentUid: uid, profileId: pid },
   );
   const finalMerged = merged.store;
   const pruned = merged.pruned;
@@ -1057,13 +1181,15 @@ export function applyRemoteHistory(
   if (capturedUid && auth?.currentUser?.uid && !shouldSyncForUid(capturedUid, auth.currentUser.uid)) {
     return false;
   }
-  saveDeletedStore(merged.deleted);
-  persistHistoryStore(finalMerged);
-  try {
-    window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: finalMerged }));
-  } catch {}
+  saveDeletedStore(merged.deleted, pid);
+  persistHistoryStore(finalMerged, pid);
+  if (pid === readActiveProfileId()) {
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: finalMerged }));
+    } catch {}
+  }
 
-  if (!uid) return true;
+  if (!uid || options?.pushBack === false) return true;
   // Se o merge difere da nuvem (progresso offline mais novo, formato
   // legado migrado, tombstone local), empurra de volta pela
   // transação — é assim que o progresso feito offline/fechado
@@ -1074,10 +1200,10 @@ export function applyRemoteHistory(
     stableStringify(finalMerged) !== stableStringify(remoteCanonical) ||
     stableStringify(merged.deleted) !== stableStringify(capDeletedStore(remoteDeleted));
   if (purgedGhostFromCloud || filteredRemoteByTombstone || pruned.length > 0) {
-    markHistoryDirty(uid, 'immediate');
+    markHistoryDirty(uid, 'immediate', pid);
   } else if (differsFromCloud) {
-    markHistoryDirty(uid, 'immediate');
-  } else if (dirtyUid === uid) {
+    markHistoryDirty(uid, 'immediate', pid);
+  } else if (dirtyUid === uid && dirtyProfileId === pid) {
     // Nuvem já tem tudo: a flag suja era de algo já sincronizado.
     syncedGen = mutationGen;
     dirtyUid = null;
@@ -1109,11 +1235,28 @@ export async function fetchHistoryFromCloud(): Promise<void> {
       return;
     }
     const data = snap.data() || {};
+    const activeProfileId = readActiveProfileId();
     applyRemoteHistory(
       data.historicoReproducao || data.playbackHistory || {},
       data.historicoRemovido || {},
       capturedUid,
+      DEFAULT_PROFILE_ID,
+      { pushBack: activeProfileId === DEFAULT_PROFILE_ID },
     );
+    // Outros perfis: mescla no escopo local deles (troca rápida já
+    // encontra o onde-parei), sem empurrar de volta por eles.
+    const byProfile = data.historicoReproducaoPorPerfil || {};
+    const deletedByProfile = data.historicoRemovidoPorPerfil || {};
+    for (const pid of Object.keys(byProfile)) {
+      if (!stillSameUser()) return;
+      applyRemoteHistory(
+        byProfile[pid] || {},
+        deletedByProfile[pid] || {},
+        capturedUid,
+        pid,
+        { pushBack: activeProfileId === sanitizeProfileId(pid) },
+      );
+    }
   } catch (e) {
     // Offline no fetch: mantém local + flag suja; `online` reenvia.
     console.warn("[Firestore Fetch] Erro ao baixar histórico:", e);
@@ -1123,13 +1266,17 @@ export async function fetchHistoryFromCloud(): Promise<void> {
 function saveStore(
   store: Record<string, PlaybackHistoryItem>,
   options?: { immediate?: boolean },
+  profileId: string = readActiveProfileId(),
 ) {
+  const pid = sanitizeProfileId(profileId);
   // Persistência local falhando não bloqueia despacho nem nuvem.
-  persistHistoryStore(store);
-  try {
-    window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: store }));
-  } catch {}
-  markHistoryDirty(auth?.currentUser?.uid, options?.immediate ? 'immediate' : 'throttle');
+  persistHistoryStore(store, pid);
+  if (pid === readActiveProfileId()) {
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:history_updated", { detail: store }));
+    } catch {}
+  }
+  markHistoryDirty(auth?.currentUser?.uid, options?.immediate ? 'immediate' : 'throttle', pid);
 }
 
 // Cache por temporada: "última temporada da série" não muda com frequência.
@@ -1165,7 +1312,7 @@ function fetchSeriesFinale(tmdbId: number): Promise<{ season: number; episodeCou
 
 /** Remove a série do histórico/Continue Assistindo somente se o episódio finalizado
  *  for o último da última temporada (séries com várias temporadas continuam lá). */
-function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number; season?: number; episode?: number }, key: string): void {
+function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number; season?: number; episode?: number }, key: string, profileId: string = readActiveProfileId()): void {
   const tmdbId = Number(item.tmdbId || item.id);
   const season = Number(item.season);
   const episode = Number(item.episode);
@@ -1175,7 +1322,7 @@ function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number;
     .then(finale => {
       if (!finale) return;
       if (season === finale.season && episode >= finale.episodeCount) {
-        const store = { ...getStore() };
+        const store = { ...getStore(profileId) };
         let removed = false;
         for (const entryKey of Object.keys(store)) {
           const entry = store[entryKey];
@@ -1189,9 +1336,9 @@ function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number;
         if (removed) {
           // Tombstone: sem ele, o merge com a nuvem ressuscita a série
           // finalizada no próximo fetch.
-          markAsDeletedLocally(item.id, 'series');
-          if (item.tmdbId) markAsDeletedLocally(item.tmdbId, 'series');
-          saveStore(store, { immediate: true });
+          markAsDeletedLocally(item.id, 'series', null, null, profileId);
+          if (item.tmdbId) markAsDeletedLocally(item.tmdbId, 'series', null, null, profileId);
+          saveStore(store, { immediate: true }, profileId);
         }
       }
     })
@@ -1249,7 +1396,10 @@ export function savePlaybackProgress(item: {
   const hasSeasonEpisode = effectiveType === 'series' && isValidSeasonEpisode(item.season, item.episode);
   const season = hasSeasonEpisode ? Number(item.season) : undefined;
   const episode = hasSeasonEpisode ? Number(item.episode) : undefined;
-  const store = { ...getStore() };
+  // Perfil capturado no save: troca de perfil no meio não grava o
+  // progresso deste título no histórico do outro perfil.
+  const profileId = readActiveProfileId();
+  const store = { ...getStore(profileId) };
   const key = makeHistoryKey(canonicalId, effectiveType);
   const episodeKey = hasSeasonEpisode
     ? playbackEpisodeKey(canonicalId, effectiveType, season, episode)
@@ -1277,18 +1427,18 @@ export function savePlaybackProgress(item: {
         removed = true;
       }
     }
-    markAsDeletedLocally(canonicalId, effectiveType);
+    markAsDeletedLocally(canonicalId, effectiveType, null, null, profileId);
     if (String(item.id) !== String(canonicalId)) {
-      markAsDeletedLocally(item.id, effectiveType);
+      markAsDeletedLocally(item.id, effectiveType, null, null, profileId);
     }
     if (removed || isPlaybackHistoryCloudDirty()) {
-      saveStore(store, { immediate: true });
+      saveStore(store, { immediate: true }, profileId);
     } else {
       // Já tombstonado e sincronizado: saves repetidos nos créditos
       // não viram spam de escrita na nuvem, mas o tombstone local
       // continua registrado para o próximo merge.
-      persistHistoryStore(store);
-      syncStoreToCloud(store);
+      persistHistoryStore(store, profileId);
+      syncStoreToCloud(store, profileId);
     }
     return;
   }
@@ -1307,7 +1457,7 @@ export function savePlaybackProgress(item: {
   // explícito e episódio não concluído, logo após a abertura. Não
   // sobrescreve o ponto bom; rewind intencional que persiste por
   // ~30s de saves é liberado (reassistir continua funcionando).
-  const guardKey = episodeKey || key;
+  const guardKey = `${profileId}:${episodeKey || key}`;
   if (
     existing && !item.explicitSeek && !existing.completed && !isCompleted &&
     isAbruptProgressRegression(existing.currentTime, currentTime)
@@ -1327,9 +1477,9 @@ export function savePlaybackProgress(item: {
     regressionGuards.delete(guardKey);
   }
 
-  unmarkAsDeletedLocally(canonicalId, effectiveType, season, episode);
+  unmarkAsDeletedLocally(canonicalId, effectiveType, season, episode, profileId);
   if (String(item.id) !== String(canonicalId)) {
-    unmarkAsDeletedLocally(item.id, effectiveType, season, episode);
+    unmarkAsDeletedLocally(item.id, effectiveType, season, episode, profileId);
   }
   // Remove cópias irmãs (ex.: salvas antes com imdbId "tt..." ou id
   // interno diferente do tmdbId), migrando as entradas de episódio
@@ -1396,6 +1546,7 @@ export function savePlaybackProgress(item: {
     serverKey: item.serverKey || existing?.serverKey || pointerEntry?.serverKey,
     completed: isCompleted,
     uid: auth?.currentUser?.uid || existing?.uid || pointerEntry?.uid,
+    profileId,
     // Monotônico por título: saves de episódios diferentes no mesmo ms
     // não podem empatar no updatedAt (o desempate por currentTime da
     // migração ressuscitaria o episódio anterior como pointer).
@@ -1411,18 +1562,18 @@ export function savePlaybackProgress(item: {
   for (const prunedItem of pruned) {
     const prunedType = normalizeHistoryMediaType(prunedItem.type || prunedItem.mediaType);
     if (prunedTitleKeySet.has(playbackTitleKey(prunedItem.id, prunedType))) {
-      markAsDeletedLocally(prunedItem.id, prunedType);
-      if (prunedItem.tmdbId) markAsDeletedLocally(prunedItem.tmdbId, prunedType);
+      markAsDeletedLocally(prunedItem.id, prunedType, null, null, profileId);
+      if (prunedItem.tmdbId) markAsDeletedLocally(prunedItem.tmdbId, prunedType, null, null, profileId);
     } else if (prunedType === 'series' && isValidSeasonEpisode(prunedItem.season, prunedItem.episode)) {
-      markAsDeletedLocally(prunedItem.id, prunedType, prunedItem.season, prunedItem.episode);
+      markAsDeletedLocally(prunedItem.id, prunedType, prunedItem.season, prunedItem.episode, profileId);
     }
   }
   // Transição para concluído sobe na hora (outro aparelho não pode
   // retomar nos créditos); saves comuns vão pelo throttle de 30s.
-  saveStore(prunedStore, { immediate: isCompleted && !existing?.completed });
+  saveStore(prunedStore, { immediate: isCompleted && !existing?.completed }, profileId);
 
   if (isCompleted && effectiveType === 'series') {
-    maybeRemoveFinishedSeries({ ...item, id: canonicalId, season, episode }, key);
+    maybeRemoveFinishedSeries({ ...item, id: canonicalId, season, episode }, key, profileId);
   }
 }
 
@@ -1584,8 +1735,8 @@ export function removePlaybackItem(
   const normalizedType = type ? normalizeHistoryMediaType(type) : undefined;
   const targetKey = normalizedType ? makeHistoryKey(targetIdStr, normalizedType) : null;
   const episodeOnly = isValidSeasonEpisode(season, episode) && normalizedType !== 'movie';
-
-  const store = { ...getStore() };
+  const profileId = readActiveProfileId();
+  const store = { ...getStore(profileId) };
   const removedEntryIds: Array<{ id: string; type: 'movie' | 'series' }> = [];
 
   for (const key of Object.keys(store)) {
@@ -1626,26 +1777,26 @@ export function removePlaybackItem(
   }
 
   if (episodeOnly) {
-    markAsDeletedLocally(targetIdStr, 'series', season, episode);
+    markAsDeletedLocally(targetIdStr, 'series', season, episode, profileId);
     if (extraTmdbStr && extraTmdbStr !== targetIdStr) {
-      markAsDeletedLocally(extraTmdbStr, 'series', season, episode);
+      markAsDeletedLocally(extraTmdbStr, 'series', season, episode, profileId);
     }
     // Reconstrói pointers a partir dos episódios sobreviventes.
     const rebuilt = migratePlaybackHistoryStore(Object.values(store));
-    saveStore(rebuilt, { immediate: true });
+    saveStore(rebuilt, { immediate: true }, profileId);
     return;
   }
 
-  markAsDeletedLocally(targetIdStr, normalizedType);
+  markAsDeletedLocally(targetIdStr, normalizedType, null, null, profileId);
   if (extraTmdbStr && extraTmdbStr !== targetIdStr) {
-    markAsDeletedLocally(extraTmdbStr, normalizedType);
+    markAsDeletedLocally(extraTmdbStr, normalizedType, null, null, profileId);
   }
   // Tombstone por id/tmdb de cada entrada removida (cópias irmãs com
   // id interno/imdb não podem ressuscitar pelo merge).
   for (const removed of removedEntryIds) {
-    markAsDeletedLocally(removed.id, removed.type);
+    markAsDeletedLocally(removed.id, removed.type, null, null, profileId);
   }
-  saveStore(store, { immediate: true });
+  saveStore(store, { immediate: true }, profileId);
 }
 
 /**
@@ -1670,7 +1821,8 @@ export function markPlaybackEpisodeCompleted(
     if (v !== undefined && v !== null && String(v).trim() !== "") candidateIds.add(String(v));
   }
   if (!candidateIds.size && !extra?.imdbId) return false;
-  const store = { ...getStore() };
+  const profileId = readActiveProfileId();
+  const store = { ...getStore(profileId) };
   let entry: PlaybackHistoryItem | undefined;
   for (const candidate of Object.values(store)) {
     if (!candidate) continue;
@@ -1695,6 +1847,7 @@ export function markPlaybackEpisodeCompleted(
     currentTime: duration > 0 ? duration : entry.currentTime,
     progressPercent: duration > 0 ? 100 : entry.progressPercent,
     uid: auth?.currentUser?.uid || entry.uid,
+    profileId,
     updatedAt: Math.max(Date.now(), (entry.updatedAt || 0) + 1),
   };
   store[playbackEpisodeKey(canonicalId, 'series', season, episode)] = completedItem;
@@ -1707,11 +1860,12 @@ export function markPlaybackEpisodeCompleted(
   }
   // Sem tombstone: só desfaz um tombstone antigo deste episódio, p/ o
   // merge com a nuvem não apagar o marcador recém-gravado.
-  unmarkAsDeletedLocally(canonicalId, 'series', season, episode);
-  saveStore(store, { immediate: true });
+  unmarkAsDeletedLocally(canonicalId, 'series', season, episode, profileId);
+  saveStore(store, { immediate: true }, profileId);
   maybeRemoveFinishedSeries(
     { id: canonicalId, tmdbId: entry.tmdbId, season: Number(season), episode: Number(episode) },
     titleKey,
+    profileId,
   );
   return true;
 }

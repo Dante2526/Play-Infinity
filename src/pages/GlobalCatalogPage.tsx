@@ -16,6 +16,7 @@ import {
   FALLBACK_POSTER_IMAGE
 } from "../services/tmdb";
 import { getAllCatalogItems } from "../services/favorites";
+import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 import { OnPlayHandler } from "../types";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -48,6 +49,11 @@ export function GlobalCatalogPage({
   );
 
   const [items, setItems] = useState<CatalogItem[]>(initialLocalItems);
+  const kidsProfile = useKidsProfile();
+  const visibleItems = React.useMemo(
+    () => filterForKidsProfile<CatalogItem>(items, kidsProfile),
+    [items, kidsProfile],
+  );
   const [loading, setLoading] = useState<boolean>(initialLocalItems.length === 0);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [totalPages, setTotalPages] = useState<number>(500);
@@ -281,10 +287,10 @@ export function GlobalCatalogPage({
               <div key={i} className="aspect-[2/3] rounded-xl bg-neutral-900/60 animate-pulse border border-neutral-800/60" />
             ))}
           </div>
-        ) : items.length > 0 ? (
+        ) : visibleItems.length > 0 ? (
           <section ref={gridSectionRef} className="space-y-8 scroll-mt-20">
             <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
-              {items.map((item, idx) => (
+              {visibleItems.map((item, idx) => (
                 <div 
                   key={`cat-${item.type}-${item.id}-${idx}`} 
                   tabIndex={0} 

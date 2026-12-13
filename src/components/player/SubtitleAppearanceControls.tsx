@@ -24,6 +24,7 @@ const SIZE_OPTIONS: Array<{ value: SubtitleFontSize; label: string; aria: string
   { value: "medium", label: "M", aria: "Legenda média" },
   { value: "large", label: "G", aria: "Legenda grande" },
   { value: "xlarge", label: "GG", aria: "Legenda extra grande" },
+  { value: "xxlarge", label: "GGG", aria: "Legenda bem grande" },
 ];
 
 const BACKGROUND_OPTIONS: Array<{ value: SubtitleBackground; label: string }> = [
@@ -95,7 +96,7 @@ export const SubtitleAppearanceControls = React.memo(function SubtitleAppearance
         <span
           style={{
             ...subtitleAppearanceStyle(prefs),
-            fontSize: { small: 12, medium: 14, large: 17, xlarge: 20 }[prefs.fontSize],
+            fontSize: { small: 12, medium: 14, large: 17, xlarge: 20, xxlarge: 24 }[prefs.fontSize],
           }}
         >
           Exemplo de legenda

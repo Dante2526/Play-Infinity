@@ -1,0 +1,397 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  WatchPartyError,
+  createWatchRoom,
+  joinWatchRoom,
+  leaveWatchRoom,
+  publishWatchRoom,
+  subscribeWatchRoom,
+} from "../services/watchParty";
+import {
+  WATCH_PARTY_PENDING_KEY,
+  buildPartyLink,
+  decideGuestSync,
+  hostStateFromLocal,
+  isRoomStale,
+  mediaIdentityKey,
+  nextRev,
+  normalizePartyCode,
+  shouldPublishHostState,
+  type LocalPlaybackSnapshot,
+  type WatchPartyMedia,
+  type WatchPartyPlaybackState,
+  type WatchPartyRole,
+  type WatchRoom,
+} from "../services/watchPartyLogic";
+
+// Orquestração da watch party dentro do VideoPlayerModal.
+//
+// - Anfitrião: poll de 1s do estado local (refs do modal); publica só
+//   em ação (play/pause/seek/episódio/servidor/título) ou heartbeat.
+//   Nenhum handler do player é tocado — solo e sala usam o mesmo fluxo.
+// - Convidado: onSnapshot + reavaliação a cada 2s com a decisão pura
+//   (decideGuestSync); aplica seek/play/pause pelo mesmo postMessage
+//   da skin e episódio/servidor/título pelos handlers existentes.
+// - Qualquer falha (regras não publicadas, rede, sala expirada) vira
+//   aviso no painel e o player segue solo: nada aqui bloqueia, mostra
+//   spinner ou tela preta.
+
+export interface UseWatchPartyDeps {
+  isOpen: boolean;
+  /** Código vindo do link ?party= (App) — entra automaticamente. */
+  initialPartyCode?: string;
+  media: WatchPartyMedia;
+  getLocalState: () => LocalPlaybackSnapshot;
+  applySeek: (positionSec: number) => void;
+  applyPlay: () => void;
+  applyPause: () => void;
+  switchEpisode: (season: number, episode: number) => void;
+  switchServer: (serverKey: string) => void;
+  /** Troca de título (ou temporada+episódio) seguindo a sala. */
+  switchTitle: (room: WatchRoom) => void;
+  /** Servidor do anfitrião é utilizável aqui? ("quando possível") */
+  canFollowHostServer: (hostServerKey: string) => boolean;
+}
+
+export type WatchPartyStatus = "idle" | "busy" | "host" | "guest";
+
+export interface WatchPartyUi {
+  status: WatchPartyStatus;
+  code: string | null;
+  link: string | null;
+  room: WatchRoom | null;
+  role: WatchPartyRole | null;
+  error: string | null;
+  notice: string | null;
+  create: () => Promise<void>;
+  join: (codeInput: string) => Promise<void>;
+  leave: () => Promise<void>;
+}
+
+const readPendingCode = (): string | null => {
+  try {
+    return normalizePartyCode(sessionStorage.getItem(WATCH_PARTY_PENDING_KEY));
+  } catch {
+    return null;
+  }
+};
+const writePendingCode = (code: string | null) => {
+  try {
+    if (code) sessionStorage.setItem(WATCH_PARTY_PENDING_KEY, code);
+    else sessionStorage.removeItem(WATCH_PARTY_PENDING_KEY);
+  } catch {
+    // sessionStorage indisponível: a sala continua nesta montagem.
+  }
+};
+
+export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
+  const depsRef = useRef(deps);
+  depsRef.current = deps;
+
+  const [status, setStatus] = useState<WatchPartyStatus>("idle");
+  const [code, setCode] = useState<string | null>(null);
+  const [room, setRoom] = useState<WatchRoom | null>(null);
+  const [role, setRole] = useState<WatchPartyRole | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const codeRef = useRef<string | null>(null);
+  const roleRef = useRef<WatchPartyRole | null>(null);
+  const roomRef = useRef<WatchRoom | null>(null);
+  const roomReceivedAtRef = useRef(0);
+  const revRef = useRef(0);
+  const lastPublishedRef = useRef<WatchPartyPlaybackState | null>(null);
+  const lastPublishedMediaKeyRef = useRef("");
+  const publishBackoffUntilRef = useRef(0);
+  const publishInFlightRef = useRef(false);
+  const forceSyncRef = useRef(false);
+  const lastSeekAtRef = useRef(0);
+  const attemptedTitleKeyRef = useRef("");
+  const attemptedEpisodeKeyRef = useRef("");
+  const attemptedServerKeyRef = useRef("");
+  const autoJoinAttemptedRef = useRef("");
+  const leavingRef = useRef(false);
+
+  const resetLocal = useCallback((message?: string) => {
+    codeRef.current = null;
+    roleRef.current = null;
+    roomRef.current = null;
+    lastPublishedRef.current = null;
+    lastPublishedMediaKeyRef.current = "";
+    forceSyncRef.current = false;
+    attemptedTitleKeyRef.current = "";
+    attemptedEpisodeKeyRef.current = "";
+    attemptedServerKeyRef.current = "";
+    setCode(null);
+    setRoom(null);
+    setRole(null);
+    setStatus("idle");
+    if (message) setNotice(message);
+  }, []);
+
+  const enterRoom = useCallback((nextCode: string, nextRole: WatchPartyRole, nextRoom: WatchRoom) => {
+    codeRef.current = nextCode;
+    roleRef.current = nextRole;
+    roomRef.current = nextRoom;
+    roomReceivedAtRef.current = Date.now();
+    revRef.current = nextRoom.state.rev;
+    if (nextRole === "host") {
+      // Retomando a própria sala: o próximo publish sai do estado atual.
+      lastPublishedRef.current = null;
+      lastPublishedMediaKeyRef.current = "";
+    } else {
+      forceSyncRef.current = true;
+      attemptedTitleKeyRef.current = "";
+      attemptedEpisodeKeyRef.current = "";
+      attemptedServerKeyRef.current = "";
+      lastSeekAtRef.current = 0;
+    }
+    setCode(nextCode);
+    setRoom(nextRoom);
+    setRole(nextRole);
+    setStatus(nextRole);
+    setError(null);
+    setNotice(null);
+  }, []);
+
+  const create = useCallback(async () => {
+    if (codeRef.current) return;
+    setStatus("busy");
+    setError(null);
+    setNotice(null);
+    try {
+      const d = depsRef.current;
+      const { code: createdCode, room: createdRoom } = await createWatchRoom({
+        media: d.media,
+        local: d.getLocalState(),
+      });
+      enterRoom(createdCode, "host", createdRoom);
+      lastPublishedRef.current = createdRoom.state;
+      lastPublishedMediaKeyRef.current = mediaIdentityKey(createdRoom.media);
+    } catch (err) {
+      setStatus("idle");
+      setError(err instanceof WatchPartyError ? err.message : "Não foi possível criar a sala agora.");
+    }
+  }, [enterRoom]);
+
+  const join = useCallback(async (codeInput: string) => {
+    const normalized = normalizePartyCode(codeInput);
+    if (!normalized) {
+      setError("Código inválido. Confira e tente de novo.");
+      return;
+    }
+    if (codeRef.current === normalized) return;
+    setStatus("busy");
+    setError(null);
+    setNotice(null);
+    try {
+      const { room: joinedRoom, role: joinedRole } = await joinWatchRoom(normalized);
+      enterRoom(normalized, joinedRole, joinedRoom);
+    } catch (err) {
+      setStatus(codeRef.current ? (roleRef.current ?? "idle") : "idle");
+      setError(err instanceof WatchPartyError ? err.message : "Não foi possível entrar na sala agora.");
+    }
+  }, [enterRoom]);
+
+  const leave = useCallback(async () => {
+    const currentCode = codeRef.current;
+    const currentRole = roleRef.current;
+    writePendingCode(null);
+    resetLocal();
+    setError(null);
+    setNotice(null);
+    if (currentCode && currentRole) await leaveWatchRoom(currentCode, currentRole);
+  }, [resetLocal]);
+
+  // Entrada automática: link ?party= (prop) ou sala pendente de uma
+  // troca de título que remontou o modal. Uma tentativa por código.
+  useEffect(() => {
+    if (!deps.isOpen || codeRef.current) return;
+    const target = normalizePartyCode(deps.initialPartyCode) ?? readPendingCode();
+    if (!target || autoJoinAttemptedRef.current === target) return;
+    autoJoinAttemptedRef.current = target;
+    void join(target);
+  }, [deps.isOpen, deps.initialPartyCode, join]);
+
+  // Assinatura da sala: participantes/estado em tempo real.
+  useEffect(() => {
+    if (!code) return;
+    const unsubscribe = subscribeWatchRoom(
+      code,
+      (nextRoom) => {
+        if (!nextRoom) {
+          if (codeRef.current === code && !leavingRef.current) {
+            writePendingCode(null);
+            resetLocal(roleRef.current === "host" ? undefined : "A sala foi encerrada pelo anfitrião.");
+          }
+          return;
+        }
+        roomRef.current = nextRoom;
+        roomReceivedAtRef.current = Date.now();
+        revRef.current = Math.max(revRef.current, nextRoom.state.rev);
+        setRoom(nextRoom);
+      },
+      (err) => {
+        // Degrada gracioso: aviso no painel, reprodução intacta.
+        setError(err.message);
+      },
+    );
+    return unsubscribe;
+  }, [code, resetLocal]);
+
+  // Anfitrião: publica ações + heartbeat (poll leve, sem tocar nos
+  // handlers do player).
+  useEffect(() => {
+    if (status !== "host" || !code) return;
+    const publish = async () => {
+      if (publishInFlightRef.current || Date.now() < publishBackoffUntilRef.current) return;
+      const d = depsRef.current;
+      if (!d.isOpen) return;
+      const local = d.getLocalState();
+      const localMediaKey = mediaIdentityKey(d.media);
+      const decision = shouldPublishHostState({
+        previous: lastPublishedRef.current,
+        previousMediaKey: lastPublishedMediaKeyRef.current,
+        local,
+        localMediaKey,
+        nowMs: Date.now(),
+      });
+      if (!decision.publish) return;
+      const state = hostStateFromLocal(local, nextRev(roomRef.current?.state.rev ?? 0, revRef.current), Date.now());
+      publishInFlightRef.current = true;
+      try {
+        await publishWatchRoom({ code, media: d.media, state });
+        revRef.current = state.rev;
+        lastPublishedRef.current = state;
+        lastPublishedMediaKeyRef.current = localMediaKey;
+        setError(null);
+      } catch (err) {
+        // Backoff: regras/rede fora do ar não viram martelada de escrita.
+        publishBackoffUntilRef.current = Date.now() + 30_000;
+        setError(err instanceof WatchPartyError ? err.message : "Sala sem sincronizar agora; o player segue normal.");
+      } finally {
+        publishInFlightRef.current = false;
+      }
+    };
+    const timer = setInterval(() => void publish(), 1000);
+    void publish();
+    return () => clearInterval(timer);
+  }, [status, code]);
+
+  // Convidado: aplica a decisão pura a cada snapshot e reavalia a cada
+  // 2s (drift/cooldown sem leituras extras do Firestore).
+  useEffect(() => {
+    if (status !== "guest" || !code) return;
+    const evaluate = () => {
+      const currentRoom = roomRef.current;
+      const d = depsRef.current;
+      if (!currentRoom || !d.isOpen) return;
+      const nowMs = Date.now();
+      const decision = decideGuestSync({
+        room: currentRoom,
+        receivedAtMs: roomReceivedAtRef.current,
+        nowMs,
+        localMedia: d.media,
+        local: d.getLocalState(),
+        forceSync: forceSyncRef.current,
+        serverFollowAllowed: d.canFollowHostServer(currentRoom.state.serverKey),
+        lastSeekAtMs: lastSeekAtRef.current,
+        attemptedTitleKey: attemptedTitleKeyRef.current,
+        attemptedEpisodeKey: attemptedEpisodeKeyRef.current,
+        attemptedServerKey: attemptedServerKeyRef.current,
+      });
+      if (decision.status === "expired") {
+        writePendingCode(null);
+        resetLocal("Esta sala expirou. Peça um código novo ao anfitrião.");
+        return;
+      }
+      setNotice(
+        decision.status === "host-away" || isRoomStale(currentRoom, nowMs)
+          ? "Anfitrião ausente — você segue assistindo normalmente."
+          : decision.status === "switching"
+            ? "Entrando no título/episódio do anfitrião…"
+            : null,
+      );
+      for (const action of decision.actions) {
+        switch (action.type) {
+          case "switch-title":
+            attemptedTitleKeyRef.current = mediaIdentityKey(currentRoom.media);
+            // Se a troca remontar o modal, a sala pendente reentra só.
+            writePendingCode(currentRoom.code);
+            d.switchTitle(currentRoom);
+            break;
+          case "switch-episode": {
+            attemptedEpisodeKeyRef.current =
+              `${mediaIdentityKey(currentRoom.media)}:s${action.season}e${action.episode}`;
+            const local = d.getLocalState();
+            if (local.season === action.season || action.episode === 1) {
+              d.switchEpisode(action.season, action.episode);
+            } else {
+              // Temporada+episódio de uma vez: reabre no alvo (handlers
+              // existentes só trocam temporada p/ o episódio 1).
+              writePendingCode(currentRoom.code);
+              d.switchTitle(currentRoom);
+            }
+            break;
+          }
+          case "switch-server":
+            attemptedServerKeyRef.current =
+              `${mediaIdentityKey(currentRoom.media)}:s${currentRoom.state.season}e${currentRoom.state.episode}:${action.serverKey}`;
+            d.switchServer(action.serverKey);
+            break;
+          case "seek":
+            lastSeekAtRef.current = nowMs;
+            d.applySeek(action.positionSec);
+            break;
+          case "play":
+            d.applyPlay();
+            break;
+          case "pause":
+            d.applyPause();
+            break;
+        }
+      }
+      // Primeira sincronização só é consumida quando o player local já
+      // confirmou reprodução/duração e está em dia: seek de entrada
+      // pode se perder antes do metadata e precisa poder repetir.
+      if (forceSyncRef.current && decision.status === "synced") {
+        const local = d.getLocalState();
+        if (local.hasPlayed || local.durationSec > 0) {
+          forceSyncRef.current = false;
+          writePendingCode(null);
+        }
+      }
+    };
+    evaluate();
+    const timer = setInterval(evaluate, 2000);
+    return () => clearInterval(timer);
+  }, [status, code, room, resetLocal]);
+
+  // Fechar o player sai da sala (anfitrião encerra). Best-effort: a
+  // expiração cobre fechamento abrupto do app/aba. A saída é adiada e
+  // cancelada se o efeito remontar (StrictMode em dev simula
+  // desmontagem sem fechar o player de verdade).
+  const pendingLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (pendingLeaveTimerRef.current) {
+      clearTimeout(pendingLeaveTimerRef.current);
+      pendingLeaveTimerRef.current = null;
+      leavingRef.current = false;
+    }
+    return () => {
+      const currentCode = codeRef.current;
+      const currentRole = roleRef.current;
+      if (!currentCode || !currentRole) return;
+      leavingRef.current = true;
+      pendingLeaveTimerRef.current = setTimeout(() => {
+        void leaveWatchRoom(currentCode, currentRole);
+      }, 1500);
+    };
+  }, []);
+
+  const link = code && typeof window !== "undefined"
+    ? buildPartyLink(window.location.origin, code)
+    : null;
+
+  return { status, code, link, room, role, error, notice, create, join, leave };
+}

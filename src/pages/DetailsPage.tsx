@@ -75,6 +75,8 @@ import {
   getTrailer,
   getTrailerList,
   getSimilarRecommendations,
+  getSimilarTitles,
+  mergeSimilarResults,
   TrailerVideo
 } from "../services/tmdb";
 
@@ -340,6 +342,8 @@ import {
   getInitialUnwatchedSeason
 } from "../services/watchedEpisodes";
 import { getEpisodeResume, getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
+import { isKidsProfileActive } from "../services/profiles";
+import { certificationAge, extractTmdbCertification, KIDS_MAX_CERTIFICATION_AGE, PROFILES_UPDATED_EVENT } from "../services/profileScope";
 import {
   findHistoryEntry,
   formatRemainingTime,
@@ -586,9 +590,13 @@ export function DetailsPage({
 
         // Trailer/recomendações: reaproveita append_to_response=videos,recommendations
         // do mesmo RTT de resolveCardIdentity (3 RTTs → 1 RTT) e só faz fallback se ausentes.
+        // "Parecido com esse": recommendations primeiro; se vier curto (<8),
+        // complementa com TMDB /similar (mesmo proxy/cache), sem duplicar.
         let trailers: any[] = [];
-        let recommendations: any = null;
+        let similarRaw: TMDBItem[] = [];
+        let similarType: 'movie' | 'tv' = requestedType;
         if (identity.corrected || identity.detailsOk) {
+          similarType = identity.type;
           const appendedVideos = Array.isArray(details?.videos?.results)
             ? rankAndFormatTrailerVideos(details!.videos!.results!)
             : null;
@@ -605,7 +613,13 @@ export function DetailsPage({
               : getSimilarRecommendations(identity.id, identity.type).catch(() => null)
           ]);
           trailers = t;
-          recommendations = r;
+          const recResults: TMDBItem[] = Array.isArray(r?.results) ? r.results : [];
+          if (recResults.length < 8) {
+            const similar = await getSimilarTitles(identity.id, identity.type).catch(() => null);
+            similarRaw = mergeSimilarResults(recResults, similar?.results, identity.id, 20);
+          } else {
+            similarRaw = mergeSimilarResults(recResults, [], identity.id, 20);
+          }
         }
 
         if (isMounted) {
@@ -618,28 +632,36 @@ export function DetailsPage({
             setTrailerVideo(null);
           }
 
-          if (recommendations && Array.isArray(recommendations.results) && recommendations.results.length > 0) {
-            const formattedRecs: CatalogItem[] = recommendations.results
-              .filter((r: any) => r.poster_path && r.id !== Number(targetId))
-              .slice(0, 10)
-              .map((r: any) => ({
+          // Só entra título parecido de verdade (TMDB), com pôster e
+          // disponível no catálogo (blacklist/snapshot) — sem preencher
+          // com item genérico nem inventar ano/nota.
+          const formattedRecs: CatalogItem[] = similarRaw
+            .filter((r: TMDBItem) => r.poster_path && (r.title || r.name) &&
+              r.id !== Number(targetId) &&
+              isMediaAvailable({ id: r.id, title: r.title || r.name }))
+            .slice(0, 10)
+            .map((r: TMDBItem) => {
+              const isSeries = r.media_type ? r.media_type === 'tv' : similarType === 'tv';
+              const year = parseInt((r.release_date || r.first_air_date || '').substring(0, 4), 10);
+              return {
                 id: r.id,
                 tmdbId: r.id,
-                title: r.title || r.name || 'Título Semelhante',
-                type: (r.media_type === 'tv' || item.type === 'series') ? 'series' : 'movie',
+                title: r.title || r.name || '',
+                type: isSeries ? 'series' as const : 'movie' as const,
                 imageUrl: formatImageUrl(r.poster_path, 'w500'),
                 posterUrl: formatImageUrl(r.poster_path, 'w500'),
                 backdropUrl: r.backdrop_path ? formatResponsiveBackdropUrl(r.backdrop_path) : formatImageUrl(r.poster_path, 'w500'),
                 synopsis: r.overview || '',
-                year: r.release_date ? parseInt(r.release_date.substring(0, 4)) : r.first_air_date ? parseInt(r.first_air_date.substring(0, 4)) : 2024,
-                rating: r.vote_average ? `${r.vote_average.toFixed(1)} ★` : '8.5 ★',
-                genres: [],
-                match: Math.round((r.vote_average || 8) * 10)
-              }));
-            setTmdbSimilar(formattedRecs);
-          } else {
-            setTmdbSimilar([]);
-          }
+                year: Number.isInteger(year) && year > 0 ? year : undefined,
+                rating: r.vote_average ? `${r.vote_average.toFixed(1)} ★` : undefined,
+                genres: getGenreNames(r.genre_ids || []),
+                match: r.vote_average ? Math.round(r.vote_average * 10) : undefined,
+                playerUrl: isSeries
+                  ? `https://v1.watchplay.shop/tvshow/${r.id}/1/1`
+                  : `https://v1.watchplay.shop/movie/${r.id}`,
+              };
+            });
+          setTmdbSimilar(formattedRecs);
 
           setLoadingTrailer(false);
         }
@@ -991,7 +1013,24 @@ export function DetailsPage({
     ? (item.playerUrl || `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/1`)
     : (item.playerUrl || `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`);
 
+  // Perfil criança: classificação TMDB acima do teto bloqueia a
+  // reprodução aqui (mesmo se chegou por link/busca). Sem classificação
+  // conhecida, não bloqueia só por ausência de dado.
+  const [kidsProfile, setKidsProfile] = useState<boolean>(() => isKidsProfileActive());
+  useEffect(() => {
+    const syncKids = () => setKidsProfile(isKidsProfileActive());
+    window.addEventListener(PROFILES_UPDATED_EVENT, syncKids);
+    return () => window.removeEventListener(PROFILES_UPDATED_EVENT, syncKids);
+  }, []);
+  const certification = extractTmdbCertification(tmdbDetails) || item.certification || null;
+  const certificationYears = certificationAge(certification);
+  const kidsBlocked =
+    kidsProfile &&
+    (tmdbDetails?.adult === true || item.adult === true ||
+      (certificationYears !== null && certificationYears > KIDS_MAX_CERTIFICATION_AGE));
+
   const handleMainPlay = () => {
+    if (kidsBlocked) return;
     if (hasResume && isSeries && resumeTarget.season && resumeTarget.episode) {
       onPlay?.(
         item.title,
@@ -1040,6 +1079,7 @@ export function DetailsPage({
   // Abrir do zero só explícito: posição 0 respeitada pelo openPlayer e o
   // progresso salvo não é apagado aqui — só muda se tocar de verdade.
   const handleRestartPlay = () => {
+    if (kidsBlocked) return;
     onPlay?.(
       item.title,
       isSeries
@@ -1122,6 +1162,7 @@ export function DetailsPage({
   }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem]);
 
   const handleEpisodePlay = React.useCallback((epNum: number) => {
+    if (kidsBlocked) return;
     const epUrl = isSeries
       ? `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`
       : `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
@@ -1153,7 +1194,7 @@ export function DetailsPage({
       isAnimeItem,
       savedResume?.serverKey || item.serverKey
     );
-  }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem]);
+  }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem, kidsBlocked]);
 
   const handleEpisodeToggleWatched = React.useCallback((epNum: number) => {
     toggleEpisodeWatched(effectiveTmdbId, selectedSeason, epNum);
@@ -1205,45 +1246,24 @@ export function DetailsPage({
     setIsReportModalOpen(true);
   }, [selectedSeason]);
 
+  // "Parecido com esse": somente recommendations/similar do TMDB para
+  // este título (já filtrados por disponibilidade). Sem completar com
+  // catálogo genérico — se o TMDB não devolver nada, a seção some.
   const similarItems = React.useMemo(() => {
     const list: CatalogItem[] = [];
-    const seenIds = new Set<number>([item.id, Number(item.tmdbId)]);
-
-    // 1. Recomendações TMDB diretas para este título
+    const seen = new Set<string>([
+      `${item.type}:${item.id}`,
+      `${item.type}:${Number(item.tmdbId)}`,
+    ]);
     for (const sim of tmdbSimilar) {
-      if (!seenIds.has(sim.id)) {
-        seenIds.add(sim.id);
-        list.push(sim);
-      }
+      const key = `${sim.type}:${sim.tmdbId || sim.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(sim);
+      if (list.length >= 6) break;
     }
-
-    // 2. Mídias do catálogo local com mesmo gênero e tipo
-    for (const cat of allCatalogs) {
-      if (!seenIds.has(cat.id) && isMediaAvailable(cat)) {
-        const catGenres = normalizeGenres(cat.genres);
-        if (currentGenres.length > 0 && catGenres.some(g => currentGenres.includes(g))) {
-          seenIds.add(cat.id);
-          list.push(cat);
-        } else if (cat.type === item.type) {
-          seenIds.add(cat.id);
-          list.push(cat);
-        }
-      }
-    }
-
-    // 3. Fallback com outros itens disponíveis
-    if (list.length < 6) {
-      for (const cat of allCatalogs) {
-        if (!seenIds.has(cat.id) && isMediaAvailable(cat)) {
-          seenIds.add(cat.id);
-          list.push(cat);
-          if (list.length >= 6) break;
-        }
-      }
-    }
-
-    return list.slice(0, 6);
-  }, [tmdbSimilar, allCatalogs, item.id, item.tmdbId, item.type, currentGenres]);
+    return list;
+  }, [tmdbSimilar, item.id, item.tmdbId, item.type]);
 
   const handleSimilarClick = (sim: CatalogItem) => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
@@ -1328,6 +1348,17 @@ export function DetailsPage({
 
             {/* Ações de Reprodução e Opções */}
             <div className="flex flex-col gap-3 md:gap-4 mb-2 max-w-xl">
+              {kidsBlocked && (
+                <div role="note" className="rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                  Este título{certification ? ` tem classificação ${certification}` : ""} e não está
+                  disponível no perfil criança. Troque para um perfil adulto para assistir.
+                </div>
+              )}
+              {!kidsBlocked && certification && (
+                <span className="text-xs font-semibold text-neutral-400">
+                  Classificação indicativa: {certification}
+                </span>
+              )}
               {/* Botão Principal: Continuar (com progresso) ou Assistir */}
               <button
                 onClick={handleMainPlay}
@@ -1789,19 +1820,29 @@ export function DetailsPage({
           {/* Final da Coluna Principal */}
         </div>
 
-        {/* Coluna Direita: Títulos Semelhantes com capas TMDB */}
+        {/* Coluna Direita: Parecido com esse (TMDB recommendations/similar).
+            Sem resultado real, a seção não aparece. Clique abre os
+            detalhes do título parecido. */}
+        {similarItems.length > 0 && (
         <div className="space-y-6">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-neutral-400 uppercase tracking-[0.2em]">Títulos Semelhantes</h3>
+            <h3 className="text-sm font-bold text-neutral-400 uppercase tracking-[0.2em]">Parecido com esse</h3>
             <span className="text-xs text-orange-500 font-semibold">TMDB</span>
           </div>
           <div className="grid grid-cols-2 gap-4">
              {similarItems.map((sim, idx) => (
-               <div 
-                 key={`sim-${sim.id}-${idx}`} 
-                 tabIndex={0} 
-                 role="button" 
-                 onClick={() => handleSimilarClick(sim)} 
+               <div
+                 key={`sim-${sim.type}-${sim.id}-${idx}`}
+                 tabIndex={0}
+                 role="button"
+                 aria-label={`Ver detalhes de ${sim.title}`}
+                 onClick={() => handleSimilarClick(sim)}
+                 onKeyDown={(e) => {
+                   if (e.key === "Enter" || e.key === " ") {
+                     e.preventDefault();
+                     handleSimilarClick(sim);
+                   }
+                 }}
                  className="relative rounded-xl overflow-hidden border border-neutral-800/80 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 transition-all duration-300 shadow-lg hover:shadow-[0_0_20px_rgba(234,88,12,0.2)] hover:scale-[1.02] active:scale-95"
                >
                   <img 
@@ -1827,7 +1868,8 @@ export function DetailsPage({
              ))}
           </div>
         </div>
-        
+        )}
+
       </div>
 
       {/* Modal Cinematográfico de Trailer Oficial */}

@@ -1,0 +1,729 @@
+/**
+ * smartDownloads.ts — motor dos itens 5/7/8 sobre o sistema de
+ * downloads existente (downloadService/offlineStorage):
+ *
+ * (5) Download inteligente: próximo episódio automático só no app
+ *     nativo, só Wi-Fi/ethernet comprovado, respeitando saveData,
+ *     conexão lenta e espaço livre; apagar assistido só com opt-in.
+ *     Semente = série que o usuário já baixou (nunca baixa série
+ *     que ele nunca pediu).
+ * (7) Modo viagem: fila offline com validade; avisa até 3 dias
+ *     antes de expirar, expira apagando o blob (metadado fica) e
+ *     renova quando online (expirando: só confere disponibilidade
+ *     e estende; expirado: baixa de novo, Wi-Fi no automático).
+ * (8) Audiência do push de episódio novo: grava `seriesAssistindo`
+ *     + preferência `notifNovoEpisodio` no doc do usuário para o
+ *     catalogWatcher direcionar (sem broadcast, sem custo novo).
+ *
+ * Tudo em background, sem spinner/tela preta: listeners de eventos
+ * já existentes (watched/history/downloads/online) + varredura
+ * periódica espaçada. Telemetria só contadores agregados locais.
+ */
+
+import { Capacitor } from "@capacitor/core";
+import { doc, getDoc, setDoc } from "firebase/firestore";
+import { auth, db } from "./firebase";
+import { safeLocalStorage } from "../utils/safeStorage";
+import {
+  checkEpisodeDownloadAvailability,
+  checkMovieDownloadAvailability,
+  getActiveDownload,
+  getDownloadHistory,
+  removeDownloadFromHistory,
+  triggerDirectDownload,
+  DownloadHistoryItem,
+} from "./downloadService";
+import { getStorageEstimate } from "./offlineStorage";
+import { getAllWatchedEpisodes } from "./watchedEpisodes";
+import { getPlaybackHistory } from "./playbackHistory";
+import {
+  bumpAggregateCounter,
+  evaluateAutoDownloadGate,
+  normalizeOfflinePrefs,
+  normalizeTravelQueue,
+  OfflinePrefs,
+  OfflineTelemetryEvent,
+  planSmartDownloads,
+  planTravelQueue,
+  seriesIdsFromWatching,
+  SmartDownloadSeed,
+  travelExpiryFrom,
+  travelItemStatus,
+  TravelItemStatus,
+  TravelQueueItem,
+} from "./smartDownloadLogic";
+
+export type { OfflinePrefs, TravelQueueItem, TravelItemStatus };
+export { travelItemStatus };
+
+const PREFS_KEY = "playinfinity_offline_prefs";
+const STATE_KEY = "playinfinity_smart_downloads_state";
+const TRAVEL_KEY = "playinfinity_travel_queue";
+
+interface SmartState {
+  seeds: Record<string, SmartDownloadSeed>;
+  attempts: Record<string, number>;
+  travelAttempts: Record<string, number>;
+  telemetry: Record<string, number>;
+  lastBlockedTelemetryAt?: number;
+  smartPending?: string[];
+  syncedSeriesHash?: string;
+  syncedSeriesUid?: string;
+  prefsFetchedUid?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Preferências (5/7/8)
+// ---------------------------------------------------------------------------
+
+export function getOfflinePrefs(): OfflinePrefs {
+  try {
+    const raw = safeLocalStorage.getItem(PREFS_KEY);
+    return normalizeOfflinePrefs(raw ? JSON.parse(raw) : null);
+  } catch {
+    return normalizeOfflinePrefs(null);
+  }
+}
+
+let prefsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function setOfflinePrefs(partial: Partial<OfflinePrefs>): OfflinePrefs {
+  const next = normalizeOfflinePrefs({ ...getOfflinePrefs(), ...partial });
+  try {
+    safeLocalStorage.setItem(PREFS_KEY, JSON.stringify(next));
+  } catch {}
+  dispatch("playinfinity:offline_prefs_updated", next);
+  // Espelha na nuvem: o servidor precisa da preferência de episódio
+  // novo (8); o restante vai junto p/ outro aparelho do mesmo dono.
+  if (prefsSyncTimer) clearTimeout(prefsSyncTimer);
+  prefsSyncTimer = setTimeout(() => {
+    const user = auth?.currentUser;
+    if (!user) return;
+    setDoc(
+      doc(db, "usuarios", user.uid),
+      { notifNovoEpisodio: next.newEpisodePush, offlinePrefs: next },
+      { merge: true },
+    ).catch(() => {});
+  }, 1500);
+  scheduleScan("prefs");
+  return next;
+}
+
+/** Adota a preferência da nuvem só se este aparelho nunca definiu
+ *  (retrocompatível: sem campo na nuvem, nada muda). */
+async function fetchOfflinePrefsFromCloud(uid: string): Promise<void> {
+  if (safeLocalStorage.getItem(PREFS_KEY)) return;
+  try {
+    const snap = await getDoc(doc(db, "usuarios", uid));
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
+    const cloudPrefs = normalizeOfflinePrefs({
+      ...(data.offlinePrefs && typeof data.offlinePrefs === "object"
+        ? (data.offlinePrefs as Record<string, unknown>)
+        : {}),
+      ...(typeof data.notifNovoEpisodio === "boolean"
+        ? { newEpisodePush: data.notifNovoEpisodio }
+        : {}),
+    });
+    safeLocalStorage.setItem(PREFS_KEY, JSON.stringify(cloudPrefs));
+    dispatch("playinfinity:offline_prefs_updated", cloudPrefs);
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Estado local (sementes/tentativas/telemetria agregada)
+// ---------------------------------------------------------------------------
+
+function loadState(): SmartState {
+  try {
+    const raw = safeLocalStorage.getItem(STATE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return {
+      seeds: parsed.seeds && typeof parsed.seeds === "object" ? parsed.seeds : {},
+      attempts: parsed.attempts && typeof parsed.attempts === "object" ? parsed.attempts : {},
+      travelAttempts:
+        parsed.travelAttempts && typeof parsed.travelAttempts === "object"
+          ? parsed.travelAttempts
+          : {},
+      telemetry:
+        parsed.telemetry && typeof parsed.telemetry === "object" ? parsed.telemetry : {},
+      smartPending: Array.isArray(parsed.smartPending) ? parsed.smartPending.filter((x: unknown) => typeof x === "string") : [],
+      lastBlockedTelemetryAt: Number(parsed.lastBlockedTelemetryAt) || undefined,
+      syncedSeriesHash: typeof parsed.syncedSeriesHash === "string" ? parsed.syncedSeriesHash : undefined,
+      syncedSeriesUid: typeof parsed.syncedSeriesUid === "string" ? parsed.syncedSeriesUid : undefined,
+      prefsFetchedUid: typeof parsed.prefsFetchedUid === "string" ? parsed.prefsFetchedUid : undefined,
+    };
+  } catch {
+    return { seeds: {}, attempts: {}, travelAttempts: {}, telemetry: {} };
+  }
+}
+
+function saveState(state: SmartState): void {
+  try {
+    safeLocalStorage.setItem(STATE_KEY, JSON.stringify(state));
+  } catch {}
+}
+
+function recordTelemetry(state: SmartState, event: OfflineTelemetryEvent): void {
+  state.telemetry = bumpAggregateCounter(state.telemetry, event);
+}
+
+/** Contadores agregados locais (sem dado pessoal, sem rede). */
+export function getOfflineTelemetry(): Record<string, number> {
+  return { ...loadState().telemetry };
+}
+
+function dispatch(name: string, detail?: unknown): void {
+  try {
+    window.dispatchEvent(new CustomEvent(name, { detail }));
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Modo viagem (7): fila persistida
+// ---------------------------------------------------------------------------
+
+export function getTravelQueue(): TravelQueueItem[] {
+  try {
+    const raw = safeLocalStorage.getItem(TRAVEL_KEY);
+    return normalizeTravelQueue(raw ? JSON.parse(raw) : []);
+  } catch {
+    return [];
+  }
+}
+
+function saveTravelQueue(items: TravelQueueItem[]): void {
+  try {
+    safeLocalStorage.setItem(TRAVEL_KEY, JSON.stringify(items.slice(0, 100)));
+  } catch {}
+  dispatch("playinfinity:travel_queue_updated", items);
+}
+
+export function isInTravelQueue(id: string): boolean {
+  return getTravelQueue().some((item) => item.id === id);
+}
+
+/** Adiciona à fila de viagem. Se já está baixado, a validade começa
+ *  agora; se não, entra na fila e baixa quando o portão abrir
+ *  (Wi-Fi) ou pelo "baixar agora" manual. */
+export function addToTravelQueue(input: {
+  tmdbId: number;
+  title: string;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  quality?: string;
+  validityDays?: number;
+}): TravelQueueItem {
+  const id =
+    input.type === "movie"
+      ? `movie:${input.tmdbId}`
+      : `tv:${input.tmdbId}:${input.season || 1}:${input.episode || 1}`;
+  const prefs = getOfflinePrefs();
+  const now = Date.now();
+  const downloaded = getDownloadHistory().find((d) => d.id === id);
+  const validityDays = input.validityDays || prefs.travelValidityDays;
+  const item: TravelQueueItem = {
+    id,
+    tmdbId: input.tmdbId,
+    title: input.title,
+    type: input.type,
+    season: input.season,
+    episode: input.episode,
+    posterUrl: input.posterUrl,
+    backdropUrl: input.backdropUrl,
+    quality: input.quality,
+    addedAt: now,
+    validityDays,
+    ...(downloaded?.hasOfflineBlob
+      ? { readyAt: now, expiresAt: travelExpiryFrom(now, validityDays) }
+      : {}),
+  };
+  saveTravelQueue([item, ...getTravelQueue().filter((q) => q.id !== id)]);
+  const state = loadState();
+  recordTelemetry(state, "travel_added");
+  if (item.expiresAt) recordTelemetry(state, "travel_ready");
+  saveState(state);
+  scheduleScan("travel-added");
+  return item;
+}
+
+export function removeFromTravelQueue(id: string): void {
+  saveTravelQueue(getTravelQueue().filter((item) => item.id !== id));
+}
+
+/** Itens vencendo/expirados para o aviso na interface. */
+export function getTravelWarnings(now = Date.now()): Array<{
+  item: TravelQueueItem;
+  status: TravelItemStatus;
+}> {
+  const downloads = new Map(getDownloadHistory().map((d) => [d.id, d]));
+  const activeId = getActiveDownload()?.id;
+  return getTravelQueue()
+    .map((item) => ({
+      item,
+      status: travelItemStatus(
+        item,
+        now,
+        !!downloads.get(item.id)?.hasOfflineBlob,
+        activeId === item.id,
+      ),
+    }))
+    .filter(({ status }) => status === "expiring" || status === "expired");
+}
+
+// ---------------------------------------------------------------------------
+// Rede/espaço
+// ---------------------------------------------------------------------------
+
+function connectionSnapshot() {
+  const nav = typeof navigator !== "undefined" ? (navigator as any) : null;
+  const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
+  return {
+    online: nav ? nav.onLine !== false : false,
+    connectionType: typeof conn?.type === "string" ? conn.type : null,
+    effectiveType: typeof conn?.effectiveType === "string" ? conn.effectiveType : null,
+    saveData: conn?.saveData === true,
+    isNative: Capacitor.isNativePlatform(),
+  };
+}
+
+async function storageFreeBytes(): Promise<number | null> {
+  try {
+    const { usage, quota } = await getStorageEstimate();
+    if (quota > 0) return Math.max(0, quota - usage);
+  } catch {}
+  return null;
+}
+
+function downloadInProgress(): boolean {
+  const active = getActiveDownload();
+  return !!active && (active.status === "starting" || active.status === "downloading");
+}
+
+// ---------------------------------------------------------------------------
+// Download de um item (reaproveita disponibilidade + trigger existentes)
+// ---------------------------------------------------------------------------
+
+async function startDownloadFor(input: {
+  tmdbId: number;
+  title: string;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  quality?: string;
+}): Promise<boolean> {
+  const info =
+    input.type === "movie"
+      ? await checkMovieDownloadAvailability(input.tmdbId, input.title)
+      : await checkEpisodeDownloadAvailability(
+          input.tmdbId,
+          input.season || 1,
+          input.episode || 1,
+          input.title,
+        );
+  if (!info.available || !info.directDownloadUrl) return false;
+  triggerDirectDownload(info.directDownloadUrl, info.fileName, {
+    tmdbId: input.tmdbId,
+    title: input.title,
+    type: input.type,
+    season: input.season,
+    episode: input.episode,
+    posterUrl: input.posterUrl,
+    backdropUrl: input.backdropUrl,
+    quality: input.quality,
+  });
+  return true;
+}
+
+/**
+ * Renova um item de viagem (7). Expirando com blob: confere a
+ * disponibilidade (consulta leve existente) e estende a validade
+ * sem baixar de novo. Expirado/sem blob: baixa de novo e a validade
+ * recomeça quando o blob ficar pronto.
+ */
+export async function renewTravelItem(
+  id: string,
+  options?: { manual?: boolean },
+): Promise<boolean> {
+  const queue = getTravelQueue();
+  const item = queue.find((q) => q.id === id);
+  if (!item) return false;
+  const now = Date.now();
+  const downloaded = getDownloadHistory().find((d) => d.id === id);
+  const hasBlob = !!downloaded?.hasOfflineBlob && !(item.expiresAt && now >= item.expiresAt);
+
+  if (hasBlob) {
+    const info =
+      item.type === "movie"
+        ? await checkMovieDownloadAvailability(item.tmdbId, item.title)
+        : await checkEpisodeDownloadAvailability(
+            item.tmdbId,
+            item.season || 1,
+            item.episode || 1,
+            item.title,
+          );
+    if (!info.available && !options?.manual) return false;
+    saveTravelQueue(
+      queue.map((q) =>
+        q.id === id
+          ? {
+              ...q,
+              readyAt: now,
+              expiresAt: travelExpiryFrom(now, q.validityDays),
+              renewedAt: now,
+              warnedAt: undefined,
+            }
+          : q,
+      ),
+    );
+    const state = loadState();
+    recordTelemetry(state, "travel_renewed");
+    saveState(state);
+    return true;
+  }
+
+  // Sem blob válido: re-baixa (manual ignora o portão de Wi-Fi,
+  // automático já passou por ele antes de chamar).
+  const started = await startDownloadFor(item);
+  if (started) {
+    saveTravelQueue(
+      queue.map((q) =>
+        q.id === id
+          ? { ...q, readyAt: undefined, expiresAt: undefined, warnedAt: undefined, renewedAt: now }
+          : q,
+      ),
+    );
+    const state = loadState();
+    recordTelemetry(state, "travel_renewed");
+    saveState(state);
+  }
+  return started;
+}
+
+/** "Baixar agora" manual da fila de viagem: decisão explícita do
+ *  usuário, ignora o portão de Wi-Fi (mas não inventa fonte). */
+export async function downloadTravelItemNow(id: string): Promise<boolean> {
+  const item = getTravelQueue().find((q) => q.id === id);
+  if (!item) return false;
+  if (getDownloadHistory().find((d) => d.id === id)?.hasOfflineBlob) {
+    return renewTravelItem(id, { manual: true });
+  }
+  return startDownloadFor(item);
+}
+
+// ---------------------------------------------------------------------------
+// Audiência do episódio novo (8): seriesAssistindo no doc do usuário
+// ---------------------------------------------------------------------------
+
+async function syncSeriesAssistindo(state: SmartState): Promise<void> {
+  const user = auth?.currentUser;
+  if (!user) return;
+  const ids = seriesIdsFromWatching({
+    historyItems: getPlaybackHistory(),
+    watchedKeys: Object.keys(getAllWatchedEpisodes()),
+  });
+  const hash = ids.join(",");
+  if (state.syncedSeriesHash === hash && state.syncedSeriesUid === user.uid) return;
+  try {
+    await setDoc(doc(db, "usuarios", user.uid), { seriesAssistindo: ids }, { merge: true });
+    state.syncedSeriesHash = hash;
+    state.syncedSeriesUid = user.uid;
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Varredura principal
+// ---------------------------------------------------------------------------
+
+let scanning = false;
+let scanTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function scheduleScan(_reason?: string): void {
+  if (scanTimer) return;
+  scanTimer = setTimeout(() => {
+    scanTimer = null;
+    void runSmartDownloadScan();
+  }, 1500);
+}
+
+export async function runSmartDownloadScan(): Promise<void> {
+  if (scanning || typeof window === "undefined") return;
+  scanning = true;
+  try {
+    const now = Date.now();
+    const prefs = getOfflinePrefs();
+    const state = loadState();
+    const downloads = getDownloadHistory();
+    const downloadsById = new Map(downloads.map((d) => [d.id, d]));
+    const activeId = getActiveDownload()?.id || null;
+    const conn = connectionSnapshot();
+
+    // (8) preferência da nuvem (1x por conta) + audiência direcionada.
+    const user = auth?.currentUser;
+    if (user && state.prefsFetchedUid !== user.uid) {
+      state.prefsFetchedUid = user.uid;
+      void fetchOfflinePrefsFromCloud(user.uid);
+    }
+    void syncSeriesAssistindo(state);
+
+    // ---- (7) reconcilia fila de viagem -------------------------------
+    let queue = getTravelQueue();
+    let queueChanged = false;
+    queue = queue.map((item) => {
+      const downloaded = downloadsById.get(item.id);
+      if (downloaded?.hasOfflineBlob && !item.expiresAt) {
+        queueChanged = true;
+        recordTelemetry(state, "travel_ready");
+        return {
+          ...item,
+          readyAt: now,
+          expiresAt: travelExpiryFrom(now, item.validityDays),
+          warnedAt: undefined,
+        };
+      }
+      return item;
+    });
+
+    const offlineReady: Record<string, boolean> = {};
+    for (const item of queue) {
+      offlineReady[item.id] = !!downloadsById.get(item.id)?.hasOfflineBlob;
+    }
+    const travelPlan = planTravelQueue({
+      items: queue,
+      offlineReady,
+      downloadingId: downloadInProgress() ? activeId : null,
+      now,
+    });
+
+    // Expirado: apaga o blob, mantém o metadado para renovar.
+    for (const id of travelPlan.expireIds) {
+      removeDownloadFromHistory(id);
+      recordTelemetry(state, "travel_expired");
+    }
+    if (travelPlan.expireIds.length > 0) {
+      const expired = new Set(travelPlan.expireIds);
+      queue = queue.map((item) =>
+        expired.has(item.id)
+          ? { ...item, readyAt: undefined, expiresAt: item.expiresAt }
+          : item,
+      );
+      queueChanged = true;
+    }
+    // Aviso antes de expirar (1x/dia por item): evento p/ a UI.
+    if (travelPlan.warnIds.length > 0) {
+      const warn = new Set(travelPlan.warnIds);
+      queue = queue.map((item) =>
+        warn.has(item.id) ? { ...item, warnedAt: now } : item,
+      );
+      queueChanged = true;
+      recordTelemetry(state, "travel_warned");
+      dispatch("playinfinity:travel_expiring", { ids: travelPlan.warnIds });
+    }
+    if (queueChanged) saveTravelQueue(queue);
+
+    // Download inteligente que concluiu: contador agregado.
+    if (state.smartPending && state.smartPending.length > 0) {
+      const stillPending: string[] = [];
+      for (const id of state.smartPending) {
+        if (downloadsById.get(id)?.hasOfflineBlob) {
+          recordTelemetry(state, "smart_downloaded");
+        } else if (downloadsById.has(id)) {
+          stillPending.push(id);
+        }
+      }
+      state.smartPending = stillPending;
+    }
+
+    // ---- (5) plano inteligente + apagar assistido --------------------
+    const watchedKeys = Object.keys(getAllWatchedEpisodes());
+    const completedKeys: string[] = [];
+    for (const item of getPlaybackHistory()) {
+      if (!item.completed) continue;
+      const type = String(item.type || item.mediaType || "").toLowerCase();
+      if ((type === "series" || type === "tv") && item.season && item.episode) {
+        completedKeys.push(`${Number(item.tmdbId ?? item.id)}_s${item.season}_e${item.episode}`);
+      } else if (type === "movie") {
+        completedKeys.push(`movie:${Number(item.tmdbId ?? item.id)}`);
+      }
+    }
+    const plan = planSmartDownloads({
+      prefs,
+      downloads: downloads as DownloadHistoryItem[],
+      watchedKeys,
+      completedKeys,
+      seeds: state.seeds,
+      attempts: state.attempts,
+      now,
+    });
+    state.seeds = plan.seeds;
+
+    const travelIds = new Set(queue.map((item) => item.id));
+    for (const id of plan.deleteIds) {
+      // Nunca apagar o que está baixando nem o que está na fila de
+      // viagem (validade manda nele, não o apagar-assistido).
+      if (id === activeId || travelIds.has(id)) continue;
+      removeDownloadFromHistory(id);
+      recordTelemetry(state, "watched_deleted");
+    }
+
+    saveState(state);
+
+    // ---- Um download automático por vez ------------------------------
+    if (downloadInProgress()) return;
+    const freeBytes = await storageFreeBytes();
+
+    // Prioridade 1: renovação de viagem expirando (consulta leve,
+    // qualquer rede online — "renovar quando online").
+    const expiringRenew = travelPlan.renewIds
+      .map((id) => queue.find((item) => item.id === id))
+      .find(
+        (item) =>
+          item &&
+          offlineReady[item.id] &&
+          item.expiresAt &&
+          now < item.expiresAt,
+      );
+    if (expiringRenew && conn.online && !conn.saveData) {
+      await renewTravelItem(expiringRenew.id);
+      return;
+    }
+
+    // Prioridade 2: fila de viagem pendente/expirada (Wi-Fi no automático).
+    const travelPending = [...travelPlan.pendingIds, ...travelPlan.renewIds]
+      .map((id) => queue.find((item) => item.id === id))
+      .filter((item): item is TravelQueueItem => {
+        if (!item || offlineReady[item.id]) return false;
+        // Expirado há mais de 7 dias não renova sozinho (a viagem
+        // provavelmente já passou): fica p/ renovação manual.
+        if (item.expiresAt && now - item.expiresAt > 7 * 24 * 60 * 60 * 1000) return false;
+        return true;
+      });
+    for (const item of travelPending) {
+      const lastAttempt = Number(state.travelAttempts[item.id] || 0);
+      if (lastAttempt && now - lastAttempt < 60 * 60 * 1000) continue;
+      const gate = evaluateAutoDownloadGate({
+        ...conn,
+        storageFreeBytes: freeBytes,
+        downloadInProgress: false,
+      });
+      if (!gate.allowed) {
+        recordBlockedTelemetry(state, gate.reason, now);
+        saveState(state);
+        return;
+      }
+      state.travelAttempts[item.id] = now;
+      saveState(state);
+      const started = await startDownloadFor(item);
+      if (started) return;
+    }
+
+    // Prioridade 3: próximo episódio inteligente (5).
+    for (const entry of plan.queue) {
+      const gate = evaluateAutoDownloadGate({
+        ...conn,
+        storageFreeBytes: freeBytes,
+        estimatedBytes: entry.blobSize || null,
+        downloadInProgress: false,
+      });
+      if (!gate.allowed) {
+        recordBlockedTelemetry(state, gate.reason, now);
+        saveState(state);
+        return;
+      }
+      state.attempts[`tv:${entry.tmdbId}:${entry.season}:${entry.episode}`] = now;
+      saveState(state);
+      let started = false;
+      let startedCandidate: { season: number; episode: number } | null = null;
+      for (const candidate of entry.candidates) {
+        started = await startDownloadFor({
+          ...entry,
+          type: "series",
+          season: candidate.season,
+          episode: candidate.episode,
+        });
+        if (started) {
+          startedCandidate = candidate;
+          break;
+        }
+      }
+      if (started && startedCandidate) {
+        const fresh = loadState();
+        recordTelemetry(fresh, "smart_queued");
+        fresh.smartPending = [
+          ...(fresh.smartPending || []),
+          `tv:${entry.tmdbId}:${startedCandidate.season}:${startedCandidate.episode}`,
+        ];
+        saveState(fresh);
+        return;
+      }
+      // Sem fonte p/ nenhum candidato: cooldown já registrado na
+      // tentativa; próxima varredura depois do cooldown tenta de novo
+      // (episódio pode entrar no catálogo depois).
+    }
+  } catch (err) {
+    console.warn("[SmartDownloads] Varredura falhou (sem impacto na reprodução):", err);
+  } finally {
+    scanning = false;
+  }
+}
+
+function recordBlockedTelemetry(
+  state: SmartState,
+  reason: string,
+  now: number,
+): void {
+  // No máximo 1 registro/hora: contador agregado, não log de eventos.
+  if (state.lastBlockedTelemetryAt && now - state.lastBlockedTelemetryAt < 60 * 60 * 1000) {
+    return;
+  }
+  const event: OfflineTelemetryEvent | null =
+    reason === "not-wifi"
+      ? "smart_blocked_not_wifi"
+      : reason === "save-data"
+        ? "smart_blocked_save_data"
+        : reason === "no-space"
+          ? "smart_blocked_no_space"
+          : null;
+  if (!event) return;
+  state.lastBlockedTelemetryAt = now;
+  recordTelemetry(state, event);
+}
+
+// ---------------------------------------------------------------------------
+// Inicialização (App): listeners existentes + período espaçado
+// ---------------------------------------------------------------------------
+
+let started = false;
+
+export function startSmartDownloads(): () => void {
+  if (started || typeof window === "undefined") return () => {};
+  started = true;
+  const onEvent = () => scheduleScan("event");
+  const onVisible = () => {
+    if (document.visibilityState === "visible") scheduleScan("visible");
+  };
+  window.addEventListener("online", onEvent);
+  window.addEventListener("playinfinity:watched_updated", onEvent);
+  window.addEventListener("playinfinity:history_updated", onEvent);
+  window.addEventListener("playinfinity:downloads_updated", onEvent);
+  document.addEventListener("visibilitychange", onVisible);
+  // Validade/aviso de viagem não precisam de relógio apertado.
+  const interval = setInterval(() => scheduleScan("interval"), 30 * 60 * 1000);
+  // Primeira varredura atrasada: nunca competir com a abertura.
+  const initial = setTimeout(() => scheduleScan("initial"), 4000);
+  return () => {
+    started = false;
+    window.removeEventListener("online", onEvent);
+    window.removeEventListener("playinfinity:watched_updated", onEvent);
+    window.removeEventListener("playinfinity:history_updated", onEvent);
+    window.removeEventListener("playinfinity:downloads_updated", onEvent);
+    document.removeEventListener("visibilitychange", onVisible);
+    clearInterval(interval);
+    clearTimeout(initial);
+  };
+}

@@ -224,6 +224,9 @@ interface ContinueWatchingItem {
 
 interface ContinueWatchingRowProps {
   items: ContinueWatchingItem[];
+  /** Rótulo da fileira (padrão "Continue Assistindo"); a fileira pessoal
+   *  "Pra terminar em ~30 min" reusa o mesmo card/play/menu. */
+  title?: string;
   onPlay?: (
     title: string,
     playerUrl?: string,
@@ -251,6 +254,7 @@ interface ContinueWatchingRowProps {
 
 function ContinueWatchingRowInner({
   items,
+  title = "Continue Assistindo",
   onPlay,
   onItemClick,
   onRemoveItem,
@@ -422,7 +426,7 @@ function ContinueWatchingRowInner({
       {/* Cabeçalho da Seção com Título e Botões Redondos de Navegação (Padrão Netflix) */}
       <div className="flex items-center justify-between mb-3 sm:mb-4 pl-2 pr-4 sm:pr-6">
         <h2 className="text-xl md:text-2xl font-bold text-white border-l-4 border-orange-500 pl-2">
-          Continue Assistindo
+          {title}
         </h2>
 
         {/* Botões redondos de navegação para PC/TV (Ocultos no mobile) */}
@@ -478,7 +482,7 @@ function ContinueWatchingRowInner({
         }`}
         tabIndex={0}
         role="region"
-        aria-label="Continue Assistindo — role para ver mais títulos"
+        aria-label={`${title} — role para ver mais títulos`}
       >
         {items.map((item, idx) => (
           <div

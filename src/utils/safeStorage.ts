@@ -96,7 +96,15 @@ export function clearLocalUserData() {
     // Flags "sujo" de sync (histórico/watched): sem limpar, a conta nova
     // herdava o dirty da anterior e podia reenviar resíduo dela.
     "playinfinity_history_dirty",
-    "playinfinity_watched_dirty"
+    "playinfinity_watched_dirty",
+    // (5/7/8) prefs/fila de viagem/sementes são da conta: não vazam
+    // para a próxima conta no mesmo aparelho.
+    "playinfinity_offline_prefs",
+    "playinfinity_smart_downloads_state",
+    "playinfinity_travel_queue",
+    // Perfis de visualização são da conta (a lista volta da nuvem no
+    // próximo login); acessibilidade é do aparelho e fica.
+    "playinfinity_profiles_v1"
   ];
   
   try {
@@ -104,7 +112,9 @@ export function clearLocalUserData() {
       keysToRemove.forEach(k => window.localStorage.removeItem(k));
       for (let i = window.localStorage.length - 1; i >= 0; i--) {
         const key = window.localStorage.key(i);
-        if (key && key.startsWith("playinfinity_comments_")) {
+        // Comentários por título + dados escopados por perfil
+        // (histórico/favoritos/assistidos/dirty com sufixo __p_<id>).
+        if (key && (key.startsWith("playinfinity_comments_") || key.includes("__p_"))) {
           window.localStorage.removeItem(key);
         }
       }

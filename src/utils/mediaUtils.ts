@@ -21,6 +21,9 @@ export type CatalogItem = {
   isAnime?: boolean;
   isDorama?: boolean;
   isLgbt?: boolean;
+  /** Classificação indicativa TMDB quando conhecida (perfil criança). */
+  certification?: string;
+  adult?: boolean;
 };
 
 // Set O(1) de todos os tmdb_ids disponíveis no catálogo encontrei (movies + episodes).
@@ -407,7 +410,7 @@ export function isKidsSafe(item: {
   tmdbId?: number;
   title?: string; 
   name?: string; 
-  genres?: string[] | number[]; 
+  genres?: Array<string | { name?: string }> | number[];
   genre_ids?: number[]; 
   original_language?: string;
   isAnime?: boolean;

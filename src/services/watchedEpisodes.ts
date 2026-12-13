@@ -1,5 +1,6 @@
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp } from "firebase/firestore";
+import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 
 /**
  * Episódios assistidos (Frente A — retrocompatível local + Firestore):
@@ -172,36 +173,52 @@ export function mergeWatchedStores(
 // Storage local (falha de localStorage não bloqueia a nuvem)
 // ---------------------------------------------------------------------------
 
-let cachedWatchedRaw: string | null | undefined = undefined;
-let cachedWatchedStore: WatchedStore = { values: {}, meta: {} };
-let watchedMemoryAuthoritative = false;
+// Caches por perfil (principal = chave legada; demais sufixados).
+interface WatchedCacheEntry {
+  raw: string | null | undefined;
+  store: WatchedStore;
+  authoritative: boolean;
+}
+const watchedCaches = new Map<string, WatchedCacheEntry>();
+function watchedCache(profileId: string): WatchedCacheEntry {
+  let entry = watchedCaches.get(profileId);
+  if (!entry) {
+    entry = { raw: undefined, store: { values: {}, meta: {} }, authoritative: false };
+    watchedCaches.set(profileId, entry);
+  }
+  return entry;
+}
 
-function getStore(): WatchedStore {
-  if (watchedMemoryAuthoritative) return cachedWatchedStore;
+function getStore(profileId: string = readActiveProfileId()): WatchedStore {
+  const pid = sanitizeProfileId(profileId);
+  const cache = watchedCache(pid);
+  if (cache.authoritative) return cache.store;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === cachedWatchedRaw) return cachedWatchedStore;
+    const raw = localStorage.getItem(scopedStorageKey(STORAGE_KEY, pid));
+    if (raw === cache.raw) return cache.store;
     const parsed = raw ? JSON.parse(raw) : {};
-    cachedWatchedRaw = raw;
-    cachedWatchedStore = parsed && typeof parsed === 'object'
+    cache.raw = raw;
+    cache.store = parsed && typeof parsed === 'object'
       ? sanitizeWatchedStore(parsed, parsed[META_KEY])
       : { values: {}, meta: {} };
-    return cachedWatchedStore;
+    return cache.store;
   } catch {
-    return cachedWatchedStore;
+    return cache.store;
   }
 }
 
-function persistStore(store: WatchedStore): boolean {
-  cachedWatchedStore = store;
+function persistStore(store: WatchedStore, profileId: string = readActiveProfileId()): boolean {
+  const pid = sanitizeProfileId(profileId);
+  const cache = watchedCache(pid);
+  cache.store = store;
   try {
     const serialized = JSON.stringify({ ...store.values, [META_KEY]: store.meta });
-    localStorage.setItem(STORAGE_KEY, serialized);
-    cachedWatchedRaw = serialized;
-    watchedMemoryAuthoritative = false;
+    localStorage.setItem(scopedStorageKey(STORAGE_KEY, pid), serialized);
+    cache.raw = serialized;
+    cache.authoritative = false;
     return true;
   } catch (e) {
-    watchedMemoryAuthoritative = true;
+    cache.authoritative = true;
     console.warn("Erro ao salvar episódios assistidos local (segue em memória + nuvem):", e);
     return false;
   }
@@ -232,17 +249,23 @@ let syncTimer: any = null;
 let syncInFlight: Promise<void> | null = null;
 let flushQueuedImmediate = false;
 let dirtyUid: string | null = null;
+let dirtyProfileId: string = DEFAULT_PROFILE_ID;
 let dirtySince = 0;
 let mutationGen = 0;
 let syncedGen = 0;
 let retryAttempt = 0;
 
 try {
-  const rawDirty = typeof localStorage !== 'undefined' ? localStorage.getItem(DIRTY_STORAGE_KEY) : null;
+  const bootProfileId = readActiveProfileId();
+  const rawDirty = typeof localStorage !== 'undefined'
+    ? (localStorage.getItem(scopedStorageKey(DIRTY_STORAGE_KEY, bootProfileId)) ||
+       localStorage.getItem(DIRTY_STORAGE_KEY))
+    : null;
   if (rawDirty) {
     const parsedDirty = JSON.parse(rawDirty);
     if (parsedDirty && typeof parsedDirty.uid === 'string' && parsedDirty.uid) {
       dirtyUid = parsedDirty.uid;
+      dirtyProfileId = sanitizeProfileId(parsedDirty.profileId || bootProfileId);
       dirtySince = Number(parsedDirty.at) || Date.now();
       mutationGen = 1;
       syncedGen = 0;
@@ -252,10 +275,11 @@ try {
 
 function persistDirtyFlag() {
   try {
+    const key = scopedStorageKey(DIRTY_STORAGE_KEY, dirtyProfileId);
     if (dirtyUid && mutationGen > syncedGen) {
-      localStorage.setItem(DIRTY_STORAGE_KEY, JSON.stringify({ uid: dirtyUid, at: dirtySince || Date.now() }));
+      localStorage.setItem(key, JSON.stringify({ uid: dirtyUid, profileId: dirtyProfileId, at: dirtySince || Date.now() }));
     } else {
-      localStorage.removeItem(DIRTY_STORAGE_KEY);
+      localStorage.removeItem(key);
     }
   } catch {}
 }
@@ -269,12 +293,21 @@ function scheduleWatchedCloudSync(delayMs?: number) {
   }, delay);
 }
 
-function markWatchedDirty(uid: string | null | undefined, mode: 'throttle' | 'immediate' | 'none' = 'throttle') {
+function markWatchedDirty(
+  uid: string | null | undefined,
+  mode: 'throttle' | 'immediate' | 'none' = 'throttle',
+  profileId: string = readActiveProfileId(),
+) {
   if (!uid) return;
-  if (!dirtyUid || dirtyUid !== uid || mutationGen <= syncedGen) {
+  const pid = sanitizeProfileId(profileId);
+  if (dirtyUid && mutationGen > syncedGen && dirtyProfileId !== pid && !syncInFlight) {
+    void flushWatchedCloud(true);
+  }
+  if (!dirtyUid || dirtyUid !== uid || dirtyProfileId !== pid || mutationGen <= syncedGen) {
     dirtySince = Date.now();
   }
   dirtyUid = uid;
+  dirtyProfileId = pid;
   mutationGen++;
   persistDirtyFlag();
   if (mode === 'immediate') void flushWatchedCloud(true);
@@ -299,7 +332,34 @@ async function pushWatchedToCloud(
   capturedUid: string,
   local: WatchedStore,
   legacyMirror: boolean,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<WatchedStore> {
+  const pid = sanitizeProfileId(profileId);
+  const isDefault = pid === DEFAULT_PROFILE_ID;
+  const remoteFromData = (data: any): WatchedStore => isDefault
+    ? sanitizeWatchedStore(
+        data.episodiosAssistidos || data.watchedEpisodes || {},
+        data.episodiosAssistidosMeta || {},
+      )
+    : sanitizeWatchedStore(
+        data.episodiosAssistidosPorPerfil?.[pid]?.values || {},
+        data.episodiosAssistidosPorPerfil?.[pid]?.meta || {},
+      );
+  const cloudFields = (result: WatchedStore) => isDefault
+    ? {
+        episodiosAssistidos: result.values,
+        episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
+        episodiosAssistidosAtualizadoEm: serverTimestampValue(),
+      }
+    : {
+        episodiosAssistidosPorPerfil: {
+          [pid]: {
+            values: result.values,
+            meta: sanitizeMetaForFirestore(result.meta),
+          },
+        },
+        episodiosAssistidosAtualizadoEm: serverTimestampValue(),
+      };
   if (typeof runTransaction === 'function') {
     try {
       const merged = await runTransaction(db, async (tx) => {
@@ -308,29 +368,17 @@ async function pushWatchedToCloud(
         let remote: WatchedStore = { values: {}, meta: {} };
         let legacyExists = false;
         if (snap.exists()) {
-          const data = snap.data() || {};
-          remote = sanitizeWatchedStore(
-            data.episodiosAssistidos || data.watchedEpisodes || {},
-            data.episodiosAssistidosMeta || {},
-          );
+          remote = remoteFromData(snap.data() || {});
         } else {
           const legacySnap = await tx.get(doc(db, "users", capturedUid));
           if (legacySnap.exists()) {
             legacyExists = true;
-            const data = legacySnap.data() || {};
-            remote = sanitizeWatchedStore(
-              data.episodiosAssistidos || data.watchedEpisodes || {},
-              data.episodiosAssistidosMeta || {},
-            );
+            remote = remoteFromData(legacySnap.data() || {});
           }
         }
         const result = mergeWatchedStores(local, remote, capturedUid);
-        tx.set(userRef, {
-          episodiosAssistidos: result.values,
-          episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
-          episodiosAssistidosAtualizadoEm: serverTimestampValue(),
-        }, { merge: true });
-        if (legacyExists) {
+        tx.set(userRef, cloudFields(result), { merge: true });
+        if (legacyExists && isDefault) {
           tx.set(doc(db, "users", capturedUid), {
             episodiosAssistidos: result.values,
             episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
@@ -338,7 +386,7 @@ async function pushWatchedToCloud(
         }
         return result;
       });
-      if (legacyMirror) {
+      if (legacyMirror && isDefault) {
         updateDoc(doc(db, "users", capturedUid), {
           episodiosAssistidos: merged.values,
           episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
@@ -351,10 +399,14 @@ async function pushWatchedToCloud(
     }
   }
   const merged = mergeWatchedStores(local, { values: {}, meta: {} }, capturedUid);
-  await setDoc(doc(db, "usuarios", capturedUid), {
-    episodiosAssistidos: merged.values,
-    episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
-  }, { mergeFields: ["episodiosAssistidos", "episodiosAssistidosMeta"] });
+  if (isDefault) {
+    await setDoc(doc(db, "usuarios", capturedUid), {
+      episodiosAssistidos: merged.values,
+      episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
+    }, { mergeFields: ["episodiosAssistidos", "episodiosAssistidosMeta"] });
+  } else {
+    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged), { merge: true });
+  }
   return merged;
 }
 
@@ -370,35 +422,43 @@ async function flushWatchedCloud(immediate: boolean): Promise<void> {
     return syncInFlight;
   }
   const capturedUid = user.uid;
+  const capturedProfileId = dirtyProfileId;
   const genAtStart = mutationGen;
   const cycleStartedAt = Date.now();
   syncInFlight = (async () => {
     try {
-      const merged = await pushWatchedToCloud(capturedUid, getStore(), immediate);
+      const merged = await pushWatchedToCloud(capturedUid, getStore(capturedProfileId), immediate, capturedProfileId);
       retryAttempt = 0;
       if (auth?.currentUser?.uid === capturedUid) {
-        const final = mergeWatchedStores(getStore(), merged, capturedUid);
-        persistStore(final);
-        try {
-          window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(final) }));
-        } catch {}
+        const final = mergeWatchedStores(getStore(capturedProfileId), merged, capturedUid);
+        persistStore(final, capturedProfileId);
+        if (capturedProfileId === readActiveProfileId()) {
+          try {
+            window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(final) }));
+          } catch {}
+        }
         if (mutationGen === genAtStart && stableStringify(final) === stableStringify(merged)) {
           syncedGen = genAtStart;
-          dirtyUid = null;
-          dirtySince = 0;
+          if (dirtyProfileId === capturedProfileId) {
+            dirtyUid = null;
+            dirtySince = 0;
+          }
           persistDirtyFlag();
-        } else {
+        } else if (dirtyProfileId === capturedProfileId) {
           if (mutationGen === genAtStart) mutationGen++;
           dirtyUid = capturedUid;
+          dirtyProfileId = capturedProfileId;
           dirtySince = cycleStartedAt;
           persistDirtyFlag();
+          scheduleWatchedCloudSync();
+        } else {
           scheduleWatchedCloudSync();
         }
       }
     } catch (e) {
       retryAttempt++;
       console.warn("[Firestore Sync] Falha ao sincronizar episódios (retry agendado):", e);
-      if (dirtyUid === capturedUid) {
+      if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
         scheduleWatchedCloudSync(watchedCloudRetryDelayMs(retryAttempt));
       }
     } finally {
@@ -434,15 +494,17 @@ export function clearLocalWatchedEpisodesState(): void {
   }
   flushQueuedImmediate = false;
   dirtyUid = null;
+  dirtyProfileId = DEFAULT_PROFILE_ID;
   dirtySince = 0;
   mutationGen = 0;
   syncedGen = 0;
   retryAttempt = 0;
-  cachedWatchedRaw = undefined;
-  cachedWatchedStore = { values: {}, meta: {} };
-  watchedMemoryAuthoritative = false;
+  watchedCaches.clear();
   try {
-    localStorage.removeItem(DIRTY_STORAGE_KEY);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(DIRTY_STORAGE_KEY)) localStorage.removeItem(key);
+    }
   } catch {}
 }
 
@@ -474,38 +536,55 @@ export async function fetchWatchedFromCloud(): Promise<void> {
       return;
     }
     const data = snap.data() || {};
-    const remote = sanitizeWatchedStore(
+    const activeProfileId = readActiveProfileId();
+    const applyRemote = (pid: string, remote: WatchedStore) => {
+      const merged = mergeWatchedStores(getStore(pid), remote, capturedUid);
+      persistStore(merged, pid);
+      if (pid === readActiveProfileId()) {
+        try {
+          window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(merged) }));
+        } catch {}
+      }
+      if (pid !== activeProfileId) return;
+      if (stableStringify(merged) !== stableStringify(remote)) {
+        // Local mais novo (offline) ou migração de legado: empurra de
+        // volta pela transação, sem loop.
+        markWatchedDirty(capturedUid, 'immediate', pid);
+      } else if (dirtyUid === capturedUid && dirtyProfileId === pid) {
+        syncedGen = mutationGen;
+        dirtyUid = null;
+        dirtySince = 0;
+        persistDirtyFlag();
+      }
+    };
+    if (!stillSameUser()) return;
+    applyRemote(DEFAULT_PROFILE_ID, sanitizeWatchedStore(
       data.episodiosAssistidos || data.watchedEpisodes || {},
       data.episodiosAssistidosMeta || {},
-    );
-    const merged = mergeWatchedStores(getStore(), remote, capturedUid);
-    if (!stillSameUser()) return;
-    persistStore(merged);
-    try {
-      window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(merged) }));
-    } catch {}
-    if (stableStringify(merged) !== stableStringify(remote)) {
-      // Local mais novo (offline) ou migração de legado: empurra de
-      // volta pela transação, sem loop.
-      markWatchedDirty(capturedUid, 'immediate');
-    } else if (dirtyUid === capturedUid) {
-      syncedGen = mutationGen;
-      dirtyUid = null;
-      dirtySince = 0;
-      persistDirtyFlag();
+    ));
+    const byProfile = data.episodiosAssistidosPorPerfil || {};
+    for (const pid of Object.keys(byProfile)) {
+      if (!stillSameUser()) return;
+      applyRemote(sanitizeProfileId(pid), sanitizeWatchedStore(
+        byProfile[pid]?.values || {},
+        byProfile[pid]?.meta || {},
+      ));
     }
   } catch (e) {
     console.warn("[Firestore Fetch] Erro ao baixar episódios:", e);
   }
 }
 
-function saveStore(store: WatchedStore) {
+function saveStore(store: WatchedStore, profileId: string = readActiveProfileId()) {
+  const pid = sanitizeProfileId(profileId);
   const capped = capWatchedStore(store);
-  persistStore(capped);
-  try {
-    window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(capped) }));
-  } catch {}
-  markWatchedDirty(auth?.currentUser?.uid, 'throttle');
+  persistStore(capped, pid);
+  if (pid === readActiveProfileId()) {
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(capped) }));
+    } catch {}
+  }
+  markWatchedDirty(auth?.currentUser?.uid, 'throttle', pid);
 }
 
 export function makeEpisodeKey(seriesId: number | string, season: number, episode: number): string {
@@ -524,7 +603,8 @@ export function isEpisodeWatched(seriesId: number | string, season: number, epis
 
 export function markEpisodeWatched(seriesId: number | string, season: number, episode: number, watched: boolean = true): void {
   if (!seriesId || !isValidSeasonEpisode(season, episode)) return;
-  const store = getStore();
+  const profileId = readActiveProfileId();
+  const store = getStore(profileId);
   const key = makeEpisodeKey(seriesId, season, episode);
   const uid = auth?.currentUser?.uid;
   saveStore({
@@ -533,7 +613,7 @@ export function markEpisodeWatched(seriesId: number | string, season: number, ep
       ...store.meta,
       [key]: { watched, updatedAt: Date.now(), uid: uid || undefined },
     },
-  });
+  }, profileId);
 }
 
 export function toggleEpisodeWatched(seriesId: number | string, season: number, episode: number): boolean {
@@ -547,7 +627,8 @@ export function markSeasonWatched(seriesId: number | string, season: number, epi
   if (!seriesId || !Number.isInteger(Number(season)) || Number(season) <= 0) return;
   const count = Math.floor(Number(episodeCount));
   if (!Number.isFinite(count) || count <= 0) return;
-  const store = getStore();
+  const profileId = readActiveProfileId();
+  const store = getStore(profileId);
   const values = { ...store.values };
   const meta = { ...store.meta };
   const now = Date.now();
@@ -557,7 +638,7 @@ export function markSeasonWatched(seriesId: number | string, season: number, epi
     values[key] = watched;
     meta[key] = { watched, updatedAt: now, uid: uid || undefined };
   }
-  saveStore({ values, meta });
+  saveStore({ values, meta }, profileId);
 }
 
 export function getSeasonWatchedCount(seriesId: number | string, season: number, episodeCount: number): number {

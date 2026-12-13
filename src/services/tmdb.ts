@@ -27,6 +27,7 @@ export interface TMDBItem {
   media_type?: 'movie' | 'tv';
   genre_ids: number[];
   popularity?: number;
+  adult?: boolean;
 }
 
 export interface TMDBResponse {
@@ -79,6 +80,10 @@ export interface TMDBDetails {
   original_language?: string;
   videos?: { results?: any[] };
   recommendations?: TMDBResponse;
+  adult?: boolean;
+  /** Classificação indicativa (append release_dates/content_ratings). */
+  release_dates?: { results?: Array<{ iso_3166_1: string; release_dates?: Array<{ certification?: string }> }> };
+  content_ratings?: { results?: Array<{ iso_3166_1: string; rating?: string }> };
 }
 
 // Map Genres
@@ -513,7 +518,11 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
     };
   }
 
-  const detailsQuery = 'language=pt-BR&append_to_response=videos,recommendations&include_video_language=pt,pt-BR,en,null';
+  // Classificação indicativa p/ perfil criança: filme usa
+  // release_dates, série usa content_ratings (append por tipo).
+  const detailsQueryFor = (t: 'movie' | 'tv') =>
+    `language=pt-BR&append_to_response=videos,recommendations,${t === 'movie' ? 'release_dates' : 'content_ratings'}&include_video_language=pt,pt-BR,en,null`;
+  const detailsQuery = detailsQueryFor(type);
   const outcome = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${type}/${id}?${detailsQuery}`, { silent: true });
 
   let crossType: 'movie' | 'tv' | null = null;
@@ -525,7 +534,7 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
   // Quem consome decide se aceita o crossType (verifica similaridade de título).
   if (!outcome.ok && outcome.status === 404 && id && !isNaN(Number(id))) {
     const other: 'movie' | 'tv' = type === 'tv' ? 'movie' : 'tv';
-    const alt = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${other}/${id}?${detailsQuery}`, { silent: true });
+    const alt = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${other}/${id}?${detailsQueryFor(other)}`, { silent: true });
     if (alt.ok && alt.data && alt.data.id && alt.data.id !== 0) {
       crossType = other;
       crossDetails = alt.data;
@@ -716,6 +725,35 @@ export const getCollection = async (collectionId: number): Promise<TMDBCollectio
 export const getSimilarRecommendations = async (id: number, type: 'movie' | 'tv'): Promise<TMDBResponse> => {
   return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/recommendations?language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
 };
+
+/** TMDB /similar (gênero/keywords): complementa /recommendations, que
+ *  às vezes vem vazio/curto para títulos de nicho. Mesmo proxy/cache. */
+export const getSimilarTitles = async (id: number, type: 'movie' | 'tv'): Promise<TMDBResponse> => {
+  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/similar?language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
+};
+
+/**
+ * Mescla recommendations + similar sem duplicar e sem o próprio título,
+ * preservando a ordem do TMDB (recommendations primeiro: é o sinal mais
+ * forte). Pura/determinística p/ teste sem rede.
+ */
+export function mergeSimilarResults(
+  primary?: TMDBItem[] | null,
+  secondary?: TMDBItem[] | null,
+  selfId?: number,
+  limit: number = 20,
+): TMDBItem[] {
+  const seen = new Set<number>();
+  const out: TMDBItem[] = [];
+  for (const item of [...(primary || []), ...(secondary || [])]) {
+    const id = Number(item?.id);
+    if (!Number.isInteger(id) || id <= 0 || id === Number(selfId) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
 
 // TMDB Network IDs & Watch Provider IDs for streaming brands:
 // Netflix: network 213, provider 8

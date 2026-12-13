@@ -338,7 +338,7 @@ test('HomePage.tsx e ContentRow.tsx estão conectados corretamente para renderiz
   const homeSrc = fs.readFileSync(path.join(root, 'src/pages/HomePage.tsx'), 'utf8');
   const rowSrc = fs.readFileSync(path.join(root, 'src/components/ContentRow.tsx'), 'utf8');
 
-  assert.match(homeSrc, /<ContentRow\s+title="LGBT\+"\s+items=\{displayedLgbtItems\}\s+aspect="portait"\s+onItemClick=\{onItemClick\}\s*\/>/);
+  assert.match(homeSrc, /<ContentRow\s+title="LGBT\+"\s+items=\{kidsFilter\(displayedLgbtItems\)\}\s+aspect="portait"\s+onItemClick=\{onItemClick\}\s*\/>/);
   assert.match(homeSrc, /getLgbtMovies\(/);
   assert.match(homeSrc, /getLgbtSeries\(/);
 

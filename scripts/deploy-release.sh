@@ -119,7 +119,7 @@ probe_pid=''
 # Reject an incompatible/degraded existing PM2 cluster before switching current.
 check_existing_cluster
 
-for tool in reload-app.sh reload-release.cjs check-app-processes.cjs verify-release.cjs; do
+for tool in reload-app.sh reload-release.cjs check-app-processes.cjs verify-release.cjs smoke-post-deploy.cjs; do
   cp "scripts/$tool" "$app_root/deploy-tools/$tool.tmp"
   mv -f "$app_root/deploy-tools/$tool.tmp" "$app_root/deploy-tools/$tool"
 done
@@ -139,4 +139,13 @@ fi
 if [[ -n ${PLAY_INFINITY_PUBLIC_URL:-} ]]; then
   node scripts/verify-public-frontend.cjs "$release" "$PLAY_INFINITY_PUBLIC_URL"
 fi
+# Smoke pós-deploy (Byte): health + candidates/health de 3 títulos
+# conhecidos, sem reproduzir stream. Resultado vai pro Byte/log e alerta
+# se falhar — mas NUNCA derruba nem reverte o deploy (|| true de propósito).
+# Checks pela URL pública (caminho real do cliente); report pelo loopback
+# (rota interna, sem token na VPS).
+smoke_base="${PLAY_INFINITY_PUBLIC_URL:-http://127.0.0.1:${PLAY_INFINITY_PORT:-3000}}"
+node scripts/smoke-post-deploy.cjs --base "$smoke_base" --release "$release_id" \
+  --report --report-base "http://127.0.0.1:${PLAY_INFINITY_PORT:-3000}" \
+  || echo "Aviso: smoke pós-deploy falhou (resultado no Byte/log); deploy mantido." >&2
 echo "Deploy verificado: $release_id. Versões anteriores e conexões em drenagem preservadas."

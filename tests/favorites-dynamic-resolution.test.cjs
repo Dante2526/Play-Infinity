@@ -24,6 +24,13 @@ const staticCatalog = [
 // getDetails é trocado por teste (offline / sucesso remoto).
 let getDetailsImpl = async () => { throw new Error('Offline ou timeout de rede'); };
 
+// Escopo de perfil real (módulo puro) injetado nas funções extraídas.
+const scope = loadProduction(
+  'src/services/profileScope.ts',
+  ['DEFAULT_PROFILE_ID', 'PROFILES_STORAGE_KEY', 'sanitizeProfileId', 'scopedStorageKey', 'readActiveProfileId', 'defaultStorage'],
+  { localStorage: global.localStorage },
+);
+
 const fav = loadProduction(
   'src/services/favorites.ts',
   [
@@ -44,6 +51,8 @@ const fav = loadProduction(
     formatResponsiveBackdropUrl: (p) => (p ? `https://image.tmdb.org/t/p/w780${p}` : ''),
     FALLBACK_POSTER_IMAGE: 'fallback-poster.jpg',
     FALLBACK_BACKDROP_IMAGE: 'fallback-backdrop.jpg',
+    readActiveProfileId: scope.readActiveProfileId,
+    scopedStorageKey: scope.scopedStorageKey,
   },
 );
 

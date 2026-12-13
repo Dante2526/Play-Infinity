@@ -3,6 +3,7 @@ import { CatalogItem, isMediaAvailable } from "../utils/mediaUtils";
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 
 export interface SeriesScheduleEpisode {
   id: string;
@@ -142,10 +143,19 @@ const DEFAULT_FAVORITE_IDS: number[] = [];
 
 let cachedFavRaw: string | null | undefined = undefined;
 let cachedFavIds: number[] = DEFAULT_FAVORITE_IDS;
+let cachedFavProfileId: string = DEFAULT_PROFILE_ID;
 
-export const getFavoriteIds = (): number[] => {
+// Favoritos por perfil: principal usa a chave/campo legados; demais
+// perfis usam chave sufixada e o campo irmão `favoritosPorPerfil`.
+export const getFavoriteIds = (profileId: string = readActiveProfileId()): number[] => {
+  const pid = sanitizeProfileId(profileId);
   try {
-    const saved = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    const saved = localStorage.getItem(scopedStorageKey(FAVORITES_STORAGE_KEY, pid));
+    if (pid !== cachedFavProfileId) {
+      cachedFavProfileId = pid;
+      cachedFavRaw = undefined;
+      cachedFavIds = DEFAULT_FAVORITE_IDS;
+    }
     if (saved === cachedFavRaw) {
       return [...cachedFavIds];
     }
@@ -163,23 +173,34 @@ export const getFavoriteIds = (): number[] => {
   return [...DEFAULT_FAVORITE_IDS];
 };
 
-// Timer para evitar spam de writes no Firestore (Debounce de 5s)
-let syncTimeout: any = null;
+// Timers por perfil para evitar spam de writes no Firestore (Debounce de 5s)
 
-function syncFavoritesToCloud(ids: number[]) {
-  if (syncTimeout) clearTimeout(syncTimeout);
-  
-  syncTimeout = setTimeout(async () => {
+const syncTimeouts = new Map<string, any>();
+
+function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfileId()) {
+  const pid = sanitizeProfileId(profileId);
+  const existing = syncTimeouts.get(pid);
+  if (existing) clearTimeout(existing);
+
+  const timer = setTimeout(async () => {
+    syncTimeouts.delete(pid);
     const user = auth.currentUser;
     if (!user) return; // Só sincroniza se estiver logado
-    
+
     try {
       const userRef = doc(db, "usuarios", user.uid);
-      await setDoc(userRef, { favoritos: ids }, { merge: true });
+      if (pid === DEFAULT_PROFILE_ID) {
+        await setDoc(userRef, { favoritos: ids }, { merge: true });
+      } else {
+        // Merge profundo: preserva os favoritos dos outros perfis e o
+        // campo legado `favoritos` (perfil principal/cliente antigo).
+        await setDoc(userRef, { favoritosPorPerfil: { [pid]: ids } }, { merge: true });
+      }
     } catch (e) {
       console.warn("[Firestore Sync] Falha ao sincronizar favoritos:", e);
     }
   }, 5000);
+  syncTimeouts.set(pid, timer);
 }
 
 export async function fetchFavoritesFromCloud(): Promise<void> {
@@ -193,39 +214,66 @@ export async function fetchFavoritesFromCloud(): Promise<void> {
     }
     if (snap.exists()) {
       const data = snap.data();
-      const remoteFavorites = data.favoritos || data.favorites;
-      if (remoteFavorites && Array.isArray(remoteFavorites)) {
+      const activeProfileId = readActiveProfileId();
+      const mergeRemote = (pid: string, remoteFavorites: unknown) => {
+        if (!Array.isArray(remoteFavorites)) return;
         // Mescla favoritos da nuvem com os locais e remove duplicatas
-        const local = getFavoriteIds();
+        const local = getFavoriteIds(pid);
         const merged = Array.from(new Set([...local, ...remoteFavorites]));
-        saveFavoriteIds(merged);
+        saveFavoriteIds(merged, pid, { sync: pid === activeProfileId });
+      };
+      mergeRemote(DEFAULT_PROFILE_ID, data.favoritos || data.favorites);
+      const byProfile = data.favoritosPorPerfil || {};
+      for (const pid of Object.keys(byProfile)) {
+        mergeRemote(sanitizeProfileId(pid), byProfile[pid]);
       }
+      // Volta o cache para o perfil ativo (mergeRemote passeou perfis).
+      getFavoriteIds(activeProfileId);
     }
   } catch (e) {
     console.warn("[Firestore Fetch] Erro ao baixar favoritos:", e);
   }
 }
 
-export const saveFavoriteIds = (ids: number[]) => {
+export const saveFavoriteIds = (
+  ids: number[],
+  profileId: string = readActiveProfileId(),
+  options?: { sync?: boolean },
+) => {
+  const pid = sanitizeProfileId(profileId);
   try {
     const serialized = JSON.stringify(ids);
-    localStorage.setItem(FAVORITES_STORAGE_KEY, serialized);
-    cachedFavRaw = serialized;
-    cachedFavIds = [...ids];
-    // Dispara evento para sincronizar em outros componentes
-    window.dispatchEvent(new CustomEvent("playinfinity:favorites_updated", { detail: ids }));
-    syncFavoritesToCloud(ids);
+    localStorage.setItem(scopedStorageKey(FAVORITES_STORAGE_KEY, pid), serialized);
+    if (pid === readActiveProfileId()) {
+      cachedFavProfileId = pid;
+      cachedFavRaw = serialized;
+      cachedFavIds = [...ids];
+      // Dispara evento para sincronizar em outros componentes
+      window.dispatchEvent(new CustomEvent("playinfinity:favorites_updated", { detail: ids }));
+    }
+    if (options?.sync !== false) syncFavoritesToCloud(ids, pid);
   } catch (e) {
     console.error("Erro ao salvar favoritos no localStorage:", e);
   }
 };
 
+/** Zera o cache em memória de favoritos (troca de conta). */
+export const clearLocalFavoritesState = (): void => {
+  cachedFavRaw = undefined;
+  cachedFavIds = DEFAULT_FAVORITE_IDS;
+  cachedFavProfileId = DEFAULT_PROFILE_ID;
+  for (const timer of syncTimeouts.values()) clearTimeout(timer);
+  syncTimeouts.clear();
+};
+
 const FAVORITE_TIMESTAMPS_KEY = "playinfinity_favorite_timestamps";
 export const DYNAMIC_FAVORITES_META_KEY = "playinfinity_dynamic_favorites_meta";
 
-export const getStoredDynamicFavoritesMeta = (): Record<number, CatalogItem> => {
+export const getStoredDynamicFavoritesMeta = (
+  profileId: string = readActiveProfileId(),
+): Record<number, CatalogItem> => {
   try {
-    const saved = localStorage.getItem(DYNAMIC_FAVORITES_META_KEY);
+    const saved = localStorage.getItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, profileId));
     if (saved) return JSON.parse(saved);
   } catch {}
   return {};
@@ -256,7 +304,7 @@ export const saveDynamicFavoriteMeta = (item: Partial<CatalogItem> & { id: numbe
         : `https://v1.watchplay.shop/movie/${tmdbId}`),
       imdbId: item.imdbId || meta[id]?.imdbId
     };
-    localStorage.setItem(DYNAMIC_FAVORITES_META_KEY, JSON.stringify(meta));
+    localStorage.setItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, readActiveProfileId()), JSON.stringify(meta));
   } catch {}
 };
 
@@ -266,31 +314,37 @@ export const removeDynamicFavoriteMeta = (itemId: number): void => {
     const id = Number(itemId);
     if (meta[id]) {
       delete meta[id];
-      localStorage.setItem(DYNAMIC_FAVORITES_META_KEY, JSON.stringify(meta));
+      localStorage.setItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, readActiveProfileId()), JSON.stringify(meta));
     }
   } catch {}
 };
 
-export const getFavoriteTimestamps = (): Record<number, number> => {
+export const getFavoriteTimestamps = (
+  profileId: string = readActiveProfileId(),
+): Record<number, number> => {
   try {
-    const saved = localStorage.getItem(FAVORITE_TIMESTAMPS_KEY);
+    const saved = localStorage.getItem(scopedStorageKey(FAVORITE_TIMESTAMPS_KEY, profileId));
     if (saved) return JSON.parse(saved);
   } catch {}
   return {};
 };
 
-export const saveFavoriteTimestamps = (timestamps: Record<number, number>) => {
+export const saveFavoriteTimestamps = (
+  timestamps: Record<number, number>,
+  profileId: string = readActiveProfileId(),
+) => {
   try {
-    localStorage.setItem(FAVORITE_TIMESTAMPS_KEY, JSON.stringify(timestamps));
+    localStorage.setItem(scopedStorageKey(FAVORITE_TIMESTAMPS_KEY, profileId), JSON.stringify(timestamps));
   } catch {}
 };
 
 export const toggleFavorite = (itemId: number, meta?: Partial<CatalogItem>): boolean => {
-  const current = getFavoriteIds();
+  const profileId = readActiveProfileId();
+  const current = getFavoriteIds(profileId);
   const exists = current.includes(itemId);
   let updated: number[];
   
-  const timestamps = getFavoriteTimestamps();
+  const timestamps = getFavoriteTimestamps(profileId);
 
   if (exists) {
     updated = current.filter(id => id !== itemId);
@@ -305,8 +359,8 @@ export const toggleFavorite = (itemId: number, meta?: Partial<CatalogItem>): boo
     }
   }
   
-  saveFavoriteTimestamps(timestamps);
-  saveFavoriteIds(updated);
+  saveFavoriteTimestamps(timestamps, profileId);
+  saveFavoriteIds(updated, profileId);
   return !exists;
 };
 

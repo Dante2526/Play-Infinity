@@ -46,6 +46,14 @@ export interface SentinelStatusData {
     sources: Array<{ key: string; label: string; count: number }>;
     heldSources?: Array<{ source: string; sourceLabel: string; confirmedDown: number; total: number }>;
   } | null;
+  /** Saúde do cliente hoje (telemetria agregada) + último smoke pós-deploy. */
+  playHealth?: {
+    plays: number;
+    failureRate: number;
+    worstServer: { label: string; failureRate: number } | null;
+    avgStartSec: number | null;
+    lastSmoke: { ok: boolean; at: number } | null;
+  };
 }
 
 interface AdminMascotWidgetProps {
@@ -534,6 +542,23 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   <span className="text-[10px] text-white/40 block mt-1">
                     Removi {status.autoRemoved.count} canal(is) morto(s) da lista do cliente
                     {" "}({new Date(status.autoRemoved.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}).
+                  </span>
+                ) : null}
+                {status?.playHealth && status.playHealth.plays > 0 ? (
+                  <span className="text-[10px] text-white/40 block mt-1">
+                    Plays hoje: {status.playHealth.plays} · falha {status.playHealth.failureRate}%
+                    {status.playHealth.worstServer
+                      ? ` · mais falho: ${status.playHealth.worstServer.label} (${status.playHealth.worstServer.failureRate}%)`
+                      : ""}
+                    {status.playHealth.avgStartSec !== null
+                      ? ` · início médio ~${status.playHealth.avgStartSec}s`
+                      : ""}
+                  </span>
+                ) : null}
+                {status?.playHealth?.lastSmoke ? (
+                  <span className="text-[10px] text-white/40 block mt-1">
+                    Smoke pós-deploy: {status.playHealth.lastSmoke.ok ? "OK" : "FALHOU"}
+                    {" "}({new Date(status.playHealth.lastSmoke.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })})
                   </span>
                 ) : null}
                 {actionMsg ? (

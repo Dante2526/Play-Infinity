@@ -280,3 +280,58 @@ body.player-overlay-active .app-bg-scene *::before,
 body.player-overlay-active .app-bg-scene *::after {
   animation-play-state: paused !important;
 }
+
+/* ==========================================================================
+   Acessibilidade (item 10) — contraste alto opcional + foco TV conferido.
+   html.pi-high-contrast é ligado pela preferência do aparelho
+   (utils/accessibility), desligado por padrão: reforça texto secundário,
+   bordas e foco sem redesenhar a interface nem tocar no player/skin.
+   ========================================================================== */
+html.pi-high-contrast {
+  background-color: #000;
+}
+html.pi-high-contrast body,
+html.pi-high-contrast #root {
+  background-color: #000;
+  color: #fff;
+}
+html.pi-high-contrast .text-neutral-300,
+html.pi-high-contrast .text-neutral-400,
+html.pi-high-contrast .text-neutral-500,
+html.pi-high-contrast .text-white\/50,
+html.pi-high-contrast .text-white\/60,
+html.pi-high-contrast .text-white\/70 {
+  color: #f5f5f5 !important;
+}
+html.pi-high-contrast .border-white\/5,
+html.pi-high-contrast .border-white\/10,
+html.pi-high-contrast .border-neutral-800,
+html.pi-high-contrast .border-neutral-900 {
+  border-color: rgba(255, 255, 255, 0.55) !important;
+}
+html.pi-high-contrast .opacity-80,
+html.pi-high-contrast .opacity-70,
+html.pi-high-contrast .opacity-60 {
+  opacity: 1 !important;
+}
+/* Foco visível reforçado: contorno sólido além da sombra (sombra some
+   sobre capas claras/recortes), vale p/ TV, teclado e contraste alto. */
+[data-tv-focused="true"],
+.tv-focused,
+body.is-smart-tv *:focus-visible,
+body.using-keyboard *:focus-visible {
+  outline: 3px solid #fbbf24 !important;
+  outline-offset: 2px !important;
+}
+html.pi-high-contrast *:focus-visible {
+  outline: 3px solid #fde047 !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 5px #000 !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-tv-focused="true"],
+  .tv-focused {
+    transform: none !important;
+    transition: none !important;
+  }
+}

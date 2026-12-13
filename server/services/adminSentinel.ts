@@ -26,6 +26,13 @@ import { getVizerCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
 import { INITIAL_LIVE_CHANNELS, isLiveChannelBlocked } from "../../src/data/liveChannels";
 import { getPublicLiveChannels } from './externalCatalog';
+import {
+  getPlayHealthStatus,
+  refreshPlayTelemetryShared,
+  type PlayHealthStatus,
+  type SmokeResult,
+} from "./playTelemetry";
+import { evaluatePlayDegradation } from "../../src/services/playTelemetryShared";
 
 /**
  * Guardião Byte / Sentinela — letras A–F do plano:
@@ -61,6 +68,12 @@ import { getPublicLiveChannels } from './externalCatalog';
  *     Teto de 100 remoções por bateria. Desligável via prune-config
  *     (autoRemove=false) ou env SENTINEL_AUTO_REMOVE=0; o visual do Byte
  *     é o original (sem categorias/grupos), só uma linha de resumo.
+ *  I. Saúde do cliente: telemetria agregada de plays (sucesso/falha por
+ *     servidor + faixa de tempo até tocar, sem dado pessoal/título/id)
+ *     resumida numa linha do balão original; alerta só em degradação
+ *     real (amostra mínima + limiar + atividade recente), push pela
+ *     assinatura de estado (letra E). Smoke pós-deploy reporta aqui:
+ *     falha vira alerta de deploy, sucesso limpa — nunca derruba deploy.
  */
 
 export interface SentinelAlert {
@@ -136,6 +149,8 @@ export interface SentinelStatus {
   pruneConfig: PruneConfig;
   /** Última remoção automática (resumo simples pro balão do Byte). */
   autoRemoved: AutoRemovalSummary | null;
+  /** Saúde do cliente hoje (plays/falha%/mais falho/início médio) + smoke. */
+  playHealth?: PlayHealthStatus;
   lastCheckTime: number;
   monitoredCounts: {
     channelsTotal: number;
@@ -355,6 +370,7 @@ async function persistCycleState(): Promise<void> {
           alerts: Array.from(activeAlerts.values()),
           suspects: Array.from(suspects.values()),
           monitoredCounts: { ...lastMonitoredCounts },
+          playHealth: getPlayHealthStatus(),
           lastCheckTime,
           snapshotAt: now,
           instanceId: sentinelInstanceId(),
@@ -568,7 +584,8 @@ function buildStatus(
   dismissalMap: Map<string, AlertDismissal>,
   pruned: PrunedChannelRecord[],
   config: PruneConfig,
-  autoRemoved: AutoRemovalSummary | null = lastAutoRemoval
+  autoRemoved: AutoRemovalSummary | null = lastAutoRemoval,
+  playHealth: PlayHealthStatus = getPlayHealthStatus()
 ): SentinelStatus {
   const now = Date.now();
   enrichChannelAlertMetadata(alerts);
@@ -608,6 +625,7 @@ function buildStatus(
     prunedChannels: [...pruned].sort((a, b) => b.prunedAt - a.prunedAt),
     pruneConfig: { ...config },
     autoRemoved,
+    playHealth,
     lastCheckTime: checkTime,
     monitoredCounts: {
       ...counts,
@@ -693,7 +711,12 @@ export async function getSentinelStatusShared(): Promise<SentinelStatus> {
     config,
     data.lastAutoRemoval && typeof data.lastAutoRemoval.count === "number"
       ? (data.lastAutoRemoval as AutoRemovalSummary)
-      : lastAutoRemoval
+      : lastAutoRemoval,
+    // Snapshot da primária quando existe; senão o agregado compartilhado
+    // lido por esta instância (mesmo doc) — nunca número inventado.
+    snapshot.playHealth && typeof snapshot.playHealth.plays === "number"
+      ? (snapshot.playHealth as PlayHealthStatus)
+      : getPlayHealthStatus()
   );
 }
 /**
@@ -943,6 +966,61 @@ async function dispatchPushes(opts: {
       metadata: { count: recoveredNotified.length },
     });
   }
+}
+
+// =========================================================================
+// SMOKE PÓS-DEPLOY (letra I): resultado reportado pelo script interno
+// (scripts/smoke-post-deploy.cjs) via /api/internal/smoke-result.
+// Falha = alerta de deploy + push (anti-spam por release na assinatura);
+// sucesso limpa o episódio. Nunca derruba deploy: é só observabilidade.
+// Na secundária o alerta vive no snapshot via persistência compartilhada
+// do smoke + próxima bateria da primária; o push imediato sai daqui mesmo
+// assim (tokens são compartilhados), sem duplicar pelo needsPush local.
+// =========================================================================
+
+const SMOKE_ALERT_ID = "system:post_deploy_smoke";
+
+/** Aplica o resultado do smoke ao estado de alertas (sem push). */
+function applySmokeResultAlert(result: SmokeResult): SentinelAlert | null {
+  if (result.ok) {
+    if (activeAlerts.has(SMOKE_ALERT_ID)) {
+      activeAlerts.delete(SMOKE_ALERT_ID);
+      notifiedState.delete(SMOKE_ALERT_ID);
+      dismissals.delete(SMOKE_ALERT_ID);
+      console.log("[AdminSentinel] Smoke pós-deploy OK — alerta de deploy limpo.");
+    }
+    return null;
+  }
+  const failed = result.checks.filter((c) => !c.ok);
+  return upsertAlert(
+    {
+      id: SMOKE_ALERT_ID,
+      category: "deploy",
+      title: "🧪 Smoke pós-deploy falhou",
+      message:
+        `Validação pós-deploy${result.release ? ` da release ${result.release}` : ""} falhou em: ` +
+        (failed.map((c) => c.name).join(", ") || "checagem desconhecida") +
+        ". O deploy NÃO foi revertido — confira saúde/candidates dos títulos de teste.",
+      level: "error",
+      actionTab: "deploy",
+      actionUrl: "/admin?tab=deploy",
+      detectedAt: result.at || Date.now(),
+      metadata: {
+        smokeRelease: result.release || "sem-release",
+        failedChecks: failed.map((c) => c.name),
+      },
+    },
+    Date.now()
+  );
+}
+
+export async function reportSmokeResultToByte(result: SmokeResult): Promise<void> {
+  const alert = applySmokeResultAlert(result);
+  if (alert && needsPush(alert, false) && !isDismissalActive(dismissals.get(SMOKE_ALERT_ID), alert, Date.now())) {
+    await sendPushToAdmins(alert);
+    notifiedState.set(SMOKE_ALERT_ID, alertStateSignature(alert));
+  }
+  persistCycleState().catch(() => undefined);
 }
 
 // =========================================================================
@@ -2150,6 +2228,59 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
       }
     } catch (err: any) {
       console.warn("[AdminSentinel] Falha ao checar catálogo do Vizer na memória:", err?.message);
+    }
+
+    // =========================================================================
+    // 3.4 SAÚDE DO CLIENTE (telemetria agregada de plays — letra I)
+    // Alerta só em degradação real: amostra mínima, limiar alto e play
+    // recente (evaluatePlayDegradation). Push deduplicado pela assinatura
+    // kind+nível; recuperação limpa alerta e assinatura (episódio novo
+    // alerta de novo). Sem plays suficientes = silêncio, nunca chute.
+    // =========================================================================
+    try {
+      await refreshPlayTelemetryShared(true);
+      const playHealth = getPlayHealthStatus();
+      const degradation = evaluatePlayDegradation(playHealth, Date.now());
+      const degradationAlertId = "system:play_degradation";
+      if (degradation) {
+        upsertAlert(
+          {
+            id: degradationAlertId,
+            category: "system",
+            title:
+              degradation.kind === "slow_start"
+                ? "🐢 Plays demorando muito pra tocar"
+                : "🎬 Muitos plays não estão tocando",
+            message: degradation.message,
+            level: degradation.level,
+            actionTab: "health",
+            actionUrl: "/admin?tab=health",
+            detectedAt: now,
+            metadata: {
+              degradationKind: degradation.kind,
+              plays: playHealth.plays,
+              failureRate: playHealth.failureRate,
+              avgStartSec: playHealth.avgStartSec,
+              worstServer: playHealth.worstServer?.key || null,
+            },
+          },
+          now
+        );
+      } else if (activeAlerts.has(degradationAlertId)) {
+        activeAlerts.delete(degradationAlertId);
+        notifiedState.delete(degradationAlertId);
+        dismissals.delete(degradationAlertId);
+        console.log("[AdminSentinel] Saúde do cliente recuperada (plays tocando normal).");
+      }
+      // Smoke pós-deploy: converge o alerta na primária a partir do
+      // resultado compartilhado (report pode ter caído na secundária).
+      // Só smoke recente (<2h, TTL do alerta) mantém o episódio vivo.
+      const lastSmoke = playHealth.lastSmoke;
+      if (lastSmoke && Date.now() - lastSmoke.at <= ALERT_TTL_MS) {
+        applySmokeResultAlert(lastSmoke);
+      }
+    } catch (err: any) {
+      console.warn("[AdminSentinel] Falha ao avaliar saúde do cliente:", err?.message);
     }
 
     // =========================================================================
