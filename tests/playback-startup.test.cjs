@@ -229,3 +229,13 @@ test('BYSE frio continua fora do probe mesmo com reserva sondável',async()=>{
  assert.equal(p.selected,'srv_mixdrop');
  assert.ok(p.candidates.includes('srv_byse'),'BYSE frio segue no fallback');
 });
+
+test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela mantém 10,5s',()=>{
+ const cand=['srv_saimo_mp4','srv_byse','srv_vidara'];
+ const health={srv_vidara:{state:'available'}};
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),health),6000,'atual não verificado + alternativa verificada');
+ assert.equal(api.startupNoMetadataLimit('srv_vidara',cand,new Set(),{srv_vidara:{state:'available'},srv_byse:{state:'available'}}),8000,'atual verificado + alternativa verificada');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{}),7500,'cascata cega com 2+ alternativas encurta');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',['srv_saimo_mp4','srv_vidara'],new Set(),{}),10500,'última alternativa mantém histórico');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(['srv_vidara']),health),10500,'alternativa já tentada não conta');
+});

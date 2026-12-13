@@ -1,4 +1,4 @@
-import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
+import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
@@ -220,7 +220,7 @@ export function VideoPlayerModal({
   // Espelho em state só p/ a skin antecipar o card no marcador.
   const [creditsStartSec, setCreditsStartSec] = useState<number | null>(null);
   // Segmentos intro/recap do consenso multi-fonte (TheIntroDB/IntroDB/
-  // SkipDB/PublicMetaDB) + introMarker do provedor como reserva.
+  // SkipDB) + introMarker do provedor como reserva.
   const [markerSkipSegments, setMarkerSkipSegments] = useState<SkippableSegment[]>([]);
   const [providerIntro, setProviderIntro] = useState<SkippableSegment | null>(null);
   const effectiveSkipSegments = useMemo(
@@ -1923,12 +1923,17 @@ export function VideoPlayerModal({
         handleSilentFallback();
       }
     }, timeoutDuration);
-    const fastMetaTimer = alternative && timeoutDuration > 10500 ? setTimeout(() => {
+    // Sem metadados: prazo encurta quando há alternativa já verificada
+    // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
+    const noMetaLimit = alternative
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health)
+      : 10500;
+    const fastMetaTimer = alternative && timeoutDuration > noMetaLimit ? setTimeout(() => {
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
-        console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após 10.5s. Acionando fallback rápido.`);
+        console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
         handleSilentFallback();
       }
-    }, 10500) : undefined;
+    }, noMetaLimit) : undefined;
     return () => {
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);

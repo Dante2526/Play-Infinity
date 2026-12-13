@@ -351,6 +351,37 @@ export function startupMediaLimit(key: string, hasAlternative: boolean, prepared
   return 12000;
 }
 
+/**
+ * Prazo sem metadados antes do fallback rápido quando há alternativa:
+ * cascata cega de 10,5s por servidor (Percy Jackson S3E3: 6 servidores
+ * ≈ 60s até o que tocava) é o defeito — probe server-side não prova a
+ * conexão do cliente, então quem não entrega metadados rápido perde a
+ * vez pra alternativa já verificada. Sem alternativa verificada, mantém
+ * 10,5s (não trocar um desconhecido por outro às pressas demais).
+ * - atual não verificado + alternativa verificada: 6s
+ * - atual verificado + alternativa verificada: 8s
+ * - nenhuma verificada mas ≥2 alternativas por tentar (cascata cega,
+ *   probes todos unknown): 7,5s — metadados normais chegam bem antes;
+ *   esperar 10,5s em cada um de 6 servidores é o que somava ~60s
+ * - resto (última alternativa): 10,5s (histórico)
+ */
+export function startupNoMetadataLimit(
+  selectedKey: string,
+  candidates: string[],
+  attempted: ReadonlySet<string>,
+  health: ServerHealthMap,
+) {
+  const verified = (k: string) => health[k]?.state === 'available';
+  const alternativeVerified = candidates.some(
+    k => k !== selectedKey && !attempted.has(k) && verified(k),
+  );
+  if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  const untriedAlternatives = candidates.filter(
+    k => k !== selectedKey && !attempted.has(k) && health[k]?.state !== 'unavailable',
+  ).length;
+  return untriedAlternatives >= 2 ? 7500 : 10500;
+}
+
 export type PlaybackStartedStatus = {
   incomingTime: number;
   lastKnownTime: number;

@@ -280,6 +280,8 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
         if (!opts?.silent) {
           console.warn(`[TMDB Service] Proxy local retornou status ${res.status} para ${url}. Ativando fallback de dados...`);
         }
+        // Stale-if-error: cache vencido ainda serve melhor que vazio.
+        if (cached?.outcome.ok) return cached.outcome as TmdbFetchOutcome<T>;
         return { ok: false, status: res.status, data: null };
       }
 
@@ -297,11 +299,16 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
       }
       return { ok: false, status: res.status, data: null };
     } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        console.warn(`[TMDB Service] Requisição abortada por timeout de 9s (${url}). Ativando fallback instantâneo...`);
-      } else {
-        console.warn(`[TMDB Service] Proxy local inacessível (${err?.message || err}) em ${url}. Ativando fallback...`);
+      // silent também vale aqui: catalog-season/season com fallback próprio
+      // não deve poluir o console com warning amarelo a cada timeout.
+      if (!opts?.silent) {
+        if (err?.name === 'AbortError') {
+          console.warn(`[TMDB Service] Requisição abortada por timeout de 9s (${url}). Ativando fallback instantâneo...`);
+        } else {
+          console.warn(`[TMDB Service] Proxy local inacessível (${err?.message || err}) em ${url}. Ativando fallback...`);
+        }
       }
+      if (cached?.outcome.ok) return cached.outcome as TmdbFetchOutcome<T>;
       return { ok: false, status: 0, data: null };
     } finally {
       clearTimeout(timeoutId);

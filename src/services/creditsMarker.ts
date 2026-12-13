@@ -1,7 +1,8 @@
 // Marcadores de segmento do episódio (intro/recap/créditos) por CONSENSO
 // de várias fontes gratuitas sem chave, consultadas em paralelo:
 // - TheIntroDB (api.theintrodb.org/v4): tmdb_id ou imdb_id;
-// - PublicMetaDB (publicmetadb.com/api/external/skips): tmdb_id, intro/credits;
+// PublicMetaDB foi removido: passou a exigir API key (401) e sem CORS,
+// gerava erro vermelho no console a cada episódio sem nunca contribuir.
 // - IntroDB.app (api.introdb.app/segments): imdb_id, intro/recap/outro;
 // - SkipDB (api.skipdb.tv/api/segments): imdb_id, intro/recap/outro +
 //   confidence por segmento.
@@ -97,7 +98,7 @@ export const CREDITS_MARKER_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STORAGE_KEY = "playinfinity_credits_markers_v1";
 const MAX_STORED_ENTRIES = 300;
 
-export type MarkerSourceId = "theintrodb" | "introdb" | "skipdb" | "publicmetadb";
+export type MarkerSourceId = "theintrodb" | "introdb" | "skipdb";
 
 function validTmdbId(query: CreditsMarkerQuery): number | null {
   return query.tmdbId && Number.isInteger(query.tmdbId) && query.tmdbId > 0 ? query.tmdbId : null;
@@ -126,7 +127,7 @@ export function buildCreditsMarkerUrl(query: CreditsMarkerQuery): string | null 
 
 /**
  * Fontes consultáveis p/ esta identidade (em paralelo, timeout por
- * fonte): TMDB sempre que houver (TheIntroDB + PublicMetaDB); IMDb
+ * fonte): TMDB sempre que houver (TheIntroDB); IMDb
  * quando o app tiver (IntroDB.app + SkipDB; TheIntroDB também aceita
  * IMDb quando não há TMDB). Sem identidade = nenhuma fonte.
  */
@@ -134,23 +135,12 @@ export function buildMarkerSourceUrls(
   query: CreditsMarkerQuery,
 ): Array<{ source: MarkerSourceId; url: string }> {
   const urls: Array<{ source: MarkerSourceId; url: string }> = [];
-  const tmdbId = validTmdbId(query);
   const imdbId = validImdbId(query);
   const season = Number.isInteger(query.season) && query.season >= 1 ? query.season : null;
   const episode = Number.isInteger(query.episode) && query.episode >= 1 ? query.episode : null;
 
   const theIntroDb = buildCreditsMarkerUrl(query);
   if (theIntroDb) urls.push({ source: "theintrodb", url: theIntroDb });
-
-  if (tmdbId && season && episode) {
-    const params = new URLSearchParams({
-      tmdb_id: String(tmdbId),
-      media_type: "tv",
-      season: String(season),
-      episode: String(episode),
-    });
-    urls.push({ source: "publicmetadb", url: `https://publicmetadb.com/api/external/skips?${params.toString()}` });
-  }
 
   if (imdbId && season && episode) {
     const base = { imdb_id: imdbId, season: String(season), episode: String(episode) };

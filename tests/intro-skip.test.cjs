@@ -1,5 +1,5 @@
 // "Pular abertura/recap" padrão Netflix: sanidade intro/recap, consenso
-// multi-fonte (TheIntroDB/IntroDB.app/SkipDB/PublicMetaDB, fetch mockado
+// multi-fonte (TheIntroDB/IntroDB.app/SkipDB, fetch mockado; PublicMetaDB removido: 401+CORS)
 // — sem rede), botão só dentro do segmento, pulo pro end exato,
 // anti-seek, auto-skip desligado por padrão e wiring voz/tecla/modal.
 const { test, before } = require('node:test');
@@ -118,14 +118,14 @@ test('parse tolerante: ms, segundos, outro->credits, post-credits ignorado, conf
 
 test('URLs das fontes: TMDB sempre, IMDb quando houver', () => {
   const both = markers.buildMarkerSourceUrls({ tmdbId: 124364, imdbId: 'tt1234567', season: 1, episode: 1, durationSec: D });
-  assert.deepEqual(both.map((s) => s.source), ['theintrodb', 'publicmetadb', 'introdb', 'skipdb']);
+  assert.deepEqual(both.map((s) => s.source), ['theintrodb', 'introdb', 'skipdb']);
   assert.match(both[0].url, /api\.theintrodb\.org\/v4\/media\?tmdb_id=124364&season=1&episode=1&duration_ms=2700000/);
-  assert.match(both[1].url, /publicmetadb\.com\/api\/external\/skips\?tmdb_id=124364&media_type=tv&season=1&episode=1/);
-  assert.match(both[2].url, /api\.introdb\.app\/segments\?imdb_id=tt1234567&season=1&episode=1/);
-  assert.match(both[3].url, /api\.skipdb\.tv\/api\/segments\?imdb_id=tt1234567&season=1&episode=1&duration=2700/);
+  assert.match(both[1].url, /api\.introdb\.app\/segments\?imdb_id=tt1234567&season=1&episode=1/);
+  assert.match(both[2].url, /api\.skipdb\.tv\/api\/segments\?imdb_id=tt1234567&season=1&episode=1&duration=2700/);
+  assert.ok(!both.some((s) => s.url.includes('publicmetadb')), 'PublicMetaDB fora: 401 sem API key + CORS vermelho');
 
   const tmdbOnly = markers.buildMarkerSourceUrls({ tmdbId: 1, season: 2, episode: 3, durationSec: D });
-  assert.deepEqual(tmdbOnly.map((s) => s.source), ['theintrodb', 'publicmetadb']);
+  assert.deepEqual(tmdbOnly.map((s) => s.source), ['theintrodb']);
   const imdbOnly = markers.buildMarkerSourceUrls({ imdbId: 'tt7654321', season: 2, episode: 3, durationSec: D });
   assert.deepEqual(imdbOnly.map((s) => s.source), ['theintrodb', 'introdb', 'skipdb']);
   assert.match(imdbOnly[0].url, /imdb_id=tt7654321/);
@@ -242,9 +242,6 @@ test('fetch: fontes em paralelo, uma fora do ar não derruba as outras; cache do
     if (url.includes('theintrodb')) {
       return { ok: true, json: async () => ({ segments: [{ type: 'intro', start_ms: 60000, end_ms: 150000 }, { type: 'credits', start_ms: 2600000, end_ms: 2700000 }] }) };
     }
-    if (url.includes('publicmetadb')) {
-      return { ok: true, json: async () => ({ intro: { start_ms: 64000, end_ms: 148000 }, credits: { start_ms: 2596000, end_ms: 2700000 } }) };
-    }
     if (url.includes('skipdb')) {
       return { ok: true, json: async () => ({ segments: [{ type: 'intro', start_ms: 62000, end_ms: 149000, confidence: 0.9 }] }) };
     }
@@ -252,20 +249,20 @@ test('fetch: fontes em paralelo, uma fora do ar não derruba as outras; cache do
   };
   const query = { tmdbId: 42, imdbId: 'tt1234567', season: 1, episode: 2, durationSec: D };
   const result = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 1000 });
-  assert.equal(calls.length, 4, '4 fontes consultadas');
-  assert.deepEqual(result.intro, { kind: 'intro', startSec: 62, endSec: 149, sourcesAgreeing: 3 });
-  assert.equal(result.credits.startSec, 2598);
-  assert.equal(result.sourcesAgreeing.credits, 2);
+  assert.equal(calls.length, 3, '3 fontes consultadas');
+  assert.deepEqual(result.intro, { kind: 'intro', startSec: 61, endSec: 149.5, sourcesAgreeing: 2 });
+  assert.equal(result.credits.startSec, 2600);
+  assert.equal(result.sourcesAgreeing.credits, 1);
 
   const again = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 2000 });
-  assert.equal(calls.length, 4, 'segunda leitura vem do cache do consenso');
+  assert.equal(calls.length, 3, 'segunda leitura vem do cache do consenso');
   assert.deepEqual(again.intro, result.intro);
 
   // Cache guarda sourcesAgreeing (telemetria em buckets, sem ids).
   const stored = JSON.parse([...store.values()][0]);
   const entry = Object.values(stored)[0];
-  assert.equal(entry.sourcesAgreeing.intro, 3);
-  assert.equal(entry.sourcesAgreeing.credits, 2);
+  assert.equal(entry.sourcesAgreeing.intro, 2);
+  assert.equal(entry.sourcesAgreeing.credits, 1);
 });
 
 test('fetch: todas as fontes falhando = vazio silencioso + negativo cacheado', async () => {
@@ -278,9 +275,9 @@ test('fetch: todas as fontes falhando = vazio silencioso + negativo cacheado', a
   const result = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 1000 });
   assert.equal(result.intro, null);
   assert.equal(result.credits, null);
-  assert.equal(calls, 2, 'TMDB: theintrodb + publicmetadb');
+  assert.equal(calls, 1, 'TMDB: só theintrodb');
   await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 2000 });
-  assert.equal(calls, 2, 'negativo cacheado não martela as fontes');
+  assert.equal(calls, 1, 'negativo cacheado não martela as fontes');
 });
 
 // ── Botão/anti-seek/auto-skip (tracker puro) ─────────────────────────────

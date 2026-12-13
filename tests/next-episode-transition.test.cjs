@@ -267,7 +267,7 @@ test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem 
   assert.deepEqual(marker, { startSec: 1290, endSec: 1380 });
   const again = await credits.fetchCreditsMarker(query, { fetcher: okFetcher, storage, now: 2000 });
   assert.deepEqual(again, marker);
-  assert.equal(calls, 2, 'TMDB consulta theintrodb+publicmetadb em paralelo; segunda leitura vem do cache do consenso');
+  assert.equal(calls, 1, 'TMDB consulta só theintrodb; segunda leitura vem do cache do consenso');
 
   credits.clearCreditsMarkerMemoryCache();
   let failCalls = 0;
@@ -275,13 +275,13 @@ test('fetch mockado: sucesso valida e cacheia; falha vira negativo cacheado sem 
   const q2 = { tmdbId: 43, season: 1, episode: 1, durationSec: 1380 };
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 }), null);
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 2000 }), null);
-  assert.equal(failCalls, 2, 'negativo cacheado: fontes fora não são marteladas');
+  assert.equal(failCalls, 1, 'negativo cacheado: fontes fora não são marteladas');
   // Negativo vence em 7 dias e pode tentar de novo.
   assert.equal(
     await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 + 8 * 24 * 3600 * 1000 }),
     null,
   );
-  assert.equal(failCalls, 4, 'negativo vencido tenta as 2 fontes de novo');
+  assert.equal(failCalls, 2, 'negativo vencido tenta a fonte de novo');
 });
 
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────
