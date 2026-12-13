@@ -330,14 +330,14 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
                </span>
              )}
              <AudioBadge item={item} className="bottom-2 right-2" />
-             <img 
-               src={item.imageUrl} 
-               alt={item.title} 
+             <img
+               src={item.backdropUrl || item.imageUrl}
+               alt={item.title}
                draggable={false}
-               className="w-full h-full object-cover pointer-events-none" 
-               loading="lazy" 
+               className="w-full h-full object-cover pointer-events-none"
+               loading="lazy"
                decoding="async"
-               onError={(e) => handlePosterError(e, item.backdropUrl)}
+               onError={(e) => handlePosterError(e, item.posterUrl || item.imageUrl)}
              />
              <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent pointer-events-none"></div>
              <span className="absolute bottom-3 left-3 font-bold text-lg md:text-xl text-white uppercase tracking-wider text-shadow pointer-events-none">

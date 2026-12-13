@@ -46,7 +46,7 @@ test('Bug 3: favorites e /api/track-play isolam movie vs series com o mesmo TMDB
   assert.equal(fav.includes("formatImageUrl(details.backdrop_path || details.poster_path, 'original')"), false);
 
   const catalog = read('server/routes/catalog.ts');
-  assert.match(catalog, /tmdb:\$\{safeType\}:\$\{tmdbId\}/);
+  assert.match(catalog, /tmdb:\$\{safeType\}:\$\{safeTmdbId\}/);
   assert.match(catalog, /it\.type === safeType/);
 });
 

@@ -94,7 +94,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
     markNotificationAsRead(notif.id);
     onClose();
     onPlayEpisode(
-      `${notif.seriesTitle} - T${notif.seasonNumber}:E${notif.episodeNumber} "${notif.episodeTitle}"`,
+      notif.seriesTitle,
       notif.playerUrl,
       'series',
       notif.tmdbId || notif.seriesId,

@@ -1147,7 +1147,13 @@ export default function App() {
           tmdbId,
           imdbId,
           quality,
-          playerUrl: url
+          playerUrl: url,
+          // Arte real do título: sem isto o ranking ganhava foto
+          // genérica como capa. Backdrop/poster são do filme/série;
+          // imageUrl pode ser still de episódio, vai só como reserva.
+          imageUrl,
+          backdropUrl,
+          posterUrl
         })
       }).catch(err => console.warn("[TrackPlay] Falha ao registrar audiência:", err));
     } catch (err) {

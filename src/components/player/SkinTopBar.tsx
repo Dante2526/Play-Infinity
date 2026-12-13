@@ -44,6 +44,9 @@ interface SkinTopBarProps {
   /** Opcionais: badge de qualidade/CAM ao lado do título. */
   quality?: string | null;
   isCam?: boolean;
+  /** Botão extra na fileira direita (ex.: Assistir junto), renderizado
+   * antes de fullscreen/X com a mesma geometria dos demais ícones. */
+  extraRight?: React.ReactNode;
 }
 
 export const SkinTopBar = React.memo(function SkinTopBar({
@@ -70,6 +73,7 @@ export const SkinTopBar = React.memo(function SkinTopBar({
   handleLockScreen,
   quality,
   isCam,
+  extraRight,
 }: SkinTopBarProps) {
   return (
     <>
@@ -228,6 +232,8 @@ export const SkinTopBar = React.memo(function SkinTopBar({
           <Maximize2 className="w-5 h-5 sm:w-6 sm:h-6 stroke-[2]" />
         </button>
       )}
+
+      {extraRight}
 
       <button
         onClick={(e) => {

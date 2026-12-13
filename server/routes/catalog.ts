@@ -5,7 +5,8 @@ import { doc, updateDoc, increment, collection, query, orderBy, limit, getDocs }
 import { seasonAvailabilityCache } from "../utils/caches";
 import { db } from "../../server";
 import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit } from "../utils/helpers";
-import { WatchedItem, mostWatchedMemoryCache, INITIAL_MOST_WATCHED, scheduleAsyncSaveMostWatched } from "../services/mostWatched";
+import { WatchedItem, mostWatchedMemoryCache, getMostWatched, scheduleAsyncSaveMostWatched } from "../services/mostWatched";
+import { cleanMostWatchedTitle, hasEpisodeSuffix, isRealMostWatchedArtwork } from "../../src/services/mostWatchedLogic";
 import { verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
 
 interface StreamItem {
@@ -122,21 +123,20 @@ const router = Router();
     });
   });
 
-  // API 3.5: Obter Top 10 Mais Assistidos pelos usuários (Leitura instantânea de RAM O(1))
+  // API 3.5: Mais Assistidos pelos usuários — só audiência real
+  // (baseline do seed descontada), título sem sufixo de episódio, arte
+  // real do título, sem duplicados. Devolve até 30 candidatos: a home
+  // filtra fonte confirmada e exibe os 10 primeiros que passarem.
   router.get("/api/most-watched", (_req, res) => {
     try {
-      // Ordena por número de visualizações descrescente, com desempate por última visualização
-      const sorted = [...mostWatchedMemoryCache].sort((a, b) => {
-        if (b.views !== a.views) return b.views - a.views;
-        return new Date(b.lastWatched).getTime() - new Date(a.lastWatched).getTime();
-      });
       res.json({
         success: true,
-        items: sorted.slice(0, 10),
+        items: getMostWatched(30),
       });
     } catch (err: any) {
       console.error("[API most-watched] Erro:", err);
-      res.status(500).json({ success: false, error: err.message, items: INITIAL_MOST_WATCHED.slice(0, 10) });
+      // Erro não vira ranking inventado: lista vazia esconde a fileira.
+      res.status(500).json({ success: false, error: err.message, items: [] });
     }
   });
 
@@ -144,18 +144,25 @@ const router = Router();
   router.post("/api/track-play", (req, res) => {
     try {
       const clientIp = ((req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim()) || req.socket.remoteAddress || "127.0.0.1";
-      const { id, tmdbId, imdbId, title, type, imageUrl, backdropUrl, quality, playerUrl } = req.body;
+      const { tmdbId, imdbId, title, type, imageUrl, backdropUrl, posterUrl, quality, playerUrl } = req.body;
 
-      // 1. Sanitização e validação de título
-      const cleanTitle = sanitizeString(title, 100);
+      // 1. Sanitização e validação de título. Título de episódio
+      // ("SÉRIE - T4:E1 ...", vindo de agenda/notificações) vira o
+      // título da série: o ranking é de filme/série, não de episódio.
+      const cleanTitle = cleanMostWatchedTitle(sanitizeString(title, 160));
       if (!cleanTitle || cleanTitle.length < 1) {
         return res.status(400).json({ success: false, error: "Título inválido ou não fornecido." });
       }
 
       // Validação estrita de campos (antes da chave de desduplicação para isolar movie vs series com mesmo TMDB ID)
       const safeType = type === "series" ? "series" : "movie";
-      const normTitle = cleanTitle.toUpperCase();
-      const dedupeKey = tmdbId ? `tmdb:${safeType}:${tmdbId}` : `title:${safeType}:${normTitle}`;
+      const safeTmdbId = Number(tmdbId);
+      if (!Number.isInteger(safeTmdbId) || safeTmdbId <= 0) {
+        // Sem TMDB o card não abre o título nem prova fonte: não entra
+        // no ranking (registro ignorado, reprodução segue normal).
+        return res.json({ success: true, ignored: true, message: "Sem TMDB: fora do ranking" });
+      }
+      const dedupeKey = `tmdb:${safeType}:${safeTmdbId}`;
 
       // 2. Verificação de rate-limit e anti-inflação de views por IP
       const rateCheck = checkTrackPlayRateLimit(clientIp, dedupeKey);
@@ -165,17 +172,22 @@ const router = Router();
 
       const allowedQualities = ["HD", "FHD", "4K", "CAM", "SD"];
       const safeQuality = allowedQualities.includes(quality) ? quality : "HD";
-      const safeImageUrl = sanitizeString(imageUrl, 500) || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=800&q=80";
-      const safeBackdropUrl = sanitizeString(backdropUrl, 500) || safeImageUrl;
+      // Arte só entra se for real do título; foto genérica nunca vira
+      // capa. Sem arte, o item fica fora da fileira até uma reprodução
+      // com backdrop/poster curar o registro.
+      const art = (v: any) => {
+        const url = sanitizeString(v, 500);
+        return isRealMostWatchedArtwork(url) ? url : undefined;
+      };
+      const safeBackdropUrl = art(backdropUrl);
+      const safePosterUrl = art(posterUrl);
+      const safeImageUrl = safeBackdropUrl || art(imageUrl) || safePosterUrl;
       const safePlayerUrl = sanitizeString(playerUrl, 500);
 
-      // Procura por tmdbId/id/título respeitando safeType (filme e série com mesmo TMDB ID nunca colidem)
+      // Identidade é tipo+TMDB (filme e série com mesmo TMDB ID nunca
+      // colidem; título/id soltos não fundem títulos diferentes).
       let existing = mostWatchedMemoryCache.find(
-        (it) =>
-          it.type === safeType &&
-          ((tmdbId && it.tmdbId === Number(tmdbId)) ||
-            (id && String(it.id) === String(id)) ||
-            it.title.toUpperCase() === normTitle)
+        (it) => it.type === safeType && Number(it.tmdbId || it.id) === safeTmdbId
       );
 
       if (existing) {
@@ -184,19 +196,25 @@ const router = Router();
           existing.views += 1;
         }
         existing.lastWatched = new Date().toISOString();
+        // Cura registro poluído: título de episódio e foto genérica
+        // são substituídos pelo título/arte verdadeiros desta reprodução.
+        if (hasEpisodeSuffix(existing.title) || !existing.title) existing.title = cleanTitle;
         if (safePlayerUrl && (!existing.playerUrl || existing.playerUrl.includes("watchplay.shop"))) existing.playerUrl = safePlayerUrl;
-        if (safeImageUrl && !existing.imageUrl) existing.imageUrl = safeImageUrl;
-        if (safeBackdropUrl && !existing.backdropUrl) existing.backdropUrl = safeBackdropUrl;
+        if (safeImageUrl && !isRealMostWatchedArtwork(existing.imageUrl)) existing.imageUrl = safeImageUrl;
+        if (safeBackdropUrl && !isRealMostWatchedArtwork(existing.backdropUrl)) existing.backdropUrl = safeBackdropUrl;
+        if (safePosterUrl && !isRealMostWatchedArtwork(existing.posterUrl)) existing.posterUrl = safePosterUrl;
+        if (!existing.imdbId && imdbId) existing.imdbId = sanitizeString(imdbId, 20) || undefined;
         existing.quality = safeQuality;
       } else {
         const newItem: WatchedItem = {
-          id: id || (tmdbId ? Number(tmdbId) : Date.now()),
-          tmdbId: tmdbId ? Number(tmdbId) : undefined,
+          id: safeTmdbId,
+          tmdbId: safeTmdbId,
           imdbId: sanitizeString(imdbId, 20) || undefined,
           title: cleanTitle,
           type: safeType,
           imageUrl: safeImageUrl,
           backdropUrl: safeBackdropUrl,
+          posterUrl: safePosterUrl,
           quality: safeQuality,
           playerUrl: safePlayerUrl || undefined,
           views: 1,

@@ -553,7 +553,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onPlay?.(
-                                    `${ep.seriesTitle} - T${ep.seasonNumber}:E${ep.episodeNumber}`,
+                                    ep.seriesTitle,
                                     ep.playerUrl,
                                     'series',
                                     ep.tmdbId || ep.seriesId,

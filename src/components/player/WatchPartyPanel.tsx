@@ -1,41 +1,68 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useBackInterceptor } from "../../hooks/useBackInterceptor";
 import { Check, Copy, Link2, LogOut, MessageCircle, Send, Users, X } from "lucide-react";
 import { WATCH_PARTY_CHAT_MAX_CHARS } from "../../services/watchPartyLogic";
 import type { WatchPartyUi } from "../../hooks/useWatchParty";
 
-// UI mínima da watch party dentro do palco do player: pílula discreta
-// + cartão pequeno (criar/entrar/copiar código e link/sair). Sem
-// overlay de tela cheia, sem spinner e sem tela preta — o vídeo segue
-// tocando atrás/ao redor enquanto a sala é criada ou acessada.
+// UI mínima da watch party dentro do palco do player: botão integrado
+// à fileira superior da skin (mesma linha/tamanho de AJUSTAR/PiP/voz/
+// fullscreen/X) + cartão pequeno abaixo da barra (criar/entrar/copiar
+// código e link/chat/sair). Sem overlay de tela cheia, sem spinner e
+// sem tela preta — o vídeo segue tocando atrás/ao redor enquanto a
+// sala é criada ou acessada. O estado visual (aberto/aba/não lidas/
+// toast) vive num hook compartilhado: o botão mora na SkinTopBar e o
+// painel/toast continuam overlay do modal, sem sobrepor o X.
 
-interface WatchPartyPanelProps {
-  party: WatchPartyUi;
+export interface WatchPartyPanelUiState {
+  open: boolean;
+  setOpen: Dispatch<SetStateAction<boolean>>;
+  tab: "room" | "chat";
+  setTab: Dispatch<SetStateAction<"room" | "chat">>;
+  unread: number;
+  toast: { id: string; name: string; text: string } | null;
+  chatVisible: boolean;
 }
 
-export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPartyPanelProps) {
+export function useWatchPartyPanelUi(party: WatchPartyUi): WatchPartyPanelUiState {
   const [open, setOpen] = useState(false);
   // Voltar fecha só o painel da sala, não o player.
   useBackInterceptor(open, () => setOpen(false));
-  const [joinCode, setJoinCode] = useState("");
-  const [copied, setCopied] = useState<"code" | "link" | null>(null);
   const [tab, setTab] = useState<"room" | "chat">("room");
-  const [draft, setDraft] = useState("");
   const [unread, setUnread] = useState(0);
   const [toast, setToast] = useState<{ id: string; name: string; text: string } | null>(null);
   const seenMessageIdsRef = useRef<Set<string> | null>(null);
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatVisible = open && tab === "chat";
 
   // Mensagem nova de outra pessoa: badge na pílula + toast curto sobre
   // o vídeo (canto superior, longe de legenda/controles) quando o chat
   // não está visível. Histórico inicial não vira toast/badge.
+  // Baseline do histórico: só vale depois de estar numa sala E saber
+  // quem sou eu — antes disso (montagem com messages=[], snapshot
+  // antes do selfUid), tudo que existe é histórico, nunca "não lida".
+  const inRoom = party.status === "host" || party.status === "guest";
+  const baselineReadyRef = useRef(false);
+  const baselineCodeRef = useRef<string | null>(null);
+  const awaitingFirstSnapshotRef = useRef(true);
   useEffect(() => {
-    const messages = party.messages;
-    if (seenMessageIdsRef.current === null) {
-      seenMessageIdsRef.current = new Set(messages.map((m) => m.id));
+    if (!inRoom || !party.selfUid || !party.chatLoaded) {
+      baselineReadyRef.current = false;
+      awaitingFirstSnapshotRef.current = true;
+      seenMessageIdsRef.current = new Set(party.messages.map((m) => m.id));
       return;
     }
+    if (baselineCodeRef.current !== party.code) {
+      baselineCodeRef.current = party.code;
+      awaitingFirstSnapshotRef.current = true;
+    }
+    if (!baselineReadyRef.current || awaitingFirstSnapshotRef.current) {
+      // Primeiro snapshot desta sala (histórico) é baseline, mesmo que
+      // chegue depois do selfUid; o efeito seguinte já é mensagem nova.
+      baselineReadyRef.current = true;
+      awaitingFirstSnapshotRef.current = false;
+      seenMessageIdsRef.current = new Set(party.messages.map((m) => m.id));
+      return;
+    }
+    const messages = party.messages;
     const fresh = messages.filter((m) => !seenMessageIdsRef.current!.has(m.id));
     for (const m of messages) seenMessageIdsRef.current.add(m.id);
     const fromOthers = fresh.filter((m) => m.uid !== party.selfUid);
@@ -43,14 +70,76 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPar
     setUnread((n) => n + fromOthers.length);
     const last = fromOthers[fromOthers.length - 1];
     setToast({ id: last.id, name: last.name, text: last.text });
+  }, [party.messages, party.selfUid, party.chatLoaded, chatVisible, inRoom]);
+
+  // Timer do toast separado, chaveado pelo id: mudança em messages/
+  // selfUid (pending confirmando, resposta própria) não cancela sem
+  // recriar — toast nunca fica preso sobre o vídeo.
+  useEffect(() => {
+    if (!toast) return;
     const timer = setTimeout(() => setToast(null), 4000);
     return () => clearTimeout(timer);
-  }, [party.messages, party.selfUid, chatVisible]);
+  }, [toast?.id]);
 
   useEffect(() => {
     if (chatVisible) {
       setUnread(0);
       setToast(null);
+    }
+  }, [chatVisible, party.messages]);
+
+  return { open, setOpen, tab, setTab, unread, toast, chatVisible };
+}
+
+interface WatchPartyPanelProps {
+  party: WatchPartyUi;
+  ui: WatchPartyPanelUiState;
+}
+
+/** Botão da sala na fileira superior: mesma geometria dos vizinhos
+ * (44px, ícone 20/24px, sem pílula/borda) — em sala, ponto verde +
+ * contagem + badge de não lidas inline, expandindo a fileira. */
+export const WatchPartyTopButton = memo(function WatchPartyTopButton({ party, ui }: WatchPartyPanelProps) {
+  const inRoom = party.status === "host" || party.status === "guest";
+  const participants = party.room?.participants ?? [];
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        ui.setOpen((v) => !v);
+      }}
+      aria-expanded={ui.open}
+      aria-label={inRoom ? "Watch party ativa" : "Assistir junto"}
+      title={inRoom ? "Watch party ativa" : "Assistir junto"}
+      className="min-h-[44px] min-w-[44px] flex items-center justify-center gap-1.5 p-1.5 sm:p-2 text-white/90 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black rounded-full hover:bg-white/10"
+    >
+      <Users className="w-5 h-5 sm:w-6 sm:h-6 stroke-[1.8] shrink-0" aria-hidden="true" />
+      {inRoom ? (
+        <>
+          <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+          <span className="text-xs font-semibold">{participants.length || 1}</span>
+          {ui.unread > 0 && (
+            <span className="flex min-w-[18px] items-center justify-center rounded-full bg-orange-600 px-1 text-[10px] font-black" aria-label={`${ui.unread} mensagens não lidas`}>
+              {ui.unread > 9 ? "9+" : ui.unread}
+            </span>
+          )}
+        </>
+      ) : null}
+    </button>
+  );
+});
+
+export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: WatchPartyPanelProps) {
+  const { open, setOpen, tab, setTab, unread, toast, chatVisible } = ui;
+  const [joinCode, setJoinCode] = useState("");
+  const [copied, setCopied] = useState<"code" | "link" | null>(null);
+  const [draft, setDraft] = useState("");
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-scroll do chat ao abrir/chegar mensagem (estado visual no hook).
+  useEffect(() => {
+    if (chatVisible) {
       const el = chatScrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }
@@ -76,34 +165,14 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party }: WatchPar
     }
   };
 
+  if (!open && !toast) return null;
+
   return (
     <div
-      className="absolute right-3 top-[max(0.75rem,env(safe-area-inset-top))] z-[75] flex flex-col items-end gap-2"
+      className="absolute z-[75] flex flex-col items-end gap-2 top-[calc(max(0.625rem,var(--pi-safe-top))+var(--pi-overscan,0px)+3.25rem)] sm:top-[calc(max(1rem,var(--pi-safe-top))+var(--pi-overscan,0px)+3.25rem)] [right:calc(max(0.75rem,var(--pi-safe-right))+var(--pi-overscan,0px))]"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={inRoom ? "Watch party ativa" : "Assistir junto"}
-        title={inRoom ? "Watch party ativa" : "Assistir junto"}
-        className="flex min-h-[36px] min-w-[36px] items-center justify-center gap-1.5 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
-      >
-        <Users className="h-4 w-4" aria-hidden="true" />
-        {inRoom ? (
-          <>
-            <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
-            <span>{participants.length || 1}</span>
-            {unread > 0 && (
-              <span className="flex min-w-[18px] items-center justify-center rounded-full bg-orange-600 px-1 text-[10px] font-black" aria-label={`${unread} mensagens não lidas`}>
-                {unread > 9 ? "9+" : unread}
-              </span>
-            )}
-          </>
-        ) : null}
-      </button>
-
       {!open && toast && (
         <button
           type="button"

@@ -48,7 +48,8 @@ import {
   MicOff
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
-import { featured, featuredCarousel, providers, releases, newest, animes, doramas, mostWatched, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
+import { featured, featuredCarousel, providers, releases, newest, animes, doramas, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
+import { rankMostWatched } from "../services/mostWatchedLogic";
 import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion } from "../utils/mediaUtils";;
 import {
   buildDisplayedLgbtItems,
@@ -346,8 +347,21 @@ export function HomePage({
     const cached = readHomeReleases('tv');
     return cached.length >= 4 ? releaseCards(cached, 'tv') : newest;
   });
-  // Top 10 Mais Assistidos decidido dinamicamente pela audiência dos usuários
-  const [mostWatchedItems, setMostWatchedItems] = useState<any[]>(mostWatched);
+  // Mais Assistidos: só audiência real vinda da API. Sem fallback
+  // estático inventado — enquanto não há dado (ou a API falha), a
+  // fileira simplesmente não aparece.
+  const [mostWatchedCandidates, setMostWatchedCandidates] = useState<any[]>([]);
+  // Exibição: normaliza (título sem episódio, arte real, sem duplicar),
+  // exige fonte confirmada como nas outras fileiras e corta em 10.
+  // Reage ao snapshot de disponibilidade: título que morre sai da fileira.
+  const mostWatchedItems = React.useMemo(
+    () => rankMostWatched(mostWatchedCandidates, { limit: 30 })
+      .filter(item => isMediaAvailable(item))
+      .slice(0, 10),
+    // availabilitySnapshotVersion força re-filtro quando o snapshot muda.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mostWatchedCandidates, availabilitySnapshotVersion],
+  );
   // Seções especiais de Animes e Doramas
   const [animeReleases, setAnimeReleases] = useState<any[]>(animes);
   const [doramaReleases, setDoramaReleases] = useState<any[]>(doramas);
@@ -1232,8 +1246,8 @@ export function HomePage({
         const res = await fetch("/api/most-watched");
         if (res.ok) {
           const data = await res.json();
-          if (isMounted && data.success && Array.isArray(data.items) && data.items.length > 0) {
-            setMostWatchedItems(data.items);
+          if (isMounted && data.success && Array.isArray(data.items)) {
+            setMostWatchedCandidates(data.items);
           }
         }
       } catch (err) {
@@ -1698,14 +1712,16 @@ export function HomePage({
         )}
 
 
-        {/* 10 Mais Assistidos (Decidido pela audiência real dos usuários) */}
-        <ContentRow 
-          title="10 Mais Assistidos" 
-          items={kidsFilter(mostWatchedItems)} 
-          isTop10 
-          startNumber={1} 
-          onItemClick={onItemClick} 
-        />
+        {/* Mais Assistidos (audiência real; sem dado verdadeiro, sem fileira) */}
+        {mostWatchedItems.length > 0 && (
+          <ContentRow
+            title={mostWatchedItems.length >= 10 ? "10 Mais Assistidos" : "Mais Assistidos"}
+            items={kidsFilter(mostWatchedItems)}
+            isTop10
+            startNumber={1}
+            onItemClick={onItemClick}
+          />
+        )}
 
         {/* Animações & Família */}
         <ContentRow 

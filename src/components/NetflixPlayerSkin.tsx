@@ -153,6 +153,9 @@ export interface NetflixPlayerSkinProps {
   onBrightnessChange?: (brightness: number) => void;
   isCam?: boolean;
   quality?: string;
+  /** Botão extra na fileira superior direita (ex.: Assistir junto do
+   * modal), antes de fullscreen/X. Ausente = fileira histórica. */
+  topBarExtra?: React.ReactNode;
   isRotated?: boolean;
   onToggleRotate?: () => void;
   isExternalPlayer?: boolean;
@@ -276,6 +279,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   isExternalPlayer = false,
   quality,
   isCam,
+  topBarExtra,
   mediaId,
   tmdbId,
   imdbId,
@@ -3001,6 +3005,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         handleLockScreen={handleLockScreen}
         quality={quality}
         isCam={isCam}
+        extraRight={topBarExtra}
       />
 
       <SkinVoiceOverlays

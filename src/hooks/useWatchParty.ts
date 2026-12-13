@@ -70,6 +70,8 @@ export interface WatchPartyUi {
   notice: string | null;
   /** Chat da sala (vazio fora da sala). */
   messages: WatchPartyChatMessage[];
+  /** true após o primeiro snapshot do chat nesta sala (histórico). */
+  chatLoaded: boolean;
   chatError: string | null;
   /** uid próprio p/ alinhar as próprias mensagens; null fora da sala. */
   selfUid: string | null;
@@ -107,6 +109,7 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   const [notice, setNotice] = useState<string | null>(null);
   const [messages, setMessages] = useState<WatchPartyChatMessage[]>([]);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [chatLoaded, setChatLoaded] = useState(false);
   const [selfUid, setSelfUid] = useState<string | null>(null);
   const lastChatSentAtRef = useRef(0);
 
@@ -261,10 +264,11 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
 
   // Chat: assina só dentro da sala; sair/trocar de sala desinscreve.
   useEffect(() => {
-    if (!code) return;
+    if (!code) { setChatLoaded(false); return; }
+    setChatLoaded(false);
     const unsubscribe = subscribeWatchChat(
       code,
-      (next) => { setMessages(next); setChatError(null); },
+      (next) => { setMessages(next); setChatError(null); setChatLoaded(true); },
       (err) => setChatError(err.message),
     );
     return unsubscribe;
@@ -447,5 +451,5 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     ? buildPartyLink(window.location.origin, code)
     : null;
 
-  return { status, code, link, room, role, error, notice, messages, chatError, selfUid, sendChat, create, join, leave };
+  return { status, code, link, room, role, error, notice, messages, chatLoaded, chatError, selfUid, sendChat, create, join, leave };
 }

@@ -34,7 +34,7 @@ import { ModalSeasonEpisodePicker } from "./player/ModalSeasonEpisodePicker";
 import { ModalNotices } from "./player/ModalNotices";
 import { ModalLoadingOverlay } from "./player/ModalLoadingOverlay";
 import { CoverBackdrop } from "./player/CoverBackdrop";
-import { WatchPartyPanel } from "./player/WatchPartyPanel";
+import { WatchPartyPanel, WatchPartyTopButton, useWatchPartyPanelUi } from "./player/WatchPartyPanel";
 import { useWatchParty } from "../hooks/useWatchParty";
 import { canFollowServer, extrapolatedPosition } from "../services/watchPartyLogic";
 export type { NextMovieInfo } from "./NetflixPlayerSkin";
@@ -3530,6 +3530,9 @@ export function VideoPlayerModal({
         : undefined,
     }),
   });
+  // Estado visual da sala compartilhado: botão na fileira superior da
+  // skin + painel/toast overlay abaixo da barra (sem sobrepor o X).
+  const watchPartyUi = useWatchPartyPanelUi(watchParty);
   // Frente C: countdown do autoplay (cancelável nos botões do card).
   useEffect(() => {
     if (!autoplayCountdown || countdownFrozen) return;
@@ -4048,9 +4051,10 @@ export function VideoPlayerModal({
               handleUndoSkip={handleUndoSkip}
             />
 
-            {/* Watch party: pílula/painel mínimos sobre o palco, sem
-                overlay nem spinner; some no mini-player/PiP. */}
-            {!isMiniPlayer && !isNativePiP && <WatchPartyPanel party={watchParty} />}
+            {/* Watch party: botão na fileira superior da skin (topBarExtra);
+                painel/toast mínimos abaixo da barra, sem spinner; somem
+                no mini-player/PiP. */}
+            {!isMiniPlayer && !isNativePiP && <WatchPartyPanel party={watchParty} ui={watchPartyUi} />}
 
             {/* Frente C: banners offline/lenta, estágio de loading,
                 countdown de autoplay e tela de fim (no modal, sem tocar
@@ -4313,6 +4317,7 @@ export function VideoPlayerModal({
                 posterUrl={posterUrl}
                 quality={quality}
                 isCam={isCamMovie}
+                topBarExtra={!isMiniPlayer && !isNativePiP ? <WatchPartyTopButton party={watchParty} ui={watchPartyUi} /> : undefined}
                 isAnime={isAnimeMedia}
                 aspectRatio={aspectRatio}
                 onToggleAspectRatio={handleToggleAspectRatio}

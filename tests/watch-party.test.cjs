@@ -260,7 +260,9 @@ test('servidor quando possível: elegível + evidência de conteúdo', () => {
 test('wiring: modal com prop opcional + painel; App consome ?party=', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /initialPartyCode\?: string/);
-  assert.match(modal, /<WatchPartyPanel party=\{watchParty\} \/>/);
+  assert.match(modal, /<WatchPartyPanel party=\{watchParty\} ui=\{watchPartyUi\} \/>/);
+  // Botão na fileira superior da skin, não overlay sobre o X.
+  assert.match(modal, /topBarExtra=\{!isMiniPlayer && !isNativePiP \? <WatchPartyTopButton party=\{watchParty\} ui=\{watchPartyUi\} \/> : undefined\}/);
   assert.match(modal, /useWatchParty\(\{/);
   const app = read('src/App.tsx');
   assert.match(app, /parsePartyCodeFromSearch\(window\.location\.search\)/);
@@ -271,6 +273,14 @@ test('wiring: modal com prop opcional + painel; App consome ?party=', () => {
   assert.match(panel, /Copiar código/);
   assert.match(panel, /Copiar link/);
   assert.match(panel, /Sair da sala|Encerrar sala/);
+  // Geometria do botão = vizinhos da barra superior (44px, ícone 20/24).
+  assert.match(panel, /WatchPartyTopButton/);
+  assert.match(panel, /min-h-\[44px\] min-w-\[44px\][^"]*rounded-full hover:bg-white\/10/);
+  assert.match(panel, /<Users className="w-5 h-5 sm:w-6 sm:h-6 stroke-\[1\.8\]/);
+  assert.ok(!panel.includes('min-h-[36px]'), 'sem pílula desalinhada');
+  const topBar = read('src/components/player/SkinTopBar.tsx');
+  assert.match(topBar, /extraRight\?: React\.ReactNode/);
+  assert.ok(topBar.indexOf('{extraRight}') < topBar.indexOf('onToggleFullscreen();'), 'botão antes do fullscreen/X');
 });
 
 test('regras: get sem list, host escreve estado, convidado só a própria entrada', () => {

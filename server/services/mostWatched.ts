@@ -1,6 +1,11 @@
 
 import fs from "fs";
 import path from "path";
+import {
+  mostWatchedKey,
+  rankMostWatched,
+  type MostWatchedCard,
+} from "../../src/services/mostWatchedLogic";
 // Fallback safe for cjs and esm
 const _dirname = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
 
@@ -12,13 +17,18 @@ interface WatchedItem {
   type: "movie" | "series";
   imageUrl?: string;
   backdropUrl?: string;
-  quality?: "CAM" | "TS" | "HD" | "4K" | "FULL HD";
+  posterUrl?: string;
+  quality?: string;
   playerUrl?: string;
   views: number;
   lastWatched: string;
   byseFileId?: string;
 }
 
+// Seed histórico: título/arte canônicos + baseline de views INVENTADA
+// da época em que a fileira era estática. Não é audiência: o ranking
+// desconta essa baseline (rankMostWatched) e título do seed só entra
+// com reprodução real acima dela.
 const INITIAL_MOST_WATCHED: WatchedItem[] = [
   {
     id: 299534,
@@ -149,9 +159,10 @@ function getMostWatchedFilePath(): string {
 }
 
 function loadMostWatchedFromDisk(): WatchedItem[] {
-  // Na Vercel, filesystem é read-only — usa apenas cache em memória
+  // Sem arquivo = nenhuma reprodução registrada ainda. Não semear o
+  // cache com o ranking inventado: a fileira some até haver audiência.
   if (process.env.VERCEL) {
-    return [...INITIAL_MOST_WATCHED];
+    return [];
   }
   try {
     const filePath = getMostWatchedFilePath();
@@ -165,7 +176,7 @@ function loadMostWatchedFromDisk(): WatchedItem[] {
   } catch (err) {
     console.error("[MostWatched] Erro ao carregar arquivo na inicialização:", err);
   }
-  return [...INITIAL_MOST_WATCHED];
+  return [];
 }
 
 // Cache em RAM carregado no boot (zero I/O bloqueante durante requisições HTTP)
@@ -227,13 +238,21 @@ function scheduleAsyncSaveMostWatched(): void {
 }
 
 
+const MOST_WATCHED_SEED_BY_KEY = new Map(
+  INITIAL_MOST_WATCHED.map((item) => [mostWatchedKey(item), item]),
+);
+
 export type { WatchedItem };
 export { INITIAL_MOST_WATCHED, mostWatchedMemoryCache, scheduleAsyncSaveMostWatched };
 
 /**
- * Retorna os itens mais assistidos (limitados).
- * Usado para pré-aquecer BYSE com "Continue Assistindo".
+ * Ranking verdadeiro: só reprodução real (baseline do seed descontada),
+ * título de filme/série sem sufixo de episódio, arte real do título,
+ * sem duplicados. Usado pela home e pelo pré-aquecimento BYSE.
  */
-export function getMostWatched(limit = 50): WatchedItem[] {
-  return mostWatchedMemoryCache.slice(0, limit);
+export function getMostWatched(limit = 50): MostWatchedCard[] {
+  return rankMostWatched(mostWatchedMemoryCache, {
+    seedByKey: MOST_WATCHED_SEED_BY_KEY,
+    limit,
+  });
 }
