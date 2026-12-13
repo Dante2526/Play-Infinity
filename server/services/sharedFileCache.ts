@@ -103,7 +103,8 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
       }
       const existing = entries.get(key);
       // Vence a escrita mais nova; empate fica com quem já está em memória.
-      if (!existing || incoming.at > existing.at) entries.set(key, incoming);
+      // Empate de ms: tombstone vence (delete no mesmo ms do set propaga).
+      if (!existing || incoming.at > existing.at || (incoming.at === existing.at && incoming.del !== undefined)) entries.set(key, incoming);
     }
   }
 

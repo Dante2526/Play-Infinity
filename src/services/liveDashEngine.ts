@@ -171,8 +171,8 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         // ClearKey do Shaka é hex de 16 bytes (32 chars). Remover
         // não-hex de outro encoding (base64url/UUID com hífen parcial)
         // corrompia a chave em silêncio e o erro virava genérico.
-        const cleanKid = String(data.ck_id).trim().replace(/[-:\s]/g, '').toLowerCase();
-        const cleanKey = String(data.ck_key).trim().replace(/[-:\s]/g, '').toLowerCase();
+        const cleanKid = String(data.ck_id).trim().replace(/[\s:-]/g, '').toLowerCase();
+        const cleanKey = String(data.ck_key).trim().replace(/[\s:-]/g, '').toLowerCase();
         if (/^[0-9a-f]{32}$/.test(cleanKid) && /^[0-9a-f]{32}$/.test(cleanKey)) {
           shakaConfig.drm = {
             clearKeys: { [cleanKid]: cleanKey },
