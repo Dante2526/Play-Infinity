@@ -69,3 +69,4 @@ data/available-tmdb-ids.runtime.json
 /review_diff.txt
 /tsc_output.txt
 /Play-Infinity/
+*.keystore

@@ -18,10 +18,12 @@ android {
     }
     signingConfigs {
         release {
-            storeFile file('playinfinity.keystore')
-            storePassword 'playinfinity123'
-            keyAlias 'playinfinity'
-            keyPassword 'playinfinity123'
+            // Assinatura fora do repo: CI injeta via secrets do GitHub
+            // (ANDROID_KEYSTORE_*); local, via variaveis de ambiente.
+            storeFile file(System.getenv('ANDROID_KEYSTORE_PATH') ?: 'playinfinity.keystore')
+            storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+            keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: 'playinfinity'
+            keyPassword System.getenv('ANDROID_KEY_PASSWORD')
         }
     }
     buildTypes {
