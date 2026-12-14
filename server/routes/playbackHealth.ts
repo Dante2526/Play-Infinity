@@ -249,8 +249,13 @@ router.get('/api/playback-health' , async (req, res) => {
     const html = new TextDecoder().decode(await readHealthPrefix(response, 256 * 1024));
     if (response.status === 404 || response.status === 410) return { state: 'unavailable', reason: 'not_found' };
     if (!response.ok) return { state: 'unknown', reason: 'upstream_' + response.status };
-    if (/type:\s*["'](?:WATCHPLAY_UNAVAILABLE|VIP_UNAVAILABLE)["']/.test(html)) return { state: 'unavailable', reason: 'resolver_unavailable' };
     const source = html.match(/var hlsUrl\s*=\s*["']([^"']+)["']/)?.[1];
+    // O literal *_UNAVAILABLE também vive nos handlers de erro do template
+    // de SUCESSO (VIP/Watch) — testar a string no HTML inteiro marcava
+    // todo título como unavailable, mesmo com fonte válida (era por isso
+    // que Watch/VIP nunca provavam no monitor). Ausência de verdade vem
+    // com 404 (acima) ou página 200 sem fonte e sem player.
+    if (!source && !/createMyPlayer\s*\(/i.test(html) && /type:\s*["'](?:WATCHPLAY_UNAVAILABLE|VIP_UNAVAILABLE)["']/.test(html)) return { state: 'unavailable', reason: 'resolver_unavailable' };
     if (!source) {
       if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
         // Tri-state: playlist morta provada = unavailable (apaga presença);

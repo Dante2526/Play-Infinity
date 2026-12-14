@@ -1,12 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
-  Sun,
   Gauge,
   Layers,
   MessageSquareText,
   SkipForward,
   FastForward,
-  Volume2,
   VolumeX,
   Film,
   Loader2,
@@ -29,7 +27,7 @@ import {
   type PendingSeek,
 } from "../hooks/playerProgressGuards";
 import { Capacitor } from "@capacitor/core";
-import { computeNextEpisode, formatTime } from "../utils/playerIntegration";
+import { computeNextEpisode, formatTime, previousAvailableEpisodeNumber } from "../utils/playerIntegration";
 import { useControlsVisibility } from "../hooks/useControlsVisibility";
 import { useVerticalSlider } from "../hooks/useVerticalSlider";
 import { useSubtitleCues } from "../hooks/useSubtitleCues";
@@ -359,6 +357,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // episódio anterior no novo).
   const currentIdentity = playbackIdentityKey(tmdbId || mediaId, season, episode);
   const currentIdentityRef = useRef(currentIdentity);
+  // Estágios do auto-healer de frame_freeze já disparados neste stall
+  // (faixa de duração, não igualdade exata: dur vem float .toFixed(2)).
+  const freezeHealStagesRef = useRef<{ nudge1: boolean; nudge2: boolean; fatal: boolean }>({ nudge1: false, nudge2: false, fatal: false });
   // Velocidade desejada pelo usuário (pref salva): fonte que reseta
   // sozinha (fallback MSE->nativo/reload interno volta p/ 1x) recebe
   // reaplicação; troca manual persiste na hora, não via status.
@@ -1391,8 +1392,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [playerStatus.paused, isEffectiveExternal, onPlaybackPausedChange]);
 
   const mediaSeekRelativeRef = useRef<(seconds: number) => void>(() => {});
-  const mediaEpisodeRef = useRef<{ episode: number; totalEpisodes?: number; onEpisodeChange?: (n: number) => void }>({ episode: 1 });
-  mediaEpisodeRef.current = { episode, totalEpisodes, onEpisodeChange };
+  const mediaEpisodeRef = useRef<{
+    episode: number;
+    isSeries: boolean;
+    episodeNumbers?: number[];
+    explicitNavBlocked?: boolean;
+    onEpisodeChange?: (n: number) => void;
+  }>({ episode: 1, isSeries: false });
+  mediaEpisodeRef.current = {
+    episode,
+    isSeries,
+    episodeNumbers: episodesList?.map((e) => Number(e.episode_number)),
+    explicitNavBlocked: nextExplicitNavBlocked ?? nextEpisodePromptSuppressed,
+    onEpisodeChange,
+  };
 
   // Escuta controles nativos Play/Pause do Picture-in-Picture Android (RemoteAction -> pipControlAction)
   // e registra MediaSession para navegadores/fones Bluetooth
@@ -1468,15 +1481,22 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             mediaSeekRelativeRef.current(d.seekTime - currentTimeRef.current);
           }
         });
+        // nexttrack delega ao handler unificado (botão/voz/tecla N):
+        // avança de temporada no último episódio, pula buraco do
+        // catálogo ([1,2,3,5] → E5) e respeita bloqueio de convidado/
+        // transição (shouldBlockNextAdvance dentro do handlePlayNext).
         ms.setActionHandler("nexttrack", () => {
-          const ep = mediaEpisodeRef.current;
-          if (ep.onEpisodeChange && (!ep.totalEpisodes || ep.episode < ep.totalEpisodes)) {
-            ep.onEpisodeChange(ep.episode + 1);
-          }
+          if (mediaEpisodeRef.current.isSeries) handlePlayNextRef.current();
         });
         ms.setActionHandler("previoustrack", () => {
           const ep = mediaEpisodeRef.current;
-          if (ep.onEpisodeChange && ep.episode > 1) ep.onEpisodeChange(ep.episode - 1);
+          if (!ep.isSeries || ep.explicitNavBlocked || !ep.onEpisodeChange) return;
+          const prev = previousAvailableEpisodeNumber(ep.episodeNumbers, ep.episode)
+            ?? (ep.episode > 1 ? ep.episode - 1 : null);
+          if (prev != null) {
+            flushProgressRef.current();
+            ep.onEpisodeChange(prev);
+          }
         });
       }
     } catch {}
@@ -1984,11 +2004,17 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const reasonStr = String(e.data.reason || "");
 
           if (reasonStr.includes("frame_freeze")) {
-            if (dur === 3 || dur === 6) {
+            const stages = freezeHealStagesRef.current;
+            if (dur < 2) { stages.nudge1 = false; stages.nudge2 = false; stages.fatal = false; }
+            const nudge = () => {
               console.log("%c[NetflixPlayerSkin] ⚡ Enviando comando de desengasgo (PLAY + SEEK +0.01s) para o iframe...", "color:#f59e0b;font-weight:bold;");
               sendCommand({ type: "SEEK_RELATIVE", seconds: 0.01 });
               sendCommand({ type: "PLAY" });
-            } else if (dur >= 8) {
+            };
+            if (dur >= 3 && dur < 6 && !stages.nudge1) { stages.nudge1 = true; nudge(); }
+            else if (dur >= 6 && dur < 8 && !stages.nudge2) { stages.nudge2 = true; nudge(); }
+            else if (dur >= 8 && !stages.fatal) {
+              stages.fatal = true;
               console.warn("%c[NetflixPlayerSkin] 🚨 Frame freeze irrecuperável (>8s). Disparando comutação de emergência...", "color:#ef4444;font-weight:bold;");
               window.postMessage({ type: "WATCHPLAY_ERROR", reason: "frame_freeze_unrecoverable", playerFrameUrl: iframeRef.current?.src }, "*");
             }
@@ -2009,6 +2035,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             }
           }
         } else if (e.data.event === "recovered") {
+          freezeHealStagesRef.current = { nudge1: false, nudge2: false, fatal: false };
           console.log(
             `%c[Player Telemetria] ✅ Recuperado após ${e.data.stallDuration}s de travamento (Buffer agora: ${e.data.bufferAhead}s)`,
             "color:#4ade80;font-weight:bold;"
@@ -2770,12 +2797,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
         case "toggle-help": setShowShortcutsHelp((v) => !v); break;
         case "next-episode": handlePlayNextRef.current?.(); break;
-        case "previous-episode":
-          if (!(nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) && episode > 1) {
+        case "previous-episode": {
+          const prevEp = previousAvailableEpisodeNumber(
+            episodesList?.map((e) => Number(e.episode_number)), episode,
+          ) ?? (episode > 1 ? episode - 1 : null);
+          if (!(nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) && prevEp != null) {
             flushProgressRef.current();
-            onEpisodeChange?.(episode - 1);
+            onEpisodeChange?.(prevEp);
           }
           break;
+        }
         case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
         case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
         case "frame-step":
@@ -2898,11 +2929,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         onSeasonChange(nextEpisode.seasonNumber);
       } else if (nextEpisode && onEpisodeChange) {
         onEpisodeChange(nextEpisode.episode_number);
-      } else if (!nextEpisode && (!episodesList || episodesList.length === 0) && onEpisodeChange && typeof episode === 'number') {
+      } else if (!nextEpisode && (!episodesList || episodesList.length === 0) && onEpisodeChange && typeof episode === 'number' && (!totalEpisodes || episode < totalEpisodes)) {
         onEpisodeChange(episode + 1);
       }
     }
-  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, nextAdvanceBlocked, currentIdentity]);
+  }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, totalEpisodes, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, nextAdvanceBlocked, currentIdentity]);
   handlePlayNextRef.current = handlePlayNext;
 
   // Handler para dispensar o prompt e ver os créditos completos
@@ -3061,29 +3092,6 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             : onToggleFullscreen
         }
       />
-
-      {/* HUD Flutuante de Gestos Touch (Brilho & Volume) */}
-      {touchHud && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 pointer-events-none bg-black/85 border border-white/20 px-6 py-4 rounded-3xl flex flex-col items-center gap-2.5 text-white shadow-2xl animate-in zoom-in-95 fade-in duration-150">
-          {touchHud.type === "brightness" ? (
-            <Sun className="w-8 h-8 text-amber-400 stroke-[2] animate-pulse" />
-          ) : (
-            <Volume2 className="w-8 h-8 text-white stroke-[2] animate-pulse" />
-          )}
-          <span className="text-xs font-bold uppercase tracking-wider text-neutral-300">
-            {touchHud.type === "brightness" ? "Brilho" : "Volume"}
-          </span>
-          <div className="w-28 h-2 bg-white/20 rounded-full overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-75 ${
-                touchHud.type === "brightness" ? "bg-amber-400" : "bg-orange-500"
-              }`}
-              style={{ width: `${touchHud.value}%` }}
-            />
-          </div>
-          <span className="text-xs font-black tabular-nums text-white">{touchHud.value}%</span>
-        </div>
-      )}
 
       {seekHud && (
         <div key={seekHud.nonce} role="status" aria-live="polite" className={`absolute top-1/2 -translate-y-1/2 z-50 pointer-events-none ${seekHud.side === "left" ? "left-[12%]" : "right-[12%]"}`}>

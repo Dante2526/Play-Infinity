@@ -46,7 +46,7 @@ export interface BuildPlayerServersOptions {
   lastKnownTimeRef: { current: number };
   connection?: PlayerServersConnection | null;
   buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
-  buildMixdropFallbackUrl: () => string;
+  buildMixdropFallbackUrl: (targetSeason?: number, targetEpisode?: number) => string;
 }
 
 export function buildPlayerServers({
@@ -111,7 +111,7 @@ export function buildPlayerServers({
           const season = ep > 50 && (s || 1) <= 1 ? 1 : (s || 1);
           return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
         },
-        isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
+        isMatch: (u: string) => u.includes("/api/watchplayer-stream") || u.includes("/api/watchplay-proxy-iframe") || u.includes("watchplay.shop"),
         name: "WatchPlayer"
       },
       {
@@ -183,7 +183,7 @@ export function buildPlayerServers({
         // direto, divergente do que era sondado).
         buildUrl: (id: string) =>
           `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/movie/${imdbId || effectiveMovieId || id}`)}`,
-        isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),
+        isMatch: (u: string) => u.includes("/api/watchplayer-stream") || u.includes("/api/watchplay-proxy-iframe") || u.includes("watchplay.shop"),
         name: "WatchPlayer"
       },
       {

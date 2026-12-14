@@ -3,7 +3,7 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
 import { saveBlob, getBlob, deleteBlob, clearAllBlobs } from "./offlineStorage";
-import { readActiveProfileId } from "./profileScope";
+import { canPlayDownloadOffline, readActiveProfileId, readActiveProfileKind } from "./profileScope";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
 const ORACLE_PROXY_BASE = getApiBaseUrl();
@@ -1017,6 +1017,69 @@ export function triggerDirectDownload(
  */
 export async function getOfflineBlob(id: string) {
   return getBlob(id);
+}
+
+// URL blob: criada por resolveOfflinePlaybackFor: retenção de 1, a
+// anterior é revogada ao criar a próxima (o modal/mini pode seguir
+// tocando a atual depois da página que pediu desmontar).
+let activeResolvedOfflineBlobUrl: string | null = null;
+
+/**
+ * Resolve playback OFFLINE de um título/episódio-alvo, se houver
+ * arquivo válido no aparelho. Usado antes de qualquer probe de rede
+ * (abertura via Continuar/Detalhes e troca de episódio no player):
+ * baixado toca local — sem gastar dados e sem falhar no modo avião.
+ * Blob ausente/corrompido (tamanho/assinatura) devolve null e o
+ * chamador segue pro streaming normalmente.
+ */
+export async function resolveOfflinePlaybackFor(input: {
+  tmdbId?: number | null;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+}): Promise<{ id: string; url: string } | null> {
+  const tmdbId = Number(input.tmdbId);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+  const id = downloadIdForPlayback({
+    tmdbId,
+    type: input.type,
+    season: input.season,
+    episode: input.episode,
+  });
+  const item = getDownloadHistory().find((h) => h.id === id);
+  if (!canPlayDownloadOffline(item, readActiveProfileId(), readActiveProfileKind() === "kids")) {
+    return null;
+  }
+  try {
+    const stored = await getBlob(id);
+    if (!stored) return null;
+    if (stored.webviewUrl) {
+      // Nativo: arquivo apagado/truncado no SO vira size pequeno/0.
+      if (typeof stored.size === "number" && stored.size > 0 && stored.size <= 1024) return null;
+      return { id, url: stored.webviewUrl };
+    }
+    if (!stored.blob || stored.blob.size <= 1024) return null;
+    // Corrompido disfarçado (HTML/JSON/assinatura errada) não toca:
+    // cai pra streaming em vez de erro seco no <video>.
+    try {
+      const head = new Uint8Array(await stored.blob.slice(0, 16).arrayBuffer());
+      const verdict = validateDownloadedBody({
+        receivedBytes: stored.blob.size,
+        contentType: stored.blob.type || stored.type,
+        fileName: stored.fileName || item?.fileName,
+        head,
+      });
+      if (!verdict.ok) return null;
+    } catch { /* sem leitura do head, o tamanho já provou algo */ }
+    const url = URL.createObjectURL(stored.blob);
+    if (activeResolvedOfflineBlobUrl && activeResolvedOfflineBlobUrl !== url) {
+      try { URL.revokeObjectURL(activeResolvedOfflineBlobUrl); } catch {}
+    }
+    activeResolvedOfflineBlobUrl = url;
+    return { id, url };
+  } catch {
+    return null;
+  }
 }
 
 /**

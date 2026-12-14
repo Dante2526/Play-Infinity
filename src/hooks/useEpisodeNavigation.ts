@@ -7,6 +7,7 @@ import { waitForPlayerLookup } from "../utils/playerFrameMessages";
 import type { PlayerServerItem } from "../services/playerServers";
 import type { PreparedNextStartup } from "../services/nextEpisodeTransition";
 import type { CatalogueHint } from "../services/playbackStartup";
+import { resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "../services/downloadService";
 
 // Navegação de episódio/temporada + skip intro do player VOD.
 // Extraído de VideoPlayerModal.tsx (Fase 4 da refatoração, sem mudança de
@@ -69,7 +70,7 @@ interface UseEpisodeNavigationOptions {
   prepareStartup: (targetSeason: number, targetEpisode: number, epoch: number, preferred?: string, keys?: string[], refresh?: boolean, userPreferred?: boolean) => Promise<string | null | undefined>;
   lookupMixdropFileId: (s: number, e: number, refresh?: boolean) => Promise<string | null>;
   buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
-  buildMixdropFallbackUrl: () => string;
+  buildMixdropFallbackUrl: (targetSeason?: number, targetEpisode?: number) => string;
   resolveStreamIframeUrl: (url: string) => string;
   /** Transição Netflix (opcionais; ausentes = comportamento histórico):
    *  begin anuncia a troca (cobertura "A seguir"), consume devolve o
@@ -196,6 +197,32 @@ const handleChangeSkipDuration = (newSec: number) => {
   }
 };
 
+// Episódio-alvo já baixado toca LOCAL antes de qualquer probe de rede:
+// offline não falha com "nenhum servidor", online não gasta dados, e a
+// proteção contra limpeza automática acompanha o episódio atual.
+// Sem blob válido, libera a proteção do anterior e segue streaming.
+const tryOfflineEpisode = async (
+  targetSeason: number,
+  targetEpisode: number,
+  selectionEpoch: number,
+): Promise<boolean> => {
+  const offline = await resolveOfflinePlaybackFor({
+    tmdbId, type: "series", season: targetSeason, episode: targetEpisode,
+  });
+  if (selectionEpoch !== serverSelectionEpochRef.current) return true;
+  if (!offline) {
+    setOfflinePlaybackInUse(null);
+    return false;
+  }
+  startupPlanRef.current = null;
+  setOfflinePlaybackInUse(offline.id);
+  setSelectedServerKey("srv_mixdrop");
+  setUrlInput(offline.url);
+  setActiveIframeUrl(offline.url);
+  setExtractedSource(offline.url);
+  return true;
+};
+
 // Handler to switch episode
 const handleEpisodeChange = async (newEpisode: number) => {
   if (newEpisode < 1) return;
@@ -276,6 +303,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   fallbackAttemptsRef.current.clear();
   startupExpandedRef.current=false;
 
+  if (await tryOfflineEpisode(season, newEpisode, selectionEpoch)) return;
   let targetKey=selectedServerKey;
   // Fonte já preparada perto do fim (probe/ticket quentes): swap direto,
   // sem re-probe. Plano ausente/vencido => startup completo, com o
@@ -298,8 +326,8 @@ const handleEpisodeChange = async (newEpisode: number) => {
   if (targetKey === "srv_mixdrop" && tmdbId) {
     const targetFid = fid || mixdropFileIdsRef.current[`tv:${tmdbId}:${season}:${newEpisode}`];
     newUrl = targetFid
-      ? buildBalancedMixdropUrl(targetFid, season, newEpisode) || buildMixdropFallbackUrl()
-      : buildMixdropFallbackUrl();
+      ? buildBalancedMixdropUrl(targetFid, season, newEpisode) || buildMixdropFallbackUrl(season, newEpisode)
+      : buildMixdropFallbackUrl(season, newEpisode);
   } else {
     newUrl = activeServer.buildUrl(resolvedId, season, newEpisode);
   }
@@ -348,6 +376,7 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   fallbackAttemptsRef.current.clear();
   startupExpandedRef.current=false;
 
+  if (await tryOfflineEpisode(newSeason, targetEpisode, selectionEpoch)) return;
   let targetKey=selectedServerKey;
   const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
@@ -362,8 +391,8 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
     const fid = await lookupMixdropFileId(newSeason, targetEpisode);
     if (selectionEpoch !== serverSelectionEpochRef.current) return;
     newUrl = fid
-      ? buildBalancedMixdropUrl(fid, newSeason, targetEpisode) || buildMixdropFallbackUrl()
-      : buildMixdropFallbackUrl();
+      ? buildBalancedMixdropUrl(fid, newSeason, targetEpisode) || buildMixdropFallbackUrl(newSeason, targetEpisode)
+      : buildMixdropFallbackUrl(newSeason, targetEpisode);
   } else {
     newUrl = activeServer.buildUrl(resolvedId, newSeason, targetEpisode);
   }

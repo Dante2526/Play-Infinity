@@ -306,6 +306,19 @@ export function nextAvailableEpisodeNumber(
   return greater.length > 0 ? greater[0] : null;
 }
 
+/** Número de episódio disponível imediatamente anterior ao atual, ou null. */
+export function previousAvailableEpisodeNumber(
+  episodeNumbers: readonly number[] | null | undefined,
+  currentEpisode: number,
+): number | null {
+  if (!episodeNumbers || episodeNumbers.length === 0) return null;
+  const smaller = episodeNumbers
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n < currentEpisode)
+    .sort((a, b) => b - a);
+  return smaller.length > 0 ? smaller[0] : null;
+}
+
 /**
  * Marcar episódio como assistido ao navegar?
  * Só quando o vídeo terminou (ended) ou o usuário está AVANÇANDO já tendo

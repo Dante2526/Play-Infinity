@@ -878,6 +878,7 @@ const router = Router();
                 var frozenTicks = 0;
                 var noFrameTicks = 0;
                 var noFrameReported = false;
+                var freezeFatalSent = false;
                 setInterval(function() {
                   var v = vid();
                   if (!v) return;
@@ -889,6 +890,7 @@ const router = Router();
                     lastT = cur;
                     lastWall = now;
                     frozenTicks = 0;
+                    freezeFatalSent = false;
                     noFrameTicks = 0;
                     if (q) lastFrames = q.totalFrames;
                     return;
@@ -922,7 +924,8 @@ const router = Router();
                         v.currentTime = Math.max(0, (v.currentTime || 0) - 0.2);
                         v.play().catch(function() {});
                       } catch(e) {}
-                    } else if (frozenTicks >= 10) {
+                    } else if (frozenTicks >= 10 && !freezeFatalSent) {
+                      freezeFatalSent = true;
                       console.log("%c[MixDrop Auto-Healer] 🚨 Frame freeze persistente (>10s). Notificando parent...", "color:#ef4444;font-weight:bold;");
                       try {
                         window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "frame_freeze_unrecoverable" }, "*");
@@ -931,6 +934,7 @@ const router = Router();
                   } else {
                     if (frozenTicks >= 2) recovered();
                     frozenTicks = 0;
+                    freezeFatalSent = false;
                   }
 
                   if (q) {

@@ -939,13 +939,13 @@ export function VideoPlayerModal({
   }, [selectedServerKey]);
 
   // Fallback do MixDrop quando não há fileId no catálogo (versão cam)
-  const buildMixdropFallbackUrl = useCallback(() => {
-    if (effectiveMovieId || tmdbId) return buildBalancedMixdropUrl()!;
+  const buildMixdropFallbackUrl = useCallback((targetSeason = season, targetEpisode = episode) => {
+    if (effectiveMovieId || tmdbId) return buildBalancedMixdropUrl(undefined, targetSeason, targetEpisode)!;
     if (defaultUrl && (defaultUrl.includes("mixdrop.") || defaultUrl.includes("mxdrop."))) {
       return defaultUrl;
     }
     return `/api/md-stream?url=${encodeURIComponent(`https://mxdrop.top/e/${imdbId || resolvedId}`)}`;
-  }, [defaultUrl, imdbId, resolvedId, effectiveMovieId, tmdbId, buildBalancedMixdropUrl]);
+  }, [defaultUrl, imdbId, resolvedId, effectiveMovieId, tmdbId, season, episode, buildBalancedMixdropUrl]);
 
   // Carregamento dinâmico de temporadas e episódios reais via TMDB
   const [seasonData, setSeasonData] = useState<Season | null>(null);
@@ -2404,7 +2404,9 @@ export function VideoPlayerModal({
   // MixDrop solo 18s, demais com alternativa/preparado 12s).
   useEffect(() => {
     if (!activeIframeUrl || error) return;
-    if (selectedServerKey === 'srv_consumet' || activeIframeUrl.includes('anime-stream')) return;
+    // anime-stream/srv_consumet também sob o watchdog: HLS pendurado sem
+    // erro do wrapper virava carregamento infinito sem fallback. Prazo
+    // padrão (10,5s/12s + graça de metadados) igual ao AniDigital.
     // URLs locais offline (blob:/capacitor:/file:/_capacitor_file_) nunca devem acionar fallback de rede
     if (
       activeIframeUrl.startsWith("blob:") ||
@@ -2621,6 +2623,10 @@ export function VideoPlayerModal({
         try {const chosen=await prepareStartup(targetSeason,targetEpisode,initialSelectionEpoch,targetServerKey,eligibleKeys,false,hasExplicitUserServer);if(!chosen)return;targetServerKey=chosen;}catch{if(initialSelectionEpoch!==serverSelectionEpochRef.current)return;}
         if(initialSelectionEpoch!==serverSelectionEpochRef.current)return;
         let targetUrl: string;
+        // fileId ja resolvido neste setup: a montagem final da URL do
+        // MixDrop tem que reaproveita-lo (nunca descartar e forcar o
+        // backend a re-resolver o catalogo).
+        let initialMixdropFid: string | null = null;
         if (!startupPlanRef.current && targetServerKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(targetSeason, targetEpisode));
 
         if (!isSeries && isMixdropTarget && !isBlockedByAdmin("srv_mixdrop", activeBlockedKeys) && defaultUrl && (defaultUrl.includes("mixdrop.") || defaultUrl.includes("mxdrop."))) {
@@ -2630,6 +2636,7 @@ export function VideoPlayerModal({
           if (targetServerKey === "srv_mixdrop" && !startupPlanRef.current) {
             const fid = await lookupMixdropFileId(targetSeason, targetEpisode);
             if (fid) {
+              initialMixdropFid = fid;
               resolvedTargetUrl = buildBalancedMixdropUrl(fid, targetSeason, targetEpisode) || "";
             }
           }
@@ -2660,6 +2667,7 @@ export function VideoPlayerModal({
             console.warn("[VideoPlayerModal] MixDrop com URL fabricada detectado. Resolvendo fileId real antes de abrir...");
             const fid = await lookupMixdropFileId(targetSeason, targetEpisode);
             if (fid) {
+              initialMixdropFid = fid;
               console.log("[VideoPlayerModal] FileId resolvido com sucesso na inicialização:", fid);
               targetUrl = buildBalancedMixdropUrl(fid, targetSeason, targetEpisode) || "";
             } else {
@@ -2678,7 +2686,30 @@ export function VideoPlayerModal({
         if (startupPlanRef.current?.urls[targetServerKey]) {
           targetUrl = withResumeTimeParam(startupPlanRef.current.urls[targetServerKey], lastKnownTimeRef.current);
         }
-        if (targetServerKey === 'srv_mixdrop' && (effectiveMovieId || tmdbId)) targetUrl = buildBalancedMixdropUrl(undefined, targetSeason, targetEpisode) || targetUrl;
+        if (targetServerKey === 'srv_mixdrop' && (effectiveMovieId || tmdbId)) {
+          // Bug #9: nunca sobrescrever com fid undefined (descartava o
+          // fileId resolvido) nem perder o ?t= — com o modal ja montado
+          // (mini-player/watch party trocando de episodio) a closure de
+          // season/episode ainda e a antiga, sameEpisode da false e o
+          // time ia 0, fazendo o MSE carregar de 0:00. Reaproveita o fid
+          // do setup/cache e reaplica a retomada por cima, igual a
+          // useEpisodeNavigation.
+          const lookupId = effectiveMovieId || tmdbId;
+          const fidKey = mediaType === 'series' && !resolvedAsMovie
+            ? `tv:${lookupId}:${targetSeason}:${targetEpisode}`
+            : `movie:${lookupId}`;
+          const urlFid = (() => {
+            try {
+              const m = decodeURIComponent(targetUrl).match(/(?:mixdrop|mxdrop)\.[^/]+\/e\/([A-Za-z0-9_-]+)/);
+              return m && !/^tt\d+$/.test(m[1]) && !/^\d+$/.test(m[1]) ? m[1] : null;
+            } catch { return null; }
+          })();
+          const fid = initialMixdropFid || mixdropFileIdsRef.current[fidKey] || urlFid;
+          targetUrl = withResumeTimeParam(
+            buildBalancedMixdropUrl(fid, targetSeason, targetEpisode) || targetUrl,
+            lastKnownTimeRef.current,
+          );
+        }
         if (initialSelectionEpoch !== serverSelectionEpochRef.current) return;
         setSelectedServerKey(targetServerKey);
         setIsLoading(true);

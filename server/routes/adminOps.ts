@@ -13,6 +13,7 @@ import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
+import { probeHealthMedia } from "../services/playbackHealth";
 
 export const adminOpsRouter = Router();
 
@@ -414,18 +415,30 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   };
 
 
-  const staticTargets: Array<{ name: string; url: string; type: string; category: "server" | "api"; accept403?: boolean; userAgent?: string; antiBotNote?: string }> = [
-    { name: "MixDrop", url: "https://mxdrop.top", type: "html", category: "server" },
-    { name: "Streamtape", url: "https://streamtape.com", type: "html", category: "server" },
+  // Prova de reprodução por servidor: título real que o provedor devolve,
+  // verificado via /api/playback-health (lookup + prefixo de mídia) — verde
+  // só com mídia verificada, nunca homepage 200. Rauls (336108) S1E1
+  // dublado confirmado em MixDrop/StreamTape/Byse/Lulu em produção
+  // 2026-12-14; VIP/Watch não têm Rauls, testam Duna: Parte Dois (693134)
+  // e, sem fonte nele, Breaking Bad (1396) S1E1 antes de SEM_FONTE.
+  type ProofTitle = { id: number; type: "movie" | "tv"; name: string; s?: number; e?: number; label: string };
+  const RAULS: ProofTitle = { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1, label: "Rauls S1E1" };
+  const RAULS_E2: ProofTitle = { ...RAULS, e: 2, label: "Rauls S1E2" };
+  const DUNA: ProofTitle = { id: 693134, type: "movie", name: "Duna: Parte Dois", label: "Duna: Parte Dois" };
+  const BREAKING: ProofTitle = { id: 1396, type: "tv", name: "Breaking Bad", s: 1, e: 1, label: "Breaking Bad S1E1" };
+  const staticTargets: Array<{ name: string; url: string; type: string; category: "server" | "api"; accept403?: boolean; userAgent?: string; antiBotNote?: string; proof?: { serverKey: string; titles: ProofTitle[] } }> = [
+    { name: "MixDrop", url: "https://mxdrop.top", type: "html", category: "server", proof: { serverKey: "srv_mixdrop", titles: [RAULS, RAULS_E2] } },
+    { name: "Streamtape", url: "https://streamtape.com", type: "html", category: "server", proof: { serverKey: "srv_streamtape", titles: [RAULS, RAULS_E2] } },
     // Byse (bysebuho.com — entrypoint oficial que resolve embed_frame_url rotativo)
     // fica atrás de anti-bot/Cloudflare: um probe simples leva HTTP 403 mesmo com
     // o UA real do player (Chrome 131). 403 = host vivo; timeout/DNS/5xx = offline.
     { name: "Byse", url: "https://bysebuho.com", type: "html", category: "server", accept403: true,
       antiBotNote: "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe — a reprodução usa PoW/tickets e segue normal.",
-      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
-    { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server" },
-    { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server" },
-    { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server" },
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      proof: { serverKey: "srv_byse", titles: [RAULS] } },
+    { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server", proof: { serverKey: "srv_vip", titles: [DUNA, BREAKING] } },
+    { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server", proof: { serverKey: "srv_watchplay", titles: [DUNA, BREAKING] } },
+    { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_lulu", titles: [RAULS] } },
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
 
@@ -551,6 +564,69 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     })
   );
 
+  // Prova de reprodução dos servidores individuais. Sem isto eles ficavam
+  // amarelos "SEM PROVA" pra sempre: homepage 200 não prova título nenhum
+  // (regra do verde verdadeiro), mas ninguém sondava um título real.
+  // Resultado cacheado como Vidara/Lulu (verde 15min com idade na nota,
+  // falha re-sonda em 60s; ?fresh=1 fura) pra auto-refresh de 60s do
+  // painel não martelar PoW/extração dos provedores.
+  type ServerProof = { state: "available" | "unavailable" | "unknown"; reason: string; label: string; audio?: string };
+  const proofReasonLabel = (reason: string) =>
+    reason === "timeout" ? "probe estourou o prazo"
+    : reason === "busy" ? "probe ocupado"
+    : reason === "cold_resolution" ? "fonte fria, resolução não aqueceu a tempo"
+    : reason.startsWith("upstream_") ? `upstream respondeu ${reason.slice(9)}`
+    : reason === "network" ? "falha de rede no probe"
+    : reason;
+  const runServerProof = async (target: (typeof staticTargets)[number]): Promise<ServerProof | null> => {
+    if (!target.proof) return null;
+    const cacheKey = "proof:" + target.proof.serverKey;
+    if (!freshProbe) {
+      const hit = playbackProbeCache.get(cacheKey);
+      if (hit) {
+        const ttl = hit.result.state === "available" ? PLAYBACK_PROBE_OK_TTL_MS : PLAYBACK_PROBE_FAIL_TTL_MS;
+        if (Date.now() - hit.at < ttl) return hit.result;
+      }
+    }
+    let last: ServerProof = { state: "unknown", reason: "network", label: target.proof.titles[0].label };
+    for (const title of target.proof.titles) {
+      try {
+        if (target.proof.serverKey === "srv_byse") {
+          // Byse frio no playback-health é unknown (cold_resolution) e o
+          // cache dele trava a re-sonda: resolve de verdade (PoW/ticket)
+          // e verifica o prefixo da mídia, sem expor a URL no card.
+          const q = new URLSearchParams({ id: String(title.id), name: title.name, s: String(title.s || 1), e: String(title.e || 1) });
+          const resolved = await fetch(`${baseUrl}/api/byse-resolve?${q}`, { signal: AbortSignal.timeout(30000) });
+          const data: any = await resolved.json().catch(() => null);
+          if (!resolved.ok || !data?.success || !data?.proxyUrl) {
+            last = { state: resolved.status === 404 ? "unavailable" : "unknown", reason: data?.reason || `upstream_${resolved.status}`, label: title.label };
+            continue;
+          }
+          const media = await probeHealthMedia(baseUrl + data.proxyUrl, AbortSignal.timeout(10000));
+          last = { state: media.state, reason: media.reason, label: title.label, audio: "dub" };
+        } else {
+          const q = new URLSearchParams({ id: String(title.id), type: title.type, name: title.name, servers: target.proof.serverKey, startup: "1" });
+          if (title.type === "tv") { q.set("s", String(title.s || 1)); q.set("e", String(title.e || 1)); }
+          const response = await fetch(`${baseUrl}/api/playback-health?${q}`, { signal: AbortSignal.timeout(20000) });
+          const data: any = await response.json().catch(() => null);
+          const verdict = data?.servers?.[target.proof.serverKey];
+          if (!response.ok || !verdict?.state) {
+            last = { state: "unknown", reason: `upstream_${response.status}`, label: title.label };
+            continue;
+          }
+          last = { state: verdict.state, reason: verdict.reason || "", label: title.label, audio: verdict.audio };
+        }
+      } catch (error: any) {
+        last = { state: "unknown", reason: error?.name === "TimeoutError" ? "timeout" : "network", label: title.label };
+      }
+      // Verde provado encerra; unavailable/unknown tenta o próximo título
+      // (ausência num título não é servidor caído; timeout frio idem).
+      if (last.state === "available") break;
+    }
+    playbackProbeCache.set(cacheKey, { at: Date.now(), result: last });
+    return last;
+  };
+
   const [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults] = await Promise.all([
     checkEncontrei(),
     checkVizer(),
@@ -575,21 +651,53 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         const protected403 = !!target.accept403 && response.status === 403;
         const hostUp = (response.status >= 200 && response.status < 400) || protected403;
         const proven = hostUp && target.category === "api";
+        const proof = await runServerProof(target);
+        // Verde só com mídia verificada de título real (proof) ou API+chave.
+        // Sem fonte nos títulos de teste = SEM_FONTE; inconclusivo (timeout/
+        // busy/upstream) = NAO_CONFIRMADO com o motivo — nunca verde inventado
+        // nem amarelo permanente sem explicação.
+        const status = proof?.state === "available" || proven
+          ? ("ONLINE" as const)
+          : proof?.state === "unavailable"
+            ? ("SEM_FONTE" as const)
+            : hostUp || proof
+              ? ("NAO_CONFIRMADO" as const)
+              : ("OFFLINE" as const);
+        const proofNote = !proof ? null
+          : proof.state === "available"
+            ? `Prova de reprodução: ${proof.label} com mídia verificada${proof.audio === "dub" ? " (dublado)" : ""}.`
+            : proof.state === "unavailable"
+              ? `Sem fonte nos títulos de teste (${target.proof!.titles.map(t => t.label).join(", ")}) — provedor respondeu, título não confirmado.`
+              : `Prova inconclusiva em ${proof.label}: ${proofReasonLabel(proof.reason)} — re-sonda automática.`;
         return {
           name: target.name,
           url: target.url,
           category: target.category,
-          status: proven ? ("ONLINE" as const) : hostUp ? ("NAO_CONFIRMADO" as const) : ("OFFLINE" as const),
+          status,
           latencyMs: latency,
           statusCode: response.status,
           ...(speedKbps ? { speedKbps } : {}),
-          ...(protected403
-            ? { note: target.antiBotNote || "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe." }
+          ...(proofNote || protected403
+            ? { note: [proofNote, protected403 ? target.antiBotNote : null].filter(Boolean).join(" ") }
             : hostUp && !proven
               ? { note: "Host respondeu, mas este probe não prova reprodução de um título." }
               : {}),
         };
       } catch (error: any) {
+        // Homepage fora não derruba quem prova reprodução (e vice-versa):
+        // a prova de título real é a verdade do card.
+        const proof = await runServerProof(target).catch(() => null);
+        if (proof?.state === "available") {
+          return {
+            name: target.name,
+            url: target.url,
+            category: target.category,
+            status: "ONLINE" as const,
+            latencyMs: null,
+            statusCode: error.response?.status || 0,
+            note: `Prova de reprodução: ${proof.label} com mídia verificada${proof.audio === "dub" ? " (dublado)" : ""} (homepage do host não respondeu neste probe).`,
+          };
+        }
         return {
           name: target.name,
           url: target.url,

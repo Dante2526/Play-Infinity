@@ -63,6 +63,14 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
   setPlayerStatus,
   sendCommand,
 }: SkinVerticalSlidersProps) {
+  // Unico controle/feedback de brilho e volume: sem HUD central duplicado.
+  // Gesto vertical (touchHud) revela os proprios sliders mesmo com os
+  // demais componentes ocultos; nesse caso sem capturar o toque em curso.
+  const slidersVisible = (controlsVisible || Boolean(touchHud)) && !isLocked;
+  const sliderVisibilityClass = (hiddenShift: string) =>
+    slidersVisible
+      ? `opacity-100 translate-x-0 ${controlsVisible ? "pointer-events-auto" : "pointer-events-none"}`
+      : `opacity-0 ${hiddenShift} pointer-events-none`;
   return (
     <>
   {/* ========================================================
@@ -86,9 +94,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
       aria-valuemax={100}
       aria-valuenow={Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}
       aria-valuetext={`${Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}%`}
-      className={`flex absolute left-[max(0.75rem,env(safe-area-inset-left))] sm:left-6 md:left-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${
-        controlsVisible && !isLocked ? "opacity-100 translate-x-0 pointer-events-auto" : "opacity-0 -translate-x-4 pointer-events-none"
-      }`}
+      className={`flex absolute left-[max(0.75rem,env(safe-area-inset-left))] sm:left-6 md:left-8 top-[44%] -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${sliderVisibilityClass("-translate-x-4")}`}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Indicador Numérico de Porcentagem */}
@@ -100,12 +106,12 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
         {Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}%
       </div>
 
-      <Sun className="w-4 h-4 sm:w-5 sm:h-5 text-white drop-shadow stroke-[2] select-none shrink-0" />
+      <span className="h-11 w-11 flex items-center justify-center shrink-0" aria-hidden="true"><Sun className="w-4 h-4 sm:w-5 sm:h-5 text-white drop-shadow stroke-[2] select-none" /></span>
 
       {/* Barra Vertical de Brilho da Netflix em Branco Sólido */}
       <div
         ref={brightnessTrackRef}
-        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
+        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-20 landscape:sm:h-24 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
         title={`Brilho: ${Math.round(Math.max(0, Math.min(1, (brightness - 0.2) / 1.0)) * 100)}%`}
       >
         <div
@@ -141,9 +147,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
       aria-valuemax={100}
       aria-valuenow={playerStatus.muted ? 0 : Math.round(playerStatus.volume * 100)}
       aria-valuetext={playerStatus.muted ? "Mudo" : `${Math.round(playerStatus.volume * 100)}%`}
-      className={`flex absolute right-[max(0.75rem,env(safe-area-inset-right))] sm:right-6 md:right-8 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${
-        controlsVisible && !isLocked ? "opacity-100 translate-x-0 pointer-events-auto" : "opacity-0 translate-x-4 pointer-events-none"
-      }`}
+      className={`flex absolute right-[max(0.75rem,env(safe-area-inset-right))] sm:right-6 md:right-8 top-[44%] -translate-y-1/2 z-30 flex-col items-center gap-2.5 p-2 rounded-2xl transition-[opacity,transform] duration-300 touch-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black w-12 sm:w-14 select-none ${sliderVisibilityClass("translate-x-4")}`}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Indicador Numérico de Porcentagem */}
@@ -166,7 +170,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
         }}
         aria-label={playerStatus.muted ? "Desmutar áudio" : "Mutar áudio"}
         aria-pressed={playerStatus.muted}
-        className="min-h-[44px] min-w-[44px] flex items-center justify-center text-white hover:scale-110 active:scale-95 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black p-0.5"
+        className="h-11 w-11 shrink-0 flex items-center justify-center text-white hover:scale-110 active:scale-95 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black p-0.5"
         title={playerStatus.muted ? "Desmutar áudio" : "Mutar áudio"}
       >
         {playerStatus.muted || playerStatus.volume === 0 ? (
@@ -181,7 +185,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
       {/* Barra Vertical de Som da Netflix em Branco Sólido */}
       <div
         ref={volumeTrackRef}
-        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-28 landscape:sm:h-32 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
+        className="relative w-3 sm:w-3.5 h-32 sm:h-40 landscape:h-20 landscape:sm:h-24 bg-black/80 border border-white/25 rounded-full overflow-hidden flex flex-col justify-end group/slider shadow-2xl shrink-0"
         title={`Volume: ${playerStatus.muted ? 0 : Math.round(playerStatus.volume * 100)}%`}
       >
         <div

@@ -29,7 +29,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
   const [newPassword, setNewPassword] = useState("");
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [accessType, setAccessType] = useState<"mensal" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias">("mensal");
-  const [monthlyPrice, setMonthlyPrice] = useState<"9.90" | "13.00">("13.00");
+  const [monthlyPrice, setMonthlyPrice] = useState<"9.90" | "13.00" | "17.00">("13.00");
   const [createLoading, setCreateLoading] = useState(false);
   const [createSuccess, setCreateSuccess] = useState("");
   const [createError, setCreateError] = useState("");
@@ -157,8 +157,8 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
       }
 
       // 4. Salva no banco de dados na coleção 'usuarios' com campos limpos em português
-      const valorNum = monthlyPrice === "13.00" ? 13.00 : 9.90;
-      const valorTxt = monthlyPrice === "13.00" ? "13,00" : "9,90";
+      const valorNum = monthlyPrice === "17.00" ? 17.00 : monthlyPrice === "13.00" ? 13.00 : 9.90;
+      const valorTxt = monthlyPrice === "17.00" ? "17,00" : monthlyPrice === "13.00" ? "13,00" : "9,90";
       const createdNowIso = new Date().toISOString();
       const isTrialCreate = isShortTrialPlan(accessType);
       const initialHistory: SubscriptionHistoryEntry[] = [
@@ -193,6 +193,9 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         tipoAcesso: accessType,
         valorMensalidade: accessType === "mensal" ? valorNum : null,
         valor: accessType === "mensal" ? valorTxt : null,
+        // isPlus lê plano === "plus": sem isto, cliente criado no
+        // Plus manual pagava 17 mas não liberava download/perfis.
+        ...(accessType === "mensal" ? { plano: monthlyPrice === "17.00" ? "plus" : "standard" } : {}),
         senha: newPassword,
         criadoEm: createdNowIso,
         firstSubscribedAt: isTrialCreate ? null : payDate.toISOString(),
@@ -410,6 +413,17 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
                   }`}
                 >
                   <span>R$ 13,00 (Padrão)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMonthlyPrice("17.00")}
+                  className={`flex-1 h-[42px] sm:h-[46px] rounded-xl sm:rounded-[20px] font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${
+                    monthlyPrice === "17.00"
+                      ? "bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
+                      : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <span>R$ 17,00 (Plus)</span>
                 </button>
                 <button
                   type="button"

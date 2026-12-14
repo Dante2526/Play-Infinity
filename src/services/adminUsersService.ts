@@ -139,8 +139,9 @@ export async function loadAdminUsers(
     } else if ((data.tipoAcesso || data.accessType || "mensal") === "mensal") {
       const createdDate = data.criadoEm || data.createdAt;
       const isLegacy = !createdDate || new Date(createdDate) < new Date("2026-09-19T00:00:00-03:00");
-      const assignedNum = isLegacy ? 9.90 : 13.00;
-      const assignedTxt = isLegacy ? "9,90" : "13,00";
+      // Plus sem valor gravado não pode ser "migrado" pra 13/9,90.
+      const assignedNum = data.plano === "plus" ? 17.00 : isLegacy ? 9.90 : 13.00;
+      const assignedTxt = data.plano === "plus" ? "17,00" : isLegacy ? "9,90" : "13,00";
       feeFormatted = assignedTxt;
       
       // Grava automaticamente o campo no documento do cliente no Firestore (uma vez por sessão/doc)
@@ -179,6 +180,7 @@ export async function loadAdminUsers(
       subscription: activeStatus ? "ACTIVE" : "INACTIVE",
       accessType: data.tipoAcesso || data.accessType || "mensal",
       monthlyFee: feeFormatted,
+      plano: data.plano,
       expirationDate: data.dataExpiracao || data.expirationDate,
       initialPassword: data.senha || data.senhaInicial || data.initialPassword,
       createdAt: data.criadoEm || data.createdAt,

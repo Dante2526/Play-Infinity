@@ -104,6 +104,21 @@ async function mockFetch(url, options = {}) {
       { status: 200, headers: { 'content-type': 'application/json' } }
     );
   }
+  // Prova de reprodução dos servidores individuais: playback-health com
+  // mídia verificada pro título de teste (como produção responde Rauls).
+  if (href.includes('/api/playback-health')) {
+    const server = new URL(href).searchParams.get('servers');
+    if (streamberryLookupBroken && (server === 'srv_lulu' || server === 'srv_vidara')) {
+      return new Response(JSON.stringify({ servers: { [server]: { state: 'unknown', reason: 'upstream_502' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ servers: { [server]: { state: 'available', reason: 'media_verified', audio: 'dub' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (href.includes('/api/byse-resolve')) {
+    return new Response(JSON.stringify({ success: true, proxyUrl: '/api/byse-stream?ticket=fixture' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (href.includes('/api/byse-stream')) {
+    return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts', { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+  }
   throw new Error('URL não mockada no teste: ' + href);
 }
 
@@ -201,6 +216,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   const provenOnline = new Set([
     'Catálogo Encontrei.me', 'Catálogo Vizer', 'TMDB API',
     'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
+    // Servidores individuais provam com título real (Rauls/Duna), não homepage.
+    'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara/Lulu)',
   ]);
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
@@ -211,11 +228,12 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
       assert.ok(!byName[name].error, `${name} NAO_CONFIRMADO não deveria ter error`);
     }
   }
-  assert.match(byName['MixDrop'].note, /não prova reprodução/);
+  assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1 com mídia verificada/);
   assert.match(byName['Catálogo Saimo TV'].note, /não provadas/);
-  // Byse responde 403 ao probe (anti-bot): host vivo, sem prova de playback
-  // — NAO_CONFIRMADO com nota explicando; timeout/DNS/5xx é que seriam offline.
+  // Byse responde 403 ao probe de homepage (anti-bot), mas prova reprodução
+  // resolvendo Rauls e verificando a mídia — ONLINE com as duas notas.
   assert.equal(byName['Byse'].statusCode, 403);
+  assert.match(byName['Byse'].note, /Prova de reprodução: Rauls S1E1/);
   assert.match(byName['Byse'].note, /Anti-bot/);
   assert.ok(!byName['Byse'].speedKbps, 'Byse (corpo 403 minúsculo) não deveria reportar speedKbps');
   for (const name of ['Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'MixDrop']) {
@@ -253,18 +271,23 @@ test('catálogos carregam stats locais e o Vizer valida a listagem real antes de
 });
 
 test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os demais', async () => {
-  const broken = async (url) => { if (String(url).startsWith('https://streamtape.com')) throw new Error('socket hang up'); return mockFetch(url); };
+  const broken = async (url) => {
+    const href = String(url);
+    if (href.startsWith('https://streamtape.com')) throw new Error('socket hang up');
+    if (href.includes('/api/playback-health') && href.includes('srv_streamtape')) throw new Error('socket hang up');
+    return mockFetch(url);
+  };
   const previous = global.fetch;
   global.fetch = broken;
   try {
-    const data = await (await nativeFetch(base + '/api/admin/health-check')).json();
+    const data = await (await nativeFetch(base + '/api/admin/health-check?fresh=1')).json();
     assert.equal(data.success, true);
     const byName = Object.fromEntries(data.results.map(r => [r.name, r]));
     assert.equal(byName['Streamtape'].status, 'OFFLINE');
     assert.equal(byName['Streamtape'].latencyMs, null);
     assert.match(byName['Streamtape'].error, /socket hang up/);
-    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
-    assert.equal(byName['Byse'].status, 'NAO_CONFIRMADO');
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.equal(byName['Byse'].status, 'ONLINE');
   } finally {
     global.fetch = previous;
   }
@@ -281,9 +304,9 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
       assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
       assert.match(byName[name].note, /sem fonte pro título de teste/);
     }
-    // Demais cards não são afetados; Byse 403 anti-bot continua NAO_CONFIRMADO.
-    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
-    assert.equal(byName['Byse'].status, 'NAO_CONFIRMADO');
+    // Demais cards não são afetados; servidores individuais seguem provando.
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.equal(byName['Byse'].status, 'ONLINE');
     assert.equal(byName['Byse'].statusCode, 403);
     assert.match(byName['Byse'].note, /Anti-bot/);
     // Título de teste do AnimesDigital é One Piece (37854), não o 1399.
@@ -310,7 +333,8 @@ test('lookup Streamberry em erro de verdade (502) é OFFLINE, sem derrubar os de
       assert.equal(byName[name].statusCode, 502);
     }
     assert.equal(byName['Streamberry (Vidara/Lulu)'].status, 'NAO_CONFIRMADO');
-    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
+    assert.match(byName['Streamberry (Vidara/Lulu)'].note, /Prova inconclusiva/);
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
   } finally {
     streamberryLookupBroken = false;
   }

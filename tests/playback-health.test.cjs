@@ -134,7 +134,9 @@ test('VIP and WatchPlayer probes use exact episode adapters and verify media', a
     assert.equal(url.origin, base);
     if (url.pathname === '/api/myembed-stream') {
       assert.equal(url.searchParams.get('s'), '3'); assert.equal(url.searchParams.get('e'), '4');
-      return new Response('var hlsUrl = "/api/live-stream-proxy?url=signed";');
+      // Template de sucesso real contém o literal de erro nos handlers —
+      // isso não pode marcar unavailable quando há fonte válida.
+      return new Response('var hlsUrl = "/api/live-stream-proxy?url=signed"; postMessage({type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_fatal"})');
     }
     if (url.pathname === '/api/watchplayer-stream') {
       assert.match(url.searchParams.get('url'), /\/tvshow\/77777\/3\/4$/);

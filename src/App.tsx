@@ -130,7 +130,7 @@ import { ProfileSwitcherModal } from "./components/ProfileSettings";
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
 import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
-import { downloadIdForPlayback, setOfflinePlaybackInUse } from "./services/downloadService";
+import { downloadIdForPlayback, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
 import { registerDeviceSession } from "./services/deviceSessionService";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -1026,7 +1026,7 @@ export default function App() {
     };
   }, [isPlayerOverlayActive]);
 
-  const openPlayer = useCallback((
+  const openPlayer = useCallback(async (
     title: string, 
     url?: string,
     mediaType?: 'movie' | 'series',
@@ -1162,6 +1162,24 @@ export default function App() {
       }
     } catch (err) {
       console.warn("[Resume] Falha ao resolver retomada, abrindo como pedido:", err);
+    }
+
+    // Título/episódio-alvo já baixado toca LOCAL (Continuar/Detalhes/
+    // busca): offline abre sem rede, online não gasta dados. Blob
+    // corrompido/ausente devolve null e segue streaming. Tocar já
+    // baixado nunca passa pelo gate Plus; kids só o próprio download
+    // (resolveOfflinePlaybackFor confere o dono).
+    if (!isOfflinePlaybackUrl(resolvedUrl) && tmdbId && resolvedMediaType) {
+      const offline = await resolveOfflinePlaybackFor({
+        tmdbId,
+        type: resolvedMediaType === 'series' ? 'series' : 'movie',
+        season: resolvedSeason,
+        episode: resolvedEpisode,
+      });
+      if (offline) {
+        resolvedUrl = offline.url;
+        resolvedServerKey = "srv_mixdrop";
+      }
     }
 
     // Download em reprodução fica protegido da limpeza automática

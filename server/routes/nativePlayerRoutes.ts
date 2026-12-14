@@ -68,6 +68,7 @@ router.get("/api/native-player", async (req, res) => {
 
     var initialTime = ${initialTime};
     var resumeSeekPending = initialTime > 2;
+    var resumePlayIntent = true; // PLAY durante o seek de retomada fica guardado pro seeked
     function initVideo(src) {
       video.src = src;
       video.addEventListener('play', sendStatus);
@@ -81,7 +82,7 @@ router.get("/api/native-player", async (req, res) => {
         if (resumeSeekPending) {
           resumeSeekPending = false;
           loader.style.display = 'none';
-          video.play().catch(function(){});
+          if (resumePlayIntent) video.play().catch(function(){});
         }
         sendStatus();
       });
@@ -102,7 +103,7 @@ router.get("/api/native-player", async (req, res) => {
             if (!resumeSeekPending) return;
             resumeSeekPending = false;
             loader.style.display = 'none';
-            video.play().catch(function(){});
+            if (resumePlayIntent) video.play().catch(function(){});
           }, 3000);
         } else {
           loader.style.display = 'none';
@@ -155,6 +156,7 @@ router.get("/api/native-player", async (req, res) => {
       if (!cmd || !cmd.type) return;
       try {
         if (cmd.type === 'PLAY' || cmd.type === 'play') {
+          if (resumeSeekPending) { resumePlayIntent = true; sendStatus(); return; }
           video.play().then(sendStatus).catch(function(){
             video.muted = true;
             video.play().then(function(){
@@ -164,10 +166,12 @@ router.get("/api/native-player", async (req, res) => {
           });
         }
         else if (cmd.type === 'PAUSE' || cmd.type === 'pause') {
+          resumePlayIntent = false;
           video.pause();
         }
         else if (cmd.type === 'TOGGLE_PLAY' || cmd.type === 'togglePlay') {
-          if (video.paused) { video.play().catch(function(){}); } else { video.pause(); }
+          if (resumeSeekPending) { resumePlayIntent = !resumePlayIntent; }
+          else if (video.paused) { video.play().catch(function(){}); } else { video.pause(); }
         }
         else if (cmd.type === 'SEEK' || cmd.type === 'seek' || cmd.type === 'SEEK_ABSOLUTE' || cmd.type === 'SEEK_RELATIVE') {
           var target = typeof cmd.time === 'number' ? cmd.time : cmd.targetTime;
@@ -286,11 +290,13 @@ router.get("/api/native-player", async (req, res) => {
     var lastCheckedTime = 0;
     var lastCheckWallTime = Date.now();
     var frozenTicks = 0;
+    var freezeFatalSent = false;
     setInterval(function() {
       if (!video || video.paused || video.ended || video.seeking) {
         lastCheckedTime = video ? video.currentTime : 0;
         lastCheckWallTime = Date.now();
         frozenTicks = 0;
+        freezeFatalSent = false;
         return;
       }
       var now = Date.now();
@@ -299,8 +305,10 @@ router.get("/api/native-player", async (req, res) => {
       lastCheckedTime = video.currentTime || 0;
       lastCheckWallTime = now;
 
-      // Se passou ~0.7s no relógio real e o vídeo andou menos de 0.05s
-      if (wallDelta >= 0.7 && timeDelta < 0.05) {
+      // Freeze de verdade: relógio andou, vídeo não, MAS há buffer e
+      // dados futuros — sem buffer é rebuffering (waiting), não freeze:
+      // seek aqui abortaria os Range em andamento e mataria a fonte.
+      if (wallDelta >= 0.7 && timeDelta < 0.05 && getBufferAhead() >= 0.8 && video.readyState >= 3) {
         frozenTicks++;
         if (frozenTicks >= 2) {
           reportStall('frame_freeze (áudio/vídeo congelado)');
@@ -315,7 +323,8 @@ router.get("/api/native-player", async (req, res) => {
             video.currentTime = Math.max(0, (video.currentTime || 0) - 0.2);
             video.play().catch(function(){});
           } catch(e){}
-        } else if (frozenTicks >= 10) {
+        } else if (frozenTicks >= 10 && !freezeFatalSent) {
+          freezeFatalSent = true;
           try {
             window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'frame_freeze_unrecoverable' }, '*');
           } catch(e){}
@@ -323,8 +332,9 @@ router.get("/api/native-player", async (req, res) => {
       } else {
         if (frozenTicks >= 2) clearStall();
         frozenTicks = 0;
+        freezeFatalSent = false;
       }
-    }, 600);
+    }, 1000);
 
     // Comando sob demanda no console: window.playerStats()
     window.playerStats = function() {

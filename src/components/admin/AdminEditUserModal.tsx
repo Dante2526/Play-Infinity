@@ -48,7 +48,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
   const [editName, setEditName] = useState("");
   const [editPassword, setEditPassword] = useState("");
   const [editMonthlyPrice, setEditMonthlyPrice] = useState<"9.90" | "13.00" | "17.00">("13.00");
-  const [editAccessType, setEditAccessType] = useState<"mensal" | "teste" | "vitalicio" | "4horas" | "1dia">("mensal");
+  const [editAccessType, setEditAccessType] = useState<"mensal" | "anual" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias">("mensal");
   const [editExpirationDate, setEditExpirationDate] = useState("");
   const [editLoading, setEditLoading] = useState(false);
   const [editError, setEditError] = useState("");
@@ -68,7 +68,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
     // Plus (17) precisa sobreviver à edição: antes caía em 13 e salvar
     // qualquer campo rebaixava o plano/download do cliente em silêncio.
     setEditMonthlyPrice(
-      user.monthlyFee?.includes("17") ? "17.00"
+      user.plano === "plus" || user.monthlyFee?.includes("17") ? "17.00"
       : user.monthlyFee?.includes("9,90") || user.monthlyFee?.includes("9.90") ? "9.90"
       : "13.00"
     );
@@ -306,13 +306,19 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         }
       }
 
-      if (editAccessType === "mensal") {
+      if (editAccessType === "mensal" || editAccessType === "anual") {
+        // Anual (+1Ano) também tem mensalidade-base e plano: antes a
+        // seção sumia e salvar qualquer campo apagava o valor.
         updates.valorMensalidade = editMonthlyPrice === "17.00" ? 17.00 : editMonthlyPrice === "13.00" ? 13.00 : 9.90;
         updates.valor = editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90";
-        if (editMonthlyPrice === "17.00") updates.plano = "plus";
+        // plano acompanha o valor nos dois sentidos: transferir pro
+        // 17 grava "plus" (libera download/perfis) e voltar pro
+        // 13/9,90 grava "standard" (não fica Plus de graça).
+        updates.plano = editMonthlyPrice === "17.00" ? "plus" : "standard";
       } else {
         updates.valorMensalidade = null;
         updates.valor = null;
+        updates.plano = null;
       }
 
       if (newExpIsoForHistory) {
@@ -325,7 +331,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
             : wasExpiredBeforeEdit
               ? "reactivation"
               : "renewal";
-        const feeTxt = editAccessType === "mensal" ? (editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90") : undefined;
+        const feeTxt = editAccessType === "mensal" || editAccessType === "anual" ? (editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90") : undefined;
         const prevHistory: SubscriptionHistoryEntry[] = Array.isArray(editingUser.subscriptionHistory)
           ? [...editingUser.subscriptionHistory]
           : [];
@@ -758,7 +764,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
               </div>
 
               {/* Cartão Unificado: Mensalidade & Descontos com Espaços Distintos */}
-              {editAccessType === "mensal" && (
+              {(editAccessType === "mensal" || editAccessType === "anual") && (
                 <div className="p-2.5 sm:p-3 rounded-xl bg-black/40 border border-white/10 space-y-3">
                   {/* Espaço 1: Valor da Mensalidade */}
                   <div className="space-y-1.5">

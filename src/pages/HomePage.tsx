@@ -1520,7 +1520,7 @@ export function HomePage({
 
             {/* Actions & Carousel Indicators */}
             <div className="flex flex-col md:flex-row items-center justify-between gap-4 w-full">
-              <div className="flex items-center gap-3 sm:gap-4 w-full md:w-auto justify-center md:justify-start max-w-full">
+              <div className="flex items-center gap-2.5 sm:gap-4 w-full md:w-auto justify-center md:justify-start max-w-full min-w-0">
                 <button 
                   tabIndex={0}
                   role="button"
@@ -1545,19 +1545,19 @@ export function HomePage({
                     heroItem?.imageUrl,
                     heroItem?.posterUrl
                   )}
-                  className="flex-1 md:flex-none flex items-center justify-center gap-2 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3 md:py-4 px-5 sm:px-8 rounded-xl transition-all shadow-[0_0_20px_rgba(234,88,12,0.4)] hover:shadow-[0_0_30px_rgba(234,88,12,0.6)] cursor-pointer text-sm md:text-base whitespace-nowrap active:scale-95"
+                  className="flex-[3] md:flex-none min-w-0 flex items-center justify-center gap-2 bg-orange-600 hover:bg-orange-500 text-white font-bold py-3 md:py-4 px-3 sm:px-8 rounded-xl transition-all shadow-[0_0_20px_rgba(234,88,12,0.4)] hover:shadow-[0_0_30px_rgba(234,88,12,0.6)] cursor-pointer text-[13px] sm:text-sm md:text-base whitespace-nowrap active:scale-95"
                 >
                   <Play className="w-5 h-5 fill-current shrink-0" />
-                  <span>{heroCtaLabel}</span>
+                  <span className="truncate min-w-0">{heroCtaLabel}</span>
                 </button>
                 <button 
                   tabIndex={0}
                   role="button"
                   onClick={() => onItemClick(heroItem?.id || 0, heroItem)}
-                  className="flex-1 md:flex-none flex items-center justify-center gap-2 bg-neutral-800/80 hover:bg-neutral-700 backdrop-blur-md text-white font-semibold py-3 md:py-4 px-5 sm:px-8 rounded-xl transition-all border border-neutral-700 cursor-pointer text-sm md:text-base whitespace-nowrap active:scale-95"
+                  className="flex-[2] md:flex-none min-w-0 flex items-center justify-center gap-2 bg-neutral-800/80 hover:bg-neutral-700 backdrop-blur-md text-white font-semibold py-3 md:py-4 px-3 sm:px-8 rounded-xl transition-all border border-neutral-700 cursor-pointer text-[13px] sm:text-sm md:text-base whitespace-nowrap active:scale-95"
                 >
                   <Info className="w-5 h-5 shrink-0" />
-                  <span>Mais Detalhes</span>
+                  <span className="truncate min-w-0">Mais Detalhes</span>
                 </button>
               </div>
 

@@ -11,8 +11,9 @@ export interface ClientUser {
   name?: string;
   email: string;
   subscription: string;
-  accessType?: "mensal" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias";
+  accessType?: "mensal" | "anual" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias";
   monthlyFee?: string;
+  plano?: string;
   expirationDate?: string;
   initialPassword?: string;
   createdAt?: string;

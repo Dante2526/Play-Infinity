@@ -249,6 +249,21 @@ export function isDownloadVisibleToProfile(
   return sanitizeProfileId(ownerProfileId) === sanitizeProfileId(activeProfileId);
 }
 
+/**
+ * Decisão pura: este registro pode tocar offline neste perfil?
+ * Tocar já baixado nunca passa pelo gate Plus (nada confiscado);
+ * perfil criança só toca download do próprio perfil (legado sem
+ * dono = só adulto), igual à aba Downloads.
+ */
+export function canPlayDownloadOffline(
+  item: { hasOfflineBlob?: boolean; profileId?: string } | null | undefined,
+  activeProfileId: string,
+  kidsProfile: boolean,
+): boolean {
+  if (!item?.hasOfflineBlob) return false;
+  return isDownloadVisibleToProfile(item.profileId, activeProfileId, kidsProfile);
+}
+
 export type KidsPlaybackGate = "allowed" | "blocked" | "pending";
 
 /**
