@@ -1520,7 +1520,12 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
           reportFatal("AnimesDigital HLS rede: " + details);
           break;
         case window.Hls.ErrorTypes.MEDIA_ERROR:
-          try { hls.recoverMediaError(); } catch(e) { reportFatal("AnimesDigital HLS mídia fatal: " + details); }
+          /* Sem contador, recoverMediaError (que não lança síncrono)
+             loopava p/ sempre em segmento corrompido/codec ruim, sem
+             fallback. 1ª recupera, 2ª troca codec, 3ª+ fatal. */
+          hls._mediaFails = (hls._mediaFails || 0) + 1;
+          if (hls._mediaFails > 3) { reportFatal("AnimesDigital HLS mídia fatal: " + details); }
+          else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch(e) { reportFatal("AnimesDigital HLS mídia fatal: " + details); } }
           break;
         default:
           reportFatal("AnimesDigital HLS fatal: " + details);
@@ -1529,6 +1534,9 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     });
     hls.on(window.Hls.Events.FRAG_LOADED, function() {
       if (hls) hls._netRecoveredOnce = false;
+    });
+    hls.on(window.Hls.Events.FRAG_BUFFERED, function() {
+      if (hls) hls._mediaFails = 0;
     });
   } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
     // Safari/iOS: HLS nativo

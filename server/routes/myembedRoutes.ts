@@ -378,7 +378,17 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                       break;
                     case Hls.ErrorTypes.MEDIA_ERROR:
                       _fatalNetworkRetries = 0;
-                      hls.recoverMediaError();
+                      /* Mesmo teto dos irmãos: recoverMediaError sem
+                         contador loopa p/ sempre sem fallback. */
+                      hls._mediaFails = (hls._mediaFails || 0) + 1;
+                      if (hls._mediaFails > 3) {
+                        hls.destroy();
+                        try {
+                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_media_fatal", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
+                        } catch(e) {}
+                      } else {
+                        try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch(e) {}
+                      }
                       break;
                     default:
                       hls.destroy();
@@ -389,6 +399,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   }
                 }
               });
+              hls.on(Hls.Events.FRAG_BUFFERED, function() { hls._mediaFails = 0; });
               artInstance.hls = hls;
             } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
               video.src = url;

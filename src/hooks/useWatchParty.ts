@@ -55,7 +55,7 @@ export interface UseWatchPartyDeps {
   switchEpisode: (season: number, episode: number) => void;
   switchServer: (serverKey: string) => void;
   /** Troca de título (ou temporada+episódio) seguindo a sala. */
-  switchTitle: (room: WatchRoom) => void;
+  switchTitle: (room: WatchRoom, receivedAtMs: number) => void;
   /** Servidor do anfitrião é utilizável aqui? ("quando possível") */
   canFollowHostServer: (hostServerKey: string) => boolean;
 }
@@ -456,7 +456,7 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
             attemptedTitleKeyRef.current = mediaIdentityKey(currentRoom.media);
             // Se a troca remontar o modal, a sala pendente reentra só.
             writePendingCode(currentRoom.code);
-            d.switchTitle(currentRoom);
+            d.switchTitle(currentRoom, roomReceivedAtRef.current);
             break;
           case "switch-episode": {
             attemptedEpisodeKeyRef.current =
@@ -468,7 +468,7 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
               // Temporada+episódio de uma vez: reabre no alvo (handlers
               // existentes só trocam temporada p/ o episódio 1).
               writePendingCode(currentRoom.code);
-              d.switchTitle(currentRoom);
+              d.switchTitle(currentRoom, roomReceivedAtRef.current);
             }
             break;
           }

@@ -743,7 +743,13 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               reportFatal("HLS rede: " + details);
               break;
             case window.Hls.ErrorTypes.MEDIA_ERROR:
-              try { hls.recoverMediaError(); } catch(e) { reportFatal("HLS mídia fatal: " + details); }
+              /* recoverMediaError não lança síncrono: sem contador,
+                 segmento corrompido/codec incompatível virava loop
+                 infinito de tela preta sem fallback. 1ª recupera, 2ª
+                 troca codec de áudio, 3ª+ reporta fatal. */
+              hls._mediaFails = (hls._mediaFails || 0) + 1;
+              if (hls._mediaFails > 3) { reportFatal("HLS mídia fatal: " + details); }
+              else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch(e) { reportFatal("HLS mídia fatal: " + details); } }
               break;
             default:
               reportFatal("HLS fatal: " + details);
@@ -752,6 +758,9 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         });
         hls.on(window.Hls.Events.FRAG_LOADED, function() {
           if (hls) hls._netRecoveredOnce = false;
+        });
+        hls.on(window.Hls.Events.FRAG_BUFFERED, function() {
+          if (hls) hls._mediaFails = 0;
         });
       }
 

@@ -284,3 +284,33 @@ test('nextStartupKey: inconclusivo entra, ausente nunca, sem evidência mantém 
  assert.equal(api.serverContentEvidence('srv_vip',hints,{srv_vip:{state:'unknown'}}),'inconclusive');
  assert.equal(api.serverContentEvidence('srv_mixdrop',hints,{}),'confirmed');
 });
+
+test('Bug #13: troca manual zera o plano, mas hints verificados mantêm listado não sondado na cascata',()=>{
+ const fs=require('node:fs');
+ // Cenário: abertura sondou só MixDrop (available); Byse/Saimo MP4
+ // listados no catálogo, fora do orçamento de probe; VIP sem hint.
+ const stored={identity,hints:{srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_byse:{listed:true,warm:false,audioPriority:0},srv_saimo_mp4:{listed:true,warm:true,audioPriority:0}}};
+ const health={srv_mixdrop:{state:'available'}};
+ const keys=['srv_mixdrop','srv_byse','srv_saimo_mp4','srv_vip'];
+ const attempted=new Set(['srv_mixdrop']); // escolhido manualmente, falhou
+ // Antes: hints {} + health com 1 sondado => evidência existe e os
+ // listados não sondados caíam como 'unprobed' (pool vazio).
+ assert.equal(api.nextStartupKey(keys,attempted,health,{}),undefined);
+ // Agora: hints verificados (plano zerado) => listado entra confirmado.
+ const verified=api.resolveVerifiedHints(null,stored,identity);
+ assert.ok(['srv_byse','srv_saimo_mp4'].includes(api.nextStartupKey(keys,attempted,health,verified)));
+ // Anti-fantasma intacta: VIP sem hint continua fora sem sondagem.
+ assert.deepEqual(api.fallbackEligibleServerKeys(keys,verified,health).sort(),['srv_byse','srv_mixdrop','srv_saimo_mp4']);
+ // Identity de outro episódio não vaza evidência.
+ assert.deepEqual(api.resolveVerifiedHints(null,stored,'tv:84958:1:5'),{});
+ assert.deepEqual(api.resolveVerifiedHints({identity:'tv:84958:1:3',hints:stored.hints},null,identity),{});
+ // Guardado (merge com expansão) vence o plano parcial.
+ const merged=api.resolveVerifiedHints({identity,hints:{srv_vip:{listed:false,warm:false}}},{identity,hints:{srv_vip:{listed:true,warm:true}}},identity);
+ assert.equal(merged.srv_vip.listed,true);
+ // Fiação do modal: troca manual reseta a expansão e o fallback usa
+ // os hints verificados, nunca hints vazios com plano zerado.
+ const modal=fs.readFileSync(require('node:path').join(__dirname,'../src/components/VideoPlayerModal.tsx'),'utf8');
+ assert.match(modal,/if\(!automatic\)\{\s*startupPlanRef\.current=null;[\s\S]{0,400}?startupExpandedRef\.current=false;/);
+ assert.ok(!modal.includes('startupPlanRef.current?.hints ?? {}'),'fallback não julga mais só pelo health');
+ assert.match(modal,/resolveVerifiedHints<CatalogueHint>\(startupPlanRef\.current, startupHintsRef\.current, healthIdentityRef\.current\)/);
+});

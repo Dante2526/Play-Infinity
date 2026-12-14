@@ -206,8 +206,12 @@ const tryOfflineEpisode = async (
   targetEpisode: number,
   selectionEpoch: number,
 ): Promise<boolean> => {
+  // tmdbId pode vir undefined (abertura por id resolvido): sem o
+  // fallback numérico o download nunca casava e a maratona offline
+  // caía no probe de rede.
+  const offlineTmdbId = tmdbId || (Number(resolvedId) > 0 ? Number(resolvedId) : undefined);
   const offline = await resolveOfflinePlaybackFor({
-    tmdbId, type: "series", season: targetSeason, episode: targetEpisode,
+    tmdbId: offlineTmdbId, type: "series", season: targetSeason, episode: targetEpisode,
   });
   if (selectionEpoch !== serverSelectionEpochRef.current) return true;
   if (!offline) {

@@ -41,7 +41,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -54,6 +54,7 @@ import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
+import { getOfflineEpisodeIndex } from "../services/downloadService";
 import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
@@ -344,6 +345,9 @@ export function VideoPlayerModal({
   // com a identity e só usados quando ela é a atual — troca de episódio
   // não vaza evidência do anterior.
   const [startupHints, setStartupHints] = useState<{ identity: string; hints: Record<string, CatalogueHint> }>({ identity: '', hints: {} });
+  // Espelho em ref: a cascata de fallback lê os hints verificados mesmo
+  // depois de a troca manual zerar o startupPlanRef (Bug #13).
+  const startupHintsRef = useRef(startupHints);
   // Identity cuja verificação de conteúdo (prepareStartup) já concluiu.
   // Enquanto a identity atual não está verificada, o seletor de servidores
   // mostra skeleton — nunca a lista completa nem por instantes (pedido do
@@ -1337,7 +1341,8 @@ export function VideoPlayerModal({
     if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return null;
     // Publica os hints pro seletor (merge: a expansão tardia sonda só as
     // chaves restantes e não pode apagar a evidência da primeira passada).
-    setStartupHints(prev=>prev.identity===identity?{identity,hints:{...prev.hints,...result.hints}}:{identity,hints:result.hints});
+    const mergedHints=startupHintsRef.current.identity===identity?{...startupHintsRef.current.hints,...result.hints}:result.hints;
+    startupHintsRef.current={identity,hints:mergedHints};setStartupHints(startupHintsRef.current);
     if(!result.selected){
       // Expansão sondada: só quem ficou fora dos candidates por falta de
       // prova (reserva não-sondada/inconclusiva), nunca ausência
@@ -1385,6 +1390,9 @@ export function VideoPlayerModal({
       ? nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })
       : (totalSeasonEpisodes > episode ? { season, episode: episode + 1, isNextSeason: false } : null);
     if (!warmTarget) return;
+    // Modo avião / próximo já baixado: prewarm de rede é gasto à toa.
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (getOfflineEpisodeIndex(targetId)[warmTarget.season]?.includes(warmTarget.episode)) return;
     const nextEp = warmTarget.episode;
     const nextKey = `${provider || 'byse'}:${targetId}:${warmTarget.season}:${nextEp}`;
     if (prewarmedNextEpKeyRef.current === nextKey) return;
@@ -1558,6 +1566,13 @@ export function VideoPlayerModal({
   const prepareNextEpisodeStartup = (target: { season: number; episode: number }) => {
     const id = String(effectiveMovieId || tmdbId || resolvedId);
     if (!id || id === 'undefined' || id === 'null') return;
+    // Tocando download local: probe de rede do próximo só faz sentido
+    // se ele NÃO estiver baixado e houver rede. Baixado/modo avião =
+    // nada de rede (a troca resolve local em tryOfflineEpisode).
+    if (isOfflineMediaRef.current) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (getOfflineEpisodeIndex(Number(id))[target.season]?.includes(target.episode)) return;
+    }
     const identity = `tv:${id}:${target.season}:${target.episode}`;
     const key = `${identity}:${selectedServerKey}`;
     // Plano fresco (< PREPARE_RENEW_MS) não re-prepara; envelhecido na
@@ -1826,6 +1841,10 @@ export function VideoPlayerModal({
     startupControllerRef.current?.abort();
     if(!automatic){
       startupPlanRef.current=null;
+      // Escolha manual recomeça a cascata: sem resetar, uma expansão já
+      // feita na abertura bloqueava a expansão sondada se o servidor
+      // escolhido falhasse (erro fatal com fonte confirmada disponível).
+      startupExpandedRef.current=false;
       fallbackAttemptsRef.current.clear();
       // Escolha manual do servidor: orçamento de reload recomeça.
       reloadBudgetRef.current = createReloadBudget();
@@ -1997,10 +2016,12 @@ export function VideoPlayerModal({
 
     fallbackAttemptsRef.current.add(selectedServerKey);
     // Identifica próximo servidor ainda não tentado
-    // hints {} quando não há plano: health sozinho já é evidência e
-    // restringe a cascata a confirmado/inconclusivo (sem evidência
-    // nenhuma, nextStartupKey mantém o histórico, igual ao seletor).
-    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, startupPlanRef.current?.hints ?? {});
+    // Hints verificados deste episódio mesmo sem plano (a troca manual
+    // zera o plano, não a evidência): julgar só pelo health descartava
+    // servidor listado não sondado como reserva sem prova. Sem
+    // evidência nenhuma, nextStartupKey mantém o histórico.
+    const verifiedHints = resolveVerifiedHints<CatalogueHint>(startupPlanRef.current, startupHintsRef.current, healthIdentityRef.current);
+    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, verifiedHints);
     const nextServer = servers.find(s => s.key === nextKey);
     if (nextServer) {
       console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) falhou ou demorou. Comutando silenciosamente para ${nextServer.name}...`);
@@ -2013,7 +2034,7 @@ export function VideoPlayerModal({
     // (mesma do caminho de startup) em vez de entrada cega ou erro
     // direto — só entra quem o probe confirmar/inconcluir.
     if (!startupExpandedRef.current) {
-      const planHints = startupPlanRef.current?.hints ?? {};
+      const planHints = resolveVerifiedHints<CatalogueHint>(startupPlanRef.current, startupHintsRef.current, healthIdentityRef.current);
       const remaining = servers
         .filter(s => !fallbackAttemptsRef.current.has(s.key) && serverContentEvidence(s.key, planHints, health) !== 'absent')
         .map(s => s.key);
@@ -2372,7 +2393,7 @@ export function VideoPlayerModal({
         servers.filter((s) => !isBlockedByAdmin(s.key, blockedServerKeys)).map((s) => s.key),
         new Set([selectedServerKey]),
         guardHealth,
-        startupPlanRef.current?.hints ?? {},
+        resolveVerifiedHints<CatalogueHint>(startupPlanRef.current, startupHintsRef.current, healthIdentityRef.current),
       );
       const nextValid = servers.find((s) => s.key === guardKey);
       if (nextValid && nextValid.key !== selectedServerKey) {
@@ -3543,6 +3564,9 @@ export function VideoPlayerModal({
     const handleOffline = () => setIsOffline(true);
     const handleOnline = () => {
       setIsOffline(false);
+      // Vídeo local (download) não reconecta em servidor nenhum:
+      // sinal voltando não pode trocar o blob por streaming.
+      if (isOfflineMediaRef.current) { setSlow(false); return; }
       if (!error && !slowConnection) {
         setReconnectedNotice(true);
         setTimeout(() => setReconnectedNotice(false), 3000);
@@ -3574,7 +3598,7 @@ export function VideoPlayerModal({
     if (!isOpen) return;
     const tick = setInterval(() => {
       const adv = lastAdvanceRef.current;
-      if (!isOffline && playbackConfirmedRef.current && adv.playing && isSlowConnectionStall(Date.now() - adv.at)) {
+      if (!isOffline && !isOfflineMediaRef.current && playbackConfirmedRef.current && adv.playing && isSlowConnectionStall(Date.now() - adv.at)) {
         setSlow(true);
       }
     }, 500);
@@ -3655,28 +3679,41 @@ export function VideoPlayerModal({
       season,
       episode,
       serverKey: selectedServerKey,
-      positionSec: pendingSeekRef.current?.targetSec ?? lastKnownTimeRef.current,
+      // Convidado: posição é a CONFIRMADA (lastKnown). Reportar o alvo
+      // de um seek pendente fazia o drift parecer ~0 com o player ainda
+      // no 0:00 (seek perdido antes do iframe montar), consumia o
+      // forceSync e travava a sincronização inicial. Anfitrião publica
+      // o alvo do próprio seek (intenção dele, posição de destino).
+      positionSec: watchPartyRoleRef.current === "guest"
+        ? lastKnownTimeRef.current
+        : pendingSeekRef.current?.targetSec ?? lastKnownTimeRef.current,
       paused: pausedAtRef.current != null || !hasPlayedRef.current,
       hasPlayed: hasPlayedRef.current,
       durationSec: lastKnownDurationRef.current,
       playbackRate: lastPlaybackRateRef.current,
     }),
+    // Comando da sala vai SÓ p/ o destino real: online, o iframe do
+    // servidor; offline, a ponte local na window. Publicar também na
+    // window online acionava o onIntent da skin (pendingSeek/
+    // userSeeked) como se fosse seek do usuário — com o iframe ainda
+    // não montado o seek se perdia, mas o pending ficava, bloqueava o
+    // resume de loadedmetadata e fingia posição sincronizada.
     applySeek: (positionSec) => {
+      if (isOfflineMediaRef.current) { window.postMessage({ type: "SEEK_ABSOLUTE", time: positionSec }, "*"); return; }
       try { iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: positionSec }, "*"); } catch { /* frame trocando */ }
-      window.postMessage({ type: "SEEK_ABSOLUTE", time: positionSec }, "*");
     },
     applyPlay: () => {
+      if (isOfflineMediaRef.current) { window.postMessage({ type: "PLAY" }, "*"); return; }
       try { iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*"); } catch { /* frame trocando */ }
-      window.postMessage({ type: "PLAY" }, "*");
     },
     applyPause: () => {
+      if (isOfflineMediaRef.current) { window.postMessage({ type: "PAUSE" }, "*"); return; }
       try { iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*"); } catch { /* frame trocando */ }
-      window.postMessage({ type: "PAUSE" }, "*");
     },
     applyPlaybackRate: (rate) => {
       lastPlaybackRateRef.current = rate;
+      if (isOfflineMediaRef.current) { window.postMessage({ type: "SET_PLAYBACK_RATE", rate }, "*"); return; }
       try { iframeRef.current?.contentWindow?.postMessage({ type: "SET_PLAYBACK_RATE", rate }, "*"); } catch { /* frame trocando */ }
-      window.postMessage({ type: "SET_PLAYBACK_RATE", rate }, "*");
     },
     switchEpisode: (targetSeason, targetEpisode) => {
       if (targetSeason !== season) void handleSeasonChange(targetSeason, targetEpisode);
@@ -3688,7 +3725,7 @@ export function VideoPlayerModal({
       fallbackAttemptsRef.current.delete(serverKey);
       void handleServerSwitch(serverKey, true);
     },
-    switchTitle: (room) => {
+    switchTitle: (room, receivedAtMs) => {
       onPlayMovie?.(
         room.media.title,
         undefined,
@@ -3699,7 +3736,7 @@ export function VideoPlayerModal({
         room.state.episode,
         undefined,
         undefined,
-        extrapolatedPosition(room.state, Date.now(), Date.now()),
+        extrapolatedPosition(room.state, receivedAtMs, Date.now()),
         false,
         room.media.imageUrl,
         room.media.backdropUrl,
@@ -4311,7 +4348,7 @@ export function VideoPlayerModal({
             {/* Frente C: banners offline/lenta, estágio de loading,
                 countdown de autoplay e tela de fim (no modal, sem tocar
                 na skin nem no contrato modal↔skin). */}
-            {(isOffline || reconnectedNotice || slowConnection) && !isMiniPlayer && (
+            {((isOffline && !isOfflineMediaUrl) || reconnectedNotice || slowConnection) && !isMiniPlayer && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[70] pointer-events-none px-3.5 py-2 rounded-full bg-black/85 border border-white/15 text-white text-xs font-semibold shadow-xl flex items-center gap-2">
                 <span className={`w-2 h-2 rounded-full ${isOffline ? "bg-red-500" : slowConnection ? "bg-amber-400" : "bg-emerald-400"}`} />
                 {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Conexão lenta — o vídeo está carregando…" : "Conexão restaurada"}

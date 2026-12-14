@@ -3,7 +3,7 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
 import { saveBlob, getBlob, deleteBlob, clearAllBlobs } from "./offlineStorage";
-import { canPlayDownloadOffline, readActiveProfileId, readActiveProfileKind } from "./profileScope";
+import { canPlayDownloadOffline, offlineEpisodeIndexForSeries, readActiveProfileId, readActiveProfileKind } from "./profileScope";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
 const ORACLE_PROXY_BASE = getApiBaseUrl();
@@ -1010,6 +1010,19 @@ export function triggerDirectDownload(
   }
 }
 
+
+/**
+ * Episódios baixados tocáveis desta série no perfil ativo
+ * (temporada -> episódios). Alimenta lista de temporadas/episódios
+ * e o próximo-episódio quando a rede não responde (modo avião).
+ */
+export function getOfflineEpisodeIndex(
+  tmdbId: number | null | undefined,
+): Record<number, number[]> {
+  return offlineEpisodeIndexForSeries(
+    getDownloadHistory(), tmdbId, readActiveProfileId(), readActiveProfileKind() === "kids",
+  );
+}
 
 /**
  * Lê o blob offline salvo pra um item (se existir).

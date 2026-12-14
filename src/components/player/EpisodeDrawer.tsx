@@ -7,6 +7,7 @@ import { getEpisodeResume, getPlaybackHistory } from "../../services/playbackHis
 import { findHistoryEntry, isResumeCompleted } from "../ContinueWatchingRow";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 import { getSeasonDetails } from "../../services/tmdb";
+import { getOfflineEpisodeIndex } from "../../services/downloadService";
 import {
   browseToSeason,
   initialBrowseSeason,
@@ -225,7 +226,22 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
     setShowEpisodeDrawer(false);
   };
   const browsingOtherSeason = season !== playingSeason;
-  const visibleEpisodes = browsingOtherSeason ? fetchedSeasons[season] : episodesList;
+  // Temporada navegada sem rede: getSeasonDetails falha, mas os
+  // episódios baixados dela existem no aparelho — lista nasce deles
+  // (e mescla os que o fetch não trouxe). Kids: índice já escopado.
+  const offlineBrowseEpisodes = (getOfflineEpisodeIndex(tmdbId)[season] || []).map((n) => ({
+    episode_number: n,
+    name: `Episódio ${n}`,
+    overview: "",
+    still_path: undefined as string | undefined,
+    air_date: "",
+  }));
+  const fetchedBrowse = fetchedSeasons[season];
+  const mergedBrowse = fetchedBrowse
+    ? [...fetchedBrowse, ...offlineBrowseEpisodes.filter(o => !fetchedBrowse.some(e => e.episode_number === o.episode_number))]
+        .sort((a, b) => a.episode_number - b.episode_number)
+    : (offlineBrowseEpisodes.length > 0 ? offlineBrowseEpisodes : undefined);
+  const visibleEpisodes = browsingOtherSeason ? mergedBrowse : episodesList;
 
   return (
     <div
@@ -282,13 +298,13 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
 
         {/* Lista de Episódios */}
         <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar" aria-busy={browseLoading || undefined}>
-          {browsingOtherSeason && browseLoading ? (
+          {browsingOtherSeason && browseLoading && !(visibleEpisodes && visibleEpisodes.length > 0) ? (
             <div role="status" aria-label={`Carregando episódios da temporada ${season}`} className="space-y-2">
               {Array.from({ length: 6 }, (_, i) => (
                 <div key={i} aria-hidden="true" className="h-[62px] rounded-xl sm:rounded-2xl bg-neutral-900 border border-neutral-800/80 animate-pulse motion-reduce:animate-none" />
               ))}
             </div>
-          ) : browsingOtherSeason && browseError ? (
+          ) : browsingOtherSeason && browseError && !(visibleEpisodes && visibleEpisodes.length > 0) ? (
             <div className="text-center py-8 space-y-3">
               <p className="text-sm text-neutral-400">Não foi possível carregar os episódios da temporada {season}.</p>
               <button

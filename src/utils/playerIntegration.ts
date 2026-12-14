@@ -152,6 +152,31 @@ export function fallbackEligibleServerKeys(
 }
 
 /**
+ * Hints verificados do título/episódio ATUAL para a cascata de fallback.
+ *
+ * A troca manual de servidor zera o plano de startup (URLs/candidates),
+ * mas os hints de catálogo já carregados continuam valendo para este
+ * episódio — descartá-los fazia a cascata julgar só pelo health (1
+ * servidor sondado já conta como evidência) e tratar servidor LISTADO
+ * mas não sondado (Byse frio, Saimo MP4) como reserva sem prova,
+ * bloqueando o fallback para fonte confirmada. Plano e hints guardados
+ * só entram se a identity for a atual (troca de episódio não vaza
+ * evidência do anterior); o guardado é merge acumulado (expansão
+ * incluída), então vence em caso de divergência. Reserva sem hint
+ * continua fora: só entra provando, via expansão sondada.
+ */
+export function resolveVerifiedHints<H extends ServerContentHint>(
+  plan: { identity: string; hints?: Record<string, H> } | null | undefined,
+  stored: { identity: string; hints: Record<string, H> } | null | undefined,
+  identity: string,
+): Record<string, H> {
+  const fromPlan = plan && plan.identity === identity ? plan.hints : undefined;
+  const fromStored = stored && stored.identity === identity ? stored.hints : undefined;
+  if (!fromPlan && !fromStored) return {};
+  return { ...fromPlan, ...fromStored };
+}
+
+/**
  * Seletor de servidores mostrando SÓ quem tem o conteúdo do título/episódio
  * atual: o ativo sempre aparece; os demais precisam de evidência — hint de
  * catálogo `listed=true` ou probe `available`. `unavailable` confirmado sai

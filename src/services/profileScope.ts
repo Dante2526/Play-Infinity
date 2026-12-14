@@ -264,6 +264,40 @@ export function canPlayDownloadOffline(
   return isDownloadVisibleToProfile(item.profileId, activeProfileId, kidsProfile);
 }
 
+/**
+ * Índice puro dos episódios baixados tocáveis neste perfil:
+ * temporada -> números de episódio (ordenados, sem duplicata).
+ * É a fonte da maratona em modo avião: sem rede, TMDB/catálogo não
+ * respondem e a lista de episódios/temporadas precisa nascer do que
+ * está no aparelho. Kids só enxerga download do próprio perfil
+ * (mesma decisão de canPlayDownloadOffline); sem blob pronto, fora.
+ */
+export function offlineEpisodeIndexForSeries(
+  items: Array<{
+    tmdbId?: number; type?: string; season?: number; episode?: number;
+    hasOfflineBlob?: boolean; profileId?: string;
+  }> | null | undefined,
+  tmdbId: number | null | undefined,
+  activeProfileId: string,
+  kidsProfile: boolean,
+): Record<number, number[]> {
+  const id = Number(tmdbId);
+  if (!Number.isFinite(id) || id <= 0 || !Array.isArray(items)) return {};
+  const index: Record<number, number[]> = {};
+  for (const item of items) {
+    if (!item || item.type !== "series" || Number(item.tmdbId) !== id) continue;
+    const season = Number(item.season);
+    const episode = Number(item.episode);
+    if (!Number.isInteger(season) || season < 1) continue;
+    if (!Number.isInteger(episode) || episode < 1) continue;
+    if (!canPlayDownloadOffline(item, activeProfileId, kidsProfile)) continue;
+    const list = index[season] || (index[season] = []);
+    if (!list.includes(episode)) list.push(episode);
+  }
+  for (const season of Object.keys(index)) index[Number(season)].sort((a, b) => a - b);
+  return index;
+}
+
 export type KidsPlaybackGate = "allowed" | "blocked" | "pending";
 
 /**

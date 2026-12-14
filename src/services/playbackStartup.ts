@@ -1,8 +1,8 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { fallbackEligibleServerKeys, serverContentEvidence } from '../utils/playerIntegration';
+import { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence } from '../utils/playerIntegration';
 import type { ServerHealthMap } from './playbackHealth';
 
-export { fallbackEligibleServerKeys, serverContentEvidence };
+export { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence };
 
 export type StartupInput = {
   id: string;

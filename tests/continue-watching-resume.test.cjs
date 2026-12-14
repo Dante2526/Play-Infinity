@@ -36,9 +36,9 @@ test('availableSeasons (useSeasonEpisodes): temporada pedida entra e guard anti-
   // se o TMDB ainda não a conhece (ex.: Lupin T4 com TMDB só até T3).
   assert.match(hook, /const requestedSeasons = \[\s*\.\.\.\(initialSeason && initialSeason > 0 \? \[initialSeason\] : \[\]\),\s*\.\.\.\(season && season > 0 \? \[season\] : \[\]\)/);
   // Com catálogo respondido: só temporadas verificadas + solicitadas.
-  assert.match(hook, /const combined = Array\.from\(new Set\(\[\.\.\.verifiedOnly, \.\.\.requestedSeasons\]\)\)/);
+  assert.match(hook, /const combined = Array\.from\(new Set\(\[\.\.\.verifiedOnly, \.\.\.requestedSeasons, \.\.\.offlineSeasons\]\)\)/);
   // Sem catálogo ainda: TMDB + solicitadas, nunca lista vazia.
-  assert.match(hook, /const baseList = Array\.from\(new Set\(\[\.\.\.tmdbList, \.\.\.requestedSeasons\]\)\)/);
+  assert.match(hook, /const baseList = Array\.from\(new Set\(\[\.\.\.tmdbList, \.\.\.requestedSeasons, \.\.\.offlineSeasons\]\)\)/);
   // Guard: enquanto catalogSeasons === null, não força downgrade p/ T1.
   assert.match(hook, /if \(!isOpen \|\| !isSeries \|\| catalogSeasons === null\) return;/);
   assert.match(hook, /if \(availableSeasons\.length > 0 && !availableSeasons\.includes\(season\)\)/);

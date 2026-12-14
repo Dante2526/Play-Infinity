@@ -149,7 +149,7 @@ test('episode advancement remains available independently of the removed Vizer p
     assertStrict.match(modalSrc, /filterServersWithContent\(servers, selectedServerKey, startupHints\.identity === healthIdentity \? startupHints\.hints : \{\}, serverHealth\.identity === healthIdentity \? serverHealth\.servers : \{\}\)/);
     // Hints do startup publicados em state com identity (merge na expansão),
     // pra evidência de um episódio não vazar pro próximo.
-    assertStrict.match(modalSrc, /setStartupHints\(prev=>prev\.identity===identity\?\{identity,hints:\{\.\.\.prev\.hints,\.\.\.result\.hints\}\}:\{identity,hints:result\.hints\}\)/);
+    assertStrict.match(modalSrc, /const mergedHints=startupHintsRef\.current\.identity===identity\?\{\.\.\.startupHintsRef\.current\.hints,\.\.\.result\.hints\}:result\.hints;\s*startupHintsRef\.current=\{identity,hints:mergedHints\};setStartupHints\(startupHintsRef\.current\);/);
     assertStrict.match(modalSrc, /normalizeVisibleServerKey\(selectedServerKey,\s*serversRef\.current\)/);
     assertStrict.match(skinSrc, /selectedServerBtnRef\.current\?\.scrollIntoView/);
   });
