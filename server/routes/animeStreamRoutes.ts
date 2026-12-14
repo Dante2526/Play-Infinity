@@ -6,6 +6,7 @@ import { readTextWithCap } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
 import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { classifyLiveHlsUriTag, resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 
 // Rotas de anime extraídas de videoScrapers.ts (refatoração Fase 2, sem
 // mudança de comportamento): /api/anime/hls-proxy, /api/vixsrc-stream e
@@ -83,46 +84,133 @@ const router = Router();
       const contentType = upstreamRes.headers.get("content-type") || "";
       const isM3U8 = rawUrl.includes(".m3u8") || contentType.includes("mpegurl") || contentType.includes("application/x-mpegURL");
 
+      // Rewrite classificado: variante (linha após #EXT-X-STREAM-INF) e
+      // URI de tag de manifesto (EXT-X-MEDIA/I-FRAME/RENDITION-REPORT)
+      // são outra playlist/legenda — NÃO levam is_segment=true, senão a
+      // sub-playlist sem .m3u8 e a legenda .vtt voltavam como video/MP2T.
+      // Segmento (após #EXTINF), init fMP4 (EXT-X-MAP) e chave (EXT-X-KEY)
+      // continuam is_segment=true, com Content-Type resolvido abaixo.
+      const rewritePlaylist = (text: string): string => {
+        const basePath = rawUrl.substring(0, rawUrl.lastIndexOf("/") + 1);
+        let prevTag = "";
+        return text.split("\n").map(line => {
+          const trimmed = line.trim();
+          if (!trimmed) return line;
+          if (trimmed.includes('URI="')) {
+            const uriMatch = trimmed.match(/URI="([^"]+)"/);
+            const isManifestUri = classifyLiveHlsUriTag(trimmed, uriMatch ? uriMatch[1] : "") === "manifest";
+            prevTag = trimmed.split(":")[0].toUpperCase();
+            return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
+              const fullUri = uri.startsWith("http") ? uri : new URL(uri, basePath).toString();
+              return `URI="/api/anime/hls-proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(referer)}${isManifestUri ? "" : "&is_segment=true"}"`;
+            });
+          }
+          if (trimmed.startsWith("#")) {
+            prevTag = trimmed.split(":")[0].toUpperCase();
+            return trimmed;
+          }
+          const isVariant = prevTag === "#EXT-X-STREAM-INF";
+          prevTag = "";
+          const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, basePath).toString();
+          return `/api/anime/hls-proxy?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}${isVariant ? "" : "&is_segment=true"}`;
+        }).join("\n");
+      };
+
       if (isM3U8) {
         const { text, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
         if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
-        const basePath = rawUrl.substring(0, rawUrl.lastIndexOf("/") + 1);
+        return res.send(rewritePlaylist(text));
+      }
 
-        const rewritten = text.split("\n").map(line => {
-          const trimmed = line.trim();
-          if (!trimmed) return line;
-          if (trimmed.includes('URI="')) {
-            return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
-              const fullUri = uri.startsWith("http") ? uri : new URL(uri, basePath).toString();
-              return `URI="/api/anime/hls-proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(referer)}&is_segment=true"`;
-            });
+      if (!upstreamRes.body) {
+        return res.status(502).send("Upstream sem corpo");
+      }
+
+      // Peek do 1º chunk: sub-playlist extensionless servida com
+      // Content-Type genérico (text/plain/octet-stream) não casa com
+      // isM3U8 acima; se o conteúdo é #EXTM3U é manifesto, não segmento
+      // MP2T. Peek mínimo: "#EXTM3U" pode vir partido entre chunks.
+      const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      const iterator = nodeStream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+      const nextWithIdle = async (idleMs: number): Promise<IteratorResult<Buffer> | null> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            iterator.next(),
+            new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), idleMs); }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      const peekChunks: Buffer[] = [];
+      let peekBytes = 0;
+      let peekDone = false;
+      while (peekBytes < 16 && !peekDone) {
+        const part = await nextWithIdle(15000);
+        if (part === null) {
+          controller.abort();
+          nodeStream.destroy();
+          if (!res.headersSent && !res.destroyed) return res.status(504).send("Gateway Timeout: CDN upstream demorou para responder");
+          return;
+        }
+        if (part.done) peekDone = true;
+        else {
+          const buf = Buffer.from(part.value as any);
+          peekChunks.push(buf);
+          peekBytes += buf.byteLength;
+        }
+      }
+      const firstChunk: Buffer | null = peekBytes > 0 ? Buffer.concat(peekChunks) : null;
+
+      if (firstChunk && firstChunk.toString("utf-8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+        const chunks: Buffer[] = [firstChunk];
+        let total = firstChunk.byteLength;
+        const deadline = Date.now() + 8000;
+        while (!peekDone) {
+          const part = await nextWithIdle(Math.max(1, deadline - Date.now()));
+          if (part === null) {
+            controller.abort();
+            nodeStream.destroy();
+            if (!res.headersSent && !res.destroyed) return res.status(504).send("Gateway Timeout: CDN upstream demorou para responder");
+            return;
           }
-          if (trimmed.startsWith("#")) return trimmed;
-          const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, basePath).toString();
-          return `/api/anime/hls-proxy?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}&is_segment=true`;
-        }).join("\n");
-
-        return res.send(rewritten);
+          if (part.done) break;
+          const buf = Buffer.from(part.value as any);
+          total += buf.byteLength;
+          if (total > 2 * 1024 * 1024) {
+            controller.abort();
+            nodeStream.destroy();
+            return res.status(502).send("Manifesto HLS excedeu limite");
+          }
+          chunks.push(buf);
+        }
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        return res.send(rewritePlaylist(Buffer.concat(chunks).toString("utf-8")));
       }
 
-      let finalContentType = contentType || "video/MP2T";
-      if (req.query.is_segment === "true") {
-        finalContentType = "video/MP2T";
-      }
-      res.setHeader("Content-Type", finalContentType);
+      // Content-Type pela extensão/upstream plausível: forçar video/MP2T
+      // em init fMP4 (.mp4/.m4s), AAC ou legenda .vtt quebra player
+      // nativo/Safari; segmento TS disfarçado continua caindo em MP2T.
+      res.setHeader("Content-Type", resolveLiveSegmentContentType(rawUrl, contentType));
       res.setHeader("Cache-Control", "public, max-age=3600");
 
-      if (upstreamRes.body) {
-        // Stream direto com idle-timeout/erro/cliente-fechou: pipe()
-        // puro pendurava em stall e erro da origem virava uncaught.
-        pipeUpstreamToResponse(Readable.fromWeb(upstreamRes.body as any), res, {
-          idleMs: 15000,
-          onTimeout: () => controller.abort(),
-        });
-        return;
+      async function* restOfBody(): AsyncGenerator<Buffer> {
+        if (firstChunk && firstChunk.byteLength > 0) yield firstChunk;
+        for (;;) {
+          const part = await iterator.next();
+          if (part.done) break;
+          yield Buffer.from(part.value as any);
+        }
       }
-      return res.status(502).send("Upstream sem corpo");
+      // Stream direto com idle-timeout/erro/cliente-fechou: pipe()
+      // puro pendurava em stall e erro da origem virava uncaught.
+      pipeUpstreamToResponse(Readable.from(restOfBody()), res, {
+        idleMs: 15000,
+        onTimeout: () => controller.abort(),
+      });
+      return;
     } catch (err: any) {
       if (err.name === "AbortError") {
         if (!res.headersSent) {
@@ -240,8 +328,36 @@ const router = Router();
                         hls.loadSource(url);
                         hls.attachMedia(video);
                         artInstance.hls = hls;
+                        hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
+                        hls.on(Hls.Events.ERROR, function(event, data) {
+                          if (!data || !data.fatal || hls._fatalReported) return;
+                          var reportFatal = function(reason) { hls._fatalReported = true; try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch(e) {} };
+                          switch (data.type) {
+                            case Hls.ErrorTypes.NETWORK_ERROR:
+                              if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) { reportFatal("Vixsrc: manifesto HLS indisponível (" + (data.details || "rede") + ")"); break; }
+                              hls._netFails = (hls._netFails || 0) + 1;
+                              if (hls._netFails > 3) { reportFatal("Vixsrc: CDN sem resposta ou link expirado (" + (data.details || "rede") + ")"); }
+                              else { setTimeout(function() { try { hls.startLoad(Math.floor(video.currentTime || 0)); } catch(e) {} }, Math.min(4000, 700 * hls._netFails)); }
+                              break;
+                            case Hls.ErrorTypes.MEDIA_ERROR:
+                              hls._mediaFails = (hls._mediaFails || 0) + 1;
+                              if (hls._mediaFails > 3) { reportFatal("Vixsrc: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); }
+                              else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch(e) { reportFatal("Vixsrc: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); } }
+                              break;
+                            default:
+                              reportFatal("Vixsrc: erro fatal no player HLS (" + (data.details || "?") + ")");
+                          }
+                        });
                       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
                         video.src = url;
+                        if (!video._piNativeErrorBound) {
+                          video._piNativeErrorBound = true;
+                          video.addEventListener("error", function() {
+                            try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
+                          });
+                        }
+                      } else {
+                        try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: navegador sem suporte a HLS", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                       }
                     }
                   },
@@ -319,6 +435,21 @@ const router = Router();
 
                   setInterval(function() {
                     var v = art.video || document.querySelector("video");
+                    // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
+                    // congela mesmo com o audio andando. Sem esta guarda o healer via
+                    // "imagem congelada" falsa e curava/derrubava ao minimizar.
+                    // Reancora as baselines pra volta nao curar no 1o tick visivel.
+                    if (document.hidden) {
+                      stallTicks = 0;
+                      lastFrameCallbackTime = Date.now();
+                      if (v) {
+                        lastCheckedCurrentTime = v.currentTime || 0;
+                        if (typeof v.getVideoPlaybackQuality === 'function') {
+                          try { var qh = v.getVideoPlaybackQuality(); if (qh && typeof qh.totalVideoFrames === 'number') lastTotalFrames = qh.totalVideoFrames; } catch(e) {}
+                        }
+                      }
+                      return;
+                    }
                     if (!v) return;
                     trackFrameRender(v);
 
@@ -480,6 +611,13 @@ const router = Router();
                       else if (v) v.muted = !!e.data.muted;
                       sendStatus();
                       break;
+                    case "SET_PLAYBACK_RATE":
+                      if (typeof e.data.rate === "number" && e.data.rate > 0) {
+                        if (art) art.playbackRate = e.data.rate;
+                        else if (v) v.playbackRate = e.data.rate;
+                        sendStatus();
+                      }
+                      break;
                     case "REQUEST_STATUS":
                       sendStatus();
                       break;
@@ -570,6 +708,10 @@ const router = Router();
                 (function() {
                   var curTime = 0;
                   var isPaused = true;
+                  var endedSent = false;
+                  var playbackRate = 1;
+                  var volume = 1;
+                  var muted = false;
                   var dur = 1440; // 24 minutos (duração de episódio padrão)
                   var frame = document.getElementById("blogger-frame");
 
@@ -580,10 +722,10 @@ const router = Router();
                         currentTime: curTime,
                         duration: dur,
                         paused: isPaused,
-                        muted: false,
-                        volume: 1,
+                        muted: muted,
+                        volume: volume,
                         buffered: curTime + 60,
-                        playbackRate: 1,
+                        playbackRate: playbackRate,
                         readyState: 4
                       }, "*");
                     } catch(e) {}
@@ -600,7 +742,12 @@ const router = Router();
                   // Incrementa o tempo segundo a segundo quando não pausado
                   setInterval(function() {
                     if (!isPaused && curTime < dur) {
-                      curTime += 1;
+                      curTime = Math.min(dur, curTime + playbackRate);
+                    }
+                    if (!isPaused && curTime >= dur && !endedSent) {
+                      endedSent = true;
+                      isPaused = true;
+                      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
                     }
                     sendStatus();
                   }, 1000);
@@ -642,6 +789,7 @@ const router = Router();
                     if (!e.data) return;
                     switch(e.data.type) {
                       case "PLAY":
+                        if (endedSent || curTime >= dur) { curTime = 0; endedSent = false; }
                         isPaused = false;
                         sendStatus();
                         break;
@@ -650,6 +798,7 @@ const router = Router();
                         sendStatus();
                         break;
                       case "TOGGLE_PLAY":
+                        if (isPaused && (endedSent || curTime >= dur)) { curTime = 0; endedSent = false; }
                         isPaused = !isPaused;
                         sendStatus();
                         break;
@@ -658,6 +807,7 @@ const router = Router();
                         var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
                         if (typeof t === "number" && !isNaN(t)) {
                           curTime = Math.max(0, Math.min(t, dur));
+                          if (curTime < dur) endedSent = false;
                           sendStatus();
                         }
                         break;
@@ -668,6 +818,7 @@ const router = Router();
                           : (Number.isFinite(deltaRel) ? curTime + deltaRel : NaN);
                         if (typeof tRel === "number" && !isNaN(tRel)) {
                           curTime = Math.max(0, Math.min(tRel, dur));
+                          if (curTime < dur) endedSent = false;
                           sendStatus();
                         }
                         break;
@@ -675,6 +826,23 @@ const router = Router();
                         var rawSec = Number(e.data.seconds);
                         var skipSec = Number.isFinite(rawSec) ? rawSec : 85;
                         curTime = Math.max(0, Math.min(curTime + skipSec, dur - 5));
+                        if (curTime < dur) endedSent = false;
+                        sendStatus();
+                        break;
+                      case "SET_PLAYBACK_RATE":
+                        if (typeof e.data.rate === "number" && e.data.rate > 0) playbackRate = e.data.rate;
+                        sendStatus();
+                        break;
+                      case "SET_VOLUME":
+                        if (typeof e.data.volume === "number") {
+                          volume = Math.max(0, Math.min(1, e.data.volume));
+                          if (volume > 0) muted = false;
+                        }
+                        sendStatus();
+                        break;
+                      case "SET_MUTED":
+                      case "setMuted":
+                        muted = !!e.data.muted;
                         sendStatus();
                         break;
                       case "REQUEST_STATUS":
@@ -792,8 +960,36 @@ const router = Router();
                           hls.loadSource(url);
                           hls.attachMedia(video);
                           artInstance.hls = hls;
+                          hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
+                          hls.on(Hls.Events.ERROR, function(event, data) {
+                            if (!data || !data.fatal || hls._fatalReported) return;
+                            var reportFatal = function(reason) { hls._fatalReported = true; try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch(e) {} };
+                            switch (data.type) {
+                              case Hls.ErrorTypes.NETWORK_ERROR:
+                                if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) { reportFatal("Anime: manifesto HLS indisponível (" + (data.details || "rede") + ")"); break; }
+                                hls._netFails = (hls._netFails || 0) + 1;
+                                if (hls._netFails > 3) { reportFatal("Anime: CDN sem resposta ou link expirado (" + (data.details || "rede") + ")"); }
+                                else { setTimeout(function() { try { hls.startLoad(Math.floor(video.currentTime || 0)); } catch(e) {} }, Math.min(4000, 700 * hls._netFails)); }
+                                break;
+                              case Hls.ErrorTypes.MEDIA_ERROR:
+                                hls._mediaFails = (hls._mediaFails || 0) + 1;
+                                if (hls._mediaFails > 3) { reportFatal("Anime: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); }
+                                else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch(e) { reportFatal("Anime: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); } }
+                                break;
+                              default:
+                                reportFatal("Anime: erro fatal no player HLS (" + (data.details || "?") + ")");
+                            }
+                          });
                         } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
                           video.src = url;
+                          if (!video._piNativeErrorBound) {
+                            video._piNativeErrorBound = true;
+                            video.addEventListener("error", function() {
+                              try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
+                            });
+                          }
+                        } else {
+                          try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: navegador sem suporte a HLS", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                         }
                       }
                     },
@@ -872,6 +1068,21 @@ const router = Router();
 
                     setInterval(function() {
                       var v = art.video || document.querySelector("video");
+                      // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
+                      // congela mesmo com o audio andando. Sem esta guarda o healer via
+                      // "imagem congelada" falsa e curava/derrubava ao minimizar.
+                      // Reancora as baselines pra volta nao curar no 1o tick visivel.
+                      if (document.hidden) {
+                        stallTicks = 0;
+                        lastFrameCallbackTime = Date.now();
+                        if (v) {
+                          lastCheckedCurrentTime = v.currentTime || 0;
+                          if (typeof v.getVideoPlaybackQuality === 'function') {
+                            try { var qh = v.getVideoPlaybackQuality(); if (qh && typeof qh.totalVideoFrames === 'number') lastTotalFrames = qh.totalVideoFrames; } catch(e) {}
+                          }
+                        }
+                        return;
+                      }
                       if (!v) return;
                       trackFrameRender(v);
 
@@ -962,9 +1173,20 @@ const router = Router();
 
                     switch (e.data.type) {
                       case "PLAY":
-                        if (art) art.play().catch(function() {});
-                        else if (v) v.play().catch(function() {});
-                        sendStatus();
+                        if (v) {
+                          var playTarget = (art && typeof art.play === "function") ? art.play() : v.play();
+                          if (playTarget && typeof playTarget.then === "function") {
+                            playTarget.then(sendStatus).catch(function() {
+                              v.muted = true;
+                              v.play().then(function() {
+                                try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
+                                sendStatus();
+                              }).catch(function() { sendStatus(); });
+                            });
+                          } else {
+                            sendStatus();
+                          }
+                        }
                         break;
                       case "PAUSE":
                         if (art) art.pause();
@@ -1010,18 +1232,20 @@ const router = Router();
                         break;
                       case "SET_VOLUME":
                         if (typeof e.data.volume === "number") {
-                          if (art) art.volume = e.data.volume;
-                          else if (v) v.volume = e.data.volume;
+                          var volNext = Math.max(0, Math.min(1, e.data.volume));
+                          if (art) { art.volume = volNext; if (volNext > 0) art.muted = false; }
+                          else if (v) { v.volume = volNext; if (volNext > 0) v.muted = false; }
                           sendStatus();
                         }
                         break;
                       case "SET_MUTED":
+                      case "setMuted":
                         if (art) art.muted = !!e.data.muted;
                         else if (v) v.muted = !!e.data.muted;
                         sendStatus();
                         break;
                       case "SET_PLAYBACK_RATE":
-                        if (typeof e.data.rate === "number") {
+                        if (typeof e.data.rate === "number" && e.data.rate > 0) {
                           if (art) art.playbackRate = e.data.rate;
                           else if (v) v.playbackRate = e.data.rate;
                           sendStatus();

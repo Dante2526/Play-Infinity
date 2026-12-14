@@ -120,6 +120,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem, clearLocalPlaybackHistoryState } from "../services/playbackHistory";
 import { AccessibilitySettingsSection, ProfileSettingsSection } from "../components/ProfileSettings";
+import { AppSettingsPanel, ViewingHistoryPanel } from "../components/ProfileHistorySettings";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -481,6 +482,7 @@ export function UserProfilePage({
   const userInitial = (userName.trim() || 'N').charAt(0).toUpperCase();
 
   const kidsProfile = useKidsProfile();
+  const [openProfilePanel, setOpenProfilePanel] = useState<'history' | 'settings' | null>(null);
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
   const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
   const [scheduleTick, setScheduleTick] = useState<number>(0);
@@ -799,18 +801,22 @@ export function UserProfilePage({
               onClick: () => onNavigate('calendar') 
             },
             { 
-              label: 'Histórico de Visualização', 
+              label: 'Histórico de Visualização',
               desc: 'Títulos assistidos recentemente',
-              icon: <Clock className="w-5 h-5 text-neutral-400" /> 
+              icon: <Clock className="w-5 h-5 text-neutral-400" />,
+              panel: 'history' as const,
+              onClick: () => setOpenProfilePanel(openProfilePanel === 'history' ? null : 'history')
             },
             { 
-              label: 'Configurações do Aplicativo', 
-              desc: 'Qualidade de vídeo e preferências de reprodução',
-              icon: <Info className="w-5 h-5 text-neutral-400" /> 
+              label: 'Configurações do Aplicativo',
+              desc: 'Comando de voz, qualidade de vídeo e preferências de reprodução',
+              icon: <Info className="w-5 h-5 text-neutral-400" />,
+              panel: 'settings' as const,
+              onClick: () => setOpenProfilePanel(openProfilePanel === 'settings' ? null : 'settings')
             }
           ].map((item, i) => (
-            <div 
-              key={i} 
+            <React.Fragment key={i}>
+            <div
               tabIndex={0}
               role="button"
               onClick={item.onClick} 
@@ -831,8 +837,14 @@ export function UserProfilePage({
                   )}
                 </div>
               </div>
-              <ChevronRight className="w-5 h-5 text-neutral-500 group-hover:text-orange-500 transition-colors shrink-0" />
+              <ChevronRight className={`w-5 h-5 text-neutral-500 group-hover:text-orange-500 transition-all shrink-0 ${'panel' in item && openProfilePanel === item.panel ? 'rotate-90 text-orange-500' : ''}`} />
             </div>
+            {'panel' in item && openProfilePanel === item.panel && (
+              item.panel === 'history'
+                ? <ViewingHistoryPanel kidsProfile={kidsProfile} onItemClick={onItemClick} onPlay={onPlay} />
+                : <AppSettingsPanel />
+            )}
+            </React.Fragment>
           ))}
 
           {/* Notificações Push — ativar/desativar manualmente (único caminho

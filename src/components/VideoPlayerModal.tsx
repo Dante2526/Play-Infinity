@@ -3043,13 +3043,40 @@ export function VideoPlayerModal({
             lastKnownTimeRef.current = target;
             if (isOfflineMediaRef.current) {
               window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+              // Segurança: 'seeked' que nunca vem (seek p/ posição já
+              // atual, arquivo estranho) não prende PLAY/TOGGLE_PLAY no
+              // pending pra sempre — mesmo teto do onLoadedMetadata.
+              const seekEpoch = transitionEpochRef.current;
+              window.setTimeout(() => {
+                if (transitionEpochRef.current !== seekEpoch) return;
+                if (!offlineResumeSeekPendingRef.current) return;
+                offlineResumeSeekPendingRef.current = false;
+                if (offlinePlayAfterSeekRef.current) {
+                  offlinePlayAfterSeekRef.current = false;
+                  window.postMessage({ type: "PLAY" }, "*");
+                }
+              }, 3000);
             } else if (!urlAlreadyCarriesTime) {
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             }
-          } else if (resumeTargetBeforeUpdate > 2 && target === 0) {
+          } else if (target <= 2 && (resumeTargetBeforeUpdate > 2 || offlineResumeSeekPendingRef.current)) {
+            // Alvo zerado/curto (fria concluída >=95% reassiste do zero):
+            // o pending armado na ponte NÃO pode sobreviver — sem seek
+            // nenhum 'seeked' vem p/ limpar, e o PLAY logo abaixo (e todo
+            // PLAY/TOGGLE_PLAY da skin) ficava bloqueado pra sempre.
+            // Seek p/ o alvo também desfaz o seek cru do onLoadedMetadata
+            // p/ perto do fim, se ele rodou antes deste status.
             hasSeekedInitialTimeRef.current = true;
-            lastKnownTimeRef.current = 0;
+            lastKnownTimeRef.current = target;
+            if (isOfflineMediaRef.current) {
+              offlineResumeSeekPendingRef.current = false;
+              offlinePlayAfterSeekRef.current = false;
+              window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+            } else if (!urlAlreadyCarriesTime) {
+              iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
+              iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+            }
           }
           if (isOfflineMediaRef.current) {
             window.postMessage({ type: "PLAY" }, "*");
@@ -3408,6 +3435,9 @@ export function VideoPlayerModal({
             }
             break;
           case "PAUSE":
+            // Pausa explícita cancela o play agendado p/ depois do seek
+            // de retomada (senão 'seeked'/teto de 3s tocava por cima).
+            offlinePlayAfterSeekRef.current = false;
             video.pause();
             break;
           case "TOGGLE_PLAY":
@@ -4398,15 +4428,39 @@ export function VideoPlayerModal({
                     const vid = e.currentTarget;
                     // Seek de retomada ANTES de revelar/play audível:
                     // pausa, seeka sob a capa e só toca no 'seeked'.
-                    const resumeTarget = lastKnownTimeRef.current;
-                    if (vid && resumeTarget > 2 && !hasSeekedInitialTimeRef.current
+                    // Alvo pelo MESMO resolveResumeTarget do status (não a
+                    // posição crua): download concluído >=95% reabria
+                    // seekando p/ os créditos e o alvo 0 do status não
+                    // desfazia — ou o pending prendia o PLAY pra sempre,
+                    // conforme a ordem dos dois loadedmetadata (este e o
+                    // da ponte, que dispara o status).
+                    const resumePlan = resumePlanRef.current;
+                    const { targetSec: resumeTarget } = resolveResumeTarget({
+                      savedTimeSec: resumePlan ? resumePlan.savedTimeSec : lastKnownTimeRef.current,
+                      savedDurationSec: resumePlan?.savedDurationSec ?? null,
+                      actualDurationSec: vid && isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null,
+                      cold: resumePlan?.cold ?? false,
+                    });
+                    if (vid && resumeTarget <= 2 && lastKnownTimeRef.current > 2
+                        && !hasSeekedInitialTimeRef.current) {
+                      // Concluído/curto: sem seek de retomada, sem pending.
+                      hasSeekedInitialTimeRef.current = true;
+                      lastKnownTimeRef.current = resumeTarget;
+                      offlineResumeSeekPendingRef.current = false;
+                      offlinePlayAfterSeekRef.current = false;
+                      try {
+                        if (Math.abs((vid.currentTime || 0) - resumeTarget) > 2) vid.currentTime = resumeTarget;
+                      } catch {}
+                    } else if (vid && resumeTarget > 2 && !hasSeekedInitialTimeRef.current
                         && Math.abs((vid.currentTime || 0) - resumeTarget) > 2) {
                       offlineResumeSeekPendingRef.current = true;
                       offlinePlayAfterSeekRef.current = true;
                       try { vid.pause(); } catch {}
                       try { vid.currentTime = Math.min(resumeTarget, vid.duration || resumeTarget); } catch {}
                       // Segurança: seeked que nunca vem não prende na capa.
+                      const seekEpoch = transitionEpochRef.current;
                       window.setTimeout(() => {
+                        if (transitionEpochRef.current !== seekEpoch) return;
                         if (!offlineResumeSeekPendingRef.current) return;
                         offlineResumeSeekPendingRef.current = false;
                         if (offlinePlayAfterSeekRef.current) {
@@ -4414,6 +4468,13 @@ export function VideoPlayerModal({
                           vid.play().catch(() => {});
                         }
                       }, 3000);
+                      return;
+                    }
+                    // Corrida: status da ponte já decidiu/seekou e o seek
+                    // ainda não pousou — não tocar do 0:00 por cima dele;
+                    // o 'seeked' (ou o teto de 3s) libera o play.
+                    if (offlineResumeSeekPendingRef.current) {
+                      offlinePlayAfterSeekRef.current = true;
                       return;
                     }
                     if (vid && vid.paused) {

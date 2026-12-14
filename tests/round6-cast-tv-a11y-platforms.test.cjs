@@ -136,7 +136,8 @@ test('cast: URL direta x página embed; contentType pelo formato', () => {
   assert.equal(isDirectCastUrl('https://play-infinity.stream/'), false);
   assert.equal(isDirectCastUrl('https://cdn.exemplo.com/v/filme.mp4?token=abc'), true);
   assert.equal(isDirectCastUrl('https://cdn.exemplo.com/live/canal.m3u8'), true);
-  assert.equal(isDirectCastUrl('/api/md-stream?url=https%3A%2F%2Fmxdrop.top%2Fe%2Fx'), true);
+  // md-stream é wrapper HTML (o direto é o md-proxy do format=json).
+  assert.equal(isDirectCastUrl('/api/md-stream?url=https%3A%2F%2Fmxdrop.top%2Fe%2Fx'), false);
   assert.equal(isDirectCastUrl('/api/byse-stream?id=1'), true);
   assert.equal(isDirectCastUrl('/api/byse-proxy-iframe?id=1'), false);
   assert.equal(isDirectCastUrl(''), false);

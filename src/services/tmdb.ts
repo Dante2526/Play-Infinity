@@ -788,7 +788,7 @@ export function mergeSimilarResults(
 // Amazon Prime: network 1024, provider 119
 // Apple TV+: network 2552, provider 350
 // Globoplay: network 3290, provider 307
-export const getProviderSeries = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string): Promise<TMDBResponse> => {
+export const getProviderSeries = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number): Promise<TMDBResponse> => {
   let networkId = 213; // default Netflix
   const p = provider.toLowerCase();
 
@@ -810,10 +810,11 @@ export const getProviderSeries = async (provider: string, page: number = 1, sort
 
   let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${sortBy}&page=${page}&with_networks=${networkId}&watch_region=BR`;
   if (releaseDateLte) url += `&first_air_date.lte=${releaseDateLte}&vote_count.gte=0&include_adult=false`;
+  if (genreId) url += `&with_genres=${TV_GENRE_REMAP[genreId] || genreId}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
-export const getProviderMovies = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string): Promise<TMDBResponse> => {
+export const getProviderMovies = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number): Promise<TMDBResponse> => {
   let providerId = 8;
   const p = provider.toLowerCase();
 
@@ -827,6 +828,7 @@ export const getProviderMovies = async (provider: string, page: number = 1, sort
 
   let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&with_watch_providers=${providerId}&watch_region=BR`;
   if (releaseDateLte) url += `&primary_release_date.lte=${releaseDateLte}&vote_count.gte=0&include_adult=false`;
+  if (genreId) url += `&with_genres=${genreId}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 

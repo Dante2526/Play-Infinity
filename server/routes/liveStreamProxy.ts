@@ -125,6 +125,11 @@ const router = Router();
       let upstreamRes: Response | undefined;
       let redirects = 0;
       const MAX_REDIRECTS = 5;
+      // Refresh de variante e tentativa UNICA por request: sem esta
+      // guarda, variante que sempre falha (404/manifesto invalido) com
+      // master devolvendo URL dinamica nova a cada fetch fazia o
+      // continue abaixo repetir pra sempre, sem incrementar redirects.
+      let variantRefreshAttempted = false;
       let upstreamText: string | null = null;
 
       while (redirects < MAX_REDIRECTS) {
@@ -158,8 +163,16 @@ const router = Router();
            }
         }
 
+        // Redirect NAO e erro de variante: com redirect:"manual", 301..308
+        // tambem e !ok, e tratar refresh antes do redirect fazia variante
+        // 302 + master com vidx dinamico entrar em loop infinito (continue
+        // sem redirects++). Redirect segue o fluxo normal logo abaixo;
+        // se o destino falhar, ai sim o refresh (unico) entra.
+        const isRedirectStatus = [301, 302, 303, 307, 308].includes(upstreamRes.status);
+
         // NOVO: Tratamento especial para erro 502/404 em variante associada a um mestre (up.kiwi expire token)
-        if ((!upstreamRes.ok || isInvalidManifest) && masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+        if (!isRedirectStatus && (!upstreamRes.ok || isInvalidManifest) && !variantRefreshAttempted && masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+           variantRefreshAttempted = true;
            // Tenta buscar o mestre de novo e extrair a nova URL da variante respectiva
            try {
              const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.timeout(8000) });
@@ -174,6 +187,7 @@ const router = Router();
                     console.log(`[Proxy] Token renovado para a variante ${vidx}: ${newVariant.substring(0, 100)}...`);
                     // Salva no cache para os próximos requests
                     liveVariantRefreshCache.set(`${masterUrl}|${vidx}`, newVariant);
+                    try { await upstreamRes.body?.cancel(); } catch {}
                     currentUrl = newVariant;
                     upstreamText = null; // limpa para o novo fetch
                     continue; // Tenta o fetch novamente no while
@@ -183,7 +197,7 @@ const router = Router();
            } catch (e) {} // Se falhar buscar o master, ignora e deixa o upstreamRes devolver erro
         }
 
-        if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+        if (isRedirectStatus) {
           const location = upstreamRes.headers.get("location");
           if (!location) break;
 

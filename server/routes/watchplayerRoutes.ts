@@ -1462,6 +1462,22 @@ const router = Router();
 
               function checkAVHealth() {
                 var v = getVideoElement();
+                // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
+                // congela mesmo com o audio andando. Sem esta guarda o healer via
+                // "imagem congelada" falsa e curava/derrubava ao minimizar.
+                // Reancora as baselines pra volta nao curar no 1o tick visivel.
+                if (document.hidden) {
+                  stallTicks = 0;
+                consecutiveFreshTicks = 0;
+                  lastFrameCallbackTime = Date.now();
+                  if (v) {
+                    lastCheckedCurrentTime = v.currentTime || 0;
+                    if (typeof v.getVideoPlaybackQuality === 'function') {
+                      try { var qh = v.getVideoPlaybackQuality(); if (qh && typeof qh.totalVideoFrames === 'number') lastTotalFrames = qh.totalVideoFrames; } catch(e) {}
+                    }
+                  }
+                  return;
+                }
                 if (!v) return;
 
                 trackFrameRender(v);

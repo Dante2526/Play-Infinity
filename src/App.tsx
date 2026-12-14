@@ -162,7 +162,7 @@ const GlobalCatalogPage = lazyWithRetry(() => import('./pages/GlobalCatalogPage'
 const ProviderPage = lazyWithRetry(() => import('./pages/ProviderPage').then(m => ({ default: m.ProviderPage })));
 const PrivacyPolicyPage = lazyWithRetry(() => import('./pages/PrivacyPolicyPage').then(m => ({ default: m.default })));
 const VideoPlayerModal = lazyWithRetry(() => import("./components/VideoPlayerModal").then(m => ({ default: m.VideoPlayerModal })), {player:true});
-import { NavItem } from './components/NavItem';
+import { NavItem, DesktopNavButton } from './components/NavItem';
 import { FloatingDownloadWidget } from './components/FloatingDownloadWidget';
 const WhatsNewModal = lazyWithRetry(() => import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
 import { AppUpdateBanner } from './components/AppUpdateBanner';
@@ -1349,51 +1349,54 @@ export default function App() {
         </div>
 
         <nav className="flex items-center gap-0.5 lg:gap-1 bg-black/40 p-1 lg:p-1.5 rounded-full border border-white/5">
-          <button 
-            onClick={() => navigateTo({ type: 'home' })} 
-            data-active-nav={viewState.type === 'home' || viewState.type === 'provider' ? 'true' : undefined}
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'home' })}
+            isActive={viewState.type === 'home' || viewState.type === 'provider'}
             className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'home' || viewState.type === 'provider' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Início
-          </button>
-          <button 
-            onClick={() => navigateTo({ type: 'movies' })} 
-            data-active-nav={viewState.type === 'movies' ? 'true' : undefined}
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'movies' })}
+            isActive={viewState.type === 'movies'}
             className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'movies' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Filmes
-          </button>
-          <button 
-            onClick={() => navigateTo({ type: 'series' })} 
-            data-active-nav={viewState.type === 'series' ? 'true' : undefined}
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'series' })}
+            isActive={viewState.type === 'series'}
             className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'series' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Séries
-          </button>
-          <button 
-            onClick={() => navigateTo({ type: 'live-tv' })} 
-            data-active-nav={viewState.type === 'live-tv' ? 'true' : undefined}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center gap-1.5 lg:gap-2 cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'live-tv' })}
+            isActive={viewState.type === 'live-tv'}
+            contentClassName="gap-1.5 lg:gap-2"
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-red-500 animate-pulse"></span>
             <span className="whitespace-nowrap">TV Ao Vivo</span>
-          </button>
-          <button 
-            onClick={() => navigateTo({ type: 'calendar' })} 
-            data-active-nav={viewState.type === 'calendar' ? 'true' : undefined}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center gap-1 lg:gap-1.5 cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'calendar' })}
+            isActive={viewState.type === 'calendar'}
+            contentClassName="gap-1 lg:gap-1.5"
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <CalendarDays className="w-3 h-3 lg:w-3.5 lg:h-3.5" />
             <span className="whitespace-nowrap">Calendário</span>
-          </button>
-          <button 
-            onClick={() => navigateTo({ type: 'downloads' })} 
-            data-active-nav={viewState.type === 'downloads' ? 'true' : undefined}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center gap-1 lg:gap-1.5 cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'downloads' })}
+            isActive={viewState.type === 'downloads'}
+            contentClassName="gap-1 lg:gap-1.5"
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <ArrowDownToLine className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-blue-400" />
             <span className="whitespace-nowrap">Downloads</span>
-          </button>
+          </DesktopNavButton>
         </nav>
 
         <div className="flex items-center gap-2 lg:gap-3 shrink-0 mr-1">

@@ -127,8 +127,11 @@ export function isContinuousVoiceEnabledByDefault(): boolean {
   if (stored !== null) {
     return stored === 'true';
   }
-  // Se já tem permissão concedida, ativa por padrão
-  return isMicrophonePermissionGranted();
+  // Padrão do dono: comando de voz ATIVADO. A escuta em si só começa
+  // com a permissão do microfone concedida (quem chama confere), então
+  // o padrão ligado nunca abre microfone sem consentimento — e o
+  // toggle em Perfil > Configurações do Aplicativo desliga de verdade.
+  return true;
 }
 
 /**

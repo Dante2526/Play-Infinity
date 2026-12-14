@@ -19,6 +19,10 @@ import {
 import { getAllCatalogItems } from "../services/favorites";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 import { OnPlayHandler } from "../types";
+import { catalogTotalPages, mergeCatalogPage, tmdbPagesForCatalogPage } from "../services/catalogPaging";
+
+const CURRENT_YEAR = new Date().getFullYear();
+export const LAUNCHES_YEAR_LABEL = `${CURRENT_YEAR} (Lançamentos)`;
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 
@@ -60,7 +64,8 @@ export function GlobalCatalogPage({
   const [totalPages, setTotalPages] = useState<number>(500);
   const [totalCount, setTotalCount] = useState<number>(10000);
   const [filterGenre, setFilterGenre] = useState<string>('all');
-  const [filterYear, setFilterYear] = useState<string>('all');
+  // Abre direto nos lançamentos do ano (pedido do Near), não em todos os anos/gêneros.
+  const [filterYear, setFilterYear] = useState<string>(LAUNCHES_YEAR_LABEL);
   const [sortBy, setSortBy] = useState<string>('popularity.desc');
   const gridSectionRef = useRef<HTMLDivElement>(null);
   const isInitialMount = useRef<boolean>(true);
@@ -86,7 +91,7 @@ export function GlobalCatalogPage({
 
   const yearRanges = [
     { label: "Todos os Anos", value: "all" },
-    { label: "2026 (Lançamentos)", year: 2026 },
+    { label: LAUNCHES_YEAR_LABEL, year: CURRENT_YEAR },
     { label: "2025", year: 2025 },
     { label: "2024", year: 2024 },
     { label: "2023", year: 2023 },
@@ -102,24 +107,29 @@ export function GlobalCatalogPage({
     const typeChanged = prevTypeRef.current !== type;
     prevTypeRef.current = type;
     const effectivePage = typeChanged ? 1 : currentPage;
-    if (typeChanged && currentPage !== 1) {
-      setCurrentPage(1);
+    const effectiveGenre = typeChanged ? 'all' : filterGenre;
+    const effectiveYear = typeChanged ? LAUNCHES_YEAR_LABEL : filterYear;
+    if (typeChanged) {
+      if (currentPage !== 1) setCurrentPage(1);
+      if (filterGenre !== 'all') setFilterGenre('all');
+      if (filterYear !== LAUNCHES_YEAR_LABEL) setFilterYear(LAUNCHES_YEAR_LABEL);
     }
     setLoading(true);
 
     const loadCatalog = async () => {
       try {
-        const genreId = filterGenre !== 'all' ? getGenreIdByName(filterGenre) : undefined;
-        const selectedYearObj = yearRanges.find(r => r.label === filterYear);
+        const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
+        const selectedYearObj = yearRanges.find(r => r.label === effectiveYear);
         const targetYear = (selectedYearObj as any)?.year;
         const targetRange = (selectedYearObj as any)?.range;
 
         if (type === 'movies') {
-          const res = await discoverMovies(effectivePage, genreId, sortBy, targetYear, targetRange);
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => discoverMovies(pg, genreId, sortBy, targetYear, targetRange)));
           if (!isMounted) return;
+          const res = pages[0];
 
           if (res && res.results && res.results.length > 0) {
-            const formatted: CatalogItem[] = res.results
+            const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
               .filter((m: TMDBItem) => hasTmdbArtwork(m) && isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }))
               .map((m: TMDBItem) => {
                 const poster = formatPosterUrl(m);
@@ -139,9 +149,9 @@ export function GlobalCatalogPage({
                   match: Math.min(99, Math.round((m.vote_average || 7.5) * 10) + 5),
                   playerUrl: `https://v1.watchplay.shop/movie/${m.id}`,
                 };
-              });
+              })), item => `movie-${item.id}`);
             setItems(formatted);
-            setTotalPages(Math.min(res.total_pages || 1, 500));
+            setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || 10000);
           } else {
             setItems(initialLocalItems.filter(isMediaAvailable));
@@ -149,11 +159,12 @@ export function GlobalCatalogPage({
           }
         } else {
           // Séries
-          const res = await discoverSeries(effectivePage, genreId, sortBy, targetYear, targetRange);
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => discoverSeries(pg, genreId, sortBy, targetYear, targetRange)));
           if (!isMounted) return;
+          const res = pages[0];
 
           if (res && res.results && res.results.length > 0) {
-            const formatted: CatalogItem[] = res.results
+            const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
               .filter((s: TMDBItem) => hasTmdbArtwork(s) && isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }))
               .map((s: TMDBItem) => {
                 const poster = formatPosterUrl(s);
@@ -173,9 +184,9 @@ export function GlobalCatalogPage({
                   match: Math.min(99, Math.round((s.vote_average || 7.5) * 10) + 5),
                   playerUrl: `https://v1.watchplay.shop/tvshow/${s.id}/1/1`,
                 };
-              });
+              })), item => `series-${item.id}`);
             setItems(formatted);
-            setTotalPages(Math.min(res.total_pages || 1, 500));
+            setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || 10000);
           } else {
             setItems(initialLocalItems.filter(isMediaAvailable));
@@ -287,7 +298,7 @@ export function GlobalCatalogPage({
         {/* LOADING STATE */}
         {loading ? (
           <div ref={gridSectionRef} className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 py-4 scroll-mt-20">
-            {Array.from({ length: 15 }).map((_, i) => (
+            {Array.from({ length: 20 }).map((_, i) => (
               <div key={i} className="aspect-[2/3] rounded-xl bg-neutral-900/60 animate-pulse border border-neutral-800/60" />
             ))}
           </div>

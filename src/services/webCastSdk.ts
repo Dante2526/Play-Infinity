@@ -133,15 +133,18 @@ export function isDirectCastUrl(url: string): boolean {
     return false;
   }
   const path = parsed.pathname.toLowerCase();
+  // Wrapper HTML / resolve JSON NUNCA é mídia — mesmo com ".mp4"/".m3u8"
+  // na query codificada. O sufixo genérico *-stream aceitava justamente
+  // os wrappers (watchplayer/myembed/md/vixsrc/anime-stream devolvem
+  // página de player) e a TV recebia HTML rotulado como vídeo.
+  if (/^\/api\/(watchplayer-stream|myembed-stream|md-stream|vixsrc-stream|anime-stream|embed-player|native-player)(\/|$)/.test(path)) return false;
+  if (/^\/api\/[a-z0-9/-]*-(proxy-iframe|lookup|resolve)(\/|$)/.test(path)) return false;
   if (/\.(m3u8|mp4|webm|mov|m4v|ts)$/.test(path)) return true;
-  // Proxies same-origin de stream do próprio app (HLS/MP4 via /api);
-  // rotas *-proxy-iframe/*-lookup devolvem HTML/JSON, não stream.
-  if (/^\/api\/[a-z0-9/-]*-(stream|hls)(\/|$)/.test(path) || path === '/api/stream') return true;
-  // Proxies de stream sem sufixo -stream/-hls: o md-proxy é A URL que
-  // o cast VOD resolve (format=json) e só passava por acidente quando
-  // a query codificada continha ".mp4" — CDN sem extensão era barrada
-  // como se fosse página embed.
-  if (/^\/api\/(md-proxy|live-stream-proxy|external-channel|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
+  // Proxies same-origin de MÍDIA do próprio app (allowlist explícita,
+  // não sufixo: *-stream também é wrapper, ver acima). O md-proxy é A
+  // URL que o cast VOD resolve (format=json) e só passava por acidente
+  // quando a query codificada continha ".mp4".
+  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|saimo-stream|streamtape-stream|md-proxy|live-stream-proxy|external-channel|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
   // CDN com token na query e sem extensão conhecida: aceita se a query
   // denuncia o formato; página embed (watchplay etc.) não tem isso.
   const q = parsed.search.toLowerCase();
@@ -150,9 +153,38 @@ export function isDirectCastUrl(url: string): boolean {
 
 /** ContentType pelo formato real (antes tudo que não era HLS virava mp4). */
 export function castContentType(url: string, isLive: boolean): string {
-  if (isLive || /\.m3u8(\?|#|$)/i.test(url)) return 'application/x-mpegURL';
-  if (/\.webm(\?|#|$)/i.test(url)) return 'video/webm';
-  if (/\.ts(\?|#|$)/i.test(url)) return 'video/mp2t';
+  if (isLive) return 'application/x-mpegURL';
+  let path = '';
+  let search = '';
+  try {
+    const parsed = new URL(url, 'https://play-infinity.stream');
+    path = parsed.pathname.toLowerCase();
+    search = parsed.search.toLowerCase();
+  } catch {
+    path = String(url || '').toLowerCase();
+  }
+  // Rotas proxy cujo topo (a URL que vai pro MediaInfo) é manifesto
+  // HLS, mesmo sem ".m3u8" no path: o streamberry-hls do find-cast-source
+  // carrega o m3u8 codificado em u=...&sig= e caía em video/mp4 — a TV
+  // tentava tocar playlist como MP4. Segmentos aninhados dessas rotas
+  // quem busca é o receiver a partir da playlist, sem este rótulo.
+  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|anime\/hls-proxy|external-channel)(\/|$)/.test(path)) return 'application/x-mpegURL';
+  if (/^\/api\/live-stream-proxy(\/|$)/.test(path)) {
+    return search.includes('kind=segment') ? 'video/mp2t' : 'application/x-mpegURL';
+  }
+  // saimo-stream serve HLS ou MP4 conforme prefer= (default HLS-first).
+  if (/^\/api\/saimo-stream(\/|$)/.test(path)) {
+    return search.includes('prefer=mp4') ? 'video/mp4' : 'application/x-mpegURL';
+  }
+  if (/\.m3u8$/.test(path)) return 'application/x-mpegURL';
+  if (/\.webm$/.test(path)) return 'video/webm';
+  if (/\.ts$/.test(path)) return 'video/mp2t';
+  if (/\.(mp4|mov|m4v)$/.test(path)) return 'video/mp4';
+  // Manifesto codificado na query (u=https%3A%2F%2F...%2Fmaster.m3u8%3Ftoken
+  // ou ...m3u8&sig=): o ".m3u8" não é seguido de ?/# no texto cru.
+  if (/\.m3u8(?:[?&#]|%3f|%26|$)/i.test(url)) return 'application/x-mpegURL';
+  if (/\.webm(?:[?&#]|%3f|%26|$)/i.test(url)) return 'video/webm';
+  if (/\.ts(?:[?&#]|%3f|%26|$)/i.test(url)) return 'video/mp2t';
   return 'video/mp4';
 }
 

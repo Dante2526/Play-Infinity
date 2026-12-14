@@ -13,20 +13,11 @@ const EMBERS = [
   { x: 0, y: -22, delay: 110, size: 3 },
 ] as const;
 
-export function NavItem({
-  onClick,
-  icon,
-  label,
-  isActive
-}: {
-  onClick: () => void;
-  icon: React.ReactNode;
-  label: string;
-  isActive: boolean;
-}) {
-  // Pop de fogo uma vez por troca: só quando esta aba SE TORNA ativa
-  // (clicar na já ativa ou montar a barra não dispara). Navegação não
-  // espera a animação; foco/teclado/TV intactos (burst é decorativo).
+// Pop de fogo uma vez por troca: só quando esta aba SE TORNA ativa
+// (clicar na já ativa ou montar não dispara). Compartilhado entre a
+// barra inferior mobile e o header desktop — mesma animação do
+// Flow Finance, sem duplicar lógica.
+export function useNavFirePop(isActive: boolean): number {
   const wasActiveRef = useRef(isActive);
   const [burstId, setBurstId] = useState(0);
   useEffect(() => {
@@ -40,6 +31,77 @@ export function NavItem({
     const timer = setTimeout(() => setBurstId(0), 750);
     return () => clearTimeout(timer);
   }, [burstId]);
+  return burstId;
+}
+
+// Anéis de chama + faíscas, decorativos (aria-hidden, sem capturar
+// toque): navegação/foco/teclado/TV não esperam a animação.
+export function NavFireBurst({ burstId }: { burstId: number }) {
+  if (!burstId) return null;
+  return (
+    <span key={`burst-${burstId}`} className="pointer-events-none" aria-hidden="true">
+      <span className="pi-nav-flame-ring" />
+      <span className="pi-nav-flame-ring pi-nav-flame-ring-delayed" />
+      {EMBERS.map((ember, i) => (
+        <span
+          key={i}
+          className="pi-nav-ember"
+          style={{
+            width: ember.size,
+            height: ember.size,
+            animationDelay: `${ember.delay}ms`,
+            '--ember-x': `${ember.x}px`,
+            '--ember-y': `${ember.y}px`,
+          } as React.CSSProperties}
+        />
+      ))}
+    </span>
+  );
+}
+
+// Botão de aba do header desktop com o mesmo pop de fogo da barra
+// inferior: burst centrado no rótulo quando a aba se torna ativa.
+export function DesktopNavButton({
+  onClick,
+  isActive,
+  className,
+  contentClassName = '',
+  children,
+}: {
+  onClick: () => void;
+  isActive: boolean;
+  className: string;
+  contentClassName?: string;
+  children: React.ReactNode;
+}) {
+  const burstId = useNavFirePop(isActive);
+  return (
+    <button
+      onClick={onClick}
+      data-active-nav={isActive ? 'true' : undefined}
+      aria-current={isActive ? 'page' : undefined}
+      className={`relative ${className}`}
+    >
+      <span className={`relative inline-flex items-center ${contentClassName} ${burstId > 0 ? 'pi-nav-icon-pop' : ''}`}>
+        <NavFireBurst burstId={burstId} />
+        {children}
+      </span>
+    </button>
+  );
+}
+
+export function NavItem({
+  onClick,
+  icon,
+  label,
+  isActive
+}: {
+  onClick: () => void;
+  icon: React.ReactNode;
+  label: string;
+  isActive: boolean;
+}) {
+  const burstId = useNavFirePop(isActive);
 
   return (
     <button
@@ -58,25 +120,7 @@ export function NavItem({
           ? 'bg-orange-500/20 text-orange-500 shadow-[0_0_12px_rgba(234,88,12,0.35)] scale-105'
           : 'text-white/70 hover:text-white'
       }`}>
-        {burstId > 0 && (
-          <span key={`burst-${burstId}`} className="pointer-events-none" aria-hidden="true">
-            <span className="pi-nav-flame-ring" />
-            <span className="pi-nav-flame-ring pi-nav-flame-ring-delayed" />
-            {EMBERS.map((ember, i) => (
-              <span
-                key={i}
-                className="pi-nav-ember"
-                style={{
-                  width: ember.size,
-                  height: ember.size,
-                  animationDelay: `${ember.delay}ms`,
-                  '--ember-x': `${ember.x}px`,
-                  '--ember-y': `${ember.y}px`,
-                } as React.CSSProperties}
-              />
-            ))}
-          </span>
-        )}
+        <NavFireBurst burstId={burstId} />
         {React.cloneElement(icon as React.ReactElement, {
           className: `w-4 h-4 sm:w-5 sm:h-5 ${isActive ? 'stroke-[2.5]' : 'stroke-[2]'} ${burstId > 0 ? 'pi-nav-icon-pop' : ''}`
         })}

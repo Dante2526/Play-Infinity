@@ -54,13 +54,13 @@ test('Bug 4: GlobalCatalogPage e ProviderPage resetam paginação sincronamente 
   const globalCat = read('src/pages/GlobalCatalogPage.tsx');
   assert.match(globalCat, /const prevTypeRef = useRef\(type\)/);
   assert.match(globalCat, /const effectivePage = typeChanged \? 1 : currentPage/);
-  assert.match(globalCat, /discoverMovies\(effectivePage/);
-  assert.match(globalCat, /discoverSeries\(effectivePage/);
+  assert.match(globalCat, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => discoverMovies\(pg/);
+  assert.match(globalCat, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => discoverSeries\(pg/);
 
   const provider = read('src/pages/ProviderPage.tsx');
   assert.match(provider, /const prevProviderRef = useRef\(provider\)/);
   assert.match(provider, /const effectivePage = providerChanged \? 1 : currentPage/);
   assert.match(provider, /if \(filterGenre !== 'all'\) setFilterGenre\('all'\)/);
-  assert.match(provider, /getProviderMovies\(provider, effectivePage/);
-  assert.match(provider, /getProviderSeries\(provider, effectivePage/);
+  assert.match(provider, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => getProviderMovies\(provider, pg/);
+  assert.match(provider, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => getProviderSeries\(provider, pg/);
 });

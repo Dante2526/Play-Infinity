@@ -113,6 +113,13 @@ import {
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
+import { catalogTotalPages, interleaveCatalogBlocks, mergeCatalogPage, tmdbPagesForCatalogPage } from "../services/catalogPaging";
+
+const PROVIDER_GENRES = [
+  "Ação", "Aventura", "Animação", "Comédia", "Crime",
+  "Documentário", "Drama", "Família", "Fantasia",
+  "Ficção científica", "Mistério", "Romance", "Terror", "Thriller"
+];
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -146,7 +153,8 @@ export function ProviderPage({
   
   const [items, setItems] = useState<CatalogItem[]>(initialCatalogs);
   const [loading, setLoading] = useState<boolean>(true);
-  const [sortBy, setSortBy] = useState<'popularity.desc' | 'vote_average.desc' | 'first_air_date.desc'>('popularity.desc');
+  // Abre direto nos lançamentos do ano (pedido do Near), não em Todos Gêneros.
+  const [sortBy, setSortBy] = useState<'popularity.desc' | 'vote_average.desc' | 'first_air_date.desc'>('first_air_date.desc');
   const [filterType, setFilterType] = useState<'all' | 'movie' | 'series'>('series');
   const [filterGenre, setFilterGenre] = useState<string>('all');
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -174,17 +182,21 @@ export function ProviderPage({
     const providerChanged = prevProviderRef.current !== provider;
     prevProviderRef.current = provider;
     const effectivePage = providerChanged ? 1 : currentPage;
+    const effectiveGenre = providerChanged ? 'all' : filterGenre;
+    const effectiveSort = providerChanged ? 'first_air_date.desc' : sortBy;
     if (providerChanged) {
       if (currentPage !== 1) setCurrentPage(1);
       if (filterGenre !== 'all') setFilterGenre('all');
+      if (sortBy !== 'first_air_date.desc') setSortBy('first_air_date.desc');
     }
     setLoading(true);
 
     const loadProviderData = async () => {
       try {
         const today = new Date().toISOString().split('T')[0];
-        const isReleases = sortBy === 'first_air_date.desc';
-        const moviesSortBy = isReleases ? 'primary_release_date.desc' : sortBy;
+        const isReleases = effectiveSort === 'first_air_date.desc';
+        const moviesSortBy = isReleases ? 'primary_release_date.desc' : effectiveSort;
+        const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
         const releaseDateParam = isReleases ? today : undefined;
 
         const mapProviderTmdbItem = (item: TMDBItem, itemType: 'movie' | 'series'): CatalogItem => {
@@ -210,28 +222,30 @@ export function ProviderPage({
         };
 
         if (filterType === 'movie') {
-          const res = await getProviderMovies(provider, effectivePage, moviesSortBy, releaseDateParam);
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId)));
           if (!isMounted) return;
+          const res = pages[0];
           if (res && res.results && res.results.length > 0) {
-            const formatted: CatalogItem[] = res.results
+            const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
               .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name))
-              .map((m: TMDBItem) => mapProviderTmdbItem(m, 'movie'));
+              .map((m: TMDBItem) => mapProviderTmdbItem(m, 'movie'))), item => `movie-${item.id}`);
             setItems(formatted);
-            setTotalPages(Math.min(res.total_pages || 1, 500));
+            setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || formatted.length);
           } else {
             setItems(initialCatalogs.filter(c => c.type === 'movie'));
             setTotalPages(1);
           }
         } else if (filterType === 'series') {
-          const res = await getProviderSeries(provider, effectivePage, sortBy, releaseDateParam);
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId)));
           if (!isMounted) return;
+          const res = pages[0];
           if (res && res.results && res.results.length > 0) {
-            const formatted: CatalogItem[] = res.results
+            const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
               .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title))
-              .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series'));
+              .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series'))), item => `series-${item.id}`);
             setItems(formatted);
-            setTotalPages(Math.min(res.total_pages || 1, 500));
+            setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || formatted.length);
           } else {
             setItems(initialCatalogs.filter(c => c.type === 'series'));
@@ -239,28 +253,25 @@ export function ProviderPage({
           }
         } else {
           // Both (séries + filmes)
-          const [seriesRes, moviesRes] = await Promise.all([
-            getProviderSeries(provider, effectivePage, sortBy, releaseDateParam),
-            getProviderMovies(provider, effectivePage, moviesSortBy, releaseDateParam)
+          const tmdbPages = tmdbPagesForCatalogPage(effectivePage);
+          const [seriesPages, moviesPages] = await Promise.all([
+            Promise.all(tmdbPages.map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId))),
+            Promise.all(tmdbPages.map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId)))
           ]);
           if (!isMounted) return;
-
-          const combined: CatalogItem[] = [];
-          if (seriesRes && seriesRes.results) {
-            seriesRes.results
-              .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title))
-              .forEach((s: TMDBItem) => combined.push(mapProviderTmdbItem(s, 'series')));
-          }
-
-          if (moviesRes && moviesRes.results) {
-            moviesRes.results
-              .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name))
-              .forEach((m: TMDBItem) => combined.push(mapProviderTmdbItem(m, 'movie')));
-          }
+          const seriesRes = seriesPages[0];
+          const moviesRes = moviesPages[0];
+          const seriesItems = seriesPages.flatMap(pg => (pg.results || [])
+            .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title))
+            .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series')));
+          const movieItems = moviesPages.flatMap(pg => (pg.results || [])
+            .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name))
+            .map((m: TMDBItem) => mapProviderTmdbItem(m, 'movie')));
+          const combined = mergeCatalogPage([interleaveCatalogBlocks(seriesItems, movieItems)], item => `${item.type}-${item.id}`);
 
           if (combined.length > 0) {
             setItems(combined);
-            setTotalPages(Math.min(Math.max(seriesRes?.total_pages || 1, moviesRes?.total_pages || 1), 500));
+            setTotalPages(catalogTotalPages(Math.max(seriesRes?.total_pages || 1, moviesRes?.total_pages || 1)));
             setTotalCount((seriesRes?.total_results || 0) + (moviesRes?.total_results || 0));
           } else {
             setItems(initialCatalogs);
@@ -286,19 +297,18 @@ export function ProviderPage({
     return () => {
       isMounted = false;
     };
-  }, [provider, filterType, currentPage, sortBy]);
+  }, [provider, filterType, currentPage, sortBy, filterGenre]);
 
   // get all unique genres from the current loaded items
-  const availableGenres = React.useMemo(() => {
-    return Array.from(new Set<string>(items.flatMap(item => item.genres || []))).sort();
-  }, [items]);
+  const availableGenres = PROVIDER_GENRES;
 
   const kidsProfile = useKidsProfile();
-  const filteredItems = React.useMemo(() => {
-    const visible = filterForKidsProfile<CatalogItem>(items, kidsProfile);
-    if (filterGenre === 'all') return visible;
-    return visible.filter(item => Boolean(item.genres && item.genres.includes(filterGenre)));
-  }, [items, filterGenre, kidsProfile]);
+  // Gênero já filtrado no TMDB (with_genres); filtrar de novo aqui
+  // esvaziava a grade e recriava os buracos.
+  const filteredItems = React.useMemo(
+    () => filterForKidsProfile<CatalogItem>(items, kidsProfile),
+    [items, kidsProfile],
+  );
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">
@@ -367,7 +377,7 @@ export function ProviderPage({
               </span>
               <div className="flex flex-wrap justify-center items-center gap-1.5 md:gap-2">
                 <FilterChip 
-                  label="Lançamentos ✨" 
+                  label={`${new Date().getFullYear()} Lançamentos ✨`} 
                   active={sortBy === 'first_air_date.desc'} 
                   onClick={() => {
                     setSortBy('first_air_date.desc');
@@ -388,7 +398,7 @@ export function ProviderPage({
                   <FilterChip 
                     key={genre} 
                     label={genre} 
-                    active={filterGenre === genre && sortBy === 'popularity.desc'} 
+                    active={filterGenre === genre} 
                     onClick={() => {
                       setSortBy('popularity.desc');
                       setFilterGenre(genre);

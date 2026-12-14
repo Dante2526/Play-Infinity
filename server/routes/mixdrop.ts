@@ -605,6 +605,21 @@ const router = Router();
 
                 setInterval(function() {
                   var v = art.video || document.querySelector("video");
+                  // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
+                  // congela mesmo com o audio andando. Sem esta guarda o healer via
+                  // "imagem congelada" falsa e curava/derrubava ao minimizar.
+                  // Reancora as baselines pra volta nao curar no 1o tick visivel.
+                  if (document.hidden) {
+                    stallTicks = 0;
+                    lastFrameCallbackTime = Date.now();
+                    if (v) {
+                      lastCheckedCurrentTime = v.currentTime || 0;
+                      if (typeof v.getVideoPlaybackQuality === 'function') {
+                        try { var qh = v.getVideoPlaybackQuality(); if (qh && typeof qh.totalVideoFrames === 'number') lastTotalFrames = qh.totalVideoFrames; } catch(e) {}
+                      }
+                    }
+                    return;
+                  }
                   if (!v) return;
                   trackFrameRender(v);
 
@@ -881,6 +896,19 @@ const router = Router();
                 var freezeFatalSent = false;
                 setInterval(function() {
                   var v = vid();
+                  // Aba oculta: navegador suspende a apresentacao (e pode
+                  // congelar currentTime sem pausar) — nao e freeze real.
+                  // Reancora baselines e nao conta tick rumo ao fatal.
+                  if (document.hidden) {
+                    if (v) lastT = v.currentTime || 0;
+                    lastWall = Date.now();
+                    frozenTicks = 0;
+                    freezeFatalSent = false;
+                    noFrameTicks = 0;
+                    var qh = v ? quality(v) : null;
+                    if (qh) lastFrames = qh.totalFrames;
+                    return;
+                  }
                   if (!v) return;
                   var now = Date.now();
                   var cur = v.currentTime || 0;

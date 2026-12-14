@@ -210,7 +210,7 @@ test('server.ts: erro global genérico e rotas pesadas no limiter restrito', () 
 
 test('proxies live/anime usam pipe com idle-timeout', () => {
   assert.match(read('server/routes/liveStreamProxy.ts'), /pipeUpstreamToResponse\(stream, res/);
-  assert.match(read('server/routes/animeStreamRoutes.ts'), /pipeUpstreamToResponse\(Readable\.fromWeb/);
+    assert.match(read('server/routes/animeStreamRoutes.ts'), /pipeUpstreamToResponse\(Readable\.from\(restOfBody\(\)\), res/);
 });
 
 test('caches com teto em bytes: liveChunk e tmdb', () => {

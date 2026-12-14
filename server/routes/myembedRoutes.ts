@@ -947,7 +947,17 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
           // Detecção de marcas da lista negra e watchdog de início de reprodução
           var vipWatchdogStart = Date.now();
+          var vipWatchdogLastTick = vipWatchdogStart;
           var vipStreamWatchdog = setInterval(function() {
+            // Tempo com a aba oculta nao conta pro prazo de 20s: autoplay
+            // pode nao partir minimizado e isso nao e stream morto.
+            var vipNow = Date.now();
+            if (document.hidden) {
+              vipWatchdogStart += vipNow - vipWatchdogLastTick;
+              vipWatchdogLastTick = vipNow;
+              return;
+            }
+            vipWatchdogLastTick = vipNow;
             var textContent = document.body ? (document.body.innerText || "") : "";
             var isFakeBrand = textContent.includes("embedmovies.org") || textContent.includes("embedmovies");
             var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
@@ -1091,6 +1101,21 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
             function checkAVHealth() {
               var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+              // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
+              // congela mesmo com o audio andando. Sem esta guarda o healer via
+              // "imagem congelada" falsa e curava/derrubava ao minimizar.
+              // Reancora as baselines pra volta nao curar no 1o tick visivel.
+              if (document.hidden) {
+                stallTicks = 0;
+                lastFrameCallbackTime = Date.now();
+                if (v) {
+                  lastCheckedCurrentTime = v.currentTime || 0;
+                  if (typeof v.getVideoPlaybackQuality === 'function') {
+                    try { var qh = v.getVideoPlaybackQuality(); if (qh && typeof qh.totalVideoFrames === 'number') lastTotalFrames = qh.totalVideoFrames; } catch(e) {}
+                  }
+                }
+                return;
+              }
               if (!v) return;
 
               trackFrameRender(v);

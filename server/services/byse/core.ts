@@ -1456,6 +1456,8 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     v.addEventListener("error", function() {
 
+      if (activeHls) return; /* hls.js/MSE acoplado trata e recupera os erros de mídia; fatal só via Hls.Events.ERROR após os retries. Sem activeHls (HLS nativo Safari) o erro do elemento é a única prova e continua fatal. */
+
       reportFatal("Byse: erro de mídia no elemento de vídeo");
 
     });
@@ -1640,7 +1642,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
         v.muted = true;
 
-        v.play().catch(function() {});
+        v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {});
 
       });
 

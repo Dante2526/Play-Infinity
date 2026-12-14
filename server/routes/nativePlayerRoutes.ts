@@ -292,6 +292,14 @@ router.get("/api/native-player", async (req, res) => {
     var frozenTicks = 0;
     var freezeFatalSent = false;
     setInterval(function() {
+      // Aba oculta: currentTime pode congelar sem ser freeze — reancora
+      // as baselines e não conta tick (mesmo contrato dos healers A/V).
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastCheckedTime = video ? video.currentTime : 0;
+        lastCheckWallTime = Date.now();
+        frozenTicks = 0;
+        return;
+      }
       if (!video || video.paused || video.ended || video.seeking) {
         lastCheckedTime = video ? video.currentTime : 0;
         lastCheckWallTime = Date.now();
