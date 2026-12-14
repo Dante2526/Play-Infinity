@@ -83,6 +83,75 @@ export interface ServerContentHealth {
 }
 
 /**
+ * Evidência de conteúdo de UM servidor neste título/episódio — fonte
+ * única de verdade do seletor E da cascata de fallback (antes cada um
+ * interpretava hints/health do seu jeito: o seletor exigia prova e a
+ * cascata aceitava reserva sem hint nenhum, então Watch/VIP apareciam
+ * no fallback sem nunca terem aparecido na lista).
+ * - confirmed: hint de catálogo `listed=true` ou probe `available`
+ *   (probe available vence listed=false: mídia provada agora);
+ * - inconclusive: probe rodou e deu `unknown` (busy/timeout) sem
+ *   catálogo negando — não é prova de ausência;
+ * - absent: probe `unavailable` confirmado ou catálogo `listed=false`
+ *   sem probe available — não entra em lista nem em cascata;
+ * - unprobed: sem hint e sem probe (reserva que não coube no orçamento
+ *   de sondagem ou cujo probe foi abortado quando outro servidor
+ *   venceu a corrida) — sem prova, não entra; só entra depois de
+ *   sondado na expansão, se o probe confirmar ou ficar inconclusivo.
+ */
+export type ServerContentEvidence = 'confirmed' | 'inconclusive' | 'absent' | 'unprobed';
+
+export function serverContentEvidence(
+  key: string,
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+): ServerContentEvidence {
+  const state = health[key]?.state;
+  if (state === 'available') return 'confirmed';
+  if (state === 'unavailable') return 'absent';
+  if (hints[key]?.listed === true) return 'confirmed';
+  if (hints[key]?.listed === false) return 'absent';
+  if (state === 'unknown') return 'inconclusive';
+  return 'unprobed';
+}
+
+/**
+ * Há evidência alguma (positiva ou negativa) pra julgar a lista?
+ * Sem nenhuma (candidates/probes falharam por rede), seletor e cascata
+ * mantêm o comportamento histórico em vez de esconder/travar tudo por
+ * falta de informação. `unknown` sozinho não conta: é inconclusivo.
+ */
+export function hasAnyServerContentEvidence(
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+): boolean {
+  return (
+    Object.values(hints).some((h) => typeof h?.listed === 'boolean') ||
+    Object.values(health).some((h) => h?.state === 'available' || h?.state === 'unavailable')
+  );
+}
+
+/**
+ * Quem pode entrar na cascata de fallback automático: confirmado ou
+ * inconclusivo (probe busy/timeout — tentar é honesto, e a ordenação
+ * por áudio impede descer pra legendado enquanto dublado inconclusivo
+ * não foi tentado). Ausente e não-sondado ficam fora; o não-sondado só
+ * entra via expansão sondada quando os confirmados se esgotam.
+ * Sem evidência nenhuma, todos (histórico, igual ao seletor).
+ */
+export function fallbackEligibleServerKeys(
+  keys: readonly string[],
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+): string[] {
+  if (!hasAnyServerContentEvidence(hints, health)) return [...keys];
+  return keys.filter((key) => {
+    const evidence = serverContentEvidence(key, hints, health);
+    return evidence === 'confirmed' || evidence === 'inconclusive';
+  });
+}
+
+/**
  * Seletor de servidores mostrando SÓ quem tem o conteúdo do título/episódio
  * atual: o ativo sempre aparece; os demais precisam de evidência — hint de
  * catálogo `listed=true` ou probe `available`. `unavailable` confirmado sai
@@ -105,14 +174,10 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
 ): T[] {
-  const hasEvidence =
-    Object.values(hints).some((h) => typeof h?.listed === 'boolean') ||
-    Object.values(health).some((h) => h?.state === 'available' || h?.state === 'unavailable');
-  if (!hasEvidence) return filterVisibleServers(servers, activeKey);
+  if (!hasAnyServerContentEvidence(hints, health)) return filterVisibleServers(servers, activeKey);
   return servers.filter((server) => {
     if (server.key === activeKey) return true;
-    if (health[server.key]?.state === 'unavailable') return false;
-    return hints[server.key]?.listed === true || health[server.key]?.state === 'available';
+    return serverContentEvidence(server.key, hints, health) === 'confirmed';
   });
 }
 

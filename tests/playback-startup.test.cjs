@@ -157,7 +157,7 @@ test('reserva sondada em paralelo: listado dublado unavailable + reserva availab
  const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
  assert.deepEqual(probed,['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu'],'2 primários + 2 reservas em paralelo; a 3ª reserva não é sondada');
  assert.equal(p.selected,'srv_vidara','reserva available assume sem esperar watchdog');
- assert.ok(p.candidates.includes('srv_anidigital'),'candidates incluem a reserva não sondada pro fallback');
+ assert.ok(!p.candidates.includes('srv_anidigital'),'reserva NÃO sondada não entra nos candidates/cascata (só via expansão sondada)');
 });
 
 test('listado dublado unknown vence reserva available (PT-BR primeiro)',async()=>{
@@ -238,4 +238,49 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{}),7500,'cascata cega com 2+ alternativas encurta');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',['srv_saimo_mp4','srv_vidara'],new Set(),{}),10500,'última alternativa mantém histórico');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(['srv_vidara']),health),10500,'alternativa já tentada não conta');
+});
+
+// --- Seletor × cascata: mesma evidência (caso Near: 3 no seletor, VIP no fallback) ---
+
+test('caso Near: seletor com 3 confirmados não ganha Watch/VIP cegos na cascata',async()=>{
+ const keys=['srv_byse','srv_saimo_hls','srv_saimo_mp4','srv_mixdrop','srv_watchplay','srv_vip','srv_vidara','srv_lulu'];
+ const dub={listed:true,warm:true,audioPriority:0};
+ const hints={srv_byse:{listed:true,warm:false,audioPriority:0},srv_saimo_hls:dub,srv_saimo_mp4:dub,srv_mixdrop:dub};
+ const f=fixture(hints,{
+  srv_saimo_hls:{wait:1,state:'available'},
+  srv_mixdrop:{wait:30,state:'available'},
+  srv_watchplay:{wait:30,state:'available'},
+  srv_vip:{wait:30,state:'available'},
+ });
+ const p=await api.preparePlaybackStartup({...input,keys},new AbortController().signal,()=>{},f.fetch);
+ // Watch/VIP foram sondados, mas o probe foi abortado quando o Saimo
+ // venceu a corrida: sem prova, fora dos candidates — igual ao seletor.
+ assert.deepEqual(new Set(p.candidates),new Set(['srv_byse','srv_saimo_hls','srv_saimo_mp4','srv_mixdrop']));
+ assert.ok(!p.candidates.includes('srv_watchplay')&&!p.candidates.includes('srv_vip'));
+ // Esgotados os confirmados, a cascata NÃO inventa o próximo:
+ const attempted=new Set(p.candidates);
+ assert.equal(api.nextStartupKey(keys,attempted,{srv_saimo_hls:{state:'available'}},hints),undefined,'reserva não-sondada não entra cega');
+ // Expansão sondada: aí sim, com prova, VIP entra (e Watch unavailable não).
+ const expansion=fixture({},{srv_watchplay:{state:'unavailable'},srv_vip:{state:'available'},srv_vidara:{state:'available'}});
+ const recovered=await api.preparePlaybackStartup({...input,keys:['srv_watchplay','srv_vip','srv_vidara']},new AbortController().signal,()=>{},expansion.fetch);
+ assert.equal(recovered.selected,'srv_vip');
+ assert.ok(recovered.candidates.includes('srv_vip')&&!recovered.candidates.includes('srv_watchplay'));
+});
+
+test('nextStartupKey: inconclusivo entra, ausente nunca, sem evidência mantém histórico',()=>{
+ const hints={srv_mixdrop:{listed:true,warm:true,audioPriority:0}};
+ const attempted=new Set(['srv_mixdrop']);
+ // Probe busy/timeout (unknown) sem catálogo negando: tentativa honesta.
+ assert.equal(api.nextStartupKey(['srv_mixdrop','srv_vip'],attempted,{srv_vip:{state:'unknown'}},hints),'srv_vip');
+ // Ausência confirmada nunca entra, nem com pool vazio.
+ assert.equal(api.nextStartupKey(['srv_mixdrop','srv_vip'],attempted,{srv_vip:{state:'unavailable'}},hints),undefined);
+ assert.equal(api.nextStartupKey(['srv_mixdrop','srv_vip'],attempted,{srv_vip:{state:'unknown'}},{...hints,srv_vip:{listed:false,warm:false}}),undefined,'listed=false não é anulado por probe inconclusivo');
+ // Probe available vence listed=false (mídia provada agora).
+ assert.equal(api.nextStartupKey(['srv_mixdrop','srv_vip'],attempted,{srv_vip:{state:'available'}},{...hints,srv_vip:{listed:false,warm:false}}),'srv_vip');
+ // Sem evidência nenhuma: histórico (igual ao seletor sem evidência).
+ assert.equal(api.nextStartupKey(['srv_vip','srv_watchplay'],new Set(),{},{}),'srv_vip');
+ // Evidência compartilhada seletor/cascata.
+ assert.equal(api.serverContentEvidence('srv_vip',hints,{}),'unprobed');
+ assert.equal(api.serverContentEvidence('srv_vip',hints,{srv_vip:{state:'unknown'}}),'inconclusive');
+ assert.equal(api.serverContentEvidence('srv_mixdrop',hints,{}),'confirmed');
 });

@@ -1,5 +1,8 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
+import { fallbackEligibleServerKeys, serverContentEvidence } from '../utils/playerIntegration';
 import type { ServerHealthMap } from './playbackHealth';
+
+export { fallbackEligibleServerKeys, serverContentEvidence };
 
 export type StartupInput = {
   id: string;
@@ -33,9 +36,13 @@ function computeStartupOrder(
   // histórico, sem reserva). Com listado, os não-listados presentes em
   // keys entram depois como reserva, na ordem original de keys: são os
   // servidores sem hint de catálogo (Vidara/Lulu/AnimesDigital/
-  // WatchPlay/VIP), que passam a ser sondados já na abertura em
-  // vez de só aparecerem após o ciclo de falha/watchdog. Reserva nunca
-  // passa na frente de listado na ordem inicial.
+  // WatchPlay/VIP), sondados já na abertura dentro do orçamento de
+  // probes. Reserva é só ordem de sondagem, NÃO elegibilidade: quem
+  // não foi sondado (fora do orçamento ou probe abortado quando outro
+  // venceu a corrida) não entra nos candidates nem na cascata — igual
+  // ao seletor, que só mostra confirmado. Esgotados os confirmados, a
+  // expansão do modal sonda a reserva e aí ela entra com prova (ou
+  // inconclusiva). Reserva nunca passa na frente de listado.
   const primary = listed.length ? listed : keys;
   const reserve = listed.length ? keys.filter(k => !listed.includes(k)) : [];
   const effectiveAudioPriority = (k: string) =>
@@ -207,7 +214,15 @@ export async function preparePlaybackStartup(
     candidates[0] === 'srv_byse' &&
     (hints.srv_byse?.warm === true || candidates.length === 1)
   ) {
-    return { selected: 'srv_byse', candidates, hints, urls: {} };
+    // Candidates da cascata = só elegíveis (confirmado/inconclusivo);
+    // reserva não-sondada fica pra expansão sondada do modal.
+    const eligible = fallbackEligibleServerKeys(candidates, hints, {});
+    return {
+      selected: 'srv_byse',
+      candidates: eligible.includes('srv_byse') ? eligible : ['srv_byse', ...eligible],
+      hints,
+      urls: {},
+    };
   }
 
   // Cold BYSE resolves directly inside its iframe (12s budget) without spawning a duplicate PoW in health probe.
@@ -291,16 +306,39 @@ export async function preparePlaybackStartup(
   // modal desce para o próximo da lista ordenada.
   const ordered = orderStartupCandidates(candidates, health, hints);
 
-  const finalSelected = ordered.find(k => health[k]?.state !== 'unavailable') || selected;
+  // Elegibilidade da cascata = mesma evidência do seletor: confirmado
+  // (listed/probe available) ou inconclusivo (probe unknown). Reserva
+  // não-sondada — fora do orçamento de 4 probes ou com probe abortado
+  // quando outro servidor venceu o Promise.any — NÃO entra nos
+  // candidates: era assim que Watch/VIP surgiam no fallback sem nunca
+  // terem aparecido no seletor. Esgotados os elegíveis, o modal roda a
+  // expansão sondada sobre o restante e só então ela entra, com prova.
+  // Escolha explícita do usuário (userPreferred) é a exceção do ativo:
+  // entra mesmo sem hint, salvo ausência confirmada.
+  const eligibleSet = new Set(fallbackEligibleServerKeys(ordered, hints, health));
+  if (
+    input.userPreferred && input.preferred && ordered.includes(input.preferred) &&
+    serverContentEvidence(input.preferred, hints, health) !== 'absent'
+  ) {
+    eligibleSet.add(input.preferred);
+  }
+  const eligible = ordered.filter(k => eligibleSet.has(k));
 
-  return { selected: finalSelected, candidates: ordered, hints, urls };
+  const finalSelected = eligible.find(k => health[k]?.state !== 'unavailable') ||
+    (selected && eligibleSet.has(selected) ? selected : undefined);
+
+  return { selected: finalSelected, candidates: eligible, hints, urls };
 }
 
 export function nextStartupKey(keys: string[], attempted: Set<string>, health: ServerHealthMap, hints?: Record<string, CatalogueHint>) {
-  const eligible = hints
-    ? keys.filter(key => hints[key]?.listed !== false)
-    : keys;
-  const pool = eligible.length ? eligible : keys;
+  // Mesma evidência do seletor: com hints, só confirmado/inconclusivo
+  // entra na cascata — hint AUSENTE (Watch/VIP sem presença registrada)
+  // não é passe livre, era o bug: `listed !== false` deixava reserva
+  // não-sondada entrar no fallback sem aparecer na lista. Sem hints
+  // (chamada legada sem informação), mantém o histórico. Pool vazio é
+  // resposta honesta (undefined → expansão sondada/erro), nunca volta
+  // pra lista completa cega.
+  const pool = hints ? fallbackEligibleServerKeys(keys, hints, health) : keys;
   return orderStartupCandidates(
     pool.filter(key => !attempted.has(key) && health[key]?.state !== 'unavailable' &&
       !(key.startsWith('srv_saimo') && health[key]?.mediaKind && [...attempted].some(previous =>

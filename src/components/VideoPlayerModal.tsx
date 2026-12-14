@@ -41,7 +41,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -1339,7 +1339,11 @@ export function VideoPlayerModal({
     // chaves restantes e não pode apagar a evidência da primeira passada).
     setStartupHints(prev=>prev.identity===identity?{identity,hints:{...prev.hints,...result.hints}}:{identity,hints:result.hints});
     if(!result.selected){
-      const remaining=(keys||serversRef.current.map(s=>s.key)).filter(key=>!result.candidates.includes(key));
+      // Expansão sondada: só quem ficou fora dos candidates por falta de
+      // prova (reserva não-sondada/inconclusiva), nunca ausência
+      // confirmada (listed=false/unavailable não volta pela expansão).
+      const expansionHealth=healthRef.current.identity===identity?healthRef.current.servers:{};
+      const remaining=(keys||serversRef.current.map(s=>s.key)).filter(key=>!result.candidates.includes(key)&&serverContentEvidence(key,result.hints,expansionHealth)!=='absent');
       // Expansão tardia: ainda verificando — skeleton continua até a
       // passada refresh concluir (ela marca a identity no fim). Se já
       // estava verificada, o refresh não volta pro skeleton.
@@ -1917,7 +1921,10 @@ export function VideoPlayerModal({
       if(next){void handleServerSwitch(next.key,true);return;}
       if(!startupExpandedRef.current){
         startupExpandedRef.current=true;
-        const remaining=servers.filter(s=>!fallbackAttemptsRef.current.has(s.key)).map(s=>s.key);
+        // Confirmados esgotados: sonda a reserva não-sondada (Watch/VIP
+        // etc.) e só entra quem o probe confirmar/inconcluir — nunca
+        // ausência confirmada, nunca entrada cega sem sondagem.
+        const remaining=servers.filter(s=>!fallbackAttemptsRef.current.has(s.key)&&serverContentEvidence(s.key,plan.hints||{},health)!=='absent').map(s=>s.key);
         const epoch=serverSelectionEpochRef.current;
         try{
           const recovered=remaining.length?await prepareStartup(season,episode,epoch,undefined,remaining,true):null;
@@ -1990,7 +1997,10 @@ export function VideoPlayerModal({
 
     fallbackAttemptsRef.current.add(selectedServerKey);
     // Identifica próximo servidor ainda não tentado
-    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, startupPlanRef.current?.hints);
+    // hints {} quando não há plano: health sozinho já é evidência e
+    // restringe a cascata a confirmado/inconclusivo (sem evidência
+    // nenhuma, nextStartupKey mantém o histórico, igual ao seletor).
+    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, startupPlanRef.current?.hints ?? {});
     const nextServer = servers.find(s => s.key === nextKey);
     if (nextServer) {
       console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) falhou ou demorou. Comutando silenciosamente para ${nextServer.name}...`);
@@ -1999,6 +2009,28 @@ export function VideoPlayerModal({
       return;
     }
 
+    // Elegíveis esgotados mas há reserva não-sondada: expansão sondada
+    // (mesma do caminho de startup) em vez de entrada cega ou erro
+    // direto — só entra quem o probe confirmar/inconcluir.
+    if (!startupExpandedRef.current) {
+      const planHints = startupPlanRef.current?.hints ?? {};
+      const remaining = servers
+        .filter(s => !fallbackAttemptsRef.current.has(s.key) && serverContentEvidence(s.key, planHints, health) !== 'absent')
+        .map(s => s.key);
+      if (remaining.length) {
+        startupExpandedRef.current = true;
+        const epoch = serverSelectionEpochRef.current;
+        try {
+          const recovered = await prepareStartup(season, episode, epoch, undefined, remaining, true);
+          if (epoch !== serverSelectionEpochRef.current) return;
+          if (recovered) {
+            hasSeekedInitialTimeRef.current = false;
+            handleServerSwitch(recovered, true);
+            return;
+          }
+        } catch { if (epoch !== serverSelectionEpochRef.current) return; }
+      }
+    }
 
     console.error("[VideoPlayerModal] Conteúdo indisponível nos servidores homologados.");
     setActiveIframeUrl(null);
@@ -2333,7 +2365,16 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (!isOpen || blockedServerKeys.size === 0) return;
     if (isBlockedByAdmin(selectedServerKey, blockedServerKeys)) {
-      const nextValid = servers.find((s) => !isBlockedByAdmin(s.key, blockedServerKeys));
+      // Mesma cascata elegível do fallback (confirmado/inconclusivo),
+      // não o primeiro da lista sem prova de conteúdo.
+      const guardHealth = healthRef.current.identity === healthIdentityRef.current ? healthRef.current.servers : {};
+      const guardKey = nextStartupKey(
+        servers.filter((s) => !isBlockedByAdmin(s.key, blockedServerKeys)).map((s) => s.key),
+        new Set([selectedServerKey]),
+        guardHealth,
+        startupPlanRef.current?.hints ?? {},
+      );
+      const nextValid = servers.find((s) => s.key === guardKey);
       if (nextValid && nextValid.key !== selectedServerKey) {
         console.warn(`[VideoPlayerModal] Servidor '${selectedServerKey}' bloqueado dinamicamente. Alternando para '${nextValid.key}'.`);
         void handleServerSwitch(nextValid.key, true);
