@@ -40,7 +40,10 @@ test('Bug 4 (Pass 2): Saimo possui idle timeout por chunk e X-Accel-Buffering: n
   const saimo = read('server/routes/saimoRoutes.ts');
   const bufferingMatches = saimo.match(/X-Accel-Buffering",\s*"no"/g) || [];
   assert.ok(bufferingMatches.length >= 2, 'Saimo HLS segment e MP4 stream devem desativar proxy buffering no Nginx');
-  assert.match(saimo, /nodeStream\.on\("data",\s*armIdle\)/);
+  // Idle só esperando byte do upstream (pipeUpstreamToResponse), nunca
+  // arm-on-data: backpressure do cliente não derruba segmento saudável.
+  assert.match(saimo, /pipeUpstreamToResponse\(nodeStream, res, \{\s*idleMs: 15000,/);
+  assert.doesNotMatch(saimo, /nodeStream\.on\("data",\s*armIdle\)/);
   assert.match(saimo, /armTimer\(12000\);\s*const buf = Buffer\.from\(await upstream\.arrayBuffer\(\)\);\s*clearTimeout\(timer\);/);
 
 });

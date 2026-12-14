@@ -31,6 +31,70 @@ const fakeModule = { exports: {} };
 new Function('module', 'window', engineSrc)(fakeModule, undefined);
 const engine = fakeModule.exports;
 
+// --- Regressões seek/quota (sem fixture: helpers puros + guarda de fonte) ---
+
+test('bufferedAheadOf: fora de qualquer range = 0 (seek pra trás não congela)', () => {
+  const ranges = [{ start: 1800, end: 1836 }];
+  // Bug: fallback antigo retornava 1836-600=1236 e o scheduler nunca
+  // carregava a janela de 600s → seeking eterno.
+  assert.equal(engine._bufferedAheadOf(ranges, 600), 0);
+  assert.equal(engine._bufferedAheadOf(ranges, 1900), 0, 'depois do buffer também é 0');
+  assert.equal(engine._bufferedAheadOf([], 600), 0);
+  assert.equal(engine._bufferedAheadOf(ranges, 1800), 36);
+  assert.equal(engine._bufferedAheadOf(ranges, 1820), 16);
+  // tolerância ±0.1s nas bordas
+  assert.ok(engine._bufferedAheadOf(ranges, 1799.95) > 36);
+  assert.equal(engine._bufferedAheadOf(ranges, 1836.05), 0);
+  // buraco entre ranges = 0; dentro do 2º range conta dele
+  const two = [{ start: 0, end: 36 }, { start: 1800, end: 1836 }];
+  assert.equal(engine._bufferedAheadOf(two, 900), 0);
+  assert.equal(engine._bufferedAheadOf(two, 10), 26);
+});
+
+test('planEvictionRanges: poda distante preservando atual e próximo imediato', () => {
+  // assistindo em 600, resto de seek em 1800, passado velho em 0
+  const ranges = [
+    { start: 0, end: 36 },
+    { start: 588, end: 636 },
+    { start: 1800, end: 1836 },
+    { start: 2400, end: 2436 },
+  ];
+  const plan = engine._planEvictionRanges(ranges, 600, 120, 42);
+  assert.deepEqual(plan, [[0, 36], [2400, 2436]],
+    'passado além do keepBehind e futuro distante saem; atual [588,636] e próximo imediato [1800,1836] ficam');
+  // trim parcial do range atual quando ele começa muito atrás
+  assert.deepEqual(
+    engine._planEvictionRanges([{ start: 0, end: 636 }], 600, 120, 42),
+    [[0, 480]]);
+  // nada distante = plano vazio (quota então aperta / fatal com teto)
+  assert.deepEqual(
+    engine._planEvictionRanges([{ start: 588, end: 636 }], 600, 120, 42), []);
+  // foco fora de range (alvo de seek): próximo imediato preservado
+  assert.deepEqual(
+    engine._planEvictionRanges([{ start: 0, end: 36 }, { start: 588, end: 636 }, { start: 1800, end: 1836 }], 700, 120, 42),
+    [[0, 36]]);
+});
+
+test('pump: QuotaExceededError poda e retenta sem onFatal; teto vira fatal', () => {
+  const src = engineSrc;
+  const pumpStart = src.indexOf('function pump()');
+  const pumpSrc = src.slice(pumpStart, src.indexOf('function maybeEos()', pumpStart));
+  assert.match(pumpSrc, /QuotaExceededError/, 'quota é reconhecida pelo nome');
+  assert.match(pumpSrc, /appendQueue\.unshift\(bytes\)/, 'bloco volta pra frente da fila');
+  assert.match(pumpSrc, /planEvictionRanges\(/, 'poda ranges distantes');
+  assert.match(pumpSrc, /pendingRemovals\.push/, 'remoções enfileiradas pro updateend');
+  assert.match(pumpSrc, /quotaAttempts > 5/, 'teto de tentativas sem progresso');
+  // onFatal só fora do caminho de quota recuperável: erro comum e teto
+  const fatalCount = (pumpSrc.match(/onFatal\('mse_append_failed'\)/g) || []).length;
+  assert.equal(fatalCount, 2, 'fatal só em erro não-quota e no teto de quota');
+  // retry acontece no updateend da remoção
+  assert.match(src, /if \(processRemovals\(\)\) return; \/\/ poda em curso/);
+  // watchdog também poda futuro distante (não só atrás do keepBehind)
+  const wd = src.slice(src.indexOf('function evictAndWatchdog()'));
+  assert.match(wd, /planEvictionRanges\(rangesSnapshot\(\), curT, opts\.keepBehind, keepAhead\)/);
+});
+
+
 // Verifica se ffmpeg está disponível
 let hasFFmpeg = false;
 try {

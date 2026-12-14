@@ -106,7 +106,9 @@ export function buildPlayerServers({
         // vídeo vão direto da CDN ao cliente (zero-banda de vídeo).
         buildUrl: (id: string, s?: number, e?: number) => {
           const ep = e || 1;
-          const season = ep > 50 ? 1 : (s || 1);
+          // Episódio absoluto (>50) só vira T1 sem temporada >1 pedida
+          // (mesma regra de playerRedirects): S3E60 é real da T3.
+          const season = ep > 50 && (s || 1) <= 1 ? 1 : (s || 1);
           return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
         },
         isMatch: (u: string) => u.includes("/api/watchplay-proxy-iframe") || (u.includes("watchplay.shop") && !u.includes("/api/watchplayer-stream")),

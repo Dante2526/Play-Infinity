@@ -42,7 +42,7 @@ import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
 import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
-import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
+import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
 import { useNextMovieInfo } from "../hooks/useNextMovieInfo";
@@ -389,6 +389,10 @@ export function VideoPlayerModal({
   // Indica se a mídia atual é playback offline (lido pelo handler de mensagens
   // pra desativar comportamentos pensados só pro streaming, como o reload forçado).
   const isOfflineMediaRef = useRef<boolean>(false);
+  // Seek de retomada offline ainda não pousou: capa segura e play
+  // audível espera o 'seeked' (sem piscar frame/áudio do 0:00).
+  const offlineResumeSeekPendingRef = useRef<boolean>(false);
+  const offlinePlayAfterSeekRef = useRef<boolean>(false);
 
   // Fullscreen & Widescreen state tracking
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -2955,12 +2959,12 @@ export function VideoPlayerModal({
           });
           // Ref, não a closure: o handler não recria quando activeIframeUrl
           // muda, e a URL stale causava SEEK duplicado ou resume suprimido.
-          // URL já carrega ?t= perto do alvo: sem seek duplicado; longe
-          // (proporcional), um seek corretivo ainda sob a cobertura.
-          const urlTimeMatch = /[?&]t=(\d+(?:\.\d+)?)/.exec(activeIframeUrlRef.current || "");
-          const urlCarriedTime = urlTimeMatch ? Number(urlTimeMatch[1]) : null;
-          const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) &&
-            urlCarriedTime !== null && Math.abs(urlCarriedTime - target) <= 2;
+          // Só suprime o SEEK se o servidor HONRA o ?t= (wrapper lê e busca
+          // sozinho) e o t está perto do alvo; longe (proporcional), um seek
+          // corretivo ainda sob a cobertura. WatchPlayer/VIP ignoram t:
+          // pra eles o SEEK abaixo é quem garante a posição.
+          const urlAlreadyCarriesTime = urlAlreadyCarriesResumeTime(
+            selectedServerKey, activeIframeUrlRef.current, target);
           if (target > 2 && !pendingSeekRef.current &&
               (!hasSeekedInitialTimeRef.current || Math.abs(target - resumeTargetBeforeUpdate) > 2)) {
             hasSeekedInitialTimeRef.current = true;
@@ -3038,7 +3042,8 @@ export function VideoPlayerModal({
             // Salto automático para o segundo exato salvo se aberto via "Continuar Assistindo"
             if (lastKnownTimeRef.current && lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
               hasSeekedInitialTimeRef.current = true;
-              const urlAlreadyCarriesTime = isSkinSupportedServerKey(selectedServerKey) && /[?&]t=[1-9]/.test(activeIframeUrlRef.current || "");
+              const urlAlreadyCarriesTime = urlAlreadyCarriesResumeTime(
+                selectedServerKey, activeIframeUrlRef.current, lastKnownTimeRef.current);
               try {
                 if (isOfflineMediaRef.current) {
                   window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
@@ -3279,6 +3284,12 @@ export function VideoPlayerModal({
       return;
     }
     isOfflineMediaRef.current = true;
+    // Arma a espera do seek de retomada já na montagem da ponte, antes
+    // do loadedmetadata/status dispararem PLAY no 0:00.
+    if (lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
+      offlineResumeSeekPendingRef.current = true;
+      offlinePlayAfterSeekRef.current = true;
+    }
 
     const video = localVideoRef.current;
     if (!video) return;
@@ -3318,13 +3329,19 @@ export function VideoPlayerModal({
       try {
         switch (cmd.type) {
           case "PLAY":
-            video.play().catch(() => {});
+            if (offlineResumeSeekPendingRef.current) {
+              offlinePlayAfterSeekRef.current = true;
+            } else {
+              video.play().catch(() => {});
+            }
             break;
           case "PAUSE":
             video.pause();
             break;
           case "TOGGLE_PLAY":
-            if (video.paused) {
+            if (offlineResumeSeekPendingRef.current) {
+              offlinePlayAfterSeekRef.current = true;
+            } else if (video.paused) {
               video.play().catch(() => {});
             } else {
               video.pause();
@@ -3410,6 +3427,8 @@ export function VideoPlayerModal({
       video.removeEventListener("loadedmetadata", onLoadedMetadataEv);
       window.removeEventListener("message", handleLocalCommand);
       clearInterval(statusInterval);
+      offlineResumeSeekPendingRef.current = false;
+      offlinePlayAfterSeekRef.current = false;
     };
   }, [isOfflineMediaUrl, activeIframeUrl]);
 
@@ -4261,19 +4280,41 @@ export function VideoPlayerModal({
                   key={`blob-${activeIframeUrl}-${transitionEpochRef.current}`}
                   ref={localVideoRef}
                   src={activeIframeUrl}
-                  autoPlay
                   playsInline
                   className="w-full h-full bg-black"
                   style={{
-                    objectFit: "contain",
+                    // Mesmo aspectRatio do iframe: cover preenche,
+                    // stretch estica, contain preserva.
+                    objectFit: aspectRatio === "cover" ? "cover" : aspectRatio === "stretch" ? "fill" : "contain",
                     width: "100%",
                     height: "100%",
+                    opacity: iframeVisible ? 1 : 0,
+                    transition: "opacity 0.5s ease",
                   }}
                   onPlay={() => {
+                    // Retomada ainda seekando: capa segura, sem revelar
+                    // frame do 0:00 antes do seek pousar.
+                    if (offlineResumeSeekPendingRef.current) return;
                     setPlayerSkinReady(true);
                     setIsLoading(false);
                     setIframeVisible(true);
                     playbackConfirmedRef.current = true;
+                  }}
+                  onSeeked={(e) => {
+                    if (!offlineResumeSeekPendingRef.current) return;
+                    offlineResumeSeekPendingRef.current = false;
+                    const vid = e.currentTarget;
+                    if (offlinePlayAfterSeekRef.current) {
+                      offlinePlayAfterSeekRef.current = false;
+                      vid.play().catch(() => {
+                        vid.muted = true;
+                        vid.play().then(() => {
+                          try {
+                            window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
+                          } catch {}
+                        }).catch(() => setAwaitingGesture(true));
+                      });
+                    }
                   }}
                   onError={(e: any) => {
                     console.error("[VideoPlayerModal] Erro no video offline (blob/file):", e);
@@ -4283,6 +4324,26 @@ export function VideoPlayerModal({
                   onLoadedMetadata={(e) => {
                     setPlayerSkinReady(true);
                     const vid = e.currentTarget;
+                    // Seek de retomada ANTES de revelar/play audível:
+                    // pausa, seeka sob a capa e só toca no 'seeked'.
+                    const resumeTarget = lastKnownTimeRef.current;
+                    if (vid && resumeTarget > 2 && !hasSeekedInitialTimeRef.current
+                        && Math.abs((vid.currentTime || 0) - resumeTarget) > 2) {
+                      offlineResumeSeekPendingRef.current = true;
+                      offlinePlayAfterSeekRef.current = true;
+                      try { vid.pause(); } catch {}
+                      try { vid.currentTime = Math.min(resumeTarget, vid.duration || resumeTarget); } catch {}
+                      // Segurança: seeked que nunca vem não prende na capa.
+                      window.setTimeout(() => {
+                        if (!offlineResumeSeekPendingRef.current) return;
+                        offlineResumeSeekPendingRef.current = false;
+                        if (offlinePlayAfterSeekRef.current) {
+                          offlinePlayAfterSeekRef.current = false;
+                          vid.play().catch(() => {});
+                        }
+                      }, 3000);
+                      return;
+                    }
                     if (vid && vid.paused) {
                       const p = vid.play();
                       if (p && typeof p.catch === "function") {

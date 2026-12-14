@@ -7,6 +7,7 @@ import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
+import { pipeUpstreamToResponse } from '../utils/proxyStream';
 export function createByseRouter(deps = { resolve: resolveByseStream, sources: getByseSources, tickets: getByseTickets, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }) {
   const router = Router();
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
@@ -150,8 +151,11 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       }
       res.status(upstream.status);
       for(const field of ['content-type','content-length','content-range','accept-ranges']){const value=upstream.headers.get(field);if(value)res.setHeader(field,value)}
-      const stream=Readable.fromWeb(upstream.body as any);stream.on('data',()=>arm(8000));arm(8000);
-      await new Promise<void>(resolve=>{stream.once('end',resolve);stream.once('error',()=>{res.destroy();resolve()});res.once('close',()=>{stream.destroy();resolve()});stream.pipe(res)});
+      const stream=Readable.fromWeb(upstream.body as any);
+      // Idle só esperando byte do upstream (arm-on-data + pipe derrubava
+      // cliente pausado/buffer cheio em 8s); timeout aborta o fetch.
+      clearTimeout(timer);
+      await pipeUpstreamToResponse(stream,res,{idleMs:8000,onTimeout:()=>ctl.abort()});
     } catch {
       const isClientCancellation = clientDisconnected || req.destroyed || res.destroyed || res.writableEnded;
       if (!isClientCancellation && !isScrub) {

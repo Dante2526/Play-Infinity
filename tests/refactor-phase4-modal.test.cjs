@@ -144,11 +144,14 @@ test('buildUrl: byse/vip/watchplay sanitizado/saimo/mixdrop/streamtape', () => {
   assert.equal(vip, '/api/vip-proxy-iframe?id=12345&s=2&e=3&name=Serie%20Teste'); // VIP sem ID de provedor aposentado
 
   // WatchPlay série: rota sanitizada same-origin v2 (o que o probe sonda),
-  // nunca iframe externo cru; episódio absoluto volta p/ temporada 1.
+  // nunca iframe externo cru; episódio absoluto (>50) só volta p/ T1 sem
+  // temporada >1 pedida — S2E140 é episódio real da T2.
   const watch = byKey(list, 'srv_watchplay').buildUrl('12345', 2, 3);
   assert.equal(watch, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/tvshow/12345/2/3')}`);
-  const watchAbs = byKey(list, 'srv_watchplay').buildUrl('12345', 2, 140);
+  const watchAbs = byKey(list, 'srv_watchplay').buildUrl('12345', 1, 140);
   assert.equal(watchAbs, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/tvshow/12345/1/140')}`);
+  const watchS2 = byKey(list, 'srv_watchplay').buildUrl('12345', 2, 140);
+  assert.equal(watchS2, `/api/watchplayer-stream?url=${encodeURIComponent('https://v2.watchplay.shop/tvshow/12345/2/140')}`);
 
   const saimo = byKey(list, 'srv_saimo_hls').buildUrl('12345', 2, 3);
   assert.match(saimo, /^\/api\/saimo-proxy-iframe\?id=12345&type=tv&prefer=hls&cb=\d+&s=2&e=3&t=95\.7$/);

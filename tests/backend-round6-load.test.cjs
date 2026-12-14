@@ -97,7 +97,7 @@ test('pipeUpstreamToResponse: idle-timeout destrói origem e resposta (fake cloc
   const source = new Readable({ read() {} }); // nunca manda byte
   const res = collectWritable();
   let timedOut = false;
-  pipeUpstreamToResponse(source, res, {
+  const done = pipeUpstreamToResponse(source, res, {
     idleMs: 15000,
     onTimeout: () => { timedOut = true; },
     setTimer: timers.setTimer,
@@ -105,6 +105,7 @@ test('pipeUpstreamToResponse: idle-timeout destrói origem e resposta (fake cloc
   });
   assert.equal(timers.size, 1);
   timers.fireAll();
+  await done;
   assert.equal(timedOut, true);
   assert.equal(source.destroyed, true);
   assert.equal(res.destroyed, true);
@@ -216,4 +217,98 @@ test('caches com teto em bytes: liveChunk e tmdb', () => {
   const src = read('server/utils/caches.ts');
   assert.match(src, /liveChunkCache[\s\S]*?maxSize: 8 \* 1024 \* 1024/);
   assert.match(src, /tmdbCache[\s\S]*?maxSize: 16 \* 1024 \* 1024/);
+});
+
+test('pipeUpstreamToResponse: cliente lento/pausado (backpressure) não é idle do upstream', async () => {
+  const { pipeUpstreamToResponse } = await loadUtils();
+  const timers = fakeTimers();
+  const source = Readable.from([Buffer.alloc(64, 1), Buffer.from('fim')]);
+  let releaseWrite = null;
+  const received = [];
+  const res = new Writable({
+    highWaterMark: 1,
+    write(chunk, _enc, cb) { received.push(Buffer.from(chunk)); releaseWrite = cb; },
+  });
+  let timedOut = false;
+  const done = pipeUpstreamToResponse(source, res, {
+    idleMs: 15000,
+    onTimeout: () => { timedOut = true; },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+  // Primeiro chunk escrito, write() retornou false: loop espera drain.
+  await new Promise(r => setImmediate(r));
+  assert.equal(received.length, 1);
+  assert.equal(timers.size, 0, 'nenhum relógio armado esperando drain do cliente');
+  timers.fireAll();
+  await new Promise(r => setImmediate(r));
+  assert.equal(timedOut, false);
+  assert.equal(source.destroyed, false);
+  assert.equal(res.destroyed, false);
+  // Cliente drena: o resto flui e termina normal.
+  releaseWrite();
+  await new Promise(r => setImmediate(r));
+  if (releaseWrite) releaseWrite();
+  await done;
+  assert.equal(Buffer.concat(received).length, 64 + 3);
+  assert.equal(timers.size, 0);
+});
+
+test('pipeUpstreamToResponse: upstream mudo no meio do stream derruba no idle', async () => {
+  const { pipeUpstreamToResponse } = await loadUtils();
+  const timers = fakeTimers();
+  const source = new Readable({ read() {} });
+  const res = collectWritable();
+  let timedOut = false;
+  const done = pipeUpstreamToResponse(source, res, {
+    idleMs: 15000,
+    onTimeout: () => { timedOut = true; },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+  source.push(Buffer.from('abc'));
+  await new Promise(r => setImmediate(r));
+  assert.equal(Buffer.concat(res.chunks).toString(), 'abc');
+  assert.equal(timers.size, 1, 'relógio armado esperando o próximo byte');
+  timers.fireAll();
+  await done;
+  assert.equal(timedOut, true);
+  assert.equal(source.destroyed, true);
+  assert.equal(res.destroyed, true);
+});
+
+test('pipeUpstreamToResponse: cliente fecha limpa origem e timer', async () => {
+  const { pipeUpstreamToResponse } = await loadUtils();
+  const timers = fakeTimers();
+  const source = new Readable({ read() {} });
+  const res = collectWritable();
+  const done = pipeUpstreamToResponse(source, res, {
+    idleMs: 15000,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+  res.destroy();
+  await done;
+  assert.equal(source.destroyed, true);
+  assert.equal(timers.size, 0);
+});
+
+test('wrapResponseBodyWithTimeout: chunk esperando consumidor não estoura idle', async () => {
+  const { wrapResponseBodyWithTimeout } = await loadUtils();
+  let controller;
+  const upstream = new ReadableStream({
+    start(c) { controller = c; c.enqueue(new TextEncoder().encode('a')); },
+  });
+  const wrapped = wrapResponseBodyWithTimeout(new Response(upstream), { idleTimeoutMs: 30 });
+  // Consumidor pausado por mais que o idle: o chunk 'a' já chegou do
+  // upstream e está na fila — não é upstream travado.
+  await new Promise(r => setTimeout(r, 70));
+  const reader = wrapped.body.getReader();
+  const first = await reader.read();
+  assert.equal(new TextDecoder().decode(first.value), 'a');
+  controller.enqueue(new TextEncoder().encode('b'));
+  controller.close();
+  const second = await reader.read();
+  assert.equal(new TextDecoder().decode(second.value), 'b');
+  assert.equal((await reader.read()).done, true);
 });

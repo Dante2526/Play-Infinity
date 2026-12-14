@@ -86,12 +86,35 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     }
   };
 
+  // Player em criação acessível ao dispose desde o `new shaka.Player()`:
+  // fechar/trocar canal durante attach()/load() destrói a instância em
+  // vez de vazar MediaSource/DRM no elemento reutilizado.
+  let currentPlayer: any = null;
+  const destroyingPlayers = new Set<any>();
+  const destroyPlayer = async (player: any): Promise<void> => {
+    if (!player || destroyingPlayers.has(player)) return;
+    destroyingPlayers.add(player);
+    if (currentPlayer === player) currentPlayer = null;
+    if ((video as any)._dashPlayer === player) delete (video as any)._dashPlayer;
+    try {
+      if (typeof player.destroy === 'function') await player.destroy();
+      else if (typeof player.reset === 'function') player.reset();
+    } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
+  };
+  let dashRetryStarted = false;
+
   const handleDashWaiting = () => { if (isActive) setIsBuffering(true); };
   const handleDashPlaying = () => { if (!isActive) return; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); noteStableLivePlayback(true); };
   const handleDashTimeUpdate = () => { if (!isActive) return; setIsLoading(false); setIsBuffering(false); noteStableLivePlayback(true); };
   const handleDashCanPlay = () => { if (!isActive) return; setIsLoading(false); setStreamHealth('online'); };
 
+  video.addEventListener('waiting', handleDashWaiting);
+  video.addEventListener('playing', handleDashPlaying);
+  video.addEventListener('timeupdate', handleDashTimeUpdate);
+  video.addEventListener('canplay', handleDashCanPlay);
+
   const startDash = async (attempt = 0): Promise<void> => {
+    let attemptPlayer: any = null;
     try {
       // 1. Busca o MPD URL + ClearKey do backend. Sem parâmetro canal NÃO
       // existe canal padrão: cair num fixo tocava o canal errado em
@@ -127,19 +150,27 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         throw new Error('Navegador sem suporte a Shaka Player / MPEG-DASH');
       }
       const player = new shaka.Player();
+      attemptPlayer = player;
+      currentPlayer = player;
       (video as any)._dashPlayer = player;
       await player.attach(video);
-      if (!isActive) return;
+      if (!isActive) { await destroyPlayer(player); return; }
 
       player.addEventListener('error', (e: any) => {
         if (!isActive) return;
         const cls = classifyDashError(e?.detail);
         console.warn('[LivePlayer] DASH error:', e?.detail || e);
         if (!cls.critical) return; // recuperável: Shaka se recupera sozinho
-        if (cls.manifestOrToken && attempt === 0) {
+        if (cls.manifestOrToken && attempt === 0 && !dashRetryStarted) {
           // Token/manifesto expirado: refetch uma vez antes de trocar.
-          try { void player.destroy(); } catch {}
-          void startDash(1);
+          // destroy é assíncrono (limpa MediaSource/DRM do mesmo
+          // elemento): aguardar antes do novo attach, senão o teardown
+          // do velho derruba o player novo.
+          dashRetryStarted = true;
+          void (async () => {
+            await destroyPlayer(player);
+            if (isActive) void startDash(1);
+          })();
           return;
         }
         triggerDashError(
@@ -186,13 +217,8 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       }
       player.configure(shakaConfig);
 
-      video.addEventListener('waiting', handleDashWaiting);
-      video.addEventListener('playing', handleDashPlaying);
-      video.addEventListener('timeupdate', handleDashTimeUpdate);
-      video.addEventListener('canplay', handleDashCanPlay);
-
       await player.load(data.mpd_url);
-      if (!isActive) return;
+      if (!isActive) { await destroyPlayer(player); return; }
       console.log(`[LivePlayer] DASH (Shaka) inicializado: ${data.mpd_url.substring(0, 80)}...`);
       setStreamHealth('online');
       setIsLoading(false);
@@ -200,21 +226,24 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       applyUserVolume(video);
       if (userPausedRef?.current) return;
       video.play().catch(() => {
+        if (!isActive) return;
         video.muted = true;
         setIsMuted(true);
         video.play().catch(() => {});
       });
     } catch (err: any) {
-      if (!isActive) return;
+      if (!isActive) {
+        if (attemptPlayer) await destroyPlayer(attemptPlayer);
+        return;
+      }
       console.error('[LivePlayer] DASH init error:', err);
       const msg = String(err?.message || err || '');
       const unsupported = /Shaka Player|MPEG-DASH|suporte/i.test(msg);
       const cls = classifyDashError(err);
-      if (!unsupported && attempt === 0 && (cls.manifestOrToken || /Backend retornou|MPD URL/i.test(msg))) {
-        if ((video as any)._dashPlayer) {
-          try { void (video as any)._dashPlayer.destroy(); } catch {}
-          delete (video as any)._dashPlayer;
-        }
+      if (!unsupported && attempt === 0 && !dashRetryStarted && (cls.manifestOrToken || /Backend retornou|MPD URL/i.test(msg))) {
+        dashRetryStarted = true;
+        await destroyPlayer(attemptPlayer ?? (video as any)._dashPlayer);
+        if (!isActive) return;
         return startDash(1);
       }
       triggerDashError(
@@ -269,14 +298,10 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     video.removeEventListener('playing', handleDashPlaying);
     video.removeEventListener('timeupdate', handleDashTimeUpdate);
     video.removeEventListener('canplay', handleDashCanPlay);
-    if ((video as any)._dashPlayer) {
-      const dp = (video as any)._dashPlayer;
-      delete (video as any)._dashPlayer;
-      try {
-        if (typeof dp.destroy === 'function') void dp.destroy();
-        else if (typeof dp.reset === 'function') dp.reset();
-      } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
-    }
+    // Inclui player ainda em criação (attach/load pendentes): a
+    // referência local existe desde o `new shaka.Player()`, antes de
+    // qualquer await concluir.
+    void destroyPlayer(currentPlayer ?? (video as any)._dashPlayer);
   };
   return dispose;
 }

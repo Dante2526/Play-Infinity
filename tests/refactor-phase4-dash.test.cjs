@@ -345,3 +345,20 @@ test('resetLiveDashPlayer: reset + delete, sem player é no-op', async () => {
   assert.equal(resets, 1);
   assert.equal(video._dashPlayer, undefined);
 });
+
+test('ciclo de vida Shaka: retry aguarda destroy, listeners uma vez, dispose destrói em criação', () => {
+  const src = read('src/services/liveDashEngine.ts');
+  // Listeners do <video> registrados uma vez fora do startDash.
+  assert.equal((src.match(/video\.addEventListener\('waiting'/g) || []).length, 1);
+  assert.equal((src.match(/video\.addEventListener\('timeupdate'/g) || []).length, 1);
+  // Retry (listener de erro e catch) aguarda o destroy antes do novo attach.
+  assert.match(src, /await destroyPlayer\(player\);\s*if \(isActive\) void startDash\(1\);/);
+  assert.match(src, /await destroyPlayer\(attemptPlayer \?\? \(video as any\)\._dashPlayer\);/);
+  assert.doesNotMatch(src, /void player\.destroy\(\)/);
+  // Fechar durante attach/load destrói a instância criada.
+  assert.match(src, /await player\.attach\(video\);\s*if \(!isActive\) \{ await destroyPlayer\(player\); return; \}/);
+  assert.match(src, /await player\.load\(data\.mpd_url\);\s*if \(!isActive\) \{ await destroyPlayer\(player\); return; \}/);
+  assert.match(src, /void destroyPlayer\(currentPlayer \?\? \(video as any\)\._dashPlayer\);/);
+  // destroy limpa _dashPlayer só se apontar pro destruído.
+  assert.match(src, /if \(\(video as any\)\._dashPlayer === player\) delete \(video as any\)\._dashPlayer;/);
+});

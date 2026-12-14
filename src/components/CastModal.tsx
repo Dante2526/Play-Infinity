@@ -157,7 +157,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         // Se MixDrop falhar, usa a API automática para testar WatchPlayer e VIP Player e pegar o que estiver online
         if (!gotMixdrop) {
           try {
-            const qs = `tmdbId=${mediaDetails.tmdbId}&imdbId=${mediaDetails.imdbId || ''}&mediaType=${mediaDetails.mediaType}&season=${mediaDetails.season || ''}&episode=${mediaDetails.episode || ''}`;
+            const qs = `tmdbId=${mediaDetails.tmdbId}&imdbId=${mediaDetails.imdbId || ''}&mediaType=${mediaDetails.mediaType}&season=${mediaDetails.season || ''}&episode=${mediaDetails.episode || ''}&name=${encodeURIComponent(title || '')}`;
             const serverRes = await fetchWithTimeout(`/api/find-cast-source?${qs}`, 25000);
             if (serverRes.ok) {
               const data = await serverRes.json();

@@ -249,7 +249,9 @@ test('wiring: skin carimba identidade no status e guarda o save; modal usa ref e
   assert.match(read('src/hooks/useSubtitleCues.ts'), /subtitleManuallyChosenRef/);
 
   const modal = read('src/components/VideoPlayerModal.tsx');
-  assert.match(modal, /activeIframeUrlRef\.current \|\| ""\)/);
+  // Decisão de suprimir SEEK lê a URL pelo ref (não closure stale) via
+  // urlAlreadyCarriesResumeTime — Watch/VIP não honram t e recebem SEEK.
+  assert.match(modal, /urlAlreadyCarriesResumeTime\(\s*\n?\s*selectedServerKey, activeIframeUrlRef\.current, target\)/);
   assert.doesNotMatch(modal, /test\(activeIframeUrl \|\| ""\)/);
   assert.match(modal, /extractEpoch !== serverSelectionEpochRef\.current/);
   const seasonHook = read('src/hooks/useSeasonEpisodes.ts');

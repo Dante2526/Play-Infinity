@@ -597,7 +597,8 @@ app.use(saimoLiveRouter);
   app.get(["/serie/:id/:season/:episode", "/filme/:id"], async (req, res) => {
     const { id, season, episode } = req.params;
     const type = req.path.startsWith("/serie") ? "tv" : "movie";
-    return res.redirect(`/api/myembed-stream?id=${id}&type=${type}&s=${season || 1}&e=${episode || 1}`);
+    const resumeT = Math.floor(Number(req.query.t) || 0);
+    return res.redirect(`/api/myembed-stream?id=${id}&type=${type}&s=${season || 1}&e=${episode || 1}${resumeT > 0 ? `&t=${resumeT}` : ""}`);
   });
 
   // Cache em memória para verificação de episódios disponíveis

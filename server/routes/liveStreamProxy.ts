@@ -283,13 +283,14 @@ const router = Router();
             while (true) {
               // Idle no sniff: corpo pingando/pendurado segurava a
               // requisição sem teto (timeout só cobria os headers).
+              let sniffTimer: ReturnType<typeof setTimeout> | undefined;
               const { done, value } = await Promise.race([
                 reader.read(),
                 new Promise<never>((_, reject) => {
-                  const timer = setTimeout(() => reject(new Error("upstream idle")), 8000);
-                  if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+                  sniffTimer = setTimeout(() => reject(new Error("upstream idle")), 8000);
+                  if (typeof (sniffTimer as any)?.unref === "function") (sniffTimer as any).unref();
                 }),
-              ]);
+              ]).finally(() => clearTimeout(sniffTimer));
               if (done) break;
               if (!value || value.byteLength === 0) continue;
               const buf = Buffer.from(value);

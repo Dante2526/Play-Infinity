@@ -24,8 +24,15 @@ router.get("/api/embedplay-direct", (_req, res) => {
 // PROXY DE REDIRECT PARA RESOLUCAO DE EPISODIOS ABSOLUTOS
 // Converte eps > 50 (ex: HxH ep 140) para o indice relativo (ex: S3E4)
 // ==========================================
+// t=<segundos> de retomada atravessa o redirect: descartá-lo fazia a
+// URL final perder a posição pedida (deep link/cliente antigo).
+const resumeTimeParam = (raw: unknown): string => {
+  const t = Math.floor(Number(raw) || 0);
+  return t > 0 ? `&t=${t}` : "";
+};
+
 router.get("/api/watchplay-proxy-iframe", async (req, res) => {
-  let { id, s, e } = req.query;
+  let { id, s, e, t } = req.query;
   let season = parseInt(s as string) || 1;
   let episode = parseInt(e as string) || 1;
 
@@ -39,11 +46,11 @@ router.get("/api/watchplay-proxy-iframe", async (req, res) => {
   // sanitizada same-origin, a mesma que o player atual usa e o probe sonda
   // — nunca mais para o iframe externo cru.
   const target = `https://v2.watchplay.shop/tvshow/${id}/${season}/${episode}`;
-  res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(target)}`);
+  res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(target)}${resumeTimeParam(t)}`);
   });
 
 router.get("/api/vip-proxy-iframe", async (req, res) => {
-  let { id, s, e, name } = req.query;
+  let { id, s, e, name, t } = req.query;
   let season = parseInt(s as string) || 1;
   let episode = parseInt(e as string) || 1;
 
@@ -54,7 +61,7 @@ router.get("/api/vip-proxy-iframe", async (req, res) => {
   }
 
   const nameParam = name ? `&name=${encodeURIComponent(name as string)}` : "";
-  res.redirect(`/api/myembed-stream?id=${id}&type=tv&s=${season}&e=${episode}${nameParam}&cb=${Date.now()}`);
+  res.redirect(`/api/myembed-stream?id=${id}&type=tv&s=${season}&e=${episode}${nameParam}${resumeTimeParam(t)}&cb=${Date.now()}`);
   });
 
   export default router;

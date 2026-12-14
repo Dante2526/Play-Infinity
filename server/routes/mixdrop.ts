@@ -15,6 +15,7 @@ import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { unpackDeanEdwards } from "../utils/packer";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { pipeUpstreamToResponse } from "../utils/proxyStream";
 
 type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
 const isMixdropCached = (value: unknown): value is MixdropCached => {
@@ -1334,30 +1335,17 @@ const router = Router();
         const sourceReadable = Readable.fromWeb(upstream.body);
         // Idle-timeout do corpo: o teto de 60s cobre só os headers
         // (clearTimeout acima); CDN que para de mandar bytes sem fechar
-        // segurava o download pra sempre. 30s sem chunk = aborta.
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        const armIdle = () => {
-          clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            controller.abort();
-            try { sourceReadable.destroy(); } catch {}
-            if (!res.writableEnded) res.destroy();
-          }, 30000);
-          if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
-        };
-        armIdle();
-        sourceReadable.on("data", armIdle);
-        sourceReadable.on("end", () => clearTimeout(idleTimer));
-        res.once("close", () => clearTimeout(idleTimer));
-        // pipe() não propaga 'error' da origem: um reset da CDN deve finalizar a
-        // resposta mesmo sem os bytes prometidos (evita travamento + mismatch).
-        sourceReadable.on("error", () => {
-          clearTimeout(idleTimer);
-          if (res.writableEnded) return;
-          if (upstream.status === 206) res.destroy();
-          else res.end();
+        // segurava o download pra sempre. 30s sem chunk do UPSTREAM =
+        // aborta — o relógio não corre esperando o cliente drenar
+        // (download pausado/buffer cheio não é CDN travada; o
+        // arm-on-data anterior derrubava download saudável em 30s).
+        // Erro da origem: 206 destrói (não fingir corpo completo),
+        // 200 encerra com end() mesmo sem os bytes prometidos.
+        pipeUpstreamToResponse(sourceReadable, res, {
+          idleMs: 30000,
+          onTimeout: () => controller.abort(),
+          endOnError: upstream.status !== 206,
         });
-        sourceReadable.pipe(res);
       } catch (proxyErr: any) {
         clearTimeout(timeoutId);
         console.error("[MixDrop Download Proxy Error]:", proxyErr);

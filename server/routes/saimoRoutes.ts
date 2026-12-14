@@ -10,6 +10,7 @@ import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../uti
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
+import { pipeUpstreamToResponse } from "../utils/proxyStream";
 
 export const saimoRouter = Router();
 
@@ -460,35 +461,13 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     if (upstream.body) {
       const bodyAny = upstream.body as any;
       const nodeStream = typeof bodyAny.pipe === "function" ? bodyAny : Readable.fromWeb(upstream.body as any);
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
-      const clearIdle = () => { clearTimeout(timer); clearTimeout(idleTimer); };
-      const armIdle = () => {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          controller.abort();
-          try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
-          try { if (typeof res.destroy === "function") res.destroy(); } catch {}
-        }, 15000);
-        if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
-      };
       clearTimeout(timer);
-      armIdle();
-      if (typeof nodeStream.on === "function") {
-        nodeStream.on("data", armIdle);
-        nodeStream.on("end", clearIdle);
-        nodeStream.on("error", () => { clearIdle(); try { if (typeof res.destroy === "function") res.destroy(); } catch {} });
-      }
-      nodeStream.pipe(res);
-      const cleanupOnClose = () => {
-        clearIdle();
-        try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
-      };
-      if (typeof res.once === "function") {
-        res.once("finish", clearIdle);
-        res.once("close", cleanupOnClose);
-      } else if (typeof req.on === "function") {
-        req.on("close", cleanupOnClose);
-      }
+      // Idle só esperando byte do upstream, nunca no drain do cliente
+      // (arm-on-data derrubava segmento com cliente pausado/buffer cheio).
+      pipeUpstreamToResponse(nodeStream, res, {
+        idleMs: 15000,
+        onTimeout: () => controller.abort(),
+      });
       return;
     }
     clearTimeout(timer);
@@ -1214,8 +1193,8 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
           return;
         }
         // Idle-timeout só esperando bytes do upstream (reader.read), nunca
-        // no drain de cliente lento — padrão MixDrop. Fallback pipe pra
-        // corpos sem getReader (mocks/legado), com o timer antigo.
+        // no drain de cliente lento. Fallback pipeUpstreamToResponse pra
+        // corpos sem getReader (mocks/legado), mesmo modelo de idle.
         if (typeof bodyAny.getReader === "function" && typeof (res as any).write === "function") {
           const reader = bodyAny.getReader();
           const client = new AbortController();
@@ -1255,39 +1234,11 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         const nodeStream: any = typeof bodyAny.pipe === "function"
           ? bodyAny
           : Readable.fromWeb(upstreamRes.body as any);
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        const clearIdle = () => clearTimeout(idleTimer);
-        const armIdle = () => {
-          clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            timeoutCtrl.abort();
-            try { if (typeof nodeStream.destroy === "function") nodeStream.destroy(); } catch {}
-            try { if (typeof res.destroy === "function") res.destroy(); } catch {}
-          }, 15000);
-          if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
-        };
-        armIdle();
-        if (typeof nodeStream.on === "function") {
-          nodeStream.on("data", armIdle);
-          nodeStream.on("end", clearIdle);
-          nodeStream.on("error", () => {
-            clearIdle();
-            try { if (typeof res.destroy === "function") res.destroy(); } catch {}
-          });
-        }
-        nodeStream.pipe(res);
-        const cleanupOnClose = () => {
-          clearIdle();
-          try {
-            if (typeof nodeStream.destroy === "function") nodeStream.destroy();
-          } catch {}
-        };
-        if (typeof res.once === "function") {
-          res.once("finish", clearIdle);
-          res.once("close", cleanupOnClose);
-        } else if (typeof req.on === "function") {
-          req.on("close", cleanupOnClose);
-        }
+        // Mesmo modelo do reader acima: idle só no upstream.
+        pipeUpstreamToResponse(nodeStream, res, {
+          idleMs: 15000,
+          onTimeout: () => timeoutCtrl.abort(),
+        });
         return;
       }
       markSourceFailed(streamUrl);

@@ -752,6 +752,47 @@
   }
 
   /* ================================================================
+   * BUFFER RANGES (puro, testável)
+   * ================================================================ */
+
+  /** Segundos de buffer à frente de `t`. Fora de qualquer range = 0:
+   *  usar o fim do último range mentia (buffer [1800..1836], t=600 →
+   *  1236s "à frente") e o scheduler nunca carregava a janela do ponto
+   *  atual — seek pra trás congelava em seeking eterno. */
+  function bufferedAheadOf(ranges, t) {
+    for (let i = 0; i < ranges.length; i++) {
+      if (t >= ranges[i].start - 0.1 && t <= ranges[i].end + 0.1) {
+        return Math.max(0, ranges[i].end - t);
+      }
+    }
+    return 0;
+  }
+
+  /** Plano de poda pra liberar quota do SourceBuffer: remove ranges
+   *  distantes de `t` (atrás além de keepBehind — com trim parcial do
+   *  range atual — e blocos futuros além de keepAhead, restos de seeks),
+   *  preservando o range atual e o próximo imediato. Retorna [[ini,fim]]. */
+  function planEvictionRanges(ranges, t, keepBehind, keepAhead) {
+    const removals = [];
+    let currentIdx = -1, nextIdx = -1;
+    for (let i = 0; i < ranges.length; i++) {
+      if (t >= ranges[i].start - 0.1 && t <= ranges[i].end + 0.1) currentIdx = i;
+      else if (nextIdx < 0 && ranges[i].start > t) nextIdx = i;
+    }
+    for (let i = 0; i < ranges.length; i++) {
+      const r = ranges[i];
+      if (i === currentIdx) {
+        if (r.start < t - keepBehind) removals.push([r.start, t - keepBehind]);
+      } else if (r.end <= t - keepBehind) {
+        removals.push([r.start, r.end]);
+      } else if (i !== nextIdx && r.start > t + keepAhead) {
+        removals.push([r.start, r.end]);
+      }
+    }
+    return removals;
+  }
+
+  /* ================================================================
    * ENGINE (browser)
    * ================================================================ */
 
@@ -804,6 +845,9 @@
     let resetLoopCount = 0;
     let lastLoopMarkTime = 0;
     let initSegmentBytes = null;
+    let pendingRemovals = []; // podas sb.remove() aguardando updateend (uma por vez)
+    let quotaAttempts = 0; // QuotaExceeded consecutivos sem append bem-sucedido
+    let lastSbOp = null; // 'append' | 'remove' — updateend de remoção não zera quotaAttempts
     const listeners = [];
 
     const on = function (ev, fn, el) { (el || video).addEventListener(ev, fn); listeners.push([ev, fn, el || video]); };
@@ -1143,6 +1187,9 @@
             }
           }
         }
+        if (lastSbOp === 'append') quotaAttempts = 0; // append vingou: quota resolvida
+        lastSbOp = null;
+        if (processRemovals()) return; // poda em curso: retry do append vem no próximo updateend
         pump();
         maybeEos();
       } catch (err) {
@@ -1150,18 +1197,83 @@
       }
     }
 
+    function rangesSnapshot() {
+      const out = [];
+      try {
+        if (sb && sb.buffered) {
+          for (let i = 0; i < sb.buffered.length; i++) {
+            out.push({ start: sb.buffered.start(i), end: sb.buffered.end(i) });
+          }
+        }
+      } catch (e) {}
+      return out;
+    }
+
+    /** Executa a próxima poda pendente (sb.remove é assíncrono e não pode
+     *  rodar com sb.updating). Retorna true se uma remoção foi disparada —
+     *  o retry do append acontece no updateend dela. */
+    function processRemovals() {
+      if (!sb || sb.updating || engine.destroyed) return false;
+      while (pendingRemovals.length) {
+        const r = pendingRemovals.shift();
+        try {
+          log('evict [' + r[0].toFixed(1) + ',' + r[1].toFixed(1) + ')');
+          lastSbOp = 'remove';
+          sb.remove(r[0], r[1]);
+          return true;
+        } catch (e) {
+          lastSbOp = null;
+          log('evict THROW: ' + (e && e.message));
+        }
+      }
+      return false;
+    }
+
     function pump() {
       if (!sb || sb.updating || !appendQueue.length || engine.destroyed) return;
+      if (processRemovals()) return; // poda pendente primeiro; append retenta no updateend
       const bytes = appendQueue.shift();
       log('append ' + bytes.length + 'B (queue ' + appendQueue.length + ')');
       try {
         const ab = bytes.buffer
           ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
           : bytes;
+        lastSbOp = 'append';
         sb.appendBuffer(ab);
       } catch (e) {
+        lastSbOp = null;
         log('append THROW: ' + e.message);
-        if (opts.onFatal) opts.onFatal('mse_append_failed');
+        const isQuota = e && (e.name === 'QuotaExceededError' || /quota/i.test(e.message || ''));
+        if (!isQuota) {
+          if (opts.onFatal) opts.onFatal('mse_append_failed');
+          return;
+        }
+        // QuotaExceeded NÃO é fatal (TV/celular com buffer MSE curto, ou
+        // blocos futuros deixados por seeks): devolve o bloco pra frente da
+        // fila, poda ranges distantes e retenta no updateend da remoção.
+        // Teto de tentativas sem progresso: se nem podando couber, aí sim
+        // cai pro fallback nativo em vez de loopar.
+        appendQueue.unshift(bytes);
+        quotaAttempts++;
+        const focus = pendingRestore !== null ? pendingRestore : (video.currentTime || 0);
+        const ranges = rangesSnapshot();
+        let plan = planEvictionRanges(ranges, focus, opts.keepBehind, opts.bufferAhead + opts.segmentSeconds);
+        if (!plan.length) {
+          // Nada distante pra podar: aperta atrás/futuro ao mínimo útil.
+          plan = planEvictionRanges(ranges, focus, Math.min(opts.keepBehind, 10), opts.segmentSeconds);
+        }
+        if (quotaAttempts > 5 || !plan.length) {
+          log('quota sem saída após ' + quotaAttempts + ' tentativas — fatal');
+          if (opts.onFatal) opts.onFatal('mse_append_failed');
+          return;
+        }
+        log('quota: podando ' + plan.length + ' range(s), tentativa ' + quotaAttempts);
+        pendingRemovals.push.apply(pendingRemovals, plan);
+        if (!processRemovals()) {
+          // remove() não disparou (sb ocupado/erro): tenta de novo no
+          // próximo updateend; sem updateend vindo, o watchdog re-dispara.
+          setTimeout(function () { if (!engine.destroyed) { if (!processRemovals()) pump(); } }, 250);
+        }
       }
     }
 
@@ -1186,14 +1298,9 @@
     function bufferedAhead() {
       if (!sb) return 0;
       try {
-        if (!sb.buffered || !sb.buffered.length) return 0;
-        const t = video.currentTime;
-        for (let i = 0; i < sb.buffered.length; i++) {
-          if (t >= sb.buffered.start(i) - 0.1 && t <= sb.buffered.end(i) + 0.1) {
-            return Math.max(0, sb.buffered.end(i) - t);
-          }
-        }
-        return Math.max(0, sb.buffered.end(sb.buffered.length - 1) - t);
+        // Fora de qualquer range = 0 (ver bufferedAheadOf): o fallback
+        // antigo (fim do último range - t) congelava o seek pra trás.
+        return bufferedAheadOf(rangesSnapshot(), video.currentTime);
       } catch (e) {
         return 0;
       }
@@ -1309,6 +1416,7 @@
 
         // Descarta blocos antigos enfileirados
         appendQueue.length = 0;
+        pendingRemovals.length = 0;
         eosQueued = false;
 
         // Encontra o GOP alinhado por keyframe que cobre o tempo solicitado
@@ -1347,6 +1455,8 @@
         try { oldSb.abort(); } catch (e) {}
       }
       appendQueue.length = 0;
+      pendingRemovals.length = 0;
+      quotaAttempts = 0;
       eosQueued = false;
       lastAppendedEndSec = 0;
       const t0 = Math.max(0, startAt || 0);
@@ -1383,14 +1493,25 @@
     function evictAndWatchdog() {
       if (engine.destroyed || !sb) return;
       const now = Date.now();
+      // Poda pendente sem updateend vindo (remove que falhou/foi limpo):
+      // re-dispara; se nada disparar, o pump retenta o append (teto de
+      // quotaAttempts impede loop).
+      if (pendingRemovals.length && !sb.updating && !processRemovals()) pump();
       try {
-        if (now - lastEvict > 5000 && sb && sb.buffered && sb.buffered.length && !sb.updating) {
-          const start = sb.buffered.start(0);
-          if (video.currentTime - start > opts.keepBehind) {
-            try {
-              sb.remove(start, Math.max(start, video.currentTime - opts.keepBehind + 10));
-              lastEvict = now;
-            } catch (e) {}
+        if (now - lastEvict > 5000 && sb && sb.buffered && sb.buffered.length && !sb.updating && !pendingRemovals.length) {
+          // Atrás além do keepBehind E blocos futuros bem distantes (restos
+          // de seek pra frente) — sem isso a quota estoura no meio do filme.
+          // Futuro só poda longe (≥180s) e nunca durante restore/seek, pra
+          // não apagar a janela pré-carregada do alvo.
+          const curT = video.currentTime || 0;
+          const keepAhead = (restoring || pendingRestore !== null || video.seeking)
+            ? Infinity
+            : Math.max(180, opts.bufferAhead * 4);
+          const plan = planEvictionRanges(rangesSnapshot(), curT, opts.keepBehind, keepAhead);
+          if (plan.length) {
+            pendingRemovals.push.apply(pendingRemovals, plan);
+            lastEvict = now;
+            processRemovals();
           }
         }
       } catch (e) {}
@@ -1478,6 +1599,7 @@
       ms = null;
       objectUrl = null;
       appendQueue.length = 0;
+      pendingRemovals.length = 0;
     }
 
     // ---------- boot ----------
@@ -1527,6 +1649,8 @@
     firstSampleAtOrAfter: firstSampleAtOrAfter,
     planWindow: planWindow,
     syncsOf: syncsOf,
+    _bufferedAheadOf: bufferedAheadOf,
+    _planEvictionRanges: planEvictionRanges,
     _BoxWriter: BoxWriter,
   };
 

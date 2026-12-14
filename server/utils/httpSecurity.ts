@@ -130,9 +130,15 @@ export function wrapResponseBodyWithTimeout(res: Response, opts: BodyTimeoutOpti
       armIdle();
     },
     async pull(controller) {
+      // Relógio de idle só enquanto esperamos byte do upstream: arma
+      // no pull e desarma assim que o read resolve. Deixar armado
+      // entre pulls punia consumidor lento/pausado (backpressure a
+      // jusante) como se o upstream tivesse travado.
       armIdle();
       try {
         const { done, value } = await reader.read();
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = null;
         if (settled) return;
         if (done) {
           cleanup();

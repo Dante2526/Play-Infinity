@@ -345,3 +345,77 @@ html.pi-high-contrast *:focus-visible {
     transition: none !important;
   }
 }
+
+/* Troca de aba na barra inferior: pop de fogo no ícone que vira ativo
+   (anéis de chama + faíscas subindo, laranja Play Infinity). Roda uma
+   vez por troca — NavItem remonta o burst e limpa em 750ms. Adaptado
+   da barra do Flow Finance, sem o shrink-to-bubble. */
+@keyframes pi-nav-icon-pop {
+  0% { transform: scale(0.55) rotate(-10deg); }
+  45% { transform: scale(1.28) rotate(4deg); }
+  70% { transform: scale(0.94) rotate(-2deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+@keyframes pi-nav-flame-ring {
+  0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.65; }
+  100% { transform: translate(-50%, -50%) scale(2.4); opacity: 0; }
+}
+
+@keyframes pi-nav-ember {
+  0% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(calc(-50% + var(--ember-x, 0px)), calc(-50% + var(--ember-y, -26px))) scale(0.15);
+    opacity: 0;
+  }
+}
+
+.pi-nav-icon-pop {
+  animation: pi-nav-icon-pop 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  filter: drop-shadow(0 0 6px #f97316);
+}
+
+.pi-nav-flame-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 9999px;
+  border: 2px solid #f97316;
+  pointer-events: none;
+  animation: pi-nav-flame-ring 0.6s ease-out both;
+}
+
+.pi-nav-flame-ring-delayed {
+  border-color: #ea580c;
+  animation-delay: 0.12s;
+}
+
+.pi-nav-ember {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #f97316;
+  box-shadow: 0 0 6px 1px #f97316;
+  pointer-events: none;
+  animation: pi-nav-ember 0.65s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pi-nav-icon-pop,
+  .pi-nav-flame-ring,
+  .pi-nav-ember {
+    animation: none;
+  }
+  .pi-nav-flame-ring,
+  .pi-nav-ember {
+    opacity: 0;
+  }
+}

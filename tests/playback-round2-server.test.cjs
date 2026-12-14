@@ -387,5 +387,6 @@ test('4b/5a: MixDrop outcome transitório e idle do download', () => {
   const src = read('server/routes/mixdrop.ts');
   assert.ok(src.includes('outcome.transient ? { busy: true as const } : null'), 'busy chega ao pool');
   assert.ok(src.includes('negativeUntil - Date.now() <= 60000'), 'negativo transitório ≠ deletado');
-  assert.ok(src.includes('sourceReadable.on("data", armIdle)'), 'idle-timeout no corpo do download');
+  assert.ok(src.includes('pipeUpstreamToResponse(sourceReadable, res, {'), 'idle-timeout no corpo do download');
+  assert.ok(!src.includes('sourceReadable.on("data", armIdle)'), 'sem arm-on-data (cliente pausado não derruba download)');
 });

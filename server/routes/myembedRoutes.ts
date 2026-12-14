@@ -469,16 +469,35 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       // o vídeo começa a carregar — o clique do usuário no catálogo conta como
       // gesto e propaga para o iframe dentro de ~1s.
 
-      var _autoUnmuted = false;
+      // Controle do usuário sobre som: qualquer comando de volume/mute da
+      // skin (ou gesto direto no iframe) desliga o unmute automático pra
+      // sempre nesta fonte — mutar ou baixar pra <10% é escolha, não erro
+      // a "restaurar". Sem watchdog de volume.
+      var _userVolumeControl = false;
+      var _autoplayMutedNotified = false;
+      function markUserVolumeControl() { _userVolumeControl = true; }
+      window.addEventListener("pointerdown", markUserVolumeControl, true);
+      window.addEventListener("keydown", markUserVolumeControl, true);
+
+      function notifyAutoplayMuted() {
+        if (_autoplayMutedNotified) return;
+        _autoplayMutedNotified = true;
+        try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+      }
 
       function tryUnmute() {
+        if (_userVolumeControl) return;
         var v = art.video || document.querySelector("video");
-        if (!v) return;
+        if (!v || !v.muted) return;
+        // Sem gesto do usuário, desmutar autoplay mudo faz Chrome/Safari/
+        // WebView pausarem o vídeo em silêncio. Mantém mudo tocando e
+        // avisa a skin (banner "toque para som" → SET_MUTED false).
+        var ua = navigator.userActivation;
+        if (ua && !ua.hasBeenActive) { notifyAutoplayMuted(); return; }
         try {
+          // Só desmuta: nunca sobrescreve o volume (escolhido ou salvo).
           v.muted = false;
-          v.volume = 1;
-          if (art) { art.muted = false; art.volume = 1; }
-          _autoUnmuted = true;
+          if (art) { art.muted = false; }
         } catch(e) {}
         sendStatus();
       }
@@ -490,81 +509,105 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           var p = v.play();
           if (p && typeof p.catch === "function") {
             p.catch(function() {
-              // Se play() falhou (bloqueio de autoplay), mantém muted e tenta com muted=true
-              try { v.muted = true; v.play().catch(function() {}); } catch(e) {}
+              // Autoplay com som bloqueado: toca mudo e avisa a skin,
+              // sem pausar nem forçar unmute depois.
+              try {
+                v.muted = true;
+                if (art) { art.muted = true; }
+                notifyAutoplayMuted();
+                v.play().catch(function() {});
+              } catch(e) {}
             });
           }
         } catch(e) {}
       }
 
-      // Tenta desmutar em múltiplos momentos para garantir que o som não se perca
+      // Tentativas iniciais limitadas (eventos + timeouts curtos), todas
+      // desligadas pelo primeiro comando/gesto de volume do usuário.
       art.on("video:loadeddata",    function() { tryUnmute(); tryAutoPlay(); });
       art.on("video:canplay",       function() { tryUnmute(); tryAutoPlay(); });
       art.on("video:canplaythrough",function() { tryUnmute(); });
       art.on("video:playing",       function() { tryUnmute(); });
       art.on("video:play",          function() { tryUnmute(); });
 
-      // Timeouts escalonados — garante unmute mesmo se os eventos forem lentos
       setTimeout(function() { tryUnmute(); tryAutoPlay(); }, 100);
       setTimeout(function() { tryUnmute(); tryAutoPlay(); }, 500);
       setTimeout(function() { tryUnmute(); }, 1500);
       setTimeout(function() { tryUnmute(); }, 3000);
 
-      // Watchdog: verifica a cada 3s se o volume caiu e restaura
-      setInterval(function() {
-        var v = art.video || document.querySelector("video");
-        if (!v || v.paused) return;
-        if (v.muted || v.volume < 0.1) {
-          tryUnmute();
-        }
-      }, 3000);
-
       setInterval(sendStatus, 250);
 
+      // Watchdog de seek: só OBSERVA. startLoad() a cada 400ms abortava o
+      // download do fragmento e recomeçava do zero, sabotando seek >4s em
+      // rede comum. Recuperação tardia ÚNICA: >2,8s sem progresso nenhum
+      // (buffered não avança, posição não anda) → um startLoad no alvo
+      // (+ re-seek se nem pousou perto). Seek novo substitui o watchdog.
       var myembedSeekStallWatchdog = null;
+      var _lastSeekStartLoad = { target: -1, at: 0 };
+      function startLoadOnceForSeek(hls, target) {
+        // Modal manda SEEK + SEEK_ABSOLUTE juntos: segundo startLoad no
+        // mesmo alvo abortaria o fragmento que o primeiro pediu.
+        var nowMs = Date.now();
+        if (Math.abs(_lastSeekStartLoad.target - target) < 0.5 && nowMs - _lastSeekStartLoad.at < 1500) return;
+        _lastSeekStartLoad = { target: target, at: nowMs };
+        try { hls.startLoad(target); } catch(err) {}
+      }
       function monitorMyembedSeekProgress(targetTime) {
         if (myembedSeekStallWatchdog) clearInterval(myembedSeekStallWatchdog);
-        var checkCount = 0;
-        var lastPos = targetTime;
+        var startedAt = Date.now();
+        var lastProgressAt = startedAt;
+        var lastCur = null;
+        var lastBufferedEnd = -1;
+        var recovered = false;
         myembedSeekStallWatchdog = setInterval(function() {
-          checkCount++;
           var v = art.video || document.querySelector("video");
+          var nowMs = Date.now();
           if (!v) {
-            if (checkCount > 10) clearInterval(myembedSeekStallWatchdog);
+            if (nowMs - startedAt > 10000) clearInterval(myembedSeekStallWatchdog);
             return;
           }
-          if (Math.abs(v.currentTime - lastPos) > 0.15) {
-            clearInterval(myembedSeekStallWatchdog);
-            return;
-          }
-          // Verifica se a posição de seek já está no buffer de memória
-          var isBuffered = false;
+          var cur = v.currentTime || 0;
+          var bufferedEnd = -1;
+          var curBuffered = false;
           if (v.buffered && v.buffered.length > 0) {
             for (var b = 0; b < v.buffered.length; b++) {
-              if (v.currentTime >= v.buffered.start(b) - 0.2 && v.currentTime <= v.buffered.end(b) + 0.2) {
-                isBuffered = true;
-                break;
-              }
+              bufferedEnd = Math.max(bufferedEnd, v.buffered.end(b));
+              if (cur >= v.buffered.start(b) - 0.2 && cur <= v.buffered.end(b) + 0.2) curBuffered = true;
             }
           }
-          // Se já está no buffer mas travou em gap de keyframe
-          if (isBuffered && checkCount >= 3) {
-            try {
-              v.currentTime = v.currentTime + 0.12;
-            } catch(err) {}
+          var landed = Math.abs(cur - targetTime) <= 1.5;
+          var progressing = (lastCur !== null && Math.abs(cur - lastCur) > 0.1) ||
+            bufferedEnd > lastBufferedEnd + 0.1;
+          if (progressing) lastProgressAt = nowMs;
+          lastCur = cur;
+          lastBufferedEnd = Math.max(lastBufferedEnd, bufferedEnd);
+
+          // Pousou no alvo e está andando (ou pausado no alvo): fim.
+          if (landed && (progressing || v.paused)) {
+            clearInterval(myembedSeekStallWatchdog);
+            return;
+          }
+          // No buffer mas travado em gap de keyframe: empurrão único.
+          if (landed && curBuffered && !v.paused && nowMs - startedAt >= 1200 && nowMs - lastProgressAt >= 1200) {
+            try { v.currentTime = cur + 0.12; } catch(err) {}
             v.play().catch(function() {});
             clearInterval(myembedSeekStallWatchdog);
             return;
           }
-          // Se ainda está baixando, apenas garante que o HLS está carregando o segmento
-          if (art && art.hls && typeof art.hls.startLoad === "function") {
-            try { art.hls.startLoad(targetTime); } catch(err) {}
+          // Recuperação tardia única, só sem progresso por >2,8s.
+          if (!recovered && nowMs - lastProgressAt > 2800) {
+            recovered = true;
+            if (!landed && !v.seeking) {
+              if (art) { try { art.seek = targetTime; } catch(err) {} }
+              try { v.currentTime = targetTime; } catch(err) {}
+            }
+            if (art && art.hls && typeof art.hls.startLoad === "function") {
+              _lastSeekStartLoad = { target: targetTime, at: nowMs };
+              try { art.hls.startLoad(targetTime); } catch(err) {}
+            }
+            if (!v.paused) v.play().catch(function() {});
           }
-          if (!v.paused) {
-            v.play().catch(function() {});
-          }
-          lastPos = v.currentTime;
-          if (checkCount > 10) clearInterval(myembedSeekStallWatchdog);
+          if (nowMs - startedAt > 10000) clearInterval(myembedSeekStallWatchdog);
         }, 400);
       }
 
@@ -642,7 +685,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 try { art.seek = t; } catch(err) {}
                 try { art.currentTime = t; } catch(err) {}
                 if (art.hls && typeof art.hls.startLoad === "function") {
-                  try { art.hls.startLoad(t); } catch(err) {}
+                  startLoadOnceForSeek(art.hls, t);
                 }
               }
               if (v) {
@@ -664,7 +707,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               : Math.max(0, Math.min(curTime + delta, maxDur));
             if (art) {
               if (art.hls && typeof art.hls.startLoad === "function") {
-                try { art.hls.startLoad(newTarget); } catch(err) {}
+                startLoadOnceForSeek(art.hls, newTarget);
               }
               try { art.seek = newTarget; } catch(err) {}
               try { art.currentTime = newTarget; } catch(err) {}
@@ -696,6 +739,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             break;
           case "SET_VOLUME":
           case "setVolume":
+            markUserVolumeControl();
             if (typeof e.data.volume === "number") {
               if (art) art.volume = e.data.volume;
               if (v) v.volume = e.data.volume;
@@ -704,6 +748,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             break;
           case "SET_MUTED":
           case "setMuted":
+            markUserVolumeControl();
             var shouldMute = !!e.data.muted;
             if (art) art.muted = shouldMute;
             if (v) v.muted = shouldMute;

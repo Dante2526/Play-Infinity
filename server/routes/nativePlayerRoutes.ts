@@ -21,6 +21,9 @@ router.get("/api/native-player", async (req, res) => {
   // JSON.stringify + escape de <: encodeURIComponent NÃO escapa apóstrofo
   // e a URL era injetada entre aspas simples (XSS same-origin).
   const encodedUrl = JSON.stringify(videoUrl).replace(/</g, "\\u003c");
+  // t=<segundos> de retomada (mesmo contrato dos demais wrappers):
+  // seek inicial sob o loader, antes de revelar/tocar audível.
+  const initialTime = Math.max(0, Math.floor(Number(req.query.t) || 0));
 
   const html = `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -38,7 +41,7 @@ router.get("/api/native-player", async (req, res) => {
 </head>
 <body>
   <div id="loader"><div class="spinner"></div></div>
-  <video id="native-video" playsinline autoplay></video>
+  <video id="native-video" playsinline${initialTime > 2 ? "" : " autoplay"}></video>
   <script>
     var video = document.getElementById('native-video');
     var loader = document.getElementById('loader');
@@ -53,7 +56,9 @@ router.get("/api/native-player", async (req, res) => {
           paused: video.paused,
           muted: video.muted,
           volume: video.volume,
-          buffered: video.buffered && video.buffered.length > 0 ? (video.buffered.end(video.buffered.length - 1) / Math.max(video.duration || 1, 1)) * 100 : 0,
+          buffered: video.buffered && video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : 0,
+          buffering: (video.readyState < 2 && !(video.duration > 0) && !(video.currentTime > 0)) || (video.readyState < 3 && !video.paused),
+          playbackRate: video.playbackRate || 1,
           readyState: video.readyState,
           videoWidth: video.videoWidth || 0,
           videoHeight: video.videoHeight || 0,
@@ -61,8 +66,9 @@ router.get("/api/native-player", async (req, res) => {
       }, '*');
     }
 
+    var initialTime = ${initialTime};
+    var resumeSeekPending = initialTime > 2;
     function initVideo(src) {
-      loader.style.display = 'none';
       video.src = src;
       video.addEventListener('play', sendStatus);
       video.addEventListener('pause', sendStatus);
@@ -71,7 +77,38 @@ router.get("/api/native-player", async (req, res) => {
       video.addEventListener('volumechange', sendStatus);
       video.addEventListener('progress', sendStatus);
       video.addEventListener('seeking', sendStatus);
-      video.addEventListener('seeked', sendStatus);
+      video.addEventListener('seeked', function() {
+        if (resumeSeekPending) {
+          resumeSeekPending = false;
+          loader.style.display = 'none';
+          video.play().catch(function(){});
+        }
+        sendStatus();
+      });
+      video.addEventListener('waiting', sendStatus);
+      video.addEventListener('canplay', sendStatus);
+      video.addEventListener('playing', sendStatus);
+      video.addEventListener('ratechange', sendStatus);
+      video.addEventListener('ended', function() {
+        sendStatus();
+        window.parent.postMessage({ type: 'WATCHPLAY_VIDEO_ENDED' }, '*');
+      });
+      video.addEventListener('loadedmetadata', function() {
+        if (resumeSeekPending) {
+          try { video.pause(); } catch(e) {}
+          try { video.currentTime = Math.min(initialTime, video.duration || initialTime); } catch(e) {}
+          // Segurança: seeked que nunca vem não prende no loader.
+          setTimeout(function() {
+            if (!resumeSeekPending) return;
+            resumeSeekPending = false;
+            loader.style.display = 'none';
+            video.play().catch(function(){});
+          }, 3000);
+        } else {
+          loader.style.display = 'none';
+        }
+        sendStatus();
+      });
       video.addEventListener('error', function() {
         window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'native_src_error' }, '*');
       });
@@ -154,6 +191,9 @@ router.get("/api/native-player", async (req, res) => {
         }
         else if (cmd.type === 'setMuted' || cmd.type === 'SET_MUTED') {
           video.muted = !!cmd.muted;
+        }
+        else if (cmd.type === 'REQUEST_STATUS') {
+          sendStatus();
         }
         else if (cmd.type === 'REQUEST_PLAYER_STATS') {
           if (typeof window.playerStats === 'function') window.playerStats();
