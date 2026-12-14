@@ -345,7 +345,43 @@ export function setupFcmTokenRefreshListener(): () => void {
   } catch { /* SW indisponível */ }
 
   if (!Capacitor.isNativePlatform()) {
-    return () => cleanups.forEach((fn) => fn());
+    // Web em primeiro plano: o FCM NÃO exibe sozinho (só background via
+    // SW) — sem onMessage, push manual/lançamento com a aba aberta
+    // sumia em silêncio. Exibe pela registration do SW (mesmo clique/
+    // destino do background), só com permissão concedida.
+    let fgCancelled = false;
+    (async () => {
+      try {
+        if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+        const { getMessaging, onMessage, isSupported } = await import("firebase/messaging");
+        if (fgCancelled || !(await isSupported())) return;
+        const unsubscribe = onMessage(getMessaging(app), async (payload: any) => {
+          try {
+            const data = payload?.data || {};
+            const title = payload?.notification?.title || data.title || "Play Infinity";
+            const body = payload?.notification?.body || data.body || "";
+            const rawUrl = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
+            const url = data.tmdbId && rawUrl === "/" ? `/?pushTmdbId=${encodeURIComponent(data.tmdbId)}` : rawUrl;
+            const registration = await navigator.serviceWorker.getRegistration();
+            if (registration) {
+              await registration.showNotification(title, {
+                body,
+                icon: "/logo.png",
+                badge: "/favicon.png",
+                tag: data.tag || data.type || undefined,
+                data: { url, tmdbId: data.tmdbId || null, type: data.type || null },
+              } as NotificationOptions);
+            }
+          } catch { /* exibição é best-effort */ }
+        });
+        if (fgCancelled) unsubscribe();
+        else cleanups.push(unsubscribe);
+      } catch { /* messaging indisponível nesta web */ }
+    })();
+    return () => {
+      fgCancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
   }
   let cancelled = false;
   const handles: any[] = [];

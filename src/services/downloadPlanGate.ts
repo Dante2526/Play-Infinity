@@ -61,3 +61,12 @@ export function canAutoDownloadWithCachedPlan(
   if (!cached) return false;
   return canDownloadWithPlan(cached);
 }
+
+/**
+ * Mesma regra p/ outras features Plus (ex.: criar perfis extras,
+ * decisão do dono): só Plus ativo ou vitalício; botão aparece pra
+ * todos e o clique de quem não é mostra o card do Plus.
+ */
+export const canUsePlusFeature = canDownloadWithPlan;
+export const decidePlusGate = decideDownloadGate;
+export type PlusGateDecision = DownloadGateDecision;

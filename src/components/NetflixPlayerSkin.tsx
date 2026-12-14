@@ -9,6 +9,7 @@ import {
   Volume2,
   VolumeX,
   Film,
+  Loader2,
 } from "lucide-react";
 import { usePlayerVoiceAssistant } from "../hooks/usePlayerVoiceAssistant";
 import type { ParsedVoiceCommand, PlayerVoiceAction } from "../utils/voiceCommandParser";
@@ -2836,6 +2837,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // sem ele ainda (capturando/falhou/servidor fora), still do episódio
   // rotulado como ilustrativo.
   const scrubPreview = resolveScrubPreview(realThumbnail, previewThumbnail);
+  // Pílula "Carregando…" centrada no knob vermelho, com clamp nas
+  // bordas pra nunca vazar da barra.
+  const loadingPillPercent = useMemo(() => {
+    const barWidth = progressBarRef.current?.clientWidth || 300;
+    const halfPillPx = 62;
+    const targetPx = (playedPercent / 100) * barWidth;
+    const clampedPx = Math.max(halfPillPx, Math.min(barWidth - halfPillPx, targetPx));
+    return (clampedPx / barWidth) * 100;
+  }, [playedPercent]);
 
   // Posição horizontal do card com clamp nas laterais para nunca vazar da tela
   const clampedPosPercent = useMemo(() => {
@@ -3261,6 +3271,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               onTouchStart={handleProgressBarTouchStart}
               className="relative flex-1 py-3 -my-3 h-10 flex items-center cursor-pointer group touch-none select-none"
             >
+              {/* Pílula de buffering centrada no knob (ponto vermelho) */}
+              {!resumeCover && showMediaLoading && !isLocked && (
+                <div role="status" aria-label="Carregando"
+                  className="absolute -top-11 z-40 -translate-x-1/2 pointer-events-none transition-[left] duration-200"
+                  style={{ left: `${loadingPillPercent}%` }}>
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-full bg-black/80 shadow-2xl border border-white/10 whitespace-nowrap">
+                    <Loader2 aria-hidden="true" className="w-4 h-4 text-[#E50914] animate-spin motion-reduce:animate-[spin_2.5s_linear_infinite]" />
+                    <span className="text-[11px] font-semibold text-white/90">Carregando…</span>
+                  </div>
+                </div>
+              )}
+
               {/* Card Flutuante de Prévia da Timeline (Miniatura 16:9 + Timestamp Estilo Netflix & Disney+) */}
               {(hoverTime !== null || isScrubbing) && hasValidDuration && (
                 <div

@@ -1,4 +1,5 @@
 import { db, auth } from "./firebase";
+import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import {
   DEFAULT_PROFILE_ID,
@@ -224,6 +225,21 @@ export function createViewerProfile(input: {
   kind: ProfileKind;
   avatar?: string;
 }): ViewerProfile | null {
+  // Trava por plano (Plus R$ 17 ativo ou vitalício): a UI decide pelo
+  // status vivo e mostra o card; aqui, se o cache da assinatura DESTE
+  // dono já confirma que não é Plus/vitalício, não cria nem por fora
+  // da UI. Sem cache ou cache de outra conta, não barra (a UI é quem
+  // decide com o status confirmado). Admin = vitalício.
+  try {
+    if (!isAdminEmail(auth?.currentUser?.email)) {
+      const cached = readCachedSubscription();
+      const uid = auth?.currentUser?.uid;
+      if (cached && uid && cached.uid === uid &&
+          !(cached.isVitalicio || (cached.isPlus && cached.isPremium))) {
+        return null;
+      }
+    }
+  } catch { /* cache ilegível: UI decide */ }
   const store = getProfilesStore();
   if (store.profiles.length >= MAX_VIEWER_PROFILES) return null;
   const now = Date.now();

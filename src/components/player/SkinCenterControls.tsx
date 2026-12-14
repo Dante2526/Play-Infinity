@@ -61,15 +61,6 @@ export const SkinCenterControls = React.memo(function SkinCenterControls({
       skin): pílula pequena no canto inferior, sem cobrir a tela nem o
       centro. Seek rápido não mostra nada; seek com buffering longo tem
       a cobertura leve própria (SkinResumeCover coverKind="seek"). */}
-  {!isResuming && showMediaLoading && !isLocked && !isMiniPlayer && (
-    <div role="status" aria-label="Carregando"
-      className="absolute bottom-20 sm:bottom-24 left-4 sm:left-6 z-25 pointer-events-none transition-opacity duration-200">
-      <div className="flex items-center gap-2 px-3 py-2 rounded-full bg-black/80 shadow-2xl border border-white/10">
-        <Loader2 aria-hidden="true" className="w-4 h-4 text-[#E50914] animate-spin motion-reduce:animate-[spin_2.5s_linear_infinite]" />
-        <span className="text-[11px] font-semibold text-white/90">Carregando…</span>
-      </div>
-    </div>
-  )}
 
   {!isEffectiveExternal && (
     <div

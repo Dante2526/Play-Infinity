@@ -1279,10 +1279,17 @@ adminOpsRouter.get("/notif-stats", async (_req: Request, res: Response) => {
  */
 adminOpsRouter.post("/push", async (req: Request, res: Response) => {
   try {
-    const { title, body, targetEmails } = req.body;
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+    const targetEmails = req.body?.targetEmails;
 
     if (!title || !body) {
       return res.status(400).json({ success: false, error: "Título e mensagem são obrigatórios." });
+    }
+    // Payload FCM tem teto de 4KB: texto gigante derrubava TODOS os
+    // lotes com invalid-argument. Barra aqui com erro claro.
+    if (title.length > 120 || body.length > 1000) {
+      return res.status(400).json({ success: false, error: "Título (máx. 120) ou mensagem (máx. 1000) longa demais para push." });
     }
 
     const messaging = getAdminMessaging();
@@ -1327,13 +1334,28 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
       });
     };
 
-    if (targetEmails && Array.isArray(targetEmails) && targetEmails.length > 0) {
-      // Divide emails em chunks de 10 (limite do 'in' no firestore)
-      for (let i = 0; i < targetEmails.length; i += 10) {
-        const chunk = targetEmails.slice(i, i + 10);
+    let notFoundUsers = 0;
+    const normalizedTargets = Array.isArray(targetEmails)
+      ? [...new Set(targetEmails
+          .filter((e: any) => typeof e === "string")
+          .map((e: string) => e.trim().toLowerCase())
+          .filter(Boolean))]
+      : [];
+    if (normalizedTargets.length > 0) {
+      // Divide emails em chunks de 10 (limite do 'in' no firestore).
+      // E-mail gravado pode ter caixa diferente: busca normalizado e
+      // também a forma original p/ não perder quem cadastrou com maiúscula.
+      const foundEmails = new Set<string>();
+      for (let i = 0; i < normalizedTargets.length; i += 10) {
+        const chunk = normalizedTargets.slice(i, i + 10);
         const snapshot = await db.collection("usuarios").where("email", "in", chunk).get();
+        snapshot.forEach((d: any) => {
+          const em = String(d.data()?.email || "").trim().toLowerCase();
+          if (em) foundEmails.add(em);
+        });
         collectTokensFromSnapshot(snapshot);
       }
+      notFoundUsers = normalizedTargets.filter((e) => !foundEmails.has(e)).length;
     } else {
       const snapshot = await db.collection("usuarios").select("fcmToken", "fcmTokens", "notifPermission").get();
       collectTokensFromSnapshot(snapshot);
@@ -1341,11 +1363,13 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
 
     const allTokens = [...tokenOwners.keys()];
     if (allTokens.length === 0) {
-      return res.json({ success: true, count: 0, sent: 0, cleanedInvalid: 0, skippedNoPermission });
+      return res.json({ success: true, count: 0, sent: 0, cleanedInvalid: 0, skippedNoPermission, notFoundUsers });
     }
 
     // Envia em lotes de 500 (limite do sendEachForMulticast)
     let sent = 0;
+    let failedBatches = 0;
+    let failedDevices = 0;
     const invalidTokens = new Set<string>();
     for (let i = 0; i < allTokens.length; i += 500) {
       const chunk = allTokens.slice(i, i + 500);
@@ -1354,17 +1378,26 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
         url: "/",
         tag: `admin_manual_${Date.now()}`,
       });
-      const response = await messaging.sendEachForMulticast(message as any);
-      sent += response.successCount;
-      response.responses.forEach((r: any, idx: number) => {
-        if (!r.success && r.error) {
-          // Só código que prova morte do token poda (invalid-argument
-          // também é payload malformado — podaria todo mundo).
-          if (isDeadFcmTokenError(r.error)) {
-            invalidTokens.add(chunk[idx]);
+      try {
+        const response = await messaging.sendEachForMulticast(message as any);
+        sent += response.successCount;
+        failedDevices += response.failureCount || 0;
+        response.responses.forEach((r: any, idx: number) => {
+          if (!r.success && r.error) {
+            // Só código que prova morte do token poda (invalid-argument
+            // também é payload malformado — podaria todo mundo).
+            if (isDeadFcmTokenError(r.error)) {
+              invalidTokens.add(chunk[idx]);
+            }
           }
-        }
-      });
+        });
+      } catch (batchErr: any) {
+        // Lote que explode NÃO vira erro total: lotes anteriores já
+        // entregaram e reenviar duplicaria p/ eles. Reporta parcial.
+        failedBatches++;
+        failedDevices += chunk.length;
+        console.error("[adminOps] Lote de push manual falhou:", batchErr?.message || batchErr);
+      }
     }
 
     // Limpeza: remove tokens inválidos/expirados dos documentos dos donos
@@ -1394,7 +1427,7 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
       }
     }
 
-    res.json({ success: true, count: allTokens.length, sent, cleanedInvalid, skippedNoPermission });
+    res.json({ success: true, count: allTokens.length, sent, failedDevices, failedBatches, cleanedInvalid, skippedNoPermission, notFoundUsers });
   } catch (error: any) {
     console.error("[adminOps] Erro ao disparar push:", error);
     res.status(500).json({ success: false, error: error.message });

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Crown, Download, WifiOff, X } from "lucide-react";
+import { Crown, Download, Users, WifiOff, X } from "lucide-react";
 import { useSubscription } from "../hooks/useSubscription";
 import {
   PLUS_MONTHLY_FEE_TEXT,
@@ -27,10 +27,56 @@ const PaywallModal = lazy(() =>
  * quando o plano confirmar — nem baixa, nem mostra card errado, e o
  * timeout de segurança do useSubscription garante que não trava.
  */
-export function useDownloadPlanGate(): {
-  guardDownload: (action: () => void | Promise<void>) => void;
+export interface PlusFeatureGateCopy {
+  /** Rótulo p/ aria: "Download exclusivo do Plano Plus". */
+  ariaLabel: string;
+  /** Título do card, ex.: "Baixar é do" (+ Plano Plus em gradiente). */
+  titlePrefix: string;
+  description: React.ReactNode;
+  perk: string;
+  icon: "download" | "users";
+}
+
+const DOWNLOAD_COPY: PlusFeatureGateCopy = {
+  ariaLabel: "Download exclusivo do Plano Plus",
+  titlePrefix: "Baixar é do",
+  description: (
+    <>
+      Com o Plus você baixa filmes e episódios e assiste{" "}
+      <strong className="text-zinc-200">offline, sem internet</strong> — no
+      avião, na estrada, onde quiser. Seu plano atual continua valendo
+      para assistir online.
+    </>
+  ),
+  perk: "Downloads inteligentes e modo viagem inclusos",
+  icon: "download",
+};
+
+export const PROFILES_COPY: PlusFeatureGateCopy = {
+  ariaLabel: "Perfis extras exclusivos do Plano Plus",
+  titlePrefix: "Perfis extras são do",
+  description: (
+    <>
+      Com o Plus cada pessoa da casa tem seu perfil —{" "}
+      <strong className="text-zinc-200">histórico, favoritos e onde-parei
+      separados</strong>, incluindo perfil criança. Seu perfil Principal
+      continua valendo no plano atual.
+    </>
+  ),
+  perk: "Até 5 perfis, incluindo perfil criança",
+  icon: "users",
+};
+
+/**
+ * Gate genérico de feature Plus (download, perfis extras): mesma
+ * decisão/pending/card, só muda a copy. guard executa a ação se
+ * Plus ativo/vitalício, mostra o card se não, e espera o plano
+ * confirmar se ainda estiver carregando.
+ */
+export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
+  guard: (action: () => void | Promise<void>) => void;
   decision: DownloadGateDecision;
-  downloadGateModal: React.ReactNode;
+  gateModal: React.ReactNode;
 } {
   const { isPremium, isPlus, isVitalicio, loading } = useSubscription();
   const [showOffer, setShowOffer] = useState(false);
@@ -41,7 +87,7 @@ export function useDownloadPlanGate(): {
   const decision = decideDownloadGate({ loading, isPremium, isPlus, isVitalicio });
   decisionRef.current = decision;
 
-  const guardDownload = useCallback((action: () => void | Promise<void>) => {
+  const guard = useCallback((action: () => void | Promise<void>) => {
     const current = decisionRef.current;
     if (current === "allowed") {
       void action();
@@ -70,14 +116,14 @@ export function useDownloadPlanGate(): {
     }
   }, [decision]);
 
-  const downloadGateModal = (
+  const gateModal = (
     <>
       {showOffer && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Download exclusivo do Plano Plus"
+          aria-label={copy.ariaLabel}
         >
           <button
             type="button"
@@ -96,24 +142,19 @@ export function useDownloadPlanGate(): {
             </button>
             <div className="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-500 to-blue-600 p-[2px] mb-4 shadow-lg shadow-purple-500/20">
               <div className="w-full h-full rounded-2xl bg-zinc-900 flex items-center justify-center">
-                <Download className="text-purple-400 w-7 h-7" />
+                {copy.icon === "users" ? <Users className="text-purple-400 w-7 h-7" /> : <Download className="text-purple-400 w-7 h-7" />}
               </div>
             </div>
             <h2 className="text-xl font-black text-white mb-2">
-              Baixar é do{" "}
+              {copy.titlePrefix}{" "}
               <span className="text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-blue-400">
                 Plano Plus
               </span>
             </h2>
-            <p className="text-sm text-zinc-400 leading-relaxed mb-5">
-              Com o Plus você baixa filmes e episódios e assiste{" "}
-              <strong className="text-zinc-200">offline, sem internet</strong> — no
-              avião, na estrada, onde quiser. Seu plano atual continua valendo
-              para assistir online.
-            </p>
+            <p className="text-sm text-zinc-400 leading-relaxed mb-5">{copy.description}</p>
             <div className="flex items-center justify-center gap-2 text-xs text-zinc-400 mb-5">
               <WifiOff size={14} className="text-emerald-400 shrink-0" />
-              <span>Downloads inteligentes e modo viagem inclusos</span>
+              <span>{copy.perk}</span>
             </div>
             <button
               type="button"
@@ -146,5 +187,14 @@ export function useDownloadPlanGate(): {
     </>
   );
 
-  return { guardDownload, decision, downloadGateModal };
+  return { guard, decision, gateModal };
+}
+
+export function useDownloadPlanGate(): {
+  guardDownload: (action: () => void | Promise<void>) => void;
+  decision: DownloadGateDecision;
+  downloadGateModal: React.ReactNode;
+} {
+  const { guard, decision, gateModal } = usePlusFeatureGate(DOWNLOAD_COPY);
+  return { guardDownload: guard, decision, downloadGateModal: gateModal };
 }

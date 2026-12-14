@@ -22,6 +22,7 @@ import {
   type AccessibilityPrefs,
 } from "../utils/accessibility";
 import { SubtitleAppearanceControls } from "./player/SubtitleAppearanceControls";
+import { PROFILES_COPY, usePlusFeatureGate } from "./PlusDownloadGate";
 
 /** Avatar simples do perfil: inicial sobre gradiente do preset. */
 export function ProfileAvatar({
@@ -165,6 +166,12 @@ function ProfileForm({
 
 function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
   const { profiles, active } = useViewerProfiles();
+  // Criar perfil extra é do Plus (R$ 17)/vitalício (decisão do dono):
+  // botão aparece pra todos; quem não é clica e vê o card do Plus.
+  // Perfis já criados continuam usáveis/trocáveis/editáveis — nada é
+  // confiscado de quem criou antes ou deixou de ser Plus.
+  const { guard: guardCreateProfile, gateModal: profilesGateModal } =
+    usePlusFeatureGate(PROFILES_COPY);
   const [form, setForm] = useState<ProfileFormState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -241,7 +248,7 @@ function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
       {profiles.length < MAX_VIEWER_PROFILES ? (
         <button
           type="button"
-          onClick={() => setForm(EMPTY_FORM)}
+          onClick={() => guardCreateProfile(() => setForm(EMPTY_FORM))}
           className="w-full min-h-[52px] rounded-2xl border border-dashed border-white/20 hover:border-orange-500/60 hover:bg-orange-600/10 text-neutral-200 font-bold flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
         >
           <Plus className="w-5 h-5" /> Novo perfil
@@ -251,7 +258,9 @@ function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
       )}
       <p className="text-xs text-neutral-500">
         Cada perfil tem seu próprio histórico, favoritos e onde-parei. A troca vale neste aparelho.
+        Criar perfis extras é do Plano Plus; perfis já criados continuam valendo.
       </p>
+      {profilesGateModal}
     </div>
   );
 }

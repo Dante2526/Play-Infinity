@@ -50,7 +50,7 @@ interface AdminUsersListProps {
   onQuickExtend: (
     client: ClientUser,
     hoursToAdd: number,
-    newType: "teste" | "4horas" | "1dia" | "mensal" | "30min" | "7dias"
+    newType: "teste" | "4horas" | "1dia" | "mensal" | "anual" | "30min" | "7dias"
   ) => Promise<void>;
   quickExtendLoadingId: string | null;
   expandedNotesId: string | null;
@@ -700,7 +700,7 @@ export function AdminUsersList({
                             <Timer className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                             Tempo:
                           </span>
-                          <div className="grid grid-cols-6 sm:flex sm:flex-wrap items-center gap-1 w-full sm:w-auto">
+                          <div className="grid grid-cols-7 sm:flex sm:flex-wrap items-center gap-1 w-full sm:w-auto">
                             <button
                               type="button"
                               disabled={quickExtendLoadingId === client.id}
@@ -754,6 +754,15 @@ export function AdminUsersList({
                               className="px-1.5 sm:px-2 py-1.5 sm:py-1 bg-violet-500/20 hover:bg-violet-500/35 text-violet-200 rounded-lg text-[10px] sm:text-[11px] font-bold border border-violet-500/40 transition-all hover:scale-105 active:scale-95 flex items-center justify-center gap-1 disabled:opacity-50 cursor-pointer text-center"
                             >
                               +1Mês
+                            </button>
+                            <button
+                              type="button"
+                              disabled={quickExtendLoadingId === client.id}
+                              onClick={() => onQuickExtend(client, 8760, "anual")}
+                              title="Renovar manualmente +1 Ano (registra renovação manual do Admin no histórico)"
+                              className="px-1.5 sm:px-2 py-1.5 sm:py-1 bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-200 rounded-lg text-[10px] sm:text-[11px] font-bold border border-fuchsia-500/40 transition-all hover:scale-105 active:scale-95 flex items-center justify-center gap-1 disabled:opacity-50 cursor-pointer text-center"
+                            >
+                              +1Ano
                             </button>
                           </div>
                         </div>

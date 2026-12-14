@@ -270,7 +270,8 @@ test('UI: sem spinner grande — pílula discreta, botão central intacto, cober
   assert.doesNotMatch(center, /isSeekingTransition/, 'transição de seek não pinta UI');
   assert.doesNotMatch(center, /Loader2 className=\{`[^`]*w-16|Loader2 className="w-8|Loader2 className="w-10/,
     'nenhum Loader2 gigante');
-  assert.match(center, /Loader2 aria-hidden="true" className="w-4 h-4/, 'indicador pequeno no canto');
+  const skinPill = read('src/components/NetflixPlayerSkin.tsx');
+  assert.match(skinPill, /Loader2 aria-hidden="true" className="w-4 h-4/, 'indicador pequeno centrado no knob');
   assert.match(center, /\{playerStatus\.paused \? \(/, 'botão central só alterna play/pause');
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.doesNotMatch(skin, /isSeekingTransition=\{/, 'skin não passa transição pro visual');

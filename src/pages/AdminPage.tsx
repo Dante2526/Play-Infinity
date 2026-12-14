@@ -331,7 +331,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
   const handleQuickExtend = async (
     client: ClientUser, 
     hoursToAdd: number, 
-    newType: "teste" | "4horas" | "1dia" | "mensal" | "30min" | "7dias"
+    newType: "teste" | "4horas" | "1dia" | "mensal" | "anual" | "30min" | "7dias"
   ) => {
     setQuickExtendLoadingId(client.id);
     try {
@@ -348,7 +348,10 @@ export function AdminPage({ onBack }: AdminPageProps) {
       }
 
       let targetDate: Date;
-      if (newType === "mensal" && hoursToAdd >= 720) {
+      if (newType === "anual") {
+        targetDate = new Date(baseTime);
+        targetDate.setFullYear(targetDate.getFullYear() + 1);
+      } else if (newType === "mensal" && hoursToAdd >= 720) {
         targetDate = new Date(baseTime);
         targetDate.setMonth(targetDate.getMonth() + 1);
       } else {
@@ -356,8 +359,10 @@ export function AdminPage({ onBack }: AdminPageProps) {
       }
 
       const durationLabel =
-        newType === "mensal" && hoursToAdd >= 720
-          ? "1 mês"
+        newType === "anual"
+          ? "1 ano"
+          : newType === "mensal" && hoursToAdd >= 720
+            ? "1 mês"
           : hoursToAdd === 0.5
             ? "30 minutos"
             : hoursToAdd === 1
@@ -389,7 +394,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
         date: nowIso,
         expirationDate: targetDate.toISOString(),
         plan: newType,
-        amount: newType === "mensal" ? (client.monthlyFee || "13,00") : undefined,
+        amount: newType === "mensal" ? (client.monthlyFee || "13,00") : newType === "anual" ? (Number(String(client.monthlyFee || "13,00").replace(",", ".")) * 12).toFixed(2).replace(".", ",") : undefined,
         paymentMethod: "Renovação Manual (Admin)",
         note:
           eventType === "reactivation"

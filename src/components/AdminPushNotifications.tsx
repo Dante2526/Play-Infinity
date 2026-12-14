@@ -115,6 +115,7 @@ export function AdminPushNotifications() {
   };
 
   const executeSendPush = async () => {
+    if (loading) return; // duplo clique não dispara duas vezes
     setConfirmSendOpen(false);
     const emailsArray = targetType === "specific" ? selectedEmails : [];
     setLoading(true);
@@ -137,9 +138,13 @@ export function AdminPushNotifications() {
       if (data.success) {
         // Verdade: entregues (sent), não tentativas (count).
         const skipped = Number(data.skippedNoPermission) || 0;
+        const notFound = Number(data.notFoundUsers) || 0;
+        const failedBatches = Number(data.failedBatches) || 0;
         setSuccess(
           `Push entregue para ${data.sent} de ${data.count} dispositivos.` +
           (skipped > 0 ? ` ${skipped} usuário(s) sem permissão foram pulados.` : "") +
+          (notFound > 0 ? ` ${notFound} e-mail(s) não encontrados.` : "") +
+          (failedBatches > 0 ? ` ${failedBatches} lote(s) falharam no envio — quem já recebeu NÃO deve receber de novo; reenvie só p/ específicos se precisar.` : "") +
           (data.sent === 0 && data.count > 0 ? " Nenhum aparelho aceitou — confira tokens/permissões." : "")
         );
         if (targetType === "global") {

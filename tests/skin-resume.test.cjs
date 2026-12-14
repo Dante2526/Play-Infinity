@@ -113,7 +113,11 @@ test('controles centrais: sem piscar spinner na retomada, intent no play', () =>
   // Buffering além do limiar vira só pílula discreta no canto (nunca
   // spinner grande central, nem na retomada nem em seek — ver
   // tests/optimistic-seek.test.cjs); botão central nunca vira spinner.
-  assert.match(center, /!isResuming && showMediaLoading/);
+  const skin2 = read('src/components/NetflixPlayerSkin.tsx');
+  // Pílula de buffering centrada no knob da timeline (pedido do Near),
+  // fora da retomada; nunca spinner grande central.
+  assert.match(skin2, /!resumeCover && showMediaLoading && !isLocked/);
+  assert.match(skin2, /loadingPillPercent/);
   assert.doesNotMatch(center, /isSeekingTransition/);
   assert.match(center, /onResumeIntent\?\.\("hover"\)/);
   assert.match(center, /onResumeIntent\?\.\("touch"\)/);
