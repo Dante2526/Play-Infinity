@@ -386,6 +386,14 @@ export function startupMediaLimit(key: string, hasAlternative: boolean, prepared
     if (key === 'srv_byse') return 45000;
     if (key === 'srv_mixdrop') return 18000;
   }
+  // BYSE frio com alternativa: a resolução (catálogo + PoW + ticket) roda
+  // ANTES do HTML do wrapper — metadados são impossíveis até ela fechar.
+  // 12s matava a tentativa fria e a cascata voltava pro mesmo BYSE já
+  // aquecido pelo cache da primeira (log Near 2026-12-14: 7,5s → MixDrop
+  // 502 → BYSE 10,5s → tocou no BYSE). 14,5s = providerTimeout do modal:
+  // uma chance justa fria, sem virar os 45s do solo. Quem corta rápido
+  // quando há alternativa VERIFICADA é o prazo sem-metadados (6s/8s).
+  if (key === 'srv_byse' && !prepared) return 14500;
   return 12000;
 }
 
@@ -408,12 +416,19 @@ export function startupNoMetadataLimit(
   candidates: string[],
   attempted: ReadonlySet<string>,
   health: ServerHealthMap,
+  opts: { coldByse?: boolean } = {},
 ) {
   const verified = (k: string) => health[k]?.state === 'available';
   const alternativeVerified = candidates.some(
     k => k !== selectedKey && !attempted.has(k) && verified(k),
   );
   if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  // BYSE frio sem alternativa verificada: sem metadados até a resolução
+  // server-side fechar (PoW/ticket) — 7,5s/10,5s abandonava a tentativa
+  // que estava aquecendo o cache e a cascata voltava pra ele depois.
+  // Prazo = orçamento de mídia frio (14,5s); com alternativa verificada
+  // o corte rápido acima continua valendo.
+  if (selectedKey === 'srv_byse' && opts.coldByse) return 14500;
   const untriedAlternatives = candidates.filter(
     k => k !== selectedKey && !attempted.has(k) && health[k]?.state !== 'unavailable',
   ).length;

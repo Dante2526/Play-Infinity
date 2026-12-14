@@ -2474,9 +2474,10 @@ export function VideoPlayerModal({
     }, timeoutDuration);
     // Sem metadados: prazo encurta quando há alternativa já verificada
     // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
+    const coldByse = selectedServerKey === 'srv_byse' && !plan?.urls[selectedServerKey] && !plan?.hints?.srv_byse?.warm;
     const noMetaLimit = alternative
-      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health)
-      : 10500;
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse })
+      : coldByse ? 14500 : 10500;
     // Prazo sem-metadados contado do nascimento do frame (relógio por
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);

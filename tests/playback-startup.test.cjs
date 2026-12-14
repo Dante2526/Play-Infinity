@@ -57,12 +57,15 @@ test('media budget follows the documented contract per provider/alternative/prep
  assert.equal(api.startupMediaLimit('srv_streamtape',true,false),14000);
  assert.equal(api.startupMediaLimit('srv_streamtape',false,true),14000);
  assert.equal(api.startupMediaLimit('srv_streamtape',true,true),14000);
- // Com alternativa restante ou fonte preparada, teto de 12s (fallback rápido).
- for(const key of ['srv_byse','srv_mixdrop']) {
-  assert.equal(api.startupMediaLimit(key,true,false),12000);
-  assert.equal(api.startupMediaLimit(key,false,true),12000);
-  assert.equal(api.startupMediaLimit(key,true,true),12000);
- }
+ // BYSE frio com alternativa: 14,5s (resolução PoW/ticket precede o HTML;
+ // 12s matava a tentativa que aquecia o cache). Preparado volta a 12s.
+ assert.equal(api.startupMediaLimit('srv_byse',true,false),14500);
+ assert.equal(api.startupMediaLimit('srv_byse',false,true),12000);
+ assert.equal(api.startupMediaLimit('srv_byse',true,true),12000);
+ // MixDrop com alternativa/preparado: teto de 12s (fallback rápido).
+ assert.equal(api.startupMediaLimit('srv_mixdrop',true,false),12000);
+ assert.equal(api.startupMediaLimit('srv_mixdrop',false,true),12000);
+ assert.equal(api.startupMediaLimit('srv_mixdrop',true,true),12000);
  // Demais provedores: 12s em qualquer cenário.
  for(const alt of [false,true])for(const prep of [false,true]) {
   assert.equal(api.startupMediaLimit('srv_saimo_mp4',alt,prep),12000);
@@ -238,6 +241,12 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{}),7500,'cascata cega com 2+ alternativas encurta');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',['srv_saimo_mp4','srv_vidara'],new Set(),{}),10500,'última alternativa mantém histórico');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(['srv_vidara']),health),10500,'alternativa já tentada não conta');
+ // BYSE frio (caso Near 2026-12-14): sem alternativa verificada ganha o
+ // orçamento frio inteiro; com alternativa verificada o corte rápido vence.
+ assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{},{coldByse:true}),14500,'BYSE frio cascata cega não morre em 7,5s');
+ assert.equal(api.startupNoMetadataLimit('srv_byse',['srv_byse','srv_vidara'],new Set(),{},{coldByse:true}),14500,'BYSE frio última alternativa não morre em 10,5s');
+ assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),health,{coldByse:true}),6000,'alternativa verificada corta BYSE frio em 6s');
+ assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{}),7500,'BYSE quente mantém cascata rápida');
 });
 
 // --- Seletor × cascata: mesma evidência (caso Near: 3 no seletor, VIP no fallback) ---
