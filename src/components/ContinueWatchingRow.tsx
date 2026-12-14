@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect, useCallback } from "react";
-import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2 } from "lucide-react";
+import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2, Info } from "lucide-react";
 
 // ---------------------------------------------------------------------------
 // Regras de retomada das superfícies (card/hero/detalhes/busca/
@@ -285,6 +285,33 @@ interface ContinueWatchingItem {
   [key: string]: any;
 }
 
+/**
+ * Item de catálogo p/ abrir a página de detalhes a partir do card.
+ * O item da fileira usa `mediaType` (não `type`) e pode não ter
+ * `genres` — passar cru faria a DetailsPage tratar filme como série
+ * e o gate kids perder classificação/adult. Mesmo padrão do
+ * historyToCatalogItem do histórico.
+ */
+export function continueWatchingDetailsItem(item: ContinueWatchingItem) {
+  const type = item.mediaType === "series" || (item as any).type === "series" ? "series" : "movie";
+  return {
+    ...item,
+    id: Number(item.tmdbId || item.id) || 0,
+    tmdbId: item.tmdbId,
+    imdbId: item.imdbId,
+    title: item.title,
+    imageUrl: item.posterUrl || item.imageUrl || item.backdropUrl || "",
+    posterUrl: item.posterUrl,
+    backdropUrl: item.backdropUrl,
+    type,
+    genres: Array.isArray((item as any).genres) ? (item as any).genres : [],
+    certification: (item as any).certification,
+    adult: (item as any).adult,
+    playerUrl: item.playerUrl,
+    isAnime: item.isAnime,
+  };
+}
+
 interface ContinueWatchingRowProps {
   items: ContinueWatchingItem[];
   /** Rótulo da fileira (padrão "Continue Assistindo"); a fileira pessoal
@@ -449,7 +476,10 @@ function ContinueWatchingRowInner({
 
   const playItem = (item: ContinueWatchingItem, initialTime?: number) => {
     if (!onPlay) {
-      onItemClick?.(item.id, item);
+      // Sem onPlay (perfil kids): card abre detalhes, onde o gate de
+      // classificação decide — item normalizado (type/genres/cert).
+      const details = continueWatchingDetailsItem(item);
+      onItemClick?.(details.id, details as any);
       return;
     }
     // Sem fallback mockado: usa só o que o histórico tem. Sem posição
@@ -601,6 +631,20 @@ function ContinueWatchingRowInner({
                 onClick={(e) => e.stopPropagation()}
                 className="absolute top-12 right-2 z-40 w-52 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
               >
+                {onItemClick && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuKey(null);
+                      const details = continueWatchingDetailsItem(item);
+                      onItemClick(details.id, details as any);
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <Info className="w-4 h-4 shrink-0" /> Ver detalhes
+                  </button>
+                )}
                 {!item.isNextEpisode && (
                   <button
                     type="button"
