@@ -59,6 +59,19 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
 
+      - name: Cache Gradle (dependências Maven)
+        # Sem cache, todo build baixa o classpath inteiro do Maven
+        # Central e toma 429 (Too Many Requests) — foi o que derrubou
+        # a v1.5.72. Com cache, download só quando dependência muda.
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Sync Capacitor
         run: npx cap sync android
 
@@ -78,7 +91,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew bundleRelease assembleRelease
+          # Retry com espera crescente: 429 transitório do Maven Central
+          # não pode derrubar o release. Falha de compilação de verdade
+          # falha nas 3 tentativas e aparece igual.
+          for attempt in 1 2 3; do
+            if ./gradlew bundleRelease assembleRelease; then
+              exit 0
+            fi
+            echo "::warning::Gradle falhou na tentativa ${attempt}/3"
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 45)); fi
+          done
+          exit 1
 
       - name: Conferir artefatos gerados
         run: |
