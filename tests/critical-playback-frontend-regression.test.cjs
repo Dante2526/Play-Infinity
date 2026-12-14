@@ -70,10 +70,14 @@ test('startupMediaLimit: contrato documentado sem spinner eterno com alternativa
   assert.equal(api.startupMediaLimit('srv_streamtape', true, false), 14000);
   assert.equal(api.startupMediaLimit('srv_streamtape', false, true), 14000);
   assert.equal(api.startupMediaLimit('srv_mixdrop', false, false), 18000);
-  for (const key of ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vip']) {
+  for (const key of ['srv_mixdrop', 'srv_saimo_hls', 'srv_vip']) {
     assert.equal(api.startupMediaLimit(key, true, false), 12000, `${key} com alternativa`);
     assert.equal(api.startupMediaLimit(key, false, true), 12000, `${key} preparado`);
   }
+  // Byse frio com alternativa: 14,5s (resolução server-side não entrega
+  // metadados antes de fechar; 12s matava a primeira tentativa).
+  assert.equal(api.startupMediaLimit('srv_byse', true, false), 14500, 'srv_byse frio com alternativa');
+  assert.equal(api.startupMediaLimit('srv_byse', false, true), 12000, 'srv_byse preparado');
 });
 
 // --- Live: quando esquecer servidores que falharam --------------------------
