@@ -7,6 +7,14 @@ const FAVORITES_KEY = 'play_infinity_live_favorites';
 const CUSTOM_CHANNELS_KEY = 'play_infinity_custom_channels';
 const LAST_CHANNEL_KEY = 'play_infinity_last_channel_id';
 
+/**
+ * Chaves Live que são DA CONTA (favoritos, canais custom/importados e
+ * último canal): clearLocalUserData (utils/safeStorage) apaga as
+ * três na troca/logout/revogação p/ não vazarem p/ próxima conta no
+ * mesmo aparelho — manter em sincronia com a lista de lá.
+ */
+export const LIVE_USER_STORAGE_KEYS = [FAVORITES_KEY, CUSTOM_CHANNELS_KEY, LAST_CHANNEL_KEY] as const;
+
 export function getFavoriteChannelIds(): string[] {
   try {
     const raw = localStorage.getItem(FAVORITES_KEY);

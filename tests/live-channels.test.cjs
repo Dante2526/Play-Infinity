@@ -94,3 +94,15 @@ test('agregação onlineCount (AdminLiveChannels): diretos online + externos ava
   assert.match(admin, /const onlineExternal = externalSources\.filter\(s => s\.state === 'available'\)\.length;/);
   assert.match(admin, /const onlineCount = probedDirect\.filter\(p => p\.online\)\.length \+ onlineExternal;/);
 });
+
+test('filtros do admin em grade 2 colunas no celular, sem scroll horizontal', () => {
+  const users = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminUsersList.tsx'), 'utf8');
+  // Vencimento (Todos/Em Dia/Vencendo/Vencidos) e redes de indicação:
+  // grade 2 colunas no celular, fileira no desktop.
+  assert.match(users, /grid grid-cols-2 sm:flex sm:items-center gap-2 mb-6/);
+  assert.match(users, /grid grid-cols-2 sm:flex sm:items-center sm:flex-wrap gap-2/);
+  assert.doesNotMatch(users, /overflow-x-auto/);
+  // Filtros de canais Live: mesmo padrão; sugestões quebram linha.
+  assert.match(admin, /grid grid-cols-2 sm:flex sm:items-center gap-1\.5 sm:overflow-x-auto/);
+  assert.match(admin, /flex flex-wrap items-center gap-1\.5 text-xs/);
+});

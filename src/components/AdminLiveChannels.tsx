@@ -1006,13 +1006,13 @@ export function AdminLiveChannels() {
         </div>
 
         {/* Filtros em Chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
-          <span className="text-white/40 text-[11px] font-bold uppercase tracking-wider shrink-0 mr-1">Filtro:</span>
+        <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5 sm:overflow-x-auto sm:pb-1 sm:scrollbar-none text-xs">
+          <span className="col-span-2 sm:col-span-1 text-white/40 text-[11px] font-bold uppercase tracking-wider shrink-0 mr-1">Filtro:</span>
           
           <button
             type="button"
             onClick={() => setStatusFilter('all')}
-            className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+            className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
               statusFilter === 'all'
                 ? 'bg-orange-500 text-white shadow-sm'
                 : 'bg-white/5 text-white/60 hover:text-white'
@@ -1024,7 +1024,7 @@ export function AdminLiveChannels() {
           <button
             type="button"
             onClick={() => setStatusFilter('visible')}
-            className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+            className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
               statusFilter === 'visible'
                 ? 'bg-emerald-500 text-white shadow-sm'
                 : 'bg-white/5 text-white/60 hover:text-white'
@@ -1036,7 +1036,7 @@ export function AdminLiveChannels() {
           <button
             type="button"
             onClick={() => setStatusFilter('hidden')}
-            className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+            className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
               statusFilter === 'hidden'
                 ? 'bg-red-500 text-white shadow-sm'
                 : 'bg-white/5 text-white/60 hover:text-white'
@@ -1048,7 +1048,7 @@ export function AdminLiveChannels() {
           <button
             type="button"
             onClick={() => setStatusFilter('custom')}
-            className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+            className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
               statusFilter === 'custom'
                 ? 'bg-cyan-500 text-white shadow-sm'
                 : 'bg-white/5 text-white/60 hover:text-white'
@@ -1057,13 +1057,13 @@ export function AdminLiveChannels() {
             Customizados ({stats.custom})
           </button>
 
-          <span className="text-white/20 mx-1">|</span>
+          <span className="hidden sm:inline text-white/20 mx-1">|</span>
 
           {/* Categorias */}
           <button
             type="button"
             onClick={() => setSelectedCategory('all')}
-            className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+            className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
               selectedCategory === 'all'
                 ? 'bg-white/20 text-white'
                 : 'bg-white/5 text-white/50 hover:text-white'
@@ -1077,7 +1077,7 @@ export function AdminLiveChannels() {
               key={cat}
               type="button"
               onClick={() => setSelectedCategory(selectedCategory === cat ? 'all' : cat)}
-              className={`px-2.5 py-1 rounded-lg font-bold shrink-0 transition-all ${
+              className={`px-2.5 py-2 sm:py-1 rounded-lg font-bold w-full sm:w-auto sm:shrink-0 min-w-0 truncate transition-all ${
                 selectedCategory === cat
                   ? 'bg-white/20 text-white'
                   : 'bg-white/5 text-white/50 hover:text-white'
@@ -1168,7 +1168,7 @@ export function AdminLiveChannels() {
 
                 {/* Chips de Sugestão Rápida para o canal */}
                 {editingChannel && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider shrink-0">Sugestões:</span>
                     {getSmartSearchTerm(editingChannel).chips.map((chip) => (
                       <button

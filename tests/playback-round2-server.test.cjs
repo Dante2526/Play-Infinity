@@ -339,8 +339,13 @@ test('5d: health usa veredito tri-state e unknown não apaga presença', () => {
   // clearPlaybackPresence só no unavailable definitivo (já existente).
   assert.ok(/else if \(value\.state === 'unavailable'\) \{\s*\n\s*clearPlaybackPresence/.test(src));
   const checks = read('server/services/playbackChecks.ts');
-  // Escrita bounded (teto de entradas) continua atrás do guarda anti-unknown.
-  assert.ok(checks.includes('if (verdict !== "unknown") setBoundedMapEntry(watchPlayerMovieCache, key,'), 'unknown não cacheia ausência');
+  // Unknown retorna null ANTES de qualquer cache (nem ausência nem
+  // false); recusa 401/403/429/5xx idem. Cache só p/ veredito firme.
+  const unknownAt = checks.indexOf('if (verdict === "unknown") return null;');
+  const cacheAt = checks.indexOf('setBoundedMapEntry(watchPlayerMovieCache, key, { ok,');
+  assert.ok(unknownAt > 0 && cacheAt > unknownAt, 'unknown não cacheia ausência');
+  assert.ok(checks.includes('res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500'),
+    'recusa/5xx da página é inconclusivo, não ausência');
 });
 
 // ---------------------------------------------------------------- 4b deadlines

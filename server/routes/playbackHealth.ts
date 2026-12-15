@@ -263,7 +263,9 @@ router.get('/api/playback-health' , async (req, res) => {
         // unknown transitório (presença fica — recusa não prova morte, e
         // verde só com #EXTM3U provado). O verde é prova SERVER-SIDE
         // (fetch da VPS); o caminho do cliente é o /api/watch-hls.
-        const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2000);
+        // HTML já reescrito (token relativo): prova pelo caminho do
+        // proxy local, o mesmo que o cliente usa — sem expor assinatura.
+        const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2000, { proxyOrigin: origin });
         if (verdict === 'live') return { state: 'available', reason: 'hls_verified_server_side', audio: 'dub' as const };
         return verdict === 'dead'
           ? { state: 'unavailable', reason: 'not_found' }

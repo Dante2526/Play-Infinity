@@ -127,6 +127,20 @@ export function orderStartupCandidates(
     const audioA = audioPriorityOf(a);
     const audioB = audioPriorityOf(b);
     if (audioA !== audioB) return audioA - audioB;
+    // Reserva nunca passa na frente de listado no mesmo áudio: primário
+    // listado "unknown" (inconclusivo, pode tocar) fica acima de reserva
+    // "available" — era o furo em que Watch rápido vencia primário
+    // listado ainda sondando e a abertura caía na reserva. Áudio já
+    // decidiu acima, então dublado reserva continua na frente de
+    // legendado listado (não desce dublado→legendado). Sem hint de
+    // listado dos dois lados, saúde manda como antes.
+    // Só primário listado "quente" (warm !== false): BYSE frio listado
+    // é rebaixado de propósito e continua atrás de reserva available.
+    const listedPrimary = (k: string) => !!hints[k]?.listed && hints[k]?.warm !== false;
+    const listedDiff =
+      Number(listedPrimary(b) && !hints[a]?.listed) -
+      Number(listedPrimary(a) && !hints[b]?.listed);
+    if (listedDiff !== 0) return listedDiff;
     // WatchPlay reserva: dentro do mesmo áudio E do mesmo tier de
     // saúde, atrás dos provados. Saúde continua mandando: Watch
     // "available" não perde pra desconhecido (título que só ele
@@ -281,6 +295,26 @@ export async function preparePlaybackStartup(
   let selected: string | undefined;
   try {
     selected = await Promise.any(jobs);
+    // Reserva rápida NÃO aborta primário listado ainda sondando: era o
+    // furo em que Watch "available" vencia primário "unknown" só porque
+    // o probe do primário foi abortado antes de responder. Espera os
+    // primários sondados assentarem (o deadline de 7,5s continua
+    // valendo via ctrl) e só então fecha a seleção — primário
+    // disponível/inconclusivo fica acima da reserva na ordenação, e
+    // primário "unavailable" confirmado entrega pra reserva.
+    if (selected && reserve.includes(selected) &&
+        !(input.userPreferred && selected === input.preferred)) {
+      const primaryJobs = jobs.filter((_, i) => primary.includes(probeKeys[i]));
+      if (primaryJobs.length) {
+        await Promise.race([
+          Promise.allSettled(primaryJobs),
+          new Promise<void>(resolve => {
+            if (ctrl.signal.aborted) resolve();
+            else ctrl.signal.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+      }
+    }
   } catch {}
   finally {
     // Aborta o probe perdedor em vez de deixá-lo completar e atualizar

@@ -35,6 +35,12 @@ interface UseProgressScrubberOptions {
   onSeekOptimistic: (time: number) => void;
 }
 
+/** Seek do scrub só vale na MESMA identidade em que o arraste
+ *  começou: episódio trocou no meio (countdown/voz/host), cancela. */
+export function shouldCommitScrub(startIdentity: string | null, currentIdentity: string): boolean {
+  return !!startIdentity && startIdentity === currentIdentity;
+}
+
 export function useProgressScrubber({
   isLocked,
   isRotated,
@@ -61,6 +67,10 @@ export function useProgressScrubber({
   const lastSeekTargetRef = useRef<number>(0);
   const lastSeekTimeRef = useRef<number>(0);
   const wasPlayingBeforeScrubRef = useRef<boolean>(false);
+  const scrubIdentity = `${tmdbId ?? mediaId ?? ""}:${isSeries ? "tv" : "movie"}:${season ?? 0}:${episode ?? 0}`;
+  const scrubStartIdentityRef = useRef<string | null>(null);
+  const scrubIdentityRef = useRef(scrubIdentity);
+  scrubIdentityRef.current = scrubIdentity;
   // Transição de seek é só estado interno (lock de posição/render guard
   // na skin): nunca pinta spinner — cobertura/indicador de buffering são
   // do seek otimista (player/optimisticSeek.ts), só após o limiar.
@@ -77,11 +87,17 @@ export function useProgressScrubber({
   const requestTimelinePreviews = useCallback(() => {
     setPreviewsRequested((prev) => (prev ? prev : true));
   }, []);
-  // Troca de título/episódio zera demanda e previews do anterior.
+  // Troca de título/episódio zera demanda/previews E cancela scrub em
+  // andamento sem seek (soltar o dedo depois não pula o episódio novo).
   useEffect(() => {
     setPreviewsRequested(false);
     setTimelinePreviews([]);
-  }, [tmdbId, mediaId, isSeries, season, episode]);
+    if (scrubStartIdentityRef.current && scrubStartIdentityRef.current !== scrubIdentity) {
+      scrubStartIdentityRef.current = null;
+      setIsScrubbing(false);
+      setHoverTime(null);
+    }
+  }, [tmdbId, mediaId, isSeries, season, episode, scrubIdentity]);
 
   // Busca miniaturas ilustrativas (TMDB) só sob demanda de scrub/hover.
   useEffect(() => {
@@ -149,6 +165,7 @@ export function useProgressScrubber({
     if (isLocked || !Number.isFinite(duration) || duration <= 0) return;
     requestTimelinePreviews();
     wasPlayingBeforeScrubRef.current = !paused;
+    scrubStartIdentityRef.current = scrubIdentity;
     const time = getTimeFromEvent(e.clientX, e.clientY);
     const posPercent = (time / duration) * 100;
     setHoverPosPercent(posPercent);
@@ -165,6 +182,7 @@ export function useProgressScrubber({
     const touch = e.touches[0];
     if (!touch) return;
     wasPlayingBeforeScrubRef.current = !paused;
+    scrubStartIdentityRef.current = scrubIdentity;
     const time = getTimeFromEvent(touch.clientX, touch.clientY);
     const posPercent = (time / duration) * 100;
     setHoverPosPercent(posPercent);
@@ -200,6 +218,14 @@ export function useProgressScrubber({
 
     const handleGlobalMouseUp = (e: MouseEvent) => {
       if (!isScrubbing) return;
+      // Identidade trocou durante o arraste: cancela sem seek.
+      if (!shouldCommitScrub(scrubStartIdentityRef.current, scrubIdentityRef.current)) {
+        scrubStartIdentityRef.current = null;
+        setIsScrubbing(false);
+        setHoverTime(null);
+        return;
+      }
+      scrubStartIdentityRef.current = null;
       // Nunca seek == duration (ended/avanço ao arrastar até o fim);
       // destino/duração inválidos (NaN) cancelam sem seek.
       if (!Number.isFinite(scrubTimeRef.current) || !Number.isFinite(duration) || duration <= 0) {
@@ -228,6 +254,14 @@ export function useProgressScrubber({
 
     const handleGlobalTouchEnd = (e: TouchEvent) => {
       if (!isScrubbing) return;
+      // Identidade trocou durante o arraste: cancela sem seek.
+      if (!shouldCommitScrub(scrubStartIdentityRef.current, scrubIdentityRef.current)) {
+        scrubStartIdentityRef.current = null;
+        setIsScrubbing(false);
+        setHoverTime(null);
+        return;
+      }
+      scrubStartIdentityRef.current = null;
       // Nunca seek == duration (ended/avanço ao arrastar até o fim);
       // destino/duração inválidos (NaN) cancelam sem seek.
       if (!Number.isFinite(scrubTimeRef.current) || !Number.isFinite(duration) || duration <= 0) {
@@ -259,6 +293,7 @@ export function useProgressScrubber({
     // pra onde o dedo estava sem o usuário soltar de propósito.
     const handleGlobalTouchCancel = () => {
       if (!isScrubbing) return;
+      scrubStartIdentityRef.current = null;
       setIsScrubbing(false);
       setHoverTime(null);
       scrubTimeRef.current = latestRef.current.getCurrentTime();

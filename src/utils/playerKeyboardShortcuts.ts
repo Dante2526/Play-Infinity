@@ -3,6 +3,9 @@
 // decide precedência com a navegação SmartTV é o chamador (ver useSmartTV:
 // seta interceptada pela navegação espacial nunca chega aqui porque o
 // listener capture faz stopPropagation).
+// Teclas de mídia (key + keyCode Android + repeat) vêm do resolvedor
+// compartilhado com o Live (utils/smartTvKeys.resolveMediaKey).
+import { resolveMediaKey } from "./smartTvKeys";
 
 export type PlayerShortcutAction =
   | { type: "toggle-play" }
@@ -23,6 +26,8 @@ export type PlayerShortcutAction =
 
 export interface ShortcutEventLike {
   key: string;
+  /** keyCode Android/TV (85/126/127/90/89/87/88) quando key é "Unidentified". */
+  keyCode?: number;
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
@@ -54,13 +59,37 @@ export function resolvePlayerShortcut(
 
   const key = (e.key || "").toLowerCase();
 
+  // Teclas de mídia do controle (mesmo resolvedor do Live): play/pause
+  // idempotentes, FF/RW = seek ±10s (repetem como as setas), track
+  // next/previous = episódio seguinte/anterior (segurado NÃO pula
+  // vários episódios). O gate por nome/código evita chamar o
+  // resolvedor p/ tecla comum.
+  if (
+    key.startsWith("media") || key === "play" || key === "pause" ||
+    [85, 87, 88, 89, 90, 126, 127].includes(e.keyCode ?? 0)
+  ) {
+    const media = resolveMediaKey(e);
+    if (!media) return null;
+    switch (media) {
+      case "toggle-play": return { type: "toggle-play" };
+      case "play": return { type: "play" };
+      case "pause": return { type: "pause" };
+      case "fast-forward": return { type: "seek-relative", seconds: SEEK_STEP_SECONDS };
+      case "rewind": return { type: "seek-relative", seconds: -SEEK_STEP_SECONDS };
+      case "track-next":
+        return !e.repeat && context.isSeries ? { type: "next-episode" } : null;
+      case "track-previous":
+        return !e.repeat && context.isSeries ? { type: "previous-episode" } : null;
+    }
+  }
+
   // Tecla SEGURADA (repeat): só ações contínuas repetem (seek/volume/
   // velocidade/quadro). Toggle segurado alternava play/pause/mudo/
   // fullscreen em loop e o estado final era loteria.
   if (
     e.repeat &&
     !["arrowleft", "arrowright", "arrowup", "arrowdown", "j", "l",
-      "mediafastforward", "mediarewind", "<", ">", ",", "."].includes(key)
+      "<", ">", ",", "."].includes(key)
   ) {
     return null;
   }
@@ -73,14 +102,7 @@ export function resolvePlayerShortcut(
   switch (key) {
     case " ":
     case "k":
-    case "mediaplaypause":
       return { type: "toggle-play" };
-    case "mediaplay":
-    case "play":
-      return { type: "play" };
-    case "mediapause":
-    case "pause":
-      return { type: "pause" };
     case "arrowleft":
       return { type: "seek-relative", seconds: e.shiftKey ? -SEEK_STEP_SHIFT_SECONDS : -SEEK_STEP_SECONDS };
     case "arrowright":
@@ -93,10 +115,6 @@ export function resolvePlayerShortcut(
       return { type: "seek-relative", seconds: -SEEK_STEP_SECONDS };
     case "l":
       return { type: "seek-relative", seconds: SEEK_STEP_SECONDS };
-    case "mediafastforward":
-      return { type: "seek-relative", seconds: SEEK_STEP_SECONDS };
-    case "mediarewind":
-      return { type: "seek-relative", seconds: -SEEK_STEP_SECONDS };
     case "m":
       return { type: "toggle-mute" };
     case "f":

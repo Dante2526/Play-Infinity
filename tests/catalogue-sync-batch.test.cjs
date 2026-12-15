@@ -329,11 +329,13 @@ test('fiação: batch usa hints de todos + sonda limitada; rota de IDs com cache
   assert.match(route, /getEncontreiEpisodeIndex\(\)\.get\(`\$\{item\.id\}:\$\{season\}:\$\{episode\}`\)/);
   assert.match(route, /saimoStore\?\.findEpisode\(item\.id, season, episode\)/);
   assert.match(route, /seasons\.includes\(season\)/);
-  assert.match(route, /checkVipSeason\(item\.id, item\.season \?\? 1\)/);
+  // Tri-state: null = inconclusivo, não confirma nem cacheia ausência.
+  assert.match(route, /checkVipSeasonState\(item\.id, item\.season \?\? 1\)\.catch\(\(\) => null\)/);
+  assert.match(route, /inconclusive: ok === null/);
   assert.match(route, /getProbeCacheKey\(item\.id, item\.type, item\.season, item\.episode\)/);
   assert.doesNotMatch(route, /\$\{item\.id\}:1:1/);
   assert.doesNotMatch(route, /findEpisode\(item\.id, 1, 1\)/);
-  assert.doesNotMatch(route, /checkVipSeason\(item\.id, 1\)/);
+  assert.doesNotMatch(route, /checkVipSeasonState\(item\.id, 1\)/);
   assert.match(route, /router\.get\("\/api\/available-tmdb-ids"/);
   assert.match(route, /deadMovieIds: dead\.deadMovieIds/);
   assert.match(route, /stale-while-revalidate=3600/);

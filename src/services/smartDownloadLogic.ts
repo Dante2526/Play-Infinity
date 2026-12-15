@@ -147,6 +147,8 @@ export interface SmartDownloadSeed {
   backdropUrl?: string;
   quality?: string;
   blobSize?: number;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
 }
 
 export interface SmartPlanDownloadItem {
@@ -162,6 +164,11 @@ export interface SmartPlanDownloadItem {
   posterUrl?: string;
   backdropUrl?: string;
   quality?: string;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
+  /** Quando o download foi pedido (apagar-assistido só apaga conclusão
+   *  POSTERIOR ao download: re-baixar p/ reassistir não some na hora). */
+  timestamp?: number;
 }
 
 export interface SmartQueueEntry extends SmartDownloadSeed {
@@ -179,46 +186,89 @@ export interface SmartPlan {
 }
 
 /**
- * Plano do download inteligente (5), puro e determinístico:
- * - semente = episódio baixado mais avançado de cada série (ou a
- *   semente salva, quando o assistido já foi apagado);
- * - só enfileira o próximo se a semente foi assistida/concluída, o
- *   próximo ainda não está baixado nem assistido e a última
- *   tentativa não está em cooldown;
- * - apagar-assistido só com preferência ligada e nunca o episódio
- *   que é a semente de um próximo ainda não baixado sem antes
- *   registrar a semente (o plano já devolve as sementes novas).
+ * Plano do download inteligente (5), puro e determinístico, POR DONO:
+ * - semente = episódio baixado mais avançado de cada série EM CADA
+ *   perfil (chave `${profileId}:${tmdbId}`; semente legada chaveada só
+ *   pelo tmdb migra p/ o dono carimbado nela, ou principal);
+ * - assistido/concluído é consultado no perfil DONO do download/
+ *   semente — criança assistindo não apaga nem avança download do
+ *   adulto e vice-versa (antes tudo era o perfil ativo);
+ * - só enfileira o próximo se a semente foi assistida/concluída pelo
+ *   dono, o próximo ainda não está baixado nem assistido por ele e a
+ *   última tentativa não está em cooldown;
+ * - apagar-assistido só com preferência ligada e só conclusão
+ *   posterior ao download (timestamp conhecido dos dois lados):
+ *   filme concluído sai do histórico com tombstone, então a conclusão
+ *   dele chega via completedKeys `movie:{id}` derivado do tombstone.
  */
 export function planSmartDownloads(input: {
   prefs: OfflinePrefs;
   downloads: SmartPlanDownloadItem[];
-  /** Chaves `${tmdbId}_s{season}_e{episode}` assistidas. */
+  /** Chaves assistidas do perfil ativo (compat; ver watchedByProfile). */
   watchedKeys: string[];
-  /** Chaves de episódio concluídas no histórico (mesmo formato). */
+  /** Chaves concluídas do perfil ativo (compat). */
   completedKeys?: string[];
+  /** Assistidos por perfil dono: profileId -> chaves. Quando presente,
+   *  manda sobre watchedKeys p/ downloads/sementes daquele perfil. */
+  watchedByProfile?: Record<string, string[]>;
+  completedByProfile?: Record<string, string[]>;
+  /** Quando cada chave foi concluída/assistida, por perfil:
+   *  profileId -> chave -> timestamp. Sem timestamp, comportamento
+   *  histórico (conclusão vale independente da idade do download). */
+  completedAtByProfile?: Record<string, Record<string, number>>;
   seeds?: Record<string, SmartDownloadSeed>;
   /** id do próximo episódio -> timestamp da última tentativa. */
   attempts?: Record<string, number>;
   /** ids apagados manualmente pelo usuário: o automático nunca rebaixa. */
   excludedIds?: string[];
   now: number;
+  /** Perfil ativo (dono das chaves legadas watchedKeys/completedKeys). */
+  activeProfileId?: string;
 }): SmartPlan {
-  const watched = new Set([
-    ...(input.watchedKeys || []),
-    ...(input.completedKeys || []),
-  ]);
+  const ownerOf = (profileId?: string | null) =>
+    typeof profileId === "string" && profileId.trim() ? profileId.trim() : "principal";
+  const activeOwner = ownerOf(input.activeProfileId);
+  const watchedFor = (owner: string): Set<string> => {
+    const byProfile = input.watchedByProfile?.[owner];
+    const completedByProfile = input.completedByProfile?.[owner];
+    if (byProfile || completedByProfile) {
+      return new Set([...(byProfile || []), ...(completedByProfile || [])]);
+    }
+    // Sem mapa por perfil: só o dono ativo enxerga as chaves legadas;
+    // download de outro perfil nunca é julgado pelo assistido alheio.
+    return owner === activeOwner
+      ? new Set([...(input.watchedKeys || []), ...(input.completedKeys || [])])
+      : new Set<string>();
+  };
+  const completedKeysFor = (owner: string): Set<string> => {
+    const byProfile = input.completedByProfile?.[owner];
+    if (byProfile) return new Set(byProfile);
+    return owner === activeOwner ? new Set(input.completedKeys || []) : new Set<string>();
+  };
   const keyOf = (tmdbId: number, season: number, episode: number) =>
     `${tmdbId}_s${season}_e${episode}`;
   const downloadIdOf = (tmdbId: number, season: number, episode: number) =>
     `tv:${tmdbId}:${season}:${episode}`;
 
-  const seeds: Record<string, SmartDownloadSeed> = { ...(input.seeds || {}) };
+  // Sementes legadas (chave = tmdb) migram p/ chave do dono.
+  const seeds: Record<string, SmartDownloadSeed> = {};
+  for (const [key, seed] of Object.entries(input.seeds || {})) {
+    if (!seed || !Number.isFinite(Number(seed.tmdbId))) continue;
+    const owner = ownerOf(seed.profileId);
+    const scopedKey = key.includes(":") ? key : `${owner}:${seed.tmdbId}`;
+    const prev = seeds[scopedKey];
+    if (!prev || seed.season > prev.season ||
+        (seed.season === prev.season && seed.episode > prev.episode)) {
+      seeds[scopedKey] = { ...seed, profileId: owner };
+    }
+  }
   const downloadedIds = new Set((input.downloads || []).map((d) => d.id));
   const excludedIds = new Set(input.excludedIds || []);
 
   for (const item of input.downloads || []) {
     if (item.type !== "series" || !item.season || !item.episode) continue;
-    const k = String(item.tmdbId);
+    const owner = ownerOf(item.profileId);
+    const k = `${owner}:${item.tmdbId}`;
     const prev = seeds[k];
     const isFurther =
       !prev ||
@@ -226,7 +276,7 @@ export function planSmartDownloads(input: {
       (item.season === prev.season && item.episode > prev.episode);
     if (isFurther) {
       seeds[k] = {
-        profileId: item.profileId,
+        profileId: owner,
         tmdbId: item.tmdbId,
         title: item.title,
         season: item.season,
@@ -235,6 +285,8 @@ export function planSmartDownloads(input: {
         backdropUrl: item.backdropUrl,
         quality: item.quality,
         blobSize: item.blobSize,
+        isAnime: item.isAnime,
+        audio: item.audio,
       };
     }
   }
@@ -242,6 +294,8 @@ export function planSmartDownloads(input: {
   const queue: SmartQueueEntry[] = [];
   if (input.prefs.smartNextEpisode) {
     for (const seed of Object.values(seeds)) {
+      const owner = ownerOf(seed.profileId);
+      const watched = watchedFor(owner);
       if (!watched.has(keyOf(seed.tmdbId, seed.season, seed.episode))) continue;
       const allCandidates = nextEpisodeCandidates(seed.season, seed.episode);
       // Próximo episódio apagado manualmente: não rebaixa ele nem pula
@@ -260,19 +314,30 @@ export function planSmartDownloads(input: {
       if (lastAttempt > 0 && input.now - lastAttempt < SMART_ATTEMPT_COOLDOWN_MS) {
         continue;
       }
-      queue.push({ ...seed, season: next.season, episode: next.episode, candidates });
+      queue.push({ ...seed, profileId: owner, season: next.season, episode: next.episode, candidates });
     }
   }
 
   const deleteIds: string[] = [];
   if (input.prefs.deleteWatchedDownloads) {
     for (const item of input.downloads || []) {
+      const owner = ownerOf(item.profileId);
+      const watched = watchedFor(owner);
+      const completedAt = input.completedAtByProfile?.[owner] || {};
+      const concludedAfterDownload = (key: string) => {
+        const at = Number(completedAt[key] || 0);
+        const downloadedAt = Number(item.timestamp || 0);
+        // Re-baixado depois de concluir (reassistir offline): fica.
+        return !(at > 0 && downloadedAt > 0 && downloadedAt > at);
+      };
       if (item.type === "series" && item.season && item.episode) {
-        if (watched.has(keyOf(item.tmdbId, item.season, item.episode))) {
+        const key = keyOf(item.tmdbId, item.season, item.episode);
+        if (watched.has(key) && concludedAfterDownload(key)) {
           deleteIds.push(item.id);
         }
       } else if (item.type === "movie") {
-        if ((input.completedKeys || []).includes(`movie:${item.tmdbId}`)) {
+        const key = `movie:${item.tmdbId}`;
+        if (completedKeysFor(owner).has(key) && concludedAfterDownload(key)) {
           deleteIds.push(item.id);
         }
       }
@@ -306,6 +371,8 @@ export interface TravelQueueItem {
   posterUrl?: string;
   backdropUrl?: string;
   quality?: string;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
   addedAt: number;
   /** Validade em dias escolhida para este item. */
   validityDays: number;
@@ -408,6 +475,8 @@ export function normalizeTravelQueue(raw: unknown): TravelQueueItem[] {
       posterUrl: typeof item.posterUrl === "string" ? item.posterUrl : undefined,
       backdropUrl: typeof item.backdropUrl === "string" ? item.backdropUrl : undefined,
       quality: typeof item.quality === "string" ? item.quality : undefined,
+      isAnime: item.isAnime === true ? true : undefined,
+      audio: item.audio === "dub" || item.audio === "leg" ? item.audio : undefined,
       addedAt: Number(item.addedAt) > 0 ? Number(item.addedAt) : 0,
       validityDays:
         Number.isFinite(validityDays) && validityDays >= 1

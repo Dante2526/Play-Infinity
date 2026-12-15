@@ -220,6 +220,14 @@ export interface NetflixPlayerSkinProps {
    * desejada da skin sem persistir na pref do convidado. null = fora
    * da sala/host: volta p/ a pref salva. */
   partyPlaybackRate?: number | null;
+  /** Convidado da watch party: voz de transporte/áudio/velocidade e
+   *  save de progresso ficam desligados (quem manda é o anfitrião;
+   *  comandos locais volume/legenda/tela seguem). Ausente = solo/host. */
+  watchPartyGuest?: boolean;
+  /** Próximo episódio no modo offline (download/sem rede): alvo já
+   *  resolvido pelo modal no índice de baixados; null = nenhum
+   *  baixado depois deste. Ausente = cálculo histórico. */
+  offlineNextEpisode?: { season: number; episode: number; isNextSeason: boolean } | null;
   /** Início real dos créditos (marcador validado, opcional): antecipa o
    * card discreto "A seguir". Ausente/null = janela por tempo restante. */
   creditsStartSec?: number | null;
@@ -328,6 +336,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   nextExplicitNavBlocked,
   onNextEpisodePromptDismissed,
   partyPlaybackRate = null,
+  watchPartyGuest = false,
+  offlineNextEpisode,
   creditsStartSec = null,
   skipSegments = EMPTY_SKIP_SEGMENTS,
   autoSkipIntro,
@@ -338,6 +348,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   initialBrightness,
   resumeGuard,
 }) => {
+  const watchPartyGuestRef = useRef(watchPartyGuest);
+  watchPartyGuestRef.current = watchPartyGuest;
   const isEffectiveExternal = Boolean(isExternalPlayer || passThroughClicks);
 
   // Estado do player via postMessage
@@ -1089,6 +1101,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Grava posição já resolvida (honesta): valida NaN/time>duration,
   // concluído (>=95% ou restam <60s) grava a duração cheia.
   const saveSnapshotPosition = (snap: ProgressSnapshot, timeSec: number, force = false, explicitSeek = false) => {
+    // Guest não grava onde-parei: título/posição são do anfitrião e
+    // poluiriam o Continue Assistindo (e tombstone) do convidado.
+    if (watchPartyGuestRef.current) return;
     if (!snap.mediaId || timeSec < 2) return;
     if (!isValidSavePosition(timeSec, snap.duration)) return;
     const timeToSave = completedSaveTime(timeSec, snap.duration, {
@@ -1700,6 +1715,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   ]);
 
   const handleVoiceCommand = useCallback((action: PlayerVoiceAction, _label: string, command?: ParsedVoiceCommand) => {
+    // Guest: transporte/áudio/velocidade são do anfitrião — voz local
+    // aqui dessincronizava e o reload de áudio somava com o da sala.
+    // Locais explícitos (volume/mudo/legenda/tela/mini/aspecto/fechar)
+    // continuam valendo.
+    if (watchPartyGuestRef.current && [
+      'PLAY', 'PAUSE', 'NEXT_EPISODE', 'GO_TO_EPISODE', 'SKIP_INTRO',
+      'SEEK_FORWARD', 'SEEK_REWIND', 'SEEK_TO_FRACTION',
+      'AUDIO_DUBBED', 'AUDIO_SUBTITLED', 'SET_SPEED',
+    ].includes(action)) {
+      pausedByWakeRef.current = false;
+      return;
+    }
     switch (action) {
       case 'PLAY': {
         const now = Date.now();
@@ -1908,6 +1935,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed, nextExplicitNavBlocked]);
 
   const handleWakeWord = useCallback(() => {
+    if (watchPartyGuestRef.current) return; // wake não pausa o guest
     // Não pausa se o vídeo já está pausado, ou se acabou de dar PLAY por voz (proteção anti-eco/duplicata de navegadores mobile)
     if (Date.now() - lastVoicePlayAtRef.current < 2500) {
       return;
@@ -1933,6 +1961,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, []);
 
   const handleAudioFocusConflict = useCallback(() => {
+    if (watchPartyGuestRef.current) return;
     const now = Date.now();
     if (now - manualPauseAtRef.current < 1500) return;
     lastVoicePlayAtRef.current = now;
@@ -2836,6 +2865,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // RECURSO: PRÓXIMO EPISÓDIO FLUTUANTE (NETFLIX & DISNEY+)
   // ========================================================
   const nextEpisode = useMemo(() => {
+    if (offlineNextEpisode !== undefined) {
+      return offlineNextEpisode
+        ? {
+            episode_number: offlineNextEpisode.episode,
+            name: `Episódio ${offlineNextEpisode.episode}`,
+            seasonNumber: offlineNextEpisode.season,
+            isNextSeason: offlineNextEpisode.isNextSeason,
+          }
+        : null;
+    }
     return computeNextEpisode({
       isSeries,
       episode,
@@ -2845,7 +2884,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       totalEpisodes,
       catalogVerifiedEpisodes,
     });
-  }, [isSeries, episodesList, episode, season, availableSeasons, totalEpisodes, catalogVerifiedEpisodes]);
+  }, [isSeries, episodesList, episode, season, availableSeasons, totalEpisodes, catalogVerifiedEpisodes, offlineNextEpisode]);
 
 
   // Miniatura da cena correspondente ao ponto da timeline (hover ou touch)
@@ -2926,7 +2965,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       onPlayNextMovie(nextMovieInfo);
     } else if (isSeries) {
       if (nextEpisode?.isNextSeason && onSeasonChange) {
-        onSeasonChange(nextEpisode.seasonNumber);
+        onSeasonChange(nextEpisode.seasonNumber, nextEpisode.episode_number);
       } else if (nextEpisode && onEpisodeChange) {
         onEpisodeChange(nextEpisode.episode_number);
       } else if (!nextEpisode && (!episodesList || episodesList.length === 0) && onEpisodeChange && typeof episode === 'number' && (!totalEpisodes || episode < totalEpisodes)) {
@@ -3404,7 +3443,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             <button
               onClick={handlePlayNext}
               className="flex items-center gap-1 sm:gap-1.5 min-h-[44px] min-w-[44px] justify-center px-2 text-white/90 hover:text-white transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 rounded-lg"
-              title={nextEpisode?.isNextSeason ? `Próxima Temporada (T${nextEpisode.seasonNumber}:E1)` : "Próximo Episódio (Tecla N)"}
+              title={nextEpisode?.isNextSeason ? `Próxima Temporada (T${nextEpisode.seasonNumber}:E${nextEpisode.episode_number})` : "Próximo Episódio (Tecla N)"}
             >
               <SkipForward className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.7] shrink-0" />
               <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">

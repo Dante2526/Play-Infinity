@@ -3,7 +3,7 @@ import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
-import { deepRewriteWatchStreamUrls } from "../services/watchHlsProxy";
+import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer } from "../services/watchHlsProxy";
 
 const router = Router();
 
@@ -681,11 +681,16 @@ router.get("/api/admin/probe-channel", async (req, res) => {
   // Usa v2.watchplay.shop diretamente para evitar 301 em v1 que converte POST em GET e descarta o body.
   router.all(["/api/watchplay-proxy-api", "/api/watchplay-proxy-api/api", "/api/watchplay-proxy", "/api/watchplay-proxy/api"], async (req, res) => {
     try {
+      // Página do player (referer do iframe carrega ?url=<página do
+      // Watch>): vira referer upstream e página do token, pra
+      // re-assinatura saber onde assinar.
+      const page = deriveWatchPageFromReferer(req.headers.referer);
+      const action = String((req.body as Record<string, string> | undefined)?.action || "");
       const upstreamRes = await fetch("https://v2.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
-          "Referer": "https://v2.watchplay.shop/",
+          "Referer": page || "https://v2.watchplay.shop/",
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         },
         body: new URLSearchParams(req.body as Record<string, string>),
@@ -694,7 +699,15 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       if (!data) return res.status(502).json({ errors: "1", message: "Resposta inválida" });
       // Playlist assinada do CDN do Watch não vai pro cliente: vira
       // token do proxy HLS (mesmo egress de quem assinou; 403 IP-bound).
-      return res.json(deepRewriteWatchStreamUrls(data));
+      // EXCEÇÃO getPlayer (série): a URL vem CRUA, sem assinatura, e
+      // quem assina é o player via action_secure_sign — rota que já
+      // tokeniza com a página. Tokenizar a crua aqui (ainda mais sem
+      // página) fazia o player assinar a URL do proxy e quebrava a
+      // reprodução. URL já assinada (filme) continua tokenizada.
+      return res.json(deepRewriteWatchStreamUrls(data, {
+        page,
+        onlySigned: action === "getPlayer",
+      }));
     } catch (err: any) {
       console.error("[WatchPlay Proxy API Error]:", err.message);
       return res.status(500).json({ errors: "1", message: "Erro interno" });

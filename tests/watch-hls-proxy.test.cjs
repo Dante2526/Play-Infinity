@@ -41,7 +41,9 @@ test('token opaco: URL assinada não vaza e adulteração/expiração recusam', 
   assert.equal(parsed.u, PLAYLIST);
   assert.equal(parsed.p, PAGE);
   assert.equal(proxy.parseWatchHlsToken(tok.slice(0, -2) + 'xx'), null);
-  assert.equal(proxy.parseWatchHlsToken(tok, Date.now() + 3 * 60 * 60 * 1000), null);
+  // TTL 8h (filme longo + pausa): +7h ainda vale, +9h expira.
+  assert.ok(proxy.parseWatchHlsToken(tok, Date.now() + 7 * 60 * 60 * 1000));
+  assert.equal(proxy.parseWatchHlsToken(tok, Date.now() + 9 * 60 * 60 * 1000), null);
   assert.equal(proxy.parseWatchHlsToken('lixo'), null);
 });
 

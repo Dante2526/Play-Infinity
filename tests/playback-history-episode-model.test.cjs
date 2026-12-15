@@ -510,7 +510,10 @@ test('watched: marcar/desmarcar grava meta, getAll só true, flush transaciona',
   assert.equal(docData.episodiosAssistidos['100_s1_e1'], true);
   assert.equal(docData.episodiosAssistidos['100_s1_e2'], false); // tombstone booleano compatível
   assert.equal(docData.episodiosAssistidosMeta['100_s1_e2'].watched, false);
-  assert.equal(docData.episodiosAssistidosMeta['100_s1_e2'].uid, 'u1');
+  // UID não sobe p/ nuvem (doc já é do dono; repetir em até 3000
+  // entradas comia o orçamento de bytes) — meta é só watched+updatedAt.
+  assert.equal(docData.episodiosAssistidosMeta['100_s1_e2'].uid, undefined);
+  assert.deepEqual(Object.keys(docData.episodiosAssistidosMeta['100_s1_e2']).sort(), ['updatedAt', 'watched']);
   assert.ok(docData.episodiosAssistidosMeta['100_s1_e2'].updatedAt > 0);
   assert.equal(docData.episodiosAssistidosAtualizadoEm, 'SERVER_TS');
 });
@@ -661,7 +664,7 @@ test('poda por bytes: teto respeitado, recente e pointer sobrevivem', () => {
   assert.ok(prunedStore['series:1049'], 'título mais recente nunca cai');
 });
 
-test('erro permanente: sem retry do mesmo payload; save novo desbloqueia', async () => {
+test('erro permanente: sem retry do mesmo payload nem save de play; manual desbloqueia', async () => {
   global.__mockAuth.currentUser = { uid: 'u1' };
   global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
   global.__mockFs.failTx = 1;
@@ -673,8 +676,15 @@ test('erro permanente: sem retry do mesmo payload; save novo desbloqueia', async
   await api.flushPlaybackHistoryCloud(); // mesmo payload: não martela
   assert.equal(global.__mockFs.writes.length, writesAfterFail);
   assert.equal(api.isPlaybackHistoryCloudDirty(), true);
-  seriesSave({ currentTime: 700 }); // mutação nova
+  seriesSave({ currentTime: 700 }); // save de play NÃO rearma (era o 400 a cada ~30s)
   await api.flushPlaybackHistoryCloud();
+  assert.equal(global.__mockFs.writes.length, writesAfterFail, 'save novo do mesmo tamanho continua bloqueado');
+  assert.equal(api.isPlaybackHistoryCloudDirty(), true);
+  // Rearme só payload menor ou flush manual explícito.
+  assert.equal(api.shouldRetryAfterPermanentBlock({ bytes: 100 }, { bytes: 100, hash: 'x' }), false);
+  assert.equal(api.shouldRetryAfterPermanentBlock({ bytes: 100 }, { bytes: 99, hash: 'y' }), true);
+  assert.equal(api.shouldRetryAfterPermanentBlock({ bytes: 100 }, { bytes: 100, hash: 'x' }, true), true);
+  await api.flushPlaybackHistoryCloud({ manual: true });
   assert.equal(api.isPlaybackHistoryCloudDirty(), false);
   assert.equal(global.__mockFs.docs.get('usuarios/u1').historicoReproducao['series:100'].currentTime, 700);
   assert.equal(api.isPermanentHistorySyncError({ code: 'failed-precondition' }), true);

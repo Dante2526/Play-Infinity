@@ -150,7 +150,7 @@ export function AdminHealthMonitor() {
               SEM FONTE NO TESTE
             </div>
           ) : item.status === "NAO_CONFIRMADO" ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Host respondeu, mas reprodução não foi provada neste probe">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Sem prova de reprodução neste probe (ou probe inconclusivo) — re-sonda automática">
               <AlertTriangle className="w-3.5 h-3.5" />
               SEM PROVA
             </div>
@@ -197,7 +197,11 @@ export function AdminHealthMonitor() {
 
         {item.note && (
           <p className="mt-1 text-[11px] leading-snug text-white/45 flex items-start gap-1.5" title={item.note}>
-            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-400/70" />
+            {item.status === "ONLINE" && !encontreiProblem ? (
+              <CheckCircle2 className="w-3 h-3 shrink-0 mt-0.5 text-emerald-400/70" />
+            ) : (
+              <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-400/70" />
+            )}
             <span>{item.note}</span>
           </p>
         )}

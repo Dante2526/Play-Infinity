@@ -209,11 +209,9 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Lulu HD (lookup)': 'playback',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
-  // Verde (ONLINE) só com prova: listagem validada (Vizer), sessão/catálogo
-  // carregado (Encontrei), API+chave (TMDB) ou lookup available+mídia.
-  // Catálogo Saimo TV e Catálogo AnimesDigital são promovidos para ONLINE
-  // quando o respectivo lookup de playback (srv_saimo_hls / srv_anidigital)
-  // provou mídia real na mesma checagem.
+  // Verde por categoria: card de catálogo/site fica ONLINE quando o site
+  // responde ok (Encontrei/Vizer/Saimo/AnimesDigital), API+chave (TMDB)
+  // idem; servidor de vídeo só com prova de reprodução de título real.
   const provenOnline = new Set([
     'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'TMDB API',
     'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
@@ -230,7 +228,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     }
   }
   assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1 com mídia verificada/);
-  assert.match(byName['Catálogo Saimo TV'].note, /Prova de reprodução confirmada pelo lookup Saimo/);
+  assert.match(byName['Catálogo Saimo TV'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup Saimo/);
+  assert.match(byName['Catálogo AnimesDigital'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup AnimesDigital/);
   // Byse responde 403 ao probe de homepage (anti-bot), mas prova reprodução
   // resolvendo Rauls e verificando a mídia — ONLINE com as duas notas.
   assert.equal(byName['Byse'].statusCode, 403);
@@ -254,8 +253,9 @@ test('card do AnimesDigital explica por que o catálogo SQLite local está inati
   const results = await getResults();
   const card = results.find(r => r.name === 'Catálogo AnimesDigital');
   const hasDb = card.catalog && card.catalog.episodes > 0;
+  assert.equal(card.status, 'ONLINE', 'site respondendo ok = verde no card de catálogo');
   if (hasDb) {
-    assert.ok(!card.note, 'com .db ativo não deveria haver note');
+    assert.ok(!/live search/i.test(card.note || ''), 'com .db ativo não deveria haver aviso de live search');
   } else {
     assert.ok(card.note && /live search/i.test(card.note), 'deveria explicar o motivo e o fallback: ' + card.note);
   }
@@ -305,9 +305,13 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
       assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
       assert.match(byName[name].note, /sem fonte pro título de teste/);
     }
-    // Sem prova do lookup correspondente, os cards de catálogo permanecem NAO_CONFIRMADO.
-    assert.equal(byName['Catálogo Saimo TV'].status, 'NAO_CONFIRMADO');
-    assert.equal(byName['Catálogo AnimesDigital'].status, 'NAO_CONFIRMADO');
+    // Card de catálogo/site: site respondendo ok fica ONLINE (verde) mesmo
+    // sem prova do lookup — a promessa dele é o site no ar; quem fica
+    // amarelo sem prova é o card de vídeo/lookup (SEM_FONTE acima).
+    assert.equal(byName['Catálogo Saimo TV'].status, 'ONLINE');
+    assert.match(byName['Catálogo Saimo TV'].note, /Site do catálogo no ar/);
+    assert.equal(byName['Catálogo AnimesDigital'].status, 'ONLINE');
+    assert.match(byName['Catálogo AnimesDigital'].note, /Site no ar/);
     // Demais cards não são afetados; servidores individuais seguem provando.
     assert.equal(byName['MixDrop'].status, 'ONLINE');
     assert.equal(byName['Byse'].status, 'ONLINE');
@@ -357,5 +361,41 @@ test('probe Vidara/Lulu usa cache do monitor (verde confirmado, sem martelar ups
   for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
     assert.equal(second[name].status, 'ONLINE');
     assert.match(second[name].note, /cache do monitor/);
+  }
+});
+
+test('catálogo/site fora é OFFLINE, timeout é NAO_CONFIRMADO transitório e vídeo sem prova continua amarelo', async () => {
+  const previous = global.fetch;
+  global.fetch = async (url, options) => {
+    const href = String(url);
+    if (href.startsWith('https://animesdigital.org')) {
+      return new Response('<html><body>Service Unavailable</body></html>', { status: 503, headers: { 'content-type': 'text/html' } });
+    }
+    if (href.startsWith('https://saimo-tv.pages.dev') || href.startsWith('https://encontrei.me') || href.startsWith('https://api.themoviedb.org')) {
+      const err = new Error('The operation timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return mockFetch(url, options);
+  };
+  try {
+    const data = await (await nativeFetch(base + '/api/admin/health-check?fresh=1')).json();
+    assert.equal(data.success, true);
+    const byName = Object.fromEntries(data.results.map(r => [r.name, r]));
+    // Site fora de verdade: vermelho com causa.
+    assert.equal(byName['Catálogo AnimesDigital'].status, 'OFFLINE');
+    assert.equal(byName['Catálogo AnimesDigital'].statusCode, 503);
+    assert.match(byName['Catálogo AnimesDigital'].error, /HTTP 503/);
+    // Timeout sem resposta definitiva: amarelo inconclusivo, sem error.
+    for (const name of ['Catálogo Saimo TV', 'Catálogo Encontrei.me', 'TMDB API']) {
+      assert.equal(byName[name].status, 'NAO_CONFIRMADO', `${name} em timeout deveria ser NAO_CONFIRMADO`);
+      assert.match(byName[name].note, /inconclusivo/);
+      assert.ok(!byName[name].error, `${name} inconclusivo não deveria ter error`);
+    }
+    // Servidor de vídeo com prova segue verde; contadores derivam do status.
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.equal(data.results.filter(r => r.status === 'OFFLINE').length >= 1, true);
+  } finally {
+    global.fetch = previous;
   }
 });

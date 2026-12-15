@@ -161,8 +161,11 @@ test('episode advancement remains available independently of the removed Vizer p
 
     // Modal: loading enquanto identity atual não verificada; lista vazia
     // nesse estado (nenhum botão de servidor exposto).
-    assertStrict.match(modalSrc, /serversLoading=\{startupVerifiedIdentity !== healthIdentity\}/);
-    assertStrict.match(modalSrc, /serversList=\{startupVerifiedIdentity !== healthIdentity \? \[\] : filterServersWithContent\(/);
+    // Download offline não espera verificação de rede (só ele aparece);
+    // streaming segue skeleton até verificar, sem lista completa.
+    assertStrict.match(modalSrc, /serversLoading=\{selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
+    assertStrict.match(modalSrc, /serversList=\{selectedServerKey === "srv_download"\s*\? \[\{ key: "srv_download"/);
+    assertStrict.match(modalSrc, /: startupVerifiedIdentity !== healthIdentity \? \[\] : filterServersWithContent\(/);
     // Marca verificado: sucesso, sem selecionado terminal e erro não-cancelado.
     assertStrict.ok((modalSrc.match(/setStartupVerifiedIdentity\(identity\)/g) || []).length >= 3);
     assertStrict.match(modalSrc, /if\(epoch===serverSelectionEpochRef\.current&&!controller\.signal\.aborted\)setStartupVerifiedIdentity\(identity\);/);

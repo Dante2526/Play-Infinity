@@ -197,6 +197,8 @@ export function normalizeBatchItems(rawItems: unknown, rawIds: unknown, maxItems
 
 export interface ProbeOutcome {
   playable: boolean;
+  /** Sonda inconclusiva (403/timeout): não confirma nem cacheia ausência. */
+  inconclusive?: boolean;
   type: BatchType;
   servers: string[];
   audio: BatchAudio;
@@ -238,6 +240,7 @@ export class PlayableProbeCache {
     if (this.cache.size >= PROBE_CACHE_CAP && !this.cache.has(key)) {
       this.cache.delete(this.cache.keys().next().value!);
     }
+    if (outcome.inconclusive && !outcome.playable) return; // 403/timeout não vira ausência cacheada
     const ttl = outcome.playable ? PROBE_POSITIVE_TTL_MS : PROBE_NEGATIVE_TTL_MS;
     this.cache.set(key, { outcome, expires: this.now() + ttl });
   }

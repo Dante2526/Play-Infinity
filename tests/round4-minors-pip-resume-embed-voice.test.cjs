@@ -100,7 +100,7 @@ const history = loadProduction('src/services/playbackHistory.ts', [
   'MAX_CLOCK_SKEW_MS', 'clampFutureTimestamp', 'nextUpdatedAt',
   'normalizeHistoryMediaType', 'isValidSeasonEpisode',
   'playbackTitleKey', 'playbackEpisodeKey', 'isNewerItem',
-  'sanitizeHistoryItem', 'migratePlaybackHistoryStore',
+  'capHistoryString', 'sanitizeHistoryItem', 'migratePlaybackHistoryStore',
   'pruneHistoryStore', 'deletedAtForItem', 'capDeletedStore',
   'mergePlaybackHistoryStores',
   'MAX_CONTINUE_WATCHING_ITEMS', 'MAX_PLAYBACK_EPISODE_ENTRIES',
@@ -180,6 +180,7 @@ test('resume: item futuro não expulsa títulos reais da poda', () => {
 test('resume: watched — desmarcação futura não apaga marcação real posterior', () => {
   const watched = loadProduction('src/services/watchedEpisodes.ts', [
     'capWatchedStore', 'mergeWatchedStores', 'MAX_WATCHED_EPISODE_ENTRIES',
+    'MAX_WATCHED_CLOUD_BYTES', 'estimateWatchedEntryBytes', 'estimateWatchedStoreBytes',
   ]);
   const local = { values: { '42_s1_e1': true }, meta: { '42_s1_e1': { watched: true, updatedAt: NOW + 3600_000 } } };
   const remote = { values: { '42_s1_e1': false }, meta: { '42_s1_e1': { watched: false, updatedAt: NOW + DAY } } };

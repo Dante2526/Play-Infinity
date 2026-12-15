@@ -81,6 +81,13 @@ interface UseEpisodeNavigationOptions {
   consumePreparedStartup?: (targetSeason: number, targetEpisode: number) => PreparedNextStartup | null;
   resolveEpisodeResumeTime?: (targetSeason: number, targetEpisode: number) => number;
   applyResumeTimeParam?: (url: string, seconds: number) => string;
+  /** Alvo tocando do download local: modal marca identidade
+   *  verificada/fonte Download (sem skeleton eterno nem servidor
+   *  fictício no seletor). */
+  onOfflineEpisode?: (targetSeason: number, targetEpisode: number) => void;
+  /** Guest de watch party: navegar não marca assistido no perfil
+   *  dele (título/posição são do host). */
+  suppressWatchedMarking?: boolean;
 }
 
 export function useEpisodeNavigation({
@@ -140,6 +147,8 @@ export function useEpisodeNavigation({
   consumePreparedStartup,
   resolveEpisodeResumeTime,
   applyResumeTimeParam,
+  onOfflineEpisode,
+  suppressWatchedMarking,
 }: UseEpisodeNavigationOptions) {
 // Função para Pular Abertura (+75 segundos ou customizado)
 const handleSkipIntro = (customSeconds?: number) => {
@@ -220,7 +229,9 @@ const tryOfflineEpisode = async (
   }
   startupPlanRef.current = null;
   setOfflinePlaybackInUse(offline.id);
-  setSelectedServerKey("srv_mixdrop");
+  // Fonte honesta: Download, não MixDrop fictício.
+  setSelectedServerKey("srv_download");
+  onOfflineEpisode?.(targetSeason, targetEpisode);
   setUrlInput(offline.url);
   setActiveIframeUrl(offline.url);
   setExtractedSource(offline.url);
@@ -272,7 +283,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   // Marca como assistido só ao AVANÇAR já concluído (limiar unificado
   // >=95% ou restam <60s; ended já marca no handler próprio).
   // Navegar/espiar/voltar não marca.
-  if (isSeries && resolvedId && newEpisode > episode && isCompletedPosition(
+  if (!suppressWatchedMarking && isSeries && resolvedId && newEpisode > episode && isCompletedPosition(
     lastKnownTimeRef.current,
     lastKnownDurationRef.current,
   )) {
@@ -308,13 +319,13 @@ const handleEpisodeChange = async (newEpisode: number) => {
   startupExpandedRef.current=false;
 
   if (await tryOfflineEpisode(season, newEpisode, selectionEpoch)) return;
-  let targetKey=selectedServerKey;
+  let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
   // Fonte já preparada perto do fim (probe/ticket quentes): swap direto,
   // sem re-probe. Plano ausente/vencido => startup completo, com o
   // fallback inteiro preservado via startupPlanRef abaixo.
   const preparedEp=consumePreparedStartup?.(season,newEpisode) ?? null;
   if(preparedEp){startupPlanRef.current={identity:preparedEp.identity,candidates:preparedEp.candidates,urls:preparedEp.urls,hints:preparedEp.hints};targetKey=preparedEp.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,targetKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
   let fid: string | null = null;
@@ -347,7 +358,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
 const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   const selectionEpoch = ++serverSelectionEpochRef.current;
   // Idem: só marca ao avançar de temporada já concluído (limiar unificado).
-  if (isSeries && resolvedId && newSeason > season && isCompletedPosition(
+  if (!suppressWatchedMarking && isSeries && resolvedId && newSeason > season && isCompletedPosition(
     lastKnownTimeRef.current,
     lastKnownDurationRef.current,
   )) {
@@ -381,10 +392,10 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   startupExpandedRef.current=false;
 
   if (await tryOfflineEpisode(newSeason, targetEpisode, selectionEpoch)) return;
-  let targetKey=selectedServerKey;
+  let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
   const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,selectedServerKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,targetKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, targetEpisode));
   if (selectionEpoch !== serverSelectionEpochRef.current) return;

@@ -169,6 +169,12 @@ function executeSshCommand(command: string, timeoutMs = 25000): Promise<{ stdout
  *  - category: "catalog" (Vizer/Encontrei/Saimo/AnimesDigital), "server"
  *    (provedores de vídeo individuais: MixDrop, Streamtape, Byse, players
  *    embed) ou "api" (TMDB) — o painel agrupa por essa categoria.
+ *  - Verde por categoria: card de catálogo/site fica ONLINE quando o site
+ *    responde ok (a promessa dele é o site no ar); card de servidor de
+ *    vídeo só fica ONLINE com prova de reprodução de título real, e sem
+ *    prova é âmbar NAO_CONFIRMADO/SEM_FONTE. Timeout de site/catálogo sem
+ *    resposta definitiva é NAO_CONFIRMADO transitório, nunca estado
+ *    permanente de site que respondeu ok.
  *  - speedKbps: throughput aproximado de download (KB/s) medido ao ler o
  *    corpo da resposta (até 256KB) — indicativo de "velocidade" do host
  *    servindo a VPS; null quando não há corpo suficiente pra medir.
@@ -177,6 +183,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // ?fresh=1 fura o cache do probe Vidara/Lulu (refresh manual consciente).
   const freshProbe = req.query.fresh === "1";
   const tmdbApiKey = process.env.TMDB_API_KEY || process.env.VITE_TMDB_API_KEY;
+  const isProbeTimeout = (error: any) => error?.name === "TimeoutError" || error?.name === "AbortError";
 
   // Cookie de sessão do encontrei.me (fórum IPS exige login desde out/2026).
   // Sem esse cookie o site redireciona tudo para /login/ — o health check
@@ -300,21 +307,34 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           : `Resposta inválida HTTP ${statusCode}`,
       };
     } catch (error: any) {
+      const timeout = isProbeTimeout(error);
       return {
         name: "Catálogo Encontrei.me",
         url: "https://encontrei.me",
-        status: "OFFLINE" as const,
+        status: (timeout ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
         category: "catalog" as const,
         latencyMs: null,
         statusCode: 0,
         catalog: getEncontreiCatalogStatus(),
-        error: `Possível bloqueio Cloudflare ao IP da VPS: ${error?.message || "fetch falhou"}`,
+        ...(timeout
+          ? { note: "Timeout ao consultar o site — resultado inconclusivo neste probe; re-sonda automática." }
+          : { error: `Possível bloqueio Cloudflare ao IP da VPS: ${error?.message || "fetch falhou"}` }),
       };
     }
   };
 
   // Use the resolver's domain order; a failed live check never deletes the snapshot.
-  const checkVizer = async () => ({ ...(await checkVizerHealth()), category: "catalog" as const, catalog: getVizerCatalogStatus() });
+  const checkVizer = async () => {
+    const result: any = await checkVizerHealth();
+    // Site/listagem ok já volta ONLINE do checkVizerHealth. Falha de rede/
+    // timeout sem resposta definitiva é inconclusiva (âmbar transitório);
+    // listagem inválida, HTTP de erro ou domínio novo seguem OFFLINE com causa.
+    if (result.status === "OFFLINE" && /falha ou timeout/i.test(result.error || "")) {
+      const { error, ...rest } = result;
+      return { ...rest, status: "NAO_CONFIRMADO" as const, category: "catalog" as const, catalog: getVizerCatalogStatus(), note: "Timeout/falha de rede ao consultar a listagem — resultado inconclusivo neste probe; re-sonda automática." };
+    }
+    return { ...result, category: "catalog" as const, catalog: getVizerCatalogStatus() };
+  };
 
   const checkSaimo = async () => {
     const start = Date.now();
@@ -333,24 +353,27 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         name: "Catálogo Saimo TV",
         url: "https://saimo-tv.pages.dev/movies",
         category: "catalog" as const,
-        status: (statusCode >= 200 && statusCode < 400 ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
+        status: (statusCode >= 200 && statusCode < 400 ? "ONLINE" : "OFFLINE") as "ONLINE" | "OFFLINE",
         latencyMs: latency,
         statusCode,
         catalog: getSaimoCatalogStatus(),
-        ...(statusCode >= 200 && statusCode < 400 ? { note: "Página do catálogo respondeu; listagem/reprodução não provadas neste probe." } : {}),
+        ...(statusCode >= 200 && statusCode < 400 ? { note: "Site do catálogo no ar — reprodução é provada no card de vídeo/lookup." } : {}),
         ...(speedKbps ? { speedKbps } : {}),
         ...(statusCode >= 400 ? { error: `HTTP ${statusCode}` } : {}),
       };
     } catch (error: any) {
+      const timeout = isProbeTimeout(error);
       return {
         name: "Catálogo Saimo TV",
         url: "https://saimo-tv.pages.dev/movies",
         category: "catalog" as const,
-        status: "OFFLINE" as const,
+        status: (timeout ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
         latencyMs: null,
         statusCode: 0,
         catalog: getSaimoCatalogStatus(),
-        error: error?.message || "fetch falhou",
+        ...(timeout
+          ? { note: "Timeout ao consultar o site — resultado inconclusivo neste probe; re-sonda automática." }
+          : { error: error?.message || "fetch falhou" }),
       };
     }
   };
@@ -390,26 +413,30 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         name: "Catálogo AnimesDigital",
         url: "https://animesdigital.org",
         category: "catalog" as const,
-        status: (online ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
+        status: (online ? "ONLINE" : "OFFLINE") as "ONLINE" | "OFFLINE",
         latencyMs: latency,
         statusCode,
         catalog,
-        ...(online ? { note: "Site respondeu; listagem/reprodução não provadas neste probe (lookup de playback prova)." } : {}),
+        ...(online || note
+          ? { note: [online ? "Site no ar — reprodução é provada no card de vídeo/lookup." : null, note].filter(Boolean).join(" ") }
+          : {}),
         ...(speedKbps ? { speedKbps } : {}),
-        ...(note ? { note } : {}),
         ...(online ? {} : { error: `HTTP ${statusCode}` }),
       };
     } catch (error: any) {
+      const timeout = isProbeTimeout(error);
       return {
         name: "Catálogo AnimesDigital",
         url: "https://animesdigital.org",
         category: "catalog" as const,
-        status: "OFFLINE" as const,
+        status: (timeout ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
         latencyMs: null,
         statusCode: 0,
         catalog,
-        ...(note ? { note } : {}),
-        error: error?.message || "fetch falhou",
+        ...(timeout || note
+          ? { note: [timeout ? "Timeout ao consultar o site — resultado inconclusivo neste probe; re-sonda automática." : null, note].filter(Boolean).join(" ") }
+          : {}),
+        ...(timeout ? {} : { error: error?.message || "fetch falhou" }),
       };
     }
   };
@@ -698,43 +725,48 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
             note: `Prova de reprodução: ${proof.label} com mídia verificada${proof.audio === "dub" ? " (dublado)" : ""} (homepage do host não respondeu neste probe).`,
           };
         }
+        const apiTimeout = target.category === "api" && isProbeTimeout(error);
         return {
           name: target.name,
           url: target.url,
           category: target.category,
-          status: "OFFLINE" as const,
+          status: (apiTimeout ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
           latencyMs: null,
           statusCode: error.response?.status || 0,
-          error: error.message
+          ...(apiTimeout
+            ? { note: "Timeout ao consultar a API — resultado inconclusivo neste probe; re-sonda automática." }
+            : { error: error.message }),
         };
       }
     })
   ]);
 
-  // Promove os cards de catálogo (Saimo / AnimesDigital) para ONLINE quando
-  // o respectivo lookup de playback provou mídia real nesta mesma checagem
-  // (mantém a regra do verde verdadeiro sem deixar SEM PROVA permanente).
+  // Cards de catálogo já ficam ONLINE quando o site responde ok (decisão
+  // do Near: a promessa desse card é o site no ar). Quando o lookup de
+  // playback também provou mídia nesta checagem, a nota registra a prova
+  // de reprodução — sem transformar site ok em amarelo permanente.
   const saimoPlayback = playbackResults.find((p) => p.serverKey === "srv_saimo_hls");
   const finalSaimoResult =
-    saimoResult.status === "NAO_CONFIRMADO" && saimoPlayback?.status === "ONLINE"
+    saimoResult.status === "ONLINE" && saimoPlayback?.status === "ONLINE"
       ? {
           ...saimoResult,
-          status: "ONLINE" as const,
-          note: "Prova de reprodução confirmada pelo lookup Saimo.",
+          note: "Site no ar. Prova de reprodução confirmada pelo lookup Saimo.",
         }
       : saimoResult;
 
   const anidigitalPlayback = playbackResults.find((p) => p.serverKey === "srv_anidigital");
   const finalAnidigitalResult = (() => {
-    if (anidigitalResult.status !== "NAO_CONFIRMADO" || anidigitalPlayback?.status !== "ONLINE") {
+    if (anidigitalResult.status !== "ONLINE" || anidigitalPlayback?.status !== "ONLINE") {
       return anidigitalResult;
     }
-    const { note: prevNote, ...rest } = anidigitalResult;
+    const prevNote = (anidigitalResult as any).note as string | undefined;
     const hasSqliteWarning = Boolean(prevNote && /live search/i.test(prevNote));
     return {
-      ...rest,
-      status: "ONLINE" as const,
-      ...(hasSqliteWarning ? { note: prevNote } : {}),
+      ...anidigitalResult,
+      note: [
+        "Site no ar. Prova de reprodução confirmada pelo lookup AnimesDigital.",
+        hasSqliteWarning ? prevNote!.replace(/^Site no ar[^.]*\.\s*/, "") : null,
+      ].filter(Boolean).join(" "),
     };
   })();
 

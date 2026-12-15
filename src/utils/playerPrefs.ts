@@ -167,13 +167,35 @@ export function introSkipSeconds(input: {
   return { seconds: fallbackSeconds, contextual: false };
 }
 
-/** Alvo do autoplay: próximo episódio disponível ou 1º da próxima temporada. */
+/** Alvo do autoplay: próximo episódio disponível ou 1º da próxima temporada.
+ *  Com `offlineIndex` (maratona sem rede / tocando download): o alvo é o
+ *  próximo episódio BAIXADO — na mesma temporada ou o primeiro baixado da
+ *  próxima temporada com download (buraco S2 sem E1/E2, só E3 baixado,
+ *  avança p/ S2E3, nunca p/ um E1 que não existe no aparelho). Sem
+ *  próximo baixado, null: countdown p/ episódio não-baixado no modo
+ *  avião só terminaria em erro de rede. */
 export function nextEpisodeTarget(input: {
   season: number;
   episode: number;
   episodeNumbers: number[];
   availableSeasons: number[];
+  offlineIndex?: Record<number, number[]> | null;
 }): { season: number; episode: number; isNextSeason: boolean } | null {
+  if (input.offlineIndex && Object.keys(input.offlineIndex).length > 0) {
+    const seasons = Object.keys(input.offlineIndex)
+      .map(Number)
+      .filter((s) => Number.isInteger(s) && s >= input.season)
+      .sort((a, b) => a - b);
+    for (const season of seasons) {
+      const episodes = [...(input.offlineIndex[season] || [])]
+        .filter((n) => Number.isInteger(n) && n > 0 && (season > input.season || n > input.episode))
+        .sort((a, b) => a - b);
+      if (episodes.length > 0) {
+        return { season, episode: episodes[0], isNextSeason: season > input.season };
+      }
+    }
+    return null;
+  }
   const nextEp = input.episodeNumbers.filter((n) => n > input.episode).sort((a, b) => a - b)[0];
   if (nextEp) return { season: input.season, episode: nextEp, isNextSeason: false };
   const nextSeason = input.availableSeasons.filter((s) => s > input.season).sort((a, b) => a - b)[0];

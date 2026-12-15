@@ -41,7 +41,13 @@ interface LivePlayerModalProps {
   channel: LiveChannel;
   allChannels: LiveChannel[];
   onClose: () => void;
-  onSelectChannel: (channel: LiveChannel) => void;
+  /**
+   * true = troca aceita (kids/assinatura ok). Efeitos colaterais do
+   * zap (reset de servidor, sair da suspensão/pausa, feedback de voz)
+   * só acontecem após o aceite — rejeitado não pode despausar nem
+   * anunciar sucesso do canal que não trocou.
+   */
+  onSelectChannel: (channel: LiveChannel) => boolean;
   onEditChannel?: (channel: LiveChannel) => void;
 }
 
@@ -1396,13 +1402,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       direction,
     });
     if (nextIdx < 0 || !allChannels[nextIdx]) return false;
+    if (!onSelectChannel(allChannels[nextIdx])) return false;
     // Zap explícito sai da suspensão embed (senão canal novo embed
-    // nascia pausado no overlay "toque para retomar").
+    // nascia pausado no overlay "toque para retomar") — só após aceite.
     embedSuspendedRef.current = false;
     setEmbedSuspended(false);
     userPausedRef.current = false;
     setSelectedServerIndex(0);
-    onSelectChannel(allChannels[nextIdx]);
     return true;
   };
   const handlePrevChannel = () => { goAdjacentChannel(-1); };
@@ -1446,10 +1452,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
     switch (cmd.action) {
       case 'NEXT_CHANNEL':
-        if (!goAdjacentChannel(1)) { showVoiceFeedback('Sem outro canal na lista', 'error'); return; }
+        if (!goAdjacentChannel(1)) { showVoiceFeedback('Não foi possível trocar de canal', 'error'); return; }
         break;
       case 'PREV_CHANNEL':
-        if (!goAdjacentChannel(-1)) { showVoiceFeedback('Sem outro canal na lista', 'error'); return; }
+        if (!goAdjacentChannel(-1)) { showVoiceFeedback('Não foi possível trocar de canal', 'error'); return; }
         break;
       case 'CHANNEL_BY_NAME': {
         const target = allChannels.find((c) => c.id === cmd.channelId);
@@ -1458,11 +1464,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           showVoiceFeedback(`Já está no canal ${target.name}`, 'success');
           return;
         }
+        if (!onSelectChannel(target)) {
+          showVoiceFeedback(`Não foi possível trocar para ${target.name}`, 'error');
+          return;
+        }
         embedSuspendedRef.current = false;
         setEmbedSuspended(false);
         userPausedRef.current = false;
         setSelectedServerIndex(0);
-        onSelectChannel(target);
         break;
       }
       case 'MUTE_ON':
@@ -1936,11 +1945,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             allChannels={allChannels}
             onClose={() => setShowChannelList(false)}
             onSelectChannel={(c) => {
+              // Rejeitado (kids/paywall): gaveta fica aberta e nada
+              // despausa/reseta — só o aceite troca de canal.
+              if (!onSelectChannel(c)) return;
               embedSuspendedRef.current = false;
               setEmbedSuspended(false);
               userPausedRef.current = false;
               setSelectedServerIndex(0);
-              onSelectChannel(c);
               setShowChannelList(false);
             }}
           />

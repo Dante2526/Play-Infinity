@@ -1,5 +1,31 @@
 import { classifyDashError } from '../data/liveChannels';
-import { loadLiveQualityPreference, initialAbrEstimateBps } from './liveQuality';
+import { initialAbrEstimateBps } from './liveQuality';
+
+/** Deadline do fetch do MPD/ClearKey (sem teto = "Sintonizando" eterno). */
+export const DASH_MANIFEST_FETCH_TIMEOUT_MS = 8000;
+/** Deadline do <script> do Shaka (CDN pendurada idem). */
+export const DASH_SHAKA_SCRIPT_TIMEOUT_MS = 8000;
+/** Sem frame inicial neste prazo = servidor morto (troca/recupera). */
+export const DASH_INITIAL_FRAME_TIMEOUT_MS = 18000;
+
+/**
+ * Timeout inicial do DASH: independente de video.paused (autoplay
+ * bloqueado nasce paused sem frame e o watchdog antigo retornava
+ * antes de agir — sintonia eterna). Só a pausa EXPLÍCITA do usuário
+ * segura a ação, e sem marcar como agido: ao retomar, se ainda não
+ * há frame, o próximo tick age.
+ */
+export function shouldActOnDashInitialTimeout(input: {
+  elapsedMs: number;
+  currentTime: number;
+  readyState: number;
+  userPaused: boolean;
+  alreadyActed: boolean;
+}): boolean {
+  if (input.alreadyActed || input.userPaused) return false;
+  if (input.elapsedMs <= DASH_INITIAL_FRAME_TIMEOUT_MS) return false;
+  return input.currentTime === 0 && input.readyState < 2;
+}
 
 /**
  * Motor DASH do player live (Shaka + ClearKey), extraído do
@@ -122,9 +148,28 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       const canal = new URLSearchParams(streamUrl.split('?')[1] || '').get('canal');
       if (!canal) throw new Error('Stream DASH sem parâmetro canal');
       const cbSuffix = reloadNonce > 0 || attempt > 0 ? `&_cb=${reloadNonce}-${attempt}-${Date.now()}` : '';
-      const res = await fetch(`${proxyBase}/api/bolodechocolate?canal=${encodeURIComponent(canal)}${cbSuffix}`);
-      if (!res.ok) throw new Error(`Backend retornou ${res.status}`);
-      const data = await res.json();
+      // Deadline no fetch E no corpo: backend pendurado não pode
+      // segurar o "Sintonizando" para sempre (retry 1x no catch).
+      const fetchController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const fetchTimer = setTimeout(() => {
+        try { fetchController?.abort(); } catch { /* best-effort */ }
+      }, DASH_MANIFEST_FETCH_TIMEOUT_MS);
+      let data: any;
+      try {
+        const res = await fetch(
+          `${proxyBase}/api/bolodechocolate?canal=${encodeURIComponent(canal)}${cbSuffix}`,
+          fetchController ? { signal: fetchController.signal } : undefined,
+        );
+        if (!res.ok) throw new Error(`Backend retornou ${res.status}`);
+        data = await res.json();
+      } catch (fetchErr: any) {
+        if (fetchErr?.name === 'AbortError') {
+          throw new Error('Tempo esgotado ao buscar o manifesto DASH');
+        }
+        throw fetchErr;
+      } finally {
+        clearTimeout(fetchTimer);
+      }
       if (!data.mpd_url) throw new Error('MPD URL não encontrado');
       if (!isActive) return;
 
@@ -134,8 +179,27 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         await new Promise<void>((resolve, reject) => {
           const script = document.createElement('script');
           script.src = 'https://cdn.jsdelivr.net/npm/shaka-player@4.11.2/dist/shaka-player.compiled.js';
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error('Falha ao carregar Shaka Player'));
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            // Remove o script pendurado: se ele pousar depois, não
+            // pode acordar um attempt já dado como morto.
+            try { script.remove(); } catch { /* best-effort */ }
+            reject(new Error('Tempo esgotado ao carregar o motor DASH'));
+          }, DASH_SHAKA_SCRIPT_TIMEOUT_MS);
+          script.onload = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          script.onerror = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error('Falha ao carregar o motor DASH'));
+          };
           document.head.appendChild(script);
         });
       }
@@ -183,7 +247,6 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         );
       });
 
-      const preferredHeight = loadLiveQualityPreference();
       const shakaConfig: any = {
         streaming: {
           bufferingGoal: 15,
@@ -196,9 +259,10 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
           defaultBandwidthEstimate: initialAbrEstimateBps(
             typeof navigator !== 'undefined' ? (navigator as any)?.connection?.downlink : null,
           ),
-          // Preferência manual vira teto; dentro dele o ABR segue
-          // livre (qualidade indisponível cai p/ a maior que cabe).
-          restrictions: preferredHeight ? { maxHeight: preferredHeight } : {},
+          // Sem teto da preferência salva de qualidade: ela é do menu
+          // HLS e o DASH não tem menu p/ desfazer — aplicar aqui
+          // prendia o canal DASH em baixa sem saída na UI. ABR livre;
+          // menu DASH dinâmico fica como evolução, não prisão oculta.
         },
       };
       if (data.ck_id && data.ck_key) {
@@ -238,9 +302,11 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       }
       console.error('[LivePlayer] DASH init error:', err);
       const msg = String(err?.message || err || '');
-      const unsupported = /Shaka Player|MPEG-DASH|suporte/i.test(msg);
+      // Timeout/falha de carga do motor NÃO é "sem suporte": tem retry
+      // 1x e, persistindo, troca de servidor/erro honesto.
+      const unsupported = /sem suporte|MPEG-DASH/i.test(msg);
       const cls = classifyDashError(err);
-      if (!unsupported && attempt === 0 && !dashRetryStarted && (cls.manifestOrToken || /Backend retornou|MPD URL/i.test(msg))) {
+      if (!unsupported && attempt === 0 && !dashRetryStarted && (cls.manifestOrToken || /Backend retornou|MPD URL|Tempo esgotado|motor DASH/i.test(msg))) {
         dashRetryStarted = true;
         await destroyPlayer(attemptPlayer ?? (video as any)._dashPlayer);
         if (!isActive) return;
@@ -270,13 +336,23 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   const dashWatchdog = setInterval(() => {
     if (!isActive) return;
     const v = videoRef.current;
-    if (!v || v.paused) return;
-    if (!dashInitialActed && Date.now() - dashStartedAt > 18000 && v.currentTime === 0 && v.readyState < 2) {
+    if (!v) return;
+    // Inicial ANTES do guard de paused: autoplay bloqueado/attach
+    // pendurado nasce paused sem frame e nunca agia ("Sintonizando"
+    // eterno). Pausa explícita do usuário segura (ver helper).
+    if (shouldActOnDashInitialTimeout({
+      elapsedMs: Date.now() - dashStartedAt,
+      currentTime: v.currentTime,
+      readyState: v.readyState,
+      userPaused: userPausedRef?.current === true,
+      alreadyActed: dashInitialActed,
+    })) {
       dashInitialActed = true;
       if (hasAlternative) switchToNextServer('timeout de sintonia dash');
       else handleFreezeRecovery('timeout de sintonia dash');
       return;
     }
+    if (v.paused) return;
     if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
       dashFrozenTicks += 1;
       dashStableTicks = 0;

@@ -117,8 +117,9 @@ test('cenário 6: transição de fim de temporada (ex: Você S1E10 -> S2E1) via 
   // 1. Comando de voz NEXT_EPISODE deve delegar para handlePlayNextRef (que respeita nextEpisode.isNextSeason)
   assert.match(skinSrc, /case 'NEXT_EPISODE':[\s\S]*?handlePlayNextRef\.current\(\)/);
 
-  // 2. handlePlayNext em mudança de temporada chama apenas onSeasonChange(nextEpisode.seasonNumber)
-  assert.match(skinSrc, /if \(nextEpisode\?\.isNextSeason && onSeasonChange\)\s*\{\s*onSeasonChange\(nextEpisode\.seasonNumber\);\s*\}/);
+  // 2. handlePlayNext em mudança de temporada chama onSeasonChange com
+  // temporada E episódio alvo (não assume E1 — offline pode mirar outro).
+  assert.match(skinSrc, /if \(nextEpisode\?\.isNextSeason && onSeasonChange\)\s*\{\s*onSeasonChange\(nextEpisode\.seasonNumber, nextEpisode\.episode_number\);\s*\}/);
 
   // 3. VideoPlayerModal redireciona automaticamente newEpisode > totalSeasonEpisodes para handleSeasonChange(nextSeason)
   assert.match(modalSrc, /newEpisode > totalSeasonEpisodes &&[\s\S]*?return handleSeasonChange\(nextSeason\)/);

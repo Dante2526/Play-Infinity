@@ -1,5 +1,5 @@
 import { db, auth } from "./firebase";
-import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, deleteField, FieldPath } from "firebase/firestore";
 import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 
 /**
@@ -31,6 +31,11 @@ const STORAGE_KEY = "playinfinity_watched_episodes";
 const DIRTY_STORAGE_KEY = "playinfinity_watched_dirty";
 const META_KEY = "__meta__";
 export const MAX_WATCHED_EPISODE_ENTRIES = 3000;
+/** Teto de bytes por perfil (values+meta no documento): 3000 entradas
+ *  com metadado estouravam ~240KB por perfil e, somadas ao histórico
+ *  de até 5 perfis, o documento de 1 MiB. Poda tombstone antigo
+ *  primeiro, depois assistido mais antigo. */
+export const MAX_WATCHED_CLOUD_BYTES = 90_000;
 const CLOUD_SYNC_MAX_WAIT_MS = 5000;
 
 export interface WatchedEpisodeMeta {
@@ -57,18 +62,18 @@ function sanitizeWatchedStore(rawValues: unknown, rawMeta: unknown): WatchedStor
     ? rawMeta as Record<string, any>
     : {};
   for (const [key, entry] of Object.entries(metaObj)) {
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object' || key.length > 64) continue;
     meta[key] = {
       watched: entry.watched === true,
       updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
-      uid: typeof entry.uid === 'string' && entry.uid ? entry.uid : undefined,
+      uid: typeof entry.uid === 'string' && entry.uid ? entry.uid.slice(0, 128) : undefined,
     };
   }
   const valuesObj = rawValues && typeof rawValues === 'object'
     ? rawValues as Record<string, any>
     : {};
   for (const [key, value] of Object.entries(valuesObj)) {
-    if (key === META_KEY) continue;
+    if (key === META_KEY || key.length > 64) continue;
     if (typeof value === 'boolean') {
       values[key] = value;
     } else if (value && typeof value === 'object' && typeof value.watched === 'boolean') {
@@ -93,9 +98,30 @@ function sanitizeWatchedStore(rawValues: unknown, rawMeta: unknown): WatchedStor
   return { values, meta };
 }
 
+/** Bytes estimados de uma entrada no documento: chave aparece em
+ *  values E meta, mais overhead de campo/mapa do Firestore. UID não
+ *  sobe na nuvem (documento já é do dono), então não conta. */
+export function estimateWatchedEntryBytes(key: string): number {
+  let keyBytes = 0;
+  for (let i = 0; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    keyBytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+  }
+  return keyBytes * 2 + 56;
+}
+
+export function estimateWatchedStoreBytes(store: WatchedStore): number {
+  let total = 0;
+  for (const key of Object.keys(store.values || {})) total += estimateWatchedEntryBytes(key);
+  return total;
+}
+
 function capWatchedStore(store: WatchedStore, now: number = Date.now()): WatchedStore {
   const keys = Object.keys(store.values);
-  if (keys.length <= MAX_WATCHED_EPISODE_ENTRIES) return store;
+  const totalBytes = estimateWatchedStoreBytes(store);
+  if (keys.length <= MAX_WATCHED_EPISODE_ENTRIES && totalBytes <= MAX_WATCHED_CLOUD_BYTES) {
+    return store;
+  }
   // Carimbo futuro (relógio adiantado) vale como "agora" na poda —
   // senão nunca sai e expulsa marcações reais (mesma regra do merge).
   const clampTs = (ts: number) => (ts > now + 5 * 60 * 1000 ? now : ts);
@@ -108,7 +134,17 @@ function capWatchedStore(store: WatchedStore, now: number = Date.now()): Watched
     if (tombA !== tombB) return tombA - tombB;
     return clampTs(ma?.updatedAt || 0) - clampTs(mb?.updatedAt || 0);
   });
-  const drop = new Set(sorted.slice(0, keys.length - MAX_WATCHED_EPISODE_ENTRIES));
+  const drop = new Set<string>();
+  let remainingBytes = totalBytes;
+  let remainingCount = keys.length;
+  for (const key of sorted) {
+    if (remainingCount <= MAX_WATCHED_EPISODE_ENTRIES && remainingBytes <= MAX_WATCHED_CLOUD_BYTES) break;
+    // Nunca poda a marcação mais recente (a última da ordenação).
+    if (key === sorted[sorted.length - 1]) break;
+    drop.add(key);
+    remainingBytes -= estimateWatchedEntryBytes(key);
+    remainingCount--;
+  }
   const values: Record<string, boolean> = {};
   const meta: Record<string, WatchedEpisodeMeta> = {};
   for (const key of keys) {
@@ -267,6 +303,15 @@ let dirtySince = 0;
 let mutationGen = 0;
 let syncedGen = 0;
 let retryAttempt = 0;
+/** Bloqueio permanente por assinatura (mesma regra do histórico):
+ *  marcação nova não rearma; só encolher ou flush manual. */
+export interface PermanentWatchedBlock {
+  profileId: string;
+  codeClass: string;
+  bytes: number;
+  hash: string;
+}
+let permanentBlock: PermanentWatchedBlock | null = null;
 
 try {
   const bootProfileId = readActiveProfileId();
@@ -334,11 +379,81 @@ function serverTimestampValue(): any {
 function sanitizeMetaForFirestore(meta: Record<string, WatchedEpisodeMeta>): Record<string, any> {
   const out: Record<string, any> = {};
   for (const [key, entry] of Object.entries(meta)) {
-    out[key] = entry.uid
-      ? { watched: entry.watched, updatedAt: entry.updatedAt, uid: entry.uid }
-      : { watched: entry.watched, updatedAt: entry.updatedAt };
+    // UID não sobe: o documento já é do dono e repetir o uid em cada
+    // uma de até 3000 entradas comia o orçamento de bytes.
+    out[key] = { watched: entry.watched, updatedAt: entry.updatedAt };
   }
   return out;
+}
+
+export function isPermanentWatchedSyncError(error: any): boolean {
+  const code = String(error?.code || '');
+  return code.endsWith('failed-precondition') || code.endsWith('invalid-argument') ||
+    code.endsWith('permission-denied');
+}
+
+export function watchedPayloadSignature(store: WatchedStore): { bytes: number; hash: string } {
+  const serialized = stableStringify({
+    values: store.values || {},
+    meta: sanitizeMetaForFirestore(store.meta || {}),
+  });
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < serialized.length; i++) {
+    hash ^= serialized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return { bytes: estimateWatchedStoreBytes(store), hash: (hash >>> 0).toString(16) };
+}
+
+export function shouldRetryAfterPermanentWatchedBlock(
+  block: PermanentWatchedBlock | null,
+  current: { bytes: number; hash: string },
+  manual: boolean = false,
+): boolean {
+  if (!block || manual) return true;
+  return current.bytes < block.bytes;
+}
+
+/** Diff por chave: só o que mudou entra; chave podada/removida vira
+ *  deleteField — poda local finalmente apaga na nuvem em vez de o
+ *  mapa inteiro regravado ressuscitar/manter tudo. */
+export function diffWatchedCloudMaps(
+  remote: Record<string, any>,
+  next: Record<string, any>,
+): { set: Record<string, any>; deleteKeys: string[] } {
+  const set: Record<string, any> = {};
+  const deleteKeys: string[] = [];
+  for (const [key, value] of Object.entries(next || {})) {
+    if (stableStringify(remote?.[key]) !== stableStringify(value)) set[key] = value;
+  }
+  for (const key of Object.keys(remote || {})) {
+    if (!(key in (next || {}))) deleteKeys.push(key);
+  }
+  return { set, deleteKeys };
+}
+
+function isPlainMap(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function incrementalAvailable(): boolean {
+  return typeof deleteField === 'function' && typeof FieldPath === 'function';
+}
+
+function incrementalArgs(
+  basePath: string[],
+  remote: Record<string, any>,
+  next: Record<string, any>,
+): any[] {
+  const { set, deleteKeys } = diffWatchedCloudMaps(remote, next);
+  const args: any[] = [];
+  for (const [key, value] of Object.entries(set)) {
+    args.push(new FieldPath(...basePath, key), value);
+  }
+  for (const key of deleteKeys) {
+    args.push(new FieldPath(...basePath, key), deleteField());
+  }
+  return args;
 }
 
 async function pushWatchedToCloud(
@@ -349,20 +464,40 @@ async function pushWatchedToCloud(
 ): Promise<WatchedStore> {
   const pid = sanitizeProfileId(profileId);
   const isDefault = pid === DEFAULT_PROFILE_ID;
-  const remoteFromData = (data: any): WatchedStore => isDefault
-    ? sanitizeWatchedStore(
-        data.episodiosAssistidos || data.watchedEpisodes || {},
-        data.episodiosAssistidosMeta || {},
-      )
-    : sanitizeWatchedStore(
-        data.episodiosAssistidosPorPerfil?.[pid]?.values || {},
-        data.episodiosAssistidosPorPerfil?.[pid]?.meta || {},
-      );
-  const cloudFields = (result: WatchedStore) => isDefault
+  const valuesPath = isDefault
+    ? ["episodiosAssistidos"]
+    : ["episodiosAssistidosPorPerfil", pid, "values"];
+  const metaPath = isDefault
+    ? ["episodiosAssistidosMeta"]
+    : ["episodiosAssistidosPorPerfil", pid, "meta"];
+  interface RemoteWatched {
+    store: WatchedStore;
+    rawValues: unknown;
+    rawMeta: unknown;
+    hasLegacyField: boolean;
+  }
+  const remoteFromData = (data: any): RemoteWatched => {
+    const rawValues = isDefault
+      ? (data.episodiosAssistidos || data.watchedEpisodes || {})
+      : (data.episodiosAssistidosPorPerfil?.[pid]?.values || {});
+    const rawMeta = isDefault
+      ? (data.episodiosAssistidosMeta || {})
+      : (data.episodiosAssistidosPorPerfil?.[pid]?.meta || {});
+    return {
+      store: sanitizeWatchedStore(rawValues, rawMeta),
+      rawValues,
+      rawMeta,
+      hasLegacyField: isDefault && 'watchedEpisodes' in data,
+    };
+  };
+  const cloudFields = (result: WatchedStore, deleteLegacyField = false) => isDefault
     ? {
         episodiosAssistidos: result.values,
         episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
         episodiosAssistidosAtualizadoEm: serverTimestampValue(),
+        ...(deleteLegacyField && incrementalAvailable()
+          ? { watchedEpisodes: deleteField() }
+          : {}),
       }
     : {
         episodiosAssistidosPorPerfil: {
@@ -373,29 +508,64 @@ async function pushWatchedToCloud(
         },
         episodiosAssistidosAtualizadoEm: serverTimestampValue(),
       };
+  // Campo remoto não-mapa (array legado): FieldPath dentro dele é
+  // invalid-argument p/ sempre — migração fullFields uma vez.
+  const needsFullMigration = (remote: RemoteWatched) =>
+    !isPlainMap(remote.rawValues) || !isPlainMap(remote.rawMeta);
+  const writeIncremental = (
+    write: (args: any[]) => void,
+    remote: RemoteWatched,
+    result: WatchedStore,
+  ) => {
+    const args = [
+      ...incrementalArgs(valuesPath, isPlainMap(remote.rawValues) ? remote.rawValues : {}, result.values),
+      ...incrementalArgs(metaPath, isPlainMap(remote.rawMeta) ? remote.rawMeta : {}, sanitizeMetaForFirestore(result.meta)),
+      new FieldPath("episodiosAssistidosAtualizadoEm"), serverTimestampValue(),
+      ...(remote.hasLegacyField && isDefault
+        ? [new FieldPath("watchedEpisodes"), deleteField()]
+        : []),
+    ];
+    write(args);
+  };
   if (typeof runTransaction === 'function') {
     try {
       const merged = await runTransaction(db, async (tx) => {
         const userRef = doc(db, "usuarios", capturedUid);
         const snap = await tx.get(userRef);
-        let remote: WatchedStore = { values: {}, meta: {} };
-        let legacyExists = false;
+        let remote: RemoteWatched = {
+          store: { values: {}, meta: {} }, rawValues: {}, rawMeta: {}, hasLegacyField: false,
+        };
+        let legacyRemote: RemoteWatched | null = null;
         if (snap.exists()) {
           remote = remoteFromData(snap.data() || {});
         } else {
           const legacySnap = await tx.get(doc(db, "users", capturedUid));
           if (legacySnap.exists()) {
-            legacyExists = true;
-            remote = remoteFromData(legacySnap.data() || {});
+            legacyRemote = remoteFromData(legacySnap.data() || {});
+            remote = legacyRemote;
           }
         }
-        const result = mergeWatchedStores(local, remote, capturedUid);
-        tx.set(userRef, cloudFields(result), { merge: true });
-        if (legacyExists && isDefault) {
-          tx.set(doc(db, "users", capturedUid), {
-            episodiosAssistidos: result.values,
-            episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
-          }, { merge: true });
+        const result = mergeWatchedStores(local, remote.store, capturedUid);
+        if (snap.exists() && incrementalAvailable() && typeof (tx as any).update === 'function' &&
+            !needsFullMigration(remote)) {
+          writeIncremental((args) => (tx as any).update(userRef, ...args), remote, result);
+        } else {
+          tx.set(userRef, cloudFields(result, remote.hasLegacyField), { merge: true });
+        }
+        if (legacyRemote && isDefault) {
+          const legacyRef = doc(db, "users", capturedUid);
+          if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
+              !needsFullMigration(legacyRemote)) {
+            writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyRemote, result);
+          } else {
+            tx.set(legacyRef, {
+              episodiosAssistidos: result.values,
+              episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
+              ...(legacyRemote.hasLegacyField && incrementalAvailable()
+                ? { watchedEpisodes: deleteField() }
+                : {}),
+            }, { merge: true });
+          }
         }
         return result;
       });
@@ -403,6 +573,7 @@ async function pushWatchedToCloud(
         updateDoc(doc(db, "users", capturedUid), {
           episodiosAssistidos: merged.values,
           episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
+          ...(incrementalAvailable() ? { watchedEpisodes: deleteField() } : {}),
         }).catch(() => {});
       }
       return merged;
@@ -411,25 +582,39 @@ async function pushWatchedToCloud(
       console.warn("[Firestore Sync] runTransaction indisponível (episódios), escrita direta:", e);
     }
   }
-  const merged = mergeWatchedStores(local, { values: {}, meta: {} }, capturedUid);
-  if (isDefault) {
-    await setDoc(doc(db, "usuarios", capturedUid), {
-      episodiosAssistidos: merged.values,
-      episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
-    }, { mergeFields: ["episodiosAssistidos", "episodiosAssistidosMeta"] });
+  // Sem transação: lê, mescla e grava só o diff (poda apaga na nuvem).
+  let remote: RemoteWatched = {
+    store: { values: {}, meta: {} }, rawValues: {}, rawMeta: {}, hasLegacyField: false,
+  };
+  let docExists = false;
+  try {
+    const snap = await getDoc(doc(db, "usuarios", capturedUid));
+    if (snap.exists()) {
+      docExists = true;
+      remote = remoteFromData(snap.data() || {});
+    }
+  } catch {}
+  const merged = mergeWatchedStores(local, remote.store, capturedUid);
+  if (docExists && incrementalAvailable() && !needsFullMigration(remote)) {
+    const args: any[] = [];
+    writeIncremental((a) => args.push(...a), remote, merged);
+    await (updateDoc as any)(doc(db, "usuarios", capturedUid), ...args);
   } else {
-    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged), { merge: true });
+    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged, remote.hasLegacyField), { merge: true });
   }
   return merged;
 }
 
-async function flushWatchedCloud(immediate: boolean): Promise<void> {
+async function flushWatchedCloud(immediate: boolean, manual: boolean = false): Promise<void> {
   if (syncTimer) {
     clearTimeout(syncTimer);
     syncTimer = null;
   }
   const user = auth?.currentUser;
   if (!user || !dirtyUid || dirtyUid !== user.uid) return;
+  if (permanentBlock && permanentBlock.profileId === dirtyProfileId &&
+      !shouldRetryAfterPermanentWatchedBlock(
+        permanentBlock, watchedPayloadSignature(getStore(dirtyProfileId)), manual)) return;
   if (syncInFlight) {
     if (immediate) flushQueuedImmediate = true;
     return syncInFlight;
@@ -438,10 +623,12 @@ async function flushWatchedCloud(immediate: boolean): Promise<void> {
   const capturedProfileId = dirtyProfileId;
   const genAtStart = mutationGen;
   const cycleStartedAt = Date.now();
+  const signatureAtStart = watchedPayloadSignature(getStore(capturedProfileId));
   syncInFlight = (async () => {
     try {
       const merged = await pushWatchedToCloud(capturedUid, getStore(capturedProfileId), immediate, capturedProfileId);
       retryAttempt = 0;
+      permanentBlock = null;
       if (auth?.currentUser?.uid === capturedUid) {
         const final = mergeWatchedStores(getStore(capturedProfileId), merged, capturedUid);
         persistStore(final, capturedProfileId);
@@ -469,10 +656,20 @@ async function flushWatchedCloud(immediate: boolean): Promise<void> {
         }
       }
     } catch (e) {
-      retryAttempt++;
-      console.warn("[Firestore Sync] Falha ao sincronizar episódios (retry agendado):", e);
-      if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
-        scheduleWatchedCloudSync(watchedCloudRetryDelayMs(retryAttempt));
+      if (isPermanentWatchedSyncError(e)) {
+        permanentBlock = {
+          profileId: capturedProfileId,
+          codeClass: String((e as any)?.code || 'permanent'),
+          bytes: signatureAtStart.bytes,
+          hash: signatureAtStart.hash,
+        };
+        console.warn("[Firestore Sync] Escrita de assistidos recusada (sem retry até encolher/manual):", e);
+      } else {
+        retryAttempt++;
+        console.warn("[Firestore Sync] Falha ao sincronizar episódios (retry agendado):", e);
+        if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
+          scheduleWatchedCloudSync(watchedCloudRetryDelayMs(retryAttempt));
+        }
       }
     } finally {
       syncInFlight = null;
@@ -486,8 +683,8 @@ async function flushWatchedCloud(immediate: boolean): Promise<void> {
 }
 
 /** Flush explícito (pagehide/fechar): envia agora o que estiver sujo. */
-export function flushWatchedEpisodesCloud(): Promise<void> {
-  return flushWatchedCloud(true);
+export function flushWatchedEpisodesCloud(options?: { manual?: boolean }): Promise<void> {
+  return flushWatchedCloud(true, options?.manual === true);
 }
 
 /** Há marcações locais ainda não confirmadas na nuvem? */
@@ -512,6 +709,7 @@ export function clearLocalWatchedEpisodesState(): void {
   mutationGen = 0;
   syncedGen = 0;
   retryAttempt = 0;
+  permanentBlock = null;
   watchedCaches.clear();
   try {
     for (let i = localStorage.length - 1; i >= 0; i--) {
@@ -550,7 +748,7 @@ export async function fetchWatchedFromCloud(): Promise<void> {
     }
     const data = snap.data() || {};
     const activeProfileId = readActiveProfileId();
-    const applyRemote = (pid: string, remote: WatchedStore) => {
+    const applyRemote = async (pid: string, remote: WatchedStore) => {
       const merged = mergeWatchedStores(getStore(pid), remote, capturedUid);
       persistStore(merged, pid);
       if (pid === readActiveProfileId()) {
@@ -558,7 +756,32 @@ export async function fetchWatchedFromCloud(): Promise<void> {
           window.dispatchEvent(new CustomEvent("playinfinity:watched_updated", { detail: watchedOnlyValues(merged) }));
         } catch {}
       }
-      if (pid !== activeProfileId) return;
+      if (pid !== activeProfileId) {
+        // Poda oportunista de inativo: remoto acima do teto de
+        // bytes/contagem encolhe na nuvem agora (diff com
+        // deleteField), sem esperar o perfil virar ativo.
+        const remoteOverCap =
+          Object.keys(remote.values).length > MAX_WATCHED_EPISODE_ENTRIES ||
+          estimateWatchedStoreBytes(remote) > MAX_WATCHED_CLOUD_BYTES;
+        if (remoteOverCap && stillSameUser()) {
+          try {
+            const pushed = await pushWatchedToCloud(capturedUid, merged, false, pid);
+            if (stillSameUser()) persistStore(mergeWatchedStores(getStore(pid), pushed, capturedUid), pid);
+          } catch (e) {
+            if (isPermanentWatchedSyncError(e)) {
+              const signature = watchedPayloadSignature(merged);
+              permanentBlock = {
+                profileId: pid,
+                codeClass: String((e as any)?.code || 'permanent'),
+                bytes: signature.bytes,
+                hash: signature.hash,
+              };
+            }
+            console.warn("[Firestore Fetch] Poda de assistidos de perfil inativo falhou:", e);
+          }
+        }
+        return;
+      }
       if (stableStringify(merged) !== stableStringify(remote)) {
         // Local mais novo (offline) ou migração de legado: empurra de
         // volta pela transação, sem loop.
@@ -571,14 +794,14 @@ export async function fetchWatchedFromCloud(): Promise<void> {
       }
     };
     if (!stillSameUser()) return;
-    applyRemote(DEFAULT_PROFILE_ID, sanitizeWatchedStore(
+    await applyRemote(DEFAULT_PROFILE_ID, sanitizeWatchedStore(
       data.episodiosAssistidos || data.watchedEpisodes || {},
       data.episodiosAssistidosMeta || {},
     ));
     const byProfile = data.episodiosAssistidosPorPerfil || {};
     for (const pid of Object.keys(byProfile)) {
       if (!stillSameUser()) return;
-      applyRemote(sanitizeProfileId(pid), sanitizeWatchedStore(
+      await applyRemote(sanitizeProfileId(pid), sanitizeWatchedStore(
         byProfile[pid]?.values || {},
         byProfile[pid]?.meta || {},
       ));
@@ -686,6 +909,21 @@ export function isSeasonFullyWatched(seriesId: number | string, season: number, 
 /** Mapa booleano compatível: só episódios assistidos (`true`). */
 export function getAllWatchedEpisodes(): Record<string, boolean> {
   return watchedOnlyValues(getStore());
+}
+
+/** Assistidos de UM perfil (plano por dono / união entre perfis). */
+export function getAllWatchedEpisodesForProfile(profileId: string): Record<string, boolean> {
+  return watchedOnlyValues(getStore(sanitizeProfileId(profileId)));
+}
+
+/** Quando cada episódio foi marcado assistido num perfil (meta). */
+export function getWatchedAtForProfile(profileId: string): Record<string, number> {
+  const store = getStore(sanitizeProfileId(profileId));
+  const out: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(store.meta)) {
+    if (entry.watched && entry.updatedAt > 0) out[key] = entry.updatedAt;
+  }
+  return out;
 }
 
 /**

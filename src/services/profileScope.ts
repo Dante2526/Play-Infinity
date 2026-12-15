@@ -217,19 +217,41 @@ export interface KidsLiveChannelLike {
 }
 
 /**
+ * Versão kids de UM canal (troca p/ perfil criança com o Live já
+ * tocando, abertura e zapping): null = não pode tocar p/ criança.
+ * - Fora do Infantil oficial: null.
+ * - Com snapshot oficial: servidores viram SÓ os oficiais (o canal
+ *   ativo adulto podia estar tocando servidor custom mesclado).
+ * - Sem snapshot oficial mas marcado custom (merge sem prova de quais
+ *   servidores são oficiais): null — fechar é melhor que seguir no
+ *   servidor custom sem como removê-lo.
+ * - Oficial sem edição: o próprio canal (mesma referência).
+ */
+export function resolveKidsLiveChannel<T extends KidsLiveChannelLike>(
+  channel: T | null | undefined,
+): T | null {
+  if (!channel || !isLiveChannelAllowedForKids(channel)) return null;
+  if (Array.isArray(channel.officialServers) && channel.officialServers.length > 0) {
+    return channel.servers === channel.officialServers
+      ? channel
+      : { ...channel, servers: channel.officialServers };
+  }
+  if (channel.isCustom === true) return null;
+  return channel;
+}
+
+/**
  * Lista Live do perfil criança: filtra Infantil oficial e troca os
  * servidores pelos OFICIAIS do catálogo (servidor custom local/admin
- * mesclado num canal oficial não toca p/ criança). Sem snapshot
- * oficial, mantém os servidores como estão (canal oficial sem edição).
+ * mesclado num canal oficial não toca p/ criança).
  */
 export function filterLiveChannelsForKids<T extends KidsLiveChannelLike>(channels: T[]): T[] {
-  return (channels || [])
-    .filter(isLiveChannelAllowedForKids)
-    .map((channel) =>
-      Array.isArray(channel.officialServers) && channel.officialServers.length > 0
-        ? { ...channel, servers: channel.officialServers }
-        : channel,
-    );
+  const out: T[] = [];
+  for (const channel of channels || []) {
+    const resolved = resolveKidsLiveChannel(channel);
+    if (resolved) out.push(resolved);
+  }
+  return out;
 }
 
 /**

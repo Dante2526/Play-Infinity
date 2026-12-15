@@ -47,8 +47,9 @@ test('modal usa os componentes e hooks extraídos', () => {
 
 test('probe embed: unknown no catch, auto-troca só em dead confirmado', () => {
   assert.ok(probe.includes("/api/embed-probe?url="));
-  assert.ok(probe.includes("[idx]: 'unknown'"));
-  assert.ok(!probe.includes("[idx]: 'dead'"));
+  // Catch/timeout centralizados em settle('unknown') — nunca dead.
+  assert.ok(/\.catch\(\(\) => \{\s*settle\('unknown'\);/.test(probe));
+  assert.ok(!probe.includes("settle('dead')"));
   assert.ok(probe.includes("if (status !== 'dead') return;"));
   assert.ok(menu.includes("const isDead = status === 'dead'"));
 });

@@ -1,5 +1,5 @@
 import { PageLoading, PlayerLoading, DialogLoading, lazyWithRetry } from "./components/LoadingStates";
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS } from "./utils/mediaUtils";
+import { CatalogItem, checkIsCam, isKidsSafe, WATCHPLAY_DORAMA_IDS } from "./utils/mediaUtils";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { AnimatePresence } from "motion/react";
 import {
@@ -78,7 +78,7 @@ import { auth, db } from "./services/firebase";
 import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
 import { safeSessionStorage, safeLocalStorage, clearLocalUserData } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
-import { isSmartTvUserAgent } from "./utils/smartTvKeys";
+import { isSmartTvRuntime, isSmartTvUserAgent } from "./utils/smartTvKeys";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
@@ -127,7 +127,7 @@ import {
 } from "./services/watchedEpisodes";
 import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState, flushPlaybackHistoryCloud } from "./services/playbackHistory";
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
-import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, filterLiveChannelsForKids, isLiveChannelAllowedForKids, readActiveProfileId } from "./services/profileScope";
+import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
 import { ProfileSwitcherModal } from "./components/ProfileSettings";
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
@@ -308,8 +308,18 @@ export default function App() {
   });
   const liveSessionGrantedRef = useRef<{ uid: string | null } | null>(null);
   const openPaywallRef = useRef<() => void>(() => {});
+  // Encerrar cast ao fechar player/logout/revogação: import dinâmico
+  // (chunk do CastModal já carregou se houve cast; não pesa o boot).
+  const endCastSessionBestEffort = useCallback(() => {
+    void import("./components/CastModal")
+      .then((m) => m.endCastSession())
+      .catch(() => {});
+  }, []);
   const liveAccessAllowed = useCallback((): boolean => {
     const access = liveAccessStateRef.current;
+    // Deslogado nunca inicia/continua Live (loading otimista é p/
+    // sessão resolvendo, não p/ ausência de conta). Dev segue livre.
+    if (!auth.currentUser && !access.isDevEnvironment) return false;
     if (canStartPlayback(access)) {
       if (hasConfirmedPlaybackAccess(access)) {
         liveSessionGrantedRef.current = { uid: auth.currentUser?.uid ?? null };
@@ -337,7 +347,10 @@ export default function App() {
     kidsLiveRef.current ? filterLiveChannelsForKids(list) : list, []);
 
   const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]): boolean => {
-    if (kidsLiveRef.current && !isLiveChannelAllowedForKids(channel)) return false;
+    // Kids: canal ativo nasce na versão filtrada (só servidores
+    // oficiais); sem como provar os oficiais, não abre.
+    const effectiveChannel = kidsLiveRef.current ? resolveKidsLiveChannel(channel) : channel;
+    if (!effectiveChannel) return false;
     // Sem premium/trial (e fora do loading da assinatura): não reproduz,
     // abre o mesmo paywall do VOD. A página Live continua navegável
     // (visível-mas-bloqueado); só a reprodução é travada.
@@ -350,7 +363,7 @@ export default function App() {
     setLiveChannelsList(scopeLiveList(
       liveSettingsRef.current ? mergeChannelsWithSettings(scoped, liveSettingsRef.current) : scoped
     ));
-    setActiveLiveChannel(channel);
+    setActiveLiveChannel(effectiveChannel);
     return true;
   }, [scopeLiveList, liveAccessAllowed]);
 
@@ -402,19 +415,27 @@ export default function App() {
 
   // Troca p/ perfil criança com Live tocando: canal fora do Infantil
   // fecha (mesma regra do VOD ao apertar a restrição); canal Infantil
-  // continua, mas a lista ao redor é refiltrada na hora.
+  // continua SÓ na versão filtrada — o ativo adulto podia estar no
+  // servidor custom mesclado, e filtrar só a lista ao redor deixava
+  // esse servidor tocando p/ criança. Sem snapshot oficial p/ provar
+  // os servidores, fecha. Lista ao redor é refiltrada na hora.
   useEffect(() => {
     if (activeProfile.kind !== "kids" || !activeLiveChannel) return;
-    if (!isLiveChannelAllowedForKids(activeLiveChannel)) {
+    const resolved = resolveKidsLiveChannel(activeLiveChannel);
+    if (!resolved) {
       liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
       liveChannelsBaseRef.current = [];
       setLiveChannelsList([]);
+      endCastSessionBestEffort();
       return;
+    }
+    if (resolved !== activeLiveChannel) {
+      setActiveLiveChannel(resolved);
     }
     liveChannelsBaseRef.current = filterLiveChannelsForKids(liveChannelsBaseRef.current);
     setLiveChannelsList((list) => filterLiveChannelsForKids(list));
-  }, [activeProfile.kind, activeLiveChannel]);
+  }, [activeProfile.kind, activeLiveChannel, endCastSessionBestEffort]);
 
   const closeLiveChannel = useCallback(() => {
     if (document.fullscreenElement) {
@@ -422,7 +443,9 @@ export default function App() {
     }
     liveSessionGrantedRef.current = null;
     setActiveLiveChannel(null);
-  }, []);
+    // Fechar o player encerra o cast dele (TV não segue tocando).
+    endCastSessionBestEffort();
+  }, [endCastSessionBestEffort]);
 
   const [webhookModalOpen, setWebhookModalOpen] = useState(false);
   const [notificationModalOpen, setNotificationModalOpen] = useState(false);
@@ -435,6 +458,19 @@ export default function App() {
   const [isAuthInitialized, setIsAuthInitialized] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isPaywallOpen, setIsPaywallOpen] = useState(false);
+  // Aviso do gate kids central (openPlayer/party): título fora do
+  // perfil criança não abre e a criança/responsável vê o porquê.
+  const [kidsBlockedNotice, setKidsBlockedNotice] = useState<string>("");
+  const kidsBlockedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showKidsBlockedNotice = useCallback((title: string) => {
+    setKidsBlockedNotice(
+      title
+        ? `"${title}" não está disponível no perfil criança.`
+        : "Este título não está disponível no perfil criança.",
+    );
+    if (kidsBlockedNoticeTimerRef.current) clearTimeout(kidsBlockedNoticeTimerRef.current);
+    kidsBlockedNoticeTimerRef.current = setTimeout(() => setKidsBlockedNotice(""), 5000);
+  }, []);
   const { isPremium, trial, loading: subscriptionLoading } = useSubscription();
   const isTrialActive = trial.isTrialActive;
   liveAccessStateRef.current = {
@@ -443,7 +479,11 @@ export default function App() {
     isTrialActive,
     isDevEnvironment,
   };
-  openPaywallRef.current = () => setIsPaywallOpen(true);
+  // Paywall nunca abre deslogado (logout/revogação fecham player sem
+  // cobrança fantasma por cima da tela de login). Dev segue livre.
+  openPaywallRef.current = () => {
+    if (auth.currentUser || isDevEnvironment) setIsPaywallOpen(true);
+  };
 
   // Trava com tolerância anti-cobrança-repentina (grace period):
   // Se o usuário está com o player aberto e o status reportar temporariamente
@@ -454,12 +494,20 @@ export default function App() {
     if (subscriptionLoading || !playerModal.isOpen || isPremium || isTrialActive || isDevEnvironment) {
       return;
     }
+    // Deslogado: fecha já, sem paywall (grace é p/ oscilação da
+    // assinatura da MESMA conta, não p/ ausência de conta).
+    if (!currentUser) {
+      setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      return;
+    }
+    const graceUid = currentUser.uid;
     const graceTimer = window.setTimeout(() => {
-      setPlayerModal((prev) => ({ ...prev, isOpen: false }));
-      setIsPaywallOpen(true);
+      setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      // Só cobra se ainda é a mesma conta que entrou na grace.
+      if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
     }, 8000);
     return () => window.clearTimeout(graceTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment]);
+  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment, currentUser]);
 
   // Mesma tolerância p/ o Live aberto otimista durante o loading: se a
   // assinatura resolver SEM acesso e a sessão não tiver começado com
@@ -470,15 +518,41 @@ export default function App() {
     if (subscriptionLoading || !activeLiveChannel || isPremium || isTrialActive || isDevEnvironment) {
       return;
     }
+    if (!currentUser) {
+      liveSessionGrantedRef.current = null;
+      setActiveLiveChannel(null);
+      return;
+    }
     const granted = liveSessionGrantedRef.current;
-    if (granted && currentUser && granted.uid === currentUser.uid) return;
+    if (granted && granted.uid === currentUser.uid) return;
+    const graceUid = currentUser.uid;
     const graceTimer = window.setTimeout(() => {
       liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
-      setIsPaywallOpen(true);
+      if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
     }, 8000);
     return () => window.clearTimeout(graceTimer);
   }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser]);
+
+  // Logout/troca de conta/revogação derrubam Live E VOD na hora:
+  // concessão do Live morre, listas/base somem, paywall não abre
+  // deslogado e o cast da conta anterior encerra. Sem isto o Live
+  // seguia tocando (mini) atrás da tela de login / p/ conta nova.
+  const teardownPlaybackForAccountChange = useCallback(() => {
+    liveSessionGrantedRef.current = null;
+    setActiveLiveChannel(null);
+    liveChannelsBaseRef.current = [];
+    setLiveChannelsList([]);
+    setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+    setIsPaywallOpen(false);
+    endCastSessionBestEffort();
+  }, [endCastSessionBestEffort]);
+
+  // Fechar o VOD (X/loading) encerra o cast dele e limpa a sala.
+  const closePlayerModal = useCallback(() => {
+    setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+    endCastSessionBestEffort();
+  }, [endCastSessionBestEffort]);
 
   // Reconciliação de webhook perdido no login: conta logada sem acesso
   // confirmado pode ter pago com o webhook do Asaas perdido (ex.: 503 de
@@ -592,7 +666,8 @@ export default function App() {
         case 'close-player':
           // O modal limpa fullscreen/orientação/PiP no efeito de
           // fechamento (antes vazava fullscreen+landscape pra home).
-          setPlayerModal(prev => ({ ...prev, isOpen: false }));
+          setPlayerModal(prev => ({ ...prev, isOpen: false, partyCode: undefined }));
+          endCastSessionBestEffort();
           break;
         case 'close-live':
           closeLiveChannel();
@@ -619,7 +694,7 @@ export default function App() {
       window.removeEventListener('playinfinity:tv_back', handleBack);
       window.removeEventListener('playinfinity:android_back', handleBack);
     };
-  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, profileSwitcherOpen, viewState.type, closeLiveChannel]);
+  }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, profileSwitcherOpen, viewState.type, closeLiveChannel, endCastSessionBestEffort]);
 
   useEffect(() => {
     // Fallback de segurança para redes móveis: aguarda até 8s se houver indício de login prévio
@@ -628,8 +703,28 @@ export default function App() {
       setIsAuthInitialized(true);
     }, wasLoggedIn ? 8000 : 3500);
 
+    // Uid anterior p/ detectar troca direta de conta (sem passar por
+    // null): Live/VOD/concessão e dados locais da conta velha não
+    // sobrevivem p/ conta nova.
+    let previousUid: string | null = null;
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       clearTimeout(authTimeout);
+      const accountChanged = previousUid !== null && previousUid !== (user?.uid ?? null);
+      previousUid = user?.uid ?? null;
+      if (!user || accountChanged) {
+        teardownPlaybackForAccountChange();
+      }
+      if (accountChanged && user) {
+        // Troca direta: limpa o local da conta anterior antes de
+        // baixar o da nova (favoritos/custom Live inclusos).
+        clearLocalUserData();
+        clearLocalPlaybackHistoryState();
+        clearLocalWatchedEpisodesState();
+        clearLocalFavoritesState();
+        clearLocalProfilesState();
+        setActiveProfile(getActiveProfile());
+        setUserDisplayName("");
+      }
       setCurrentUser(user);
       setIsAuthInitialized(true);
       if (user) {
@@ -665,7 +760,7 @@ export default function App() {
       clearTimeout(authTimeout);
       unsubscribe();
     };
-  }, []);
+  }, [teardownPlaybackForAccountChange]);
 
   // Mantém o token FCM atualizado no Firestore quando o FCM o rotaciona (app nativo Android)
   useEffect(() => setupFcmTokenRefreshListener(), []);
@@ -682,9 +777,12 @@ export default function App() {
   }, []);
 
   // Solicita proativamente permissão de microfone para novos usuários ou visitantes
-  // no primeiro toque autêntico na tela (requisito de ativação do navegador)
+  // no primeiro toque autêntico na tela (requisito de ativação do navegador).
+  // Em Smart TV nunca: só o botão de voz pede (prompt nativo na
+  // abertura trava a navegação por controle remoto).
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    if (isSmartTV || isSmartTvRuntime()) return;
     if (isMicrophonePermissionGranted()) return;
 
     const askMicOnFirstTouch = () => {
@@ -695,7 +793,7 @@ export default function App() {
     return () => {
       window.removeEventListener('pointerdown', askMicOnFirstTouch);
     };
-  }, []);
+  }, [isSmartTV]);
 
   // Reinscreve o listener do doc do usuário quando ele morre por erro transitório
   // (token expirado → regras veem request.auth == null e negam a leitura).
@@ -802,9 +900,11 @@ export default function App() {
         clearLocalFavoritesState();
         clearLocalProfilesState();
         
-        // Fecha player e paywall se estiverem abertos
-        setPlayerModal(prev => ({ ...prev, isOpen: false }));
-        setIsPaywallOpen(false);
+        // Derruba Live+VOD+cast e volta p/ login ANTES do signOut:
+        // se ele falhar, nada segue tocando p/ conta revogada.
+        teardownPlaybackForAccountChange();
+        setCurrentUser(null);
+        setActiveProfile(getActiveProfile());
         setViewState({ type: 'home' });
         setUserDisplayName("");
         try {
@@ -897,7 +997,7 @@ export default function App() {
       isSubscribed = false;
       unsubscribeUserDoc();
     };
-  }, [currentUser, userDocEpoch]);
+  }, [currentUser, userDocEpoch, teardownPlaybackForAccountChange]);
 
   const userInitial = (activeProfile.id !== DEFAULT_PROFILE_ID
     ? activeProfile.name
@@ -1102,8 +1202,85 @@ export default function App() {
     };
   }, [isPlayerOverlayActive]);
 
+  // Gate kids CENTRAL de reprodução VOD: toda abertura passa por
+  // openPlayer (home/busca/detalhes/downloads, link ?party= e a troca
+  // de título da sala — switchTitle do VideoPlayerModal chama
+  // onPlayMovie, que é este openPlayer). Mesmo critério dos Detalhes:
+  // metadado que reprova bloqueia já; classificação desconhecida
+  // espera os detalhes TMDB (pending, não toca no escuro); detalhes
+  // resolvidos sem classificação valem pela heurística existente.
+  // Sem tmdbId não há como verificar: perfil criança não abre.
+  const ensureKidsCanPlay = useCallback(async (input: {
+    title: string;
+    mediaType?: 'movie' | 'series';
+    tmdbId?: number;
+    isAnime?: boolean;
+  }): Promise<boolean> => {
+    if (!kidsLiveRef.current) return true;
+    const catalogItem = input.tmdbId
+      ? getAllCatalogItems().find((item) =>
+          (item.tmdbId === input.tmdbId || item.id === input.tmdbId) &&
+          (!input.mediaType || item.type === input.mediaType))
+      : undefined;
+    const allowedBy = (certification: string | null, details: any) =>
+      isAllowedForKids({
+        certification,
+        adult: details?.adult === true || (catalogItem as any)?.adult === true,
+        genres: (Array.isArray(catalogItem?.genres) && catalogItem.genres.length > 0
+          ? catalogItem.genres
+          : details?.genres) as any,
+      }) &&
+      isKidsSafe({
+        ...(catalogItem || {}),
+        title: input.title || catalogItem?.title,
+        tmdbId: input.tmdbId,
+        isAnime: input.isAnime ?? (catalogItem as any)?.isAnime,
+        isDorama: (catalogItem as any)?.isDorama,
+        original_language: details?.original_language ?? (catalogItem as any)?.original_language,
+      });
+    const catalogCertification = (catalogItem as any)?.certification || null;
+    const initialGate = resolveKidsPlaybackGate({
+      kidsProfile: true,
+      allowedByMetadata: allowedBy(catalogCertification, null),
+      certificationKnown: certificationAge(catalogCertification) !== null,
+      detailsPending: true,
+    });
+    if (initialGate === "blocked") {
+      showKidsBlockedNotice(input.title);
+      return false;
+    }
+    if (initialGate === "allowed") return true;
+    // pending: classificação incógnita — espera o TMDB como Detalhes.
+    if (!input.tmdbId) {
+      showKidsBlockedNotice(input.title);
+      return false;
+    }
+    const detailsType = (input.mediaType || catalogItem?.type) === 'series' ? 'tv' : 'movie';
+    let details: any = null;
+    try {
+      details = await getDetails(input.tmdbId, detailsType);
+    } catch {
+      details = null; // settled com falha: vale a heurística (Detalhes idem)
+    }
+    // Perfil pode ter trocado durante o fetch: adulto não é barrado;
+    // criança continua barrada pelo veredito final.
+    if (!kidsLiveRef.current) return true;
+    const certification = extractTmdbCertification(details) || catalogCertification;
+    const finalGate = resolveKidsPlaybackGate({
+      kidsProfile: true,
+      allowedByMetadata: allowedBy(certification, details),
+      certificationKnown: certificationAge(certification) !== null,
+      detailsPending: false,
+    });
+    if (finalGate !== "allowed") {
+      showKidsBlockedNotice(input.title);
+      return false;
+    }
+    return true;
+  }, [showKidsBlockedNotice]);
+
   const openPlayer = useCallback(async (
-    title: string, 
+    title: string,
     url?: string,
     mediaType?: 'movie' | 'series',
     tmdbId?: number,
@@ -1119,7 +1296,12 @@ export default function App() {
     posterUrl?: string,
     isAnime?: boolean,
     serverKey?: string
-  ) => {
+  ): Promise<boolean> => {
+    // Gate kids antes de tudo (nem paywall p/ título barrado).
+    const kidsCheckedAtStart = kidsLiveRef.current;
+    if (!(await ensureKidsCanPlay({ title, mediaType, tmdbId, isAnime }))) {
+      return false;
+    }
     const {
       subscriptionLoading: subLoading,
       isPremium: prem,
@@ -1127,8 +1309,9 @@ export default function App() {
       isDevEnvironment: devEnv,
     } = subscriptionStateRef.current;
     if (!subLoading && !prem && !trialActive && !devEnv) {
-      setIsPaywallOpen(true);
-      return;
+      // Sem paywall deslogado (login é a tela que manda).
+      if (auth.currentUser || devEnv) setIsPaywallOpen(true);
+      return false;
     }
     // Enquanto subscriptionLoading===true (Auth/Firestore ainda resolvendo a
     // sessão após reload/deploy) a reprodução segue otimista: quem é Premium
@@ -1272,6 +1455,17 @@ export default function App() {
         : null,
     );
 
+    // Trocou p/ perfil criança durante a abertura assíncrona (offline/
+    // retomada): o gate roda de novo antes de abrir de fato.
+    if (kidsLiveRef.current && !kidsCheckedAtStart) {
+      if (!(await ensureKidsCanPlay({
+        title, mediaType: resolvedMediaType, tmdbId, isAnime,
+      }))) {
+        setOfflinePlaybackInUse(null);
+        return false;
+      }
+    }
+
     setPlayerModal({
       isOpen: true,
       title,
@@ -1315,7 +1509,8 @@ export default function App() {
     } catch (err) {
       console.warn("[TrackPlay] Erro ao disparar registro:", err);
     }
-  }, []);
+    return true;
+  }, [ensureKidsCanPlay]);
 
   // Watch party por link (?party=CODIGO): depois do login, busca a
   // sala e abre direto no título/episódio/servidor do anfitrião; o
@@ -1340,7 +1535,10 @@ export default function App() {
         const { fetchWatchRoom } = await import("./services/watchParty");
         const room = await fetchWatchRoom(code);
         stripParam();
-        openPlayer(
+        // Gate kids central dentro do openPlayer: título do anfitrião
+        // fora do perfil criança NÃO abre e NÃO entra na sala (aviso
+        // do gate explica). Só com abertura aceita o código entra.
+        const opened = await openPlayer(
           room.media.title,
           undefined,
           room.media.mediaType,
@@ -1358,7 +1556,9 @@ export default function App() {
           room.media.isAnime,
           room.state.serverKey || undefined,
         );
-        setPlayerModal((prev) => ({ ...prev, partyCode: code }));
+        if (opened) {
+          setPlayerModal((prev) => (prev.isOpen ? { ...prev, partyCode: code } : prev));
+        }
       } catch {
         stripParam();
       }
@@ -1827,6 +2027,14 @@ export default function App() {
         </React.Suspense>
       )}
       <GlobalErrorModal />
+      {kidsBlockedNotice && (
+        <div
+          role="alert"
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/90 border border-orange-500/50 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
+        >
+          {kidsBlockedNotice}
+        </div>
+      )}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
         <>
           <React.Suspense fallback={null}>
@@ -1840,9 +2048,9 @@ export default function App() {
       {/* Modals Carregados Sob Demanda (Code Splitting) */}
       <>
         {playerModal.isOpen && (
-          <React.Suspense fallback={<PlayerLoading title={playerModal.title} onClose={() => setPlayerModal(prev => ({...prev,isOpen:false}))} />}><VideoPlayerModal
+          <React.Suspense fallback={<PlayerLoading title={playerModal.title} onClose={closePlayerModal} />}><VideoPlayerModal
             isOpen={playerModal.isOpen}
-            onClose={() => setPlayerModal(prev => ({ ...prev, isOpen: false }))}
+            onClose={closePlayerModal}
             title={playerModal.title}
             defaultUrl={playerModal.url}
             mediaType={playerModal.mediaType}
@@ -1873,14 +2081,20 @@ export default function App() {
             allChannels={liveChannelsList}
             onClose={closeLiveChannel}
             onSelectChannel={(newChan) => {
-              if (kidsLiveRef.current && !isLiveChannelAllowedForKids(newChan)) return;
+              if (kidsLiveRef.current && !isLiveChannelAllowedForKids(newChan)) return false;
+              // Kids troca p/ versão filtrada (só oficiais); sem prova, recusa.
+              const effectiveChannel = kidsLiveRef.current
+                ? resolveKidsLiveChannel(newChan)
+                : newChan;
+              if (!effectiveChannel) return false;
               // Zapping/gaveta/voz passam pela mesma trava da abertura;
               // sessão concedida troca de canal sem fricção.
               if (!liveAccessAllowed()) {
                 openPaywallRef.current();
-                return;
+                return false;
               }
-              setActiveLiveChannel(newChan);
+              setActiveLiveChannel(effectiveChannel);
+              return true;
             }}
             onEditChannel={(ch) => {
               // Edição de servidores só existe na tela de TV ao vivo; navega até lá e sinaliza

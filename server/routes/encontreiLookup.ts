@@ -47,7 +47,7 @@ import { setBoundedMapEntry } from "../utils/boundedCache";
 import { readTextWithCap } from "../utils/httpSecurity";
 export { parseEpisodesListSeason, parseVideoboxSearchLinks, cleanCatalogFileId, pickMixdrop, isEncontreiHtmlChallenge, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
 
-import { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie } from "../services/playbackChecks";
+import { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie, checkVipSeasonState, checkVipMovieState, checkWatchPlayerMovieState } from "../services/playbackChecks";
 export { checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie } from "../services/playbackChecks";
 export { verifyWatchPlayerHtmlStreamVerdict } from "../services/playbackChecks";
 
@@ -413,25 +413,27 @@ router.all("/api/check-playable-batch", async (req, res) => {
     // tem caminho leve equivalente (só filme), então não entra na sonda.
     const probeOne = async (item: BatchItemInput): Promise<ProbeOutcome> => {
       // VIP/Watch são dublados PT-BR (mesma evidência dos hints).
+      // Tri-state: null = inconclusivo (403/timeout) — não confirma e
+      // não cacheia ausência (PlayableProbeCache ignora inconclusive).
+      const vipSeason = () => checkVipSeasonState(item.id, item.season ?? 1).catch(() => null);
+      const vipMovie = () => checkVipMovieState(item.id).catch(() => null);
+      const watchMovie = () => checkWatchPlayerMovieState(item.id).catch(() => null);
       if (item.type === "tv") {
-        const ok = await checkVipSeason(item.id, item.season ?? 1).catch(() => false);
-        return { playable: ok, type: "tv", servers: ok ? ["srv_vip"] : [], audio: ok ? "dub" : null };
+        const ok = await vipSeason();
+        return { playable: ok === true, inconclusive: ok === null, type: "tv", servers: ok ? ["srv_vip"] : [], audio: ok ? "dub" : null };
       }
       if (item.type === "movie") {
-        if (await checkVipMovie(item.id).catch(() => false)) {
-          return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
-        }
-        const ok = await checkWatchPlayerMovie(item.id).catch(() => false);
-        return { playable: ok, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
+        const vip = await vipMovie();
+        if (vip === true) return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
+        const ok = await watchMovie();
+        return { playable: ok === true, inconclusive: vip === null || ok === null, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
       }
-      if (await checkVipSeason(item.id, item.season ?? 1).catch(() => false)) {
-        return { playable: true, type: "tv", servers: ["srv_vip"], audio: "dub" };
-      }
-      if (await checkVipMovie(item.id).catch(() => false)) {
-        return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
-      }
-      const ok = await checkWatchPlayerMovie(item.id).catch(() => false);
-      return { playable: ok, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
+      const vipS = await vipSeason();
+      if (vipS === true) return { playable: true, type: "tv", servers: ["srv_vip"], audio: "dub" };
+      const vipM = await vipMovie();
+      if (vipM === true) return { playable: true, type: "movie", servers: ["srv_vip"], audio: "dub" };
+      const ok = await watchMovie();
+      return { playable: ok === true, inconclusive: vipS === null || vipM === null || ok === null, type: "movie", servers: ok ? ["srv_watchplay"] : [], audio: ok ? "dub" : null };
     };
 
     await mapWithConcurrency(unverified.slice(0, BATCH_PROBE_MAX), BATCH_PROBE_CONCURRENCY, async (item) => {

@@ -16,7 +16,7 @@ test('playbackHistory purges ghost ID 1101412 and prevents tv lookup', () => {
 test('playbackHistory handles tv type, canonical tmdbId dedupe, zombie removal and mergeFields', () => {
   const historySrc = fs.readFileSync(path.join(process.cwd(), 'src', 'services', 'playbackHistory.ts'), 'utf8');
   assert.match(historySrc, /normalized === 'series' \|\| normalized === 'tv'/, 'Must treat tv as series');
-  assert.ok(historySrc.includes('mergeFields: ["historicoReproducao", "historicoRemovido"]'), 'fallback sem transação usa mergeFields');
+  assert.ok(historySrc.includes('mergeFields: ["historicoReproducao", "historicoRemovido", "historicoAtualizadoEm"'), 'fallback sem transação usa mergeFields (mapa substituído, chave removida não ressuscita)');
   assert.ok(historySrc.includes('incrementalArgs(historyPath'), 'escrita principal é incremental por chave (sem mapa inteiro)');
   assert.ok(historySrc.includes('const canonicalId = item.tmdbId || item.id;'), 'Must prefer canonical tmdbId on savePlaybackProgress');
   assert.ok(historySrc.includes('const sameTitleLegacy = Boolean(extraNormTitle && entryNormTitle && extraNormTitle === entryNormTitle);'), 'Must allow removing legacy mismatched-type zombie entries');

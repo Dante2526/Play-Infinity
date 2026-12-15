@@ -137,11 +137,11 @@ export function AdminUsersList({
           </div>
 
           {/* Filtros por Vencimento: Todos, Em Dia, Vencendo em até 2 dias, Vencidos */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 mb-6 scrollbar-none max-w-full">
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 mb-6 max-w-full">
             <button
               type="button"
               onClick={() => onExpirationFilterChange("all")}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "all"
                   ? "bg-white text-black shadow-lg shadow-white/10"
                   : "bg-white/5 hover:bg-white/10 text-white/70 border border-white/5"
@@ -159,7 +159,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("active")}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "active"
                   ? "bg-emerald-500 text-white shadow-lg shadow-emerald-500/30"
                   : "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20"
@@ -177,14 +177,14 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("expiring_soon")}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "expiring_soon"
                   ? "bg-amber-500 text-white shadow-lg shadow-amber-500/30"
                   : "bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/20"
               }`}
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Vencendo em 2 dias</span>
+              <span className="sm:hidden">Vencendo</span><span className="hidden sm:inline">Vencendo em 2 dias</span>
               <span className={`px-1.5 py-0.2 rounded-md text-[10px] font-black ${
                 expirationFilter === "expiring_soon" ? "bg-black/25 text-white" : "bg-amber-500/20 text-amber-200"
               }`}>
@@ -195,7 +195,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("expired")}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "expired"
                   ? "bg-red-500 text-white shadow-lg shadow-red-500/30"
                   : "bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20"
@@ -229,11 +229,11 @@ export function AdminUsersList({
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-2 overflow-x-auto pb-1 max-w-full scrollbar-none">
+              <div className="grid grid-cols-2 sm:flex sm:items-center sm:flex-wrap gap-2 max-w-full">
                 <button
                   type="button"
                   onClick={() => onSelectedNetworkRootChange("all")}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                  className={`px-3 py-2 sm:py-1.5 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all cursor-pointer ${
                     selectedNetworkRoot === "all"
                       ? "bg-orange-500 text-white shadow-md shadow-orange-500/30"
                       : "bg-white/5 hover:bg-white/10 text-white/70"
@@ -246,13 +246,13 @@ export function AdminUsersList({
                     key={net.rootId}
                     type="button"
                     onClick={() => onSelectedNetworkRootChange(selectedNetworkRoot === net.rootId ? "all" : net.rootId)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-1.5 cursor-pointer ${
+                    className={`px-3 py-2 sm:py-1.5 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 min-w-0 transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                       selectedNetworkRoot === net.rootId
                         ? "bg-orange-500 text-white shadow-md shadow-orange-500/30"
                         : "bg-white/5 hover:bg-white/10 text-white/80 border border-white/5"
                     }`}
                   >
-                    <span>Rede de {net.rootName}</span>
+                    <span className="truncate">Rede de {net.rootName}</span>
                     <span className="px-1.5 py-0.2 bg-black/40 rounded-md text-[10px] font-black">
                       {net.total}
                     </span>

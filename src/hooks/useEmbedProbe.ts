@@ -8,6 +8,14 @@ import { embedProbeStatusFromResult, type EmbedProbeStatus, type LiveChannel } f
 
 export type EmbedServerStatus = EmbedProbeStatus;
 
+/**
+ * Deadline de cada probe: sem teto, um /api/embed-probe pendurado
+ * deixava o servidor em 'probing' para sempre (menu sem veredito e
+ * auto-troca de embed morto nunca disparava). Estourou = 'unknown'
+ * (nunca 'dead': timeout não prova morte) e o fetch é abortado.
+ */
+export const EMBED_PROBE_TIMEOUT_MS = 8000;
+
 interface UseEmbedProbeOptions {
   channelId: string;
   servers: LiveChannel['servers'];
@@ -59,23 +67,45 @@ export function useEmbedProbe({
     setEmbedStatus(initial);
 
     let cancelled = false;
+    const controllers: AbortController[] = [];
+    const timers: ReturnType<typeof setTimeout>[] = [];
     embedIndices.forEach((idx) => {
       const url = servers[idx].url as string;
       const probeUrl = `${proxyBase}/api/embed-probe?url=${encodeURIComponent(url)}`;
-      fetch(probeUrl, { headers: { accept: 'application/json' } })
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (controller) controllers.push(controller);
+      let settled = false;
+      const settle = (status: EmbedServerStatus) => {
+        if (settled) return;
+        settled = true;
+        if (cancelled) return;
+        setEmbedStatus((prev) => ({ ...prev, [idx]: status }));
+      };
+      // Watchdog do deadline: vale mesmo se o fetch ignorar o abort
+      // (resposta tardia depois do teto não sobrescreve o unknown).
+      timers.push(setTimeout(() => {
+        try { controller?.abort(); } catch { /* abort best-effort */ }
+        settle('unknown');
+      }, EMBED_PROBE_TIMEOUT_MS));
+      fetch(probeUrl, {
+        headers: { accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      })
         .then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) }))
         .then(({ ok, data }) => {
-          if (cancelled) return;
           // Só alive===false válido é dead; probe falho é unknown.
-          setEmbedStatus((prev) => ({ ...prev, [idx]: embedProbeStatusFromResult(ok, data) }));
+          settle(embedProbeStatusFromResult(ok, data));
         })
         .catch(() => {
-          if (cancelled) return;
-          setEmbedStatus((prev) => ({ ...prev, [idx]: 'unknown' }));
+          settle('unknown');
         });
     });
 
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => clearTimeout(t));
+      controllers.forEach((c) => { try { c.abort(); } catch { /* best-effort */ } });
+    };
   }, [channelId, servers, proxyBase]);
 
   // Auto-troca quando o servidor EMBED atual é marcado como morto pelo

@@ -229,6 +229,7 @@ test('download em uso: deleção física adia e libera uma vez; re-baixado não 
     'getOfflinePlaybackInUse',
     'isOfflinePlaybackInUse',
     'deleteBlobUnlessInUse',
+    'subtitleBlobIdFor',
   ], {
     offlinePlaybackInUseId: null,
     deferredBlobDeletes: new Set(),
@@ -244,16 +245,17 @@ test('download em uso: deleção física adia e libera uma vez; re-baixado não 
   dl.deleteBlobUnlessInUse('tv:42:2:5');
   assert.deepEqual(deleted, [], 'tocando: nada apagado');
   dl.setOfflinePlaybackInUse(null);
-  assert.deepEqual(deleted, ['tv:42:2:5'], 'liberou: deleção adiada executa');
+  // Vídeo + VTT da legenda morrem juntos (sem órfão no aparelho).
+  assert.deepEqual(deleted, ['tv:42:2:5', 'tv:42:2:5:subtitle'], 'liberou: deleção adiada executa');
   dl.setOfflinePlaybackInUse(null);
-  assert.deepEqual(deleted, ['tv:42:2:5'], 'sem repetição');
+  assert.deepEqual(deleted, ['tv:42:2:5', 'tv:42:2:5:subtitle'], 'sem repetição');
 
   // Removido manual e re-baixado durante o play: arquivo novo fica.
   dl.setOfflinePlaybackInUse('movie:7');
   dl.deleteBlobUnlessInUse('movie:7');
   history = [{ id: 'movie:7', hasOfflineBlob: true }];
   dl.setOfflinePlaybackInUse(null);
-  assert.deepEqual(deleted, ['tv:42:2:5']);
+  assert.deepEqual(deleted, ['tv:42:2:5', 'tv:42:2:5:subtitle'], 're-baixado: nem vídeo nem legenda apagados');
 });
 
 test('download em uso: wiring automático/manual/App/smart', () => {

@@ -38,7 +38,7 @@ async function loadWatchedEpisodes() {
       setup(b) {
         b.onResolve({ filter: /firebase/ }, (args) => ({ path: args.path, namespace: 'stub' }));
         b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-          contents: 'export const auth = { currentUser: null }; export const db = {}; export const doc = () => ({}); export const getDoc = async () => ({ exists: () => false }); export const setDoc = async () => {}; export const updateDoc = async () => {}; export const runTransaction = async (db, fn) => fn({ get: async () => ({ exists: () => false, data: () => ({}) }), set: () => {}, update: () => {}, delete: () => {} }); export const serverTimestamp = () => Date.now();',
+          contents: 'export const auth = { currentUser: null }; export const db = {}; export const doc = () => ({}); export const getDoc = async () => ({ exists: () => false }); export const setDoc = async () => {}; export const updateDoc = async () => {}; export const runTransaction = async (db, fn) => fn({ get: async () => ({ exists: () => false, data: () => ({}) }), set: () => {}, update: () => {}, delete: () => {} }); export const serverTimestamp = () => Date.now(); export const deleteField = () => ({ __delete: true }); export class FieldPath { constructor(...parts) { this.parts = parts; } }',
         }));
       },
     }],

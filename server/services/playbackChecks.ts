@@ -2,17 +2,18 @@
 // encontreiLookup.ts (refatoração Fase 2, sem mudança de comportamento).
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { isWatchProxyEntryUrl, parseWatchHlsToken } from "./watchHlsProxy";
 
 // Caches e deduplicação in-flight vivem aqui como singletons de módulo;
 // encontreiLookup re-exporta as funções para preservar imports existentes.
 
 // Cache de temporadas verificadas no VIP Player (TTL 30 min positivo / 5 min negativo) + deduplicação in-flight
 const vipSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
-const vipSeasonInFlight = new Map<string, Promise<boolean>>();
+const vipSeasonInFlight = new Map<string, Promise<boolean | null>>();
 const vipMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
-const vipMovieInFlight = new Map<string, Promise<boolean>>();
+const vipMovieInFlight = new Map<string, Promise<boolean | null>>();
 const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
-const watchPlayerMovieInFlight = new Map<string, Promise<boolean>>();
+const watchPlayerMovieInFlight = new Map<string, Promise<boolean | null>>();
 // Teto rígido: chave é tmdbId enumerável pelo cliente; sem teto o Map
 // crescia até o OOM do worker (só expiração preguiçosa não poda).
 const VIP_SEASON_TTL = 30 * 60 * 1000;
@@ -47,87 +48,89 @@ export function peekWatchPlayerMovieCheck(tmdb: string | number): boolean | null
   return peekCheck(watchPlayerMovieCache, String(tmdb), VIP_SEASON_TTL, VIP_SEASON_TTL);
 }
 
+/**
+ * Check VIP tri-state: true/false só com prova; null = inconclusivo
+ * (401/403 é recusa de acesso/assinatura, 429/5xx/timeout é transitório
+ * — nenhum deles prova ausência, então nenhum cacheia negativo; antes
+ * 403 cacheava ok:false por 5min e escondia título vivo do seletor).
+ */
+async function checkVipState(
+  cache: Map<string, { ok: boolean; timestamp: number }>,
+  inFlight: Map<string, Promise<boolean | null>>,
+  key: string,
+  path: string,
+  timeoutMs: number,
+): Promise<boolean | null> {
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
+    return cached.ok;
+  }
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async (): Promise<boolean | null> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(`http://localhost:${port}${path}`, { signal: controller.signal });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+            return null; // inconclusivo: não cacheia ausência
+          }
+          setBoundedMapEntry(cache, key, { ok: false, timestamp: Date.now() }, 1000);
+          return false;
+        }
+        const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
+        if (htmlExceeded) return null;
+        const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+        setBoundedMapEntry(cache, key, { ok, timestamp: Date.now() }, 1000);
+        return ok;
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      return null; // transitório (timeout/rede): não cacheia ausência
+    }
+  })().finally(() => {
+    if (inFlight.get(key) === job) inFlight.delete(key);
+  });
+
+  inFlight.set(key, job);
+  return job;
+}
+
+export function checkVipSeasonState(
+  tmdb: string | number,
+  season: string | number
+): Promise<boolean | null> {
+  return checkVipState(
+    vipSeasonCache, vipSeasonInFlight, `${tmdb}:${season}`,
+    `/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, 2500,
+  );
+}
+
 export async function checkVipSeason(
   tmdb: string | number,
   season: string | number
 ): Promise<boolean> {
-  const key = `${tmdb}:${season}`;
-  const cached = vipSeasonCache.get(key);
-  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
-    return cached.ok;
-  }
-  const existing = vipSeasonInFlight.get(key);
-  if (existing) return existing;
+  return (await checkVipSeasonState(tmdb, season)) === true;
+}
 
-  const job = (async (): Promise<boolean> => {
-    try {
-      const port = process.env.PORT || 3000;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
-      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        clearTimeout(timeout);
-        if (res.status !== 429 && res.status < 500) setBoundedMapEntry(vipSeasonCache, key, { ok: false, timestamp: Date.now() }, 1000);
-        return false;
-      }
-      const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
-      if (htmlExceeded) { clearTimeout(timeout); return false; }
-      clearTimeout(timeout);
-      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-      setBoundedMapEntry(vipSeasonCache, key, { ok, timestamp: Date.now() }, 1000);
-      return ok;
-    } catch {
-      return false; // transitório (timeout/rede): não cacheia ausência
-    } finally {
-      vipSeasonInFlight.delete(key);
-    }
-  })();
-
-  vipSeasonInFlight.set(key, job);
-  return job;
+export function checkVipMovieState(
+  tmdb: string | number
+): Promise<boolean | null> {
+  return checkVipState(
+    vipMovieCache, vipMovieInFlight, String(tmdb),
+    `/api/myembed-stream?id=${tmdb}&type=movie`, 3500,
+  );
 }
 
 export async function checkVipMovie(
   tmdb: string | number
 ): Promise<boolean> {
-  const key = String(tmdb);
-  const cached = vipMovieCache.get(key);
-  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
-    return cached.ok;
-  }
-  const existing = vipMovieInFlight.get(key);
-  if (existing) return existing;
-
-  const job = (async (): Promise<boolean> => {
-    try {
-      const port = process.env.PORT || 3000;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
-      const res = await fetch(`http://localhost:${port}/api/myembed-stream?id=${tmdb}&type=movie`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        clearTimeout(timeout);
-        if (res.status !== 429 && res.status < 500) setBoundedMapEntry(vipMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
-        return false;
-      }
-      const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
-      if (htmlExceeded) { clearTimeout(timeout); return false; }
-      clearTimeout(timeout);
-      const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-      setBoundedMapEntry(vipMovieCache, key, { ok, timestamp: Date.now() }, 1000);
-      return ok;
-    } catch {
-      return false; // transitório (timeout/rede): não cacheia ausência
-    } finally {
-      vipMovieInFlight.delete(key);
-    }
-  })();
-
-  vipMovieInFlight.set(key, job);
-  return job;
+  return (await checkVipMovieState(tmdb)) === true;
 }
 
 /**
@@ -151,7 +154,8 @@ export type WatchPlayerStreamVerdict = "live" | "dead" | "unknown";
  */
 export async function verifyWatchPlayerHtmlStreamVerdict(
   html: string,
-  timeoutMs = 2200
+  timeoutMs = 2200,
+  opts: { proxyOrigin?: string; fetchImpl?: typeof fetch } = {}
 ): Promise<WatchPlayerStreamVerdict> {
   if (!html || html.length < 300) return "dead";
   const lower = html.toLowerCase();
@@ -166,19 +170,69 @@ export async function verifyWatchPlayerHtmlStreamVerdict(
     return "dead";
   }
 
-  const match = html.match(/url\s*:\s*["'](https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
+  // O HTML que o playback-health busca já vem REESCRITO: a URL assinada
+  // virou token relativo (/api/watch-hls?tok=...). O regex antigo só
+  // aceitava URL absoluta, então todo Watch provado caía em "dead" e a
+  // presença era apagada. Token relativo prova pelo caminho do proxy
+  // (proxyOrigin local) ou, sem origem, pelo upstream dentro do token
+  // autêntico — a assinatura nunca sai daqui (sem log, sem retorno).
+  const match = html.match(/url\s*:\s*["'](\/api\/watch-hls\?[^"']+|https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
   if (!match || !match[1]) return "dead";
-  const streamUrl = match[1].replace(/\\\//g, "/").trim();
-  if (!/^https?:\/\//i.test(streamUrl)) return "dead";
+  const found = match[1].replace(/\\\//g, "/").trim();
+
+  let streamUrl = found;
+  let referer = "https://v2.watchplay.shop/";
+  let isHls = /\.m3u8(\?|$)/i.test(found);
+  if (found.startsWith("/api/watch-hls?")) {
+    const params = new URLSearchParams(found.slice(found.indexOf("?") + 1));
+    const tok = params.get("tok");
+    const entry = params.get("u");
+    if (tok) {
+      const payload = parseWatchHlsToken(tok);
+      // Token inválido/expirado no HTML recém-buscado é inconclusivo
+      // (bug nosso ou relógio), não prova de morte do título.
+      if (!payload) return "unknown";
+      isHls = /\.m3u8(\?|$)/i.test(payload.u);
+      if (opts.proxyOrigin) {
+        try {
+          const viaProxy = new URL(found, opts.proxyOrigin);
+          if (viaProxy.pathname !== "/api/watch-hls") return "unknown";
+          streamUrl = viaProxy.toString();
+        } catch {
+          return "unknown";
+        }
+      } else {
+        streamUrl = payload.u;
+        if (payload.p) referer = payload.p;
+      }
+    } else if (entry && isWatchProxyEntryUrl(entry)) {
+      isHls = /\.m3u8(\?|$)/i.test(entry);
+      if (opts.proxyOrigin) {
+        try {
+          const viaProxy = new URL(found, opts.proxyOrigin);
+          if (viaProxy.pathname !== "/api/watch-hls") return "unknown";
+          streamUrl = viaProxy.toString();
+        } catch {
+          return "unknown";
+        }
+      } else {
+        streamUrl = entry;
+      }
+    } else {
+      return "unknown";
+    }
+  } else if (!/^https?:\/\//i.test(streamUrl)) {
+    return "dead";
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const isHls = /\.m3u8(\?|$)/i.test(streamUrl);
-    const res = await fetch(streamUrl, {
+    const fetchFn = opts.fetchImpl || fetch;
+    const res = await fetchFn(streamUrl, {
       method: "GET",
       headers: {
-        "Referer": "https://v2.watchplay.shop/",
+        "Referer": referer,
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         ...(isHls ? {} : { Range: "bytes=0-100" }),
       },
@@ -212,9 +266,16 @@ export async function verifyWatchPlayerHtmlHasLiveStream(
   return (await verifyWatchPlayerHtmlStreamVerdict(html, timeoutMs)) === "live";
 }
 
-export async function checkWatchPlayerMovie(
+/**
+ * Tri-state do filme no WatchPlayer: null = inconclusivo (unknown do
+ * verdict, 401/403/429/5xx/timeout da página) — quem consome presença
+ * não pode tratar null como ausência. O wrapper booleano preserva os
+ * consumidores atuais (encontrei/deadSource), que só distinguem
+ * confirmado de resto.
+ */
+export async function checkWatchPlayerMovieState(
   tmdb: string | number
-): Promise<boolean> {
+): Promise<boolean | null> {
   const key = String(tmdb);
   const cached = watchPlayerMovieCache.get(key);
   if (cached && Date.now() - cached.timestamp < VIP_SEASON_TTL) {
@@ -230,39 +291,50 @@ export async function checkWatchPlayerMovie(
   finally { if (watchPlayerMovieInFlight.get(key) === job) watchPlayerMovieInFlight.delete(key); }
 }
 
+export async function checkWatchPlayerMovie(
+  tmdb: string | number
+): Promise<boolean> {
+  return (await checkWatchPlayerMovieState(tmdb)) === true;
+}
+
 async function checkWatchPlayerMovieUncached(
   key: string,
   tmdb: string | number
-): Promise<boolean> {
+): Promise<boolean | null> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`https://v2.watchplay.shop/movie/${tmdb}`, {
-      headers: {
-        "Referer": "https://v2.watchplay.shop/",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      },
-      signal: controller.signal,
-      redirect: "follow",
-    });
-    if (res.status === 200) {
-      const { text, exceeded: textExceeded } = await readTextWithCap(res, 1024 * 1024);
-      if (textExceeded) { clearTimeout(timeout); return false; }
-      clearTimeout(timeout);
-      const verdict = await verifyWatchPlayerHtmlStreamVerdict(text, 2200);
-      const ok = verdict === "live";
-      // Unknown (timeout de CDN) não cacheia ausência por 30min.
-      if (verdict !== "unknown") setBoundedMapEntry(watchPlayerMovieCache, key, { ok, timestamp: Date.now() }, 1000);
-      return ok;
-    }
-    clearTimeout(timeout);
-    // 401/403 da página é recusa de acesso/assinatura, não ausência:
-    // não cacheia negativo (presença não some por recusa).
-    if (res.status !== 429 && res.status !== 401 && res.status !== 403 && res.status < 500) {
+    try {
+      const res = await fetch(`https://v2.watchplay.shop/movie/${tmdb}`, {
+        headers: {
+          "Referer": "https://v2.watchplay.shop/",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        },
+        signal: controller.signal,
+        redirect: "follow",
+      });
+      if (res.status === 200) {
+        const { text, exceeded: textExceeded } = await readTextWithCap(res, 1024 * 1024);
+        if (textExceeded) return null;
+        const verdict = await verifyWatchPlayerHtmlStreamVerdict(text, 2200);
+        // Unknown (recusa/timeout de CDN) não cacheia ausência nem
+        // colapsa em false: presença não some por inconclusivo.
+        if (verdict === "unknown") return null;
+        const ok = verdict === "live";
+        setBoundedMapEntry(watchPlayerMovieCache, key, { ok, timestamp: Date.now() }, 1000);
+        return ok;
+      }
+      // 401/403 da página é recusa de acesso/assinatura, não ausência:
+      // não cacheia negativo (presença não some por recusa).
+      if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+        return null;
+      }
       setBoundedMapEntry(watchPlayerMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
+      return false;
+    } finally {
+      clearTimeout(timeout);
     }
-    return false;
   } catch {
-    return false;
+    return null;
   }
 }

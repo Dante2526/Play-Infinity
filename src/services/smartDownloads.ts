@@ -29,6 +29,7 @@ import {
   checkMovieDownloadAvailability,
   clearDownloadExclusion,
   getActiveDownload,
+  getActiveDownloads,
   getDownloadExclusions,
   getDownloadHistory,
   isDownloadExcluded,
@@ -39,9 +40,13 @@ import {
 import { getStorageEstimate } from "./offlineStorage";
 import { canAutoDownloadWithCachedPlan } from "./downloadPlanGate";
 import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
-import { getAllWatchedEpisodes } from "./watchedEpisodes";
-import { getPlaybackHistory } from "./playbackHistory";
-import { readActiveProfileId } from "./profileScope";
+import { getAllWatchedEpisodesForProfile, getWatchedAtForProfile } from "./watchedEpisodes";
+import {
+  completedMovieTombstones,
+  getDeletedHistoryForProfile,
+  getPlaybackHistoryForProfile,
+} from "./playbackHistory";
+import { DEFAULT_PROFILE_ID, PROFILES_STORAGE_KEY, readActiveProfileId, sanitizeProfileId } from "./profileScope";
 import {
   bumpAggregateCounter,
   evaluateAutoDownloadGate,
@@ -221,6 +226,9 @@ export function addToTravelQueue(input: {
   posterUrl?: string;
   backdropUrl?: string;
   quality?: string;
+  profileId?: string;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
   validityDays?: number;
 }): TravelQueueItem {
   const id =
@@ -234,7 +242,7 @@ export function addToTravelQueue(input: {
   const downloaded = getDownloadHistory().find((d) => d.id === id);
   const validityDays = input.validityDays || prefs.travelValidityDays;
   const item: TravelQueueItem = {
-    profileId: downloaded?.profileId || readActiveProfileId(),
+    profileId: input.profileId || downloaded?.profileId || readActiveProfileId(),
     id,
     tmdbId: input.tmdbId,
     title: input.title,
@@ -244,6 +252,8 @@ export function addToTravelQueue(input: {
     posterUrl: input.posterUrl,
     backdropUrl: input.backdropUrl,
     quality: input.quality,
+    isAnime: input.isAnime ?? downloaded?.isAnime,
+    audio: input.audio ?? downloaded?.audio,
     addedAt: now,
     validityDays,
     ...(downloaded?.hasOfflineBlob
@@ -308,8 +318,33 @@ async function storageFreeBytes(): Promise<number | null> {
 }
 
 function downloadInProgress(): boolean {
-  const active = getActiveDownload();
-  return !!active && (active.status === "starting" || active.status === "downloading");
+  return getActiveDownloads().some(
+    (active) => active.status === "queued" || active.status === "starting" || active.status === "downloading",
+  );
+}
+
+function activeDownloadIds(): Set<string> {
+  return new Set(getActiveDownloads().map((active) => active.id));
+}
+
+/** Perfis conhecidos neste aparelho (ativo + lista salva + donos de
+ *  downloads): plano/audiência enxergam todos, não só o ativo. */
+function knownProfileIds(downloads: DownloadHistoryItem[] = []): string[] {
+  const ids = new Set<string>([DEFAULT_PROFILE_ID, readActiveProfileId()]);
+  try {
+    const raw = safeLocalStorage.getItem(PROFILES_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    for (const profile of Array.isArray(parsed?.profiles) ? parsed.profiles : []) {
+      if (profile?.id) ids.add(sanitizeProfileId(profile.id));
+    }
+  } catch {}
+  for (const item of downloads) {
+    if (item.profileId) ids.add(sanitizeProfileId(item.profileId));
+  }
+  for (const item of getTravelQueue()) {
+    if (item.profileId) ids.add(sanitizeProfileId(item.profileId));
+  }
+  return [...ids];
 }
 
 // ---------------------------------------------------------------------------
@@ -346,16 +381,21 @@ async function startDownloadFor(input: {
   backdropUrl?: string;
   quality?: string;
   profileId?: string;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
 }): Promise<boolean> {
   if (!planAllowsDownload()) return false;
   const info =
     input.type === "movie"
-      ? await checkMovieDownloadAvailability(input.tmdbId, input.title)
+      ? await checkMovieDownloadAvailability(input.tmdbId, input.title, {
+          audio: input.audio, quality: input.quality,
+        })
       : await checkEpisodeDownloadAvailability(
           input.tmdbId,
           input.season || 1,
           input.episode || 1,
           input.title,
+          { audio: input.audio, quality: input.quality },
         );
   if (!info.available || !info.directDownloadUrl) return false;
   triggerDirectDownload(info.directDownloadUrl, info.fileName, {
@@ -368,6 +408,8 @@ async function startDownloadFor(input: {
     backdropUrl: input.backdropUrl,
     quality: input.quality,
     profileId: input.profileId,
+    isAnime: input.isAnime,
+    audio: input.audio,
   });
   return true;
 }
@@ -392,12 +434,15 @@ export async function renewTravelItem(
   if (hasBlob) {
     const info =
       item.type === "movie"
-        ? await checkMovieDownloadAvailability(item.tmdbId, item.title)
+        ? await checkMovieDownloadAvailability(item.tmdbId, item.title, {
+            audio: item.audio, quality: item.quality,
+          })
         : await checkEpisodeDownloadAvailability(
             item.tmdbId,
             item.season || 1,
             item.episode || 1,
             item.title,
+            { audio: item.audio, quality: item.quality },
           );
     if (!info.available && !options?.manual) return false;
     saveTravelQueue(
@@ -455,10 +500,14 @@ export async function downloadTravelItemNow(id: string): Promise<boolean> {
 async function syncSeriesAssistindo(state: SmartState): Promise<void> {
   const user = auth?.currentUser;
   if (!user) return;
-  const ids = seriesIdsFromWatching({
-    historyItems: getPlaybackHistory(),
-    watchedKeys: Object.keys(getAllWatchedEpisodes()),
-  });
+  // União de TODOS os perfis: gravar só o ativo apagava a audiência
+  // dos outros perfis a cada troca (push de episódio novo sumia p/
+  // quem assiste no perfil criança/outro adulto).
+  const historyItems = knownProfileIds(getDownloadHistory())
+    .flatMap((pid) => getPlaybackHistoryForProfile(pid));
+  const watchedKeys = knownProfileIds(getDownloadHistory())
+    .flatMap((pid) => Object.keys(getAllWatchedEpisodesForProfile(pid)));
+  const ids = seriesIdsFromWatching({ historyItems, watchedKeys });
   const hash = ids.join(",");
   if (state.syncedSeriesHash === hash && state.syncedSeriesUid === user.uid) return;
   try {
@@ -585,22 +634,54 @@ export async function runSmartDownloadScan(): Promise<void> {
     }
 
     // ---- (5) plano inteligente + apagar assistido --------------------
-    const watchedKeys = Object.keys(getAllWatchedEpisodes());
-    const completedKeys: string[] = [];
-    for (const item of getPlaybackHistory()) {
-      if (!item.completed) continue;
-      const type = String(item.type || item.mediaType || "").toLowerCase();
-      if ((type === "series" || type === "tv") && item.season && item.episode) {
-        completedKeys.push(`${Number(item.tmdbId ?? item.id)}_s${item.season}_e${item.episode}`);
-      } else if (type === "movie") {
-        completedKeys.push(`movie:${Number(item.tmdbId ?? item.id)}`);
+    // Por DONO: assistido/concluído de cada perfil julga só os
+    // downloads/sementes dele. Filme concluído some do histórico e
+    // vira tombstone — a conclusão vem dele (deleteWatched de filme
+    // finalmente funciona), com o instante p/ não apagar re-download
+    // pedido depois de concluir.
+    const activeProfileId = readActiveProfileId();
+    const watchedByProfile: Record<string, string[]> = {};
+    const completedByProfile: Record<string, string[]> = {};
+    const completedAtByProfile: Record<string, Record<string, number>> = {};
+    for (const pid of knownProfileIds(downloads as DownloadHistoryItem[])) {
+      const watched = getAllWatchedEpisodesForProfile(pid);
+      watchedByProfile[pid] = Object.keys(watched);
+      const completed = new Set<string>();
+      const completedAt: Record<string, number> = {};
+      for (const [key, at] of Object.entries(getWatchedAtForProfile(pid))) {
+        completedAt[key] = at;
       }
+      for (const item of getPlaybackHistoryForProfile(pid)) {
+        if (!item.completed) continue;
+        const type = String(item.type || item.mediaType || "").toLowerCase();
+        if ((type === "series" || type === "tv") && item.season && item.episode) {
+          const key = `${Number(item.tmdbId ?? item.id)}_s${item.season}_e${item.episode}`;
+          completed.add(key);
+          if (item.updatedAt) completedAt[key] = Math.max(completedAt[key] || 0, item.updatedAt);
+        } else if (type === "movie") {
+          const key = `movie:${Number(item.tmdbId ?? item.id)}`;
+          completed.add(key);
+          if (item.updatedAt) completedAt[key] = Math.max(completedAt[key] || 0, item.updatedAt);
+        }
+      }
+      for (const [key, at] of Object.entries(
+        completedMovieTombstones(getDeletedHistoryForProfile(pid)),
+      )) {
+        completed.add(key);
+        completedAt[key] = Math.max(completedAt[key] || 0, at);
+      }
+      completedByProfile[pid] = [...completed];
+      completedAtByProfile[pid] = completedAt;
     }
     const plan = planSmartDownloads({
       prefs,
       downloads: downloads as DownloadHistoryItem[],
-      watchedKeys,
-      completedKeys,
+      watchedKeys: watchedByProfile[activeProfileId] || [],
+      completedKeys: completedByProfile[activeProfileId] || [],
+      watchedByProfile,
+      completedByProfile,
+      completedAtByProfile,
+      activeProfileId,
       seeds: state.seeds,
       attempts: state.attempts,
       excludedIds: Object.keys(getDownloadExclusions()),
@@ -612,7 +693,7 @@ export async function runSmartDownloadScan(): Promise<void> {
     for (const id of plan.deleteIds) {
       // Nunca apagar o que está baixando nem o que está na fila de
       // viagem (validade manda nele, não o apagar-assistido).
-      if (id === activeId || travelIds.has(id)) continue;
+      if (activeDownloadIds().has(id) || id === activeId || travelIds.has(id)) continue;
       // Tocando agora (reassistindo o concluído): adia p/ próxima varredura.
       if (removeDownloadFromHistory(id, { manual: false })) {
         recordTelemetry(state, "watched_deleted");

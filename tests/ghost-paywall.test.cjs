@@ -220,7 +220,9 @@ test('clearLocalUserData: remove a chave do cache de assinatura no logout (não 
 test('guarda de fonte: App.tsx openPlayer só abre paywall com !subscriptionLoading', () => {
   const src = read('src/App.tsx');
   // O código usa destructuring com aliases: subLoading, prem, trialActive, devEnv
-  const gate = /if\s*\(\s*!subLoading\s*&&\s*!prem\s*&&\s*!trialActive\s*&&\s*!devEnv\s*\)\s*\{\s*setIsPaywallOpen\(true\)/;
+  // Gate aninhado: sem premium abre paywall só logado (deslogado quem
+  // manda é a tela de login); !subLoading continua exigido antes.
+  const gate = /if\s*\(\s*!subLoading\s*&&\s*!prem\s*&&\s*!trialActive\s*&&\s*!devEnv\s*\)\s*\{[\s\S]{0,120}?if \(auth\.currentUser \|\| devEnv\) setIsPaywallOpen\(true\);/;
   assert.ok(gate.test(src),
     'openPlayer deve exigir !subLoading antes de setIsPaywallOpen(true) — sem isso o paywall pisca durante o boot da sessão');
 });

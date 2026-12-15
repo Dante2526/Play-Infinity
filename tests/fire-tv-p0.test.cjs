@@ -21,7 +21,7 @@ const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
 
 const tv = () => loadProduction('src/utils/smartTvKeys.ts', [
   'SMART_TV_UA', 'FIRE_TV_UA', 'isFireTvUserAgent', 'isSmartTvUserAgent',
-  'isSmartTvDevice', 'resolveLiveMediaKey',
+  'isSmartTvDevice', 'resolveLiveMediaKey', 'resolveMediaKey',
 ]);
 
 // --- 1. Detecção AFT genérica ---------------------------------------------

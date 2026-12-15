@@ -25,7 +25,7 @@ import {
   clearDownloadHistory,
   getOfflineBlob,
   triggerDirectDownload,
-  getActiveDownload,
+  getActiveDownloads,
   ActiveDownload,
   DownloadHistoryItem
 } from "../services/downloadService";
@@ -79,7 +79,7 @@ export function DownloadsPage({
   const [typeFilter, setTypeFilter] = useState<"all" | "movie" | "series">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(() => getDownloadHistory());
-  const [activeDownload, setActiveDownload] = useState<ActiveDownload | null>(() => getActiveDownload());
+  const [activeDownloads, setActiveDownloads] = useState<ActiveDownload[]>(() => getActiveDownloads());
   // (5/7/8) Preferências offline + fila de viagem
   const [offlinePrefs, setOfflinePrefsState] = useState<OfflinePrefs>(() => getOfflinePrefs());
   const [travelQueue, setTravelQueue] = useState<TravelQueueItem[]>(() => getTravelQueue());
@@ -123,7 +123,10 @@ export function DownloadsPage({
         episode: item.episode,
         posterUrl: item.posterUrl,
         backdropUrl: item.backdropUrl,
-        quality: item.quality
+        quality: item.quality,
+        profileId: item.profileId,
+        isAnime: item.isAnime,
+        audio: item.audio
       });
     }
     setTravelQueue(getTravelQueue());
@@ -143,8 +146,8 @@ export function DownloadsPage({
 
   // Escuta progresso do download ativo em tempo real
   useEffect(() => {
-    const handleActiveUpdate = (e: any) => {
-      setActiveDownload(e.detail || null);
+    const handleActiveUpdate = () => {
+      setActiveDownloads(getActiveDownloads());
     };
     window.addEventListener("playinfinity:active_download_update", handleActiveUpdate);
     return () => {
@@ -161,7 +164,14 @@ export function DownloadsPage({
   );
   const visibleTravelQueue = travelQueue.filter(item => visibleToMe(item.profileId));
   const visibleTravelWarnings = travelWarnings.filter(w => visibleToMe(w.item.profileId));
-  const visibleActiveDownload = activeDownload && visibleToMe(activeDownload.profileId) ? activeDownload : null;
+  const visibleActiveDownloads = activeDownloads.filter(d => visibleToMe(d.profileId));
+  const activeDownloadLabel = (d: ActiveDownload) =>
+    d.status === "completed" ? "Finalizado"
+    : d.status === "queued" ? "Aguardando na fila"
+    : d.status === "external" ? "Download iniciado no navegador"
+    : d.status === "error" ? "Não foi possível baixar"
+    : d.status === "starting" ? "Conectando…"
+    : "Baixando";
 
   const filteredHistory = useMemo(() => {
     return visibleHistory.filter(item => {
@@ -188,7 +198,10 @@ export function DownloadsPage({
       episode: historyItem.episode,
       posterUrl: historyItem.posterUrl,
       backdropUrl: historyItem.backdropUrl,
-      quality: historyItem.quality
+      quality: historyItem.quality,
+      profileId: historyItem.profileId,
+      isAnime: historyItem.isAnime,
+      audio: historyItem.audio
     }));
   };
 
@@ -266,8 +279,8 @@ export function DownloadsPage({
             item.posterUrl,    // imageUrl
             item.backdropUrl,  // backdropUrl
             item.posterUrl,    // posterUrl
-            false,             // isAnime
-            "srv_mixdrop"      // serverKey (força MixDrop — URL é tratada como MixDrop)
+            !!item.isAnime,    // isAnime persistido no download
+            "srv_download"     // fonte honesta: cópia baixada
           );
           setIsPreparingPlay(null);
           return;
@@ -294,8 +307,8 @@ export function DownloadsPage({
       item.posterUrl,    // imageUrl
       item.backdropUrl,  // backdropUrl
       item.posterUrl,    // posterUrl
-      false,             // isAnime
-      undefined          // serverKey (deixa o frontend escolher MixDrop como priority 1)
+      !!item.isAnime,    // isAnime persistido no download
+      undefined          // serverKey (deixa o frontend escolher)
     );
     setIsPreparingPlay(null);
   };
@@ -361,8 +374,8 @@ export function DownloadsPage({
         </div>
 
         {/* BANNER DE DOWNLOAD ATIVO COM A BARRA BIDIRECIONAL MULTISSEGMENTADA */}
-        {visibleActiveDownload && (
-          <div className="mb-8 p-5 sm:p-6 rounded-3xl bg-[#141414] border-2 border-orange-500/60 shadow-[0_10px_35px_rgba(249,115,22,0.2)] animate-in fade-in slide-in-from-top-4 duration-300">
+        {visibleActiveDownloads.map((visibleActiveDownload) => (
+          <div key={visibleActiveDownload.id} className="mb-8 p-5 sm:p-6 rounded-3xl bg-[#141414] border-2 border-orange-500/60 shadow-[0_10px_35px_rgba(249,115,22,0.2)] animate-in fade-in slide-in-from-top-4 duration-300">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-16 rounded-xl overflow-hidden bg-neutral-900 border border-white/10 shrink-0">
@@ -402,11 +415,13 @@ export function DownloadsPage({
 
               <div className="text-right shrink-0">
                 <span className="text-xs font-semibold text-neutral-400 block">
-                  {visibleActiveDownload.progress >= 100 ? "Finalizado" : "Transferindo via MixDrop"}
+                  {activeDownloadLabel(visibleActiveDownload)}
                 </span>
-                <span className="font-mono font-black text-xl text-emerald-400">
-                  {Math.round(visibleActiveDownload.progress)}%
-                </span>
+                {visibleActiveDownload.status !== "external" && visibleActiveDownload.status !== "queued" && (
+                  <span className="font-mono font-black text-xl text-emerald-400">
+                    {Math.round(visibleActiveDownload.progress)}%
+                  </span>
+                )}
               </div>
             </div>
 
@@ -417,10 +432,10 @@ export function DownloadsPage({
               height="h-7"
               colorScheme="orange"
               showPercentage={false}
-              statusText="Multi-Thread: 4 núcleos expandindo para ambos os lados"
+              statusText={activeDownloadLabel(visibleActiveDownload)}
             />
           </div>
-        )}
+        ))}
 
 
         {/* (5/7/8) DOWNLOADS INTELIGENTES + MODO VIAGEM + AVISO DIRECIONADO */}
@@ -508,7 +523,7 @@ export function DownloadsPage({
             <div className="space-y-2">
               {visibleTravelQueue.map(item => {
                 const downloaded = visibleHistory.find(d => d.id === item.id);
-                const status = travelItemStatus(item, Date.now(), !!downloaded?.hasOfflineBlob, activeDownload?.id === item.id);
+                const status = travelItemStatus(item, Date.now(), !!downloaded?.hasOfflineBlob, activeDownloads.some(d => d.id === item.id));
                 const statusLabel =
                   status === "ready" ? `Offline até ${item.expiresAt ? formatDate(item.expiresAt) : ""}` :
                   status === "expiring" ? `Vence em breve (${item.expiresAt ? formatDate(item.expiresAt) : ""})` :
@@ -655,7 +670,9 @@ export function DownloadsPage({
         ) : (
           <div className="space-y-4">
             {filteredHistory.map((item) => {
-              const isCurrentlyDownloading = activeDownload?.id === item.id;
+              const itemActiveDownload = activeDownloads.find(d => d.id === item.id) || null;
+              const isCurrentlyDownloading = !!itemActiveDownload &&
+                itemActiveDownload.status !== "completed" && itemActiveDownload.status !== "error";
 
               return (
                 <div
@@ -788,15 +805,15 @@ export function DownloadsPage({
                   </div>
 
                   {/* BARRA BIDIRECIONAL DENTRO DO CARD DO ITEM SE ELE ESTIVER BAIXANDO */}
-                  {isCurrentlyDownloading && activeDownload && (
+                  {itemActiveDownload && (
                     <div className="pt-2 border-t border-white/5">
                       <BidirectionalProgressBar
-                        progress={activeDownload.progress}
+                        progress={itemActiveDownload.progress}
                         segments={4}
                         height="h-5"
                         colorScheme="orange"
-                        showPercentage={true}
-                        statusText="Baixando pelos 4 pontos em expansão..."
+                        showPercentage={itemActiveDownload.status === "downloading" || itemActiveDownload.status === "completed"}
+                        statusText={activeDownloadLabel(itemActiveDownload)}
                       />
                     </div>
                   )}

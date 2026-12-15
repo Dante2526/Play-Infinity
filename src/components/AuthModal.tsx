@@ -22,6 +22,7 @@ import {
   requestMicrophonePermission,
   isMicrophonePermissionGranted
 } from "../services/voicePermissionService";
+import { isSmartTvRuntime } from "../utils/smartTvKeys";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -263,8 +264,10 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         } catch(credErr){console.warn("Silenced error:", credErr);}
       }
 
-      // Solicita proativamente permissão de microfone para novos cadastros e acessos
-      if (!isMicrophonePermissionGranted()) {
+      // Solicita proativamente permissão de microfone para novos cadastros e acessos.
+      // Em Smart TV nunca: prompt nativo sem botão de voz trava o
+      // controle remoto — lá só o botão de voz pede.
+      if (!isSmartTvRuntime() && !isMicrophonePermissionGranted()) {
         try {
           await requestMicrophonePermission();
         } catch (micErr) {

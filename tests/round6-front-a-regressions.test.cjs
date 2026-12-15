@@ -39,7 +39,7 @@ const history = loadProduction('src/services/playbackHistory.ts', [
   'MAX_CLOCK_SKEW_MS', 'clampFutureTimestamp', 'nextUpdatedAt',
   'normalizeHistoryMediaType', 'isValidSeasonEpisode',
   'playbackTitleKey', 'playbackEpisodeKey', 'isNewerItem',
-  'sanitizeHistoryItem', 'migratePlaybackHistoryStore',
+  'capHistoryString', 'sanitizeHistoryItem', 'migratePlaybackHistoryStore',
   'pruneHistoryStore', 'deletedAtForItem', 'capDeletedStore',
   'mergePlaybackHistoryStores',
   'MAX_CONTINUE_WATCHING_ITEMS', 'MAX_PLAYBACK_EPISODE_ENTRIES',

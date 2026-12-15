@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { CLIENT_LOOKUP_DEADLINE_MS, createDeadlineSignal } from "../services/playbackRecovery";
+import { resolveOfflineSubtitleUrl } from "../services/downloadService";
 import {
   chooseSubtitleAlternativeForDuration,
   formatSubtitleAlternativeLabel,
@@ -114,6 +115,37 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     durationSelectionKeyRef.current = "";
     setSubtitleStatus('loading');
 
+    // VTT salvo junto do download: sem rede (modo avião) ou backend
+    // indisponível, a legenda local entra em vez de "indisponível".
+    const applyOfflineSubtitle = async (): Promise<boolean> => {
+      try {
+        const localUrl = await resolveOfflineSubtitleUrl({
+          tmdbId: targetTmdbId,
+          type: isSeries ? "series" : "movie",
+          season,
+          episode,
+        });
+        if (cancelled || !localUrl) return false;
+        setSubtitleAlternatives([{ url: localUrl, label: 'Legenda PT-BR (baixada)' }]);
+        setActiveSubtitleIdx(0);
+        setSubtitleUrl(localUrl);
+        setSubtitleStatus('ready');
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      void applyOfflineSubtitle().then((applied) => {
+        if (!applied && !cancelled) setSubtitleStatus('unavailable');
+      });
+      return () => {
+        cancelled = true;
+        controller.abort();
+        deadline.clear();
+      };
+    }
+
     fetch(`${apiBase}/api/subtitles?${params}`, { signal: deadline.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -143,20 +175,26 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
           setSubtitleUrl(alts[0]?.url || fullUrl);
           setSubtitleStatus('ready');
         } else {
-          setSubtitleUrl(null);
-          setSubtitleAlternatives([]);
-          setActiveSubtitleIdx(0);
-          setSubtitleStatus('unavailable');
+          void applyOfflineSubtitle().then((applied) => {
+            if (applied || cancelled) return;
+            setSubtitleUrl(null);
+            setSubtitleAlternatives([]);
+            setActiveSubtitleIdx(0);
+            setSubtitleStatus('unavailable');
+          });
         }
       })
       .catch((err) => {
         // Abort de cleanup (troca de episódio) é silencioso; abort por
         // deadline é indisponibilidade com retry manual disponível.
         if (cancelled || (err?.name === 'AbortError' && !deadline.timedOut())) return;
-        setSubtitleUrl(null);
-        setSubtitleAlternatives([]);
-        setActiveSubtitleIdx(0);
-        setSubtitleStatus('unavailable');
+        void applyOfflineSubtitle().then((applied) => {
+          if (applied || cancelled) return;
+          setSubtitleUrl(null);
+          setSubtitleAlternatives([]);
+          setActiveSubtitleIdx(0);
+          setSubtitleStatus('unavailable');
+        });
       })
       .finally(() => deadline.clear());
 

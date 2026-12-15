@@ -36,6 +36,14 @@ export interface DownloadHistoryItem {
    *  no perfil criança só aparece o que ela mesma baixou. Legado sem
    *  carimbo = só adulto vê. */
   profileId?: string;
+  /** Anime baixado continua anime ao reproduzir (legenda/servidor). */
+  isAnime?: boolean;
+  /** Áudio conhecido da cópia baixada; ausente = desconhecido
+   *  (nome do arquivo não afirma dublado sem prova). */
+  audio?: "dub" | "leg" | "unknown";
+  /** Legenda PT-BR (VTT) salva junto no aparelho, quando achada. */
+  subtitleOffline?: boolean;
+  subtitleLabel?: string;
 }
 
 const DOWNLOAD_HISTORY_STORAGE_KEY = "playinfinity_download_history";
@@ -73,6 +81,7 @@ export function setOfflinePlaybackInUse(id: string | null): void {
     // Re-baixado no meio-tempo: o registro voltou e o arquivo é dele.
     if (!getDownloadHistory().some((item) => item.id === previous)) {
       trackPendingBlobDelete(previous, deleteBlob(previous));
+      trackPendingBlobDelete(subtitleBlobIdFor(previous), deleteBlob(subtitleBlobIdFor(previous)));
     }
   }
 }
@@ -86,12 +95,18 @@ export function isOfflinePlaybackInUse(id: string): boolean {
 }
 
 /** Apaga o blob agora, ou adia se ele está tocando (ver acima). */
+export function subtitleBlobIdFor(id: string): string {
+  return `${id}:subtitle`;
+}
+
 function deleteBlobUnlessInUse(id: string): void {
   if (isOfflinePlaybackInUse(id)) {
     deferredBlobDeletes.add(id);
     return;
   }
   trackPendingBlobDelete(id, deleteBlob(id));
+  // VTT junto morre junto (sem órfão ocupando o aparelho).
+  trackPendingBlobDelete(subtitleBlobIdFor(id), deleteBlob(subtitleBlobIdFor(id)));
 }
 
 /**
@@ -317,6 +332,10 @@ export function recordDownload(item: Omit<DownloadHistoryItem, "timestamp">): vo
     // Re-download preserva o offline válido até o blob novo provar sucesso.
     const updatedItem: DownloadHistoryItem = preserveOfflineState(previous, {
       ...item,
+      isAnime: item.isAnime ?? previous?.isAnime,
+      audio: item.audio ?? previous?.audio,
+      subtitleOffline: item.subtitleOffline ?? previous?.subtitleOffline,
+      subtitleLabel: item.subtitleLabel ?? previous?.subtitleLabel,
       // Dono não muda em re-download/automático: quem baixou primeiro
       // continua dono (automático rodando no perfil criança não
       // transfere título adulto p/ ela).
@@ -364,9 +383,7 @@ export function removeDownloadFromHistory(
       activeCtrl.abort();
       activeDownloadControllers.delete(id);
     }
-    if (currentActiveDownload && currentActiveDownload.id === id) {
-      dismissActiveDownload();
-    }
+    dismissActiveDownload(id);
     // Exclusão manual é lembrada: smart/viagem automáticos não rebaixam.
     // Remoção automática (assistido/expirado) passa manual:false.
     if (options?.manual !== false) rememberDownloadExclusion(id);
@@ -400,7 +417,8 @@ export function clearDownloadHistory(): void {
       ctrl.abort();
     }
     activeDownloadControllers.clear();
-    dismissActiveDownload();
+    activeDownloads.clear();
+    publishActiveDownloads();
     safeLocalStorage.removeItem(DOWNLOAD_HISTORY_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: [] }));
     if (offlinePlaybackInUseId) {
@@ -445,24 +463,41 @@ export function markOfflineBlobReady(id: string, blobSize: number, generation?: 
 /**
  * Sanitiza o nome do arquivo para downloads locais
  */
-export function sanitizeDownloadFileName(title: string, season?: number, episode?: number): string {
-  let cleanTitle = title.replace(/[<>:"/\\|?*]+/g, "").trim().replace(/\s+/g, ".");
+/**
+ * Nome honesto: só afirma qualidade/áudio conhecidos. Antes todo
+ * arquivo nascia ".1080p.Dublado" mesmo sendo legendado/720p.
+ */
+export function sanitizeDownloadFileName(
+  title: string,
+  season?: number,
+  episode?: number,
+  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
+): string {
+  let cleanTitle = title.replace(/[<>:"/\\|?*]+/g, "").trim().replace(/\s+/g, ".") || "video";
+  const quality = typeof opts?.quality === "string" && /^(4k|2160p|1080p|720p|480p|360p)$/i.test(opts.quality.trim())
+    ? `.${opts.quality.trim()}`
+    : "";
+  const audio = opts?.audio === "dub" ? ".Dublado" : opts?.audio === "leg" ? ".Legendado" : "";
   if (typeof season === "number" && typeof episode === "number") {
     const s = String(season).padStart(2, "0");
     const e = String(episode).padStart(2, "0");
-    return `${cleanTitle}.S${s}E${e}.1080p.Dublado.mp4`;
+    return `${cleanTitle}.S${s}E${e}${quality}${audio}.mp4`;
   }
-  return `${cleanTitle}.1080p.Dublado.mp4`;
+  return `${cleanTitle}${quality}${audio}.mp4`;
 }
 
 /**
  * Verifica se um filme possui link MixDrop para download
  */
-export async function checkMovieDownloadAvailability(tmdbId: number, title: string): Promise<DownloadAvailability> {
+export async function checkMovieDownloadAvailability(
+  tmdbId: number,
+  title: string,
+  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
+): Promise<DownloadAvailability> {
   try {
     const data = await findMovieByTmdbId(tmdbId);
     if (data && data.mixdrop) {
-      const fileName = sanitizeDownloadFileName(title);
+      const fileName = sanitizeDownloadFileName(title, undefined, undefined, opts);
       const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
       const directDownloadUrl = `${apiBase}/api/download?url=${encodeURIComponent(data.mixdrop)}&filename=${encodeURIComponent(fileName)}`;
       return {
@@ -482,15 +517,16 @@ export async function checkMovieDownloadAvailability(tmdbId: number, title: stri
  * Verifica se um episódio de série possui link MixDrop para download
  */
 export async function checkEpisodeDownloadAvailability(
-  tmdbId: number, 
-  season: number, 
-  episode: number, 
-  seriesTitle: string
+  tmdbId: number,
+  season: number,
+  episode: number,
+  seriesTitle: string,
+  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
 ): Promise<DownloadAvailability> {
   try {
     const data = await findEpisode(tmdbId, season, episode);
     if (data && data.mixdrop) {
-      const fileName = sanitizeDownloadFileName(seriesTitle, season, episode);
+      const fileName = sanitizeDownloadFileName(seriesTitle, season, episode, opts);
       const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
       const directDownloadUrl = `${apiBase}/api/download?url=${encodeURIComponent(data.mixdrop)}&filename=${encodeURIComponent(fileName)}`;
       return {
@@ -518,13 +554,20 @@ export interface ActiveDownload {
   backdropUrl?: string;
   quality?: string;
   profileId?: string;
+  isAnime?: boolean;
+  audio?: "dub" | "leg" | "unknown";
   progress: number;
   speed: string;
-  status: "starting" | "downloading" | "completed" | "error";
+  /** queued = esperando slot do limitador (progresso 0, honesto);
+   *  external = download do navegador/SO (sem progresso conhecido,
+   *  nunca "concluído" fingido). */
+  status: "queued" | "starting" | "downloading" | "external" | "completed" | "error";
 }
 
+// Vários downloads coexistem: o segundo não apaga o progresso do
+// primeiro nem finge andamento enquanto espera o slot.
+const activeDownloads = new Map<string, ActiveDownload>();
 let currentActiveDownload: ActiveDownload | null = null;
-let activeDownloadTimer: any = null;
 const activeDownloadControllers = new Map<string, AbortController>();
 // Geração por id: cada trigger/remove/clear incrementa. Só a geração
 // vigente pode gravar metadados, marcar pronto ou apagar o blob — uma
@@ -553,79 +596,75 @@ async function awaitPendingBlobDeletes(id: string): Promise<void> {
   if (pending.length > 0) await Promise.all(pending);
 }
 
+function publishActiveDownloads(): void {
+  const all = [...activeDownloads.values()];
+  // Compat (widget/página leem um): quem está transferindo manda;
+  // depois quem espera na fila; concluído/erro por último.
+  currentActiveDownload =
+    all.find((d) => d.status === "downloading" || d.status === "starting") ||
+    all.find((d) => d.status === "queued" || d.status === "external") ||
+    all[0] ||
+    null;
+  try {
+    window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", {
+      detail: currentActiveDownload,
+    }));
+  } catch {}
+}
+
 export function getActiveDownload(): ActiveDownload | null {
   return currentActiveDownload;
 }
 
-export function dismissActiveDownload(): void {
-  if (activeDownloadTimer) {
-    clearInterval(activeDownloadTimer);
-    activeDownloadTimer = null;
+export function getActiveDownloads(): ActiveDownload[] {
+  return [...activeDownloads.values()];
+}
+
+export function dismissActiveDownload(id?: string): void {
+  if (id) {
+    activeDownloads.delete(id);
+  } else if (currentActiveDownload) {
+    activeDownloads.delete(currentActiveDownload.id);
+  } else {
+    activeDownloads.clear();
   }
-  currentActiveDownload = null;
-  window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: null }));
+  publishActiveDownloads();
+}
+
+function updateActiveDownload(id: string, patch: Partial<ActiveDownload>): void {
+  const current = activeDownloads.get(id);
+  if (!current) return;
+  activeDownloads.set(id, { ...current, ...patch });
+  publishActiveDownloads();
 }
 
 /**
- * Inicia a simulação acelerada de download paralelo para acionar a barra bidirecional
+ * Registra download ativo SEM progresso fingido: nasce "queued"
+ * (esperando slot) ou "external" (navegador) com 0%; quem avança a
+ * barra é só o reader real do fetch nativo.
  */
-export function startActiveDownloadProgress(item: Omit<ActiveDownload, "progress" | "speed" | "status">) {
-  if (activeDownloadTimer) {
-    clearInterval(activeDownloadTimer);
-    activeDownloadTimer = null;
-  }
-
-  currentActiveDownload = {
+export function startActiveDownloadProgress(
+  item: Omit<ActiveDownload, "progress" | "speed" | "status">,
+  initialStatus: "queued" | "external" = "queued",
+) {
+  activeDownloads.set(item.id, {
     ...item,
     progress: 0,
-    speed: "21.4 MB/s",
-    status: "starting"
-  };
-
-  window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-
-  const startTime = Date.now();
-  const totalDuration = 4200; // 4.2 segundos para completar a animação perceptiva
-
-  activeDownloadTimer = setInterval(() => {
-    const elapsed = Date.now() - startTime;
-    const rawProgress = Math.min(100, (elapsed / totalDuration) * 100);
-
-    // Variação orgânica na velocidade
-    const speeds = ["28.5 MB/s", "34.2 MB/s", "41.8 MB/s", "37.1 MB/s", "45.0 MB/s"];
-    const currentSpeed = speeds[Math.floor((elapsed / 600) % speeds.length)];
-
-    if (rawProgress >= 100) {
-      clearInterval(activeDownloadTimer);
-      activeDownloadTimer = null;
-      if (currentActiveDownload) {
-        currentActiveDownload = {
-          ...currentActiveDownload,
-          progress: 100,
-          speed: "Concluído",
-          status: "completed"
-        };
-        window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
+    speed: initialStatus === "external"
+      ? "Download iniciado no navegador"
+      : "Aguardando na fila…",
+    status: initialStatus,
+  });
+  publishActiveDownloads();
+  if (initialStatus === "external") {
+    // Sem sinal de conclusão do SO: o aviso some sozinho, sem nunca
+    // ter afirmado 100%.
+    setTimeout(() => {
+      if (activeDownloads.get(item.id)?.status === "external") {
+        dismissActiveDownload(item.id);
       }
-      // Limpa após 4.5 segundos
-      setTimeout(() => {
-        if (currentActiveDownload && currentActiveDownload.progress >= 100) {
-          dismissActiveDownload();
-        }
-      }, 4500);
-      return;
-    }
-
-    if (currentActiveDownload) {
-      currentActiveDownload = {
-        ...currentActiveDownload,
-        progress: rawProgress,
-        speed: currentSpeed,
-        status: "downloading"
-      };
-      window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-    }
-  }, 60);
+    }, 8000);
+  }
 }
 
 /**
@@ -648,6 +687,8 @@ export function triggerDirectDownload(
     backdropUrl?: string;
     quality?: string;
     profileId?: string;
+    isAnime?: boolean;
+    audio?: "dub" | "leg" | "unknown";
   }
 ) {
   const isNative = Capacitor.isNativePlatform();
@@ -685,6 +726,8 @@ export function triggerDirectDownload(
         backdropUrl: meta.backdropUrl,
         quality: meta.quality,
         profileId: ownerProfileId,
+        isAnime: meta.isAnime,
+        audio: meta.audio,
         hasOfflineBlob: false // web: download p/ o SO, sem blob offline provado
       });
 
@@ -699,8 +742,10 @@ export function triggerDirectDownload(
         posterUrl: meta.posterUrl,
         backdropUrl: meta.backdropUrl,
         quality: meta.quality,
-        profileId: ownerProfileId
-      });
+        profileId: ownerProfileId,
+        isAnime: meta.isAnime,
+        audio: meta.audio
+      }, "external");
     }
 
     try {
@@ -744,10 +789,12 @@ export function triggerDirectDownload(
       posterUrl: meta.posterUrl,
       backdropUrl: meta.backdropUrl,
       quality: meta.quality,
-        profileId: ownerProfileId
+      profileId: ownerProfileId,
+      isAnime: meta.isAnime,
+      audio: meta.audio
     });
 
-    // Dispara a barra de progresso bidirecional ativa!
+    // Nasce na fila: progresso só anda com bytes reais do reader.
     startActiveDownloadProgress({
       id,
       tmdbId: meta.tmdbId,
@@ -759,8 +806,10 @@ export function triggerDirectDownload(
       posterUrl: meta.posterUrl,
       backdropUrl: meta.backdropUrl,
       quality: meta.quality,
-        profileId: ownerProfileId
-    });
+      profileId: ownerProfileId,
+      isAnime: meta.isAnime,
+      audio: meta.audio
+    }, "queued");
 
     // Cancela eventual download anterior do mesmo item e abre uma
     // geração nova: só ela pode gravar/marcar/apagar este id daqui em
@@ -778,15 +827,10 @@ export function triggerDirectDownload(
       // falha ainda precisa limpar o registro quebrado. Remove/novo
       // download bumpam a geração e bloqueiam este caminho.
       if (downloadGenerations.get(id) !== generation) return;
-      if (currentActiveDownload && currentActiveDownload.id === id) {
-        currentActiveDownload = {
-          ...currentActiveDownload,
-          status: "error",
-          speed: reasonLabel,
-          progress: 0,
-        };
-        window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-      }
+      updateActiveDownload(id, { status: "error", speed: reasonLabel, progress: 0 });
+      setTimeout(() => {
+        if (activeDownloads.get(id)?.status === "error") dismissActiveDownload(id);
+      }, 8000);
       // Remove registro quebrado que nunca concluiu blob offline para não
       // ficar preso em "Preparando offline...". Se já havia offline válido
       // (re-download que falhou), o registro fica intacto.
@@ -810,12 +854,7 @@ export function triggerDirectDownload(
         if (!isCurrent()) return;
         releaseSlot = await downloadLimiter.acquire(abortController.signal);
         if (!isCurrent()) return;
-
-        // PARA a animação fake do startActiveDownloadProgress — vamos usar progresso real
-        if (activeDownloadTimer) {
-          clearInterval(activeDownloadTimer);
-          activeDownloadTimer = null;
-        }
+        updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
 
         console.log(`[downloadService] Baixando blob offline pra "${meta.title}" (id=${id})`);
         const resolvedUrl = (isNative && url.startsWith('/'))
@@ -871,15 +910,12 @@ export function triggerDirectDownload(
           if (!committed || !isCurrent()) return;
           console.log(`[downloadService] Blob offline salvo: ${(blob.size / 1024 / 1024).toFixed(1)}MB pra id=${id}`);
           markOfflineBlobReady(id, blob.size, generation);
-          if (currentActiveDownload && currentActiveDownload.id === id) {
-            currentActiveDownload = {
-              ...currentActiveDownload,
-              progress: 100,
-              status: "completed",
-              speed: "Concluído",
-            };
-            window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-          }
+          updateActiveDownload(id, { progress: 100, status: "completed", speed: "Concluído" });
+          setTimeout(() => {
+            if (activeDownloads.get(id)?.status === "completed") dismissActiveDownload(id);
+          }, 4500);
+          // VTT PT-BR junto (best-effort, nunca derruba o vídeo).
+          void saveOfflineSubtitleFor(meta, id, generation, isCurrent);
         };
 
         const reader = response.body?.getReader();
@@ -914,15 +950,7 @@ export function triggerDirectDownload(
         let lastReceivedAt = Date.now();
         let lastReceivedLength = 0;
 
-        if (currentActiveDownload && currentActiveDownload.id === id) {
-          currentActiveDownload = {
-            ...currentActiveDownload,
-            status: "downloading",
-            speed: "Conectando...",
-            progress: 0,
-          };
-          window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
-        }
+        updateActiveDownload(id, { status: "downloading", speed: "Conectando…", progress: 0 });
 
         while (true) {
           if (!isCurrent()) {
@@ -972,14 +1000,12 @@ export function triggerDirectDownload(
               if (etaSec < 60) eta = `~${etaSec.toFixed(0)}s restantes`;
               else eta = `~${(etaSec / 60).toFixed(1)}min restantes`;
             }
-            if (isCurrent() && currentActiveDownload && currentActiveDownload.id === id) {
-              currentActiveDownload = {
-                ...currentActiveDownload,
-                progress: progress,
+            if (isCurrent()) {
+              updateActiveDownload(id, {
+                progress,
                 speed: contentLength > 0 ? `${speedStr} • ${eta}` : `${speedStr} • ${(receivedLength / 1024 / 1024).toFixed(1)}MB`,
                 status: "downloading",
-              };
-              window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", { detail: currentActiveDownload }));
+              });
             }
             lastUpdateAt = now;
             lastReceivedAt = now;
@@ -1010,6 +1036,116 @@ export function triggerDirectDownload(
   }
 }
 
+
+/** VTT válido p/ guardar junto: cabeçalho WEBVTT e teto de tamanho. */
+export function isValidSubtitleVtt(text: string): boolean {
+  return typeof text === "string" && text.length > 20 && text.length <= 1024 * 1024 &&
+    text.replace(/^\uFEFF/, "").trimStart().startsWith("WEBVTT");
+}
+
+function markSubtitleOfflineReady(id: string, label: string, generation?: number): void {
+  try {
+    if (generation !== undefined && downloadGenerations.get(id) !== generation) return;
+    const history = getDownloadHistory();
+    const idx = history.findIndex((h) => h.id === id);
+    if (idx === -1) return;
+    history[idx] = { ...history[idx], subtitleOffline: true, subtitleLabel: label };
+    safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+  } catch {}
+}
+
+/**
+ * Baixa a legenda PT-BR (mesmo endpoint do player) e guarda o VTT
+ * junto do vídeo no aparelho. Best-effort com timeout: sem legenda
+ * disponível o download segue válido, só sem VTT offline.
+ */
+async function saveOfflineSubtitleFor(
+  meta: { tmdbId: number; title: string; type: "movie" | "series"; season?: number; episode?: number },
+  id: string,
+  generation: number,
+  isCurrent: () => boolean,
+): Promise<void> {
+  try {
+    const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
+    const params = new URLSearchParams({
+      tmdb: String(meta.tmdbId),
+      type: meta.type === "series" ? "tv" : "movie",
+      lang: "pt-BR",
+      ...(meta.type === "series"
+        ? { season: String(meta.season || 1), episode: String(meta.episode || 1) }
+        : {}),
+    });
+    const timeoutSignal = (ms: number) => {
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        return AbortSignal.timeout(ms);
+      }
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    };
+    const lookup = await fetch(`${apiBase}/api/subtitles?${params}`, {
+      signal: timeoutSignal(15000),
+    });
+    if (!lookup.ok || !isCurrent()) return;
+    const data = await lookup.json().catch(() => null);
+    const rawUrl = typeof data?.url === "string" ? data.url : null;
+    if (!rawUrl) return;
+    const vttUrl = rawUrl.startsWith("/") ? `${apiBase}${rawUrl}` : rawUrl;
+    const vttResponse = await fetch(vttUrl, { signal: timeoutSignal(15000) });
+    if (!vttResponse.ok || !isCurrent()) return;
+    const text = await vttResponse.text();
+    if (!isValidSubtitleVtt(text) || !isCurrent()) return;
+    const committed = await saveBlob(
+      subtitleBlobIdFor(id),
+      new Blob([text], { type: "text/vtt" }),
+      `${meta.title}.pt-BR.vtt`,
+      { generation, isCurrent },
+    );
+    if (committed && isCurrent()) markSubtitleOfflineReady(id, "Legenda PT-BR", generation);
+  } catch {
+    // Sem legenda junto: vídeo offline continua válido.
+  }
+}
+
+let activeResolvedOfflineSubtitleUrl: string | null = null;
+
+/**
+ * URL da legenda VTT salva junto do download deste título/episódio,
+ * ou null. Usada pelo lookup de legenda quando a rede não responde
+ * (modo avião): anime legendado baixado toca com legenda offline.
+ */
+export async function resolveOfflineSubtitleUrl(input: {
+  tmdbId?: number | null;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+}): Promise<string | null> {
+  const tmdbId = Number(input.tmdbId);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+  const id = downloadIdForPlayback({
+    tmdbId, type: input.type, season: input.season, episode: input.episode,
+  });
+  const item = getDownloadHistory().find((h) => h.id === id);
+  if (!item?.subtitleOffline) return null;
+  if (!canPlayDownloadOffline(item, readActiveProfileId(), readActiveProfileKind() === "kids")) {
+    return null;
+  }
+  try {
+    const stored = await getBlob(subtitleBlobIdFor(id));
+    if (!stored) return null;
+    if (stored.webviewUrl) return stored.webviewUrl;
+    if (!stored.blob || stored.blob.size <= 20) return null;
+    const url = URL.createObjectURL(stored.blob);
+    if (activeResolvedOfflineSubtitleUrl && activeResolvedOfflineSubtitleUrl !== url) {
+      try { URL.revokeObjectURL(activeResolvedOfflineSubtitleUrl); } catch {}
+    }
+    activeResolvedOfflineSubtitleUrl = url;
+    return url;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Episódios baixados tocáveis desta série no perfil ativo
@@ -1103,5 +1239,6 @@ export async function removeOfflineBlob(id: string) {
     deferredBlobDeletes.add(id);
     return;
   }
+  await deleteBlob(subtitleBlobIdFor(id)).catch(() => {});
   return deleteBlob(id);
 }

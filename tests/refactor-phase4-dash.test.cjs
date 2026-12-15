@@ -142,7 +142,11 @@ test('invariantes do motor: refetch único, watchdog e dispose', () => {
   assert.equal((engine.match(/startDash\(1\)/g) || []).length, 2, 'refetch manifesto/token uma vez (erro stream + init)');
   assert.ok(engine.includes('cls.manifestOrToken && attempt === 0'));
   assert.ok(engine.includes('if (!cls.critical) return;'));
-  assert.ok(engine.includes('> 18000'));
+  // Deadline inicial nomeado + helper puro (pausa explícita segura,
+  // autoplay bloqueado paused não congela a sintonia p/ sempre).
+  assert.ok(engine.includes('DASH_INITIAL_FRAME_TIMEOUT_MS = 18000'));
+  assert.ok(engine.includes('shouldActOnDashInitialTimeout({'));
+  assert.ok(engine.includes('userPaused: userPausedRef?.current === true'));
   assert.ok(engine.includes('dashFrozenTicks >= 5'));
   assert.ok(engine.includes('}, 3000);'));
   assert.ok(engine.includes("switchToNextServer('timeout de sintonia dash')"));

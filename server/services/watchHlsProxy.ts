@@ -31,7 +31,13 @@ export interface WatchHlsTokenPayload {
   exp: number;
 }
 
-const TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // cobre um filme/episódio longo
+// 8h: filme longo + pausa não pode expirar o token no meio (2h expirava
+// e o rs=1 nem chegava a re-assinar, pois o token era recusado antes).
+export const WATCH_HLS_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
+const TOKEN_TTL_MS = WATCH_HLS_TOKEN_TTL_MS;
+// Token autêntico expirado só é aceito (com rs=1) pra re-assinar, dentro
+// desta graça além do exp — nunca pra servir a URL upstream velha.
+export const WATCH_HLS_TOKEN_RESIGN_GRACE_MS = 12 * 60 * 60 * 1000;
 const PLAYLIST_CACHE_TTL_MS = 30 * 1000;
 const PLAYLIST_CACHE_MAX = 50;
 const RESIGN_REUSE_MS = 60 * 1000;
@@ -94,7 +100,11 @@ export function mintWatchHlsToken(payload: Omit<WatchHlsTokenPayload, "exp">, no
   return Buffer.concat([iv, tag, encrypted]).toString("base64url");
 }
 
-export function parseWatchHlsToken(token: string, now = Date.now()): WatchHlsTokenPayload | null {
+export function parseWatchHlsToken(
+  token: string,
+  now = Date.now(),
+  opts: { allowExpiredMs?: number } = {},
+): WatchHlsTokenPayload | null {
   try {
     const raw = Buffer.from(String(token || ""), "base64url");
     if (raw.length < 12 + 16 + 2) return null;
@@ -105,7 +115,8 @@ export function parseWatchHlsToken(token: string, now = Date.now()): WatchHlsTok
     decipher.setAuthTag(tag);
     const parsed = JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8"));
     if (!parsed || typeof parsed.u !== "string" || typeof parsed.exp !== "number") return null;
-    if (parsed.exp < now) return null;
+    const grace = opts.allowExpiredMs && opts.allowExpiredMs > 0 ? opts.allowExpiredMs : 0;
+    if (parsed.exp + grace < now) return null;
     return parsed as WatchHlsTokenPayload;
   } catch {
     return null;
@@ -152,23 +163,48 @@ export function rewriteWatchPlaylist(
     .join("\n");
 }
 
+const WATCH_SIGNATURE_PARAM_RE = /^(md5|expires|exp|token|signature|sig|key|auth)$/i;
+
+/** URL já carrega assinatura do CDN (md5/expires e afins)? */
+export function hasWatchSignatureParams(rawUrl: string): boolean {
+  try {
+    return [...new URL(rawUrl).searchParams.keys()].some((key) => WATCH_SIGNATURE_PARAM_RE.test(key));
+  } catch {
+    return false;
+  }
+}
+
+export interface WatchRewriteContext {
+  page?: string;
+  /**
+   * Só tokeniza URL já assinada. No getPlayer a URL vem CRUA e quem
+   * assina é o player (action_secure_sign, que a nossa rota tokeniza
+   * com a página): tokenizar a crua sem página quebrava a assinatura
+   * do player, que passava a assinar a URL do proxy em vez da do CDN.
+   */
+  onlySigned?: boolean;
+}
+
 // URL de playlist do CDN do Watch em texto (HTML/JSON), com ou sem
 // escape de barras (https:\/\/host\/...). Só .m3u8 — segmento solto em
-// HTML não é caminho de entrada conhecido.
+// HTML não é caminho de entrada conhecido. Subdomínio é OPCIONAL: host
+// pelado (hclod.qzz.io / watchplay.shop) também tokeniza; o grupo de
+// labels exige ponto final, então evilwatchplay.shop não casa.
 const WATCH_PLAYLIST_URL_RE =
-  /https:(?:\\\/|\/){2}[a-z0-9.-]+\.(?:hclod\.qzz\.io|watchplay\.shop)(?:\\\/|\/)(?:[^\s"'<>\\]|\\\/)+?\.m3u8(?:\?[^\s"'<>]*)?/gi;
+  /https:(?:\\\/|\/){2}(?:[a-z0-9-]+\.)*(?:hclod\.qzz\.io|watchplay\.shop)(?:\\\/|\/)(?:[^\s"'<>\\]|\\\/)+?\.m3u8(?:\?[^\s"'<>]*)?/gi;
 
 /** Troca URLs assinadas de playlist em HTML/texto por tokens do proxy. */
-export function rewriteWatchStreamUrlsInText(text: string, ctx: { page?: string } = {}): string {
+export function rewriteWatchStreamUrlsInText(text: string, ctx: WatchRewriteContext = {}): string {
   return String(text || "").replace(WATCH_PLAYLIST_URL_RE, (match) => {
     const clean = match.replace(/\\\//g, "/");
     if (!isWatchProxyEntryUrl(clean)) return match;
+    if (ctx.onlySigned && !hasWatchSignatureParams(clean)) return match;
     return watchHlsProxyUrl({ u: clean, p: ctx.page });
   });
 }
 
 /** Idem, recursivo, pra JSON da API do Watch (getPlayer/action_secure_sign). */
-export function deepRewriteWatchStreamUrls<T>(value: T, ctx: { page?: string } = {}): T {
+export function deepRewriteWatchStreamUrls<T>(value: T, ctx: WatchRewriteContext = {}): T {
   if (typeof value === "string") {
     return rewriteWatchStreamUrlsInText(value, ctx) as T;
   }
@@ -185,12 +221,106 @@ export function deepRewriteWatchStreamUrls<T>(value: T, ctx: { page?: string } =
   return value;
 }
 
+/**
+ * Página do player a partir do Referer da chamada à API do Watch: o
+ * iframe roda em /api/watchplayer-stream?url=<página do Watch>, então o
+ * referer carrega a página no parâmetro `url`; referer direto do Watch
+ * também vale. Só host da allowlist — qualquer outra coisa é undefined.
+ */
+export function deriveWatchPageFromReferer(referer: string | undefined | null): string | undefined {
+  if (!referer) return undefined;
+  try {
+    const ref = new URL(referer);
+    const inner = ref.searchParams.get("url");
+    if (inner && isWatchProxyEntryUrl(inner)) return inner;
+    if (isWatchProxyEntryUrl(referer)) return referer;
+  } catch {}
+  return undefined;
+}
+
+/** Corpo começa como playlist HLS (peek em URL sem extensão)? */
+export function looksLikeWatchPlaylist(text: string): boolean {
+  return String(text || "").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+}
+
+/**
+ * Range do cliente só vai pra segmento/chave: em playlist ele truncava
+ * o manifesto e o cache guardava o pedaço como se fosse o todo.
+ */
+export function watchProxyRangeHeader(upstreamUrl: string, range: string | undefined): string | undefined {
+  if (!range) return undefined;
+  return /\.m3u8($|\?)/i.test(upstreamUrl) ? undefined : range;
+}
+
+/**
+ * Peek do primeiro pedaço do corpo (URL sem extensão/content-type de
+ * playlist): #EXTM3U = playlist extensionless; senão é segmento/chave.
+ * O corpo é remontado com o pedaço lido — nenhum byte se perde e o
+ * resto continua em stream (sem bufferizar segmento).
+ */
+export async function peekWatchPlaylistBody(
+  upstream: Response,
+): Promise<{ isPlaylist: boolean; response: Response }> {
+  if (!upstream.body) return { isPlaylist: false, response: upstream };
+  const reader = (upstream.body as ReadableStream<Uint8Array>).getReader();
+  const buffered: Uint8Array[] = [];
+  let bufferedBytes = 0;
+  let streamDone = false;
+  while (bufferedBytes < 16 && !streamDone) {
+    const { done, value } = await reader.read();
+    if (done) streamDone = true;
+    else if (value && value.length) {
+      buffered.push(value);
+      bufferedBytes += value.length;
+    }
+  }
+  const prefix = new TextDecoder().decode(
+    Buffer.concat(buffered.map((chunk) => Buffer.from(chunk))).subarray(0, 64),
+  );
+  const restStream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      for (const chunk of buffered) streamController.enqueue(chunk);
+      if (streamDone) streamController.close();
+    },
+    async pull(streamController) {
+      if (streamDone) return;
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          streamDone = true;
+          streamController.close();
+        } else if (value) {
+          streamController.enqueue(value);
+        }
+      } catch (err) {
+        streamController.error(err);
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); } catch {}
+    },
+  });
+  const response = new Response(restStream, {
+    status: upstream.status,
+    headers: upstream.headers,
+  });
+  try {
+    Object.defineProperty(response, "url", { value: upstream.url, configurable: true });
+  } catch {}
+  return { isPlaylist: looksLikeWatchPlaylist(prefix), response };
+}
+
+/** Playlist só entra no cache inteira (200) — 206 nunca é cacheado. */
+export function shouldCacheWatchPlaylist(status: number): boolean {
+  return status === 200;
+}
+
 /** Remove a assinatura (md5/expires e afins) pra re-assinar do zero. */
 export function stripWatchSignatureParams(rawUrl: string): string {
   try {
     const url = new URL(rawUrl);
     for (const key of [...url.searchParams.keys()]) {
-      if (/^(md5|expires|exp|token|signature|sig|key|auth)$/i.test(key)) {
+      if (WATCH_SIGNATURE_PARAM_RE.test(key)) {
         url.searchParams.delete(key);
       }
     }
@@ -205,51 +335,101 @@ export function shouldResignWatchStatus(status: number): boolean {
   return status === 401 || status === 403;
 }
 
-// Reuso curto da última assinatura por URL crua: rajada de retries do
-// Hls.js (manifest/frag) não martela o action_secure_sign; cada request
-// do proxy continua tentando no máximo uma re-assinatura nova.
+// Reuso curto da última assinatura por PÁGINA + URL crua: rajada de
+// retries do Hls.js (manifest/frag) não martela o action_secure_sign.
+// A página entra na chave: assinatura emitida pra uma página/título não
+// serve pra outra (antes a chave era só a URL crua e envenenava o
+// título vizinho). Inflight dedup: rajada simultânea compartilha UMA
+// chamada de assinatura em vez de N.
 const resignCache = new Map<string, { signedUrl: string; at: number }>();
+const resignInFlight = new Map<string, Promise<string | null>>();
+
+function resignCacheKey(pageUrl: string, rawUrl: string): string {
+  return crypto.createHash("sha256").update(`${pageUrl}\n${rawUrl}`).digest("hex");
+}
 
 export function clearWatchResignCacheForTest(): void {
   resignCache.clear();
+  resignInFlight.clear();
+}
+
+/**
+ * Assinatura cacheada foi recusada (401/403 no upstream): invalida pra
+ * próxima tentativa assinar do zero em vez de reusar a envenenada por
+ * 60s.
+ */
+export function invalidateWatchResignCache(pageUrl: string, rawUrl: string): void {
+  resignCache.delete(resignCacheKey(pageUrl, rawUrl));
 }
 
 /**
  * Re-assina a URL crua no WatchPlay (mesmo fluxo do diagnostics:
  * GET página?action_secure_sign=1&raw_url=... → { signed_url }).
  * Retorna null em qualquer falha — quem chama cai pro fallback normal.
- * Nunca loga URL.
+ * Nunca loga URL. `forceFresh` ignora o reuso de 60s (assinatura
+ * cacheada recusada com 401/403).
  */
 export async function resignWatchUrl(
   pageUrl: string,
   rawUrl: string,
   fetchImpl: typeof fetch = fetch,
   now = Date.now(),
+  opts: { forceFresh?: boolean } = {},
 ): Promise<string | null> {
-  const cacheKey = crypto.createHash("sha256").update(rawUrl).digest("hex");
-  const cached = resignCache.get(cacheKey);
-  if (cached && now - cached.at < RESIGN_REUSE_MS) return cached.signedUrl;
+  const cacheKey = resignCacheKey(pageUrl, rawUrl);
+  if (!opts.forceFresh) {
+    const cached = resignCache.get(cacheKey);
+    if (cached && now - cached.at < RESIGN_REUSE_MS) return cached.signedUrl;
+  }
+  const inFlightKey = opts.forceFresh ? `${cacheKey}:fresh` : cacheKey;
+  const existing = resignInFlight.get(inFlightKey);
+  if (existing) return existing;
+  const job = (async (): Promise<string | null> => {
+    try {
+      const signTarget = new URL(pageUrl);
+      if (!isWatchCdnHost(signTarget.hostname)) return null;
+      signTarget.searchParams.set("action_secure_sign", "1");
+      signTarget.searchParams.set("raw_url", rawUrl);
+      const res = await fetchImpl(signTarget.toString(), {
+        signal: AbortSignal.timeout(8000),
+        redirect: "manual",
+        headers: {
+          Referer: pageUrl,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+      });
+      if (res.status !== 200) return null;
+      const data: any = await readJsonWithCap(res, 256 * 1024);
+      const signedUrl = typeof data?.signed_url === "string" ? data.signed_url : null;
+      if (!signedUrl || !isWatchProxyEntryUrl(signedUrl)) return null;
+      if (resignCache.size >= 200) resignCache.delete(resignCache.keys().next().value!);
+      resignCache.set(cacheKey, { signedUrl, at: now });
+      return signedUrl;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    if (resignInFlight.get(inFlightKey) === job) resignInFlight.delete(inFlightKey);
+  });
+  resignInFlight.set(inFlightKey, job);
+  return job;
+}
+
+/**
+ * Identidade de uma URI de playlist sem a assinatura: host + pathname +
+ * query não-assinatura ordenada. Só pathname casava segmento de outro
+ * host/qualidade com o mesmo caminho (ex.: 720p/seg.ts em dois hosts, ou
+ * ?v=720 vs ?v=1080) e re-derivava a URI errada.
+ */
+function watchUriIdentity(rawUrl: string): string | null {
   try {
-    const signTarget = new URL(pageUrl);
-    if (!isWatchCdnHost(signTarget.hostname)) return null;
-    signTarget.searchParams.set("action_secure_sign", "1");
-    signTarget.searchParams.set("raw_url", rawUrl);
-    const res = await fetchImpl(signTarget.toString(), {
-      signal: AbortSignal.timeout(8000),
-      redirect: "manual",
-      headers: {
-        Referer: pageUrl,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "X-Requested-With": "XMLHttpRequest",
-      },
-    });
-    if (res.status !== 200) return null;
-    const data: any = await readJsonWithCap(res, 256 * 1024);
-    const signedUrl = typeof data?.signed_url === "string" ? data.signed_url : null;
-    if (!signedUrl || !isWatchProxyEntryUrl(signedUrl)) return null;
-    if (resignCache.size >= 200) resignCache.delete(resignCache.keys().next().value!);
-    resignCache.set(cacheKey, { signedUrl, at: now });
-    return signedUrl;
+    const url = new URL(rawUrl);
+    const params = [...url.searchParams.entries()]
+      .filter(([key]) => !WATCH_SIGNATURE_PARAM_RE.test(key))
+      .sort(([a], [b]) => a.localeCompare(b));
+    const query = new URLSearchParams(params).toString();
+    return `${url.hostname.toLowerCase()}${url.pathname}${query ? `?${query}` : ""}`;
   } catch {
     return null;
   }
@@ -257,20 +437,15 @@ export async function resignWatchUrl(
 
 /**
  * Acha na playlist fresca a URI correspondente ao alvo recusado
- * (mesmo pathname — a assinatura/query muda, o caminho não).
+ * (mesmo host+caminho+query sem assinatura — só a assinatura muda).
  */
 export function findWatchPlaylistReplacement(
   playlistText: string,
   playlistUrl: string,
   targetUrl: string,
 ): string | null {
-  let targetPath: string;
-  try {
-    targetPath = new URL(targetUrl).pathname;
-  } catch {
-    return null;
-  }
-  const candidates: string[] = [];
+  const targetIdentity = watchUriIdentity(targetUrl);
+  if (!targetIdentity) return null;
   for (const line of String(playlistText || "").split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -278,16 +453,11 @@ export function findWatchPlaylistReplacement(
     const uri = uriMatch ? uriMatch[1] : trimmed.startsWith("#") ? null : trimmed;
     if (!uri) continue;
     try {
-      candidates.push(new URL(uri, playlistUrl).toString());
+      const candidate = new URL(uri, playlistUrl).toString();
+      if (watchUriIdentity(candidate) === targetIdentity) return candidate;
     } catch {}
   }
-  return candidates.find((c) => {
-    try {
-      return new URL(c).pathname === targetPath;
-    } catch {
-      return false;
-    }
-  }) || null;
+  return null;
 }
 
 // Cache curto de playlist já reescrita (chave = hash da URL upstream,

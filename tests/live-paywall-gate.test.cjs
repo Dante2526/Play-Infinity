@@ -74,8 +74,10 @@ test('live gate wiring: abertura, zapping e fullscreen passam pela trava', () =>
   // Sessão concedida preservada; fechar encerra a concessão
   assert.match(app, /liveSessionGrantedRef\.current = \{ uid: auth\.currentUser\?\.uid \?\? null \}/);
   assert.match(app, /const closeLiveChannel = useCallback\(\(\) => \{[\s\S]*?liveSessionGrantedRef\.current = null;/);
-  // Kids continua filtrado antes da trava
-  assert.match(app, /if \(kidsLiveRef\.current && !isLiveChannelAllowedForKids\(channel\)\) return false;/);
+  // Kids continua filtrado antes da trava: abertura resolve p/ versão
+  // só-oficiais (null = não abre) e zapping barra fora do Infantil.
+  assert.match(app, /const effectiveChannel = kidsLiveRef\.current \? resolveKidsLiveChannel\(channel\) : channel;\s*\n\s*if \(!effectiveChannel\) return false;/);
+  assert.match(app, /if \(kidsLiveRef\.current && !isLiveChannelAllowedForKids\(newChan\)\) return false;/);
   // Página Live: fullscreen/último canal só se a abertura foi aceita;
   // navegação na página em si não é travada.
   assert.match(livePage, /if \(!onPlayChannel\(channel, visibleChannelsRef\.current\)\) return;/);

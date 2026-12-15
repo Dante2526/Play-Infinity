@@ -183,22 +183,43 @@ export function shouldDedupeBack(lastBackAtMs: number, nowMs: number): boolean {
   return nowMs - lastBackAtMs < BACK_DEDUPE_MS;
 }
 
-export type LiveMediaKeyAction =
+/**
+ * Runtime é Smart TV? UA de TV ou classe is-smart-tv que o useSmartTV
+ * põe no body (heurística de tela sem touch/ponteiro). Gate do
+ * microfone proativo: em TV ninguém pede mic sem o botão de voz —
+ * o prompt nativo na abertura/login/paywall trava a navegação por
+ * controle. Sinais injetáveis p/ teste.
+ */
+export function isSmartTvRuntime(signals?: {
+  userAgent?: string | null;
+  bodyClassName?: string | null;
+}): boolean {
+  const userAgent = signals?.userAgent
+    ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  if (isSmartTvUserAgent(userAgent)) return true;
+  const bodyClassName = signals?.bodyClassName
+    ?? (typeof document !== "undefined" ? document.body?.className : "");
+  return typeof bodyClassName === "string" && bodyClassName.split(/\s+/).includes("is-smart-tv");
+}
+
+export type MediaKeyAction =
   | "toggle-play"
   | "play"
   | "pause"
-  | "next-channel"
-  | "previous-channel";
+  | "fast-forward"
+  | "rewind"
+  | "track-next"
+  | "track-previous";
 
 /**
- * Teclas de mídia do controle (Fire TV/Android TV) no player ao vivo.
- * FF/RW = próximo/anterior canal: mesmo contrato das setas ←/→ do Live
- * (ao vivo não tem seek honesto). Aceita e.key (MediaPlayPause etc.) e
- * keyCode Android (85/126/127/90/89/87/88) p/ WebView que entrega
- * "Unidentified". Toggle segurado não repete (play/pause em loop);
- * FF/RW repetem como as setas (zapping).
+ * Resolvedor ÚNICO de teclas de mídia (Live e VOD): e.key
+ * (MediaPlayPause/MediaTrackNext/…) e keyCode Android
+ * (85/126/127/90/89/87/88) p/ WebView que entrega "Unidentified".
+ * Toggle segurado não repete (play/pause em loop); play/pause são
+ * idempotentes e repetem; FF/RW/track repetem aqui e quem consome
+ * decide (Live: zapping repete; VOD: seek repete, episódio não).
  */
-export function resolveLiveMediaKey(e: RemoteKeyLike): LiveMediaKeyAction | null {
+export function resolveMediaKey(e: RemoteKeyLike): MediaKeyAction | null {
   if (e.ctrlKey || e.metaKey || e.altKey) return null;
   const key = (e.key || "").toLowerCase();
   const code = e.keyCode ?? 0;
@@ -207,11 +228,29 @@ export function resolveLiveMediaKey(e: RemoteKeyLike): LiveMediaKeyAction | null
   }
   if (key === "mediaplay" || key === "play" || code === 126) return "play";
   if (key === "mediapause" || key === "pause" || code === 127) return "pause";
-  if (key === "mediafastforward" || key === "mediatracknext" || code === 90 || code === 87) {
-    return "next-channel";
-  }
-  if (key === "mediarewind" || key === "mediatrackprevious" || code === 89 || code === 88) {
-    return "previous-channel";
-  }
+  if (key === "mediafastforward" || code === 90) return "fast-forward";
+  if (key === "mediarewind" || code === 89) return "rewind";
+  if (key === "mediatracknext" || code === 87) return "track-next";
+  if (key === "mediatrackprevious" || code === 88) return "track-previous";
   return null;
+}
+
+export type LiveMediaKeyAction =
+  | "toggle-play"
+  | "play"
+  | "pause"
+  | "next-channel"
+  | "previous-channel";
+
+/**
+ * Teclas de mídia no player ao vivo sobre o resolvedor compartilhado:
+ * FF/RW e track next/previous = próximo/anterior canal (mesmo
+ * contrato das setas ←/→ do Live; ao vivo não tem seek honesto).
+ */
+export function resolveLiveMediaKey(e: RemoteKeyLike): LiveMediaKeyAction | null {
+  const media = resolveMediaKey(e);
+  if (!media) return null;
+  if (media === "fast-forward" || media === "track-next") return "next-channel";
+  if (media === "rewind" || media === "track-previous") return "previous-channel";
+  return media;
 }

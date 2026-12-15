@@ -14,16 +14,22 @@ import {
   deepRewriteWatchStreamUrls,
   findWatchPlaylistReplacement,
   getCachedWatchPlaylist,
+  invalidateWatchResignCache,
   isWatchPlaylistUriAllowed,
   isWatchProxyEntryUrl,
+  looksLikeWatchPlaylist,
   parseWatchHlsToken,
+  peekWatchPlaylistBody,
   releaseWatchStreamSlot,
   resignWatchUrl,
   rewriteWatchPlaylist,
   rewriteWatchStreamUrlsInText,
   setCachedWatchPlaylist,
+  shouldCacheWatchPlaylist,
   shouldResignWatchStatus,
   stripWatchSignatureParams,
+  WATCH_HLS_TOKEN_RESIGN_GRACE_MS,
+  watchProxyRangeHeader,
 } from "../services/watchHlsProxy";
 
 // Deadline TOTAL da abertura sanitizada: página inicial + variantes de
@@ -738,8 +744,11 @@ const router = Router();
                 if (url.indexOf('/api/watch-hls') !== -1) return url;
                 var parsed = new URL(url, window.location.href);
                 var host = parsed.hostname.toLowerCase();
-                var isWatchCdn = host === 'hclod.qzz.io' || host.slice(-13) === '.hclod.qzz.io' ||
-                  host === 'watchplay.shop' || host.slice(-14) === '.watchplay.shop';
+                // endsWith, não slice: '.watchplay.shop' tem 15 chars e
+                // slice(-14) nunca casava — subdomínio do Watch passava
+                // direto pro CDN sem proxy.
+                var isWatchCdn = host === 'hclod.qzz.io' || host.endsWith('.hclod.qzz.io') ||
+                  host === 'watchplay.shop' || host.endsWith('.watchplay.shop');
                 if (parsed.protocol === 'https:' && isWatchCdn && /\\.m3u8($|\\?)/i.test(parsed.pathname + parsed.search)) {
                   return '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
                 }
@@ -757,10 +766,40 @@ const router = Router();
                 window.__lastHlsInstance = inst;
                 try {
                   var origLoadSource = inst.loadSource.bind(inst);
+                  // Retry de re-assinatura é POR FONTE/instância: a flag
+                  // global antiga nunca resetava e o segundo episódio/
+                  // fonte na mesma página ficava sem a re-tentativa.
+                  // loadSource externo rearma; a re-tentativa em si usa
+                  // origLoadSource direto e não se rearma.
+                  var clearResignPending = function() {
+                    inst.__piWatchResignRetryPending = false;
+                    window.__piWatchResignRetryPending = false;
+                    if (inst.__piWatchResignTimer) {
+                      clearTimeout(inst.__piWatchResignTimer);
+                      inst.__piWatchResignTimer = null;
+                    }
+                  };
                   inst.loadSource = function(url) {
+                    inst.__piWatchResignRetryUsed = false;
+                    clearResignPending();
                     inst.__piWatchSource = piWatchProxySource(url);
                     return origLoadSource(inst.__piWatchSource);
                   };
+                  // Pending fecha por EVENTO de sucesso (manifesto/nível/
+                  // fragmento), não por timer fixo de 8s que expirava no
+                  // meio da re-assinatura e derrubava pro fallback. O
+                  // timer é só teto de segurança >= orçamento do manifesto
+                  // (20s de timeout + re-assinatura), com geração pra um
+                  // timer velho não limpar um pending novo.
+                  if (OrigHls.Events) {
+                    ['MANIFEST_PARSED', 'LEVEL_LOADED', 'FRAG_BUFFERED'].forEach(function(name) {
+                      if (OrigHls.Events[name]) {
+                        inst.on(OrigHls.Events[name], function() {
+                          if (inst.__piWatchResignRetryPending) clearResignPending();
+                        });
+                      }
+                    });
+                  }
                   if (OrigHls.Events && OrigHls.Events.ERROR) {
                     inst.on(OrigHls.Events.ERROR, function(_evt, data) {
                       try {
@@ -768,14 +807,30 @@ const router = Router();
                         var isNetwork = data && (data.type === 'networkError' ||
                           (OrigHls.ErrorTypes && data.type === OrigHls.ErrorTypes.NETWORK_ERROR));
                         if (!data || !data.fatal || !isNetwork || (code !== 401 && code !== 403)) return;
-                        if (window.__piWatchResignRetryUsed || !inst.__piWatchSource) return;
-                        window.__piWatchResignRetryUsed = true;
+                        if (inst.__piWatchResignRetryUsed) {
+                          // Segunda recusa fatal já com a fonte re-assinada
+                          // (não o eco imediato do primeiro erro): fecha o
+                          // pending e deixa o fallback agir sem esperar o teto.
+                          if (inst.__piWatchResignRetryPending &&
+                              Date.now() - (inst.__piWatchResignStartedAt || 0) > 1000) {
+                            clearResignPending();
+                          }
+                          return;
+                        }
+                        if (!inst.__piWatchSource) return;
+                        inst.__piWatchResignRetryUsed = true;
+                        inst.__piWatchResignRetryPending = true;
                         window.__piWatchResignRetryPending = true;
+                        inst.__piWatchResignStartedAt = Date.now();
+                        var generation = (inst.__piWatchResignGeneration || 0) + 1;
+                        inst.__piWatchResignGeneration = generation;
                         console.warn('[WatchPlayer] Playlist recusada (' + code + '), re-assinando uma vez antes do fallback.');
                         var sep = inst.__piWatchSource.indexOf('?') === -1 ? '?' : '&';
                         origLoadSource(inst.__piWatchSource + sep + 'rs=1');
                         if (typeof inst.startLoad === 'function') inst.startLoad();
-                        setTimeout(function() { window.__piWatchResignRetryPending = false; }, 8000);
+                        inst.__piWatchResignTimer = setTimeout(function() {
+                          if (inst.__piWatchResignGeneration === generation) clearResignPending();
+                        }, 30000);
                       } catch(e) {}
                     });
                   }
@@ -1855,10 +1910,19 @@ const router = Router();
     let upstreamUrl = "";
     let pageUrl: string | undefined;
     let parentUrl: string | undefined;
+    // Token autêntico mas expirado + rs=1: aceito SÓ pra re-assinar
+    // (filme longo/pausa); a URL velha nunca é servida sem re-assinar.
+    let expiredToken = false;
 
     const tok = typeof req.query.tok === "string" ? req.query.tok : "";
     if (tok) {
-      const payload = parseWatchHlsToken(tok);
+      let payload = parseWatchHlsToken(tok);
+      if (!payload && forceResign) {
+        payload = parseWatchHlsToken(tok, Date.now(), {
+          allowExpiredMs: WATCH_HLS_TOKEN_RESIGN_GRACE_MS,
+        });
+        expiredToken = !!payload;
+      }
       if (!payload) return res.status(403).send("Token inválido ou expirado");
       upstreamUrl = payload.u;
       pageUrl = payload.p;
@@ -1907,39 +1971,72 @@ const router = Router();
     req.once("close", () => controller.abort());
     const referer = pageUrl && isWatchProxyEntryUrl(pageUrl) ? pageUrl : "https://v2.watchplay.shop/";
 
-    const fetchUpstream = (url: string): Promise<Response> =>
-      fetchWithValidatedRedirects(url, {
-        headers: {
-          Referer: referer,
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          ...(typeof req.headers.range === "string" ? { Range: req.headers.range } : {}),
-        },
-        signal: controller.signal,
-        maxRedirects: 4,
-        checkPrivateHost: isPrivateOrLocalHost,
-        validateUrl: (u) => isWatchPlaylistUriAllowed(u.toString()),
-      });
+    // Deadline de HEADERS ~15s + idle de corpo ~15s: upstream que nunca
+    // responde não segura slot/socket pra sempre, e pipe que progride
+    // não é morto por deadline total. Range do cliente só vai pra
+    // segmento/chave — em playlist truncava o manifesto e envenenava
+    // o cache com o pedaço.
+    const fetchUpstream = async (url: string, opts: { noRange?: boolean } = {}): Promise<Response> => {
+      const range = opts.noRange
+        ? undefined
+        : watchProxyRangeHeader(url, typeof req.headers.range === "string" ? req.headers.range : undefined);
+      // Deadline de headers próprio, limpo assim que os headers chegam:
+      // o timeoutMs do helper continuaria armado durante o corpo e
+      // mataria pipe de segmento que está progredindo. Corpo só tem
+      // idle (bodyIdleTimeoutMs + idle do pipe).
+      const headersController = new AbortController();
+      if (controller.signal.aborted) headersController.abort();
+      else controller.signal.addEventListener("abort", () => headersController.abort(), { once: true });
+      const headersTimer = setTimeout(() => headersController.abort(), 15000);
+      try {
+        return await fetchWithValidatedRedirects(url, {
+          headers: {
+            Referer: referer,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            ...(range ? { Range: range } : {}),
+          },
+          signal: headersController.signal,
+          maxRedirects: 4,
+          bodyIdleTimeoutMs: 15000,
+          checkPrivateHost: isPrivateOrLocalHost,
+          validateUrl: (u) => isWatchPlaylistUriAllowed(u.toString()),
+        });
+      } finally {
+        clearTimeout(headersTimer);
+      }
+    };
 
     // Re-assinatura única: playlist re-assina a si mesma; segmento/
-    // variante/chave re-assina a playlist pai e re-deriva a URI pelo
-    // pathname na playlist fresca. Sem página conhecida, tenta a
-    // origem do Watch como página de assinatura (melhor esforço).
-    const resignOnce = async (failedUrl: string): Promise<string | null> => {
+    // variante/chave re-assina a playlist pai e re-deriva a URI por
+    // host+caminho+query-sem-assinatura na playlist fresca. Sem página
+    // conhecida, tenta a origem do Watch como página de assinatura
+    // (melhor esforço). Registra (página, crua) pra invalidar o cache
+    // de assinatura se a URL assinada for recusada com 401/403.
+    let lastResign: { page: string; raw: string; signedUrl: string } | null = null;
+    const resignOnce = async (failedUrl: string, forceFresh = false): Promise<string | null> => {
       const signPage = pageUrl && isWatchProxyEntryUrl(pageUrl) ? pageUrl : "https://v2.watchplay.shop/";
-      if (!parentUrl || parentUrl === failedUrl) {
-        return resignWatchUrl(signPage, stripWatchSignatureParams(failedUrl));
-      }
-      const signedParent = await resignWatchUrl(signPage, stripWatchSignatureParams(parentUrl));
-      if (!signedParent) return null;
+      const raw = stripWatchSignatureParams(
+        !parentUrl || parentUrl === failedUrl ? failedUrl : parentUrl,
+      );
+      const signed = await resignWatchUrl(signPage, raw, fetch, Date.now(), { forceFresh });
+      if (!signed) return null;
+      lastResign = { page: signPage, raw, signedUrl: signed };
+      if (!parentUrl || parentUrl === failedUrl) return signed;
       try {
-        const parentRes = await fetchUpstream(signedParent);
+        const parentRes = await fetchUpstream(signed, { noRange: true });
         if (!parentRes.ok) {
+          if (shouldResignWatchStatus(parentRes.status)) {
+            invalidateWatchResignCache(signPage, raw);
+          }
           try { await parentRes.body?.cancel(); } catch {}
           return null;
         }
-        const { text, exceeded } = await readTextWithCap(parentRes, 2 * 1024 * 1024);
+        const { text, exceeded } = await readTextWithCap(parentRes, 2 * 1024 * 1024, {
+          timeoutMs: 15000,
+          idleTimeoutMs: 15000,
+        });
         if (exceeded) return null;
-        return findWatchPlaylistReplacement(text, signedParent, failedUrl);
+        return findWatchPlaylistReplacement(text, signed, failedUrl);
       } catch {
         return null;
       }
@@ -1951,18 +2048,37 @@ const router = Router();
 
       if (forceResign) {
         const resigned = await resignOnce(effectiveUrl);
-        if (resigned && isWatchPlaylistUriAllowed(resigned)) effectiveUrl = resigned;
+        if (resigned && isWatchPlaylistUriAllowed(resigned)) {
+          effectiveUrl = resigned;
+        } else if (expiredToken) {
+          // Token expirado sem re-assinatura nova: nunca serve a URL
+          // velha — 403 pro fallback normal do player.
+          releaseSlot();
+          return res.status(403).send("Token expirado");
+        }
       }
       upstream = await fetchUpstream(effectiveUrl);
 
       if (shouldResignWatchStatus(upstream.status)) {
         const failedStatus = upstream.status;
         try { await upstream.body?.cancel(); } catch {}
-        const resigned = await resignOnce(effectiveUrl);
+        // Se quem foi recusada é a própria URL recém-assinada (cache de
+        // 60s envenenado), invalida e assina do zero uma vez; senão é a
+        // re-assinatura normal da URL do token.
+        const signedRefused = !!lastResign && effectiveUrl === lastResign.signedUrl;
+        if (signedRefused && lastResign) {
+          invalidateWatchResignCache(lastResign.page, lastResign.raw);
+        }
+        const resigned = await resignOnce(effectiveUrl, signedRefused);
         if (resigned && resigned !== effectiveUrl && isWatchPlaylistUriAllowed(resigned)) {
           console.warn(`[Watch HLS Proxy] Upstream ${failedStatus} em ${upstreamHost}; re-assinatura única aplicada.`);
           effectiveUrl = resigned;
           upstream = await fetchUpstream(effectiveUrl);
+          if (shouldResignWatchStatus(upstream.status) && lastResign) {
+            // Assinatura nova também recusada: invalida pra próxima
+            // tentativa não reusar a envenenada por 60s.
+            invalidateWatchResignCache(lastResign.page, lastResign.raw);
+          }
         } else {
           console.warn(`[Watch HLS Proxy] Upstream ${failedStatus} em ${upstreamHost}; re-assinatura não resolveu.`);
           releaseSlot();
@@ -1977,21 +2093,72 @@ const router = Router();
         return res.status(status).send(`Upstream HTTP ${status}`);
       }
 
-      const contentType = upstream.headers.get("content-type") || "";
-      const maybePlaylist =
+      let contentType = upstream.headers.get("content-type") || "";
+      let maybePlaylist =
         isPlaylistRequest || contentType.includes("mpegurl") || contentType.includes("x-mpegurl");
+
+      // Playlist conhecida que mesmo assim veio 206 (Range extensionless
+      // ou upstream ignorando): busca inteira sem Range, nunca serve
+      // nem cacheia manifesto truncado.
+      if (maybePlaylist && upstream.status === 206) {
+        try { await upstream.body?.cancel(); } catch {}
+        upstream = await fetchUpstream(effectiveUrl, { noRange: true });
+        if (!upstream.ok) {
+          const status = upstream.status;
+          try { await upstream.body?.cancel(); } catch {}
+          releaseSlot();
+          return res.status(status).send(`Upstream HTTP ${status}`);
+        }
+        contentType = upstream.headers.get("content-type") || contentType;
+      }
+
+      // Peek em URL sem extensão/content-type de playlist: segmento e
+      // playlist extensionless chegam com o mesmo octet-stream. #EXTM3U
+      // = playlist (reescreve); senão o corpo remontado segue em pipe.
+      if (!maybePlaylist && upstream.body && !contentType.toLowerCase().includes("text/html")) {
+        const peeked = await peekWatchPlaylistBody(upstream);
+        if (peeked.isPlaylist) {
+          maybePlaylist = true;
+          if (upstream.status === 206) {
+            // Playlist extensionless pedida com Range veio truncada:
+            // descarta e busca inteira sem Range (nunca cacheia 206).
+            try { await peeked.response.body?.cancel(); } catch {}
+            upstream = await fetchUpstream(effectiveUrl, { noRange: true });
+            if (!upstream.ok) {
+              const status = upstream.status;
+              try { await upstream.body?.cancel(); } catch {}
+              releaseSlot();
+              return res.status(status).send(`Upstream HTTP ${status}`);
+            }
+            contentType = upstream.headers.get("content-type") || contentType;
+          } else {
+            upstream = peeked.response;
+          }
+        } else {
+          upstream = peeked.response;
+        }
+      }
+
       if (maybePlaylist) {
-        const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+        const { text, exceeded, timedOut } = await readTextWithCap(upstream, 2 * 1024 * 1024, {
+          timeoutMs: 15000,
+          idleTimeoutMs: 15000,
+        });
         if (exceeded) {
           releaseSlot();
-          return res.status(502).send("Playlist grande demais");
+          return res.status(timedOut ? 504 : 502).send(
+            timedOut ? "Playlist demorou demais" : "Playlist grande demais",
+          );
         }
-        if (!text.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+        if (!looksLikeWatchPlaylist(text)) {
           releaseSlot();
           return res.status(502).send("Upstream não retornou playlist HLS");
         }
         const rewritten = rewriteWatchPlaylist(text, upstream.url || effectiveUrl, { page: pageUrl });
-        setCachedWatchPlaylist(upstreamUrl, rewritten);
+        // Só playlist inteira (200) entra no cache — 206 truncado nunca.
+        if (shouldCacheWatchPlaylist(upstream.status)) {
+          setCachedWatchPlaylist(upstreamUrl, rewritten);
+        }
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Cache-Control", "private, max-age=15");
         releaseSlot();

@@ -104,7 +104,13 @@ export function clearLocalUserData() {
     "playinfinity_travel_queue",
     // Perfis de visualização são da conta (a lista volta da nuvem no
     // próximo login); acessibilidade é do aparelho e fica.
-    "playinfinity_profiles_v1"
+    "playinfinity_profiles_v1",
+    // Live da conta (services/liveTvStorage.LIVE_USER_STORAGE_KEYS):
+    // favoritos, canais custom/importados (URLs do usuário anterior!)
+    // e último canal não vazam p/ próxima conta no mesmo aparelho.
+    "play_infinity_live_favorites",
+    "play_infinity_custom_channels",
+    "play_infinity_last_channel_id"
   ];
   
   try {
@@ -124,4 +130,11 @@ export function clearLocalUserData() {
   }
   
   keysToRemove.forEach(k => memoryStorage.delete(`local:${k}`));
+  // Fallback em memória (TV sem localStorage) segue a mesma regra:
+  // comentários por título e chaves escopadas por perfil também saem.
+  for (const key of Array.from(memoryStorage.keys())) {
+    if (key.startsWith("local:playinfinity_comments_") || key.includes("__p_")) {
+      memoryStorage.delete(key);
+    }
+  }
 }

@@ -8,7 +8,7 @@ import {
   getVizerSeriesSeasonsIndex,
 } from "./catalogueStore";
 import { getPlaybackCataloguePresence, getEncontreiCatalogStatus } from "./catalogueSources";
-import { checkVipMovie, checkVipSeason, checkWatchPlayerMovie } from "./playbackChecks";
+import { checkVipMovieState, checkVipSeasonState, checkWatchPlayerMovieState } from "./playbackChecks";
 import { getSaimoStore } from "./saimoSqliteStore";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 import { getEncontreiResolverStatus } from "./encontreiResolver";
@@ -324,15 +324,15 @@ async function probeTitle(
   await sleep(jitter(250, 750));
   let sawTransient = presence.channelError;
   if (type === "movie") {
-    const vip = await liveCheckWithTimeout(() => checkVipMovie(id));
+    const vip = await liveCheckWithTimeout(() => checkVipMovieState(id));
     if (vip === true) return "alive";
     if (vip === null) sawTransient = true;
     await sleep(jitter(250, 750));
-    const watch = await liveCheckWithTimeout(() => checkWatchPlayerMovie(id));
+    const watch = await liveCheckWithTimeout(() => checkWatchPlayerMovieState(id));
     if (watch === true) return "alive";
     if (watch === null) sawTransient = true;
   } else {
-    const vip = await liveCheckWithTimeout(() => checkVipSeason(id, 1));
+    const vip = await liveCheckWithTimeout(() => checkVipSeasonState(id, 1));
     if (vip === true) return "alive";
     if (vip === null) sawTransient = true;
   }

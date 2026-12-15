@@ -5,7 +5,7 @@ import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
-import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
+import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume, getItemPlayback, savePlaybackProgress } from "../services/playbackHistory";
 import {
@@ -61,7 +61,7 @@ import {
   markEpisodeWatched
 } from "../services/watchedEpisodes";
 import { isServerBlacklisted } from "../data/serverBlacklist";
-import { resolveCardIdentity, searchMulti, TMDBDetails, Season } from "../services/tmdb";
+import { getDetails, resolveCardIdentity, searchMulti, TMDBDetails, Season } from "../services/tmdb";
 import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
 import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
@@ -69,7 +69,7 @@ import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../se
 import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
 import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
-import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, PROFILES_UPDATED_EVENT, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
+import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, PROFILES_UPDATED_EVENT, extractTmdbCertification, isAllowedForKids, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import { Capacitor } from '@capacitor/core';
 import { PiP, getPipOwner, reportPlaying, clearPlayingSource } from '../utils/pipPlugin';
 import { decidePipRestore, registerBackInterceptor, setPlayerShellState, shouldHandlePipEvent } from '../utils/playerShellState';
@@ -250,6 +250,7 @@ export function VideoPlayerModal({
   // (guest não avança sozinho) + última velocidade reportada pelo
   // player p/ publicar/seguir a do anfitrião.
   const watchPartyRoleRef = useRef<string | null>(null);
+  const kidsSwitchNoticeForRef = useRef<string>("");
   const lastPlaybackRateRef = useRef(1);
   const lastSeekBackRef = useRef<{ at: number; remainingSec: number } | null>(null);
   const setCountdownFrozenStable = (v: boolean) => {
@@ -270,6 +271,7 @@ export function VideoPlayerModal({
   const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
   const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number, ep?: number) => Promise<void> } | null>(null);
   const prepareNextEpisodeRef = useRef<(target: { season: number; episode: number }) => void>(() => {});
+  const nextEpisodeNavTargetRef = useRef<() => { season: number; episode: number; isNextSeason: boolean } | null>(() => null);
   const lastNearEndTickRef = useRef(0);
   const prefsAppliedForRef = useRef<string>("");
   const prefsAppliedAtRef = useRef(0);
@@ -1537,6 +1539,23 @@ export function VideoPlayerModal({
 
   const nextEpisodeNavTarget = () => {
     const nav = episodeNavRef.current;
+    // Tocando download/sem rede: próximo é o próximo BAIXADO (virada
+    // de temporada com buraco pula p/ o primeiro baixado dela, nunca
+    // E1 inexistente); sem próximo baixado, sem countdown.
+    const offlineId = Number(effectiveMovieId || tmdbId || resolvedId);
+    const offlineIndex = Number.isInteger(offlineId) && offlineId > 0
+      ? getOfflineEpisodeIndex(offlineId)
+      : null;
+    const useOffline = isOfflineMediaRef.current ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (useOffline && offlineIndex && Object.keys(offlineIndex).length > 0) {
+      return nextEpisodeTarget({
+        season, episode,
+        episodeNumbers: nav.episodeNumbers,
+        availableSeasons: nav.availableSeasons,
+        offlineIndex,
+      });
+    }
     if (nav.episodeNumbers.length) {
       return nextEpisodeTarget({ season, episode, episodeNumbers: nav.episodeNumbers, availableSeasons: nav.availableSeasons });
     }
@@ -1549,6 +1568,8 @@ export function VideoPlayerModal({
   const warmNextEpisodeSource = (target: { season: number; episode: number }) => {
     const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
     if (!Number.isInteger(targetId) || targetId < 1) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (getOfflineEpisodeIndex(targetId)[target.season]?.includes(target.episode)) return;
     const provider = prewarmProviderForServerKey(selectedServerKey);
     if (isAnimeMedia && provider !== 'anidigital') return;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
@@ -1569,10 +1590,8 @@ export function VideoPlayerModal({
     // Tocando download local: probe de rede do próximo só faz sentido
     // se ele NÃO estiver baixado e houver rede. Baixado/modo avião =
     // nada de rede (a troca resolve local em tryOfflineEpisode).
-    if (isOfflineMediaRef.current) {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      if (getOfflineEpisodeIndex(Number(id))[target.season]?.includes(target.episode)) return;
-    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (getOfflineEpisodeIndex(Number(id))[target.season]?.includes(target.episode)) return;
     const identity = `tv:${id}:${target.season}:${target.episode}`;
     const key = `${identity}:${selectedServerKey}`;
     // Plano fresco (< PREPARE_RENEW_MS) não re-prepara; envelhecido na
@@ -1623,7 +1642,7 @@ export function VideoPlayerModal({
   // warm/prepare adaptativos por tempo restante real e countdown só nos
   // últimos segundos reais (ou no início real dos créditos, com marcador).
   const maybeNearEnd = (currentTime: number, duration: number, isPaused: boolean | undefined) => {
-    if (!isOpen || !isSeries || error || isOfflineMediaRef.current) return;
+    if (!isOpen || !isSeries || error) return;
     const tickRemaining = remainingSeconds(currentTime, duration);
     const nowMs = Date.now();
     if (tickRemaining !== null && tickRemaining > COUNTDOWN_LEAD_SECONDS + 2 && nowMs - lastNearEndTickRef.current < 1000) return;
@@ -1645,7 +1664,23 @@ export function VideoPlayerModal({
     }
     if (!creditsMarkerRef.current.requested && Number.isFinite(duration) && duration >= 60) {
       creditsMarkerRef.current.requested = true;
-      void fetchEpisodeSegments({
+      const markerQuery = {
+        tmdbId: effectiveMovieId || tmdbId || null,
+        imdbId: imdbId || null,
+        season,
+        episode,
+        durationSec: duration,
+      };
+      // Offline/sem rede: marcador só do cache local, sem fetch —
+      // countdown/pular abertura seguem funcionando no modo avião.
+      if (isOfflineMediaRef.current || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        const cached = readEpisodeSegmentsCache(markerQuery);
+        if (cached && creditsMarkerRef.current.key === markerKey) {
+          creditsMarkerRef.current.startSec = cached.credits?.startSec ?? null;
+          setCreditsStartSec(cached.credits?.startSec ?? null);
+          setMarkerSkipSegments(mergeSkipSegments([cached.recap, cached.intro]));
+        }
+      } else void fetchEpisodeSegments({
         tmdbId: effectiveMovieId || tmdbId || null,
         imdbId: imdbId || null,
         season,
@@ -1777,6 +1812,7 @@ export function VideoPlayerModal({
   };
   maybeNearEndRef.current = maybeNearEnd;
   prepareNextEpisodeRef.current = prepareNextEpisodeStartup;
+  nextEpisodeNavTargetRef.current = nextEpisodeNavTarget;
 
   // Encerramento da cobertura: só playing confirmado, erro ou fechamento
   // retiram a cobertura e fecham a telemetria. Sem teto de tempo — em
@@ -1837,6 +1873,9 @@ export function VideoPlayerModal({
 
   // Handler para troca de servidor de forma transparente e silenciosa
   const handleServerSwitch = useCallback(async (serverKey: string, automatic=false) => {
+    // Fonte Download já é a cópia local tocando: clicar nela não
+    // recarrega nem vira preferência de servidor.
+    if (serverKey === "srv_download") return;
     const selectionEpoch = ++serverSelectionEpochRef.current;
     startupControllerRef.current?.abort();
     if(!automatic){
@@ -3207,7 +3246,8 @@ export function VideoPlayerModal({
           remainingSec: endedDuration > 0 ? Math.max(0, endedDuration - lastKnownTimeRef.current) : null,
         })) return;
         handledEndedKeyRef.current = endedKey;
-        if (isSeries && resolvedId) {
+        const isPartyGuest = watchPartyRoleRef.current === "guest";
+        if (!isPartyGuest && isSeries && resolvedId) {
           markEpisodeWatched(resolvedId, season, episode, true, sessionProfileIdRef.current);
         }
         // Ended grava completed no histórico (duração cheia), mesmo com
@@ -3219,7 +3259,7 @@ export function VideoPlayerModal({
         const endedSaveDuration = endedDuration > 2
           ? endedDuration
           : (lastKnownTimeRef.current > 2 ? lastKnownTimeRef.current : 0);
-        if (endedSaveDuration > 2 && (effectiveMovieId || tmdbId || resolvedId)) {
+        if (!isPartyGuest && endedSaveDuration > 2 && (effectiveMovieId || tmdbId || resolvedId)) {
           savePlaybackProgress({
             id: effectiveMovieId || tmdbId || resolvedId,
             tmdbId: effectiveMovieId || tmdbId,
@@ -3246,7 +3286,7 @@ export function VideoPlayerModal({
         }
         // Frente C: próximo episódio com countdown cancelável (respeita a
         // preferência); sem autoplay/sem próximo ou filme => tela de fim.
-        const target = isSeries ? nextEpisodeTarget({ season, episode, ...episodeNavRef.current }) : null;
+        const target = isSeries ? nextEpisodeNavTargetRef.current() : null;
         if (watchPartyRoleRef.current === "guest") {
           // Fim no convidado não avança nem conta: espera o anfitrião
           // trocar de episódio (a sincronia traz o guest junto).
@@ -3258,7 +3298,7 @@ export function VideoPlayerModal({
           const counting = autoplayCountdownRef.current;
           setAutoplayCountdown(null);
           nextTransitionTriggerRef.current = "autoplay";
-          if (counting.isNextSeason) void episodeNavHandlersRef.current?.handleSeasonChange(counting.season);
+          if (counting.isNextSeason) void episodeNavHandlersRef.current?.handleSeasonChange(counting.season, counting.episode);
           else void episodeNavHandlersRef.current?.handleEpisodeChange(counting.episode);
         } else if (target && playerPrefsRef.current.autoplayNext && countdownDismissedForRef.current !== nextEpisodeIdentityKey) {
           // Sem countdown prévio (duration desconhecida/status esparso):
@@ -3655,6 +3695,18 @@ export function VideoPlayerModal({
       resolveStreamIframeUrl,
       beginEpisodeTransition, consumePreparedStartup, resolveEpisodeResumeTime,
       applyResumeTimeParam: withResumeTimeParam,
+      suppressWatchedMarking: watchPartyRoleRef.current === "guest",
+      onOfflineEpisode: (targetSeason, targetEpisode) => {
+        // Download local é fonte verificada: sem skeleton eterno no
+        // Áudio/Servidor e sem evidência do episódio anterior.
+        const identity = `tv:${effectiveMovieId || tmdbId || resolvedId}:${targetSeason}:${targetEpisode}`;
+        setStartupVerifiedIdentity(identity);
+        setStartupHints({ identity, hints: {} });
+        startupHintsRef.current = { identity, hints: {} };
+        healthRef.current = { identity, servers: {} };
+        setServerHealth({ identity, servers: {} });
+        preparedNextRef.current = null;
+      },
     });
   episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
 
@@ -3727,6 +3779,53 @@ export function VideoPlayerModal({
       void handleServerSwitch(serverKey, true);
     },
     switchTitle: (room, receivedAtMs) => {
+      // Gate kids do convidado: título da sala sem certificação/
+      // gêneros — perfil criança só troca depois de provar que o
+      // título é permitido; sem prova, recusa e mantém o atual.
+      const kidsSession = sessionProfileKindRef.current === "kids" ||
+        readActiveProfileKind() === "kids";
+      if (kidsSession) {
+        const roomTmdbId = Number(room.media.tmdbId) || 0;
+        const noticeKey = `${room.media.mediaType}:${roomTmdbId}:${room.media.title}`;
+        const refuseKidsSwitch = () => {
+          if (kidsSwitchNoticeForRef.current === noticeKey) return;
+          kidsSwitchNoticeForRef.current = noticeKey;
+          setSkipNotice("Este título não está disponível no perfil criança.");
+          setTimeout(() => setSkipNotice(null), 4500);
+        };
+        if (!roomTmdbId) { refuseKidsSwitch(); return; }
+        void getDetails(roomTmdbId, room.media.mediaType === "series" ? "tv" : "movie")
+          .then((details) => {
+            const allowed = isAllowedForKids({
+              certification: extractTmdbCertification(details),
+              adult: (details as any)?.adult === true,
+              genres: (details as any)?.genres,
+              genre_ids: (details as any)?.genre_ids,
+            });
+            if (!allowed) { refuseKidsSwitch(); return; }
+            kidsSwitchNoticeForRef.current = "";
+            onPlayMovie?.(
+              room.media.title,
+              undefined,
+              room.media.mediaType,
+              room.media.tmdbId,
+              room.media.imdbId,
+              room.state.season,
+              room.state.episode,
+              undefined,
+              undefined,
+              extrapolatedPosition(room.state, receivedAtMs, Date.now()),
+              false,
+              room.media.imageUrl,
+              room.media.backdropUrl,
+              room.media.posterUrl,
+              room.media.isAnime,
+              room.state.serverKey || undefined,
+            );
+          })
+          .catch(() => refuseKidsSwitch());
+        return;
+      }
       onPlayMovie?.(
         room.media.title,
         undefined,
@@ -3802,7 +3901,7 @@ export function VideoPlayerModal({
       const target = autoplayCountdown;
       setAutoplayCountdown(null);
       nextTransitionTriggerRef.current = "autoplay";
-      if (target.isNextSeason) void handleSeasonChange(target.season);
+      if (target.isNextSeason) void handleSeasonChange(target.season, target.episode);
       else void handleEpisodeChange(target.episode);
       return;
     }
@@ -4362,7 +4461,7 @@ export function VideoPlayerModal({
                 <p className="text-sm font-bold mt-1">Temporada {autoplayCountdown.season} • Episódio {autoplayCountdown.episode}{countdownTargetEp?.name ? ` — ${countdownTargetEp.name}` : ""}</p>
                 <div className="h-1 bg-white/10 rounded-full mt-3 overflow-hidden"><div className="h-full bg-orange-500 transition-all duration-1000" style={{ width: `${Math.min(100, (autoplayCountdown.secondsLeft / AUTOPLAY_COUNTDOWN_SECONDS) * 100)}%` }} /></div>
                 <div className="flex gap-2 mt-3">
-                  <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
+                  <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
                   <button onClick={() => { countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
                 </div>
                 <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
@@ -4375,7 +4474,7 @@ export function VideoPlayerModal({
                 <div className="flex gap-2 flex-wrap justify-center mt-1">
                   <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); pendingSeekRef.current = null; userSeekedRef.current = true; armResumePlan({ savedTimeSec: 0, cold: false, label: "replay" }); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
                   {isSeries && nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons }) && (
-                    <button onClick={() => { const t = nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
+                    <button onClick={() => { const t = nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
                   )}
                   {!isSeries && nextMovieInfo && (
                     <button onClick={() => { setShowEndScreen(false); handlePlayNextMovie(nextMovieInfo); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo filme</button>
@@ -4650,8 +4749,10 @@ export function VideoPlayerModal({
                 availableSeasons={availableSeasons}
                 activeServerKey={selectedServerKey}
                 onServerChange={handleServerSwitch}
-                serversLoading={startupVerifiedIdentity !== healthIdentity}
-                serversList={startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, audio: knownServerAudio(server.key), label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
+                serversLoading={selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity}
+                serversList={selectedServerKey === "srv_download"
+                  ? [{ key: "srv_download", label: "Download", name: "Download", badge: "Offline", audio: "unknown" as const }]
+                  : startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, audio: knownServerAudio(server.key), label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
                 onSeasonChange={handleSeasonChange}
                 episodesList={filteredSeasonEpisodes.length > 0 ? filteredSeasonEpisodes : (seasonData?.season_number === season ? seasonData.episodes : undefined)}
                 catalogVerifiedEpisodes={seasonData?.season_number === season ? seasonData.catalogVerifiedEpisodes : undefined}
@@ -4708,6 +4809,8 @@ export function VideoPlayerModal({
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
                 partyPlaybackRate={watchParty.role === "guest" ? (watchParty.room?.state.playbackRate ?? 1) : null}
+                watchPartyGuest={watchParty.role === "guest"}
+                offlineNextEpisode={isSeries && (selectedServerKey === "srv_download" || (typeof navigator !== "undefined" && navigator.onLine === false)) ? nextEpisodeNavTarget() : undefined}
                 nextEpisodePromptSuppressed={nextEpisodeInteraction.promptSuppressed}
                 nextAdvanceBlocked={nextEpisodeInteraction.advanceBlocked}
                 nextExplicitNavBlocked={nextEpisodeInteraction.explicitNavBlocked}

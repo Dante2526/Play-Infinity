@@ -19,6 +19,43 @@ export interface CastMediaDetails {
   episode?: number;
 }
 
+/**
+ * Encerra a sessão de cast ativa (fechar player, logout, revogação):
+ * sem isto a TV seguia tocando o canal/título da conta anterior.
+ * - Web (Cast Framework): endSession(true) na sessão corrente, só se
+ *   o SDK já carregou nesta página (carregar só p/ encerrar não faz
+ *   sentido: sem SDK carregado não há sessão deste sender).
+ * - Nativo (plugin Chromecast): tenta endSession e cai p/ stop
+ *   (parar a mídia no receiver); método ausente no plugin rejeita e
+ *   é engolido — retorna false p/ quem chama saber que não provou.
+ * - AirPlay/Remote Playback/Presentation/app externo: o navegador/
+ *   app externo é dono da sessão, não há API p/ encerrar daqui.
+ * Retorna true só quando uma API de encerramento aceitou o pedido.
+ */
+export async function endCastSession(): Promise<boolean> {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const anyCast = Chromecast as any;
+      for (const method of ['endSession', 'stop']) {
+        try {
+          if (typeof anyCast[method] === 'function') {
+            await anyCast[method]();
+            return true;
+          }
+        } catch { /* método ausente/recusado: tenta o próximo */ }
+      }
+      return false;
+    }
+    const CastContext = (window as any)?.cast?.framework?.CastContext;
+    const session = CastContext?.getInstance?.()?.getCurrentSession?.();
+    if (!session || typeof session.endSession !== 'function') return false;
+    session.endSession(true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface CastModalProps {
   onClose: () => void;
   streamUrl?: string;

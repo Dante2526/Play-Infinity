@@ -132,7 +132,9 @@ test('guard: LivePlayerModal mantém servidor dead selecionável e probe falho v
   assert.ok(menuSrc.includes("const isDead = status === 'dead'"), 'menu marca servidor dead sem removê-lo');
   assert.ok(modalSrc.includes('tentando mesmo assim'), 'seleção manual de dead avisa e tenta');
   assert.ok(probeSrc.includes("if (status !== 'dead') return;"), 'auto-troca só em dead confirmado');
-  // Catch do probe (rede/HTTP inválido) é inconclusivo: unknown, nunca dead.
-  assert.ok(probeSrc.includes("[idx]: 'unknown'"), 'catch do probe define status como unknown');
-  assert.ok(!probeSrc.includes("[idx]: 'dead'"), 'catch do probe nunca marca dead');
+  // Catch/timeout do probe é inconclusivo: settle('unknown'), nunca dead.
+  // (settle centraliza a escrita com guarda de settled/cancelled.)
+  assert.ok(/\.catch\(\(\) => \{\s*settle\('unknown'\);/.test(probeSrc), 'catch do probe define status como unknown');
+  assert.ok(probeSrc.includes('EMBED_PROBE_TIMEOUT_MS'), 'probe tem deadline (timeout = unknown)');
+  assert.ok(!probeSrc.includes("settle('dead')"), 'catch/timeout do probe nunca marca dead');
 });

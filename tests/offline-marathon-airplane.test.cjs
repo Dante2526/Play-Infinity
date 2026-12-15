@@ -83,11 +83,14 @@ test('reconexão não derruba vídeo local e prepare não usa rede à toa', () =
   assert.match(onlineBody, /if \(isOfflineMediaRef\.current\) \{ setSlow\(false\); return; \}/);
   assert.ok(onlineBody.indexOf('isOfflineMediaRef.current') < onlineBody.indexOf('handleServerSwitch'));
   // Prepare do próximo: sem rede ou próximo já baixado = sem probe.
+  // (Tocando download com rede e próximo NÃO baixado, o probe é útil:
+  // prepara o streaming do próximo; quem barra é avião/baixado.)
   const prepIdx = modal.indexOf('const prepareNextEpisodeStartup');
-  const prepBody = modal.slice(prepIdx, prepIdx + 900);
-  assert.match(prepBody, /isOfflineMediaRef\.current/);
-  assert.match(prepBody, /!navigator\.onLine\) return/);
-  assert.match(prepBody, /getOfflineEpisodeIndex\(Number\(id\)\)\[target\.season\]/);
+  const prepBody = modal.slice(prepIdx, prepIdx + 2200);
+  assert.match(prepBody, /navigator\.onLine === false\) return;/);
+  assert.match(prepBody, /getOfflineEpisodeIndex\(Number\(id\)\)\[target\.season\]\?\.includes\(target\.episode\)\) return;/);
+  assert.ok(prepBody.indexOf('navigator.onLine === false') < prepBody.indexOf('preparePlaybackStartup('),
+    'guarda de avião precede qualquer probe de rede');
 });
 
 test('tryOfflineEpisode cai pro id resolvido numérico', () => {

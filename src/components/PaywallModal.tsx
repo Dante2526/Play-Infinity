@@ -12,6 +12,7 @@ import {
   requestMicrophonePermission,
   isMicrophonePermissionGranted
 } from '../services/voicePermissionService';
+import { isSmartTvRuntime } from '../utils/smartTvKeys';
 
 const CREDIT_CARD_DISCOUNT = 1.00;
 
@@ -156,9 +157,10 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   }, [isOpen, currentUid]);
 
   // Solicita proativamente a permissão do microfone no primeiro toque no Paywall
-  // para deixar o comando de voz "Infinity" pronto para quando o usuário ativar a conta
+  // para deixar o comando de voz "Infinity" pronto para quando o usuário ativar a conta.
+  // Em Smart TV nunca (só o botão de voz pede; prompt nativo trava o controle).
   useEffect(() => {
-    if (isOpen && !isMicrophonePermissionGranted()) {
+    if (isOpen && !isSmartTvRuntime() && !isMicrophonePermissionGranted()) {
       const askMicOnFirstInteraction = () => {
         requestMicrophonePermission().catch(() => {});
       };
