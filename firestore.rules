@@ -20,7 +20,10 @@ service cloud.firestore {
 
     function isSafeCreate() {
       let allowedKeys = [
-        "nome", "email", "senha", "assinatura", "tipoAcesso",
+        // "senha" fora de propósito: senha mora criptografada na
+        // coleção credenciais (só servidor). Publicar esta regra só
+        // DEPOIS da versão com cofre estar no ar + chave configurada.
+        "nome", "email", "assinatura", "tipoAcesso",
         "photoURL", "historicoReproducao", "historicoRemovido", "episodiosAssistidos",
         "favoritos", "createdAt", "updatedAt", "valorMensalidade", "valor", "criadoEm",
         // Canal de aquisição do cliente (ex.: "saimon" via streamer Saimon, "embedtv" via embedtv.cc).
@@ -71,7 +74,7 @@ service cloud.firestore {
 
     function isSafeUpdate() {
       let allowedKeys = [
-        "nome", "email", "photoURL", "senha", "senhaInicial",
+        "nome", "email", "photoURL",
         "historicoReproducao", "historicoRemovido", "episodiosAssistidos",
         "favoritos", "updatedAt",
         "assinatura", "subscription", "ultimoAcesso", "lastActive",
@@ -349,6 +352,13 @@ service cloud.firestore {
     match /system_settings/{docId} {
       allow read: if request.auth != null;
       allow write: if isAdmin();
+    }
+
+    // Cofre de senhas criptografadas: NENHUM cliente lê ou escreve,
+    // nem o dono, nem admin pelo SDK web. Só o servidor (Admin SDK,
+    // que ignora regras) acessa; o painel lê via rota /api/admin.
+    match /credenciais/{userId} {
+      allow read, write: if false;
     }
 
     match /{document=**} {

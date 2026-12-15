@@ -10,6 +10,7 @@ import {
 } from "../utils/subscriptionHistory";
 import { resolveUserDevices } from "./deviceSessionService";
 import type { ClientUser } from "../types/admin";
+import { fetchAdminPasswords } from "./passwordVaultClient";
 
 export interface AdminUsersStats {
   total: number;
@@ -34,7 +35,13 @@ export async function loadAdminUsers(
   migratedExpiredIds: Set<string>,
   migratedFeeIds: Set<string>,
 ): Promise<{ list: ClientUser[]; stats: AdminUsersStats }> {
-  let usersSnap = await getDocs(collection(db, "usuarios"));
+  // Senhas vêm do cofre do servidor (descriptografadas só p/ admin);
+  // a chamada também dispara a migração do legado em texto puro.
+  const [usersSnapInitial, vault] = await Promise.all([
+    getDocs(collection(db, "usuarios")),
+    fetchAdminPasswords(),
+  ]);
+  let usersSnap = usersSnapInitial;
   // Se usuarios estiver vazio, busca de users para migração pendente
   if (usersSnap.empty) {
     const legacySnap = await getDocs(collection(db, "users"));
@@ -182,7 +189,16 @@ export async function loadAdminUsers(
       monthlyFee: feeFormatted,
       plano: data.plano,
       expirationDate: data.dataExpiracao || data.expirationDate,
-      initialPassword: data.senha || data.senhaInicial || data.initialPassword,
+      // Cofre primeiro; legado em texto puro só como transição (antes
+      // da migração rodar). Valor enc:v1: nunca é exibido como senha.
+      initialPassword: vault.passwords[docSnap.id]
+        || [data.senha, data.senhaInicial, data.initialPassword].find(
+          (v: any) => typeof v === "string" && v.length > 0 && !v.startsWith("enc:v1:"),
+        ),
+      passwordError: vault.errors[docSnap.id]
+        || (vault.unavailable && !vault.passwords[docSnap.id]
+          ? "Cofre indisponível: chave de criptografia não configurada no servidor."
+          : undefined),
       createdAt: data.criadoEm || data.createdAt,
       lastActive: data.ultimoAcesso || data.lastActive,
       notes: data.notes || "",

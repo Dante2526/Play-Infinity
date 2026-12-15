@@ -12,6 +12,7 @@ import {
   type SubscriptionHistoryEntry,
 } from "../../utils/subscriptionHistory";
 import type { LastCreatedUser } from "./AdminLastClientCard";
+import { registerClientPasswordAdmin } from "../../services/passwordVaultClient";
 
 interface AdminCreateUserFormProps {
   // Chamado após criar o cliente: o pai guarda as credenciais exibidas
@@ -196,7 +197,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         // isPlus lê plano === "plus": sem isto, cliente criado no
         // Plus manual pagava 17 mas não liberava download/perfis.
         ...(accessType === "mensal" ? { plano: monthlyPrice === "17.00" ? "plus" : "standard" } : {}),
-        senha: newPassword,
+        // Senha fora do documento: cofre criptografado no servidor.
         criadoEm: createdNowIso,
         firstSubscribedAt: isTrialCreate ? null : payDate.toISOString(),
         lastRenewalAt: payDate.toISOString(),
@@ -204,6 +205,14 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         lastPaymentMethod: isTrialCreate ? "Teste Manual (Admin)" : "Ativação Manual (Admin)",
         subscriptionHistory: initialHistory,
       });
+
+      // Registra a senha no cofre (criptografada). Se o servidor
+      // estiver sem a chave, o cliente existe e loga normal — mas o
+      // painel fica sem a cópia, e isso é dito em vez de fingir ok.
+      const vaultResult = await registerClientPasswordAdmin(userUid, newPassword);
+      if (!vaultResult.ok) {
+        setCreateError(`Cliente criado, mas a senha NÃO foi registrada no cofre: ${vaultResult.error} Anote a senha agora e registre depois pela edição.`);
+      }
 
       setCreateSuccess(`Cliente "${newName.trim()}" criado com sucesso!${accessType === 'mensal' ? ` Mensalidade: R$ ${valorTxt}.` : ''} O acesso expira em: ${expireStr}`);
       const createdUser: LastCreatedUser = {

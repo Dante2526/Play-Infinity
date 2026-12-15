@@ -16,7 +16,9 @@ const service = read('src/services/adminUsersService.ts');
 
 test('loadAdminUsers: leitura usuarios com fallback legacy users preservada', () => {
   assert.match(service, /export async function loadAdminUsers\(/);
-  assert.match(service, /let usersSnap = await getDocs\(collection\(db, "usuarios"\)\);/);
+  // Leitura de usuarios em paralelo com o cofre de senhas (fetchAdminPasswords).
+  assert.match(service, /getDocs\(collection\(db, "usuarios"\)\)/);
+  assert.match(service, /fetchAdminPasswords\(\)/);
   assert.match(service, /if \(usersSnap\.empty\) \{[\s\S]*?getDocs\(collection\(db, "users"\)\)/);
   assert.doesNotMatch(adminPage, /getDocs\(collection\(db, "usuarios"\)\)[\s\S]*?legacySnap/);
 });

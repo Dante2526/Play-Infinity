@@ -143,6 +143,7 @@ import { OnPlayHandler } from "../types";
 import { buildReferralLink, generateReferralCode } from "../services/referralService";
 import { Gift, Share2, Copy as CopyIcon } from "lucide-react";
 import { auth, db } from "../services/firebase";
+import { registerOwnPassword } from "../services/passwordVaultClient";
 import { unregisterDeviceSession } from "../services/deviceSessionService";
 import { doc, getDoc, updateDoc, collection, query, where, getDocs } from "firebase/firestore";
 import { signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider, updateProfile } from "firebase/auth";
@@ -338,21 +339,15 @@ export function UserProfilePage({
       // 2. Atualiza a senha no Authentication
       await updatePassword(user, newPassword);
 
-      // 3. Atualiza campo no Firestore para manter sincronizado com o painel de adm
-      try {
-        await updateDoc(doc(db, "usuarios", user.uid), {
-          senha: newPassword
-        });
-      } catch (dbErr) {
-        try {
-          await updateDoc(doc(db, "users", user.uid), {
-            senha: newPassword,
-            senhaInicial: newPassword
-          });
-        } catch(e){console.warn("Silenced error:", e);}
+      // 3. Registra a nova senha no cofre do servidor (criptografada,
+      // fora do documento do cliente) para o painel continuar em dia.
+      const vaultResult = await registerOwnPassword(newPassword);
+      if (!vaultResult.ok) {
+        console.warn("[Perfil] Senha nova não registrada no cofre:", vaultResult.error);
+        setPasswordSuccess("Senha alterada! Só não foi possível sincronizar a cópia do painel agora.");
+      } else {
+        setPasswordSuccess("Senha alterada com sucesso!");
       }
-
-      setPasswordSuccess("Senha alterada com sucesso!");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");

@@ -11171,3 +11171,26 @@ guardas de ordem/probe atualizadas. Validação em cópia própria
 skip), build ok. Sem push/deploy/bump. Só produção/aparelho prova:
 assinatura IP-bound de fato, custo de banda do proxy na VPS de 1 GB
 com clientes reais no Watch e o caminho getepi completo no player.
+
+## Cofre de senhas criptografadas (15/12/2026, local, sem envio)
+Decisão do dono: senha ilegível no banco, visível no painel admin.
+Senha saiu do documento do cliente (`usuarios/{uid}`, que o próprio
+cliente lê) para a coleção `credenciais/{uid}` — nenhuma regra libera
+cliente/admin-web nela, só o servidor (Admin SDK). AES-256-GCM, IV
+aleatório, formato `enc:v1:`, chave de 32 bytes só na env
+`PASSWORD_ENCRYPTION_KEY` da VPS. Rotas: `POST /api/credencial/senha`
+(próprio cliente, uid do token), `POST /api/admin/credenciais/:uid`,
+`GET /api/admin/credenciais` (descriptografa p/ admin + migração
+oportunista). Escritas: cadastro público, cadastro manual, edição
+admin e troca de senha do cliente não gravam mais `senha` no doc.
+Migração idempotente no boot + ao abrir o painel: criptografa o
+legado e apaga `senha/senhaInicial/initialPassword` dos docs. Sem a
+env: 503 honesto, nada gravado em texto puro, cadastro/login não
+travam (painel fica sem a cópia até registrar). `firestore.rules`
+do repo já sem `senha` nas listas permitidas + `credenciais` negada
+— publicar manualmente SÓ depois desta versão no ar + chave
+configurada (antes disso quebraria cadastro da versão antiga).
+Testes: novo tests/password-vault.test.cjs (8) + 2 guardas
+atualizadas. Validação cópia exata: tsc 0, suíte 1954 pass/0 fail/21
+skip, build ok. Sem push/deploy/bump; chave ainda não gerada — no
+envio: gerar na VPS, gravar no .env, entregar cópia ao dono guardar.

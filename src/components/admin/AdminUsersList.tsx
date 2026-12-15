@@ -588,8 +588,10 @@ export function AdminUsersList({
                                   )}
                                 </button>
                               </div>
+                            ) : client.passwordError ? (
+                              <span className="text-amber-300/90 text-[10px] truncate" title={client.passwordError}>⚠ {client.passwordError}</span>
                             ) : (
-                              <span className="text-white/30 italic text-[10px] truncate">(Criptografada)</span>
+                              <span className="text-white/30 italic text-[10px] truncate">(não registrada)</span>
                             )}
                           </div>
 

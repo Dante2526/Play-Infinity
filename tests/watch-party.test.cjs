@@ -291,7 +291,7 @@ test('regras: get sem list, host escreve estado, convidado só a própria entrad
   assert.match(rules, /affectedKeys\(\)\.hasOnly\(\["participants"\]\)/);
   assert.match(rules, /state\.rev > resource\.data\.state\.rev/);
   assert.match(rules, /participants\.size\(\) <= 20/);
-  const partyRules = rules.slice(rules.indexOf('match /watch_rooms'), rules.indexOf('match /{document=**}'));
+  const partyRules = rules.slice(rules.indexOf('match /watch_rooms'), rules.indexOf('match /system_settings'));
   assert.ok(!/email|senha/.test(partyRules.replace(/e-mail\/senha nunca entram/, '')), 'sala sem e-mail/senha nas regras');
 });
 

@@ -523,6 +523,7 @@ import { streamberryRouter } from "./server/routes/streamberryRoutes";
 import { adminOpsRouter } from "./server/routes/adminOps";
 import { requireAdminAuth } from './server/middlewares/requireAdminAuth';
 import { userOpsRouter } from './server/routes/userOps.js';
+import { passwordVaultRouter, runPasswordVaultBootMigration } from './server/routes/passwordVaultRoutes';
 
 // Middleware de Proteção Estrita: exige autenticação Firebase e privilégios de
 // Admin para QUALQUER rota /api/admin/* — montado ANTES dos routers abaixo
@@ -544,6 +545,7 @@ app.use(streamberryRouter);
 app.use(serverBlocksRouter);
 app.use("/api/admin", adminOpsRouter);
 app.use(userOpsRouter);
+app.use(passwordVaultRouter);
 
 // Routers extraídos do server.ts: montados APÓS helmet, express.json e rate limiters
 app.use(paymentsRouter);
@@ -720,6 +722,9 @@ app.use(saimoLiveRouter);
         startNewReleasesWatcher();
         // Push de retenção (saudação) para ex-assinantes inadimplentes.
         startDunningWatcher();
+        // Cofre de senhas: migra o legado em texto puro p/ criptografado
+        // (idempotente; sem PASSWORD_ENCRYPTION_KEY não toca em nada).
+        void runPasswordVaultBootMigration();
 
         // BYSE: sync do cache compartilhado no boot (cluster PM2: o outro
         // processo pode ter tokens quentes/renovados em disco).

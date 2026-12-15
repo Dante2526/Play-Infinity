@@ -20,6 +20,7 @@ import {
   formatIsoToLocalInput,
 } from "../../utils/adminUsers";
 import type { ClientUser } from "../../types/admin";
+import { registerClientPasswordAdmin } from "../../services/passwordVaultClient";
 
 interface UseAdminEditUserOptions {
   // Recarrega a lista de clientes no pai (loadStats) após salvar edição
@@ -268,9 +269,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
       if (trimmedName !== undefined) {
         updates.nome = trimmedName;
       }
-      if (trimmedPass) {
-        updates.senha = trimmedPass;
-      }
+      // Senha não vai no documento: cofre criptografado, após o Auth.
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -417,6 +416,19 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
           if (tempApp) {
             try { await deleteApp(tempApp); } catch(e){console.warn("Silenced error:", e);}
           }
+        }
+      }
+
+      // Senha nova no cofre (criptografada), depois do login trocado.
+      // Falha aqui não desfaz o login: avisa que o painel ficou sem a
+      // cópia nova em vez de mostrar sucesso completo.
+      if (trimmedPass && trimmedPass !== oldPass) {
+        const vaultResult = await registerClientPasswordAdmin(editingUser.id, trimmedPass);
+        if (!vaultResult.ok) {
+          setEditError(`Login atualizado, mas a senha nova NÃO foi registrada no cofre: ${vaultResult.error}`);
+          await onUsersChanged();
+          setEditLoading(false);
+          return;
         }
       }
 

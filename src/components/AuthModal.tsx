@@ -23,6 +23,7 @@ import {
   isMicrophonePermissionGranted
 } from "../services/voicePermissionService";
 import { isSmartTvRuntime } from "../utils/smartTvKeys";
+import { registerOwnPassword } from "../services/passwordVaultClient";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -215,7 +216,8 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
             await setDoc(doc(db, "usuarios", userCred.user.uid), {
               nome: name.trim(),
               email: email.trim(),
-              senha: password,
+              // Senha NÃO vai no documento (o cliente lê o próprio doc):
+              // o servidor guarda criptografada no cofre, logo abaixo.
               assinatura: "INATIVA",
               tipoAcesso: "mensal",
               valorMensalidade: 13.00,
@@ -239,6 +241,15 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
               await signOut(auth).catch(() => {});
             });
             throw docErr;
+          }
+
+          // Registra a senha no cofre do servidor (criptografada, fora
+          // do documento do cliente). Best-effort: se o servidor estiver
+          // sem a chave, o cadastro NÃO trava — só o painel fica sem a
+          // cópia da senha até ela ser registrada numa troca de senha.
+          const vaultResult = await registerOwnPassword(password);
+          if (!vaultResult.ok) {
+            console.warn("[Auth] Senha não registrada no cofre:", vaultResult.error);
           }
 
           clearStoredReferralCode();

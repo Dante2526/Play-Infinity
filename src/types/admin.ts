@@ -16,6 +16,8 @@ export interface ClientUser {
   plano?: string;
   expirationDate?: string;
   initialPassword?: string;
+  /** Erro ao descriptografar a senha no cofre (chave errada/indisponível). */
+  passwordError?: string;
   createdAt?: string;
   lastActive?: string;
   notes?: string;
