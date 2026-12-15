@@ -388,8 +388,13 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     timer = setTimeout(() => controller.abort(), ms);
   };
   armTimer(12000);
-  const onClientClose = () => { clearTimeout(timer); controller.abort(); };
-  req.once("close", onClientClose);
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  };
+  res.once("close", onClientClose);
 
   try {
     const headers: Record<string, string> = {
@@ -1053,8 +1058,10 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   };
 
   const clientAborted = new AbortController();
-  req.once("close", () => {
-    clientAborted.abort();
+  res.once("close", () => {
+    if (!res.writableEnded) {
+      clientAborted.abort();
+    }
   });
 
   // Tenta as fontes em ordem de prioridade, dentro do deadline TOTAL de

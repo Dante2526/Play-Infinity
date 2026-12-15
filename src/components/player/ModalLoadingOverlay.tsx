@@ -6,7 +6,7 @@ import {
 } from "../../services/nextEpisodeTransition";
 import { loadingStageLabel } from "../../utils/playerPrefs";
 import { CoverBackdrop } from "./CoverBackdrop";
-import type { CoverImageCandidate } from "./coverBackdrop";
+import type { CoverImageCandidate } from "./coverBackdropHelpers";
 
 // Overlay anti-flash/carregamento contínuo do VideoPlayerModal: cobre a
 // abertura e a transição inteiras até a mídia estar realmente pronta.

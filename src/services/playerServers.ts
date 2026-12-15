@@ -299,7 +299,7 @@ export function buildPlayerServers({
         });
         // tmdb_id ativa o lookup SQLite-first (instantâneo) no resolver;
         // sem ele, cai pro live search em /func/listanime.
-        const tid = Number(id);
+        const tid = Number(effectiveMovieId || tmdbId || id);
         if (Number.isFinite(tid) && tid > 0) params.set('tmdb_id', String(tid));
         if (isSeries) {
           params.set('s', String(s ?? season));

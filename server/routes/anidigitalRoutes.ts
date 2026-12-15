@@ -177,7 +177,12 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
-  req.once("close", () => controller.abort());
+  res.once("close", () => {
+    if (!res.writableEnded) {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  });
 
   try {
     const upstream = await fetchWithValidatedRedirects(targetUrl, {
@@ -268,7 +273,12 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
-  req.once("close", () => controller.abort());
+  res.once("close", () => {
+    if (!res.writableEnded) {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  });
 
   try {
     const upstreamHeaders: Record<string, string> = {

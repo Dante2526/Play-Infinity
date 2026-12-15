@@ -12,14 +12,43 @@ async function main() {
   const lock = fs.readFileSync(path.join(release, 'package-lock.json'));
   const pkg = JSON.parse(manifest);
   const parsedLock = JSON.parse(lock);
+  // Campos de metadados/versão do app não alteram node_modules: normalizamos
+  // para que bumps de versionName/versionCode reutilizem o cache em vez de
+  // rodar `npm ci` do zero na VPS Oracle (956 MB RAM).
+  const depsManifest = {
+    dependencies: pkg.dependencies || {},
+    optionalDependencies: pkg.optionalDependencies || {},
+    peerDependencies: pkg.peerDependencies || {},
+    overrides: pkg.overrides || {},
+    engines: pkg.engines || {},
+    os: pkg.os || null,
+    cpu: pkg.cpu || null,
+    installScripts: {
+      preinstall: pkg.scripts?.preinstall || null,
+      install: pkg.scripts?.install || null,
+      postinstall: pkg.scripts?.postinstall || null,
+      prepare: pkg.scripts?.prepare || null,
+    },
+  };
+  const normalizedLock = { ...parsedLock };
+  delete normalizedLock.version;
+  if (normalizedLock.packages && normalizedLock.packages['']) {
+    const rootPkg = { ...normalizedLock.packages[''] };
+    delete rootPkg.version;
+    normalizedLock.packages = { ...normalizedLock.packages, '': rootPkg };
+  }
   const runtime = {
-    schema: 1, node: process.versions.node, abi: process.versions.modules,
+    schema: 2, node: process.versions.node, abi: process.versions.modules,
     platform: process.platform, arch: process.arch,
     libc: process.report.getReport().header.glibcVersionRuntime || 'unknown',
     npm: execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim(),
     flags: ['ci', '--omit=dev', '--no-audit', '--no-fund'],
   };
-  const key = createHash('sha256').update(manifest).update(lock).update(JSON.stringify(runtime)).digest('hex');
+  const key = createHash('sha256')
+    .update(JSON.stringify(depsManifest))
+    .update(JSON.stringify(normalizedLock))
+    .update(JSON.stringify(runtime))
+    .digest('hex');
   const cacheRoot = path.join(appRoot, 'dependency-sets');
   const entry = path.join(cacheRoot, key);
   const modules = path.join(release, 'node_modules');
@@ -45,8 +74,10 @@ async function main() {
   let code;
   try {
     code = await new Promise((resolve, reject) => {
-      const child = spawn('npm', [...runtime.flags, '--foreground-scripts', '--timing'], {
-        cwd: release, env: { ...process.env, NODE_ENV: 'production' }, stdio: 'inherit',
+      const child = spawn('npm', [...runtime.flags, '--prefer-offline', '--maxsockets=4', '--foreground-scripts', '--timing'], {
+        cwd: release,
+        env: { ...process.env, NODE_ENV: 'production', NODE_OPTIONS: '--max-old-space-size=384' },
+        stdio: 'inherit',
       });
       child.once('error', reject);
       child.once('exit', (status, signal) => resolve(signal ? 1 : status));

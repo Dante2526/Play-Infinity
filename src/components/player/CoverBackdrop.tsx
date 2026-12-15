@@ -3,7 +3,7 @@ import {
   normalizeCoverImageCandidates,
   pickCoverImage,
   type CoverImageCandidate,
-} from "./coverBackdrop";
+} from "./coverBackdropHelpers";
 
 // Fundo compartilhado das coberturas (ModalLoadingOverlay, SkinResumeCover
 // e tela de erro final): imagem do conteúdo por cima de gradiente, com

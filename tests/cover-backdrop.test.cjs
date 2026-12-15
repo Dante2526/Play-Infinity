@@ -13,7 +13,7 @@ const root = path.resolve(__dirname, '..');
 let cover;
 
 before(async () => {
-  const entry = 'src/components/player/coverBackdrop';
+  const entry = 'src/components/player/coverBackdropHelpers';
   try {
     const esbuild = require('esbuild');
     const out = await esbuild.build({

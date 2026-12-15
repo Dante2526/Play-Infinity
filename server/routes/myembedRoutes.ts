@@ -360,24 +360,26 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                       _fatalNetworkRetries++;
                       var v = art.video || document.querySelector("video");
                       var isPlaying = v && v.currentTime > 0 && !v.paused;
-                      if (isPlaying) {
-                        // Vídeo já está tocando — erros de rede são de tracks secundários (áudio/key)
-                        // Tenta recuperar sem acionar fallback
-                        try { hls.startLoad(); } catch(e) {}
-                        _fatalNetworkRetries = 0;
-                      } else if (_fatalNetworkRetries <= 2) {
-                        // Ainda não iniciou — tenta recuperar até 2x
-                        hls.startLoad();
+                      var maxNetRetries = isPlaying ? 3 : 2;
+                      if (_fatalNetworkRetries <= maxNetRetries) {
+                        var retryDelay = isPlaying ? Math.min(4000, 700 * _fatalNetworkRetries) : 0;
+                        var resumePos = isPlaying ? Math.floor(v.currentTime || 0) : -1;
+                        if (retryDelay > 0) {
+                          setTimeout(function() {
+                            try { hls.startLoad(resumePos); } catch(e) {}
+                          }, retryDelay);
+                        } else {
+                          try { hls.startLoad(); } catch(e) {}
+                        }
                       } else {
-                        // 3 falhas fatais sem o vídeo começar → stream indisponível de fato
+                        // Teto de falhas fatais atingido → encerra e aciona fallback automático
                         hls.destroy();
                         try {
-                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_cors_blocked", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
+                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: isPlaying ? "vip_hls_midplay_network_fatal" : "vip_hls_cors_blocked", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                         } catch(e) {}
                       }
                       break;
                     case Hls.ErrorTypes.MEDIA_ERROR:
-                      _fatalNetworkRetries = 0;
                       /* Mesmo teto dos irmãos: recoverMediaError sem
                          contador loopa p/ sempre sem fallback. */
                       hls._mediaFails = (hls._mediaFails || 0) + 1;
@@ -399,6 +401,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   }
                 }
               });
+              hls.on(Hls.Events.FRAG_LOADED, function() { _fatalNetworkRetries = 0; });
               hls.on(Hls.Events.FRAG_BUFFERED, function() { hls._mediaFails = 0; });
               artInstance.hls = hls;
             } else if (video.canPlayType("application/vnd.apple.mpegurl")) {

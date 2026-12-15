@@ -59,8 +59,11 @@ const router = Router();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       // Se o cliente (navegador/player) cancelar ou fechar a conexão, aborta o upstream imediatamente
-      req.on("close", () => {
-        controller.abort();
+      res.once("close", () => {
+        if (!res.writableEnded) {
+          clearTimeout(timeoutId);
+          controller.abort();
+        }
       });
 
       let upstreamRes: Response;

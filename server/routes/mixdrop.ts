@@ -1305,7 +1305,12 @@ const router = Router();
       // Faz proxy do stream do MP4 direto pro cliente
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s pra download grande
-      req.on("close", () => controller.abort());
+      res.once("close", () => {
+        if (!res.writableEnded) {
+          clearTimeout(timeoutId);
+          controller.abort();
+        }
+      });
 
       try {
         let upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });

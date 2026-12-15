@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react";
 import { resumeStageLabel } from "./resumeCover";
 import { seekStageLabel } from "./optimisticSeek";
 import { CoverBackdrop } from "./CoverBackdrop";
-import type { CoverImageCandidate } from "./coverBackdrop";
+import type { CoverImageCandidate } from "./coverBackdropHelpers";
 
 // Cobertura leve sobre o iframe enquanto o primeiro frame novo não chega:
 // backdrop/poster do título no lugar da tela preta. Não captura o último
