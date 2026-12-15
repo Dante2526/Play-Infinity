@@ -1,3 +1,7 @@
+## 15/12/2026 — Firestore 400 no histórico: escrita incremental + teto de bytes (local, sem push)
+- **Causa:** `pushHistoryToCloud` regravava o mapa `historicoReproducao` inteiro a cada sync (item ~700B JSON, pointer+episódio duplicados; teto de contagem 50+300 ≈ 240KiB/perfil, somando perfis + episodiosAssistidos no mesmo doc encosta no limite de 1 MiB → 400 failed-precondition) e retry infinito do mesmo payload a cada 60s.
+- **Correção (`src/services/playbackHistory.ts`):** diff por chave com `FieldPath`/`deleteField` na transação (só o que mudou entra no commit), payload enxuto sem duplicatas deriváveis, whitelist de campos na leitura, teto de bytes por perfil (`MAX_HISTORY_CLOUD_BYTES=150_000`) na poda com tombstone, erro permanente sem retry até mutação nova. Rules não mudaram (campo já permitido; negação de regra seria permission-denied, não failed-precondition).
+- **Testes:** +5 em `tests/playback-history-episode-model.test.cjs` (incremental, deleteField, payload enxuto, poda por bytes, erro permanente); mocks/guards atualizados.
 ## 15/12/2026 — Correção dos 4 Bugs de Reprodução + Cache de Dependências no Deploy (`install-release-deps.cjs`, `anidigitalRoutes.ts`, `saimoRoutes.ts`, `mixdrop.ts`, `animeStreamRoutes.ts`, `myembedRoutes.ts`, `playerServers.ts`, `CoverBackdrop`)
 - **Cache de deploy (`scripts/install-release-deps.cjs`):** normalizado o hash de `dependency-sets` ignorando `"version"` do `package.json`/`package-lock.json` (bumps de versão não disparam mais `npm ci` do zero na VPS Oracle) e adicionados `--prefer-offline --maxsockets=4` + `NODE_OPTIONS=--max-old-space-size=384` para evitar swap thrashing nos 956 MB de RAM da VPS.
 - **Abort prematuro Node 24 (`anidigitalRoutes.ts`, `saimoRoutes.ts`, `mixdrop.ts`, `animeStreamRoutes.ts`):** substituídos todos os 6 `req.on("close")` / `req.once("close")` por `res.once("close", () => { if (!res.writableEnded) ... })`.
@@ -11086,3 +11090,84 @@ Em 11/11/2026 o dono decidiu abandonar o protótipo Abyss devido à necessidade 
 ## 11/11/2026 — BYSE: falso indisponível na resolução fria
 
 Após deploy ecb1eff confirmado com sucesso, o log de Outra Mamãe1400837 mostrou BYSE502 e fallback. Verificação atual de produção retornou BYSE200, fonte Vizer f1rlqxkd6jw3, master/variante HLS200 e segmento MPEG-TS válido. Isso não identifica retrospectivamente a causa exata daquele request. Código revelou regressão em5330ec8: prazo da rota reduzido de45000 para6000ms, inferior ao orçamento do resolvedor/PoW. Regressão reproduzida com fonte válida em6200ms:502 antes da correção e200 depois. Restaurados45000ms apenas na rota; watchdog do player preservado, sem estender a espera visual/fallback. JSON agora diferencia byse_resolution_timeout de byse_resolution_failed. Graphify consultado; TypeScript e39 testes direcionados aprovados. Envio à main autorizado pelo dono (“ok, envia”), após esclarecer que o prazo do backend não altera os12s do watchdog visual. Deploy automático precisa ser verificado separadamente.
+
+## 15/12/2026 — P0 Fire TV (preparação local, sem push/deploy/bump)
+
+Auditoria Fire TV: detecção AFT<modelo> genérica com fonte única em
+`src/utils/smartTvKeys.ts` (irmãos App/VideoPlayerModal/webCastSdk/
+bysePrewarm/deviceSessionService importam; `index.html` inline repete o
+padrão), microfone não pedido na abertura em TV (`MainActivity`
+isTelevisionDevice: UiMode television/leanback/Build.MODEL AFT*;
+celular mantém), banner TV 320×180 (`drawable-xhdpi/tv_banner.png` do
+ícone do app) + `android:banner` na application e na MainActivity, sem
+`screenOrientation` no manifesto (activity única celular+TV; landscape
+segue em runtime no player), media keys no Live (play/pause; FF/RW =
+troca de canal, mesmo contrato das setas) + MediaSession
+next/prev/seek, e cliente sem `AbortSignal.timeout` (liveCatalogue +
+AdminLiveChannels via `createDeadlineSignal`). Testes novos em
+`tests/fire-tv-p0.test.cjs`. Validação em cópia isolada (rsync sem
+.git/node_modules/graphify-out/.env.production/data/*.db/
+data/subtitles-cache; bun install --ignore-scripts): tsc 0 erros,
+suíte 1884 testes (1863 pass, 21 skip, 0 fail), build ok; cópia
+apagada. Sem commit/push/deploy/bump — decisão do dono entre corrigir
+P0 ou testar APK no aparelho segue pendente; sem prova em Fire TV real.
+
+## 15/12/2026 — Pagamentos: trava do Live, reconciliação e cancelamento (local, sem push/deploy/bump)
+
+Aprovado pelo dono ("Corrige tudo"). (1) Trava do Live com o mesmo
+critério do VOD (`canStartPlayback` em `subscriptionStatus.ts`):
+openLiveChannel e onSelectChannel (zapping/gaveta/voz) abrem o paywall
+sem premium/trial; página Live segue navegável; sessão que começou com
+acesso confirmado continua no mini-player/zapping da mesma conta e
+fechar encerra a concessão; abertura otimista no loading fecha com a
+tolerância de 8s se o acesso não confirmar. (2) Reconciliação de
+webhook perdido: `POST /api/reconcile-subscription` autenticado consulta
+o Asaas (subscriptionId do doc + busca por externalReference do próprio
+UID, filtro exato) e credita confirmado ainda não creditado reusando
+`applyConfirmedAsaasPayment` (mesma idempotência asaasPayments/{id} do
+webhook, empilha vencimento, Plus, histórico; nunca revoga); rate-limit
++ cooldown/dedup por UID. Gatilhos: login sem acesso (1x/conta/sessão),
+paywall aberto, botão "Já paguei" (force). (3) Cancelamento:
+`POST /api/cancel-subscription` apaga a recorrência no Asaas (DELETE
+/subscriptions/{id}) e marca subscriptionCancelledAt/
+subscriptionCancelAtPeriodEnd/cancelledSubscriptionId mantendo acesso
+até o fim do período pago; UI no perfil com confirmação e data,
+"Assinar novamente" (PaywallModal allowResubscribe, só vencimento
+estendido confirma), manual/vitalício sem botão, kids não vê.
+Reassinar trata assinatura apagada/inativa/404 como nova criação e
+limpa a marca; webhook da assinatura cancelada não derruba período
+pago nem reativa recorrência. Sem mudança de preço, sem rules novas
+(escrita é Admin SDK). Testes: +9 em tests/payments.test.cjs, novo
+tests/live-paywall-gate.test.cjs (+5), guardas do paywall atualizadas.
+Validação em cópia isolada da árvore exata: tsc 0 erros, suíte 1898
+testes (1877 pass, 21 skip, 0 fail), build ok; cópia apagada. Sem
+commit/push/deploy/bump — envio aguarda autorização do dono junto ao
+pacote Fire TV P0 + botões de tempo. Só pagamento real prova: DELETE e
+busca por externalReference no Asaas de produção, comportamento das
+faturas pendentes ao apagar a assinatura e o ciclo completo
+pagar→webhook perdido→reconciliar→cancelar→reassinar.
+
+## WatchPlay: proxy HLS + retry + health honesto + reserva (15/12/2026, local)
+403 da playlist do CDN do Watch era assinatura IP-bound (VPS assina,
+cliente baixava direto). Novo `server/services/watchHlsProxy.ts` +
+`GET /api/watch-hls`: playlist/segmentos/chaves pela VPS, token opaco
+cifrado (URL assinada não vai pro cliente no HTML do embed, no
+action_secure_sign nem no getPlayer; caminho montado no navegador é
+reescrito no loadSource do Hls.js), allowlist hclod/watchplay +
+anti-privado/blacklist, redirect revalidado, pipe sem bufferizar,
+Range/206, cache de playlist 30s, teto 32 streams/worker, limite de
+streaming no server.ts. 401/403 = UMA re-assinatura (playlist a si
+mesma; segmento re-deriva da playlist pai) antes do fallback, no
+servidor e no player (rs=1), sem loop. Health: 401/403 =
+unknown/inconclusivo (não dead, não apaga presença, não cacheia
+ausência); verde rotulado `hls_verified_server_side`. WatchPlay
+rebaixado a reserva: último no seletor (playerServers), peso maior na
+cascata dentro do mesmo áudio/saúde (playbackStartup +
+rankPlaybackServers), sem slot garantido de probe; dublado confirmado
+continua na frente de legendado, só-Watch abre nele, troca manual
+respeitada. Testes: novo tests/watch-hls-proxy.test.cjs (+11) e
+guardas de ordem/probe atualizadas. Validação em cópia própria
+(pi-test-copy-watch, apagada): tsc 0, suíte 1923 (1902 pass/0 fail/21
+skip), build ok. Sem push/deploy/bump. Só produção/aparelho prova:
+assinatura IP-bound de fato, custo de banda do proxy na VPS de 1 GB
+com clientes reais no Watch e o caminho getepi completo no player.

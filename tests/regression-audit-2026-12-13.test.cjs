@@ -70,7 +70,7 @@ test('cache: Plus vigente e vitalício seguem premium; deriveStatus expõe expir
 
 test('paywall Plus: expirado (isPlus sem premium) não confirma nem fecha sozinho', () => {
   const src = read('src/components/PaywallModal.tsx');
-  assert.match(src, /const confirmed = isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium;/);
+  assert.match(src, /const confirmed = !allowResubscribe && \(isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium\);/);
   assert.equal((src.match(/\(status\.isPlus && status\.isPremium\) \|\| status\.isVitalicio/g) || []).length, 2);
   assert.doesNotMatch(src, /isPlusPlan \? \(isPlus \|\| isVitalicio\)/);
 });

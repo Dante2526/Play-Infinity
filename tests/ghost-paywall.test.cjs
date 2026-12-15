@@ -235,7 +235,7 @@ test('guarda de fonte: PaywallModal só auto-confirma pagamento com !subscriptio
   const effect = /if\s*\(\s*isOpen\s*&&\s*!subscriptionLoading\s*&&\s*confirmed\s*\)/;
   assert.ok(effect.test(src),
     'efeito de pagamento reconhecido deve exigir !subscriptionLoading — evita alert+reload falso no flash');
-  assert.ok(/const confirmed = isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium;/.test(src),
+  assert.ok(/const confirmed = !allowResubscribe && \(isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium\);/.test(src),
     'modo Plus só auto-confirma com Plus ATIVO (isPlus+isPremium) ou vitalício — nunca Premium base nem Plus expirado');
 });
 

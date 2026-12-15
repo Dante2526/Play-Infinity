@@ -44,6 +44,7 @@ const history = loadProduction('src/services/playbackHistory.ts', [
   'mergePlaybackHistoryStores',
   'MAX_CONTINUE_WATCHING_ITEMS', 'MAX_PLAYBACK_EPISODE_ENTRIES',
   'MAX_DELETED_ENTRIES', 'GHOST_HISTORY_IDS', 'MAX_HISTORY_ITEMS',
+  'MAX_HISTORY_CLOUD_BYTES', 'estimateHistoryEntryBytes', 'estimateHistoryStoreBytes',
 ], {
   isCompletedPosition: () => false,
   sanitizeProfileId: (v) => v || 'principal',

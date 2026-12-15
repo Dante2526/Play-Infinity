@@ -51,9 +51,13 @@ function computeStartupOrder(
   const usablePrimary = hasDubbed
     ? primary.filter(k => effectiveAudioPriority(k) !== 2)
     : primary;
-  const usableReserve = hasDubbed
+  const usableReserve = (hasDubbed
     ? reserve.filter(k => effectiveAudioPriority(k) !== 2)
-    : reserve;
+    : reserve
+  // Reserva também rebaixa o WatchPlay pro fim do grupo de áudio dele.
+  ).sort((a, b) =>
+    effectiveAudioPriority(a) - effectiveAudioPriority(b) ||
+    Number(a === 'srv_watchplay') - Number(b === 'srv_watchplay'));
   const byseWarm = !!hints.srv_byse?.warm;
   const hasFastDubbedAlternative = usablePrimary.some(
     other => other !== 'srv_byse' && hints[other]?.listed && effectiveAudioPriority(other) === 0
@@ -70,6 +74,12 @@ function computeStartupOrder(
         return isUserTarget(k) ? 0 : 3;
       }
       if (isUserTarget(k)) return 0;
+      // WatchPlay é reserva (Near, 15/12/2026): atrás dos provados
+      // dentro do MESMO grupo de áudio (o score multiplica áudio por
+      // 100, então Watch dublado confirmado continua na frente de
+      // legendado — rebaixamento nunca desce dublado→legendado).
+      // Troca manual (userPreferred) já retornou 0 acima.
+      if (k === 'srv_watchplay') return 4;
       return k === preferred ? 1 : 2;
     };
     const score = (k: string) => effectiveAudioPriority(k) * 100 + providerWeight(k);
@@ -117,14 +127,24 @@ export function orderStartupCandidates(
     const audioA = audioPriorityOf(a);
     const audioB = audioPriorityOf(b);
     if (audioA !== audioB) return audioA - audioB;
-    return healthRank(a) - healthRank(b);
+    // WatchPlay reserva: dentro do mesmo áudio E do mesmo tier de
+    // saúde, atrás dos provados. Saúde continua mandando: Watch
+    // "available" não perde pra desconhecido (título que só ele
+    // provou abre nele sem espera), e Watch "unknown" não passa na
+    // frente de provado disponível.
+    const rankDiff = healthRank(a) - healthRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    return Number(a === 'srv_watchplay') - Number(b === 'srv_watchplay');
   });
 }
 
 const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu'];
 // Recentes/sem catálogo clássico: quem os hints novos listam e que antes só
 // entravam como reserva — precisam de slot de probe garantido na abertura.
-const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_lulu', 'srv_watchplay', 'srv_vip']);
+// WatchPlay fora dos recentes: reserva não tem slot garantido de probe
+// na abertura (entra pela ordem da reserva, por último, se sobrar vaga
+// — ou pela expansão sondada do modal quando os elegíveis esgotam).
+const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_lulu', 'srv_vip']);
 
 /**
  * Quem é sondado na abertura (máx. 4 em paralelo, mesmo deadline):
@@ -324,7 +344,21 @@ export async function preparePlaybackStartup(
   }
   const eligible = ordered.filter(k => eligibleSet.has(k));
 
-  const finalSelected = eligible.find(k => health[k]?.state !== 'unavailable') ||
+  // Troca manual respeitada: preferência explícita do usuário vence a
+  // ordem da cascata (inclusive o rebaixamento do WatchPlay), salvo
+  // ausência confirmada (já fora do eligibleSet nesse caso) e salvo o
+  // BYSE frio com alternativa dublada rápida — preferência salva não
+  // trava a abertura por 10,5s (contrato antigo, teste cold BYSE).
+  const coldByseWithFastAlternative =
+    input.preferred === 'srv_byse' && !hints.srv_byse?.warm &&
+    eligible.some(k => k !== 'srv_byse' && hints[k]?.listed &&
+      (hints[k]?.audioPriority ?? 1) !== 2);
+  const finalSelected = (
+    input.userPreferred && input.preferred && eligibleSet.has(input.preferred) &&
+    health[input.preferred]?.state !== 'unavailable' && !coldByseWithFastAlternative
+      ? input.preferred
+      : undefined
+  ) || eligible.find(k => health[k]?.state !== 'unavailable') ||
     (selected && eligibleSet.has(selected) ? selected : undefined);
 
   return { selected: finalSelected, candidates: eligible, hints, urls };

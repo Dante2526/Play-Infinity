@@ -1,7 +1,7 @@
 import { getAllCatalogItems } from "./favorites";
 import { getDetails } from "./tmdb";
 import { db, auth } from "./firebase";
-import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, deleteField, FieldPath } from "firebase/firestore";
 // Regra única de concluído: fonte pura em playerProgressGuards (sem
 // ciclo — guards não importa nada daqui); reexportada p/ quem já
 // importava isCompletedPosition/CompletedPositionOptions deste módulo.
@@ -292,6 +292,14 @@ export const MAX_CONTINUE_WATCHING_ITEMS = 50;
 const MAX_HISTORY_ITEMS = MAX_CONTINUE_WATCHING_ITEMS;
 /** Teto de entradas por episódio (todas as séries somadas). */
 export const MAX_PLAYBACK_EPISODE_ENTRIES = 300;
+/** Teto de bytes (estimado, JSON) do mapa de UM perfil na nuvem.
+ *  O documento do usuário soma histórico de até 5 perfis +
+ *  episodiosAssistidos (3000) + favoritos/notificações: sem teto de
+ *  bytes, o doc encosta no limite de 1 MiB do Firestore e TODO
+ *  commit do histórico volta 400 failed-precondition (log do Near
+ *  2026-12-15). Item típico ~700B JSON; teto de contagem sozinho
+ *  (50 pointers + 300 episódios) já é ~240KiB por perfil. */
+export const MAX_HISTORY_CLOUD_BYTES = 150_000;
 const MAX_DELETED_ENTRIES = 300;
 /** Max-wait do throttle de nuvem durante o play. */
 export const PLAYBACK_CLOUD_SYNC_MAX_WAIT_MS = 30000;
@@ -312,9 +320,20 @@ function sanitizeHistoryItem(raw: any): PlaybackHistoryItem | null {
   const progressPercent = duration > 0
     ? Math.min(100, Math.max(0, Math.round((currentTime / duration) * 100)))
     : (Number.isFinite(Number(raw.progressPercent)) ? Math.min(100, Math.max(0, Math.round(Number(raw.progressPercent)))) : 0);
+  // Whitelist: campo desconhecido gravado por cliente antigo/bug NÃO
+  // é perpetuado (spread de raw fazia o item só crescer a cada merge).
   const item: PlaybackHistoryItem = {
-    ...raw,
     id: canonicalId,
+    tmdbId: raw.tmdbId !== undefined && raw.tmdbId !== null ? raw.tmdbId : undefined,
+    imdbId: typeof raw.imdbId === 'string' && raw.imdbId ? raw.imdbId : undefined,
+    imageUrl: typeof raw.imageUrl === 'string' && raw.imageUrl ? raw.imageUrl : undefined,
+    backdropUrl: typeof raw.backdropUrl === 'string' && raw.backdropUrl ? raw.backdropUrl : undefined,
+    posterUrl: typeof raw.posterUrl === 'string' && raw.posterUrl ? raw.posterUrl : undefined,
+    playerUrl: typeof raw.playerUrl === 'string' && raw.playerUrl ? raw.playerUrl : undefined,
+    quality: typeof raw.quality === 'string' && raw.quality ? raw.quality : undefined,
+    isCam: raw.isCam === true ? true : undefined,
+    isAnime: raw.isAnime === true ? true : undefined,
+    serverKey: typeof raw.serverKey === 'string' && raw.serverKey ? raw.serverKey : undefined,
     title: typeof raw.title === 'string' ? raw.title : '',
     type,
     mediaType: type,
@@ -414,6 +433,22 @@ export function migratePlaybackHistoryStore(
   return store;
 }
 
+export function estimateHistoryEntryBytes(key: string, item: PlaybackHistoryItem): number {
+  try {
+    return key.length + JSON.stringify(item).length + 16;
+  } catch {
+    return 1024;
+  }
+}
+
+export function estimateHistoryStoreBytes(store: Record<string, PlaybackHistoryItem>): number {
+  let total = 0;
+  for (const [key, item] of Object.entries(store || {})) {
+    total += estimateHistoryEntryBytes(key, item);
+  }
+  return total;
+}
+
 /**
  * Poda o store: no máximo `maxItems` títulos (pointers mais recentes)
  * e `MAX_PLAYBACK_EPISODE_ENTRIES` entradas de episódio. Devolve os
@@ -456,6 +491,39 @@ export function pruneHistoryStore(
     if (index < MAX_PLAYBACK_EPISODE_ENTRIES) result[key] = item;
     else pruned.push(item);
   });
+  // Teto de BYTES além do teto de contagem: item com título/URLs
+  // longas estoura o orçamento mesmo dentro da contagem. Cai primeiro
+  // episódio mais antigo (pointer do título preserva o onde-parei),
+  // depois título mais antigo inteiro; o título mais recente nunca
+  // cai. Podado entra em `pruned` p/ ganhar tombstone no chamador.
+  let totalBytes = estimateHistoryStoreBytes(result);
+  if (totalBytes > MAX_HISTORY_CLOUD_BYTES) {
+    const episodeKeysOldestFirst = Object.entries(result)
+      .filter(([key, item]) => key !== playbackTitleKey(item.id, item.type))
+      .sort((a, b) => clampFutureTimestamp(a[1].updatedAt, now) - clampFutureTimestamp(b[1].updatedAt, now));
+    for (const [key, item] of episodeKeysOldestFirst) {
+      if (totalBytes <= MAX_HISTORY_CLOUD_BYTES) break;
+      delete result[key];
+      pruned.push(item);
+      totalBytes -= estimateHistoryEntryBytes(key, item);
+    }
+  }
+  if (totalBytes > MAX_HISTORY_CLOUD_BYTES) {
+    const titleKeysOldestFirst = Object.entries(result)
+      .filter(([key, item]) => key === playbackTitleKey(item.id, item.type))
+      .sort((a, b) => clampFutureTimestamp(a[1].updatedAt, now) - clampFutureTimestamp(b[1].updatedAt, now));
+    // Nunca poda o título mais recente (progresso em andamento).
+    for (const [titleKey, item] of titleKeysOldestFirst.slice(0, -1)) {
+      if (totalBytes <= MAX_HISTORY_CLOUD_BYTES) break;
+      for (const key of Object.keys(result)) {
+        if (playbackTitleKey(result[key].id, result[key].type) !== titleKey) continue;
+        totalBytes -= estimateHistoryEntryBytes(key, result[key]);
+        delete result[key];
+      }
+      pruned.push(item);
+      prunedTitleKeys.push(titleKey);
+    }
+  }
   return { store: result, pruned, prunedTitleKeys };
 }
 
@@ -882,6 +950,9 @@ let dirtySince = 0;
 let mutationGen = 0;
 let syncedGen = 0;
 let retryAttempt = 0;
+/** Geração bloqueada por erro permanente: mesmo payload não é
+ *  reenviado (sem loop); mutação nova (gen maior) desbloqueia. */
+let permanentBlockedGen = -1;
 
 // Recupera a flag "sujo" de uma sessão anterior (fechou offline, por
 // exemplo). A flag carrega o uid: nunca envia para outra conta.
@@ -967,6 +1038,88 @@ function sanitizeForFirestore(obj: Record<string, any>): Record<string, any> {
   return out;
 }
 
+/**
+ * Payload enxuto de UM item p/ a nuvem: cai duplicata derivável
+ * (mediaType=type, imageUrl/poster iguais ao backdrop, playerUrl de
+ * série no padrão derivável de tmdb+S/E). Leitura reconstrói
+ * (sanitizeHistoryItem/resolveMediaCovers); local segue completo.
+ * Era ~700B/item com 3 URLs de capa + playerUrl repetidos em pointer
+ * E episódio — o mapa inteiro regravado a cada sync encostava o doc
+ * no limite de 1 MiB (400 failed-precondition, 2026-12-15).
+ */
+export function historyCloudItem(item: PlaybackHistoryItem): Record<string, any> {
+  const out: Record<string, any> = { ...item };
+  if (out.mediaType === out.type) delete out.mediaType;
+  if (out.completed === false) delete out.completed;
+  if (out.isCam === false) delete out.isCam;
+  if (out.isAnime === false) delete out.isAnime;
+  if (out.imageUrl && (out.imageUrl === out.backdropUrl || out.imageUrl === out.posterUrl)) delete out.imageUrl;
+  if (out.posterUrl && out.posterUrl === out.backdropUrl) delete out.posterUrl;
+  const tmdb = item.tmdbId || item.id;
+  if (item.type === 'series' && item.season && item.episode &&
+      out.playerUrl === `https://v1.watchplay.shop/tvshow/${tmdb}/${item.season}/${item.episode}`) {
+    delete out.playerUrl;
+  }
+  return sanitizeForFirestore(out);
+}
+
+export function historyCloudPayload(
+  store: Record<string, PlaybackHistoryItem>,
+): Record<string, Record<string, any>> {
+  const out: Record<string, Record<string, any>> = {};
+  for (const [key, item] of Object.entries(store || {})) out[key] = historyCloudItem(item);
+  return out;
+}
+
+/** Diff por chave entre o mapa que está na nuvem e o próximo:
+ *  só entra no commit o que mudou; chave que saiu vira deleteField. */
+export function diffHistoryCloudMaps(
+  remote: Record<string, any>,
+  next: Record<string, any>,
+): { set: Record<string, any>; deleteKeys: string[] } {
+  const set: Record<string, any> = {};
+  const deleteKeys: string[] = [];
+  for (const [key, value] of Object.entries(next || {})) {
+    if (stableStringify(remote?.[key]) !== stableStringify(value)) set[key] = value;
+  }
+  for (const key of Object.keys(remote || {})) {
+    if (!(key in (next || {}))) deleteKeys.push(key);
+  }
+  return { set, deleteKeys };
+}
+
+/** Erro permanente de escrita: repetir o MESMO payload nunca passa
+ *  (doc grande demais, regra, payload inválido). Retry só com
+ *  mutação nova — martelar a cada 60s era loop infinito no console. */
+export function isPermanentHistorySyncError(error: any): boolean {
+  const code = String(error?.code || '');
+  return code === 'failed-precondition' || code === 'invalid-argument' ||
+    code === 'permission-denied' || code.endsWith('/failed-precondition') ||
+    code.endsWith('/invalid-argument') || code.endsWith('/permission-denied');
+}
+
+function incrementalAvailable(): boolean {
+  return typeof deleteField === 'function' && typeof FieldPath === 'function';
+}
+
+/** Argumentos FieldPath/valor p/ update incremental de um mapa
+ *  (histórico ou tombstones) dentro do doc do usuário. */
+function incrementalArgs(
+  basePath: string[],
+  remote: Record<string, any>,
+  next: Record<string, any>,
+): any[] {
+  const { set, deleteKeys } = diffHistoryCloudMaps(remote, next);
+  const args: any[] = [];
+  for (const [key, value] of Object.entries(set)) {
+    args.push(new FieldPath(...basePath, key), value);
+  }
+  for (const key of deleteKeys) {
+    args.push(new FieldPath(...basePath, key), deleteField());
+  }
+  return args;
+}
+
 function serverTimestampValue(): any {
   // serverTimestamp no campo irmão (nunca dentro do mapa: o merge por
   // item usa o updatedAt numérico do cliente e não pode quebrar).
@@ -974,11 +1127,12 @@ function serverTimestampValue(): any {
 }
 
 /**
- * Escrita na nuvem por transação read-merge-write: lê o documento,
- * mescla por item (updatedAt/tombstone) com o snapshot local e grava
- * o resultado. Dois dispositivos assistindo ao mesmo tempo não se
- * sobrescrevem mais pelo mapa inteiro. Sem loop: o resultado mesclado
- * aplicado localmente é idêntico ao gravado (comparação estável).
+ * Escrita na nuvem por transação read-merge-write INCREMENTAL: lê o
+ * documento, mescla por item (updatedAt/tombstone) e grava SÓ as
+ * chaves que mudaram (FieldPath + deleteField), nunca o mapa inteiro.
+ * Regravar o mapa todo a cada sync (centenas de itens x ~700B) foi o
+ * que encostou o doc no limite e gerou o 400 failed-precondition.
+ * Sem loop: diff vazio = nenhuma escrita de mapa.
  */
 async function pushHistoryToCloud(
   capturedUid: string,
@@ -989,8 +1143,8 @@ async function pushHistoryToCloud(
 ): Promise<PlaybackHistoryMergeResult> {
   const pid = sanitizeProfileId(profileId);
   const isDefault = pid === DEFAULT_PROFILE_ID;
-  // Perfil principal = campos legados (cliente antigo lê igual);
-  // demais perfis = campos irmãos por perfil (cliente antigo ignora).
+  const historyPath = isDefault ? ["historicoReproducao"] : ["historicoReproducaoPorPerfil", pid];
+  const deletedPath = isDefault ? ["historicoRemovido"] : ["historicoRemovidoPorPerfil", pid];
   const remoteFromData = (data: any) => isDefault
     ? {
         history: data.historicoReproducao || data.playbackHistory || {},
@@ -1000,19 +1154,35 @@ async function pushHistoryToCloud(
         history: data.historicoReproducaoPorPerfil?.[pid] || {},
         deleted: data.historicoRemovidoPorPerfil?.[pid] || {},
       };
-  const cloudFields = (result: PlaybackHistoryMergeResult) => isDefault
+  const fullFields = (result: PlaybackHistoryMergeResult) => isDefault
     ? {
-        historicoReproducao: sanitizeForFirestore(result.store as unknown as Record<string, any>),
+        historicoReproducao: historyCloudPayload(result.store),
         historicoRemovido: result.deleted,
         historicoAtualizadoEm: serverTimestampValue(),
       }
     : {
-        historicoReproducaoPorPerfil: {
-          [pid]: sanitizeForFirestore(result.store as unknown as Record<string, any>),
-        },
+        historicoReproducaoPorPerfil: { [pid]: historyCloudPayload(result.store) },
         historicoRemovidoPorPerfil: { [pid]: result.deleted },
         historicoAtualizadoEm: serverTimestampValue(),
       };
+  // Diff contra o mapa COMO ESTÁ na nuvem (cru), comparado já no
+  // formato enxuto: item antigo "gordo" difere uma vez, é regravado
+  // enxuto e depois estabiliza (sem loop).
+  const writeIncremental = (
+    write: (args: any[]) => void,
+    remoteHistory: unknown,
+    remoteDeleted: Record<string, number>,
+    result: PlaybackHistoryMergeResult,
+  ) => {
+    const remoteMap = remoteHistory && typeof remoteHistory === 'object' && !Array.isArray(remoteHistory)
+      ? remoteHistory as Record<string, any> : {};
+    const args = [
+      ...incrementalArgs(historyPath, remoteMap, historyCloudPayload(result.store)),
+      ...incrementalArgs(deletedPath, remoteDeleted || {}, result.deleted),
+      new FieldPath("historicoAtualizadoEm"), serverTimestampValue(),
+    ];
+    write(args);
+  };
   if (typeof runTransaction === 'function') {
     try {
       const merged = await runTransaction(db, async (tx) => {
@@ -1021,19 +1191,21 @@ async function pushHistoryToCloud(
         let remoteHistory: unknown = {};
         let remoteDeleted: Record<string, number> = {};
         let legacyExists = false;
+        let legacyHistory: unknown = {};
+        let legacyDeleted: Record<string, number> = {};
         if (snap.exists()) {
           const remote = remoteFromData(snap.data() || {});
           remoteHistory = remote.history;
           remoteDeleted = remote.deleted;
         } else {
-          // Documento legado em `users`: usa como base e migra para
-          // `usuarios` nesta escrita (sem perder o histórico antigo).
           const legacySnap = await tx.get(doc(db, "users", capturedUid));
           if (legacySnap.exists()) {
             legacyExists = true;
             const remote = remoteFromData(legacySnap.data() || {});
             remoteHistory = remote.history;
             remoteDeleted = remote.deleted;
+            legacyHistory = remote.history;
+            legacyDeleted = remote.deleted;
           }
         }
         const result = mergePlaybackHistoryStores(
@@ -1042,28 +1214,31 @@ async function pushHistoryToCloud(
           mergeDeletedStores(localDeleted, remoteDeleted),
           { currentUid: capturedUid, profileId: pid },
         );
-        tx.set(userRef, isDefault ? {
-          historicoReproducao: sanitizeForFirestore(result.store as unknown as Record<string, any>),
-          historicoRemovido: result.deleted,
-          historicoAtualizadoEm: serverTimestampValue(),
-        } : cloudFields(result), { merge: true });
+        if (snap.exists() && incrementalAvailable() && typeof (tx as any).update === 'function') {
+          writeIncremental((args) => (tx as any).update(userRef, ...args), remoteHistory, remoteDeleted, result);
+        } else {
+          // Doc novo (ou SDK sem update incremental): criação/migração
+          // grava o mapa enxuto inteiro uma única vez.
+          tx.set(userRef, fullFields(result), { merge: true });
+        }
         if (legacyExists && isDefault) {
-          // Mantém o documento legado em sincronia na mesma transação,
-          // para cliente antigo que só leia de lá não ressuscitar item.
-          tx.set(doc(db, "users", capturedUid), {
-            historicoReproducao: sanitizeForFirestore(result.store as unknown as Record<string, any>),
-            historicoRemovido: result.deleted,
-          }, { merge: true });
+          const legacyRef = doc(db, "users", capturedUid);
+          if (incrementalAvailable() && typeof (tx as any).update === 'function') {
+            writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyHistory, legacyDeleted, result);
+          } else {
+            tx.set(legacyRef, {
+              historicoReproducao: historyCloudPayload(result.store),
+              historicoRemovido: result.deleted,
+            }, { merge: true });
+          }
         }
         return result;
       });
       if (legacyMirror && isDefault) {
-        // Espelha na coleção legada `users` SE ela existir (updateDoc
-        // falha sem criar documento), para um cliente antigo que só
-        // leia de lá não ressuscitar item removido. Só em flush
-        // imediato, para não gastar escrita a cada throttle.
+        // Espelho legado fora da transação: sem leitura prévia não há
+        // diff; updateDoc do mapa enxuto (falha sem criar doc).
         updateDoc(doc(db, "users", capturedUid), {
-          historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
+          historicoReproducao: historyCloudPayload(merged.store),
           historicoRemovido: merged.deleted,
         }).catch(() => {});
       }
@@ -1073,22 +1248,42 @@ async function pushHistoryToCloud(
       console.warn("[Firestore Sync] runTransaction indisponível, usando escrita direta:", e);
     }
   }
-  // Último recurso (SDK/WebView sem transação): escrita direta do mapa
-  // local mesclado só com os tombstones locais. mergeFields garante
-  // que chaves removidas do mapa não ressuscitem no Firestore.
-  const merged = mergePlaybackHistoryStores(localStore, {}, localDeleted, { currentUid: capturedUid, profileId: pid });
-  if (isDefault) {
+  // Último recurso (SDK/WebView sem transação): lê, mescla e grava só
+  // o diff; sem leitura possível, mapa enxuto com mergeFields (chave
+  // removida não ressuscita).
+  let remoteHistory: unknown = {};
+  let remoteDeleted: Record<string, number> = {};
+  let docExists = false;
+  try {
+    const snap = await getDoc(doc(db, "usuarios", capturedUid));
+    if (snap.exists()) {
+      docExists = true;
+      const remote = remoteFromData(snap.data() || {});
+      remoteHistory = remote.history;
+      remoteDeleted = remote.deleted;
+    }
+  } catch {}
+  const merged = mergePlaybackHistoryStores(
+    localStore,
+    remoteHistory,
+    mergeDeletedStores(localDeleted, remoteDeleted),
+    { currentUid: capturedUid, profileId: pid },
+  );
+  if (docExists && incrementalAvailable()) {
+    const args: any[] = [];
+    writeIncremental((a) => args.push(...a), remoteHistory, remoteDeleted, merged);
+    await (updateDoc as any)(doc(db, "usuarios", capturedUid), ...args);
+  } else if (isDefault) {
     await setDoc(doc(db, "usuarios", capturedUid), {
-      historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
+      historicoReproducao: historyCloudPayload(merged.store),
       historicoRemovido: merged.deleted,
     }, { mergeFields: ["historicoReproducao", "historicoRemovido"] });
   } else {
-    // merge profundo: não apaga o mapa dos outros perfis.
-    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged), { merge: true });
+    await setDoc(doc(db, "usuarios", capturedUid), fullFields(merged), { merge: true });
   }
   if (legacyMirror && isDefault) {
     updateDoc(doc(db, "users", capturedUid), {
-      historicoReproducao: sanitizeForFirestore(merged.store as unknown as Record<string, any>),
+      historicoReproducao: historyCloudPayload(merged.store),
       historicoRemovido: merged.deleted,
     }).catch(() => {});
   }
@@ -1131,6 +1326,7 @@ async function flushHistoryCloud(immediate: boolean): Promise<void> {
   // Só envia para a conta que sujou o histórico; sem usuário ou conta
   // trocada, a flag suja fica persistida para o fetch/flush certo.
   if (!user || !dirtyUid || !shouldSyncForUid(dirtyUid, user.uid)) return;
+  if (permanentBlockedGen === mutationGen) return;
   if (syncInFlight) {
     if (immediate) flushQueuedImmediate = true;
     return syncInFlight;
@@ -1143,6 +1339,7 @@ async function flushHistoryCloud(immediate: boolean): Promise<void> {
     try {
       const merged = await pushHistoryToCloud(capturedUid, getStore(capturedProfileId), getDeletedStore(capturedProfileId), immediate, capturedProfileId);
       retryAttempt = 0;
+      permanentBlockedGen = -1;
       if (shouldSyncForUid(capturedUid, auth?.currentUser?.uid)) {
         const final = applyMergedHistoryLocally(merged, capturedUid, capturedProfileId);
         if (mutationGen === genAtStart && stableStringify(final.store) === stableStringify(merged.store)) {
@@ -1168,12 +1365,20 @@ async function flushHistoryCloud(immediate: boolean): Promise<void> {
         }
       }
     } catch (e) {
-      // Offline/erro transitório: continua sujo e tenta de novo com
-      // backoff; o evento `online` também força o reenvio.
-      retryAttempt++;
-      console.warn("[Firestore Sync] Falha ao sincronizar histórico (retry agendado):", e);
-      if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
-        scheduleHistoryCloudSync(playbackCloudRetryDelayMs(retryAttempt));
+      if (isPermanentHistorySyncError(e)) {
+        // Permanente (ex.: 400 failed-precondition): registra UMA vez,
+        // mantém local + flag suja e NÃO agenda retry do mesmo
+        // payload. Próximo save (mutação nova) tenta de novo.
+        permanentBlockedGen = genAtStart;
+        console.warn("[Firestore Sync] Escrita do histórico recusada (sem retry até novo save):", e);
+      } else {
+        // Offline/erro transitório: continua sujo e tenta de novo com
+        // backoff; o evento `online` também força o reenvio.
+        retryAttempt++;
+        console.warn("[Firestore Sync] Falha ao sincronizar histórico (retry agendado):", e);
+        if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
+          scheduleHistoryCloudSync(playbackCloudRetryDelayMs(retryAttempt));
+        }
       }
     } finally {
       syncInFlight = null;
@@ -1222,6 +1427,7 @@ export function clearLocalPlaybackHistoryState(): void {
   mutationGen = 0;
   syncedGen = 0;
   retryAttempt = 0;
+  permanentBlockedGen = -1;
   historyCaches.clear();
   deletedCaches.clear();
   regressionGuards.clear();
@@ -1301,7 +1507,7 @@ export function applyRemoteHistory(
   // push, o merge passa a ser idêntico ao documento).
   const remoteCanonical = migratePlaybackHistoryStore(remoteHistory || {});
   const differsFromCloud =
-    stableStringify(finalMerged) !== stableStringify(remoteCanonical) ||
+    stableStringify(historyCloudPayload(finalMerged)) !== stableStringify(historyCloudPayload(remoteCanonical)) ||
     stableStringify(merged.deleted) !== stableStringify(capDeletedStore(remoteDeleted));
   if (purgedGhostFromCloud || filteredRemoteByTombstone || pruned.length > 0) {
     markHistoryDirty(uid, 'immediate', pid);

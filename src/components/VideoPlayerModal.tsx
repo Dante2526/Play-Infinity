@@ -2,6 +2,7 @@ import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, sta
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
+import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, type SkippableSegment } from "../services/creditsMarker";
@@ -408,8 +409,7 @@ export function VideoPlayerModal({
   const isNativePiPRef = useRef<boolean>(false);
 
   const isSmartTvDevice =
-    typeof navigator !== "undefined" &&
-    /Tizen|Web0S|WebOS|SmartTV|SMART-TV|Roku|AOSP|BRAVIA|Vizio|NetCast|TCL|BrowseHere|Android TV|GoogleTV|AppleTV|Vidaa|Hisense|Philips/i.test(navigator.userAgent);
+    typeof navigator !== "undefined" && isSmartTvUserAgent(navigator.userAgent);
 
   const tryRequestDocumentFullscreen = async (): Promise<boolean> => {
     if (Capacitor.isNativePlatform() || isSmartTvDevice) return true;
@@ -4207,7 +4207,7 @@ export function VideoPlayerModal({
     guest: watchParty.role === "guest",
   });
 
-  const isSmartTV = typeof navigator !== 'undefined' && /Tizen|Web0S|WebOS|SmartTV|SMART-TV|Roku|AOSP|BRAVIA|Vizio|NetCast|TCL|BrowseHere|Android TV|GoogleTV|AppleTV|Vidaa|Hisense|Philips/i.test(navigator.userAgent);
+  const isSmartTV = typeof navigator !== 'undefined' && isSmartTvUserAgent(navigator.userAgent);
 
   return (
     <div

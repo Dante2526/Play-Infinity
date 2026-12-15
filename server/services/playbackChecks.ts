@@ -144,6 +144,10 @@ export type WatchPlayerStreamVerdict = "live" | "dead" | "unknown";
  * timeout/rede/429/5xx da CDN é "unknown" — transitório não prova morte e
  * não pode apagar presença nem cachear ausência. Verde só provado ("live"
  * exige #EXTM3U de verdade), mas unknown também não vira unavailable.
+ * 401/403 também é "unknown": é recusa de assinatura (IP-bound/expirada),
+ * não prova de ausência — o proxy + re-assinatura podem tocar. E o verde
+ * daqui é prova SERVER-SIDE (fetch da VPS, mesmo egress de quem assina);
+ * quem prova o caminho do cliente é a reprodução via /api/watch-hls.
  */
 export async function verifyWatchPlayerHtmlStreamVerdict(
   html: string,
@@ -181,6 +185,7 @@ export async function verifyWatchPlayerHtmlStreamVerdict(
       signal: controller.signal,
     });
     if (res.status === 404 || res.status === 410) return "dead";
+    if (res.status === 401 || res.status === 403) return "unknown";
     if (res.status === 429 || res.status >= 500) return "unknown";
     if (isHls) {
       if (res.status !== 200) return "dead";
@@ -251,7 +256,11 @@ async function checkWatchPlayerMovieUncached(
       return ok;
     }
     clearTimeout(timeout);
-    if (res.status !== 429 && res.status < 500) setBoundedMapEntry(watchPlayerMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
+    // 401/403 da página é recusa de acesso/assinatura, não ausência:
+    // não cacheia negativo (presença não some por recusa).
+    if (res.status !== 429 && res.status !== 401 && res.status !== 403 && res.status < 500) {
+      setBoundedMapEntry(watchPlayerMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
+    }
     return false;
   } catch {
     return false;

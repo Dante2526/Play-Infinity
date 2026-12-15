@@ -57,6 +57,8 @@ async function compileTsService(relPath, virtualName) {
             export const updateDoc = async () => {};
             export const runTransaction = async (db, fn) => fn({ get: async () => ({ exists: () => false, data: () => ({}) }), set: () => {}, update: () => {}, delete: () => {} });
             export const serverTimestamp = () => Date.now();
+            export const deleteField = () => ({ __delete: true });
+            export class FieldPath { constructor(...segments) { this.segments = segments; } }
           `
         }));
         build.onResolve({ filter: /\/tmdb$/ }, (args) => ({ path: args.path, namespace: 'mock-tmdb' }));

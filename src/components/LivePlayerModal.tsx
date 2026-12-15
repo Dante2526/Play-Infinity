@@ -35,6 +35,7 @@ import { getPipOwner } from '../utils/pipPlugin';
 import { startVoiceCapture, isVoiceCaptureSupported, VoiceCaptureError, type VoiceCaptureHandle } from '../utils/voiceCapture';
 import { parseBestLiveVoiceAlternative, type ParsedLiveVoiceCommand } from '../utils/liveVoiceCommands';
 import { isMicrophonePermissionGranted, requestMicrophonePermission } from '../services/voicePermissionService';
+import { resolveLiveMediaKey } from '../utils/smartTvKeys';
 
 interface LivePlayerModalProps {
   channel: LiveChannel;
@@ -99,6 +100,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const manualServerIndexRef = useRef<number | null>(null);
   // Última posição conhecida na lista (prev/next com canal fora da lista).
   const lastKnownChannelIndexRef = useRef(-1);
+  // Navegação de canal p/ MediaSession do hook (handleNext/Prev nascem
+  // abaixo; o ref é preenchido a cada render, depois das definições).
+  const channelNavRef = useRef<{ next: () => void; previous: () => void } | null>(null);
 
   // Qualidade: preferência de altura salva (null = Auto/ABR), opções
   // reais do manifesto atual e altura em reprodução (rótulo honesto).
@@ -195,6 +199,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     onClose,
     channelTitle: channel.name,
     onUserPausedChange: (paused) => { userPausedRef.current = paused; },
+    channelNavRef,
   });
 
   // Limpa histórico de falhas ao trocar de canal
@@ -1402,6 +1407,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   };
   const handlePrevChannel = () => { goAdjacentChannel(-1); };
   const handleNextChannel = () => { goAdjacentChannel(1); };
+  channelNavRef.current = { next: handleNextChannel, previous: handlePrevChannel };
 
   // ─────────────────────────────────────────────────────────────────────────
   // Voz no Live (one-shot pelo botão mic; NÃO remonta o elemento de vídeo: overlay
@@ -1544,6 +1550,18 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isMiniPlayer) return; // mini: teclado é da página
+      // Teclas de mídia do controle (Fire TV/Android TV): play/pause e
+      // FF/RW = próximo/anterior canal (mesmo contrato das setas).
+      const mediaAction = resolveLiveMediaKey(e);
+      if (mediaAction) {
+        e.preventDefault();
+        if (mediaAction === 'toggle-play') togglePlay();
+        else if (mediaAction === 'play') { if (!isPlaying) togglePlay(); }
+        else if (mediaAction === 'pause') { if (isPlaying) togglePlay(); }
+        else if (mediaAction === 'next-channel') handleNextChannel();
+        else handlePrevChannel();
+        return;
+      }
       if (e.repeat && !e.key.startsWith('Arrow')) return; // toggle/Escape segurado não repete
       if (e.key === 'Escape') {
         if (document.fullscreenElement) {

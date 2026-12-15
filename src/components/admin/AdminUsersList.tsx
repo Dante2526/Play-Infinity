@@ -695,12 +695,12 @@ export function AdminUsersList({
 
                       {/* Coluna 3: Ações Rápidas de Extensão de Tempo (Alinhada verticalmente em desktop) */}
                       <div className="w-full xl:w-auto shrink-0 flex items-center">
-                        <div className="bg-white/5 border border-white/10 rounded-xl p-2 sm:px-2.5 sm:py-1.5 flex items-center justify-between sm:justify-start gap-1.5 w-full sm:w-auto">
+                        <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 sm:px-2.5 sm:py-1.5 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-1.5 w-full sm:w-auto">
                           <span className="text-white/40 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider flex items-center gap-1 mr-0.5 shrink-0">
                             <Timer className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                             Tempo:
                           </span>
-                          <div className="grid grid-cols-7 sm:flex sm:flex-wrap items-center gap-1 w-full sm:w-auto">
+                          <div className="grid grid-cols-4 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-1 w-full sm:w-auto">
                             <button
                               type="button"
                               disabled={quickExtendLoadingId === client.id}

@@ -116,6 +116,6 @@ test('guarda de fonte: PaywallModal modo Plus cobra 17 e não fecha p/ Premium b
   assert.match(paywall, /plan\?: 'standard' \| 'plus'/);
   assert.match(paywall, /const baseFee = isPlusPlan \? 17\.00/);
   assert.match(paywall, /plan: isPlusPlan \? 'plus' : 'standard'/);
-  assert.match(paywall, /const confirmed = isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium;/);
+  assert.match(paywall, /const confirmed = !allowResubscribe && \(isPlusPlan \? \(\(isPlus && isPremium\) \|\| isVitalicio\) : isPremium\);/);
   assert.match(paywall, /isPlusPlan \? \(\(status\.isPlus && status\.isPremium\) \|\| status\.isVitalicio\) : status\.isPremium/);
 });

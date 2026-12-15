@@ -259,13 +259,15 @@ router.get('/api/playback-health' , async (req, res) => {
     if (!source) {
       if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
         // Tri-state: playlist morta provada = unavailable (apaga presença);
-        // timeout/429/5xx de CDN = unknown transitório (presença fica —
-        // timeout não prova morte, e verde só com #EXTM3U provado).
+        // timeout/429/5xx e 401/403 (recusa de assinatura) de CDN =
+        // unknown transitório (presença fica — recusa não prova morte, e
+        // verde só com #EXTM3U provado). O verde é prova SERVER-SIDE
+        // (fetch da VPS); o caminho do cliente é o /api/watch-hls.
         const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2000);
-        if (verdict === 'live') return { state: 'available', reason: 'hls_verified', audio: 'dub' as const };
+        if (verdict === 'live') return { state: 'available', reason: 'hls_verified_server_side', audio: 'dub' as const };
         return verdict === 'dead'
           ? { state: 'unavailable', reason: 'not_found' }
-          : { state: 'unknown', reason: 'cdn_timeout', audio: 'dub' as const };
+          : { state: 'unknown', reason: 'cdn_inconclusive', audio: 'dub' as const };
       }
       return { state: 'unknown', reason: 'requires_player' };
     }

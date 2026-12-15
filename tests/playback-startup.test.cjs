@@ -174,16 +174,17 @@ test('listado dublado unknown vence reserva available (PT-BR primeiro)',async()=
  assert.deepEqual(p.candidates,['srv_mixdrop','srv_vidara']);
 });
 
-test('sem reserva: 2 primários + slot garantido pro recente listado (WatchPlay)',async()=>{
+test('sem reserva: WatchPlay listado é reserva sem slot garantido de probe (rebaixado 15/12/2026)',async()=>{
  const allListed={...input,keys:['srv_mixdrop','srv_streamtape','srv_watchplay']};
  const f=fixture(
   {srv_mixdrop:hint(true),srv_streamtape:hint(true),srv_watchplay:hint(true)},
   {srv_mixdrop:{state:'available'},srv_streamtape:{state:'available'},srv_watchplay:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(allListed,new AbortController().signal,()=>{},f.fetch);
- assert.equal(f.calls.length,4,'1 candidates + 3 probes (recente listado não fica sem slot)');
- assert.deepEqual(f.calls.slice(1).map(x=>x.searchParams.get('servers')),['srv_mixdrop','srv_streamtape','srv_watchplay']);
+ assert.equal(f.calls.length,3,'1 candidates + 2 probes primários; Watch reserva não ganha slot garantido');
+ assert.deepEqual(f.calls.slice(1).map(x=>x.searchParams.get('servers')),['srv_mixdrop','srv_streamtape']);
  assert.equal(p.selected,'srv_mixdrop');
+ assert.equal(p.candidates.at(-1),'srv_watchplay','Watch continua elegível (listado), por último na cascata');
 });
 
 test('família Saimo conta como 1 slot de probe: HLS+MP4 não expulsam os recentes',async()=>{
@@ -260,9 +261,11 @@ test('caso Near: seletor com 3 confirmados não ganha Watch/VIP cegos na cascata
   srv_mixdrop:{wait:30,state:'available'},
   srv_watchplay:{wait:30,state:'available'},
   srv_vip:{wait:30,state:'available'},
+  srv_vidara:{wait:30,state:'available'},
+  srv_lulu:{wait:30,state:'available'},
  });
  const p=await api.preparePlaybackStartup({...input,keys},new AbortController().signal,()=>{},f.fetch);
- // Watch/VIP foram sondados, mas o probe foi abortado quando o Saimo
+ // Reserva (VIP/Vidara; Watch por último, sem slot) foi sondada, mas o probe foi abortado quando o Saimo
  // venceu a corrida: sem prova, fora dos candidates — igual ao seletor.
  assert.deepEqual(new Set(p.candidates),new Set(['srv_byse','srv_saimo_hls','srv_saimo_mp4','srv_mixdrop']));
  assert.ok(!p.candidates.includes('srv_watchplay')&&!p.candidates.includes('srv_vip'));

@@ -95,6 +95,7 @@ const WebhookPanelModal = lazyWithRetry(() => import("../components/WebhookPanel
 const ReleaseCalendarPage = lazyWithRetry(() => import("../components/ReleaseCalendarPage"));
 const LiveTvPage = lazyWithRetry(() => import("../components/LiveTvPage"));
 const NotificationModal = lazyWithRetry(() => import("../components/NotificationModal"));
+const PaywallModal = lazyWithRetry(() => import("../components/PaywallModal").then(m => ({ default: m.PaywallModal })));
 import { VirtualRemote } from "../components/VirtualRemote";
 import {
   getFavoriteIds,
@@ -182,6 +183,18 @@ export function UserProfilePage({
   const [avatarLoading, setAvatarLoading] = useState(false);
   const [subscriptionLabel, setSubscriptionLabel] = useState<string>("Assinante Premium • Acesso Ilimitado");
   const [isVitalicio, setIsVitalicio] = useState<boolean>(false);
+  // Cancelamento da renovação: só existe p/ quem tem assinatura recorrente
+  // no Asaas (subscriptionId). Manual/vitalício não oferece o botão.
+  const [subscriptionInfo, setSubscriptionInfo] = useState<{
+    subscriptionId: string | null;
+    cancelled: boolean;
+    accessUntil: string | null;
+    periodActive: boolean;
+  }>({ subscriptionId: null, cancelled: false, accessUntil: null, periodActive: false });
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState("");
+  const [resubscribeOpen, setResubscribeOpen] = useState(false);
 
   // Estados do Modal de Troca de Senha
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
@@ -372,6 +385,35 @@ export function UserProfilePage({
     }
   };
 
+  const handleCancelSubscription = async () => {
+    const user = auth.currentUser;
+    if (!user || cancelBusy) return;
+    setCancelBusy(true);
+    setCancelError("");
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch("/api/cancel-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Não foi possível cancelar agora. Tente novamente.");
+      }
+      setSubscriptionInfo((prev) => ({
+        ...prev,
+        cancelled: true,
+        accessUntil: typeof data.accessUntil === "string" ? data.accessUntil : prev.accessUntil,
+      }));
+      setCancelConfirmOpen(false);
+    } catch (err: any) {
+      setCancelError(getFriendlyErrorMessage(err, "Não foi possível cancelar agora. Tente novamente."));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
   useEffect(() => {
     const fetchUserData = async () => {
       const user = auth.currentUser;
@@ -432,6 +474,15 @@ export function UserProfilePage({
           if (tipoAcesso === "vitalicio" || tipoAcesso === "vitalício") {
             vitalicio = true;
           }
+
+          const rawExpInfo = data.dataExpiracao || data.expirationDate || null;
+          const expMsInfo = rawExpInfo ? new Date(rawExpInfo).getTime() : NaN;
+          setSubscriptionInfo({
+            subscriptionId: typeof data.subscriptionId === "string" && data.subscriptionId ? data.subscriptionId : null,
+            cancelled: !!data.subscriptionCancelledAt,
+            accessUntil: rawExpInfo,
+            periodActive: Number.isFinite(expMsInfo) && expMsInfo > Date.now(),
+          });
 
           if (vitalicio) {
             setIsVitalicio(true);
@@ -564,6 +615,74 @@ export function UserProfilePage({
                 {subscriptionLabel}
               </span>
             </div>
+
+            {/* Cancelamento da renovação (só assinatura recorrente no Asaas;
+                perfil kids não mexe na assinatura do responsável) */}
+            {!kidsProfile && !isVitalicio && subscriptionInfo.subscriptionId && (
+              <div className="mb-6 w-full max-w-md text-left">
+                {subscriptionInfo.cancelled ? (
+                  <div className="rounded-2xl border border-amber-500/25 bg-amber-500/10 p-4">
+                    <p className="text-sm text-amber-200 font-semibold">Renovação cancelada</p>
+                    <p className="text-xs text-neutral-300 mt-1 leading-relaxed">
+                      {subscriptionInfo.periodActive && subscriptionInfo.accessUntil
+                        ? <>Seu acesso continua até <strong>{new Date(subscriptionInfo.accessUntil).toLocaleDateString("pt-BR")}</strong> e nenhuma nova cobrança será feita.</>
+                        : "Nenhuma nova cobrança será feita."}
+                      {" "}Para voltar, assine novamente quando quiser.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setResubscribeOpen(true)}
+                      className="mt-3 px-4 py-2.5 min-h-[44px] bg-orange-600 hover:bg-orange-500 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+                    >
+                      Assinar novamente
+                    </button>
+                  </div>
+                ) : cancelConfirmOpen ? (
+                  <div className="rounded-2xl border border-red-500/25 bg-red-500/10 p-4">
+                    <p className="text-sm text-white font-semibold">Cancelar a renovação?</p>
+                    <p className="text-xs text-neutral-300 mt-1 leading-relaxed">
+                      {subscriptionInfo.periodActive && subscriptionInfo.accessUntil
+                        ? <>Cancela a renovação automática: seu acesso continua até <strong>{new Date(subscriptionInfo.accessUntil).toLocaleDateString("pt-BR")}</strong>, sem novas cobranças depois disso.</>
+                        : "Cancela a renovação automática e nenhuma nova cobrança será feita."}
+                      {" "}Você pode assinar de novo quando quiser.
+                    </p>
+                    {cancelError && <p className="text-xs text-red-400 mt-2">{cancelError}</p>}
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCancelConfirmOpen(false)}
+                        disabled={cancelBusy}
+                        className="px-4 py-2.5 min-h-[44px] bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        Manter assinatura
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelSubscription}
+                        disabled={cancelBusy}
+                        className="px-4 py-2.5 min-h-[44px] bg-red-600 hover:bg-red-500 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50 flex items-center gap-2"
+                      >
+                        {cancelBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {cancelBusy ? "Cancelando..." : "Cancelar renovação"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => { setCancelError(""); setCancelConfirmOpen(true); }}
+                    className="text-xs font-semibold text-neutral-400 hover:text-red-300 underline underline-offset-4 transition-colors cursor-pointer min-h-[44px]"
+                  >
+                    Cancelar renovação da assinatura
+                  </button>
+                )}
+              </div>
+            )}
+            {!kidsProfile && !isVitalicio && !subscriptionInfo.subscriptionId && subscriptionInfo.periodActive && (
+              <p className="mb-6 text-[11px] text-neutral-500 max-w-md text-left">
+                Seu acesso não tem renovação automática no app — nada a cancelar por aqui.
+              </p>
+            )}
             
             {/* Badges de estatísticas */}
             <div className="grid grid-cols-3 gap-3 w-full max-w-md mb-6">
@@ -1055,6 +1174,12 @@ export function UserProfilePage({
             </div>
           </div>
         </div>
+      )}
+
+      {resubscribeOpen && (
+        <React.Suspense fallback={null}>
+          <PaywallModal isOpen={resubscribeOpen} onClose={() => setResubscribeOpen(false)} allowResubscribe />
+        </React.Suspense>
       )}
 
       {/* Modal de Seleção de Avatar */}

@@ -33,7 +33,7 @@ const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
 // --- 1. Detecção de Smart TV -------------------------------------------------
 
 test('tv: desktop grande com mouse NÃO é Smart TV', () => {
-  const { isSmartTvDevice } = loadProduction('src/utils/smartTvKeys.ts', ['SMART_TV_UA', 'isSmartTvDevice']);
+  const { isSmartTvDevice } = loadProduction('src/utils/smartTvKeys.ts', ['SMART_TV_UA', 'FIRE_TV_UA', 'isFireTvUserAgent', 'isSmartTvUserAgent', 'isSmartTvDevice']);
   assert.equal(isSmartTvDevice({
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140',
     platform: 'Win32', screenWidth: 1920, screenHeight: 1080,
@@ -48,7 +48,7 @@ test('tv: desktop grande com mouse NÃO é Smart TV', () => {
 });
 
 test('tv: UA de TV e tela grande sem mouse/touch continuam TV', () => {
-  const { isSmartTvDevice } = loadProduction('src/utils/smartTvKeys.ts', ['SMART_TV_UA', 'isSmartTvDevice']);
+  const { isSmartTvDevice } = loadProduction('src/utils/smartTvKeys.ts', ['SMART_TV_UA', 'FIRE_TV_UA', 'isFireTvUserAgent', 'isSmartTvUserAgent', 'isSmartTvDevice']);
   for (const ua of [
     'Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)',
     'Mozilla/5.0 (Web0S; Linux/SmartTV)',

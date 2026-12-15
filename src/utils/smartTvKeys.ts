@@ -29,7 +29,29 @@ export interface SmartTvDeviceSignals {
 }
 
 const SMART_TV_UA =
-  /smarttv|smart-tv|tizen|webos|web0s|bravia|android tv|googletv|aft[tsmb]|vidaa|hisense|philips|panasonic|roku|crkey|appletv|boxee|kylo|netcast|viera|dtv|tcl|browsehere|vizio|aosp/i;
+  /smarttv|smart-tv|tizen|webos|web0s|bravia|android tv|googletv|fire ?tv|vidaa|hisense|philips|panasonic|roku|crkey|appletv|boxee|kylo|netcast|viera|dtv|tcl|browsehere|vizio|aosp/i;
+
+/**
+ * Modelo Fire TV no UA: token AFT<modelo> em maiúsculas (AFTMM, AFTKA,
+ * AFTK, modelos futuros idem) — a lista fixa de sufixos perdia Stick 4K
+ * Max e qualquer modelo novo. Case-sensitive e com fronteira de token
+ * de propósito: "after"/"aft" em texto de UA de celular/desktop não
+ * classifica ninguém como TV; modelo Amazon no UA é sempre maiúsculo.
+ * Fonte única: os irmãos (App, modal, cast, prewarm, sessão) importam
+ * isSmartTvUserAgent/isFireTvUserAgent daqui; só o script inline do
+ * index.html repete o padrão (não pode importar) — manter em sincronia.
+ */
+const FIRE_TV_UA = /(?:^|[^A-Za-z0-9])AFT[A-Z0-9]+(?=$|[^A-Za-z0-9])/;
+
+export function isFireTvUserAgent(userAgent?: string | null): boolean {
+  return FIRE_TV_UA.test(userAgent || "");
+}
+
+/** UA de Smart TV (incl. Fire TV genérico)? Sem heurística de tela. */
+export function isSmartTvUserAgent(userAgent?: string | null): boolean {
+  const ua = userAgent || "";
+  return SMART_TV_UA.test(ua) || isFireTvUserAgent(ua);
+}
 
 /**
  * É Smart TV de verdade? UA/plataforma de TV decide sozinho. A heurística
@@ -40,7 +62,7 @@ const SMART_TV_UA =
  * touch E sem ponteiro fino/hover (controle remoto não tem mouse).
  */
 export function isSmartTvDevice(signals: SmartTvDeviceSignals): boolean {
-  if (SMART_TV_UA.test(signals.userAgent || "")) return true;
+  if (isSmartTvUserAgent(signals.userAgent || "")) return true;
   if ((signals.platform || "").toLowerCase().includes("tv")) return true;
   const largeScreen =
     (signals.screenWidth ?? 0) >= 1280 && (signals.screenHeight ?? 0) >= 720;
@@ -159,4 +181,37 @@ export const BACK_DEDUPE_MS = 350;
 
 export function shouldDedupeBack(lastBackAtMs: number, nowMs: number): boolean {
   return nowMs - lastBackAtMs < BACK_DEDUPE_MS;
+}
+
+export type LiveMediaKeyAction =
+  | "toggle-play"
+  | "play"
+  | "pause"
+  | "next-channel"
+  | "previous-channel";
+
+/**
+ * Teclas de mídia do controle (Fire TV/Android TV) no player ao vivo.
+ * FF/RW = próximo/anterior canal: mesmo contrato das setas ←/→ do Live
+ * (ao vivo não tem seek honesto). Aceita e.key (MediaPlayPause etc.) e
+ * keyCode Android (85/126/127/90/89/87/88) p/ WebView que entrega
+ * "Unidentified". Toggle segurado não repete (play/pause em loop);
+ * FF/RW repetem como as setas (zapping).
+ */
+export function resolveLiveMediaKey(e: RemoteKeyLike): LiveMediaKeyAction | null {
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  const key = (e.key || "").toLowerCase();
+  const code = e.keyCode ?? 0;
+  if (key === "mediaplaypause" || code === 85) {
+    return e.repeat ? null : "toggle-play";
+  }
+  if (key === "mediaplay" || key === "play" || code === 126) return "play";
+  if (key === "mediapause" || key === "pause" || code === 127) return "pause";
+  if (key === "mediafastforward" || key === "mediatracknext" || code === 90 || code === 87) {
+    return "next-channel";
+  }
+  if (key === "mediarewind" || key === "mediatrackprevious" || code === 89 || code === 88) {
+    return "previous-channel";
+  }
+  return null;
 }

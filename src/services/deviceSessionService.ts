@@ -2,6 +2,7 @@ import { safeLocalStorage } from "../utils/safeStorage";
 import { doc, updateDoc, deleteField } from "firebase/firestore";
 import { db } from "./firebase";
 import { Capacitor } from "@capacitor/core";
+import { isFireTvUserAgent } from "../utils/smartTvKeys";
 
 export type DeviceType = "mobile" | "desktop" | "tv" | "tablet";
 
@@ -34,7 +35,11 @@ export function getOrCreateDeviceId(): string {
  * Analisa o ambiente e User-Agent para gerar rótulo e tipo amigáveis.
  */
 export function detectDeviceMetadata(uaString?: string): { name: string; type: DeviceType; userAgent: string } {
-  const ua = (uaString || (typeof navigator !== "undefined" ? navigator.userAgent : "")).toLowerCase();
+  const rawUa = uaString || (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  const ua = rawUa.toLowerCase();
+  // Modelo Fire TV é token maiúsculo no UA original (AFTK, AFTKA…):
+  // testar no raw, não no lowercased (ver utils/smartTvKeys).
+  const isFireTv = isFireTvUserAgent(rawUa) || ua.includes("firetv") || ua.includes("fire tv");
   
   // Smart TVs e Sticks
   if (
@@ -46,8 +51,7 @@ export function detectDeviceMetadata(uaString?: string): { name: string; type: D
     ua.includes("googletv") ||
     ua.includes("appletv") ||
     ua.includes("crkey") ||
-    ua.includes("aftt") ||
-    ua.includes("aftm")
+    isFireTv
   ) {
     let tvBrand = "Smart TV";
     if (ua.includes("tizen") || ua.includes("samsung")) tvBrand = "Samsung Smart TV";
@@ -55,7 +59,7 @@ export function detectDeviceMetadata(uaString?: string): { name: string; type: D
     else if (ua.includes("googletv") || ua.includes("android tv")) tvBrand = "Android TV";
     else if (ua.includes("appletv")) tvBrand = "Apple TV";
     else if (ua.includes("crkey")) tvBrand = "Chromecast";
-    else if (ua.includes("aftt") || ua.includes("aftm") || ua.includes("firetv")) tvBrand = "Fire TV Stick";
+    else if (isFireTv) tvBrand = "Fire TV Stick";
     return { name: tvBrand, type: "tv", userAgent: (uaString || "").slice(0, 150) };
   }
 

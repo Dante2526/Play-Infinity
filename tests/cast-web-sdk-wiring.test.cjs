@@ -83,8 +83,8 @@ test('webCastSdk: Chromium apenas — iOS WebKit e navegador de TV ficam fora do
     'CriOS/FxiOS/EdgiOS são WebKit no iOS (SDK não roda; AirPlay cobre o Safari)'
   );
   assert.ok(
-    /Tizen|Web0S|Android TV/.test(content),
-    'navegador de Smart TV não deve entrar no fluxo de cast (o natural é abrir o site na TV)'
+    /isSmartTvUserAgent\(ua\)/.test(content),
+    'navegador de Smart TV (fonte única smartTvKeys, incl. Fire TV AFT) não deve entrar no fluxo de cast'
   );
 });
 

@@ -225,3 +225,31 @@ export function deriveStatus(data: any, email?: string | null): DerivedUserStatu
     isVitalicio,
   };
 }
+
+/** Estado mínimo p/ decidir se uma reprodução pode começar. */
+export interface PlaybackAccessState {
+  subscriptionLoading: boolean;
+  isPremium: boolean;
+  isTrialActive: boolean;
+  isDevEnvironment: boolean;
+}
+
+/**
+ * Acesso CONFIRMADO (premium/vitalício/admin via isPremium, trial vigente
+ * ou ambiente dev). É o critério que o VOD usa em openPlayer/App.tsx.
+ */
+export function hasConfirmedPlaybackAccess(state: PlaybackAccessState): boolean {
+  return state.isDevEnvironment || state.isPremium || state.isTrialActive;
+}
+
+/**
+ * Pode INICIAR a reprodução: acesso confirmado OU assinatura ainda
+ * resolvendo (loading) — abertura otimista idêntica à do VOD, p/ quem é
+ * premium nunca ver cobrança fantasma no boot. Se o loading resolver sem
+ * acesso, o App fecha o player com a tolerância de 8s e abre o paywall.
+ * Usado pela trava do Live (openLiveChannel/zapping) com o MESMO critério
+ * do VOD: sem premium/trial e fora do loading, não reproduz.
+ */
+export function canStartPlayback(state: PlaybackAccessState): boolean {
+  return hasConfirmedPlaybackAccess(state) || state.subscriptionLoading;
+}

@@ -25,6 +25,10 @@ interface UseLiveMiniPlayerOptions {
    * MediaSession, background): sincroniza a pausa intencional do
    * modal p/ recovery/online não darem play por cima dela. */
   onUserPausedChange?: (paused: boolean) => void;
+  /** Troca de canal p/ MediaSession (nexttrack/seekforward do controle
+   * Fire TV = próximo canal, mesmo contrato de FF/seta → do Live).
+   * Ref porque handleNext/Prev do modal nascem depois deste hook. */
+  channelNavRef?: MutableRefObject<{ next: () => void; previous: () => void } | null>;
 }
 
 export function useLiveMiniPlayer({
@@ -37,6 +41,7 @@ export function useLiveMiniPlayer({
   onClose,
   channelTitle,
   onUserPausedChange,
+  channelNavRef,
 }: UseLiveMiniPlayerOptions) {
   const onUserPausedChangeRef = useRef(onUserPausedChange);
   onUserPausedChangeRef.current = onUserPausedChange;
@@ -303,6 +308,14 @@ export function useLiveMiniPlayer({
         setIsPlaying(false);
         window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'pause', source: 'live' } }));
       });
+      // Controle de TV/fone: FF/next = próximo canal, RW/previous =
+      // anterior (ao vivo não tem seek; setas ←/→ já trocam de canal).
+      const nextChannel = () => channelNavRef?.current?.next();
+      const previousChannel = () => channelNavRef?.current?.previous();
+      ms.setActionHandler('nexttrack', nextChannel);
+      ms.setActionHandler('seekforward', nextChannel);
+      ms.setActionHandler('previoustrack', previousChannel);
+      ms.setActionHandler('seekbackward', previousChannel);
     } catch {}
   }, [channelTitle, isPlaying, hasError, setIsPlaying, videoRef]);
   useEffect(() => () => {
@@ -314,6 +327,10 @@ export function useLiveMiniPlayer({
         navigator.mediaSession.metadata = null;
         navigator.mediaSession.setActionHandler('play', null);
         navigator.mediaSession.setActionHandler('pause', null);
+        navigator.mediaSession.setActionHandler('nexttrack', null);
+        navigator.mediaSession.setActionHandler('seekforward', null);
+        navigator.mediaSession.setActionHandler('previoustrack', null);
+        navigator.mediaSession.setActionHandler('seekbackward', null);
       }
     } catch {}
   }, []);

@@ -50,7 +50,7 @@ interface LiveTvPageProps {
   // Estado e controle do player elevados para o App.tsx (mesmo padrão do player de filmes/séries),
   // para que o canal continue tocando (inclusive no mini player) ao navegar para outras páginas.
   activeChannel: LiveChannel | null;
-  onPlayChannel: (channel: LiveChannel, allChannels: LiveChannel[]) => void;
+  onPlayChannel: (channel: LiveChannel, allChannels: LiveChannel[]) => boolean;
   onCloseActiveChannel: () => void;
   // Quando o usuário pede para editar o canal a partir do player minimizado em outra página,
   // o App.tsx navega de volta para cá e sinaliza qual canal deve abrir no modal de edição.
@@ -448,6 +448,9 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
   const handlePlayChannel = useCallback((channel: LiveChannel) => {
     if (kidsProfile && !isLiveChannelAllowedForKids(channel)) return;
+    // Trava de assinatura (App): sem acesso, abre o paywall e NÃO entra
+    // em tela cheia nem marca último canal — a página segue navegável.
+    if (!onPlayChannel(channel, visibleChannelsRef.current)) return;
     // Entra em tela cheia imediatamente após o clique do usuário
     try {
       if (document.documentElement.requestFullscreen) {
@@ -460,7 +463,6 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     }
 
     setLastPlayedChannelId(channel.id);
-    onPlayChannel(channel, visibleChannelsRef.current);
   }, [onPlayChannel, kidsProfile]);
 
   const handleToggleFav = useCallback((channelId: string, e: React.MouseEvent) => {

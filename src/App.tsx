@@ -70,12 +70,15 @@ import { GlobalErrorModal } from "./components/GlobalErrorModal";
 const AuthModal = lazyWithRetry(() => import("./components/AuthModal").then(m => ({ default: m.AuthModal })));
 const PaywallModal = lazyWithRetry(() => import("./components/PaywallModal").then(m => ({ default: m.PaywallModal })));
 import { useSubscription } from "./hooks/useSubscription";
+import { canStartPlayback, hasConfirmedPlaybackAccess, type PlaybackAccessState } from "./utils/subscriptionStatus";
+import { reconcileSubscription } from "./services/subscriptionReconcile";
 import { onAuthStateChanged, User, signOut } from "firebase/auth";
 import { doc, onSnapshot, updateDoc } from "firebase/firestore";
 import { auth, db } from "./services/firebase";
 import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
 import { safeSessionStorage, safeLocalStorage, clearLocalUserData } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
+import { isSmartTvUserAgent } from "./utils/smartTvKeys";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
@@ -291,6 +294,31 @@ export default function App() {
   // Estado do player de TV ao vivo, elevado para o App.tsx (mesmo padrão do playerModal acima)
   // para que o canal continue tocando -- inclusive no mini player -- ao navegar entre páginas.
   const [activeLiveChannel, setActiveLiveChannel] = useState<LiveChannel | null>(null);
+  // Trava do Live (mesmo critério do VOD): openLiveChannel é definido antes
+  // do useSubscription, então o estado de acesso vive num ref espelhado
+  // logo após o hook. liveSessionGrantedRef marca a sessão que COMEÇOU com
+  // acesso confirmado (uid dono): ela continua no mini-player/zapping mesmo
+  // se o período vencer no meio — fechar o player encerra a concessão e a
+  // próxima abertura passa pela trava de novo.
+  const liveAccessStateRef = useRef<PlaybackAccessState>({
+    subscriptionLoading: true,
+    isPremium: false,
+    isTrialActive: false,
+    isDevEnvironment: isAiStudioOrDevEnvironment(),
+  });
+  const liveSessionGrantedRef = useRef<{ uid: string | null } | null>(null);
+  const openPaywallRef = useRef<() => void>(() => {});
+  const liveAccessAllowed = useCallback((): boolean => {
+    const access = liveAccessStateRef.current;
+    if (canStartPlayback(access)) {
+      if (hasConfirmedPlaybackAccess(access)) {
+        liveSessionGrantedRef.current = { uid: auth.currentUser?.uid ?? null };
+      }
+      return true;
+    }
+    const granted = liveSessionGrantedRef.current;
+    return !!granted && !!auth.currentUser && granted.uid === auth.currentUser.uid;
+  }, []);
   const [liveChannelsList, setLiveChannelsList] = useState<LiveChannel[]>([]);
   const [pendingLiveEditChannelId, setPendingLiveEditChannelId] = useState<string | null>(null);
   // Base do snapshot da lista do player: a lista exibida é recalculada
@@ -308,15 +336,23 @@ export default function App() {
   const scopeLiveList = useCallback((list: LiveChannel[]): LiveChannel[] =>
     kidsLiveRef.current ? filterLiveChannelsForKids(list) : list, []);
 
-  const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]) => {
-    if (kidsLiveRef.current && !isLiveChannelAllowedForKids(channel)) return;
+  const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]): boolean => {
+    if (kidsLiveRef.current && !isLiveChannelAllowedForKids(channel)) return false;
+    // Sem premium/trial (e fora do loading da assinatura): não reproduz,
+    // abre o mesmo paywall do VOD. A página Live continua navegável
+    // (visível-mas-bloqueado); só a reprodução é travada.
+    if (!liveAccessAllowed()) {
+      openPaywallRef.current();
+      return false;
+    }
     const scoped = scopeLiveList(allChannels);
     liveChannelsBaseRef.current = scoped;
     setLiveChannelsList(scopeLiveList(
       liveSettingsRef.current ? mergeChannelsWithSettings(scoped, liveSettingsRef.current) : scoped
     ));
     setActiveLiveChannel(channel);
-  }, [scopeLiveList]);
+    return true;
+  }, [scopeLiveList, liveAccessAllowed]);
 
   // Snapshot vivo enquanto o player está aberto: settings em tempo real
   // (blockedChannelIds do Byte/admin) + catálogo a cada 60s (sync de
@@ -370,6 +406,7 @@ export default function App() {
   useEffect(() => {
     if (activeProfile.kind !== "kids" || !activeLiveChannel) return;
     if (!isLiveChannelAllowedForKids(activeLiveChannel)) {
+      liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
       liveChannelsBaseRef.current = [];
       setLiveChannelsList([]);
@@ -383,6 +420,7 @@ export default function App() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
+    liveSessionGrantedRef.current = null;
     setActiveLiveChannel(null);
   }, []);
 
@@ -399,6 +437,13 @@ export default function App() {
   const [isPaywallOpen, setIsPaywallOpen] = useState(false);
   const { isPremium, trial, loading: subscriptionLoading } = useSubscription();
   const isTrialActive = trial.isTrialActive;
+  liveAccessStateRef.current = {
+    subscriptionLoading,
+    isPremium,
+    isTrialActive,
+    isDevEnvironment,
+  };
+  openPaywallRef.current = () => setIsPaywallOpen(true);
 
   // Trava com tolerância anti-cobrança-repentina (grace period):
   // Se o usuário está com o player aberto e o status reportar temporariamente
@@ -415,6 +460,37 @@ export default function App() {
     }, 8000);
     return () => window.clearTimeout(graceTimer);
   }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment]);
+
+  // Mesma tolerância p/ o Live aberto otimista durante o loading: se a
+  // assinatura resolver SEM acesso e a sessão não tiver começado com
+  // acesso confirmado da mesma conta, fecha e abre o paywall. Sessão
+  // concedida (mini-player de quem tinha acesso) não é cortada no meio
+  // pelo vencimento — só logout/troca de conta derruba a concessão.
+  useEffect(() => {
+    if (subscriptionLoading || !activeLiveChannel || isPremium || isTrialActive || isDevEnvironment) {
+      return;
+    }
+    const granted = liveSessionGrantedRef.current;
+    if (granted && currentUser && granted.uid === currentUser.uid) return;
+    const graceTimer = window.setTimeout(() => {
+      liveSessionGrantedRef.current = null;
+      setActiveLiveChannel(null);
+      setIsPaywallOpen(true);
+    }, 8000);
+    return () => window.clearTimeout(graceTimer);
+  }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser]);
+
+  // Reconciliação de webhook perdido no login: conta logada sem acesso
+  // confirmado pode ter pago com o webhook do Asaas perdido (ex.: 503 de
+  // madrugada). Uma consulta por conta/sessão; o servidor só credita
+  // pagamento confirmado no Asaas e a idempotência impede crédito duplo.
+  const reconciledUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!currentUser || subscriptionLoading || isPremium || isTrialActive || isDevEnvironment) return;
+    if (reconciledUidRef.current === currentUser.uid) return;
+    reconciledUidRef.current = currentUser.uid;
+    void reconcileSubscription();
+  }, [currentUser, subscriptionLoading, isPremium, isTrialActive, isDevEnvironment]);
 
   // Fechar o player por qualquer caminho (X, paywall, troca de conta)
   // libera o download em reprodução p/ a limpeza automática adiada.
@@ -1063,7 +1139,7 @@ export default function App() {
     // Quando autoFullscreen for solicitado (ex: ao clicar em Continue Assistindo),
     // aciona a tela cheia nativa imediatamente no clique do usuário para ocultar as barras do navegador
     if (autoFullscreen) {
-      const isSmartTV = /Tizen|Web0S|WebOS|SmartTV|SMART-TV|Roku|AOSP|BRAVIA|Vizio|NetCast/i.test(navigator.userAgent);
+      const isSmartTV = isSmartTvUserAgent(navigator.userAgent);
       const elem = document.documentElement;
       const requestFS =
         elem.requestFullscreen ||
@@ -1798,6 +1874,12 @@ export default function App() {
             onClose={closeLiveChannel}
             onSelectChannel={(newChan) => {
               if (kidsLiveRef.current && !isLiveChannelAllowedForKids(newChan)) return;
+              // Zapping/gaveta/voz passam pela mesma trava da abertura;
+              // sessão concedida troca de canal sem fricção.
+              if (!liveAccessAllowed()) {
+                openPaywallRef.current();
+                return;
+              }
               setActiveLiveChannel(newChan);
             }}
             onEditChannel={(ch) => {

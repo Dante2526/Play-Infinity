@@ -5,6 +5,7 @@ export type SubscriptionEventType =
   | "reactivation"
   | "not_renewed"
   | "revoked"
+  | "cancellation"
   | "trial";
 
 export type PaymentOrigin = "app" | "manual_admin" | "system";

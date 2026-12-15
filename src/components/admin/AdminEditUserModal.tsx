@@ -149,6 +149,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
             : "Voltou a assinar com renovação manual do Admin",
         not_renewed: "Mês em que o cliente não renovou a assinatura",
         revoked: "Assinatura cancelada/revogada",
+        cancellation: "Renovação cancelada pelo cliente (acesso até o fim do período)",
         trial: "Período de teste liberado",
       };
 
@@ -611,7 +612,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                 </div>
 
                 {/* Seleção de Duração / Plano em Grade Compacta */}
-                <div className="grid grid-cols-7 gap-1">
+                <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 sm:gap-1">
                   <button
                     type="button"
                     onClick={() => applyFromNow(0.5, '30min')}

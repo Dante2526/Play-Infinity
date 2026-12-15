@@ -18,6 +18,7 @@ import android.util.Rational;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import android.content.res.Configuration;
+import android.app.UiModeManager;
 import android.webkit.PermissionRequest;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
@@ -191,8 +192,14 @@ public class MainActivity extends BridgeActivity {
             return WindowInsetsCompat.CONSUMED;
         });
 
-        // Garante permissão de gravação de áudio para busca por voz no app
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        // Permissão de microfone na abertura SÓ fora de TV: na Fire TV/
+        // Android TV o diálogo na abertura (sem o usuário pedir voz)
+        // trava a primeira tela no controle remoto. Na TV, a permissão
+        // é pedida quando a voz é acionada (getUserMedia no WebView
+        // dispara onPermissionRequest; o sistema pede RECORD_AUDIO
+        // nesse momento). Celular mantém o comportamento atual.
+        if (!isTelevisionDevice()
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, RECORD_AUDIO_REQUEST_CODE);
         }
 
@@ -302,6 +309,28 @@ public class MainActivity extends BridgeActivity {
                         this::handleAndroidBack);
             } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * TV de verdade? UiMode television (Android TV/Fire TV declaram),
+     * feature leanback ou modelo Fire TV (Build.MODEL AFT<...>).
+     * Qualquer sinal basta; celular/tablet não têm nenhum dos três.
+     */
+    private boolean isTelevisionDevice() {
+        try {
+            UiModeManager uiModeManager = (UiModeManager) getSystemService(Context.UI_MODE_SERVICE);
+            if (uiModeManager != null
+                    && uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        String model = Build.MODEL != null ? Build.MODEL : "";
+        return model.startsWith("AFT") && model.length() > 3;
     }
 
     private void handleAndroidBack() {

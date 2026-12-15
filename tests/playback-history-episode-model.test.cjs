@@ -33,7 +33,7 @@ global.CustomEvent = class CustomEvent {
 };
 
 global.__mockAuth = { currentUser: null };
-global.__mockFs = { docs: new Map(), writes: [], failTx: 0 };
+global.__mockFs = { docs: new Map(), writes: [], failTx: 0, failTxCode: null };
 
 
 // Mocks JS (usados no fallback sem esbuild) espelhando os do bundle.
@@ -50,24 +50,47 @@ const mockFsApi = () => {
     global.__mockFs.docs.set(key, { ...(global.__mockFs.docs.get(key) || {}), ...data });
     global.__mockFs.writes.push({ key, data });
   };
+  const applyUpdate = (ref, args) => {
+    const key = ref.col + '/' + ref.id;
+    if (!global.__mockFs.docs.has(key)) { const e = new Error('not-found'); e.code = 'not-found'; throw e; }
+    const docData = global.__mockFs.docs.get(key);
+    const paths = [];
+    for (let i = 0; i < args.length; i += 2) {
+      const segments = args[i].segments;
+      paths.push(segments.join('.'));
+      let node = docData;
+      for (const seg of segments.slice(0, -1)) { node[seg] = node[seg] || {}; node = node[seg]; }
+      if (args[i + 1] && args[i + 1].__delete) delete node[segments[segments.length - 1]];
+      else node[segments[segments.length - 1]] = args[i + 1];
+    }
+    global.__mockFs.writes.push({ key, updatePaths: paths });
+  };
   return {
     doc: (db, col, id) => ({ col, id }),
     getDoc: async (ref) => snap(ref),
     setDoc: async (ref, data) => applySet(ref, data),
-    updateDoc: async (ref, data) => {
+    updateDoc: async (ref, ...rest) => {
+      if (rest.length > 1 || (rest[0] && rest[0].segments)) return applyUpdate(ref, rest);
       if (!global.__mockFs.docs.has(ref.col + '/' + ref.id)) {
         const e = new Error('not-found'); e.code = 'not-found'; throw e;
       }
-      applySet(ref, data);
+      applySet(ref, rest[0]);
     },
     runTransaction: async (db, fn) => {
       if (global.__mockFs.failTx > 0) {
         global.__mockFs.failTx--;
-        const e = new Error('unavailable'); e.code = 'unavailable'; throw e;
+        const code = global.__mockFs.failTxCode || 'unavailable';
+        const e = new Error(code); e.code = code; throw e;
       }
-      return fn({ get: async (ref) => snap(ref), set: (ref, data) => applySet(ref, data) });
+      return fn({
+        get: async (ref) => snap(ref),
+        set: (ref, data) => applySet(ref, data),
+        update: (ref, ...args) => applyUpdate(ref, args),
+      });
     },
     serverTimestamp: () => 'SERVER_TS',
+    deleteField: () => ({ __delete: true }),
+    FieldPath: class FieldPath { constructor(...segments) { this.segments = segments; } },
   };
 };
 
@@ -106,7 +129,7 @@ function loadViaStripTypes() {
       .replace(/^export\s+/gm, '');
     const factory = new Function(
       'getAllCatalogItems', 'getDetails', 'db', 'auth',
-      'doc', 'getDoc', 'setDoc', 'updateDoc', 'runTransaction', 'serverTimestamp',
+      'doc', 'getDoc', 'setDoc', 'updateDoc', 'runTransaction', 'serverTimestamp', 'deleteField', 'FieldPath',
       'isCompletedPosition',
       'DEFAULT_PROFILE_ID', 'readActiveProfileId', 'sanitizeProfileId', 'scopedStorageKey',
       `${code}\nreturn { ${names.join(', ')} };`,
@@ -114,7 +137,7 @@ function loadViaStripTypes() {
     const loaded = factory(
       () => [], async () => null, {}, global.__mockAuth,
       mocks.doc, mocks.getDoc, mocks.setDoc, mocks.updateDoc,
-      mocks.runTransaction, mocks.serverTimestamp,
+      mocks.runTransaction, mocks.serverTimestamp, mocks.deleteField, mocks.FieldPath,
       guards.isCompletedPosition,
       scope.DEFAULT_PROFILE_ID, scope.readActiveProfileId,
       scope.sanitizeProfileId, scope.scopedStorageKey,
@@ -171,26 +194,46 @@ async function compileServices() {
                   fs().docs.set(key, { ...(fs().docs.get(key) || {}), ...data });
                   fs().writes.push({ key, data });
                 };
+                const applyUpdate = (ref, args) => {
+                  const key = ref.col + '/' + ref.id;
+                  if (!fs().docs.has(key)) { const e = new Error('not-found'); e.code = 'not-found'; throw e; }
+                  const docData = fs().docs.get(key);
+                  const paths = [];
+                  for (let i = 0; i < args.length; i += 2) {
+                    const segments = args[i].segments;
+                    paths.push(segments.join('.'));
+                    let node = docData;
+                    for (const seg of segments.slice(0, -1)) { node[seg] = node[seg] || {}; node = node[seg]; }
+                    if (args[i + 1] && args[i + 1].__delete) delete node[segments[segments.length - 1]];
+                    else node[segments[segments.length - 1]] = args[i + 1];
+                  }
+                  fs().writes.push({ key, updatePaths: paths });
+                };
                 export const doc = (db, col, id) => ({ col, id });
                 export const getDoc = async (ref) => snap(ref);
                 export const setDoc = async (ref, data) => applySet(ref, data);
-                export const updateDoc = async (ref, data) => {
+                export const updateDoc = async (ref, ...rest) => {
+                  if (rest.length > 1 || (rest[0] && rest[0].segments)) return applyUpdate(ref, rest);
                   if (!fs().docs.has(ref.col + '/' + ref.id)) {
                     const e = new Error('not-found'); e.code = 'not-found'; throw e;
                   }
-                  applySet(ref, data);
+                  applySet(ref, rest[0]);
                 };
                 export const runTransaction = async (db, fn) => {
                   if (fs().failTx > 0) {
                     fs().failTx--;
-                    const e = new Error('unavailable'); e.code = 'unavailable'; throw e;
+                    const code = fs().failTxCode || 'unavailable';
+                    const e = new Error(code); e.code = code; throw e;
                   }
                   return fn({
                     get: async (ref) => snap(ref),
                     set: (ref, data) => applySet(ref, data),
+                    update: (ref, ...args) => applyUpdate(ref, args),
                   });
                 };
                 export const serverTimestamp = () => 'SERVER_TS';
+                export const deleteField = () => ({ __delete: true });
+                export class FieldPath { constructor(...segments) { this.segments = segments; } }
               `,
             };
           }
@@ -230,6 +273,7 @@ beforeEach(async () => {
   global.__mockFs.docs.clear();
   global.__mockFs.writes = [];
   global.__mockFs.failTx = 0;
+  global.__mockFs.failTxCode = null;
   api.clearLocalPlaybackHistoryState();
   api.clearLocalWatchedEpisodesState();
 });
@@ -547,4 +591,92 @@ test('integração: applyRemoteHistory mescla snapshot direto e respeita a conta
   assert.equal(api.applyRemoteHistory(remote, {}, 'u1'), true);
   assert.equal(api.getEpisodeResume(100, 'series', 1, 1).currentTime, 900);
   await api.flushPlaybackHistoryCloud();
+});
+
+test('nuvem incremental: commit só com chaves alteradas, sem mapa inteiro', async () => {
+  global.__mockAuth.currentUser = { uid: 'u1' };
+  const remoteItem = api.historyCloudItem(item({ id: 300, tmdbId: 300, title: 'Outra', updatedAt: 500, uid: 'u1', profileId: 'principal' }));
+  global.__mockFs.docs.set('usuarios/u1', {
+    historicoReproducao: { 'series:300': remoteItem, 'series:300:s1e1': remoteItem },
+    historicoRemovido: {},
+  });
+  seriesSave({ currentTime: 600 });
+  await api.flushPlaybackHistoryCloud();
+  const writes = global.__mockFs.writes.filter((w) => w.key === 'usuarios/u1');
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].updatePaths, 'escrita incremental via FieldPath');
+  assert.ok(writes[0].updatePaths.includes('historicoReproducao.series:100'));
+  assert.ok(!writes[0].updatePaths.some((p) => p.includes('series:300')), 'chave inalterada fora do commit');
+  assert.equal(global.__mockFs.docs.get('usuarios/u1').historicoReproducao['series:300'].title, 'Outra');
+});
+
+test('nuvem incremental: remoção vira deleteField da chave, resto intacto', async () => {
+  global.__mockAuth.currentUser = { uid: 'u1' };
+  seriesSave({ currentTime: 600 });
+  await api.flushPlaybackHistoryCloud(); // cria doc
+  global.__mockFs.writes = [];
+  api.removePlaybackItem(100, 'series');
+  await api.flushPlaybackHistoryCloud();
+  const docData = global.__mockFs.docs.get('usuarios/u1');
+  assert.equal(docData.historicoReproducao['series:100'], undefined);
+  assert.equal(docData.historicoReproducao['series:100:s1e1'], undefined);
+  assert.ok(docData.historicoRemovido['series:100'] > 0);
+});
+
+test('payload enxuto: duplicatas deriváveis caem, essencial fica', () => {
+  const fat = item({
+    uid: 'u1', profileId: 'principal',
+    imageUrl: 'https://img.example/back.jpg',
+    backdropUrl: 'https://img.example/back.jpg',
+    posterUrl: 'https://img.example/poster.jpg',
+    playerUrl: 'https://v1.watchplay.shop/tvshow/100/1/1',
+    campoDesconhecido: 'x'.repeat(500),
+  });
+  const slim = api.historyCloudItem(fat);
+  assert.equal(slim.mediaType, undefined);
+  assert.equal(slim.imageUrl, undefined);
+  assert.equal(slim.playerUrl, undefined);
+  assert.equal(slim.backdropUrl, 'https://img.example/back.jpg');
+  assert.equal(slim.currentTime, 600);
+  // Whitelist na leitura: campo desconhecido não é perpetuado.
+  const migrated = api.migratePlaybackHistoryStore({ 'series:100': fat });
+  assert.equal(migrated['series:100'].campoDesconhecido, undefined);
+});
+
+test('poda por bytes: teto respeitado, recente e pointer sobrevivem', () => {
+  const store = {};
+  for (let i = 0; i < 50; i++) {
+    const it = item({
+      id: 1000 + i, tmdbId: 1000 + i, title: 'T'.repeat(600) + i,
+      episode: 1, updatedAt: 1000 + i,
+      backdropUrl: 'https://img.example/' + 'b'.repeat(600) + i + '.jpg',
+      posterUrl: 'https://img.example/' + 'p'.repeat(600) + i + '.jpg',
+    });
+    store[`series:${1000 + i}`] = it;
+    store[`series:${1000 + i}:s1e1`] = it;
+  }
+  const { store: prunedStore, pruned } = api.pruneHistoryStore(store, 50, 100000);
+  assert.ok(api.estimateHistoryStoreBytes(prunedStore) <= api.MAX_HISTORY_CLOUD_BYTES + 2000);
+  assert.ok(pruned.length > 0);
+  assert.ok(prunedStore['series:1049'], 'título mais recente nunca cai');
+});
+
+test('erro permanente: sem retry do mesmo payload; save novo desbloqueia', async () => {
+  global.__mockAuth.currentUser = { uid: 'u1' };
+  global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
+  global.__mockFs.failTx = 1;
+  global.__mockFs.failTxCode = 'failed-precondition';
+  seriesSave({ currentTime: 600 });
+  await api.flushPlaybackHistoryCloud();
+  assert.equal(api.isPlaybackHistoryCloudDirty(), true);
+  const writesAfterFail = global.__mockFs.writes.length;
+  await api.flushPlaybackHistoryCloud(); // mesmo payload: não martela
+  assert.equal(global.__mockFs.writes.length, writesAfterFail);
+  assert.equal(api.isPlaybackHistoryCloudDirty(), true);
+  seriesSave({ currentTime: 700 }); // mutação nova
+  await api.flushPlaybackHistoryCloud();
+  assert.equal(api.isPlaybackHistoryCloudDirty(), false);
+  assert.equal(global.__mockFs.docs.get('usuarios/u1').historicoReproducao['series:100'].currentTime, 700);
+  assert.equal(api.isPermanentHistorySyncError({ code: 'failed-precondition' }), true);
+  assert.equal(api.isPermanentHistorySyncError({ code: 'unavailable' }), false);
 });

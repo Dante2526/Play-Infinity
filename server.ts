@@ -461,6 +461,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/byse-stream") ||
       req.path.startsWith("/byse-hls.js") ||
       req.path.startsWith("/streamtape-stream") ||
+      req.path.startsWith("/watch-hls") ||
       req.path.startsWith("/streamtape-proxy-iframe")
     ) {
       return liveStreamLimiter(req, res, next);

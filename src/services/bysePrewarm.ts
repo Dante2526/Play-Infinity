@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
+import { isSmartTvUserAgent } from '../utils/smartTvKeys';
 
 /**
  * Pré-aquecimento oportunista do BYSE (1 requisição por cliente, no máximo).
@@ -268,10 +269,7 @@ export function selectHomeBysePrewarmCandidates(input: {
  * é só UA) ou economia de dados: não gastar rede/CPU com prewarm
  * especulativo da Home. Hover/foco e próximo episódio seguem normais.
  */
-const SMART_TV_UA =
-  /Tizen|Web0S|WebOS|SmartTV|SMART-TV|Roku|AOSP|BRAVIA|Vizio|NetCast|TCL|BrowseHere|Android TV|GoogleTV|AppleTV|Vidaa|Hisense|Philips|AFT[TSMB]\b|CrKey/i;
-
 export function shouldSkipHomeBysePrewarm(input: { userAgent?: string; saveData?: boolean }): boolean {
   if (input.saveData) return true;
-  return SMART_TV_UA.test(input.userAgent || '');
+  return isSmartTvUserAgent(input.userAgent || '');
 }

@@ -1,10 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Check, X, Crown, ShieldCheck, Zap, Lock, CreditCard, ArrowLeft, QrCode, Copy, Sparkles, Download } from 'lucide-react';
 import { auth, db } from '../services/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { useSubscription, startTrial, TRIAL_DURATION_MS } from '../hooks/useSubscription';
 import { deriveStatus } from '../utils/subscriptionStatus';
+import { reconcileSubscription } from '../services/subscriptionReconcile';
 import { reportAppError } from './GlobalErrorModal';
 import { getFriendlyErrorMessage } from '../utils/errorTranslator';
 import {
@@ -28,9 +29,15 @@ interface PaywallModalProps {
    * (sem segunda cobrança paralela) quando já há assinatura.
    */
   plan?: 'standard' | 'plus';
+  /**
+   * Reassinar após cancelar a renovação ainda dentro do período pago:
+   * isPremium já é true, então o auto-fechar "pagamento reconhecido"
+   * não pode disparar — só um vencimento ESTENDIDO prova o novo pagamento.
+   */
+  allowResubscribe?: boolean;
 }
 
-export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModalProps) {
+export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscribe = false }: PaywallModalProps) {
   const isPlusPlan = plan === 'plus';
   const [step, setStep] = useState<'intro' | 'checkout'>('intro');
   const [activeTab, setActiveTab] = useState<'CREDIT_CARD' | 'PIX'>('CREDIT_CARD');
@@ -42,6 +49,9 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
   const [pixData, setPixData] = useState<{ encodedImage: string, payload: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [trialLoading, setTrialLoading] = useState(false);
+  // Vencimento ao abrir (modo reassinar): novo pagamento empilha +1 mês.
+  const initialExpiryRef = useRef<number | null>(null);
+  const reconciledOnOpenRef = useRef(false);
   const [trialError, setTrialError] = useState('');
   
   const [formData, setFormData] = useState({
@@ -61,7 +71,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
   const { isPremium, isPlus, isVitalicio, trial, loading: subscriptionLoading } = useSubscription();
   const currentUid = auth.currentUser?.uid ?? null;
   // Trial não libera download: no modo Plus a oferta é só o upgrade.
-  const canUseTrial = !isPlusPlan && trial.canUseTrial && !!currentUid;
+  const canUseTrial = !isPlusPlan && !allowResubscribe && trial.canUseTrial && !!currentUid;
   const baseFee = isPlusPlan ? 17.00 : (currentUid && legacyFeeUid === currentUid ? 9.90 : 13.00);
   const monthlyFeeText = formatBrl(baseFee);
   const cardFee = Number(Math.max(1, baseFee - CREDIT_CARD_DISCOUNT).toFixed(2));
@@ -78,7 +88,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
     // Plus EXPIRADO mantém isPlus=true (plano no doc) sem isPremium:
     // confirmar só com isPlus fecharia o upgrade sozinho e o cliente
     // nunca conseguiria renovar o Plus.
-    const confirmed = isPlusPlan ? ((isPlus && isPremium) || isVitalicio) : isPremium;
+    const confirmed = !allowResubscribe && (isPlusPlan ? ((isPlus && isPremium) || isVitalicio) : isPremium);
     if (isOpen && !subscriptionLoading && confirmed) {
       if (step === 'checkout' || pixData) {
         alert("Pagamento reconhecido automaticamente pelo sistema! Seu Premium foi liberado.");
@@ -87,7 +97,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
         onClose();
       }
     }
-  }, [isOpen, isPremium, isPlus, isVitalicio, isPlusPlan, subscriptionLoading, step, pixData, onClose]);
+  }, [isOpen, isPremium, isPlus, isVitalicio, isPlusPlan, allowResubscribe, subscriptionLoading, step, pixData, onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,6 +124,8 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
           const rawVal = data.valorMensalidade ?? data.valor ?? data.monthlyFee;
           const isLegacyFee = rawVal === 9.90 || rawVal === "9,90" || rawVal === "9.90";
           setLegacyFeeUid(isLegacyFee ? user.uid : null);
+          const expMs = new Date(data.dataExpiracao || data.expirationDate || 0).getTime();
+          initialExpiryRef.current = Number.isFinite(expMs) && expMs > 0 ? expMs : null;
         } else {
           setLegacyFeeUid(null);
         }
@@ -128,6 +140,19 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
     return () => {
       cancelled = true;
     };
+  }, [isOpen, currentUid]);
+
+  // Paywall aberto = hora de conferir webhook perdido: se o cliente pagou
+  // e o aviso do Asaas se perdeu, o servidor credita e o snapshot fecha
+  // este modal sozinho (efeito acima). Uma vez por abertura.
+  useEffect(() => {
+    if (!isOpen) {
+      reconciledOnOpenRef.current = false;
+      return;
+    }
+    if (!currentUid || reconciledOnOpenRef.current) return;
+    reconciledOnOpenRef.current = true;
+    void reconcileSubscription();
   }, [isOpen, currentUid]);
 
   // Solicita proativamente a permissão do microfone no primeiro toque no Paywall
@@ -258,7 +283,20 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
         throw new Error(data.error || 'Erro ao processar assinatura.');
       }
 
-      if (data.alreadyActive || data.upgraded) {
+      if (data.paymentConfirmed) {
+        // Só com a cobrança CONFIRMED/RECEIVED no Asaas (creditada
+        // pelo servidor) o sucesso é anunciado — criar a assinatura
+        // ou validar o cartão não é pagamento.
+        alert(isPlusPlan
+          ? "Pagamento confirmado! Plano Plus ativado — downloads liberados."
+          : "Assinatura confirmada com sucesso! Bem-vindo(a) ao Premium.");
+        window.location.reload();
+      } else if (data.cardUpdated) {
+        // Troca de cartão com período pago vigente: nada foi cobrado
+        // agora; a próxima cobrança usa o cartão novo no vencimento.
+        alert("Cartão atualizado com sucesso! A próxima cobrança será feita no vencimento, sem interromper seu acesso.");
+        window.location.reload();
+      } else if (data.alreadyActive || data.upgraded || data.accessActive) {
         // Servidor reusou/atualizou a assinatura existente (sem cobrança
         // dupla): ciclo já pago ou Plus concedido no upgrade.
         alert(isPlusPlan
@@ -266,14 +304,23 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
           : "Sua assinatura já está ativa. Bem-vindo(a) de volta ao Premium.");
         window.location.reload();
       } else if (method === 'CREDIT_CARD') {
-        alert("Assinatura confirmada com sucesso! Bem-vindo(a) ao Premium.");
-        window.location.reload();
+        // Recusa já volta como erro do servidor; aqui é pendente
+        // (análise de risco/processamento): mensagem honesta, sem
+        // sucesso falso e sem fechar o paywall como se tivesse pago.
+        // Quando confirmar, o snapshot do Firestore fecha sozinho.
+        setError(data.paymentStatus === 'AWAITING_RISK_ANALYSIS'
+          ? 'Pagamento em análise pelo banco. Assim que for confirmado, seu acesso é liberado automaticamente — não é necessário pagar de novo.'
+          : 'A cobrança ainda está em processamento e o acesso ainda não foi liberado. Aguarde um instante; assim que confirmar, o acesso libera automaticamente.');
       } else if (method === 'PIX') {
+        // QR gerado = cobrança pendente, nunca sucesso: só o
+        // pagamento confirmado (webhook/reconciliação) libera.
         if (data.pixQrCode && data.pixQrCode.encodedImage) {
           setPixData({
             encodedImage: data.pixQrCode.encodedImage,
             payload: data.pixQrCode.payload
           });
+        } else if (data.pending) {
+          setError('A cobrança ainda não foi gerada e nenhum pagamento foi confirmado. Aguarde um instante e tente novamente.');
         } else {
           throw new Error("O servidor respondeu com sucesso, mas 'pixQrCode' veio ausente ou sem imagem.");
         }
@@ -290,8 +337,11 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
     if (!auth.currentUser) return;
     setLoading(true);
     setError('');
-    
+
     try {
+      // Webhook pode ter se perdido: pede ao servidor p/ consultar o
+      // Asaas e creditar o confirmado antes de reler o Firestore.
+      await reconcileSubscription({ force: true });
       const docRef = doc(db, "usuarios", auth.currentUser.uid);
       const docSnap = await getDoc(docRef);
       
@@ -307,12 +357,20 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
         const status = deriveStatus(data);
         // No upgrade, Premium já era true antes de pagar: só o Plus
         // confirmado no doc prova o pagamento do novo plano.
-        if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
+        // Reassinando após cancelar, Premium também já era true: só o
+        // vencimento estendido além do inicial prova o novo pagamento.
+        if (allowResubscribe) {
+          const expMs = new Date(data.dataExpiracao || data.expirationDate || 0).getTime();
+          if (initialExpiryRef.current !== null && Number.isFinite(expMs)
+            && expMs > initialExpiryRef.current + 12 * 3600 * 1000) {
+            isPaid = true;
+          }
+        } else if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
           isPaid = true;
         }
       }
-      
-      if (!isPaid) {
+
+      if (!isPaid && !allowResubscribe) {
         const docRef2 = doc(db, "users", auth.currentUser.uid);
         const docSnap2 = await getDoc(docRef2);
         if (docSnap2.exists()) {
@@ -417,9 +475,11 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
                   )}
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-400 mb-5 sm:mb-7 max-w-sm">
-                  {isPlusPlan
-                    ? "Baixe seus filmes e episódios favoritos e assista offline, onde e quando quiser — sem depender de internet."
-                    : "Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções."}
+                  {allowResubscribe
+                    ? "Sua renovação está cancelada. Assine de novo para voltar a renovar automaticamente — o novo mês soma ao tempo que você já tem."
+                    : isPlusPlan
+                      ? "Baixe seus filmes e episódios favoritos e assista offline, onde e quando quiser — sem depender de internet."
+                      : "Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções."}
                 </p>
 
                 <div className="w-full bg-black/40 border border-white/5 rounded-xl sm:rounded-2xl p-4 sm:p-6 mb-5 sm:mb-7 text-left space-y-3 sm:space-y-4">
@@ -439,7 +499,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard' }: PaywallModa
                 >
                   <div className="absolute inset-0 bg-gradient-to-r from-purple-600 to-blue-600 transition-all group-hover:scale-[1.02]" />
                   <span className="relative flex items-center justify-center gap-2 text-white">
-                    {isPlusPlan ? `Assinar o Plus por R$ ${monthlyFeeText}/mês` : `Assinar agora por R$ ${monthlyFeeText}`} <Crown size={18} className="sm:w-5 sm:h-5" />
+                    {allowResubscribe ? `Assinar de novo por R$ ${monthlyFeeText}/mês` : isPlusPlan ? `Assinar o Plus por R$ ${monthlyFeeText}/mês` : `Assinar agora por R$ ${monthlyFeeText}`} <Crown size={18} className="sm:w-5 sm:h-5" />
                   </span>
                 </button>
 

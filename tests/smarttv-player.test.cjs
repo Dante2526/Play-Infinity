@@ -17,8 +17,12 @@ test('VideoPlayerModal includes loading safety watchdog and TCL/BrowseHere detec
   const content = fs.readFileSync(modalFile, 'utf8');
 
   assert.ok(content.includes('loadingSafetyTimer'), 'Must have loading safety timer for the overlay');
-  assert.ok(content.includes('TCL'), 'Must detect TCL in user agent');
-  assert.ok(content.includes('BrowseHere'), 'Must detect BrowseHere in user agent');
+  // Detecção de TV é fonte única em utils/smartTvKeys (incl. TCL/BrowseHere
+  // e Fire TV AFT genérico); o modal só consome isSmartTvUserAgent.
+  assert.ok(content.includes('isSmartTvUserAgent'), 'Modal must use shared TV detection');
+  const keys = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'smartTvKeys.ts'), 'utf8').toLowerCase();
+  assert.ok(keys.includes('tcl'), 'Must detect TCL in user agent');
+  assert.ok(keys.includes('browsehere'), 'Must detect BrowseHere in user agent');
   assert.ok(content.includes('setIframeVisible(true)'), 'Must force iframe visible on load safety');
 });
 

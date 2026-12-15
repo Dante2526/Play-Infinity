@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { INITIAL_LIVE_CHANNELS, dedupeLiveServers, type LiveChannel } from '../data/liveChannels';
+import { createDeadlineSignal } from './playbackRecovery';
 
 let catalogue = INITIAL_LIVE_CHANNELS;
 let loadedAt = 0;
@@ -34,10 +35,18 @@ export function fetchLiveCatalogue(opts: { includeBlocked?: boolean } = {}): Pro
     adminInflight = (async () => {
       const { getAdminAuthHeaders } = await import('./adminApi');
       const headers = await getAdminAuthHeaders();
-      const response = await fetch(`${origin}/api/live-channels?includeBlocked=1`, {
-        headers,
-        signal: AbortSignal.timeout(12000),
-      });
+      // createDeadlineSignal, não AbortSignal.timeout: ausente em
+      // WebView de TV/Safari antigo (mesmo padrão de playbackRecovery).
+      const deadline = createDeadlineSignal(12000);
+      let response: Response;
+      try {
+        response = await fetch(`${origin}/api/live-channels?includeBlocked=1`, {
+          headers,
+          signal: deadline.signal,
+        });
+      } finally {
+        deadline.clear();
+      }
       if (!response.ok) throw Error('Não foi possível carregar o catálogo de TV');
       adminCatalogue = parseCatalogue(await response.json());
       adminLoadedAt = Date.now();
@@ -48,7 +57,13 @@ export function fetchLiveCatalogue(opts: { includeBlocked?: boolean } = {}): Pro
   if (inflight) return inflight;
   if (loadedAt && Date.now() - loadedAt < 60000) return Promise.resolve(catalogue);
   inflight = (async () => {
-    const response = await fetch(`${origin}/api/live-channels`, { signal: AbortSignal.timeout(12000) });
+    const deadline = createDeadlineSignal(12000);
+    let response: Response;
+    try {
+      response = await fetch(`${origin}/api/live-channels`, { signal: deadline.signal });
+    } finally {
+      deadline.clear();
+    }
     if (!response.ok) throw Error('Não foi possível carregar o catálogo de TV');
     catalogue = parseCatalogue(await response.json());
     loadedAt = Date.now();

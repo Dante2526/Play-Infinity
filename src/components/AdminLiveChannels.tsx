@@ -46,6 +46,7 @@ import {
   type ExternalSource
 } from './ExternalChannelSources';
 import { fetchLiveCatalogue, getLiveCatalogue } from '../services/liveCatalogue';
+import { createDeadlineSignal } from '../services/playbackRecovery';
 
 /**
  * Retorna todas as fontes individuais Saimo associadas a um canal,
@@ -590,7 +591,13 @@ export function AdminLiveChannels() {
     }));
 
     try {
-      const res = await adminFetch(`/api/admin/probe-channel?url=${encodeURIComponent(serverUrl)}`, { signal: AbortSignal.timeout(8000) });
+      const deadline = createDeadlineSignal(8000);
+      let res: Response;
+      try {
+        res = await adminFetch(`/api/admin/probe-channel?url=${encodeURIComponent(serverUrl)}`, { signal: deadline.signal });
+      } finally {
+        deadline.clear();
+      }
       const data = await res.json();
       setProbeResults(prev => ({
         ...prev,
@@ -656,12 +663,18 @@ export function AdminLiveChannels() {
           await probeSingleServer(task.url, false);
         } else {
           try {
-            const res = await adminFetch('/api/admin/external-channel-probe-all', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: task.name }),
-              signal: AbortSignal.timeout(8000),
-            });
+            const deadline = createDeadlineSignal(8000);
+            let res: Response;
+            try {
+              res = await adminFetch('/api/admin/external-channel-probe-all', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: task.name }),
+                signal: deadline.signal,
+              });
+            } finally {
+              deadline.clear();
+            }
             const data = await res.json();
             if (data.success && Array.isArray(data.sources)) {
               updateExternalSourcesCache(task.name, data.sources);

@@ -84,8 +84,12 @@
 
         // Detecção precoce de Smart TV
         try {
-          var ua = (navigator.userAgent || '').toLowerCase();
-          var isTV = /smarttv|tizen|webos|bravia|android tv|aftt|afts|aftm|vidaa|hisense|philips|panasonic|roku|crkey|googletv/i.test(ua) ||
+          var uaRaw = navigator.userAgent || '';
+          var ua = uaRaw.toLowerCase();
+          // Mesmo padrão de src/utils/smartTvKeys (isSmartTvUserAgent):
+          // Fire TV = token de modelo AFT<...> maiúsculo no UA original.
+          var isTV = /smarttv|smart-tv|tizen|webos|web0s|bravia|android tv|googletv|fire ?tv|vidaa|hisense|philips|panasonic|roku|crkey|appletv|boxee|kylo|netcast|viera|dtv|tcl|browsehere|vizio|aosp/i.test(ua) ||
+                     /(?:^|[^A-Za-z0-9])AFT[A-Z0-9]+(?=$|[^A-Za-z0-9])/.test(uaRaw) ||
                      (navigator.platform && navigator.platform.toLowerCase().indexOf('tv') !== -1);
           if (isTV) {
             document.documentElement.classList.add('is-smart-tv');

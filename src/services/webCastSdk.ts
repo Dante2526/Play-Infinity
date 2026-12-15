@@ -16,6 +16,8 @@
  */
 
 // Default Media Receiver — mesmo app_id do Android (android/app/src/main/res/values/strings.xml).
+import { isSmartTvUserAgent } from '../utils/smartTvKeys';
+
 export const CAST_DEFAULT_RECEIVER_APP_ID = 'CC1AD845';
 
 const CAST_SDK_URL = 'https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';
@@ -32,7 +34,7 @@ export function isChromiumBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
   if (/CriOS|FxiOS|EdgiOS/i.test(ua)) return false;
-  if (/SmartTV|SMART-TV|Tizen|Web0S|WebOS|BRAVIA|AFT[TSMB]\b|GoogleTV|Android TV|NetCast|Vidaa|Hisense|Roku|CrKey/i.test(ua)) return false;
+  if (isSmartTvUserAgent(ua)) return false;
   return /Chrome|Chromium|Edg\//.test(ua);
 }
 

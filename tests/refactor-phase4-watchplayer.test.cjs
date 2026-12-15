@@ -19,8 +19,10 @@ test('watchplayer-stream vive em watchplayerRoutes.ts e videoScrapers foi removi
   assert.match(wp, /export default router;/);
   assert.ok(!fs.existsSync(path.join(ROOT, 'server/routes/videoScrapers.ts')),
     'videoScrapers.ts não deve existir após a Fase 4');
-  // Nenhuma outra rota foi junto: só o watchplayer neste arquivo
-  assert.equal((wp.match(/router\.get\(/g) || []).length, 1);
+  // Duas rotas do Watch neste arquivo: a página sanitizada e o proxy
+  // HLS (playlist/segmentos pela VPS, 15/12/2026). Nenhuma outra.
+  assert.equal((wp.match(/router\.get\(/g) || []).length, 2);
+  assert.ok(wp.includes('router.get("/api/watch-hls"'));
 });
 
 test('contratos do handler preservados (verbatim)', () => {

@@ -8,10 +8,18 @@ export function playbackHealthState(health: ServerHealthMap, key: string): Serve
   return value.state;
 }
 
-/** Keep provider/audio priority within each tier; unknown is still eligible. */
+/**
+ * Keep provider/audio priority within each tier; unknown is still eligible.
+ * WatchPlay é reserva (Near, 15/12/2026): dentro do mesmo tier de saúde,
+ * atrás dos provados — mesma evidência, só ordem. A lista de entrada já
+ * traz o Watch por último (playerServers); o desempate aqui garante a
+ * cascata mesmo se a ordem de entrada mudar.
+ */
 export function rankPlaybackServers<T extends { key: string }>(servers: T[], health: ServerHealthMap): T[] {
   const tier = (key: string) => playbackHealthState(health, key) === 'available' ? 0 : playbackHealthState(health, key) === 'unavailable' ? 2 : 1;
-  return servers.filter(server => tier(server.key) < 2).sort((a, b) => tier(a.key) - tier(b.key));
+  return servers.filter(server => tier(server.key) < 2).sort((a, b) =>
+    tier(a.key) - tier(b.key) ||
+    Number(a.key === 'srv_watchplay') - Number(b.key === 'srv_watchplay'));
 }
 
 export function chooseHealthStartupServer<T extends { key: string }>(servers: T[], health: ServerHealthMap, selected: string, playbackStarted: boolean, attempted: Set<string>): T | undefined {

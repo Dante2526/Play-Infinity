@@ -333,7 +333,8 @@ test('5d: veredito Watch — timeout/429/5xx é unknown, 404 é dead, EXT é liv
 test('5d: health usa veredito tri-state e unknown não apaga presença', () => {
   const src = read('server/routes/playbackHealth.ts');
   assert.ok(src.includes('verifyWatchPlayerHtmlStreamVerdict'));
-  assert.ok(src.includes("reason: 'cdn_timeout'"));
+  assert.ok(src.includes("reason: 'cdn_inconclusive'"), '403/timeout = unknown inconclusivo, não dead');
+  assert.ok(src.includes("reason: 'hls_verified_server_side'"), 'verde do Watch rotulado prova server-side');
   assert.ok(!src.includes('TODO (frente Watch/VIP)'));
   // clearPlaybackPresence só no unavailable definitivo (já existente).
   assert.ok(/else if \(value\.state === 'unavailable'\) \{\s*\n\s*clearPlaybackPresence/.test(src));

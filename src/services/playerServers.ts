@@ -8,8 +8,8 @@ import { isServerBlacklisted } from "../data/serverBlacklist";
 // vivos (fileIds, tempo conhecido) exatamente como antes.
 // Ordem/prioridade PT-BR e blacklist preservadas: BYSE primeiro,
 // AnimesDigital (só anime) logo após, Saimo HLS/MP4 conforme a rede,
-// MixDrop/WatchPlayer/VIP/StreamTape (interno),
-// Streamberry Vidara/Lulu (só não-anime);
+// MixDrop/VIP/StreamTape (interno), Streamberry Vidara/Lulu
+// (só não-anime) e WatchPlayer por último (reserva, 15/12/2026);
 // blocks do admin e lista negra permanente filtram no fim.
 
 export interface PlayerServerItem {
@@ -96,25 +96,6 @@ export function buildPlayerServers({
         name: "MixDrop"
       },
       {
-        key: "srv_watchplay",
-        label: "WatchPlayer",
-        badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-        // Abertura pela rota sanitizada same-origin — exatamente o que o
-        // probe de saúde sonda (v2 + /api/watchplayer-stream): filtro PT-BR,
-        // fail-fast e skin Netflix. Antes a série abria o iframe externo cru
-        // (sem filtro/skin) via redirect. Só o HTML passa pela VPS; assets e
-        // vídeo vão direto da CDN ao cliente (zero-banda de vídeo).
-        buildUrl: (id: string, s?: number, e?: number) => {
-          const ep = e || 1;
-          // Episódio absoluto (>50) só vira T1 sem temporada >1 pedida
-          // (mesma regra de playerRedirects): S3E60 é real da T3.
-          const season = ep > 50 && (s || 1) <= 1 ? 1 : (s || 1);
-          return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
-        },
-        isMatch: (u: string) => u.includes("/api/watchplayer-stream") || u.includes("/api/watchplay-proxy-iframe") || u.includes("watchplay.shop"),
-        name: "WatchPlayer"
-      },
-      {
         key: "srv_vip",
         label: "VIP Player",
         badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
@@ -174,17 +155,6 @@ export function buildPlayerServers({
         },
         isMatch: (u: string) => u.includes('/api/md-stream') || u.includes("mixdrop") || u.includes("mxdrop"),
         name: "MixDrop"
-      },
-      {
-        key: "srv_watchplay",
-        label: "WatchPlayer",
-        badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
-        // v2 sanitizado same-origin, consistente com o probe (antes: v1
-        // direto, divergente do que era sondado).
-        buildUrl: (id: string) =>
-          `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/movie/${imdbId || effectiveMovieId || id}`)}`,
-        isMatch: (u: string) => u.includes("/api/watchplayer-stream") || u.includes("/api/watchplay-proxy-iframe") || u.includes("watchplay.shop"),
-        name: "WatchPlayer"
       },
       {
         key: "srv_vip",
@@ -356,6 +326,33 @@ export function buildPlayerServers({
       }
     );
   }
+
+  // WatchPlay é RESERVA (decisão do Near, 15/12/2026): atrás de todos
+  // os provados (Byse/AniDigital/Saimo/MixDrop/StreamTape/Vidara/Lulu/
+  // VIP) no seletor e na cascata. Continua elegível com a mesma
+  // evidência dos demais — título que só ele tem toca nele, e a troca
+  // manual continua respeitada (playbackStartup trata userPreferred).
+  list.push({
+    key: "srv_watchplay",
+    label: "WatchPlayer",
+    badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
+    // Abertura pela rota sanitizada same-origin — exatamente o que o
+    // probe de saúde sonda (v2 + /api/watchplayer-stream): filtro PT-BR,
+    // fail-fast e skin Netflix. Playlist/segmentos vão pelo proxy HLS
+    // da VPS (/api/watch-hls, mesmo egress de quem assinou).
+    buildUrl: (id: string, s?: number, e?: number) => {
+      if (isSeries) {
+        const ep = e || 1;
+        // Episódio absoluto (>50) só vira T1 sem temporada >1 pedida
+        // (mesma regra de playerRedirects): S3E60 é real da T3.
+        const season = ep > 50 && (s || 1) <= 1 ? 1 : (s || 1);
+        return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
+      }
+      return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/movie/${imdbId || effectiveMovieId || id}`)}`;
+    },
+    isMatch: (u: string) => u.includes("/api/watchplayer-stream") || u.includes("/api/watchplay-proxy-iframe") || u.includes("watchplay.shop"),
+    name: "WatchPlayer"
+  });
 
   // Aplica blocks dinâmicos vindos do painel admin (Firestore/painel via /api/server-blocks)
   // O admin pode bloquear qualquer server_key pra esse tmdbId (ex: srv_watchplay pra F1).

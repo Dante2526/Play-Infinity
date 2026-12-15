@@ -3,6 +3,7 @@ import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { deepRewriteWatchStreamUrls } from "../services/watchHlsProxy";
 
 const router = Router();
 
@@ -691,7 +692,9 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       });
       const data = await readJsonWithCap(upstreamRes, 2 * 1024 * 1024);
       if (!data) return res.status(502).json({ errors: "1", message: "Resposta inválida" });
-      return res.json(data);
+      // Playlist assinada do CDN do Watch não vai pro cliente: vira
+      // token do proxy HLS (mesmo egress de quem assinou; 403 IP-bound).
+      return res.json(deepRewriteWatchStreamUrls(data));
     } catch (err: any) {
       console.error("[WatchPlay Proxy API Error]:", err.message);
       return res.status(500).json({ errors: "1", message: "Erro interno" });
