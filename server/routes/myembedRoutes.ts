@@ -360,17 +360,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                       _fatalNetworkRetries++;
                       var v = art.video || document.querySelector("video");
                       var isPlaying = v && v.currentTime > 0 && !v.paused;
-                      var maxNetRetries = isPlaying ? 3 : 2;
-                      if (_fatalNetworkRetries <= maxNetRetries) {
-                        var retryDelay = isPlaying ? Math.min(4000, 700 * _fatalNetworkRetries) : 0;
-                        var resumePos = isPlaying ? Math.floor(v.currentTime || 0) : -1;
-                        if (retryDelay > 0) {
-                          setTimeout(function() {
-                            try { hls.startLoad(resumePos); } catch(e) {}
-                          }, retryDelay);
-                        } else {
-                          try { hls.startLoad(); } catch(e) {}
-                        }
+                      if (isPlaying && _fatalNetworkRetries <= 3) {
+                        var resumePos = Math.floor(v.currentTime || 0);
+                        setTimeout(function() {
+                          try { hls.startLoad(resumePos); } catch(e) {}
+                        }, Math.min(4000, 700 * _fatalNetworkRetries));
+                      } else if (!isPlaying && _fatalNetworkRetries <= 2) {
+                        try { hls.startLoad(); } catch(e) {}
                       } else {
                         // Teto de falhas fatais atingido → encerra e aciona fallback automático
                         hls.destroy();

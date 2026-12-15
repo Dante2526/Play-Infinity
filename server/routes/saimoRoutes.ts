@@ -394,7 +394,7 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       controller.abort();
     }
   };
-  res.once("close", onClientClose);
+  res.once?.("close", onClientClose);
 
   try {
     const headers: Record<string, string> = {
@@ -1058,7 +1058,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   };
 
   const clientAborted = new AbortController();
-  res.once("close", () => {
+  res.once?.("close", () => {
     if (!res.writableEnded) {
       clientAborted.abort();
     }
