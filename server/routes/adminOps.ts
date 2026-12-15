@@ -711,7 +711,34 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     })
   ]);
 
-  const results = [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults, ...playbackResults];
+  // Promove os cards de catálogo (Saimo / AnimesDigital) para ONLINE quando
+  // o respectivo lookup de playback provou mídia real nesta mesma checagem
+  // (mantém a regra do verde verdadeiro sem deixar SEM PROVA permanente).
+  const saimoPlayback = playbackResults.find((p) => p.serverKey === "srv_saimo_hls");
+  const finalSaimoResult =
+    saimoResult.status === "NAO_CONFIRMADO" && saimoPlayback?.status === "ONLINE"
+      ? {
+          ...saimoResult,
+          status: "ONLINE" as const,
+          note: "Prova de reprodução confirmada pelo lookup Saimo.",
+        }
+      : saimoResult;
+
+  const anidigitalPlayback = playbackResults.find((p) => p.serverKey === "srv_anidigital");
+  const finalAnidigitalResult = (() => {
+    if (anidigitalResult.status !== "NAO_CONFIRMADO" || anidigitalPlayback?.status !== "ONLINE") {
+      return anidigitalResult;
+    }
+    const { note: prevNote, ...rest } = anidigitalResult;
+    const hasSqliteWarning = Boolean(prevNote && /live search/i.test(prevNote));
+    return {
+      ...rest,
+      status: "ONLINE" as const,
+      ...(hasSqliteWarning ? { note: prevNote } : {}),
+    };
+  })();
+
+  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, ...staticResults, ...playbackResults];
   res.json({ success: true, timestamp: Date.now(), results });
 });
 

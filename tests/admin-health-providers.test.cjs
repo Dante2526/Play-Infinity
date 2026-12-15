@@ -211,10 +211,11 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
   // Verde (ONLINE) só com prova: listagem validada (Vizer), sessão/catálogo
   // carregado (Encontrei), API+chave (TMDB) ou lookup available+mídia.
-  // Homepage/host respondendo (Saimo/AnimesDigital catálogo e servidores
-  // individuais) é NAO_CONFIRMADO — nunca verde sem prova de reprodução.
+  // Catálogo Saimo TV e Catálogo AnimesDigital são promovidos para ONLINE
+  // quando o respectivo lookup de playback (srv_saimo_hls / srv_anidigital)
+  // provou mídia real na mesma checagem.
   const provenOnline = new Set([
-    'Catálogo Encontrei.me', 'Catálogo Vizer', 'TMDB API',
+    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'TMDB API',
     'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
     // Servidores individuais provam com título real (Rauls/Duna), não homepage.
     'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara/Lulu)',
@@ -229,7 +230,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     }
   }
   assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1 com mídia verificada/);
-  assert.match(byName['Catálogo Saimo TV'].note, /não provadas/);
+  assert.match(byName['Catálogo Saimo TV'].note, /Prova de reprodução confirmada pelo lookup Saimo/);
   // Byse responde 403 ao probe de homepage (anti-bot), mas prova reprodução
   // resolvendo Rauls e verificando a mídia — ONLINE com as duas notas.
   assert.equal(byName['Byse'].statusCode, 403);
@@ -304,6 +305,9 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
       assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
       assert.match(byName[name].note, /sem fonte pro título de teste/);
     }
+    // Sem prova do lookup correspondente, os cards de catálogo permanecem NAO_CONFIRMADO.
+    assert.equal(byName['Catálogo Saimo TV'].status, 'NAO_CONFIRMADO');
+    assert.equal(byName['Catálogo AnimesDigital'].status, 'NAO_CONFIRMADO');
     // Demais cards não são afetados; servidores individuais seguem provando.
     assert.equal(byName['MixDrop'].status, 'ONLINE');
     assert.equal(byName['Byse'].status, 'ONLINE');

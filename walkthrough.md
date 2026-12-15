@@ -1,3 +1,8 @@
+## 14/12/2026 — Promoção de `Catálogo AnimesDigital` / `Catálogo Saimo TV` no Health Monitor (`adminOps.ts`)
+- **Causa raiz:** `checkAnidigital` e `checkSaimo` faziam apenas probe da homepage (`NAO_CONFIRMADO` / badge amarelo `⚠ SEM PROVA`), mesmo quando `playbackResults` na mesma requisição `/api/admin/health-check` já confirmava mídia real em `AnimesDigital (lookup)` / `Saimo (lookup)`.
+- **Correção aplicada (`server/routes/adminOps.ts`):** promovidos `Catálogo AnimesDigital` e `Catálogo Saimo TV` para `ONLINE` quando o lookup de playback correspondente (`srv_anidigital` / `srv_saimo_hls`) retorna `ONLINE` na mesma execução (preservando eventual alerta de SQLite inativo e mantendo `NAO_CONFIRMADO` se o lookup não provar mídia).
+- **Verificação:** `tests/admin-health-providers.test.cjs` + `tests/vizer.test.cjs` (**20/20** passando).
+
 ## 09/12/2026 — BYSE: PoW 2,9x mais rápido + multi-thread e retries limitados no HLS (`byse/pow.ts`, `byse/core.ts`)
 - **Diagnóstico medido em produção (VPS Oracle, 2 vCPU AMD EPYC):** 4 resoluções frias de `/api/byse-resolve` → média **8,5s**, **2 de 4 falharam (502) em ~11,5s** por estourar o teto de PoW de 10s ("PoW não convergiu"). Rede somava só ~3s; ~7s era PoW com buffers alocados a cada tentativa em 1 thread.
 - **Correções aplicadas:**
