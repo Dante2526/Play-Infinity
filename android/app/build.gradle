@@ -71,3 +71,11 @@ try {
 } catch(Exception e) {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }
+
+// Banner de TV 320x180 gerado no build (PNG nao versionado: o conector
+// do GitHub so aceita texto). Sem ele o AAPT falha no @drawable/tv_banner.
+tasks.register('generateTvBanner', Exec) {
+    workingDir rootProject.projectDir.parentFile
+    commandLine 'node', 'scripts/generate-tv-banner.cjs'
+}
+tasks.named('preBuild').configure { dependsOn 'generateTvBanner' }

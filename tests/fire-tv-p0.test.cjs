@@ -128,11 +128,12 @@ test('nativo: microfone na abertura só fora de TV; banner declarado; sem landsc
   assert.doesNotMatch(manifest, /screenOrientation/,
     'activity única celular+TV: landscape segue só em runtime no player');
 
-  const banner = fs.readFileSync(
-    path.join(REPO, 'android/app/src/main/res/drawable-xhdpi/tv_banner.png'),
-  );
-  assert.equal(banner.readUInt32BE(16), 320, 'banner largura 320');
-  assert.equal(banner.readUInt32BE(20), 180, 'banner altura 180');
+  // O PNG do banner e gerado no prebuild (scripts/generate-tv-banner.cjs):
+  // binario nao versionado, o conector do GitHub so aceita texto.
+  const bannerScript = read('scripts/generate-tv-banner.cjs');
+  assert.match(bannerScript, /tv_banner\.png/);
+  assert.match(bannerScript, /320/);
+  assert.match(bannerScript, /180/);
 });
 
 // --- 4. Media keys + MediaSession do Live ---------------------------------

@@ -70,3 +70,4 @@ data/available-tmdb-ids.runtime.json
 /tsc_output.txt
 /Play-Infinity/
 *.keystore
+android/app/src/main/res/drawable-xhdpi/tv_banner.png
