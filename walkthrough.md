@@ -11194,3 +11194,5 @@ Testes: novo tests/password-vault.test.cjs (8) + 2 guardas
 atualizadas. Validação cópia exata: tsc 0, suíte 1954 pass/0 fail/21
 skip, build ok. Sem push/deploy/bump; chave ainda não gerada — no
 envio: gerar na VPS, gravar no .env, entregar cópia ao dono guardar.
+
+- v1.5.84: gate do Android caiu uma vez com a mesma suíte verde local e no deploy (flake); re-disparo pra gerar o AAB.
