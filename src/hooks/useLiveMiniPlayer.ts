@@ -381,8 +381,9 @@ export function useLiveMiniPlayer({
       }
       setShowChannelList(false);
       if (miniPosition) {
-        const width = miniContainerRef.current?.offsetWidth || 300;
-        const height = miniContainerRef.current?.offsetHeight || 200;
+        // Idem VOD: container em tela cheia clampava o mini p/ (8,8).
+        const width = cardDimensionsRef.current.width || 300;
+        const height = cardDimensionsRef.current.height || 200;
         const maxX = Math.max(8, window.innerWidth - width - 8);
         const maxY = Math.max(8, window.innerHeight - height - 8);
         setMiniPosition({

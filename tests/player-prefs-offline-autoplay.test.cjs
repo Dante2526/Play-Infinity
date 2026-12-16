@@ -93,5 +93,5 @@ test('modal: countdown cancelável, tela de fim e prefs aplicadas sem quebrar co
   assert.doesNotMatch(modal, /loadingStageLabel\(loadingElapsedMs/, 'sem estágio duplicado sobre preto');
   assert.match(modal, /Conexão lenta/);
   // Skeleton só-com-conteúdo intacto (download offline isento)
-  assert.match(modal, /serversLoading=\{selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
+  assert.match(modal, /serversLoading=\{!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
 });

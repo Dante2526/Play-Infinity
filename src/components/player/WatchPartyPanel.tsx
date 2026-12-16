@@ -152,6 +152,11 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
   const [draft, setDraft] = useState("");
   const sendingDraftRef = useRef(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  // Chat só puxa p/ o fim se já estava perto dele ou a mensagem é
+  // própria; lendo histórico, mensagem nova vira indicador.
+  const chatNearBottomRef = useRef(true);
+  const chatSeenCountRef = useRef(0);
+  const [chatNewBelow, setChatNewBelow] = useState(0);
 
   // Draft/código digitado são da sala atual: trocar de sala limpa.
   const draftCodeRef = useRef<string | null>(null);
@@ -161,15 +166,41 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
     setDraft("");
     setJoinCode("");
     setCopied(null);
+    setChatNewBelow(0);
+    chatNearBottomRef.current = true;
+    chatSeenCountRef.current = 0;
   }, [party.code]);
 
-  // Auto-scroll do chat ao abrir/chegar mensagem (estado visual no hook).
+  const scrollChatToBottom = () => {
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    chatNearBottomRef.current = true;
+    setChatNewBelow(0);
+  };
+
+  // Auto-scroll do chat: abrir vai ao fim; mensagem nova só puxa se
+  // já estava perto do fim ou é própria — senão, indicador de novas.
   useEffect(() => {
-    if (chatVisible) {
-      const el = chatScrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+    if (!chatVisible) {
+      chatSeenCountRef.current = party.messages.length;
+      return;
     }
-  }, [chatVisible, party.messages]);
+    const previousCount = chatSeenCountRef.current;
+    chatSeenCountRef.current = party.messages.length;
+    const fresh = party.messages.slice(previousCount);
+    if (previousCount === 0 || fresh.length === 0) {
+      scrollChatToBottom();
+      return;
+    }
+    const last = fresh[fresh.length - 1];
+    if (chatNearBottomRef.current || last.uid === party.selfUid) {
+      scrollChatToBottom();
+    } else {
+      setChatNewBelow((count) => count + fresh.filter((m) => m.uid !== party.selfUid).length);
+    }
+    // scrollChatToBottom é estável o bastante p/ este efeito visual.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatVisible, party.messages, party.selfUid]);
 
   const sendDraft = async () => {
     const text = draft.trim();
@@ -193,12 +224,16 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
   const busy = party.status === "busy";
   const participants = party.room?.participants ?? [];
 
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); }, []);
   const copy = async (kind: "code" | "link", text: string | null) => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(kind);
-      setTimeout(() => setCopied(null), 2000);
+      // Re-copiar reinicia o prazo: o timer antigo nao apaga o feedback novo.
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopied(null), 2000);
     } catch {
       // Clipboard negado: o código continua visível/selecionável.
     }
@@ -216,7 +251,7 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
         <button
           type="button"
           onClick={() => { setOpen(true); setTab("chat"); }}
-          className="max-w-[260px] rounded-2xl border border-white/15 bg-black/80 px-3 py-2 text-left text-xs text-white shadow-2xl motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200 cursor-pointer"
+          className="max-w-[260px] rounded-2xl border border-white/15 bg-black/80 px-3 py-2 text-left text-xs text-white shadow-2xl animate-in fade-in duration-200 cursor-pointer"
           aria-label={`Mensagem de ${toast.name}: ${toast.text}. Abrir chat`}
         >
           <span className="font-bold text-orange-300">{toast.name}: </span>
@@ -228,7 +263,7 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
         <div
           role="region"
           aria-label="Assistir junto"
-          className="max-h-[calc(100dvh-5rem)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950 p-3.5 text-white shadow-2xl"
+          className="max-h-[calc(100dvh-5rem)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950 p-3.5 text-white shadow-2xl animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none"
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <p className="text-sm font-bold">Assistir junto</p>
@@ -266,7 +301,8 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
                   onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                   onKeyDown={(e) => {
                     e.stopPropagation();
-                    if (e.key === "Enter" && !busy) void party.join(joinCode);
+                    // Enter confirmando composição IME não envia.
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && !busy) void party.join(joinCode);
                   }}
                   placeholder="XXXX-XXXX-XXXX"
                   autoCapitalize="characters"
@@ -355,6 +391,12 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
                 <div className="mb-3">
                   <div
                     ref={chatScrollRef}
+                    onScroll={(e) => {
+                      const el = e.currentTarget;
+                      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+                      chatNearBottomRef.current = nearBottom;
+                      if (nearBottom) setChatNewBelow(0);
+                    }}
                     className="mb-2 max-h-56 space-y-2 overflow-y-auto pr-1"
                     aria-live="polite"
                     aria-label="Mensagens da sala"
@@ -384,6 +426,15 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
                       );
                     })}
                   </div>
+                  {chatNewBelow > 0 && (
+                    <button
+                      type="button"
+                      onClick={scrollChatToBottom}
+                      className="mb-2 w-full rounded-full bg-orange-600/20 px-3 py-1.5 text-xs font-bold text-orange-300 border border-orange-500/30 cursor-pointer"
+                    >
+                      {chatNewBelow} {chatNewBelow === 1 ? "nova mensagem" : "novas mensagens"} ↓
+                    </button>
+                  )}
                   {party.chatError && (
                     <p className="mb-2 text-xs leading-relaxed text-red-300" role="alert">{party.chatError}</p>
                   )}
@@ -396,7 +447,7 @@ export const WatchPartyPanel = memo(function WatchPartyPanel({ party, ui }: Watc
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => {
                         e.stopPropagation();
-                        if (e.key === "Enter") void sendDraft();
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing) void sendDraft();
                       }}
                       placeholder="Mensagem…"
                       autoComplete="off"

@@ -91,6 +91,7 @@ export function clearLocalUserData() {
     "playinfinity_history_v2",
     "playinfinity_schedule_cache",
     "playinfinity_schedule_cache_v2",
+    "playinfinity_schedule_cache_v3",
     "playinfinity_read_notifications",
     "playinfinity_download_history",
     // Flags "sujo" de sync (histórico/watched): sem limpar, a conta nova

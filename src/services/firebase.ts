@@ -2,7 +2,6 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, setPersistence, browserLocalPersistence } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
-import { getStorage } from "firebase/storage";
 
 const firebaseConfig = {
   apiKey: "AIzaSyAvv3XgTuTfUHUH8pRdRJ8XiH98uCUcSAs",
@@ -22,6 +21,6 @@ if (typeof window !== "undefined") {
   });
 }
 const db = getFirestore(app);
-const storage = getStorage(app);
-
-export { app, auth, db, storage, firebaseConfig };
+// Sem firebase/storage: nenhum consumidor usa (upload de print vai pra VPS);
+// importar aqui arrastava o SDK inteiro (~130 kB de fonte) pro bundle inicial.
+export { app, auth, db, firebaseConfig };

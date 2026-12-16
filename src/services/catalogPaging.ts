@@ -37,6 +37,23 @@ export function mergeCatalogPage<T>(blocks: T[][], keyOf: (item: T) => string): 
   return merged;
 }
 
+/**
+ * Janela de botões numerados da paginação: sempre contém a página atual,
+ * sem duplicar nem sair do intervalo. A conta inline anterior sumia com a
+ * página atual quando totalPages < 5 (3 de 3 mostrava só 1 e 2) e duplicava
+ * botões no fim da grade do Provider (total-2/total-1/total repetidos).
+ */
+export function paginationWindow(currentPage: number, totalPages: number, size = 5): number[] {
+  const total = Math.max(1, Math.floor(totalPages) || 1);
+  const current = Math.min(total, Math.max(1, Math.floor(currentPage) || 1));
+  const windowSize = Math.min(total, Math.max(1, Math.floor(size) || 1));
+  const start = Math.min(
+    Math.max(1, current - Math.floor(windowSize / 2)),
+    total - windowSize + 1,
+  );
+  return Array.from({ length: windowSize }, (_, i) => start + i);
+}
+
 /** Intercala dois blocos (séries/filmes) antes do corte, sem um engolir o outro. */
 export function interleaveCatalogBlocks<T>(a: T[], b: T[]): T[] {
   const out: T[] = [];

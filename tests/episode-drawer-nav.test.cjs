@@ -57,6 +57,6 @@ test('wiring: temporada no drawer navega; commit vai por onSeasonEpisodeChange',
   assert.match(drawer, /onClick=\{\(\) => setBrowseSeason\(\(cur\) => browseToSeason\(cur, s\)\)\}/);
   assert.doesNotMatch(drawer, /onSeasonChange\(s\)/);
   assert.match(drawer, /getSeasonDetails\(tmdbId!, browseSeason\)/);
-  assert.match(skin, /onSeasonEpisodeChange=\{onSeasonChange \? \(s, e\) => \{ setShowEpisodeDrawer\(false\); flushProgressRef\.current\(\); onSeasonChange\(s, e\); \}/);
+  assert.match(skin, /onSeasonEpisodeChange=\{onSeasonChange \? \(s, e\) => \{ if \(!canControlTransport\) return; setShowEpisodeDrawer\(false\); flushProgressRef\.current\(\); onSeasonChange\(s, e\); \}/);
   assert.doesNotMatch(skin, /onSeasonChange=\{onSeasonChange \? \(s\) => \{ setShowEpisodeDrawer\(false\)/);
 });

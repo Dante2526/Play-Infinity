@@ -124,7 +124,7 @@ export function AdminHealthMonitor() {
         key={idx}
         className={`p-4 rounded-xl border flex flex-col gap-2 ${
           encontreiProblem
-            ? "bg-amber-500/5 border-amber-500/40 hover:border-amber-500/60 animate-pulse" // destaque âmbar pulsante
+            ? "bg-amber-500/5 border-amber-500/40 hover:border-amber-500/60" // destaque âmbar estático: pulse no card inteiro fazia texto/link oscilarem
             : item.status === "ONLINE"
               ? "bg-emerald-500/5 border-emerald-500/20 hover:border-emerald-500/40"
               : item.status === "SEM_FONTE" || item.status === "NAO_CONFIRMADO"
@@ -269,7 +269,7 @@ export function AdminHealthMonitor() {
           disabled={loading}
           className="px-4 py-2 bg-blue-500 hover:bg-blue-600 disabled:opacity-50 text-white font-bold rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-blue-500/20 whitespace-nowrap shrink-0"
         >
-          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`w-4 h-4 ${loading ? "motion-safe:animate-spin" : ""}`} />
           {loading ? "Testando..." : "Testar Agora"}
         </button>
       </div>
@@ -292,7 +292,7 @@ export function AdminHealthMonitor() {
           {Array.from({ length: 10 }).map((_, idx) => (
             <div
               key={idx}
-              className="p-4 rounded-xl border border-white/5 bg-white/[0.02] flex flex-col gap-3 animate-pulse"
+              className="p-4 rounded-xl border border-white/5 bg-white/[0.02] flex flex-col gap-3 motion-safe:animate-pulse"
             >
               <div className="flex items-center justify-between">
                 <div className="h-4 w-28 bg-white/10 rounded-md" />

@@ -32,7 +32,8 @@ function peekCheck(
   return Date.now() - cached.timestamp < ttl ? cached.ok : null;
 }
 
-/** VIP já verificado (temporada, episódio 1) sem rede nova; null = desconhecido. */
+/** VIP já verificado (temporada, episódio 1) sem rede nova; null = desconhecido.
+ * Prova SÓ o E1 da temporada — não usar como listed de outro episódio (B1). */
 export function peekVipSeasonCheck(tmdb: string | number, season: string | number): boolean | null {
   return peekCheck(vipSeasonCache, `${tmdb}:${season}`, VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
 }

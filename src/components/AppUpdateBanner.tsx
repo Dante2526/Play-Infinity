@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Capacitor } from "@capacitor/core";
 import { X, Sparkles, ExternalLink, CheckCircle2, Copy, Store } from "lucide-react";
 import { StatusBar } from "../utils/statusBar";
@@ -22,6 +22,9 @@ export function AppUpdateBanner() {
   const [updateAvailable, setUpdateAvailable] = useState<AppVersionInfo | null>(null);
   const [showModal, setShowModal] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); }, []);
+  const flashCopied = () => { setCopied(true); if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); copiedTimerRef.current = setTimeout(() => setCopied(false), 8000); };
   const [isUpdatingInApp, setIsUpdatingInApp] = useState(false);
   const [isDismissed, setIsDismissed] = useState(() => {
     return safeSessionStorage.getItem("playinfinity_dismiss_update_banner") === "true";
@@ -121,8 +124,7 @@ export function AppUpdateBanner() {
       navigator.clipboard
         .writeText(url)
         .then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 8000);
+          flashCopied();
         })
         .catch(() => fallbackCopy(url));
       return;
@@ -143,8 +145,7 @@ export function AppUpdateBanner() {
       el.select();
       document.execCommand("copy");
       document.body.removeChild(el);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 8000);
+      flashCopied();
     } catch {
       setCopied(false);
     }
@@ -232,10 +233,10 @@ export function AppUpdateBanner() {
   return (
     <>
       {/* BANNER FIXADO NO TOPO */}
-      <div className="fixed top-0 left-0 right-0 z-[120] bg-gradient-to-r from-emerald-600 via-green-600 to-teal-700 text-white px-3 sm:px-4 py-2 pt-[calc(var(--pi-safe-top)+0.5rem)] shadow-2xl flex items-center justify-between gap-2.5 text-xs sm:text-sm animate-in slide-in-from-top-full duration-300">
+      <div className="fixed top-0 left-0 right-0 z-[120] bg-gradient-to-r from-emerald-600 via-green-600 to-teal-700 text-white px-3 sm:px-4 py-2 pt-[calc(var(--pi-safe-top)+0.5rem)] shadow-2xl flex items-center justify-between gap-2.5 text-xs sm:text-sm animate-in slide-in-from-top-full duration-300 motion-reduce:animate-none">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-black/25 flex items-center justify-center shrink-0">
-            <Sparkles className="w-4 h-4 text-emerald-200 animate-pulse" />
+            <Sparkles className="w-4 h-4 text-emerald-200 motion-safe:animate-pulse" />
           </div>
           <p className="truncate font-medium text-xs sm:text-sm">
             <strong className="font-bold text-emerald-100">
@@ -272,8 +273,8 @@ export function AppUpdateBanner() {
 
       {/* MODAL DE ATUALIZAÇÃO VIA GOOGLE PLAY STORE */}
       {showModal && (
-        <div className="fixed inset-0 z-[150] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-[#141414] border border-white/10 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-[0_20px_60px_-15px_rgba(0,0,0,0.9)] relative flex flex-col gap-4 text-white">
+        <div className="fixed inset-0 z-[150] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200 motion-reduce:animate-none">
+          <div className="bg-[#141414] border border-white/10 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-[0_20px_60px_-15px_rgba(0,0,0,0.9)] relative flex flex-col gap-4 text-white animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none">
             <button
               onClick={() => setShowModal(false)}
               className="absolute top-4 right-4 p-1.5 rounded-full text-neutral-400 hover:text-white hover:bg-white/10 transition-colors"

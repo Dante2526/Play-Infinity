@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Component, ErrorInfo, ReactNode } from 'react';
+import React, { useState, useEffect, useRef, Component, ErrorInfo, ReactNode } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertTriangle, Copy, Check, X, RefreshCw, Terminal, ChevronDown, ChevronUp } from 'lucide-react';
 
@@ -218,14 +218,21 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
     ].filter(Boolean).join('\n');
   };
 
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); }, []);
+  const flashCopied = () => {
+    setCopied(true);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopied(false), 2500);
+  };
+
   const handleCopy = () => {
     if (!activeError) return;
     const text = formatErrorForClipboard(activeError);
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2500);
+        flashCopied();
       }).catch(() => fallbackCopy(text));
     } else {
       fallbackCopy(text);
@@ -243,8 +250,7 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
       textarea.select();
       document.execCommand('copy');
       document.body.removeChild(textarea);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
+      flashCopied();
     } catch (e) {
       console.error('Falha ao copiar:', e);
     }
@@ -264,7 +270,7 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
           className="fixed bottom-4 left-4 z-[99999] flex items-center gap-2 px-3 py-2 bg-red-600/90 hover:bg-red-500 text-white rounded-xl shadow-lg shadow-red-600/30 text-xs font-semibold backdrop-blur-md border border-red-400/40 transition-all hover:scale-105"
           title="Clique para ver os detalhes do erro registrado"
         >
-          <AlertTriangle size={15} className="animate-pulse text-yellow-300" />
+          <AlertTriangle size={15} className="motion-safe:animate-pulse text-yellow-300" />
           <span>Ver Erro Detectado ({errorList.length})</span>
         </button>
       )}
@@ -272,7 +278,7 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
       {/* Modal Principal de Exibição do Erro */}
       <AnimatePresence>
         {isOpen && activeError && (
-          <div className="fixed inset-0 z-[999999] flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div key="global-error" className="fixed inset-0 z-[999999] flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
             {/* Backdrop com desfoque */}
             <motion.div
               initial={{ opacity: 0 }}

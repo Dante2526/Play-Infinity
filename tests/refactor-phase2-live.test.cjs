@@ -26,8 +26,14 @@ test('video e efeito gigante de reprodução continuam no modal, sem duplicaçã
   assert.equal((modalCode.match(/<video[\s>]/g) || []).length, 1);
   for (const src of [drawer, menu, controls]) {
     assert.ok(!/<video[\s>]/.test(src), 'componente presentacional não renderiza video');
-    assert.ok(!src.includes('useState') && !src.includes('useEffect'), 'presentacional sem estado/efeitos próprios');
   }
+  assert.ok(!controls.includes('useState') && !controls.includes('useEffect'), 'controles presentacionais sem estado/efeitos próprios');
+  // Drawer ganhou busca/janela/foco no canal atual (estado de UI);
+  // continua sem motor de reprodução.
+  assert.ok(!drawer.includes('startHls') && !drawer.includes('startLiveDashEngine'), 'drawer sem motor de reprodução');
+  // Menu de servidor ganhou back/clique-fora/fechar-sem-opções (efeitos de
+  // UI), mas continua sem motor de reprodução.
+  assert.ok(!menu.includes('startHls') && !menu.includes('startLiveDashEngine'), 'menu sem motor de reprodução');
   // Motor DASH saiu pro liveDashEngine na Fase 4; HLS/watchdogs ficam.
   assert.ok(modal.includes('startLiveDashEngine({'));
   assert.ok(!modal.includes('const startDash'));

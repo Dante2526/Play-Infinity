@@ -258,8 +258,8 @@ export interface CountdownStartInput {
  * Marcador de créditos validado (TheIntroDB) antecipa p/ o início real
  * dos créditos; sem marcador, só os últimos segundos reais.
  */
-export function shouldStartCountdown(input: CountdownStartInput): boolean {
-  if (!input.autoplayNext || !input.hasTarget || input.alreadyCounting || input.dismissed || input.paused) {
+export function shouldStartCountdown(input: CountdownStartInput & { buffering?: boolean }): boolean {
+  if (!input.autoplayNext || !input.hasTarget || input.alreadyCounting || input.dismissed || input.paused || input.buffering) {
     return false;
   }
   const remaining = remainingSeconds(input.currentTime, input.duration);
@@ -301,9 +301,42 @@ export function isSeekBackConfirmed(streak: number): boolean {
   return streak >= COUNTDOWN_SEEK_BACK_CONFIRM_TICKS;
 }
 
-/** Countdown ativo congela (pausa ou seek p/ trás ainda não confirmado). */
-export function shouldFreezeCountdown(input: { paused?: boolean; seekBackStreak?: number }): boolean {
-  return input.paused === true || (input.seekBackStreak ?? 0) > 0;
+/** Countdown ativo congela (pausa, buffering ou seek p/ trás não confirmado).
+ * Buffering com a posição parada não pode consumir o fim não assistido. */
+export function shouldFreezeCountdown(input: { paused?: boolean; buffering?: boolean; seekBackStreak?: number }): boolean {
+  return input.paused === true || input.buffering === true || (input.seekBackStreak ?? 0) > 0;
+}
+
+/**
+ * Segundos de parede do countdown a partir do tempo restante REAL:
+ * a 0,5x faltando 10s de vídeo são 20s de parede (contar 10 cortava
+ * metade do fim); a 2x são 5s. Nos créditos (marcador), a conta é o
+ * lead fixo em tempo de parede, mas também escalado pela rate p/ não
+ * trocar antes do trecho de créditos que o lead representa.
+ * Recalcular a cada tick/troca de rate (nunca decrementar cego).
+ */
+export function countdownSecondsForRemaining(input: {
+  remainingSec: number;
+  playbackRate?: number | null;
+  inCredits?: boolean;
+}): number {
+  const rate = typeof input.playbackRate === "number" && Number.isFinite(input.playbackRate) && input.playbackRate > 0
+    ? input.playbackRate
+    : 1;
+  const videoSec = input.inCredits
+    ? COUNTDOWN_LEAD_SECONDS
+    : Math.max(0, Number.isFinite(input.remainingSec) ? input.remainingSec : 0);
+  return Math.max(1, Math.ceil(videoSec / rate));
+}
+
+/**
+ * Cancelar o countdown vale até sair de verdade da janela final:
+ * rewind curto (faltando 13-30s) cancela a conta ativa, mas NÃO
+ * rearma o dismissed — senão o countdown renascia segundos depois
+ * contra o "Cancelar" do usuário. Rearme só faltando >30s.
+ */
+export function shouldRearmDismissedCountdown(remainingSec: number | null): boolean {
+  return remainingSec !== null && Number.isFinite(remainingSec) && remainingSec > REARM_REMAINING_SECONDS;
 }
 
 /**

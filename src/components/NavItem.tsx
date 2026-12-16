@@ -24,11 +24,17 @@ export function useNavFirePop(isActive: boolean): number {
     if (isActive && !wasActiveRef.current) {
       setBurstId((n) => n + 1);
     }
+    if (!isActive) {
+      // Troca rápida de aba: o burst da aba anterior não continua
+      // estourando ao lado do da nova (um pop por ação).
+      setBurstId(0);
+    }
     wasActiveRef.current = isActive;
   }, [isActive]);
   useEffect(() => {
     if (!burstId) return;
-    const timer = setTimeout(() => setBurstId(0), 750);
+    // Última faísca: delay 110ms + 650ms de animação = 760ms.
+    const timer = setTimeout(() => setBurstId(0), 800);
     return () => clearTimeout(timer);
   }, [burstId]);
   return burstId;
@@ -109,13 +115,13 @@ export function NavItem({
       data-active-nav={isActive ? 'true' : undefined}
       aria-current={isActive ? 'page' : undefined}
       data-tv-focusable="true"
-      className={`relative flex flex-col items-center justify-center flex-1 py-1 px-1 rounded-full transition-all duration-200 cursor-pointer select-none active:scale-95 ${
+      className={`relative flex flex-col items-center justify-center flex-1 py-1 px-1 rounded-full transition-[color,transform] duration-200 motion-reduce:transition-none cursor-pointer select-none motion-safe:active:scale-95 ${
         isActive
           ? 'text-orange-500 font-bold'
           : 'text-white/60 hover:text-white'
       }`}
     >
-      <div className={`relative p-1.5 rounded-full transition-all duration-200 ${
+      <div className={`relative p-1.5 rounded-full transition-[background-color,color,box-shadow,transform] duration-200 motion-reduce:transition-none ${
         isActive
           ? 'bg-orange-500/20 text-orange-500 shadow-[0_0_12px_rgba(234,88,12,0.35)] scale-105'
           : 'text-white/70 hover:text-white'

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useBackInterceptor } from '../../hooks/useBackInterceptor';
 import { Gauge } from 'lucide-react';
 import type { LiveQualityOption } from '../../services/liveQuality';
@@ -16,6 +16,8 @@ export interface LiveQualityMenuProps {
   effectiveHeight: number | null;
   label: string;
   onSelectQuality: (height: number | null) => void;
+  /** Pai segura o auto-hide dos controles enquanto o menu esta aberto. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const LiveQualityMenu: React.FC<LiveQualityMenuProps> = ({
@@ -24,15 +26,37 @@ export const LiveQualityMenu: React.FC<LiveQualityMenuProps> = ({
   effectiveHeight,
   label,
   onSelectQuality,
+  onOpenChange,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const setOpen = (next: boolean | ((v: boolean) => boolean)) => {
+    const value = typeof next === 'function' ? (next as (v: boolean) => boolean)(open) : next;
+    setOpenState(value);
+    if (value !== open) onOpenChange?.(value);
+  };
+  // Clique/toque fora fecha (antes so fechava escolhendo ou no voltar).
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!containerRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+    // setOpen estavel o bastante p/ este efeito (onOpenChange do pai).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
   // Voltar fecha só o menu de qualidade, não o player ao vivo.
   useBackInterceptor(open, () => setOpen(false));
+  useEffect(() => {
+    if (open && options.length < 2) setOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, options.length]);
   if (options.length < 2) return null;
   const preferredUnavailable =
     preferredHeight !== null && !options.some((o) => o.height === preferredHeight);
   return (
-    <div className="relative shrink-0">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -50,7 +74,7 @@ export const LiveQualityMenu: React.FC<LiveQualityMenuProps> = ({
         <div
           role="menu"
           aria-label="Qualidade da transmissão"
-          className="absolute bottom-11 right-0 z-50 w-52 bg-black/95 backdrop-blur-xl border border-white/10 rounded-2xl p-1.5 shadow-2xl flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2 duration-150"
+          className="absolute bottom-11 right-0 z-50 w-52 bg-black/95 border border-white/10 rounded-2xl p-1.5 shadow-2xl flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2 duration-150"
         >
           <div className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider px-2 py-1 border-b border-white/10">
             Qualidade

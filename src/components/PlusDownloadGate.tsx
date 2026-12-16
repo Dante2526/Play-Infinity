@@ -1,6 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { Crown, Download, Users, WifiOff, X } from "lucide-react";
 import { useSubscription } from "../hooks/useSubscription";
+import { auth } from "../services/firebase";
+import { readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import {
   PLUS_MONTHLY_FEE_TEXT,
   decideDownloadGate,
@@ -81,7 +83,14 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
   const { isPremium, isPlus, isVitalicio, loading } = useSubscription();
   const [showOffer, setShowOffer] = useState(false);
   const [showPaywall, setShowPaywall] = useState(false);
-  const pendingActionRef = useRef<{ action: () => void | Promise<void>; at: number } | null>(null);
+  const [paywallMounted, setPaywallMounted] = useState(false);
+  const pendingActionRef = useRef<{
+    action: () => void | Promise<void>;
+    at: number;
+    profileId: string;
+    profileKind: "adult" | "kids";
+    accountUid: string | null;
+  } | null>(null);
   const decisionRef = useRef<DownloadGateDecision>("pending");
 
   const decision = decideDownloadGate({ loading, isPremium, isPlus, isVitalicio });
@@ -96,7 +105,13 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
     } else {
       // Plano ainda confirmando: guarda a intenção; o efeito abaixo
       // executa ou oferece assim que o status resolver.
-      pendingActionRef.current = { action, at: Date.now() };
+      pendingActionRef.current = {
+        action,
+        at: Date.now(),
+        profileId: readActiveProfileId(),
+        profileKind: readActiveProfileKind(),
+        accountUid: auth.currentUser?.uid ?? null,
+      };
     }
   }, []);
 
@@ -108,6 +123,13 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
     // plano) não baixa o título anterior: o timeout de segurança do
     // useSubscription resolve em ~8s, 15s é teto generoso.
     if (Date.now() - pending.at > 15_000) return;
+    // Intenção não atravessa troca de perfil/conta: download pedido
+    // no adulto não nasce no kids (nem na conta seguinte).
+    if (pending.profileId !== readActiveProfileId() ||
+        pending.profileKind !== readActiveProfileKind() ||
+        pending.accountUid !== (auth.currentUser?.uid ?? null)) {
+      return;
+    }
     const action = pending.action;
     if (decision === "allowed") {
       void action();
@@ -128,10 +150,10 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
           <button
             type="button"
             aria-label="Fechar oferta do Plano Plus"
-            className="absolute inset-0 bg-black/80 backdrop-blur-md cursor-pointer"
+            className="absolute inset-0 bg-black/80 backdrop-blur-md cursor-pointer animate-fade-in motion-reduce:animate-none"
             onClick={() => setShowOffer(false)}
           />
-          <div className="relative w-full max-w-sm rounded-3xl bg-zinc-900 border border-purple-500/30 shadow-[0_0_50px_rgba(168,85,247,0.15)] p-6 text-center animate-in fade-in zoom-in-95 duration-200">
+          <div className="relative w-full max-w-sm rounded-3xl bg-zinc-900 border border-purple-500/30 shadow-[0_0_50px_rgba(168,85,247,0.15)] p-6 text-center animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none">
             <button
               type="button"
               onClick={() => setShowOffer(false)}
@@ -160,6 +182,7 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
               type="button"
               onClick={() => {
                 setShowOffer(false);
+                setPaywallMounted(true);
                 setShowPaywall(true);
               }}
               className="group relative w-full py-3.5 rounded-xl font-bold text-base overflow-hidden transition-all shadow-lg shadow-purple-600/20 cursor-pointer"
@@ -179,9 +202,11 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
           </div>
         </div>
       )}
-      {showPaywall && (
+      {/* Mantido montado apos a 1a abertura: desmontar junto com o
+          fechamento cortava a animacao de saida do PaywallModal. */}
+      {paywallMounted && (
         <Suspense fallback={null}>
-          <PaywallModal isOpen plan="plus" onClose={() => setShowPaywall(false)} />
+          <PaywallModal isOpen={showPaywall} plan="plus" onClose={() => setShowPaywall(false)} />
         </Suspense>
       )}
     </>

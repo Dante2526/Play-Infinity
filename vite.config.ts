@@ -46,12 +46,21 @@ export default defineConfig(() => {
       target: 'es2022',
       rollupOptions: {
         output: {
-          manualChunks: {
-            vendor_react: ['react', 'react-dom'],
-            vendor_firebase: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
-            vendor_player: ['hls.js'],
-            vendor_motion: ['motion', 'motion/react'],
-            vendor_icons: ['lucide-react']
+          // Função (não objeto): a forma objeto só casava o entry do
+          // pacote — react-dom/client + scheduler (~540 kB de fonte)
+          // caíam no chunk index e eram rebaixados a cada release
+          // (hash do index muda sempre). Aqui o vendor fica estável
+          // entre releases e o cache imutável segura.
+          // firebase/storage e messaging ficam FORA de propósito:
+          // são lazy (chunk próprio) e não podem entrar no preload.
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor_react';
+            if (/node_modules\/(firebase\/(app|auth|firestore)|@firebase\/(app|auth|firestore|util|component|logger|webchannel-wrapper)|re2js|idb)\//.test(id)) return 'vendor_firebase';
+            if (/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(id)) return 'vendor_motion';
+            if (id.includes('node_modules/lucide-react/')) return 'vendor_icons';
+            if (id.includes('node_modules/hls.js/')) return 'vendor_player';
+            return undefined;
           }
         }
       }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { X, Copy, Check, Terminal, Radio, Play, Plus, RefreshCw, Key } from "lucide-react";
 
 interface WebhookPanelModalProps {
@@ -43,10 +43,17 @@ export function WebhookPanelModal({ isOpen, onClose, onPlayItem }: WebhookPanelM
     }
   }, [isOpen]);
 
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    if (successTimerRef.current) clearTimeout(successTimerRef.current);
+  }, []);
   const copyToClipboard = (text: string, key: string) => {
     navigator.clipboard.writeText(text);
     setCopied(key);
-    setTimeout(() => setCopied(null), 2000);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopied(null), 2000);
   };
 
   const handleTestPost = async (e: React.FormEvent) => {
@@ -80,7 +87,8 @@ export function WebhookPanelModal({ isOpen, onClose, onPlayItem }: WebhookPanelM
       if (data.success) {
         setSubmitSuccess(true);
         fetchItems();
-        setTimeout(() => setSubmitSuccess(false), 3000);
+        if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = setTimeout(() => setSubmitSuccess(false), 3000);
       } else {
         setSubmitError(data.error || "Erro de autenticação ou processamento no webhook.");
       }
@@ -107,8 +115,8 @@ export function WebhookPanelModal({ isOpen, onClose, onPlayItem }: WebhookPanelM
   }'`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/80 backdrop-blur-xl animate-in fade-in duration-300">
-      <div className="relative w-full max-w-4xl bg-[#111111] border border-neutral-800 rounded-2xl md:rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[92vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/80 backdrop-blur-xl animate-in fade-in duration-300 motion-reduce:animate-none">
+      <div className="relative w-full max-w-4xl bg-[#111111] border border-neutral-800 rounded-2xl md:rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-5 border-b border-neutral-800 bg-[#161616]">
           <div className="flex items-center gap-3">
@@ -249,7 +257,7 @@ export function WebhookPanelModal({ isOpen, onClose, onPlayItem }: WebhookPanelM
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-white text-sm">Episódios Recebidos no Servidor ({items.length})</h3>
               <button onClick={fetchItems} className="text-xs text-neutral-400 hover:text-white flex items-center gap-1">
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Atualizar
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? "motion-safe:animate-spin" : ""}`} /> Atualizar
               </button>
             </div>
 

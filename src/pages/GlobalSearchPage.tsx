@@ -36,7 +36,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, getAudioHint, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";
+import { CatalogItem, checkIsCam, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";
 import { audioBadgeLabel } from "../services/availabilityHints";
 import { searchCatalog } from "../services/catalogSearch";
 import { 
@@ -147,7 +147,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
       <img 
         src={item.posterUrl || item.imageUrl} 
         alt={item.title} 
-        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
+        className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none" 
         loading="lazy" 
         decoding="async"
         onError={(e) => handlePosterError(e, item.backdropUrl)}
@@ -171,13 +171,15 @@ const SearchResultCard = React.memo(function SearchResultCard({
             </span>
           )}
         </div>
-        <span className="px-2 py-0.5 rounded bg-orange-600/90 text-[10px] font-bold text-white shadow">
-          {item.rating}
-        </span>
+        {item.rating ? (
+          <span className="px-2 py-0.5 rounded bg-orange-600/90 text-[10px] font-bold text-white shadow">
+            {item.rating}
+          </span>
+        ) : <span />}
       </div>
 
       {/* Play Overlay no Hover */}
-      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none">
         <div 
           tabIndex={0} role="button" onClick={(e) => {
             e.stopPropagation();
@@ -199,7 +201,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
               item.posterUrl
             );
           }}
-          className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center transform scale-90 group-hover:scale-100 transition-transform shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white hover:scale-110"
+          className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white motion-safe:[@media(hover:hover)]:hover:scale-110"
           title="Assistir agora"
         >
           <Play className="w-5 h-5 fill-current ml-0.5" />
@@ -211,7 +213,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
           {item.title}
         </span>
         <span className="block text-[11px] text-neutral-400 mt-0.5">
-          {item.year} • {item.genres?.[0] || (item.type === 'series' ? 'Série' : 'Filme')}
+          {[item.year, item.genres?.[0] || (item.type === 'series' ? 'Série' : 'Filme')].filter(Boolean).join(' • ')}
         </span>
       </div>
     </div>
@@ -236,7 +238,8 @@ export function GlobalSearchPage({
   React.useEffect(() => {
     if (initialQuery) setSearchQuery(initialQuery);
   }, [initialQuery, initialQueryNonce]);
-  const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv'>('all');
+  const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv' | 'anime'>('all');
+  const kidsProfile = useKidsProfile();
   const deferredQuery = React.useDeferredValue(searchQuery);
   const deferredFilter = React.useDeferredValue(activeFilter);
   const [tmdbResults, setTmdbResults] = useState<CatalogItem[]>([]);
@@ -270,7 +273,13 @@ export function GlobalSearchPage({
     setIsSearching(true);
     const timeoutId = setTimeout(async () => {
       try {
-        await searchCatalog(searchQuery, allCatalogs, controller.signal, setTmdbResults);
+        await searchCatalog(searchQuery, allCatalogs, controller.signal, setTmdbResults, (item) => {
+          // Tipo/anime/kids antes do teto de candidatos (ver catalogSearch).
+          if (activeFilter === 'movie' && item.type !== 'movie') return false;
+          if (activeFilter === 'tv' && item.type !== 'series') return false;
+          if (activeFilter === 'anime' && !item.isAnime) return false;
+          return filterForKidsProfile<CatalogItem>([item], kidsProfile).length > 0;
+        });
       } catch (err) {
         console.warn("Erro ao buscar no catálogo:", err);
       } finally {
@@ -278,15 +287,15 @@ export function GlobalSearchPage({
       }
     }, 350);
     return () => { controller.abort(); clearTimeout(timeoutId); };
-  }, [searchQuery, allCatalogs]);
+  }, [searchQuery, allCatalogs, activeFilter, kidsProfile]);
 
-  // Filtrar resultados por tipo (Todos, Filmes, Séries) usando valor diferido para manter input a 60fps
-  // Availability was confirmed by searchCatalog, including sources added after the snapshot.
-  const kidsProfile = useKidsProfile();
+  // Filtro já aplicado na busca (antes do teto); aqui só reaplica como
+  // guarda p/ troca de perfil/filtro com resultado em voo.
   const displayedResults = React.useMemo(() => {
     let list = filterForKidsProfile<CatalogItem>(tmdbResults, kidsProfile);
     if (deferredFilter === 'movie') return list.filter(i => i.type === 'movie');
     if (deferredFilter === 'tv') return list.filter(i => i.type === 'series');
+    if (deferredFilter === 'anime') return list.filter(i => i.isAnime);
     return list;
   }, [tmdbResults, deferredFilter, kidsProfile]);
 
@@ -444,6 +453,12 @@ export function GlobalSearchPage({
             >
               Séries
             </button>
+            <button
+              onClick={() => setActiveFilter('anime')}
+              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'anime' ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
+            >
+              Animes
+            </button>
           </div>
         )}
 
@@ -455,10 +470,10 @@ export function GlobalSearchPage({
               <div>
                 <h2 className="text-xl font-bold mb-6 text-white border-l-4 border-orange-500 pl-3 flex items-center gap-2">
                   <Sparkles className="w-5 h-5 text-orange-500" />
-                  Mais Buscados
+                  Sugestões do Catálogo
                 </h2>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                  {filterForKidsProfile<CatalogItem>(allCatalogs, kidsProfile).slice(0, 12).map((item, idx) => (
+                  {filterForKidsProfile<CatalogItem>(allCatalogs.filter(item => !isMediaConfirmedDead(item) && isMediaAvailable(item)), kidsProfile).slice(0, 12).map((item, idx) => (
                     <div 
                       key={`rec-${item.id}-${idx}`} 
                       tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
@@ -468,7 +483,7 @@ export function GlobalSearchPage({
                       <img 
                         src={item.posterUrl || item.imageUrl} 
                         alt={item.title} 
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
+                        className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none" 
                         loading="lazy" 
                         decoding="async"
                         onError={(e) => handlePosterError(e, item.backdropUrl)}
@@ -485,7 +500,7 @@ export function GlobalSearchPage({
                       )}
 
                       {/* Play Overlay */}
-                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none">
                         <div 
                           tabIndex={0} role="button" onClick={(e) => {
                             e.stopPropagation();
@@ -507,7 +522,7 @@ export function GlobalSearchPage({
                               item.posterUrl
                             );
                           }}
-                          className="w-11 h-11 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_15px_rgba(234,88,12,0.6)] text-white hover:scale-110"
+                          className="w-11 h-11 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_15px_rgba(234,88,12,0.6)] text-white motion-safe:[@media(hover:hover)]:hover:scale-110"
                           title="Assistir agora"
                         >
                           <Play className="w-4 h-4 fill-current ml-0.5" />

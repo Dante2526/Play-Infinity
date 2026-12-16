@@ -30,6 +30,12 @@ export interface SeriesScheduleEpisode {
 
 const FAVORITES_STORAGE_KEY = "playinfinity_user_favorites";
 
+/** Data local YYYY-MM-DD (UTC virava o dia às 21h no Brasil). */
+export function localDateString(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 // Cache singleton para evitar reconstrução desnecessária do Map a cada verificação
 let cachedCatalogItems: CatalogItem[] | null = null;
 let cachedCatalogMap: Map<number, CatalogItem> | null = null;
@@ -76,7 +82,7 @@ export const getAllCatalogItems = (): CatalogItem[] => {
       type: 'movie',
       genres: featured.genres,
       synopsis: featured.description,
-      year: parseInt(String(featured.year)) || 2026,
+      year: parseInt(String(featured.year)) || undefined,
       rating: `${featured.rating} ★`,
       duration: featured.duration,
       quality: featured.quality,
@@ -295,14 +301,22 @@ export const saveDynamicFavoriteMeta = (item: Partial<CatalogItem> & { id: numbe
       type: item.type === 'series' ? 'series' : 'movie',
       genres: item.genres || meta[id]?.genres || [],
       synopsis: item.synopsis || meta[id]?.synopsis || "Sem sinopse disponível em português.",
-      year: item.year || meta[id]?.year || new Date().getFullYear(),
-      rating: item.rating || meta[id]?.rating || "8.0 ★",
+      year: item.year || meta[id]?.year || undefined,
+      rating: item.rating || meta[id]?.rating || undefined,
       duration: item.duration || (item.type === 'series' ? "Série" : "Filme"),
-      match: item.match || meta[id]?.match || 85,
+      match: item.match || meta[id]?.match || undefined,
       playerUrl: item.playerUrl || meta[id]?.playerUrl || (item.type === 'series'
         ? `https://v1.watchplay.shop/tvshow/${tmdbId}/1/1`
         : `https://v1.watchplay.shop/movie/${tmdbId}`),
-      imdbId: item.imdbId || meta[id]?.imdbId
+      imdbId: item.imdbId || meta[id]?.imdbId,
+      // Metadados kids: sem eles o favorito dinâmico cegava o filtro do
+      // perfil criança (adulto/anime voltava como se fosse seguro).
+      adult: item.adult ?? meta[id]?.adult,
+      original_language: item.original_language || meta[id]?.original_language,
+      genre_ids: item.genre_ids || meta[id]?.genre_ids,
+      isAnime: item.isAnime ?? meta[id]?.isAnime,
+      isDorama: item.isDorama ?? meta[id]?.isDorama,
+      certification: item.certification || meta[id]?.certification
     };
     localStorage.setItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, readActiveProfileId()), JSON.stringify(meta));
   } catch {}
@@ -341,12 +355,21 @@ export const saveFavoriteTimestamps = (
 export const toggleFavorite = (itemId: number, meta?: Partial<CatalogItem>): boolean => {
   const profileId = readActiveProfileId();
   const current = getFavoriteIds(profileId);
-  const exists = current.includes(itemId);
+  const knownMeta = getStoredDynamicFavoritesMeta(profileId)[Number(itemId)];
+  // Ids são só números (legado/nuvem): filme e série de mesmo id colidem.
+  // Favoritar o outro tipo não pode DESfavoritar o primeiro em silêncio —
+  // troca o metadado conhecido para o título que o usuário acabou de pedir.
+  const typeSwap = current.includes(itemId) && !!meta?.type && !!knownMeta?.type && knownMeta.type !== meta.type;
+  const exists = current.includes(itemId) && !typeSwap;
   let updated: number[];
   
   const timestamps = getFavoriteTimestamps(profileId);
 
-  if (exists) {
+  if (typeSwap) {
+    updated = current;
+    timestamps[itemId] = Date.now();
+    if (meta) saveDynamicFavoriteMeta({ ...meta, id: itemId });
+  } else if (exists) {
     updated = current.filter(id => id !== itemId);
     delete timestamps[itemId];
     removeDynamicFavoriteMeta(itemId);
@@ -364,11 +387,17 @@ export const toggleFavorite = (itemId: number, meta?: Partial<CatalogItem>): boo
   return !exists;
 };
 
-export const isItemFavorite = (itemId: number, tmdbId?: number): boolean => {
+export const isItemFavorite = (itemId: number, tmdbId?: number, type?: 'movie' | 'series'): boolean => {
   const favs = getFavoriteIds();
-  if (favs.includes(Number(itemId))) return true;
-  if (tmdbId && favs.includes(Number(tmdbId))) return true;
-  return false;
+  const matched = favs.includes(Number(itemId)) || (!!tmdbId && favs.includes(Number(tmdbId)));
+  if (!matched) return false;
+  if (type) {
+    const meta = getStoredDynamicFavoritesMeta();
+    const known = meta[Number(itemId)] || (tmdbId ? meta[Number(tmdbId)] : undefined);
+    // Metadado conhecido de outro tipo = o favorito é do homônimo numérico.
+    if (known?.type && known.type !== type) return false;
+  }
+  return true;
 };
 
 // Constrói um CatalogItem a partir dos detalhes do TMDB (para favoritos fora do catálogo estático)
@@ -382,14 +411,17 @@ const buildCatalogItemFromTmdb = (details: TMDBDetails, type: 'movie' | 'series'
   type,
   genres: (details.genres || []).map(g => g.name),
   synopsis: details.overview || "Sem sinopse disponível em português.",
-  year: parseInt((details.release_date || details.first_air_date || "").substring(0, 4)) || 2026,
-  rating: details.vote_average ? `${details.vote_average.toFixed(1)} ★` : "8.0 ★",
+  year: parseInt((details.release_date || details.first_air_date || "").substring(0, 4)) || undefined,
+  rating: details.vote_average ? `${details.vote_average.toFixed(1)} ★` : undefined,
   duration: type === 'series' ? "Série" : "Filme",
-  match: Math.min(99, Math.max(70, Math.round((details.vote_average || 7.5) * 10))),
   playerUrl: type === 'series'
     ? `https://v1.watchplay.shop/tvshow/${details.id}/1/1`
     : `https://v1.watchplay.shop/movie/${details.id}`,
   imdbId: details.imdb_id,
+  adult: details.adult === true,
+  original_language: details.original_language,
+  genre_ids: (details.genres || []).map(g => g.id).filter(Boolean),
+  isAnime: (details.genres || []).some(g => g.id === 16) && details.original_language === 'ja',
 });
 
 // Cache para não refazer chamadas ao TMDB a cada render/abertura do perfil
@@ -405,8 +437,11 @@ export const getStaticFavoriteItems = (ids: number[]): CatalogItem[] => {
   return idsNum
     .map(id => {
       const staticItem = allItems.find(i => i.id === Number(id) || Number(i.tmdbId) === Number(id));
-      if (staticItem) return staticItem;
       const dynamicItem = dynamicMeta[Number(id)];
+      // Favorito dinâmico de outro tipo vence o estático homônimo: era o
+      // título que o usuário favoritou, não o filme/série de mesmo id.
+      if (dynamicItem && staticItem && dynamicItem.type !== staticItem.type) return dynamicItem;
+      if (staticItem) return staticItem;
       if (dynamicItem) return dynamicItem;
       return null;
     })
@@ -481,10 +516,7 @@ export async function resolveFavoriteItems(ids: number[]): Promise<CatalogItem[]
         type: 'series',
         genres: [],
         synopsis: "Sincronizando detalhes do título...",
-        year: 2024,
-        rating: "8.0 ★",
         duration: "Série",
-        match: 80,
         playerUrl: `https://v1.watchplay.shop/tvshow/${id}/1/1`
       };
       return fallbackItem;
@@ -545,7 +577,7 @@ export const getDayOfWeekFromDate = (dateStr: string): string => {
 export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): Promise<SeriesScheduleEpisode[]> => {
   const allCatalog = getAllCatalogItems();
   const idsToFetch = Array.from(new Set(favoriteIds));
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localDateString();
 
   const results: SeriesScheduleEpisode[] = [];
 
@@ -570,9 +602,9 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
           ? `https://image.tmdb.org/t/p/w500${data.poster_path}`
           : localItem?.imageUrl || "";
         const seriesBackdrop = data.backdrop_path
-          ? `https://image.tmdb.org/t/p/original${data.backdrop_path}`
+          ? `https://image.tmdb.org/t/p/w1280${data.backdrop_path}`
           : localItem?.backdropUrl || seriesPoster;
-        const provider = localItem?.provider || (data.networks?.[0]?.name || "Streaming");
+        const provider = localItem?.provider || data.networks?.[0]?.name || "";
 
         const nextEp = data.next_episode_to_air;
         const lastEp = data.last_episode_to_air;
@@ -597,9 +629,9 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
             seasonNumber: nextEp.season_number,
             episodeNumber: nextEp.episode_number,
             episodeTitle: nextEp.name || `Episódio ${nextEp.episode_number}`,
-            synopsis: nextEp.overview || "Episódio inédito com lançamento agendado oficialmente.",
+            synopsis: nextEp.overview || "",
             airDate,
-            airTime: "22:00",
+            airTime: "",
             dayOfWeek: getDayOfWeekFromDate(airDate),
             playerUrl: `https://v1.watchplay.shop/tvshow/${tmdbId}/${nextEp.season_number}/${nextEp.episode_number}`,
             tmdbId,
@@ -621,9 +653,9 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
               seasonNumber: lastEp.season_number,
               episodeNumber: lastEp.episode_number,
               episodeTitle: lastEp.name || `Episódio ${lastEp.episode_number}`,
-              synopsis: lastEp.overview || "Episódio lançado recentemente.",
+              synopsis: lastEp.overview || "",
               airDate: lastEp.air_date,
-              airTime: "22:00",
+              airTime: "",
               dayOfWeek: getDayOfWeekFromDate(lastEp.air_date),
               playerUrl: `https://v1.watchplay.shop/tvshow/${tmdbId}/${lastEp.season_number}/${lastEp.episode_number}`,
               tmdbId,
@@ -636,7 +668,7 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
         } 
         // Caso 2: Não há próximo episódio agendado (temporada finalizada ou série encerrada)
         else if (lastEp) {
-          const isEnded = data.status === 'Ended';
+          const isEnded = data.status === 'Ended' || data.status === 'Canceled';
           const status = isEnded ? 'series_ended' : 'season_ended';
           const airDate = lastEp.air_date || todayStr;
 
@@ -652,11 +684,9 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
             episodeTitle: isEnded 
               ? `T${lastEp.season_number}:E${lastEp.episode_number} - ${lastEp.name || 'Episódio Final'}`
               : `T${lastEp.season_number}:E${lastEp.episode_number} - ${lastEp.name || 'Fim de Temporada'}`,
-            synopsis: isEnded
-              ? "Todas as temporadas já foram exibidas. Esta série foi oficialmente concluída."
-              : `A Temporada ${lastEp.season_number} foi concluída. A próxima temporada está em produção e aguarda confirmação de data de estreia.`,
+            synopsis: lastEp.overview || "",
             airDate,
-            airTime: "22:00",
+            airTime: "",
             dayOfWeek: getDayOfWeekFromDate(airDate),
             playerUrl: `https://v1.watchplay.shop/tvshow/${tmdbId}/${lastEp.season_number}/${lastEp.episode_number}`,
             tmdbId,
@@ -690,7 +720,7 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
 
 // Obter episódios com fallback síncrono inicial + cache dinâmico do TMDB
 export const getScheduleForFavorites = (favoriteIds: number[]): SeriesScheduleEpisode[] => {
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localDateString();
   const episodes: SeriesScheduleEpisode[] = [];
   const addedIds = new Set<string>();
 
@@ -717,9 +747,10 @@ export const getScheduleForFavorites = (favoriteIds: number[]): SeriesScheduleEp
 
   // 2. Mescla com os episódios dinâmicos salvos no cache do TMDB
   try {
-    const cached = localStorage.getItem("playinfinity_schedule_cache_v2");
+    const cached = localStorage.getItem("playinfinity_schedule_cache_v3");
     if (cached) {
-      const dynamicList: SeriesScheduleEpisode[] = JSON.parse(cached);
+      const parsedCache = JSON.parse(cached);
+      const dynamicList: SeriesScheduleEpisode[] = Array.isArray(parsedCache) ? parsedCache : parsedCache?.episodes;
       if (Array.isArray(dynamicList)) {
         dynamicList.forEach(ep => {
           const isFav = favoriteIds.includes(ep.seriesId) || (ep.tmdbId ? favoriteIds.includes(ep.tmdbId) : false);
@@ -730,6 +761,8 @@ export const getScheduleForFavorites = (favoriteIds: number[]): SeriesScheduleEp
                 status = 'today';
               } else if (ep.airDate < todayStr) {
                 status = 'released';
+              } else {
+                status = 'upcoming';
               }
             }
             episodes.push({

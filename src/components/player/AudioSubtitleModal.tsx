@@ -12,6 +12,7 @@ import type { useSubtitleCues } from "../../hooks/useSubtitleCues";
 import { SubtitleAppearanceControls } from "./SubtitleAppearanceControls";
 import type { SubtitleAppearance } from "../../utils/subtitleAppearance";
 import type { SubtitleScaleMode } from "../../utils/subtitleSync";
+import { serverBadgeForAudio } from "../../services/playerServers";
 
 // Modal de áudio (servidores) e legendas, com sincronia.
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -25,6 +26,10 @@ interface AudioSubtitleModalProps {
   serversLoading?: boolean;
   activeServerKey: string;
   onServerChange: NetflixPlayerSkinProps['onServerChange'];
+  /** Guest de watch party: troca de servidor é do anfitrião. A skin já
+   * passa onServerChange undefined pro guest; a prop é o sinal explícito
+   * quando disponível. */
+  watchPartyGuest?: boolean;
   selectedServerBtnRef: React.RefObject<HTMLButtonElement | null>;
   selectedSubtitle: ReturnType<typeof useSubtitleCues>['selectedSubtitle'];
   chooseSubtitle: ReturnType<typeof useSubtitleCues>['chooseSubtitle'];
@@ -57,6 +62,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   serversLoading = false,
   activeServerKey,
   onServerChange,
+  watchPartyGuest = false,
   selectedServerBtnRef,
   selectedSubtitle,
   chooseSubtitle,
@@ -79,6 +85,10 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   onSubtitleAppearanceChange,
 }: AudioSubtitleModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // Sem onServerChange (guest: a skin zera o handler) a lista continua
+  // visível com badges, mas a troca fica desabilitada com explicação —
+  // clique no-op silencioso parecia botão quebrado.
+  const serverChangeDisabled = watchPartyGuest || !onServerChange;
   // Escape/Voltar TV fecha só este modal (trap gerenciado), nunca o player.
   useFocusTrap(dialogRef, {
     active: showAudioSubtitleModal,
@@ -134,7 +144,12 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
               <Volume2 className="w-3.5 h-3.5 text-neutral-400" />
               Áudio / Servidor
             </h4>
-            <div role="radiogroup" aria-label="Servidores de áudio" aria-busy={serversLoading} className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+            {serverChangeDisabled && !serversLoading && (
+              <p role="note" className="text-[11px] text-neutral-400 px-0.5">
+                Você está como convidado — o anfitrião controla o servidor.
+              </p>
+            )}
+            <div role="radiogroup" aria-label="Servidores de áudio" aria-busy={serversLoading} aria-disabled={serverChangeDisabled || undefined} className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
               {serversLoading ? (
                 <>
                   {[0, 1, 2, 3].map((i) => (
@@ -155,15 +170,21 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                 </p>
               ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
+                // Badge derivado do áudio conhecido deste título
+                // (health/hints via knownServerAudio do modal): sem
+                // prova não afirma dublado (A1).
+                const badge = serverBadgeForAudio(srv.badge, srv.audio);
                 return (
                   <button
                     key={srv.key}
                     role="radio"
+                    disabled={serverChangeDisabled}
+                    aria-disabled={serverChangeDisabled || undefined}
                     aria-checked={isSelected}
-                    aria-label={`Servidor ${srv.label || srv.name || srv.key}${srv.badge ? `, ${srv.badge}` : ""}${isSelected ? ", selecionado" : ""}`}
+                    aria-label={`Servidor ${srv.label || srv.name || srv.key}${badge ? `, ${badge}` : ""}${isSelected ? ", selecionado" : ""}`}
                     ref={isSelected ? selectedServerBtnRef : null}
-                    onClick={() => onServerChange?.(srv.key)}
-                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${
+                    onClick={() => { if (!serverChangeDisabled) onServerChange?.(srv.key); }}
+                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${serverChangeDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"} ${
                       isSelected
                         ? "bg-white text-black font-bold border-white shadow-lg shadow-white/20"
                         : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
@@ -171,9 +192,9 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                   >
                     <div className="flex flex-col pr-2 min-w-0">
                       <span className="font-medium truncate">{srv.label || srv.name || srv.key}</span>
-                      {srv.badge && (
+                      {badge && (
                         <span className={`text-[10px] line-clamp-1 ${isSelected ? "text-neutral-700" : "text-neutral-400"}`}>
-                          {srv.badge}
+                          {badge}
                         </span>
                       )}
                     </div>

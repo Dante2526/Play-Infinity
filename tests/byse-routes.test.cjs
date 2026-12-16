@@ -86,3 +86,25 @@ test('a valid cold source taking longer than six seconds is not reported unavail
   assert.equal(response.status,200);const result=await response.json();assert.equal(result.fileId,'cold-film');assert.equal(result.source,'vizer');
  }finally{local.closeAllConnections();await new Promise(r=>local.close(r));}
 });
+
+test('episódio sem fonte no Byse: 404 definitivo, sem segundo scrape de refresh',async()=>{
+ const app=express(),tickets=api.createByseTickets(crypto.randomBytes(32));
+ let sourceCalls=0;
+ app.use(api.createByseRouter({
+  tickets:()=>tickets,
+  sources:async()=>{sourceCalls++;return []},
+  resolve:async()=>{throw Error('should not resolve')},
+  fetch:async()=>new Response('x')
+ }));
+ const local=app.listen(0,'127.0.0.1');await new Promise(r=>local.once('listening',r));
+ try{
+  const response=await nativeFetch(`http://127.0.0.1:${local.address().port}/api/byse-resolve?id=15260&s=7&e=25`);
+  assert.equal(response.status,404,'sem fonte é ausência definitiva, não 502 transitório');
+  const body=await response.json();
+  assert.equal(body.success,false);
+  assert.equal(body.reason,'byse_no_source');
+  assert.equal(sourceCalls,1,'discovery vazia não repete scrape com refresh');
+  const iframe=await nativeFetch(`http://127.0.0.1:${local.address().port}/api/byse-proxy-iframe?id=15260&s=7&e=25`);
+  assert.equal(iframe.status,404);
+ }finally{local.closeAllConnections();await new Promise(r=>local.close(r));}
+});

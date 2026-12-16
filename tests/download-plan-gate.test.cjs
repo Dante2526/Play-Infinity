@@ -82,7 +82,7 @@ test('guarda de fonte: todos os gatilhos passam pela trava', () => {
   assert.match(details, /\{downloadGateModal\}/);
 
   const downloads = read('src/pages/DownloadsPage.tsx');
-  assert.match(downloads, /guardDownload\(\(\) => triggerDirectDownload/); // re-download
+  assert.match(downloads, /guardDownload\(\(\) => \{ triggerDirectDownload/); // re-download
   assert.match(downloads, /guardDownload\(\(\) => \{ void downloadTravelItemNow/);
   assert.match(downloads, /status === "expired"\) guardDownload\(renew\)/);
   // Reproduzir o já baixado NÃO é travado.
@@ -106,7 +106,7 @@ test('guarda de fonte: card oferece o Plus e CTA abre o paywall em modo upgrade'
   assert.match(card, /Plano Plus/);
   assert.match(card, /offline, sem internet/);
   assert.match(card, /PLUS_MONTHLY_FEE_TEXT/);
-  assert.match(card, /<PaywallModal isOpen plan="plus"/);
+  assert.match(card, /<PaywallModal isOpen=\{showPaywall\} plan="plus"/);
   // Loading: ação guardada resolve quando o plano confirmar.
   assert.match(card, /pendingActionRef/);
 });

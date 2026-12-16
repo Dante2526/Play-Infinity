@@ -48,29 +48,70 @@ export function decideBackAction(ctx: BackContext): BackAction {
   return "minimize-app";
 }
 
-// --- Interceptores de voltar (LIFO: o overlay mais recente é o dono) ---
+// --- Interceptores de voltar (prioridade fixa, LIFO dentro dela) ---
+// Overlay aberto (drawer/modal/trap) > expandido > player: registrar
+// o expandido DEPOIS do overlay (expandir com drawer aberto) não pode
+// fazer o voltar colapsar a tela antes de fechar o overlay.
+export type BackInterceptorPriority = "overlay" | "expanded" | "player";
+const BACK_PRIORITY_RANK: Record<BackInterceptorPriority, number> = {
+  overlay: 3,
+  expanded: 2,
+  player: 1,
+};
 type BackInterceptor = () => boolean;
-const backInterceptors: BackInterceptor[] = [];
+const backInterceptors: Array<{ fn: BackInterceptor; priority: BackInterceptorPriority }> = [];
 
-/** Registra um dono temporário do voltar; retorna o unregister. */
-export function registerBackInterceptor(fn: BackInterceptor): () => void {
-  backInterceptors.push(fn);
+/** Registra um dono temporário do voltar; retorna o unregister.
+ * Default "overlay" (focus-trap/drawer/modais históricos). */
+export function registerBackInterceptor(
+  fn: BackInterceptor,
+  priority: BackInterceptorPriority = "overlay",
+): () => void {
+  const entry = { fn, priority };
+  backInterceptors.push(entry);
   return () => {
-    const i = backInterceptors.lastIndexOf(fn);
+    const i = backInterceptors.lastIndexOf(entry);
     if (i >= 0) backInterceptors.splice(i, 1);
   };
 }
 
-/** true se algum interceptor consumiu o voltar (um só, o mais recente). */
+/** true se algum interceptor consumiu o voltar (maior prioridade;
+ * empate = mais recente). */
 export function runBackInterceptors(): boolean {
-  for (let i = backInterceptors.length - 1; i >= 0; i--) {
+  const ordered = backInterceptors
+    .map((entry, index) => ({ ...entry, index }))
+    .sort((a, b) => BACK_PRIORITY_RANK[b.priority] - BACK_PRIORITY_RANK[a.priority] || b.index - a.index);
+  for (const entry of ordered) {
     try {
-      if (backInterceptors[i]()) return true;
+      if (entry.fn()) return true;
     } catch {
       // Interceptor quebrado não pode travar o voltar do app inteiro.
     }
   }
   return false;
+}
+
+// --- Buffering prolongado com ticks de status (posição congelada) ---
+// Tick de status renova o "sinal real" e o watchdog de ausência nunca
+// dispara: aviso âmbar eterno. Sem avanço de posição tocando/online:
+// nudge aos 45s e fallback (caminho sync-stale) aos 60s, com
+// orçamento de 2 ações por episódio de stall.
+export const BUFFERING_STALL_NUDGE_MS = 45_000;
+export const BUFFERING_STALL_FALLBACK_MS = 60_000;
+
+export function decideBufferingStallAction(input: {
+  bufferingMs: number;
+  actionsTaken: number;
+  paused?: boolean;
+  online?: boolean;
+  guest?: boolean;
+  externalPlayer?: boolean;
+}): "nudge" | "fallback" | null {
+  if (input.paused || input.online === false || input.guest || input.externalPlayer) return null;
+  if (!Number.isFinite(input.bufferingMs)) return null;
+  if (input.actionsTaken <= 0 && input.bufferingMs >= BUFFERING_STALL_NUDGE_MS) return "nudge";
+  if (input.actionsTaken === 1 && input.bufferingMs >= BUFFERING_STALL_FALLBACK_MS) return "fallback";
+  return null;
 }
 
 // --- Estado da casca publicado pelos players p/ o App decidir o voltar ---

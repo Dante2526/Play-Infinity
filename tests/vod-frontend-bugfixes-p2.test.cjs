@@ -198,7 +198,7 @@ test('temporada anterior não vaza; total desconhecido não é chute 8', () => {
 });
 
 test('atalhos inativos atrás de menus; fileId null com TTL', () => {
-  assert.match(skin(), /if \(showAudioSubtitleModal \|\| showEpisodeDrawer \|\| showSpeedMenu \|\| showShortcutsHelp\) return;/);
+  assert.match(skin(), /if \(showAudioSubtitleModal \|\| showEpisodeDrawer \|\| showSpeedMenu \|\| showShortcutsHelp \|\| modalOverlayOpen\) return;/);
   const fileIds = read('src/hooks/useProviderFileIds.ts');
   assert.match(fileIds, /FILE_ID_NULL_TTL_MS = 60_000/);
   assert.match(fileIds, /isFreshNull\(key\)/);

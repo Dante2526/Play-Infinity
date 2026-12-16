@@ -225,7 +225,9 @@ export function selectNewEpisodeCandidates(
     limit?: number;
   },
 ): NewEpisodeCandidate[] {
-  const today = options?.today || new Date().toISOString().split("T")[0];
+  const nowLocal = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const today = options?.today || `${nowLocal.getFullYear()}-${pad(nowLocal.getMonth() + 1)}-${pad(nowLocal.getDate())}`;
   const maxAgeDays = options?.maxAgeDays ?? NEW_EPISODES_MAX_AGE_DAYS;
   const limit = options?.limit ?? NEW_EPISODES_LIMIT;
   const oldest = (() => {

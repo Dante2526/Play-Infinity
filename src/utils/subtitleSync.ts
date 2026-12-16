@@ -127,6 +127,22 @@ export function shouldPropagateOffsetToSeason(offsetSeconds: number): boolean {
     && Math.abs(offsetSeconds) <= MAX_SEASON_PROPAGATED_OFFSET_SECONDS;
 }
 
+/**
+ * O que fazer com a chave da temporada ao ajustar o offset do episódio:
+ * - pequeno (≠0): propaga;
+ * - grande ou zero do EPISÓDIO: só não propaga ("keep") — apagar a
+ *   chave destruía o offset aprendido da temporada por um ajuste
+ *   local/zerar deste episódio;
+ * - "clear" só no reset explícito da temporada.
+ */
+export function decideSeasonOffsetWrite(
+  offsetSeconds: number,
+  opts?: { explicitSeasonReset?: boolean },
+): "propagate" | "keep" | "clear" {
+  if (opts?.explicitSeasonReset) return "clear";
+  return shouldPropagateOffsetToSeason(offsetSeconds) ? "propagate" : "keep";
+}
+
 /** Offset de temporada restaurável: legado grande (> teto) não volta. */
 export function seasonOffsetToRestore(raw: unknown): number | null {
   if (raw === null || raw === undefined || String(raw).trim() === "") return null;

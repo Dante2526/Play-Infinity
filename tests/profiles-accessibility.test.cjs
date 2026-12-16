@@ -63,7 +63,7 @@ const a11y = loadProduction(
 
 const subtitle = loadProduction(
   'src/utils/subtitleAppearance.ts',
-  ['FONT_SIZES', 'BACKGROUNDS', 'FONT_SIZE_CSS', 'sanitizeSubtitleAppearance', 'subtitleAppearanceStyle', 'DEFAULT_SUBTITLE_APPEARANCE'],
+  ['FONT_SIZES', 'BACKGROUNDS', 'FONT_SIZE_CSS', 'FONT_SIZE_FACTOR', 'sanitizeSubtitleAppearance', 'subtitleFontSizeCss', 'subtitleAppearanceStyle', 'DEFAULT_SUBTITLE_APPEARANCE'],
   {},
 );
 

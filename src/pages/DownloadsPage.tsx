@@ -16,7 +16,11 @@ import {
   CheckCircle2,
   Plane,
   RefreshCw,
-  AlertTriangle
+  AlertTriangle,
+  X,
+  ArrowUp,
+  ArrowDown,
+  Subtitles
 } from "lucide-react";
 import {
   getDownloadHistory,
@@ -26,6 +30,10 @@ import {
   getOfflineBlob,
   triggerDirectDownload,
   getActiveDownloads,
+  reconcileInterruptedDownloads,
+  cancelActiveDownload,
+  reorderQueuedDownload,
+  retryOfflineSubtitle,
   ActiveDownload,
   DownloadHistoryItem
 } from "../services/downloadService";
@@ -34,7 +42,7 @@ import { OnPlayHandler } from "../types";
 import { BidirectionalProgressBar } from "../components/BidirectionalProgressBar";
 import { useDownloadPlanGate } from "../components/PlusDownloadGate";
 import { useKidsProfile } from "../hooks/useKidsProfile";
-import { isDownloadVisibleToProfile, readActiveProfileId } from "../services/profileScope";
+import { isDownloadVisibleToProfile, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import {
   addToTravelQueue,
   downloadTravelItemNow,
@@ -133,6 +141,24 @@ export function DownloadsPage({
     setTravelWarnings(getTravelWarnings());
   };
 
+  // Abertura: registro sem blob e sem download ativo (app morto no
+  // meio) vira interrompido/externo — nunca "Preparando..." eterno.
+  useEffect(() => {
+    setDownloadHistory(reconcileInterruptedDownloads());
+  }, []);
+
+  const [retryingSubtitleId, setRetryingSubtitleId] = useState<string | null>(null);
+  const handleRetrySubtitle = async (item: DownloadHistoryItem) => {
+    if (!visibleToMe(item.profileId) || retryingSubtitleId) return;
+    setRetryingSubtitleId(item.id);
+    try {
+      await retryOfflineSubtitle(item.id);
+      setDownloadHistory(getDownloadHistory());
+    } finally {
+      setRetryingSubtitleId(null);
+    }
+  };
+
   // Escuta atualizações do histórico de downloads
   useEffect(() => {
     const updateHistory = (e: any) => {
@@ -190,7 +216,9 @@ export function DownloadsPage({
 
   const handleRedownload = (historyItem: DownloadHistoryItem) => {
     if (!visibleToMe(historyItem.profileId)) return;
-    guardDownload(() => triggerDirectDownload(historyItem.directDownloadUrl, historyItem.fileName, {
+    const intentProfileId = readActiveProfileId();
+    const intentProfileKind = readActiveProfileKind();
+    guardDownload(() => { triggerDirectDownload(historyItem.directDownloadUrl, historyItem.fileName, {
       tmdbId: historyItem.tmdbId,
       title: historyItem.title,
       type: historyItem.type,
@@ -201,8 +229,10 @@ export function DownloadsPage({
       quality: historyItem.quality,
       profileId: historyItem.profileId,
       isAnime: historyItem.isAnime,
-      audio: historyItem.audio
-    }));
+      audio: historyItem.audio,
+      intentProfileId,
+      intentProfileKind
+    }); });
   };
 
   const handleItemClick = (item: DownloadHistoryItem) => {
@@ -242,8 +272,8 @@ export function DownloadsPage({
 
     setIsPreparingPlay(item.id);
     try {
-      // Tenta ler blob do IndexedDB (web) ou registro com webviewUrl (mobile nativo)
-      const stored = await getOfflineBlob(item.id);
+      // Cópia incompatível conhecida: streaming direto, sem erro local.
+      const stored = item.downloadState === "incompatible" ? null : await getOfflineBlob(item.id);
       if (stored) {
         // Em mobile nativo: usa webviewUrl (file:// convertido) direto no <video>
         // Em web: usa URL.createObjectURL(blob) que cria blob URL no parent document
@@ -417,6 +447,43 @@ export function DownloadsPage({
                 <span className="text-xs font-semibold text-neutral-400 block">
                   {activeDownloadLabel(visibleActiveDownload)}
                 </span>
+                {(visibleActiveDownload.status === "queued" ||
+                  visibleActiveDownload.status === "starting" ||
+                  visibleActiveDownload.status === "downloading") && (
+                  <span className="mt-2 flex items-center justify-end gap-1.5">
+                    {visibleActiveDownload.status === "queued" && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => reorderQueuedDownload(visibleActiveDownload.id, -1)}
+                          className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-neutral-300 border border-white/10 cursor-pointer"
+                          title="Subir na fila"
+                          aria-label={`Subir ${visibleActiveDownload.title} na fila`}
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => reorderQueuedDownload(visibleActiveDownload.id, 1)}
+                          className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-neutral-300 border border-white/10 cursor-pointer"
+                          title="Descer na fila"
+                          aria-label={`Descer ${visibleActiveDownload.title} na fila`}
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => cancelActiveDownload(visibleActiveDownload.id)}
+                      className="px-3 py-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/25 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      title="Cancelar download (o card fica para baixar de novo)"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Cancelar
+                    </button>
+                  </span>
+                )}
                 {visibleActiveDownload.status !== "external" && visibleActiveDownload.status !== "queued" && (
                   <span className="font-mono font-black text-xl text-emerald-400">
                     {Math.round(visibleActiveDownload.progress)}%
@@ -735,10 +802,29 @@ export function DownloadsPage({
                                 </span>
                               )}
                             </span>
-                          ) : (
-                            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[9px] font-bold flex items-center gap-0.5 animate-pulse">
+                          ) : isCurrentlyDownloading ? (
+                            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[9px] font-bold flex items-center gap-0.5 motion-safe:animate-pulse">
                               <Clock className="w-2.5 h-2.5" />
                               Preparando offline...
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded-full bg-red-500/10 text-red-300 border border-red-500/25 text-[9px] font-bold flex items-center gap-0.5">
+                              <AlertTriangle className="w-2.5 h-2.5" />
+                              {item.downloadState === "external"
+                                ? "Baixado pelo navegador (sem offline no site)"
+                                : item.downloadState === "incompatible"
+                                  ? "Formato não reproduz neste aparelho"
+                                  : item.downloadState === "no-space"
+                                    ? "Sem espaço livre no aparelho"
+                                    : item.downloadState === "too-large"
+                                      ? "Arquivo grande demais p/ este aparelho"
+                                      : "Download interrompido"}
+                            </span>
+                          )}
+                          {item.hasOfflineBlob && item.subtitleState === "missing" && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/25 text-[9px] font-bold flex items-center gap-0.5">
+                              <Subtitles className="w-2.5 h-2.5" />
+                              Sem legenda offline
                             </span>
                           )}
                         </div>
@@ -778,6 +864,22 @@ export function DownloadsPage({
                         <span>Viagem</span>
                       </button>
 
+                      {item.hasOfflineBlob && item.subtitleState === "missing" && (
+                        <button
+                          onClick={() => void handleRetrySubtitle(item)}
+                          disabled={retryingSubtitleId === item.id}
+                          className="px-4 py-2 rounded-xl bg-amber-600/15 hover:bg-amber-600/25 text-amber-300 border border-amber-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-60"
+                          title="Buscar só a legenda offline (sem re-baixar o vídeo)"
+                        >
+                          {retryingSubtitleId === item.id ? (
+                            <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
+                          ) : (
+                            <Subtitles className="w-3.5 h-3.5" />
+                          )}
+                          <span>Legenda</span>
+                        </button>
+                      )}
+
                       {/* Baixar Novamente */}
                       <button
                         onClick={() => handleRedownload(item)}
@@ -786,11 +888,17 @@ export function DownloadsPage({
                         title={isNativeApp ? "Baixar novamente dentro do app (offline)" : "Baixar novamente o arquivo .mp4 no seu aparelho"}
                       >
                         {isCurrentlyDownloading ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-400" />
+                          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-orange-400" />
                         ) : (
                           <Download className="w-3.5 h-3.5" />
                         )}
-                        <span>{isCurrentlyDownloading ? "Baixando..." : (isNativeApp ? "Baixar no App" : "Baixar MP4")}</span>
+                        <span>{isCurrentlyDownloading
+                          ? "Baixando..."
+                          : item.downloadState === "interrupted" || item.downloadState === "no-space"
+                            ? "Baixar novamente"
+                            : item.downloadState === "incompatible"
+                              ? "Baixar outra fonte"
+                              : (isNativeApp ? "Baixar no App" : "Baixar MP4")}</span>
                       </button>
 
                       {/* Remover do Histórico */}

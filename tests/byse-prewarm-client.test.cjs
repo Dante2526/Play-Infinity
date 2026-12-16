@@ -254,3 +254,27 @@ test('fiação do item 5 na Home: idle, seleção limitada e gate de SmartTV', (
   assert.match(service, /BYSE_PREWARM_TTL_MS = 2 \* 60 \* 60 \* 1000/);
   assert.ok(!/20 \* 60 \* 1000/.test(service), 'TTL antigo de 20min removido');
 });
+
+test('404 definitivo entra no cache negativo: hover repetido não re-dispara byse-resolve', async () => {
+  assert.equal(api.BYSE_PREWARM_NEGATIVE_TTL_MS, 10 * 60 * 1000);
+  const first = api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 25, debounceMs: 0, priority: 'low' });
+  await tick();
+  assert.equal(calls.length, 1);
+  calls[0].resolve({ ok: false, status: 404, json: async () => ({ success: false, reason: 'byse_no_source' }) });
+  assert.equal(await first, 'failed');
+  assert.equal(await api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 25, debounceMs: 0, priority: 'low' }), 'failed');
+  await tick();
+  assert.equal(calls.length, 1, 'segundo hover usa o cache negativo, sem nova requisição');
+});
+
+test('502 transitório NÃO entra no cache negativo: próxima intenção tenta de novo', async () => {
+  const first = api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 24, debounceMs: 0, priority: 'low' });
+  await tick();
+  calls[0].resolve({ ok: false, status: 502, json: async () => ({ success: false }) });
+  assert.equal(await first, 'failed');
+  const second = api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 24, debounceMs: 0, priority: 'low' });
+  await tick();
+  assert.equal(calls.length, 2);
+  calls[1].resolve(okResponse());
+  assert.equal(await second, 'warmed');
+});

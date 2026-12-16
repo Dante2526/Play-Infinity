@@ -83,7 +83,7 @@ test('trava: smart só usa cache do dono logado; troca de conta reseta o hook', 
   // Troca de conta: dono anterior é o uidRef OU o dono do cache inicial
   // (hook montado já na conta B com cache da A) — reset + limpa cache.
   assert.match(hook, /const previousUid = uidRef\.current \?\? initialCache\?\.uid \?\? null;/);
-  assert.match(hook, /if \(previousUid && previousUid !== user\.uid\) \{[\s\S]{0,700}setIsPlus\(false\);[\s\S]{0,200}clearCachedSubscription\(\);\s*\}/);
+  assert.match(hook, /if \(previousUid && previousUid !== user\.uid\) \{[\s\S]{0,900}setIsPlus\(false\);[\s\S]{0,300}clearCachedSubscription\(\);\s*\}/);
   assert.match(hook, /uid: uidRef\.current,\s*\n\s*expiresAt: status\.expiresAt,/);
   // Ação pendente do gate expira (não baixa título anterior).
   const gate = read('src/components/PlusDownloadGate.tsx');

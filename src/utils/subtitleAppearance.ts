@@ -73,8 +73,35 @@ const FONT_SIZE_CSS: Record<SubtitleFontSize, string> = {
  * skin (transparente + sombra forte); com fundo, a sombra sai e entra
  * padding/raio para o bloco acompanhar o texto.
  */
+const FONT_SIZE_FACTOR: Record<SubtitleFontSize, number> = {
+  small: 0.85,
+  medium: 1,
+  large: 1.25,
+  xlarge: 1.5,
+  xxlarge: 1.9,
+};
+
+/**
+ * Fonte escala pelo CONTAINER em telas pequenas (mini ~320px/PiP):
+ * o clamp por vw tinha piso de 18px e a legenda dominava o mini.
+ * Container >= 560px (ou desconhecido) mantém o clamp histórico.
+ */
+export function subtitleFontSizeCss(
+  prefs: SubtitleAppearance,
+  containerWidthPx?: number | null,
+): string {
+  const clean = sanitizeSubtitleAppearance(prefs);
+  const width = typeof containerWidthPx === "number" && Number.isFinite(containerWidthPx)
+    ? containerWidthPx
+    : 0;
+  if (width <= 0 || width >= 560) return FONT_SIZE_CSS[clean.fontSize];
+  const px = Math.round(Math.min(34, Math.max(10, width * 0.045 * FONT_SIZE_FACTOR[clean.fontSize])));
+  return `${px}px`;
+}
+
 export function subtitleAppearanceStyle(
   prefs: SubtitleAppearance,
+  containerWidthPx?: number | null,
 ): React.CSSProperties {
   const clean = sanitizeSubtitleAppearance(prefs);
   const background =
@@ -87,7 +114,7 @@ export function subtitleAppearanceStyle(
     display: "inline-block",
     background,
     color: "#fff",
-    fontSize: FONT_SIZE_CSS[clean.fontSize],
+    fontSize: subtitleFontSizeCss(clean, containerWidthPx),
     fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
     fontWeight: 700,
     padding: clean.background === "none" ? "0" : "0.12em 0.45em",

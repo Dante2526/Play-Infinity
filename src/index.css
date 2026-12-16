@@ -419,3 +419,91 @@ html.pi-high-contrast *:focus-visible {
     opacity: 0;
   }
 }
+
+/* ==========================================================================
+   Entrada de modais/toasts/menus (animate-in + modificadores).
+   O app usa a sintaxe do tailwindcss-animate em ~85 lugares, mas o
+   plugin nunca foi instalado nem as classes definidas: modal, toast e
+   menu abriam secos, sem animação nenhuma. Definição própria, sem
+   dependência nova. Anima as propriedades individuais translate/scale
+   (não transform) pra compor com o -translate-x-1/2 de centralização
+   dos toasts sem sobrescrevê-lo; WebView antiga sem suporte a essas
+   propriedades degrada pra fade puro, sem quebrar layout.
+   ========================================================================== */
+@keyframes pi-enter {
+  from {
+    opacity: var(--pi-enter-opacity, 1);
+    translate: var(--pi-enter-x, 0) var(--pi-enter-y, 0);
+    scale: var(--pi-enter-scale, 1);
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes pi-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pi-scale-up {
+  from { opacity: 0; scale: 0.95; }
+  to { opacity: 1; scale: 1; }
+}
+
+.animate-in {
+  animation: pi-enter var(--pi-enter-duration, 200ms) ease-out both;
+}
+.animate-fade-in {
+  animation: pi-fade-in 200ms ease-out both;
+}
+.animate-scale-up {
+  animation: pi-scale-up 200ms ease-out both;
+}
+
+/* duration-* do Tailwind só mexe em transition-duration; aqui a mesma
+   classe também define a duração da animação de entrada. */
+.animate-in.duration-75 { --pi-enter-duration: 75ms; }
+.animate-in.duration-150 { --pi-enter-duration: 150ms; }
+.animate-in.duration-200 { --pi-enter-duration: 200ms; }
+.animate-in.duration-250 { --pi-enter-duration: 250ms; }
+.animate-in.duration-300 { --pi-enter-duration: 300ms; }
+.animate-in.duration-500 { --pi-enter-duration: 500ms; }
+.animate-in.duration-700 { --pi-enter-duration: 700ms; }
+.animate-in.duration-1000 { --pi-enter-duration: 1000ms; }
+
+.animate-in.fade-in { --pi-enter-opacity: 0; }
+.animate-in.zoom-in { --pi-enter-scale: 0.9; }
+.animate-in.zoom-in-95 { --pi-enter-scale: 0.95; }
+.animate-in.slide-in-from-top { --pi-enter-y: -100%; }
+.animate-in.slide-in-from-top-2 { --pi-enter-y: -0.5rem; }
+.animate-in.slide-in-from-top-3 { --pi-enter-y: -0.75rem; }
+.animate-in.slide-in-from-top-4 { --pi-enter-y: -1rem; }
+.animate-in.slide-in-from-top-full { --pi-enter-y: -100%; }
+.animate-in.slide-in-from-bottom-2 { --pi-enter-y: 0.5rem; }
+.animate-in.slide-in-from-bottom-3 { --pi-enter-y: 0.75rem; }
+.animate-in.slide-in-from-bottom-4 { --pi-enter-y: 1rem; }
+.animate-in.slide-in-from-bottom-5 { --pi-enter-y: 1.25rem; }
+.animate-in.slide-in-from-bottom-6 { --pi-enter-y: 1.5rem; }
+.animate-in.slide-in-from-right { --pi-enter-x: 100%; }
+.animate-in.slide-in-from-right-4 { --pi-enter-x: 1rem; }
+.animate-in.slide-in-from-left { --pi-enter-x: -100%; }
+.animate-in.slide-in-from-left-4 { --pi-enter-x: -1rem; }
+
+/* Movimento reduzido: entrada vira aparição imediata (sem depender do
+   motion-reduce:animate-none de cada uso) e os loops decorativos
+   param. Spinner de carregamento continua, só mais lento onde o
+   componente já trata; aqui ele não é desligado pra não fingir que
+   travou. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-in,
+  .animate-fade-in,
+  .animate-scale-up,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
+    animation: none;
+  }
+}

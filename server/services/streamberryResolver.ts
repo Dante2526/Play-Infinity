@@ -68,8 +68,8 @@ export interface StreamberryStreamResolution {
   referer?: string;
   origin?: string;
   title?: string;
-  /** Áudio desconhecido é reportado como "leg" (conservador), com `audioUnknown`. */
-  audio: "dub" | "leg";
+  /** Áudio desconhecido é "unknown" (B2), nunca convertido em legendado. */
+  audio: "dub" | "leg" | "unknown";
   audioUnknown?: boolean;
   resolvedAt: number;
   failureKind?: StreamberryFailureKind;
@@ -782,7 +782,7 @@ function recordVidaraRateLimited(): void {
     {
       available: false,
       provider: "vidara",
-      audio: "leg",
+      audio: "unknown",
       audioUnknown: true,
       resolvedAt: now,
       failureKind: "transient",
@@ -1043,7 +1043,7 @@ export async function resolveStreamberryProviderStream(opts: {
       available: false,
       provider: opts.provider,
       // Falha nunca afirma dublagem.
-      audio: "leg",
+      audio: "unknown",
       audioUnknown: true,
       resolvedAt: Date.now(),
       failureKind: "transient",
@@ -1139,7 +1139,7 @@ export async function resolveStreamberryProviderStream(opts: {
             origin: winner.extracted.origin,
             referer: winner.extracted.referer,
             title: cat.title || opts.name,
-            audio: winner.cand.audio === "dub" ? "dub" : "leg",
+            audio: winner.cand.audio,
             ...(winner.cand.audio === "unknown" ? { audioUnknown: true } : {}),
             resolvedAt: Date.now(),
           };
@@ -1199,7 +1199,7 @@ export function rewriteStreamberryPlaylist(
 export function buildStreamberryWrapperHtml(
   proxiedManifestUrl: string,
   initialTime: number,
-  audio: "dub" | "leg",
+  audio: "dub" | "leg" | "unknown",
   label: string
 ): string {
   const safeStreamUrl = JSON.stringify(proxiedManifestUrl).replace(/</g, "\\u003c");

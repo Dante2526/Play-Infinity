@@ -48,7 +48,7 @@ test('card sem transition-all (layout por frame) e palco com ref do FLIP', () =>
   assert.ok(!/flex flex-col transition-all/.test(modal));
   assert.match(modal, /ref=\{stageRef\}/);
   assert.match(modal, /ref=\{cardRef\}/);
-  assert.match(modal, /animateFlipFrom\(stage, prev\.rect\)/);
+  assert.match(modal, /animateFlipFrom\(stage, visualFirstRect \?\? prev\.rect\)/);
   assert.match(modal, /animatePlayerEntrance\(cardRef\.current\)/);
 });
 

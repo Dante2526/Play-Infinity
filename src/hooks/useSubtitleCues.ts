@@ -3,7 +3,7 @@ import { parseVtt, findActiveSubtitleText, computeSnapOffsetToSpeech, clampSubti
 import {
   isSubtitleScaleMode,
   seasonOffsetToRestore,
-  shouldPropagateOffsetToSeason,
+  decideSeasonOffsetWrite,
   subtitleOffsetStorageKey as buildSubtitleOffsetStorageKey,
   subtitleScaleForMode,
   subtitleSeasonOffsetStorageKey as buildSubtitleSeasonOffsetStorageKey,
@@ -165,11 +165,13 @@ export function useSubtitleCues({
           localStorage.setItem(subtitleOffsetStorageKey, String(rounded));
         }
         if (subtitleSeasonOffsetKey) {
-          // Propagação p/ temporada só p/ offset pequeno: correção
-          // grande é daquele episódio/servidor, não da temporada.
-          if (shouldPropagateOffsetToSeason(rounded)) {
+          // Propagação p/ temporada só p/ offset pequeno; grande/zero
+          // deste episódio só não propaga — nunca apaga o offset
+          // aprendido da temporada (só reset explícito dela apaga).
+          const seasonWrite = decideSeasonOffsetWrite(rounded);
+          if (seasonWrite === "propagate") {
             localStorage.setItem(subtitleSeasonOffsetKey, String(rounded));
-          } else {
+          } else if (seasonWrite === "clear") {
             localStorage.removeItem(subtitleSeasonOffsetKey);
           }
         }

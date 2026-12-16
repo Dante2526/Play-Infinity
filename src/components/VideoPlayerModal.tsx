@@ -4,10 +4,10 @@ import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPaus
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
-import { getSavedEpisodeResume, getItemPlayback, savePlaybackProgress } from "../services/playbackHistory";
+import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress } from "../services/playbackHistory";
 import {
   classifyPendingSeekTick,
   coldResumePosition,
@@ -42,7 +42,7 @@ export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
 import { checkIsCam } from "../utils/mediaUtils";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, normalizeVisibleServerKey, filterServersWithContent, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, preferredServerStorageKey, normalizeVisibleServerKey, filterServersWithContent, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -55,7 +55,7 @@ import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
-import { getOfflineEpisodeIndex } from "../services/downloadService";
+import { getOfflineEpisodeIndex, markDownloadIncompatible } from "../services/downloadService";
 import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
@@ -65,7 +65,7 @@ import { getDetails, resolveCardIdentity, searchMulti, TMDBDetails, Season } fro
 import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
 import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
-import { rankPlaybackServers, playbackHealthState, ServerHealthMap } from "../services/playbackHealth";
+import { rankPlaybackServers, playbackHealthState, isPlaybackHealthExpired, ServerHealthMap } from "../services/playbackHealth";
 import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
 import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
@@ -216,7 +216,7 @@ export function VideoPlayerModal({
   const [slowConnection, setSlowConnection] = useState(false);
   const slowConnectionRef = useRef(false);
   const setSlow = useCallback((v: boolean) => { if (slowConnectionRef.current !== v) { slowConnectionRef.current = v; setSlowConnection(v); } }, []);
-  const [autoplayCountdown, setAutoplayCountdown] = useState<{ season: number; episode: number; isNextSeason: boolean; secondsLeft: number; identity: string } | null>(null);
+  const [autoplayCountdown, setAutoplayCountdown] = useState<{ season: number; episode: number; isNextSeason: boolean; secondsLeft: number; identity: string; playbackRate?: number } | null>(null);
   const [showEndScreen, setShowEndScreen] = useState(false);
   const autoplayCountdownRef = useRef<typeof autoplayCountdown>(null);
   autoplayCountdownRef.current = autoplayCountdown;
@@ -251,6 +251,9 @@ export function VideoPlayerModal({
   // player p/ publicar/seguir a do anfitrião.
   const watchPartyRoleRef = useRef<string | null>(null);
   const kidsSwitchNoticeForRef = useRef<string>("");
+  // Sequência da verificação kids da sala: só a troca mais recente
+  // pode aplicar — resposta tardia de título anterior não sobrescreve.
+  const kidsSwitchSeqRef = useRef(0);
   const lastPlaybackRateRef = useRef(1);
   const lastSeekBackRef = useRef<{ at: number; remainingSec: number } | null>(null);
   const setCountdownFrozenStable = (v: boolean) => {
@@ -267,7 +270,7 @@ export function VideoPlayerModal({
     () => mergeSkipSegments(markerSkipSegments, providerIntro),
     [markerSkipSegments, providerIntro],
   );
-  const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined) => void>(() => {});
+  const maybeNearEndRef = useRef<(currentTime: number, duration: number, isPaused: boolean | undefined, isBuffering?: boolean, playbackRate?: number) => void>(() => {});
   const finishTransitionRef = useRef<(outcome: TransitionOutcome) => void>(() => {});
   const episodeNavHandlersRef = useRef<{ handleEpisodeChange: (n: number) => Promise<void>; handleSeasonChange: (n: number, ep?: number) => Promise<void> } | null>(null);
   const prepareNextEpisodeRef = useRef<(target: { season: number; episode: number }) => void>(() => {});
@@ -357,6 +360,19 @@ export function VideoPlayerModal({
   // dono). Conclusão sem evidência também marca: libera a lista histórica,
   // sem skeleton eterno. Cancelamento/troca de episódio não marca a antiga.
   const [startupVerifiedIdentity, setStartupVerifiedIdentity] = useState<string>('');
+  const startupVerifiedIdentityRef = useRef('');
+  startupVerifiedIdentityRef.current = startupVerifiedIdentity;
+  // Último servidor que CONFIRMOU reprodução neste conteúdo (+posição):
+  // troca manual que falha volta p/ ele antes da ordem genérica.
+  const lastConfirmedServerRef = useRef<{ identity: string; key: string; positionSec: number; at: number } | null>(null);
+  // Troca manual em voo a partir de fonte confirmada: se a nova falhar
+  // antes de confirmar, o fallback prioriza o retorno a ela (1x).
+  const manualSwitchReturnRef = useRef<{ identity: string; fromKey: string; toKey: string; positionSec: number; at: number } | null>(null);
+  // Pausa capturada antes da troca manual: reaplicada na fonte nova
+  // até tick pausado confirmar (pendingPause da skin expirava na troca).
+  const pendingManualPauseRef = useRef<{ identity: string; serverKey: string; requestedAtMs: number; lastSentAtMs: number } | null>(null);
+  const errorRef = useRef<string | null>(null);
+  errorRef.current = error;
   // Controle de visibilidade do iframe: oculta o iframe nativo (com botões feios/gigantes) até o vídeo começar a rodar
   const [iframeVisible, setIframeVisible] = useState<boolean>(false);
   // Frame atual declarou morte (WATCHPLAY_ERROR interno): safety timers de
@@ -386,7 +402,23 @@ export function VideoPlayerModal({
     }
   });
   const [isIntroActive, setIsIntroActive] = useState<boolean>(false);
-  const [skipNotice, setSkipNotice] = useState<string | null>(null);
+  const [skipNotice, setSkipNoticeRaw] = useState<string | null>(null);
+  const [skipNoticeNonce, setSkipNoticeNonce] = useState(0);
+  // Dono unico do prazo do skipNotice (4s): cada notice novo cancela o
+  // timer anterior via cleanup — inclusive texto identico repetido
+  // (nonce), que nao re-dispararia um efeito chaveado so pelo texto.
+  // Antes cada site agendava o proprio setTimeout sem cancelar: pular
+  // abertura e logo depois recap fazia o timer do primeiro apagar o
+  // segundo no meio.
+  const setSkipNotice = useCallback((value: React.SetStateAction<string | null>) => {
+    setSkipNoticeRaw(value);
+    setSkipNoticeNonce((n) => n + 1);
+  }, []);
+  useEffect(() => {
+    if (!skipNotice) return;
+    const timer = setTimeout(() => setSkipNoticeRaw(null), 4000);
+    return () => clearTimeout(timer);
+  }, [skipNotice, skipNoticeNonce]);
   const [lastSkippedSeconds, setLastSkippedSeconds] = useState<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   // Referência do <video> local (playback offline: blob:/capacitor:// baixado no app).
@@ -521,8 +553,13 @@ export function VideoPlayerModal({
     const nativeInvolved =
       (expanding && willUseNativeFullscreen()) ||
       (collapsing && Boolean(prev?.fullscreen || isFullscreen || document.fullscreenElement));
-    // Alternar de novo no meio: cancela a anterior (sem transform
-    // residual) antes de medir o layout final.
+    // Alternar de novo no meio: o First do novo FLIP e o rect VISUAL
+    // atual (com transform da animacao em curso), nao o layout assentado
+    // anterior — usar o assentado fazia o palco saltar p/ ele e animar
+    // de la. Captura antes de cancelar (cancelar apaga o transform).
+    const visualFirstRect = prev && (expanding || collapsing) && expandAnimationRef.current
+      ? (() => { const r = stage.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; })()
+      : null;
     if (prev && (expanding || collapsing)) {
       entranceAnimationRef.current?.cancel();
       entranceAnimationRef.current = null;
@@ -536,7 +573,7 @@ export function VideoPlayerModal({
       !prev.mini && !isMiniPlayer && !prev.pip && !isNativePiP &&
       !nativeInvolved
     ) {
-      const animation = animateFlipFrom(stage, prev.rect);
+      const animation = animateFlipFrom(stage, visualFirstRect ?? prev.rect);
       if (animation) {
         expandAnimationRef.current = animation;
         setIsExpandAnimating(true);
@@ -581,7 +618,18 @@ export function VideoPlayerModal({
   // meio) invalida os rects do FLIP: cancela e assenta no layout final.
   useEffect(() => {
     if (!isOpen) return;
-    const cancel = () => cancelExpandAnimation();
+    const cancel = () => {
+      cancelExpandAnimation();
+      // Rect assentado anterior fica invalido apos resize/rotacao:
+      // atualiza p/ o layout atual (flags preservadas) em vez de o
+      // proximo expandir/recolher partir de um rect de outra geometria.
+      const prevLayout = prevStageLayoutRef.current;
+      const stage = stageRef.current;
+      if (prevLayout && stage) {
+        const r = stage.getBoundingClientRect();
+        prevStageLayoutRef.current = { ...prevLayout, rect: { left: r.left, top: r.top, width: r.width, height: r.height } };
+      }
+    };
     window.addEventListener("resize", cancel);
     window.addEventListener("orientationchange", cancel);
     return () => {
@@ -1214,7 +1262,7 @@ export function VideoPlayerModal({
     return registerBackInterceptor(() => {
       void setPlayerExpandedRef.current?.(false);
       return true;
-    });
+    }, "expanded");
   }, [isOpen, isExpanded, isMiniPlayer, isNativePiP]);
 
   // Fechamento por QUALQUER caminho (X, voltar, paywall, troca de
@@ -1299,7 +1347,8 @@ export function VideoPlayerModal({
   // têm badge sem "dublado" mesmo tocando cópia dublada e a voz
   // trocava de servidor à toa.
   const knownServerAudio = (serverKey: string): 'dub' | 'leg' | 'unknown' =>
-    (serverHealth.identity === healthIdentity
+    // Health expirado não prova áudio (M2): badge/voz caem pros hints.
+    (serverHealth.identity === healthIdentity && !isPlaybackHealthExpired(serverHealth.servers[serverKey])
       ? serverHealth.servers[serverKey]?.audio
       : undefined) ??
     (startupHints.identity === healthIdentity
@@ -1548,12 +1597,15 @@ export function VideoPlayerModal({
       : null;
     const useOffline = isOfflineMediaRef.current ||
       (typeof navigator !== 'undefined' && navigator.onLine === false);
-    if (useOffline && offlineIndex && Object.keys(offlineIndex).length > 0) {
+    if (useOffline) {
+      // Sem próximo baixado (índice vazio inclusive): sem alvo — antes
+      // caía no episódio online e o countdown em modo avião avançava
+      // p/ um episódio que só terminaria em erro de rede.
       return nextEpisodeTarget({
         season, episode,
         episodeNumbers: nav.episodeNumbers,
         availableSeasons: nav.availableSeasons,
-        offlineIndex,
+        offlineIndex: offlineIndex ?? {},
       });
     }
     if (nav.episodeNumbers.length) {
@@ -1608,7 +1660,7 @@ export function VideoPlayerModal({
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     let capturedHealth: ServerHealthMap | undefined;
     preparePlaybackStartup(
-      { id, type: 'tv', season: target.season, episode: target.episode, keys: serversRef.current.map(srv => srv.key), preferred: selectedServerKey, userPreferred: true, name: cleanName },
+      { id, type: 'tv', season: target.season, episode: target.episode, keys: serversRef.current.map(srv => srv.key), preferred: selectedServerKey, userPreferred: false, preferenceStrength: 'continuity', name: cleanName },
       controller.signal,
       health => { capturedHealth = health; },
     ).then(result => {
@@ -1641,7 +1693,7 @@ export function VideoPlayerModal({
   // Tick de perto-do-fim (status do player): marcador de créditos opcional,
   // warm/prepare adaptativos por tempo restante real e countdown só nos
   // últimos segundos reais (ou no início real dos créditos, com marcador).
-  const maybeNearEnd = (currentTime: number, duration: number, isPaused: boolean | undefined) => {
+  const maybeNearEnd = (currentTime: number, duration: number, isPaused: boolean | undefined, isBuffering?: boolean, playbackRate?: number) => {
     if (!isOpen || !isSeries || error) return;
     const tickRemaining = remainingSeconds(currentTime, duration);
     const nowMs = Date.now();
@@ -1708,8 +1760,15 @@ export function VideoPlayerModal({
       seekBackStreakRef.current = 0;
       lastSeekBackRef.current = { at: nowMs, remainingSec: remaining };
       handledEndedKeyRef.current = "";
-      if (countdownDismissedForRef.current === nextEpisodeIdentityKey) countdownDismissedForRef.current = "";
-      setNextCardLatchKey((prev) => (prev === nextEpisodeIdentityKey ? "" : prev));
+      // Rewind curto cancela a conta, mas o "Cancelar" só rearma
+      // faltando >30s (senão o countdown renascia contra o usuário).
+      const dismissedHere = countdownDismissedForRef.current === nextEpisodeIdentityKey;
+      if (dismissedHere && shouldRearmDismissedCountdown(remaining)) {
+        countdownDismissedForRef.current = "";
+      }
+      if (!dismissedHere || shouldRearmDismissedCountdown(remaining)) {
+        setNextCardLatchKey((prev) => (prev === nextEpisodeIdentityKey ? "" : prev));
+      }
       if (autoplayCountdownRef.current) setAutoplayCountdown(null);
       setCountdownFrozenStable(false);
     }
@@ -1766,14 +1825,30 @@ export function VideoPlayerModal({
     if (autoplayCountdownRef.current) {
       setCountdownFrozenStable(shouldFreezeCountdown({
         paused: isPaused === true,
+        buffering: isBuffering === true,
         seekBackStreak: seekBackStreakRef.current,
       }));
-      // Retomou já bem perto do fim: a conta nunca fica maior que o
-      // tempo real restante (só ajusta p/ baixo, sem reiniciar).
-      if (isPaused !== true && remaining <= COUNTDOWN_LEAD_SECONDS) {
-        const cap = Math.max(1, Math.ceil(remaining));
-        if (autoplayCountdownRef.current.secondsLeft > cap) {
-          setAutoplayCountdown((prev) => (prev && prev.secondsLeft > cap ? { ...prev, secondsLeft: cap } : prev));
+      // Conta deriva do restante REAL / rate: buffering congela (acima)
+      // e rate<1 não corta o fim; trocar a rate recalcula na hora.
+      // Nos créditos (restante > lead), só a troca de rate reescala a
+      // conta em curso (recalcular absoluto resetaria p/ o lead).
+      if (isPaused !== true && isBuffering !== true) {
+        const rate = playbackRate && playbackRate > 0 ? playbackRate : lastPlaybackRateRef.current;
+        if (remaining <= COUNTDOWN_LEAD_SECONDS) {
+          const target = countdownSecondsForRemaining({ remainingSec: remaining, playbackRate: rate });
+          if (autoplayCountdownRef.current.secondsLeft !== target ||
+              autoplayCountdownRef.current.playbackRate !== rate) {
+            setAutoplayCountdown((prev) => (prev ? { ...prev, secondsLeft: target, playbackRate: rate } : prev));
+          }
+        } else {
+          const prevRate = autoplayCountdownRef.current.playbackRate;
+          if (prevRate && rate && Math.abs(prevRate - rate) > 0.01) {
+            setAutoplayCountdown((prev) => (prev ? {
+              ...prev,
+              secondsLeft: Math.max(1, Math.ceil(prev.secondsLeft * prevRate / rate)),
+              playbackRate: rate,
+            } : prev));
+          }
         }
       }
     }
@@ -1786,13 +1861,17 @@ export function VideoPlayerModal({
       // do guest avançaria o episódio dele sozinho, fora de sincronia.
       dismissed: countdownDismissedForRef.current === nextEpisodeIdentityKey || watchPartyRoleRef.current === "guest",
       paused: isPaused === true,
+      buffering: isBuffering === true,
       hasTarget: true,
       creditsStartSec: creditsMarkerRef.current.startSec,
     })) {
-      const secondsLeft = remaining <= COUNTDOWN_LEAD_SECONDS
-        ? Math.max(1, Math.ceil(remaining))
-        : COUNTDOWN_LEAD_SECONDS;
-      setAutoplayCountdown({ ...target, secondsLeft, identity: nextEpisodeIdentityKey });
+      const rate = playbackRate && playbackRate > 0 ? playbackRate : lastPlaybackRateRef.current;
+      const secondsLeft = countdownSecondsForRemaining({
+        remainingSec: remaining,
+        playbackRate: rate,
+        inCredits: remaining > COUNTDOWN_LEAD_SECONDS,
+      });
+      setAutoplayCountdown({ ...target, secondsLeft, identity: nextEpisodeIdentityKey, playbackRate: rate });
       setNextCardLatchKey(nextEpisodeIdentityKey);
       setCountdownFrozenStable(false);
       setShowEndScreen(false);
@@ -1876,8 +1955,38 @@ export function VideoPlayerModal({
     // Fonte Download já é a cópia local tocando: clicar nela não
     // recarrega nem vira preferência de servidor.
     if (serverKey === "srv_download") return;
+    // Validar ANTES de qualquer mutação: chave fora da lista = no-op
+    // total (epoch/plano/preferência/posição intactos).
+    const srv = servers.find(s => s.key === serverKey);
+    if (!srv) return;
+    // Clicar no servidor já selecionado (manual, sem erro) não
+    // recarrega a mesma fonte; retry automático/erro explícito segue.
+    if (!automatic && serverKey === selectedServerKeyRef.current && !errorRef.current &&
+        playbackConfirmedRef.current) return;
+    // Intenção pausado/tocando capturada ANTES da troca manual: fonte
+    // nova não retoma tocando quem estava pausado. Fallback automático
+    // de fonte tocando segue inalterado.
+    const wasPausedManual = !automatic && (
+      pausedAtRef.current !== null ||
+      (hasPlayedRef.current && lastAdvanceRef.current.playing === false)
+    );
+    // Troca manual a partir de fonte confirmada: se a nova falhar
+    // antes de confirmar, o fallback volta p/ ela primeiro.
+    if (!automatic) {
+      const confirmed = lastConfirmedServerRef.current;
+      manualSwitchReturnRef.current = confirmed &&
+        confirmed.identity === healthIdentityRef.current &&
+        confirmed.key !== serverKey
+        ? { identity: confirmed.identity, fromKey: confirmed.key, toKey: serverKey, positionSec: confirmedResumePosition(), at: Date.now() }
+        : null;
+    }
     const selectionEpoch = ++serverSelectionEpochRef.current;
+    const startupWasPending = startupVerifiedIdentityRef.current !== healthIdentityRef.current;
     startupControllerRef.current?.abort();
+    // Abortar a verificação no meio da troca não deixa o seletor em
+    // skeleton p/ sempre: marca verificada com a evidência já obtida
+    // (hints/health parciais seguem valendo no filtro).
+    if (startupWasPending) setStartupVerifiedIdentity(healthIdentityRef.current);
     if(!automatic){
       startupPlanRef.current=null;
       // Escolha manual recomeça a cascata: sem resetar, uma expansão já
@@ -1888,9 +1997,9 @@ export function VideoPlayerModal({
       // Escolha manual do servidor: orçamento de reload recomeça.
       reloadBudgetRef.current = createReloadBudget();
       const persistableKey = normalizeVisibleServerKey(serverKey, servers);
-      if (isSeries && tmdbId && persistableKey) {
+      if (tmdbId && persistableKey) {
         try {
-          localStorage.setItem(`preferred_server_${tmdbId}`, persistableKey);
+          localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), persistableKey);
         } catch {}
       }
     }
@@ -1910,8 +2019,6 @@ export function VideoPlayerModal({
     });
     hasSeekedInitialTimeRef.current = false; // Permite resumir do momento do erro
     setSelectedServerKey(serverKey);
-    const srv = servers.find(s => s.key === serverKey);
-    if (!srv) return;
     transitionEpochRef.current = Date.now();
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
@@ -1923,12 +2030,16 @@ export function VideoPlayerModal({
     metadataStartedRef.current = false;
     // Fonte nova: relógio de pausa longa da anterior não vale (renew/
     // watchdog de retomada disparariam contra um play que nem começou).
-    hasPlayedRef.current = false;
-    pausedAtRef.current = null;
+    hasPlayedRef.current = wasPausedManual ? hasPlayedRef.current : false;
+    pausedAtRef.current = wasPausedManual ? (pausedAtRef.current ?? Date.now()) : null;
+    pendingManualPauseRef.current = wasPausedManual
+      ? { identity: healthIdentityRef.current, serverKey, requestedAtMs: Date.now(), lastSentAtMs: 0 }
+      : null;
     clearAutoplayCandidate();
     setAwaitingGesture(false);
     setIframeVisible(false);
     setError(null);
+    setSlow(false);
 
     let newUrl: string;
     if (serverKey === "srv_mixdrop" && tmdbId) {
@@ -1969,6 +2080,20 @@ export function VideoPlayerModal({
   const pausedAtRef = useRef<number | null>(null);
 
   const handleSilentFallback = useCallback(async () => {
+    // Troca manual que falhou antes de confirmar: volta primeiro ao
+    // servidor que estava tocando (posição preservada), não à ordem
+    // genérica. Uma vez só — se ele também falhar, cascata normal.
+    const manualReturn = manualSwitchReturnRef.current;
+    if (manualReturn && manualReturn.identity === healthIdentityRef.current &&
+        manualReturn.toKey === selectedServerKey && !playbackConfirmedRef.current &&
+        servers.some(s => s.key === manualReturn.fromKey)) {
+      manualSwitchReturnRef.current = null;
+      fallbackAttemptsRef.current.add(selectedServerKey);
+      fallbackAttemptsRef.current.delete(manualReturn.fromKey);
+      console.warn(`[VideoPlayerModal] Troca manual falhou; voltando ao servidor que estava tocando (${manualReturn.fromKey}).`);
+      void handleServerSwitch(manualReturn.fromKey, true);
+      return;
+    }
     const plan=startupPlanRef.current;
     if(plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current) {
       if(fallbackAttemptsRef.current.has(selectedServerKey))return;
@@ -2108,6 +2233,7 @@ export function VideoPlayerModal({
   // graça, aí sim é falha real e o fallback age (se o bloqueio voltar,
   // o botão reaparece e o fallback não pune).
   const handleGesturePlay = useCallback(() => {
+    pendingManualPauseRef.current = null;
     clearAutoplayCandidate();
     setAwaitingGesture(false);
     const epoch = transitionEpochRef.current;
@@ -2349,8 +2475,11 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (!isOpen) return;
     const onIntent = (event: MessageEvent) => {
-      if (event.source !== window || isOfflineMediaRef.current) return;
+      if (event.source !== window) return;
       const type = event.data?.type;
+      // PLAY explícito da skin cancela a pausa preservada da troca manual.
+      if (type === "PLAY" || type === "TOGGLE_PLAY") pendingManualPauseRef.current = null;
+      if (isOfflineMediaRef.current) return;
       if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
         armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
       }
@@ -2595,6 +2724,23 @@ export function VideoPlayerModal({
       userSeekedRef.current = false;
       const savedItem = lookupSavedPlayback(targetSeason, targetEpisode);
       const coldSavedTime = isFiniteSec(initialTime) && initialTime > 0 ? initialTime : 0;
+      // "Reassistir do início" (Continue/Detalhes): initialTime=0
+      // explícito com ponto salvo neste episódio/filme = intenção de
+      // restart até o 1º save confirmado perto do início (a
+      // anti-regressão do histórico não ressuscita o ponto antigo).
+      if (initialTime === 0 && savedItem && !savedItem.completed &&
+          savedItem.currentTime > 120 &&
+          (!isSeries || (Number(savedItem.season ?? targetSeason) === targetSeason &&
+            Number(savedItem.episode ?? targetEpisode) === targetEpisode))) {
+        markExplicitRestartIntent({
+          id: effectiveMovieId || tmdbId || resolvedId,
+          tmdbId: effectiveMovieId || tmdbId || undefined,
+          type: isSeries ? "series" : "movie",
+          season: isSeries ? targetSeason : undefined,
+          episode: isSeries ? targetEpisode : undefined,
+          profileId: sessionProfileIdRef.current,
+        });
+      }
       const coldCompleted = coldSavedTime > 0 && !!savedItem &&
         Math.abs(savedItem.currentTime - coldSavedTime) <= 15 &&
         (savedItem.completed || isCompletedPosition(savedItem.currentTime, savedItem.duration));
@@ -2641,7 +2787,7 @@ export function VideoPlayerModal({
           // Sem prepareStartup no offline: marca verificado pra o seletor
           // não ficar em skeleton eterno (lista histórica liberada).
           setStartupVerifiedIdentity(`${isSeries ? 'tv' : 'movie'}:${String(effectiveMovieId || tmdbId || resolvedId)}:${isSeries ? `${targetSeason}:${targetEpisode}` : ''}`);
-          setSelectedServerKey("srv_mixdrop");
+          setSelectedServerKey("srv_download");
           setUrlInput(defaultUrl);
           handleExtract(defaultUrl);
           return;
@@ -2669,10 +2815,10 @@ export function VideoPlayerModal({
           (title && title.toUpperCase().includes("HOMEM-ARANHA: UM NOVO DIA"));
 
         let prefServer: string | undefined = undefined;
-        if (isSeries && tmdbId) {
+        if (tmdbId) {
           try {
             prefServer = normalizeVisibleServerKey(
-              localStorage.getItem(`preferred_server_${tmdbId}`),
+              localStorage.getItem(preferredServerStorageKey(tmdbId, isSeries)),
               eligibleServerList
             );
           } catch (e) { }
@@ -2958,6 +3104,23 @@ export function VideoPlayerModal({
           // Pausa quebra a continuidade p/ fins de orçamento de reload.
           playbackConfirmedAtRef.current = 0;
         }
+        // Pausa capturada na troca manual: reaplica na fonte nova até
+        // tick pausado confirmar (TTL 30s; PLAY explícito limpa).
+        {
+          const pendingPause = pendingManualPauseRef.current;
+          if (pendingPause) {
+            if (pendingPause.identity !== healthIdentityRef.current ||
+                pendingPause.serverKey !== selectedServerKey ||
+                Date.now() - pendingPause.requestedAtMs > 30_000 ||
+                isPaused === true) {
+              pendingManualPauseRef.current = null;
+            } else if (isPaused === false && Date.now() - pendingPause.lastSentAtMs >= 400) {
+              pendingPause.lastSentAtMs = Date.now();
+              const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
+              target?.postMessage({ type: "PAUSE" }, "*");
+            }
+          }
+        }
         if (isFiniteSec(data.playbackRate) && data.playbackRate > 0) {
           lastPlaybackRateRef.current = data.playbackRate;
         }
@@ -3009,7 +3172,7 @@ export function VideoPlayerModal({
         // episódio + countdown nos últimos segundos. Deduplicado por alvo
         // dentro do helper; duration inválida degrada p/ nada.
         if (hasValidIncoming && incomingDuration !== null) {
-          maybeNearEndRef.current(incomingTime, incomingDuration, isPaused);
+          maybeNearEndRef.current(incomingTime, incomingDuration, isPaused, data.buffering === true, isFiniteSec(data.playbackRate) && data.playbackRate > 0 ? data.playbackRate : undefined);
         }
         // Frente C: avanço real do relógio alimenta o aviso de conexão
         // lenta; rate/volume só persistem DEPOIS de aplicar as prefs salvas
@@ -3139,7 +3302,13 @@ export function VideoPlayerModal({
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             }
           }
-          if (isOfflineMediaRef.current) {
+          // Troca manual pausada: metadata da fonte nova não autoplaya.
+          const manualPausePending = pendingManualPauseRef.current?.identity === healthIdentityRef.current &&
+            pendingManualPauseRef.current?.serverKey === selectedServerKey;
+          if (manualPausePending) {
+            const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
+            target?.postMessage({ type: "PAUSE" }, "*");
+          } else if (isOfflineMediaRef.current) {
             window.postMessage({ type: "PLAY" }, "*");
           } else if (isPaused !== false) {
             iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
@@ -3164,6 +3333,33 @@ export function VideoPlayerModal({
 
             playbackConfirmedRef.current = true;
             playbackConfirmedAtRef.current = Date.now();
+            // Reprodução confirmada vira evidência: último servidor
+            // bom deste conteúdo + health available com checkedAt atual
+            // (seletor/fallback não tratam quem toca como desconhecido).
+            lastConfirmedServerRef.current = {
+              identity: healthIdentityRef.current,
+              key: selectedServerKey,
+              positionSec: lastKnownTimeRef.current,
+              at: Date.now(),
+            };
+            if (manualSwitchReturnRef.current?.toKey === selectedServerKey) {
+              manualSwitchReturnRef.current = null;
+            }
+            {
+              const prevHealth = healthRef.current.identity === healthIdentityRef.current
+                ? healthRef.current.servers : {};
+              const nextHealth = {
+                ...prevHealth,
+                [selectedServerKey]: {
+                  ...prevHealth[selectedServerKey],
+                  state: 'available' as const,
+                  checkedAt: Date.now(),
+                  reason: prevHealth[selectedServerKey]?.reason || 'playback_confirmed',
+                },
+              };
+              healthRef.current = { identity: healthIdentityRef.current, servers: nextHealth };
+              setServerHealth(healthRef.current);
+            }
             clearAutoplayCandidate();
             setAwaitingGesture(false);
             if (!isOfflineMediaRef.current) {
@@ -3193,9 +3389,9 @@ export function VideoPlayerModal({
             // play signal must not reopen the failed fallback chain.
 
             const persistableServerKey = normalizeVisibleServerKey(selectedServerKey, serversRef.current);
-            if (isSeries && tmdbId && !wasFallback && persistableServerKey) {
+            if (tmdbId && !wasFallback && persistableServerKey) {
               try {
-                localStorage.setItem(`preferred_server_${tmdbId}`, persistableServerKey);
+                localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), persistableServerKey);
               } catch (e) { }
             }
 
@@ -3326,9 +3522,6 @@ export function VideoPlayerModal({
         const sec = event.data.seconds || skipDurationSeconds;
         setSkipNotice(`Abertura pulada (+${sec}s)`);
         setIsIntroActive(false);
-        setTimeout(() => {
-          setSkipNotice(null);
-        }, 3200);
       } else if (
         event.data.type === "WATCHPLAY_UNAVAILABLE" ||
         event.data.type === "WATCHPLAY_ERROR" ||
@@ -3562,7 +3755,16 @@ export function VideoPlayerModal({
     const onVolumeChange = () => sendLocalStatus();
     const onRateChange = () => sendLocalStatus();
     const onEnded = () => dispatchLocal({ type: "WATCHPLAY_VIDEO_ENDED" });
-    const onErrorEv = () => dispatchLocal({ type: "WATCHPLAY_ERROR", reason: "local_video_error" });
+    const onErrorEv = () => {
+      // Erro definitivo de decode/formato do arquivo baixado: marca o
+      // download incompatível (estado honesto na página) em vez de só
+      // cair no fallback genérico. Erro de rede não marca.
+      const code = video.error?.code;
+      if ((code === 3 || code === 4) && tmdbId) {
+        try { markDownloadIncompatible(isSeries ? `tv:${tmdbId}:${season}:${episode}` : `movie:${tmdbId}`); } catch {}
+      }
+      dispatchLocal({ type: "WATCHPLAY_ERROR", reason: "local_video_error" });
+    };
     const onLoadedMetadataEv = () => sendLocalStatus();
 
     video.addEventListener("timeupdate", onTimeUpdate);
@@ -3614,7 +3816,7 @@ export function VideoPlayerModal({
         return;
       }
       let preferred: string | null = null;
-      try { preferred = normalizeVisibleServerKey(localStorage.getItem(`preferred_server_${tmdbId}`), servers); } catch {}
+      try { preferred = normalizeVisibleServerKey(localStorage.getItem(preferredServerStorageKey(tmdbId, isSeries)), servers); } catch {}
       const key = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferred });
       if (!key) return;
       console.log(`[VideoPlayerModal] Conexão restaurada. Reconectando em ${key} na posição ${Math.floor(lastKnownTimeRef.current)}s...`);
@@ -3631,7 +3833,7 @@ export function VideoPlayerModal({
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("online", handleOnline);
     };
-  }, [isOpen, error, slowConnection, servers, selectedServerKey, tmdbId, handleServerSwitch]);
+  }, [isOpen, error, slowConnection, servers, selectedServerKey, tmdbId, isSeries, handleServerSwitch]);
 
   // Frente C: detecção de stall prolongado (o texto de estágio do
   // loading vive no ModalLoadingOverlay, sobre a imagem de fundo).
@@ -3784,6 +3986,9 @@ export function VideoPlayerModal({
       // título é permitido; sem prova, recusa e mantém o atual.
       const kidsSession = sessionProfileKindRef.current === "kids" ||
         readActiveProfileKind() === "kids";
+      // Toda troca de título da sala invalida verificação kids em voo
+      // da anterior (host trocou de novo / guest saiu no meio).
+      const kidsSwitchSeq = ++kidsSwitchSeqRef.current;
       if (kidsSession) {
         const roomTmdbId = Number(room.media.tmdbId) || 0;
         const noticeKey = `${room.media.mediaType}:${roomTmdbId}:${room.media.title}`;
@@ -3791,11 +3996,14 @@ export function VideoPlayerModal({
           if (kidsSwitchNoticeForRef.current === noticeKey) return;
           kidsSwitchNoticeForRef.current = noticeKey;
           setSkipNotice("Este título não está disponível no perfil criança.");
-          setTimeout(() => setSkipNotice(null), 4500);
         };
         if (!roomTmdbId) { refuseKidsSwitch(); return; }
         void getDetails(roomTmdbId, room.media.mediaType === "series" ? "tv" : "movie")
           .then((details) => {
+            // Resposta tardia: host já trocou de título ou o guest saiu
+            // da sala — aplicar aqui remontava o título velho por cima.
+            if (kidsSwitchSeq !== kidsSwitchSeqRef.current) return;
+            if (watchPartyRoleRef.current !== "guest") return;
             const allowed = isAllowedForKids({
               certification: extractTmdbCertification(details),
               adult: (details as any)?.adult === true,
@@ -3823,7 +4031,9 @@ export function VideoPlayerModal({
               room.state.serverKey || undefined,
             );
           })
-          .catch(() => refuseKidsSwitch());
+          .catch(() => {
+            if (kidsSwitchSeq === kidsSwitchSeqRef.current) refuseKidsSwitch();
+          });
         return;
       }
       onPlayMovie?.(
@@ -4256,8 +4466,10 @@ export function VideoPlayerModal({
       setIsRotated(false);
     }
     if (miniPosition) {
-      const width = miniContainerRef.current?.offsetWidth || 340;
-      const height = miniContainerRef.current?.offsetHeight || 220;
+      // Container aqui ainda e a tela cheia: offsetWidth dele clampava
+      // o mini p/ (8,8). Dimensao do mini vem do ultimo arraste/default.
+      const width = cardDimensionsRef.current.width || 340;
+      const height = cardDimensionsRef.current.height || 220;
       const maxX = Math.max(8, window.innerWidth - width - 8);
       const maxY = Math.max(8, window.innerHeight - height - 8);
       setMiniPosition({
@@ -4378,7 +4590,7 @@ export function VideoPlayerModal({
           handleCloseModal={handleCloseModal}
         />
 
-        <ModalSeasonEpisodePicker
+        {watchParty.role !== "guest" && <ModalSeasonEpisodePicker
           isExpanded={isExpanded}
           isMiniPlayer={isMiniPlayer}
           isNativePiP={isNativePiP}
@@ -4395,7 +4607,7 @@ export function VideoPlayerModal({
           episodeNumbers={episodeNumbers}
           handleEpisodeChange={handleEpisodeChange}
           activeEpisodeBtnRef={activeEpisodeBtnRef}
-        />
+        />}
 
         {/* Player Video Stage: Mantém tela cheia contínua sem interrupções entre episódios */}
         <div
@@ -4455,7 +4667,7 @@ export function VideoPlayerModal({
               </div>
             )}
             {autoplayCountdown && watchParty.role !== "guest" && autoplayCountdown.identity === nextEpisodeIdentityKey && (
-              <div role="region" aria-label="Próximo episódio" className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 backdrop-blur-xl border border-white/15 rounded-2xl p-4 shadow-2xl text-white animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none">
+              <div role="region" aria-label="Próximo episódio" className="absolute bottom-20 right-4 sm:right-6 z-[70] w-[300px] max-w-[calc(100%-2rem)] bg-neutral-950/95 border border-white/15 rounded-2xl p-4 shadow-2xl text-white animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none">
                 {countdownImageUrl ? <img src={countdownImageUrl} alt="" aria-hidden="true" draggable={false} className="w-full h-28 object-cover rounded-xl mb-3 border border-white/10" /> : null}
                 <p aria-live="polite" className="text-[11px] font-black uppercase tracking-wider text-neutral-300">Próximo episódio em {autoplayCountdown.secondsLeft}s</p>
                 <p className="text-sm font-bold mt-1">Temporada {autoplayCountdown.season} • Episódio {autoplayCountdown.episode}{countdownTargetEp?.name ? ` — ${countdownTargetEp.name}` : ""}</p>
@@ -4464,7 +4676,7 @@ export function VideoPlayerModal({
                   <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
                   <button onClick={() => { countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
                 </div>
-                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); setShowEndScreen(true); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
+                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
               </div>
             )}
             {showEndScreen && watchParty.role !== "guest" && !autoplayCountdown && (
@@ -4473,8 +4685,8 @@ export function VideoPlayerModal({
                 <p className="text-xs text-neutral-400 max-w-sm">{title}</p>
                 <div className="flex gap-2 flex-wrap justify-center mt-1">
                   <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); pendingSeekRef.current = null; userSeekedRef.current = true; armResumePlan({ savedTimeSec: 0, cold: false, label: "replay" }); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
-                  {isSeries && nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons }) && (
-                    <button onClick={() => { const t = nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
+                  {isSeries && nextEpisodeNavTarget() && (
+                    <button onClick={() => { const t = nextEpisodeNavTarget()!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
                   )}
                   {!isSeries && nextMovieInfo && (
                     <button onClick={() => { setShowEndScreen(false); handlePlayNextMovie(nextMovieInfo); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo filme</button>
@@ -4528,7 +4740,8 @@ export function VideoPlayerModal({
                     width: "100%",
                     height: "100%",
                     opacity: iframeVisible ? 1 : 0,
-                    transition: "opacity 0.5s ease",
+                    /* Sem fade de opacity: a capa some no mesmo batch em que o
+                       frame revela; fade aqui era 0.5s sobre o palco preto. */
                   }}
                   onPlay={() => {
                     // Retomada ainda seekando: capa segura, sem revelar
@@ -4651,7 +4864,7 @@ export function VideoPlayerModal({
                           ? "scale(1.0, 1.25)"
                           : "none",
                     transformOrigin: "center center",
-                    transition: "transform 0.3s ease, opacity 0.5s ease",
+                    transition: "transform 0.3s ease",
                   }}
                   fetchPriority="high"
                   allow="autoplay *; encrypted-media *; picture-in-picture *; fullscreen *; screen-wake-lock; accelerometer; gyroscope"
@@ -4704,7 +4917,7 @@ export function VideoPlayerModal({
                       setIsLoading(true);
                       const retryHealth = serverHealth.identity === healthIdentity ? serverHealth.servers : {};
                       let preferredRetry: string | null = null;
-                      try { preferredRetry = normalizeVisibleServerKey(localStorage.getItem(`preferred_server_${tmdbId}`), servers); } catch {}
+                      try { preferredRetry = normalizeVisibleServerKey(localStorage.getItem(preferredServerStorageKey(tmdbId, isSeries)), servers); } catch {}
                       const reconnectKey = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferredRetry });
                       const srv = (reconnectKey && playbackHealthState(retryHealth, reconnectKey) !== 'unavailable' ? servers.find((s) => s.key === reconnectKey) : undefined)
                         || servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
@@ -4736,7 +4949,7 @@ export function VideoPlayerModal({
             )}
 
             {/* Player Oficial Estilo Netflix Cinematográfico */}
-            <div className={`absolute inset-0 pointer-events-none ${isNativePiP ? 'hidden' : ''} ${!iframeVisible || !playbackConfirmedRef.current ? 'opacity-0 pointer-events-none' : 'opacity-100 transition-opacity duration-300'}`}>
+            <div className={`absolute inset-0 pointer-events-none ${isNativePiP ? 'opacity-100' : !iframeVisible || !playbackConfirmedRef.current ? 'opacity-0 pointer-events-none' : 'opacity-100 transition-opacity duration-300'}`}>
               <NetflixPlayerSkin
                 mediaId={resolvedId}
                 tmdbId={effectiveTmdbId}
@@ -4747,10 +4960,10 @@ export function VideoPlayerModal({
                 episode={episode}
                 totalEpisodes={totalSeasonEpisodes}
                 availableSeasons={availableSeasons}
-                activeServerKey={selectedServerKey}
+                activeServerKey={isOfflineMediaUrl ? "srv_download" : selectedServerKey}
                 onServerChange={handleServerSwitch}
-                serversLoading={selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity}
-                serversList={selectedServerKey === "srv_download"
+                serversLoading={!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity}
+                serversList={isOfflineMediaUrl || selectedServerKey === "srv_download"
                   ? [{ key: "srv_download", label: "Download", name: "Download", badge: "Offline", audio: "unknown" as const }]
                   : startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, audio: knownServerAudio(server.key), label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
                 onSeasonChange={handleSeasonChange}
@@ -4810,7 +5023,9 @@ export function VideoPlayerModal({
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
                 partyPlaybackRate={watchParty.role === "guest" ? (watchParty.room?.state.playbackRate ?? 1) : null}
                 watchPartyGuest={watchParty.role === "guest"}
-                offlineNextEpisode={isSeries && (selectedServerKey === "srv_download" || (typeof navigator !== "undefined" && navigator.onLine === false)) ? nextEpisodeNavTarget() : undefined}
+                offlineNextEpisode={isSeries && (isOfflineMediaUrl || selectedServerKey === "srv_download" || (typeof navigator !== "undefined" && navigator.onLine === false)) ? nextEpisodeNavTarget() : undefined}
+                modalOverlayOpen={Boolean(autoplayCountdown || showEndScreen || watchPartyUi.open)}
+                isNativePiP={isNativePiP}
                 nextEpisodePromptSuppressed={nextEpisodeInteraction.promptSuppressed}
                 nextAdvanceBlocked={nextEpisodeInteraction.advanceBlocked}
                 nextExplicitNavBlocked={nextEpisodeInteraction.explicitNavBlocked}
@@ -4831,7 +5046,6 @@ export function VideoPlayerModal({
                   setLastSkippedSeconds(Math.max(1, Math.round(toSec - fromSec)));
                   setSkipNotice(kind === "recap" ? "Recap pulado" : "Abertura pulada");
                   setIsIntroActive(false);
-                  setTimeout(() => setSkipNotice(null), 4000);
                 }}
               />
             </div>

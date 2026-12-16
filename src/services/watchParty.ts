@@ -29,9 +29,9 @@ import { auth, db } from "./firebase";
 import {
   WATCH_PARTY_CHAT_HISTORY_LIMIT,
   WATCH_PARTY_COLLECTION,
-  WATCH_PARTY_MAX_PARTICIPANTS,
   WATCH_PARTY_TTL_MS,
   buildRoomDocument,
+  canJoinWatchRoom,
   generatePartyCode,
   isRoomExpired,
   isValidPartyCode,
@@ -175,6 +175,7 @@ export async function createWatchRoom(input: {
     const room = sanitizeWatchRoom(
       { ...document, updatedAt: nowMs, expiresAt: nowMs + WATCH_PARTY_TTL_MS },
       code,
+      nowMs,
     );
     if (!room) throw new WatchPartyError("unknown", "Sala criada, mas o estado voltou inválido.");
     return { code, room };
@@ -193,7 +194,7 @@ export async function fetchWatchRoom(codeInput: string): Promise<WatchRoom> {
     throw mapFirestoreError(err);
   }
   if (!snap.exists()) throw new WatchPartyError("not-found", "Sala não encontrada. Confira o código.");
-  const room = sanitizeWatchRoom(snap.data(), code);
+  const room = sanitizeWatchRoom(snap.data(), code, Date.now());
   if (!room) throw new WatchPartyError("not-found", "Sala não encontrada. Confira o código.");
   if (isRoomExpired(room, Date.now())) {
     throw new WatchPartyError("expired", "Esta sala expirou. Peça um código novo ao anfitrião.");
@@ -212,7 +213,11 @@ export async function joinWatchRoom(
   const room = await fetchWatchRoom(codeInput);
   const role: WatchPartyRole = room.hostUid === uid ? "host" : "guest";
   const existing = room.participants.find((p) => p.uid === uid);
-  if (role === "guest" && !existing && room.participants.length >= WATCH_PARTY_MAX_PARTICIPANTS) {
+  // Capacidade conta só presentes: stale não lota a sala e reentrada
+  // do mesmo UID sempre cabe. (O teto físico de 20 nas regras ainda
+  // pode barrar se houver 20 entradas stale gravadas — poda física
+  // exige regra nova do anfitrião, publicação manual do dono.)
+  if (role === "guest" && !canJoinWatchRoom(room.participants, room.hostUid, uid, Date.now())) {
     throw new WatchPartyError("full", "Esta sala já está cheia.");
   }
   try {
@@ -249,6 +254,24 @@ export async function leaveWatchRoom(code: string, role: WatchPartyRole): Promis
     }
   } catch {
     // Sair é best-effort: expiração limpa o resto e o player é solo.
+  }
+}
+
+/**
+ * Heartbeat de presença do convidado: atualiza só o lastSeenMs da
+ * própria entrada (as regras já permitem). Best-effort e silencioso:
+ * falhar não derruba a reprodução nem a sala.
+ */
+export async function touchWatchPartyPresence(code: string): Promise<void> {
+  if (!isValidPartyCode(code)) return;
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    await updateDoc(roomRef(code), {
+      [`participants.${user.uid}.lastSeenMs`]: Date.now(),
+    });
+  } catch {
+    // Sala encerrada/sem regra/rede: presença expira e reentrada cabe.
   }
 }
 
@@ -301,7 +324,7 @@ export function subscribeWatchRoom(
         onRoom(null);
         return;
       }
-      onRoom(sanitizeWatchRoom(snap.data(), code));
+      onRoom(sanitizeWatchRoom(snap.data(), code, Date.now()));
     },
     (err) => onError(mapFirestoreError(err)),
   );

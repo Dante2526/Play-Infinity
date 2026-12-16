@@ -2,10 +2,41 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 export type ServerHealth = { state: 'available' | 'unavailable' | 'unknown'; checkedAt: number; reason: string; iframeUrl?:string; mediaKind?: 'hls' | 'mp4'; audio?: 'dub' | 'leg' | 'unknown' };
 export type ServerHealthMap = Record<string, ServerHealth>;
 
+export const PLAYBACK_HEALTH_AVAILABLE_TTL_MS = 75000;
+export const PLAYBACK_HEALTH_OTHER_TTL_MS = 20000;
+
+/** Health expirado não prova nada: nem available provado, nem absent eterno. */
+export function isPlaybackHealthExpired(value: ServerHealth | undefined, now = Date.now()): boolean {
+  if (!value || !Number.isFinite(value.checkedAt)) return false;
+  return now - value.checkedAt > (value.state === 'available'
+    ? PLAYBACK_HEALTH_AVAILABLE_TTL_MS
+    : PLAYBACK_HEALTH_OTHER_TTL_MS);
+}
+
 export function playbackHealthState(health: ServerHealthMap, key: string): ServerHealth['state'] {
   const value = health[key];
-  if (!value || Date.now() - value.checkedAt > (value.state === 'available' ? 75000 : 20000)) return 'unknown';
+  if (!value || isPlaybackHealthExpired(value)) return 'unknown';
   return value.state;
+}
+
+/**
+ * Normaliza o mapa por checkedAt (M2): entrada expirada vira inconclusiva
+ * re-sondável (state unknown, sem áudio/mídia/URL velhos) em vez de mandar
+ * na cascata/seletor após reprodução longa. Sem checkedAt finito mantém o
+ * valor (fixtures/chamadas legadas; produção sempre grava checkedAt).
+ */
+export function normalizePlaybackHealth(health: ServerHealthMap, now = Date.now()): ServerHealthMap {
+  let changed = false;
+  const out: ServerHealthMap = {};
+  for (const [key, value] of Object.entries(health || {})) {
+    if (value && isPlaybackHealthExpired(value, now)) {
+      changed = true;
+      out[key] = { state: 'unknown', checkedAt: value.checkedAt, reason: 'expired' };
+    } else {
+      out[key] = value;
+    }
+  }
+  return changed ? out : health;
 }
 
 /**

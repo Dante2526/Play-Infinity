@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Capacitor } from '@capacitor/core';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import { Download, Wifi, Tv, PlaySquare, ChevronRight, X, Sparkles, CheckCircle2 } from 'lucide-react';
 import { safeLocalStorage } from '../utils/safeStorage';
 
@@ -42,6 +42,7 @@ const ALL_SLIDES = [
 ];
 
 export function WhatsNewModal() {
+  const reduceMotion = useReducedMotion();
   const [isOpen, setIsOpen] = useState(false);
   const [currentSlide, setCurrentSlide] = useState(0);
   const slides = Capacitor.isNativePlatform()
@@ -76,13 +77,14 @@ export function WhatsNewModal() {
     }
   };
 
-  if (!isOpen) return null;
-
   const slide = slides[currentSlide];
 
+  // AnimatePresence sempre montado: com early-return antes dele, fechar
+  // desmontava a arvore inteira e a animacao de saida nunca rodava.
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+      {isOpen && (
+      <div key="whats-new" className="fixed inset-0 z-[100] flex items-center justify-center p-4">
         {/* Backdrop */}
         <motion.div
           initial={{ opacity: 0 }}
@@ -98,7 +100,7 @@ export function WhatsNewModal() {
           initial={{ opacity: 0, scale: 0.9, y: 20 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.9, y: 20 }}
-          transition={{ type: "spring", bounce: 0.4, duration: 0.6 }}
+          transition={reduceMotion ? { duration: 0.15 } : { type: "spring", bounce: 0.25, duration: 0.45 }}
           className="relative w-full max-w-sm bg-neutral-900/90 border border-white/10 rounded-3xl overflow-hidden shadow-2xl flex flex-col"
         >
           {/* Close button */}
@@ -122,17 +124,17 @@ export function WhatsNewModal() {
             
             <motion.div
               key={slide.id + '-icon'}
-              initial={{ scale: 0, rotate: -20 }}
-              animate={{ scale: 1, rotate: 0 }}
-              transition={{ type: "spring", bounce: 0.6, duration: 0.8, delay: 0.1 }}
+              initial={reduceMotion ? { opacity: 0 } : { scale: 0, rotate: -20 }}
+              animate={reduceMotion ? { opacity: 1 } : { scale: 1, rotate: 0 }}
+              transition={reduceMotion ? { duration: 0.15 } : { type: "spring", bounce: 0.4, duration: 0.55, delay: 0.05 }}
               className={`w-20 h-20 bg-white/20 backdrop-blur-xl rounded-full flex items-center justify-center border border-white/30 shadow-2xl ${slide.glow}`}
             >
               {slide.icon}
             </motion.div>
 
             {/* Sparkles */}
-            <Sparkles className="absolute top-6 left-6 text-white/50 w-5 h-5 animate-pulse" />
-            <Sparkles className="absolute bottom-8 right-8 text-white/40 w-4 h-4 animate-pulse delay-300" />
+            <Sparkles className="absolute top-6 left-6 text-white/50 w-5 h-5 motion-safe:animate-pulse" />
+            <Sparkles className="absolute bottom-8 right-8 text-white/40 w-4 h-4 motion-safe:animate-pulse delay-300" />
           </div>
 
           {/* Content */}
@@ -180,6 +182,7 @@ export function WhatsNewModal() {
           </div>
         </motion.div>
       </div>
+      )}
     </AnimatePresence>
   );
 }

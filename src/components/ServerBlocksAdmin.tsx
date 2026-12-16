@@ -107,6 +107,9 @@ export function ServerBlocksAdmin() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (successTimerRef.current) clearTimeout(successTimerRef.current); }, []);
+  const flashSuccess = (msg: string, ms: number) => { setSuccess(msg); if (successTimerRef.current) clearTimeout(successTimerRef.current); successTimerRef.current = setTimeout(() => setSuccess(null), ms); };
 
   // Form states
   const [selectedMedia, setSelectedMedia] = useState<SelectedMedia | null>(null);
@@ -309,7 +312,7 @@ export function ServerBlocksAdmin() {
       }
 
       const serverName = SERVER_LABELS[fServerKey] || fServerKey;
-      setSuccess(`Bloqueio ativado com sucesso: "${selectedMedia.title}" terá o servidor ${serverName} ignorado.`);
+      flashSuccess(`Bloqueio ativado com sucesso: "${selectedMedia.title}" terá o servidor ${serverName} ignorado.`, 5000);
       
       // Reseta formulário mantendo seletor pronto para o próximo
       setSelectedMedia(null);
@@ -318,7 +321,6 @@ export function ServerBlocksAdmin() {
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("playinfinity:server_blocks_changed"));
       }
-      setTimeout(() => setSuccess(null), 5000);
     } catch (err: any) {
       setError(err.message || "Erro ao salvar bloqueio de servidor.");
     } finally {
@@ -342,13 +344,12 @@ export function ServerBlocksAdmin() {
       if (!res.ok || !data.success) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setSuccess("Bloqueio removido com sucesso!");
+      flashSuccess("Bloqueio removido com sucesso!", 3500);
       setBlockToDelete(null);
       await loadBlocks();
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("playinfinity:server_blocks_changed"));
       }
-      setTimeout(() => setSuccess(null), 3500);
     } catch (err: any) {
       setError(err.message || "Erro ao remover bloqueio.");
       setBlockToDelete(null);
@@ -386,8 +387,7 @@ export function ServerBlocksAdmin() {
       setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, reason: editingReasonText.trim() } : b));
       setEditingBlockId(null);
       setEditingReasonText("");
-      setSuccess("Motivo do bloqueio atualizado com sucesso!");
-      setTimeout(() => setSuccess(null), 3000);
+      flashSuccess("Motivo do bloqueio atualizado com sucesso!", 3000);
     } catch (err: any) {
       setError(err.message || "Erro ao atualizar motivo.");
     } finally {
@@ -436,7 +436,7 @@ export function ServerBlocksAdmin() {
           disabled={loading}
           className="flex items-center gap-2 px-3 py-2 bg-white/5 hover:bg-white/10 text-white/80 hover:text-white rounded-xl transition-colors text-xs font-semibold cursor-pointer disabled:opacity-50"
         >
-          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`w-4 h-4 ${loading ? "motion-safe:animate-spin" : ""}`} />
           Recarregar
         </button>
       </div>
@@ -492,7 +492,7 @@ export function ServerBlocksAdmin() {
                 className="w-full pl-10 pr-10 py-3 bg-black/40 border border-white/15 focus:border-orange-500/70 rounded-2xl text-white placeholder-white/30 text-sm focus:outline-none transition-all"
               />
               {searching ? (
-                <Loader2 className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-orange-400 animate-spin" />
+                <Loader2 className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-orange-400 motion-safe:animate-spin" />
               ) : searchQuery ? (
                 <button
                   type="button"
@@ -743,7 +743,7 @@ export function ServerBlocksAdmin() {
           >
             {saving ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin text-white" />
+                <Loader2 className="w-4 h-4 motion-safe:animate-spin text-white" />
                 <span>Gravando bloqueio no servidor...</span>
               </>
             ) : !selectedMedia ? (
@@ -793,7 +793,7 @@ export function ServerBlocksAdmin() {
             {[1, 2, 3].map((i) => (
               <div
                 key={i}
-                className="border border-white/10 rounded-2xl overflow-hidden bg-black/20 animate-pulse"
+                className="border border-white/10 rounded-2xl overflow-hidden bg-black/20 motion-safe:animate-pulse"
               >
                 <div className="bg-white/5 px-4 py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -941,7 +941,7 @@ export function ServerBlocksAdmin() {
                                 >
                                   {savingEdit ? (
                                     <>
-                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                      <Loader2 className="w-3 h-3 motion-safe:animate-spin" />
                                       <span>Salvando...</span>
                                     </>
                                   ) : (

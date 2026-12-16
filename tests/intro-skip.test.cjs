@@ -511,7 +511,7 @@ test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle
   assert.match(skin, /case 'SKIP_INTRO':\s*\n\s*handleSkipIntroAction\(\)/, 'voz pular abertura usa o mesmo caminho exato');
   assert.match(skin, /case "skip-intro": setHasSkippedThisEpisode\(true\); handleSkipIntroAction\(\)/, 'tecla S idem');
   assert.match(skin, /emitIntroSkipTelemetry\(kind, outcome/, 'telemetria buckets no pulo');
-  assert.match(skin, /autoSkipIntro=\{isSeries \? autoSkipIntroEnabled : undefined\}/, 'toggle só em série');
+  assert.match(skin, /autoSkipIntro=\{isSeries && canControlTransport \? autoSkipIntroEnabled : undefined\}/, 'toggle só em série e p/ quem controla transporte (guest não)');
 
   assert.match(modal, /fetchEpisodeSegments\(\{/, 'modal busca o consenso multi-fonte');
   assert.match(modal, /skipSegments=\{effectiveSkipSegments\}/, 'segmentos chegam à skin');

@@ -535,7 +535,7 @@ export function AdminDeployMonitor() {
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-[#1c1c1e]/60 border border-white/10 backdrop-blur-xl rounded-[24px] p-5 shadow-xl">
         <div className="flex items-center gap-3">
           <div className="p-3 bg-orange-500/20 text-orange-400 rounded-2xl">
-            <Radio className="w-6 h-6 animate-pulse" />
+            <Radio className="w-6 h-6 motion-safe:animate-pulse" />
           </div>
           <div>
             <h2 className="text-xl font-bold text-white flex items-center gap-2">
@@ -558,7 +558,7 @@ export function AdminDeployMonitor() {
             className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 active:scale-95 text-white/80 hover:text-white rounded-xl text-xs font-semibold border border-white/10 transition-all cursor-pointer disabled:opacity-50"
             title="Atualizar métricas agora"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${vpsLoading || githubLoading || botLoading ? "animate-spin text-orange-400" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${vpsLoading || githubLoading || botLoading ? "motion-safe:animate-spin text-orange-400" : ""}`} />
             Atualizar
           </button>
 
@@ -596,7 +596,7 @@ export function AdminDeployMonitor() {
               className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 active:scale-95 text-white rounded-xl font-bold text-xs shadow-lg shadow-orange-600/20 transition-all cursor-pointer disabled:opacity-50"
               title="Disparar workflow do deploy no GitHub Actions agora"
             >
-              <Play className={`w-3.5 h-3.5 fill-current ${triggerLoading ? "animate-pulse" : ""}`} />
+              <Play className={`w-3.5 h-3.5 fill-current ${triggerLoading ? "motion-safe:animate-pulse" : ""}`} />
               {triggerLoading ? "Disparando..." : "Forçar Novo Deploy"}
             </button>
 
@@ -606,7 +606,7 @@ export function AdminDeployMonitor() {
               className="flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
               title="Recarregar todos os processos da VPS sem derrubar streams ativos"
             >
-              <RotateCw className={`w-3.5 h-3.5 ${actionLoading === "restart-all" ? "animate-spin text-orange-400" : ""}`} />
+              <RotateCw className={`w-3.5 h-3.5 ${actionLoading === "restart-all" ? "motion-safe:animate-spin text-orange-400" : ""}`} />
               {actionLoading === "restart-all" ? "Recarregando..." : "Zero-Downtime"}
             </button>
           </div>
@@ -628,7 +628,7 @@ export function AdminDeployMonitor() {
 
         {/* Card Destaque: Último Deploy */}
         {githubLoading && !githubData ? (
-          <div className="p-6 rounded-[24px] border border-white/5 bg-[#141414] animate-pulse space-y-4">
+          <div className="p-6 rounded-[24px] border border-white/5 bg-[#141414] motion-safe:animate-pulse space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/5">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-white/10 shrink-0" />
@@ -657,8 +657,8 @@ export function AdminDeployMonitor() {
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/10">
                 <div className="flex items-center gap-3">
                   {latestRun.status === "in_progress" || latestRun.status === "queued" ? (
-                    <div className="p-2.5 bg-amber-500 text-black rounded-xl animate-spin">
-                      <RotateCw className="w-5 h-5" />
+                    <div className="p-2.5 bg-amber-500 text-black rounded-xl">
+                      <RotateCw className="w-5 h-5 motion-safe:animate-spin" />
                     </div>
                   ) : latestRun.conclusion === "success" ? (
                     <div className="p-2.5 bg-emerald-500 text-white rounded-xl shadow-lg shadow-emerald-500/30">
@@ -693,7 +693,7 @@ export function AdminDeployMonitor() {
                     <div className="text-xl sm:text-2xl font-black text-white flex items-center gap-2 mt-0.5">
                       {latestRun.status === "in_progress" ? (
                         <span className="text-amber-400 flex items-center gap-2">
-                          <span className="w-3 h-3 rounded-full bg-amber-400 animate-ping"></span>
+                          <span className="w-3 h-3 rounded-full bg-amber-400 motion-safe:animate-ping"></span>
                           🟡 Executando Deploy no Servidor Oracle...
                         </span>
                       ) : latestRun.status === "queued" ? (
@@ -742,7 +742,7 @@ export function AdminDeployMonitor() {
                   <span className="text-white font-bold text-sm">
                     {isDeployActive ? (
                       <span className="text-amber-400 flex items-center gap-1.5 font-mono">
-                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
+                        <span className="w-2 h-2 rounded-full bg-amber-400 motion-safe:animate-ping"></span>
                         {formatDuration(liveElapsedSeconds)}
                       </span>
                     ) : (
@@ -779,8 +779,8 @@ export function AdminDeployMonitor() {
                 <div className="mt-4 p-4 sm:p-5 bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/15 border border-amber-500/30 rounded-2xl space-y-3.5 animate-fade-in shadow-[0_0_30px_rgba(245,158,11,0.08)]">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
-                      <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg animate-spin">
-                        <RotateCw className="w-4 h-4" />
+                      <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg">
+                        <RotateCw className="w-4 h-4 motion-safe:animate-spin" />
                       </div>
                       <div>
                         <span className="text-[10px] uppercase tracking-wider font-extrabold text-amber-400/90 block">
@@ -801,7 +801,7 @@ export function AdminDeployMonitor() {
                         </strong>
                       </div>
                       <div className="px-3 py-1.5 bg-amber-500/20 text-amber-300 rounded-xl border border-amber-500/30 font-bold font-mono text-xs flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+                        <span className="w-2 h-2 rounded-full bg-amber-400 motion-safe:animate-pulse"></span>
                         {liveProgressPercent}%
                       </div>
                     </div>
@@ -841,7 +841,7 @@ export function AdminDeployMonitor() {
                                 isDone
                                   ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
                                   : isRunning
-                                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300 animate-pulse font-bold shadow-[0_0_10px_rgba(245,158,11,0.2)]"
+                                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300 motion-safe:animate-pulse font-bold shadow-[0_0_10px_rgba(245,158,11,0.2)]"
                                   : isFailed
                                   ? "bg-red-500/20 border-red-500/40 text-red-300 font-bold"
                                   : "bg-white/[0.03] border-white/5 text-white/40"
@@ -850,7 +850,7 @@ export function AdminDeployMonitor() {
                               {isDone ? (
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                               ) : isRunning ? (
-                                <RotateCw className="w-3 h-3 text-amber-400 animate-spin shrink-0" />
+                                <RotateCw className="w-3 h-3 text-amber-400 motion-safe:animate-spin shrink-0" />
                               ) : isFailed ? (
                                 <XCircle className="w-3 h-3 text-red-400 shrink-0" />
                               ) : (
@@ -967,7 +967,7 @@ export function AdminDeployMonitor() {
                       ) : run.conclusion === "cancelled" || run.conclusion === "skipped" ? (
                         <XCircle className="w-4 h-4 text-neutral-500 shrink-0" />
                       ) : (
-                        <RotateCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                        <RotateCw className="w-4 h-4 text-amber-400 motion-safe:animate-spin shrink-0" />
                       )}
 
                       <div className="min-w-0 flex-1">
@@ -1149,7 +1149,7 @@ export function AdminDeployMonitor() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
           {/* Status Proxy de TV */}
           {vpsLoading && !vpsData ? (
-            <div className="p-5 bg-white/[0.02] border border-white/10 rounded-2xl flex items-center justify-between animate-pulse">
+            <div className="p-5 bg-white/[0.02] border border-white/10 rounded-2xl flex items-center justify-between motion-safe:animate-pulse">
               <div className="flex items-center gap-3.5">
                 <div className="w-11 h-11 rounded-2xl bg-white/10 shrink-0" />
                 <div className="space-y-2">
@@ -1178,7 +1178,7 @@ export function AdminDeployMonitor() {
                   <span className="text-base font-bold text-white flex items-center gap-2 mt-0.5">
                     {vpsData?.proxyStatus.online ? (
                       <span className="text-emerald-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 motion-safe:animate-ping"></span>
                         🟢 Online & Operacional
                       </span>
                     ) : (
@@ -1202,7 +1202,7 @@ export function AdminDeployMonitor() {
 
           {/* Status Servidor Web */}
           {vpsLoading && !vpsData ? (
-            <div className="p-5 bg-white/[0.02] border border-white/10 rounded-2xl flex items-center justify-between animate-pulse">
+            <div className="p-5 bg-white/[0.02] border border-white/10 rounded-2xl flex items-center justify-between motion-safe:animate-pulse">
               <div className="flex items-center gap-3.5">
                 <div className="w-11 h-11 rounded-2xl bg-white/10 shrink-0" />
                 <div className="space-y-2">
@@ -1227,7 +1227,7 @@ export function AdminDeployMonitor() {
                     Servidor Web & API
                   </span>
                   <span className="text-base font-bold text-white flex items-center gap-1.5 mt-0.5">
-                    <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse"></span>
+                    <span className="w-2 h-2 rounded-full bg-blue-400 motion-safe:animate-pulse"></span>
                     🟢 Online & Respondendo
                   </span>
                   <span className="text-[11px] text-white/40 font-mono block mt-1">
@@ -1250,7 +1250,7 @@ export function AdminDeployMonitor() {
 
         {/* Métricas de Hardware da VPS (RAM e CPU) */}
         {vpsLoading && !vpsData ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 animate-pulse">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 motion-safe:animate-pulse">
             {[1, 2, 3].map((i) => (
               <div key={i} className="p-5 bg-black/30 border border-white/10 rounded-2xl space-y-3">
                 <div className="flex justify-between items-center">
@@ -1374,7 +1374,7 @@ export function AdminDeployMonitor() {
                       <div className="flex items-center justify-between mb-2">
                         <div className="flex items-center gap-3">
                           <div className={`w-2.5 h-2.5 rounded-full ${
-                            proc.status === "online" ? "bg-emerald-400 animate-pulse" : "bg-red-500"
+                            proc.status === "online" ? "bg-emerald-400 motion-safe:animate-pulse" : "bg-red-500"
                           }`}></div>
                           <div>
                             <span className="text-white font-bold block">{proc.name}</span>
@@ -1416,7 +1416,7 @@ export function AdminDeployMonitor() {
                   disabled={actionLoading !== null}
                   className="flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 active:scale-95 text-emerald-400 rounded-xl text-xs font-bold border border-emerald-500/20 transition-all cursor-pointer disabled:opacity-50 w-full sm:w-auto"
                 >
-                  <Wifi className={`w-3.5 h-3.5 ${actionLoading === "restart-proxy" ? "animate-spin" : ""}`} />
+                  <Wifi className={`w-3.5 h-3.5 ${actionLoading === "restart-proxy" ? "motion-safe:animate-spin" : ""}`} />
                   {actionLoading === "restart-proxy" ? "Reiniciando..." : "Reiniciar Apenas Proxy de TV"}
                 </button>
 
@@ -1425,7 +1425,7 @@ export function AdminDeployMonitor() {
                   disabled={actionLoading !== null || triggerLoading}
                   className="flex items-center justify-center gap-2 px-4 py-2.5 bg-orange-500/10 hover:bg-orange-500/20 active:scale-95 text-orange-400 rounded-xl text-xs font-bold border border-orange-500/20 transition-all cursor-pointer disabled:opacity-50 w-full sm:w-auto"
                 >
-                  <Terminal className={`w-3.5 h-3.5 ${triggerLoading ? "animate-spin" : ""}`} />
+                  <Terminal className={`w-3.5 h-3.5 ${triggerLoading ? "motion-safe:animate-spin" : ""}`} />
                   {triggerLoading ? "Agendando..." : "Deploy via GitHub Actions"}
                 </button>
               </div>
@@ -1468,7 +1468,7 @@ export function AdminDeployMonitor() {
             disabled={botLoading}
             className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${botLoading ? "animate-spin text-green-400" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${botLoading ? "motion-safe:animate-spin text-green-400" : ""}`} />
             {botLoading ? "Buscando logs..." : "Atualizar Logs"}
           </button>
         </div>
@@ -1490,7 +1490,7 @@ export function AdminDeployMonitor() {
           <div className="p-4 overflow-x-auto overflow-y-auto max-h-[400px]">
             {botLoading && !botLogs ? (
               <div className="flex items-center gap-2 text-green-400/50 font-mono text-sm">
-                <RefreshCw className="w-4 h-4 animate-spin" /> Carregando logs do robô...
+                <RefreshCw className="w-4 h-4 motion-safe:animate-spin" /> Carregando logs do robô...
               </div>
             ) : botLogs ? (
               <pre className="font-mono text-xs text-green-400 leading-relaxed break-all whitespace-pre-wrap">
@@ -1499,7 +1499,7 @@ export function AdminDeployMonitor() {
             ) : (
               <div className="text-white/40 font-mono text-sm">Nenhum log encontrado.</div>
             )}
-            <div className="mt-2 text-green-400 font-mono text-xs animate-pulse">
+            <div className="mt-2 text-green-400 font-mono text-xs motion-safe:animate-pulse">
               _
             </div>
           </div>

@@ -90,8 +90,9 @@ export const LivePlayerControls: React.FC<LivePlayerControlsProps> = ({
     <>
 {/* CONTROLES SUPERIORES (TOP BAR) */}
     <div 
-className={`absolute top-0 left-0 w-full p-3 sm:p-4 md:p-6 flex justify-between items-center bg-gradient-to-b from-black/90 via-black/40 to-transparent transition-opacity duration-300 z-30 pointer-events-auto ${
-  showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+inert={!showControls}
+className={`absolute top-0 left-0 w-full p-3 sm:p-4 md:p-6 flex justify-between items-center bg-gradient-to-b from-black/90 via-black/40 to-transparent transition-opacity duration-300 z-30 ${
+  showControls ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
 }`}
     >
 <div className="flex items-center gap-2 sm:gap-3 min-w-0">
@@ -162,8 +163,9 @@ className={`absolute top-0 left-0 w-full p-3 sm:p-4 md:p-6 flex justify-between 
       {children}
 {/* CONTROLES INFERIORES (BOTTOM BAR) */}
     <div 
-className={`absolute bottom-0 left-0 w-full px-4 pt-4 md:px-6 md:pt-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-300 z-30 pointer-events-auto ${
-  showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+inert={!showControls}
+className={`absolute bottom-0 left-0 w-full px-4 pt-4 md:px-6 md:pt-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-300 z-30 ${
+  showControls ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
 }`}
 style={{ paddingBottom: 'max(1.75rem, env(safe-area-inset-bottom, 1.75rem))' }}
     >

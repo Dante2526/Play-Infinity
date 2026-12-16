@@ -23,12 +23,15 @@ export function PlayerLoading({ title, onClose }: { title?: string; onClose: () 
 export function DialogLoading({onClose}: {onClose:()=>void}) {
   return <div role="dialog" aria-modal="true" aria-label="Carregando janela" className="fixed inset-0 z-[100] bg-black/90 flex items-center justify-center p-6"><div className="w-full max-w-md rounded-2xl bg-neutral-900 p-6 text-white"><div role="status">Carregando…<div aria-hidden="true" className={`${block} h-24 mt-4`} /></div><button autoFocus type="button" onClick={onClose} className="mt-6 px-4 py-3 bg-white/10 rounded-lg">Fechar</button></div></div>;
 }
-class LoadBoundary extends React.Component<{children:React.ReactNode;retry:()=>void;onClose?:()=>void;player?:boolean},{failed:boolean}> {
-  declare props: {children:React.ReactNode;retry:()=>void;onClose?:()=>void;player?:boolean};
+class LoadBoundary extends React.Component<{children:React.ReactNode;retry:()=>void;onClose?:()=>void;player?:boolean;silent?:boolean},{failed:boolean}> {
+  declare props: {children:React.ReactNode;retry:()=>void;onClose?:()=>void;player?:boolean;silent?:boolean};
   state={failed:false};
   static getDerivedStateFromError(){return {failed:true};}
   render(){
     if(!this.state.failed)return this.props.children;
+    // Componente de fundo/invisível (gate de push, controle virtual):
+    // chunk que falhou some em silêncio, nunca vira bloco de erro na tela.
+    if(this.props.silent)return null;
     return <div role="alert" className={this.props.player?'fixed inset-0 z-[100] bg-black text-white flex flex-col items-center justify-center gap-4 p-6':'min-h-[60vh] flex flex-col items-center justify-center gap-4 p-6 text-white'}>
       <p>Não foi possível abrir este conteúdo.</p>
       <button autoFocus type="button" onClick={this.props.retry} className="rounded-lg bg-orange-600 px-5 py-3">Tentar novamente</button>
@@ -38,7 +41,7 @@ class LoadBoundary extends React.Component<{children:React.ReactNode;retry:()=>v
 }
 // Recreate React.lazy on retry: a rejected lazy promise otherwise stays rejected.
 // Never reload the whole app or erase caches while another player may be active.
-export function lazyWithRetry(componentImport:()=>Promise<any>, options:{player?:boolean}={}) {
+export function lazyWithRetry(componentImport:()=>Promise<any>, options:{player?:boolean;silent?:boolean}={}) {
   const createLazy=()=>React.lazy(async()=>{
     let timer:ReturnType<typeof setTimeout>|undefined;
     try{const m=await Promise.race([componentImport(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Tempo de carregamento excedido')),30000);})]);return {default:m.default||Object.values(m)[0]};}
@@ -51,6 +54,6 @@ export function lazyWithRetry(componentImport:()=>Promise<any>, options:{player?
     const [attempt,setAttempt]=React.useState(0);
     const [Component,setComponent]=React.useState(()=>InitialComponent);
     const retry=()=>{setComponent(()=>createLazy());setAttempt(n=>n+1);};
-    return <LoadBoundary key={attempt} retry={retry} onClose={props.onClose||props.onBack} player={options.player}><Component {...props}/></LoadBoundary>;
+    return <LoadBoundary key={attempt} retry={retry} onClose={props.onClose||props.onBack} player={options.player} silent={options.silent}><Component {...props}/></LoadBoundary>;
   };
 }

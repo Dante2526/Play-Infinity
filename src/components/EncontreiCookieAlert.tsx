@@ -100,9 +100,9 @@ export function EncontreiCookieAlert() {
 
   // Cenário 2: cookie configurado mas breaker ativo (expirou)
   return (
-    <div className="bg-amber-500/10 border border-amber-500/40 backdrop-blur-xl rounded-2xl p-4 sm:p-5 mb-4 shadow-xl animate-pulse">
+    <div className="bg-amber-500/10 border border-amber-500/40 backdrop-blur-xl rounded-2xl p-4 sm:p-5 mb-4 shadow-xl animate-fade-in motion-reduce:animate-none">
       <div className="flex items-start gap-3">
-        <div className="p-2 bg-amber-500/20 text-amber-400 rounded-xl flex-shrink-0">
+        <div className="p-2 bg-amber-500/20 text-amber-400 rounded-xl flex-shrink-0 motion-safe:animate-pulse">
           <AlertTriangle className="w-5 h-5" />
         </div>
         <div className="flex-1 min-w-0">
@@ -126,7 +126,7 @@ export function EncontreiCookieAlert() {
               disabled={loading}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 rounded-lg transition-colors disabled:opacity-50"
             >
-              <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-3 h-3 ${loading ? "motion-safe:animate-spin" : ""}`} />
               Rechecar
             </button>
             <span className="text-amber-200/40 text-xs">

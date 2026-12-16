@@ -314,10 +314,11 @@ export async function getByseSources(id: number, season?: number, episode?: numb
         force: refresh,
       });
       // Vidara/Lulu da mesma discovery (sem rede nova): registra presença
-      // pros hints/seletor em vez de descartar. TTL alinhado ao cache de
-      // players do Streamberry (6h); warm=false — presença ≠ stream resolvido.
+      // pros hints/seletor em vez de descartar. Presença longa só com
+      // mídia verificada (B1): player em catálogo sem stream provado vale
+      // 30min, não 6h; warm=false — presença ≠ stream resolvido.
       for (const [serverKey, hint] of Object.entries(streamberryPresenceHints(sbCat.players))) {
-        recordPlaybackPresence(id, season, episode, serverKey, { audioPriority: hint.audioPriority, ttlMs: 6 * 60 * 60 * 1000 });
+        recordPlaybackPresence(id, season, episode, serverKey, { audioPriority: hint.audioPriority, ttlMs: 30 * 60 * 1000 });
       }
       const sbIds = extractStreamberryCatalogIds(sbCat.players);
       if (sbIds) {
@@ -350,7 +351,7 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
   // exige resolução no resolver → warm=false; Byse é calculado na rota via
   // hasWarmByseStream(fileIds); store local (Saimo/AnimesDigital) e mídia já
   // verificada por probe são warm de verdade.
-  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)),listed:validEntries.length>0,warm:false,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
+  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:validEntries.length?Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)):1,listed:validEntries.length>0,warm:false,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
   const saimoStore = getSaimoStore();
   const saimoItem = saimoStore ? (tv ? saimoStore.findEpisode(id, season, episode) : saimoStore.findMovie(id)) : null;
   if (saimoItem) {
@@ -440,14 +441,17 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
       }
       for (const [provider, serverKey] of [["vidara", "srv_vidara"], ["lulu", "srv_lulu"]] as const) {
         const sbStream = peekStreamberryStream({ id, type, season, episode, name: cleanName, provider });
-        if (sbStream) mergePeek(serverKey, sbStream.audio === "dub" ? 0 : sbStream.audioUnknown ? 1 : 2, true);
+        if (sbStream) mergePeek(serverKey, sbStream.audio === "dub" ? 0 : sbStream.audio === "leg" && !sbStream.audioUnknown ? 2 : 1, true);
       }
     }
-    // VIP/Watch são dublados PT-BR; check de temporada VIP sonda o episódio 1
-    // (mesma semântica do checkVipSeason usado no catálogo).
-    const vipOk = tv ? peekVipSeasonCheck(id, season!) : peekVipMovieCheck(id);
-    if (vipOk === true) mergePeek("srv_vip", 0, false);
-    if (!tv && peekWatchPlayerMovieCheck(id) === true) mergePeek("srv_watchplay", 0, false);
+    // Check de temporada VIP sonda o episódio 1: só lista o E1 (B1).
+    // Hint de temporada ≠ listed do episódio — episódio sem VIP não
+    // aparece no seletor; demais episódios entram por probe/presença.
+    // Áudio também não é afirmado pelo check (só presença): prioridade
+    // desconhecida até o health provar o lang da opção.
+    const vipOk = tv ? (episode === 1 ? peekVipSeasonCheck(id, season!) : null) : peekVipMovieCheck(id);
+    if (vipOk === true) mergePeek("srv_vip", 1, false);
+    if (!tv && peekWatchPlayerMovieCheck(id) === true) mergePeek("srv_watchplay", 1, false);
   } catch { /* peek é oportunista: nunca derruba os demais hints */ }
   // Presença registrada (discovery/probes já pagos): completa quem o
   // catálogo não lista (Vidara/Lulu/Watch/VIP...) sem sobrescrever

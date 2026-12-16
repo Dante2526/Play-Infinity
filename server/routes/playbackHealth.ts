@@ -5,7 +5,7 @@ import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
-import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, type PlaybackHealthAudio } from '../services/playbackHealth';
+import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, playbackHealthBudgetMs, vipAudioFromHtml, watchAudioFromHtml, type PlaybackHealthAudio } from '../services/playbackHealth';
 
 const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
 const check = createPlaybackHealthCache();
@@ -20,8 +20,21 @@ router.get('/api/playback-candidates',async(req,res)=>{
   let hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
   const forceRefresh=req.query.refresh==='1';
   const preferredByse=req.query.preferred==='srv_byse'&&!hints.srv_byse?.listed;
-  const hasCatalogueHoster=['srv_byse','srv_mixdrop','srv_streamtape'].some(k=>hints[k]?.listed);
-  if(name&&(forceRefresh||!hasCatalogueHoster||preferredByse)){
+  // Qualquer fonte listada (Saimo/AnimesDigital/Vidara...) já sustenta a
+  // abertura: esperar a discovery do Byse/MixDrop/StreamTape só atrasava
+  // os hints (T7E25: ~3,9s medidos, perto do teto de 5s do cliente —
+  // estourando, a cascata abria cega sem saber que só o Saimo tinha).
+  // Discovery segue em background e alimenta a próxima abertura.
+  const hasAnyListed=Object.values(hints).some((h:any)=>h?.listed);
+  // A2: miss de índice do trio não é ausência confirmada. Discovery
+  // dispara (background quando já há fonte listada, sem esperar) sempre
+  // que algum do trio não está listado — antes, com Saimo listado, ela
+  // nem disparava e listed=false do índice virava absent eterno,
+  // excluindo Byse/MixDrop/StreamTape da expansão pra sempre.
+  const trioKeys=['srv_byse','srv_mixdrop','srv_streamtape'];
+  const trioMissing=trioKeys.some(k=>!hints[k]?.listed);
+  let discoveryNegativeSettled=false;
+  if(name&&(forceRefresh||trioMissing||preferredByse)){
     // Discovery (live catalogue scrape) populates the presence cache read by
     // getPlaybackCataloguePresence, so it never has to block this response
     // when a hoster is already listed: answer with current hints now and let
@@ -40,28 +53,48 @@ router.get('/api/playback-candidates',async(req,res)=>{
       const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
       created.promise=getByseSources(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name,forceRefresh)
         .catch(()=>[]).then(sources=>{created.sources=sources;return sources;})
-        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+30000;});
+        // Positivo vale 10min e negativo (episódio fora dos catálogos) 5min: re-scrapear a
+        // cada 30s repetia a espera de ~4s em toda reabertura do mesmo
+        // episódio sem fonte. refresh=1 continua furando o cache assentado.
+        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:300000);});
       discovery.set(key,created);entry=created;
     }
     const mergeSources=(sources:any[])=>{
       if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:sources.every((v:any)=>/legendad|original|ingl/i.test(v.audio||''))?2:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
     };
-    if(!hasCatalogueHoster&&entry){
+    if(!hasAnyListed&&entry){
       let timer:ReturnType<typeof setTimeout>|undefined;
       try{const sources=await Promise.race([entry.promise,new Promise<any[]>(r=>{timer=setTimeout(()=>r([]),4000)})]);
         hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
         mergeSources(sources);
       }finally{clearTimeout(timer);}
     }else if(entry?.sources){
-      // Settled discovery from a previous opening: merge without waiting.
+      // Settled discovery from a previous opening: re-read hints (the
+      // live discovery also populated MixDrop/StreamTape presence) and
+      // merge Byse without waiting.
+      hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
       mergeSources(entry.sources);
     }
+    // Ausência definitiva do trio SÓ com discovery negativa assentada
+    // (concluiu sem fontes e dentro do TTL negativo). Inflight/timeout
+    // da espera é inconclusivo: hint sem listed, expansão sonda.
+    discoveryNegativeSettled=Boolean(
+      entry&&!entry.inflight&&entry.sources&&entry.sources.length===0&&entry.expires>Date.now(),
+    );
   }
   res.setHeader('Cache-Control','no-store');
   // warm real: Byse pelo cache de stream aquecido; os demais pelo que a
   // presença sabe (store local / mídia verificada por probe recente).
   // Antes todo não-Byse era warm=true fictício.
-  res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>[key,{listed:value.listed,audioPriority:value.audioPriority,warm:key==='srv_byse'?value.fileIds.some(hasWarmByseStream):value.warm===true}]))});
+  res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>{
+    if(value.listed)return[key,{listed:true,audioPriority:value.audioPriority,warm:key==='srv_byse'?(value.fileIds||[]).some(hasWarmByseStream):value.warm===true}];
+    // Trio fora do índice: listed=false só com discovery negativa
+    // assentada; sem ela, hint inconclusivo (sem listed nem áudio).
+    if(trioKeys.includes(key))return discoveryNegativeSettled
+      ?[key,{listed:false,audioPriority:2,warm:false}]
+      :[key,{warm:false}];
+    return[key,{listed:value.listed,audioPriority:value.audioPriority,warm:value.warm===true}];
+  }))});
 });
 
 router.get('/api/playback-health' , async (req, res) => {
@@ -190,7 +223,7 @@ router.get('/api/playback-health' , async (req, res) => {
       if (!lookup?.available || !lookup.streamUrl) {
         return lookupAbsentHealth(key, 'not_in_anidigital_catalog');
       }
-      const audio: PlaybackHealthAudio = lookup.dub ? 'dub' : 'leg';
+      const audio: PlaybackHealthAudio = lookup.dub ? 'dub' : lookup.leg ? 'leg' : 'unknown';
       recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
       return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
@@ -210,7 +243,7 @@ router.get('/api/playback-health' , async (req, res) => {
       if (!lookup?.available || !lookup.streamUrl) {
         return lookupAbsentHealth(key, 'not_in_streamberry');
       }
-      const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : 'leg';
+      const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : lookup.audio === 'leg' && !lookup.audioUnknown ? 'leg' : 'unknown';
       recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
       return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/streamberry-proxy-iframe?${sbParams}` } : {}) };
@@ -256,6 +289,7 @@ router.get('/api/playback-health' , async (req, res) => {
     // que Watch/VIP nunca provavam no monitor). Ausência de verdade vem
     // com 404 (acima) ou página 200 sem fonte e sem player.
     if (!source && !/createMyPlayer\s*\(/i.test(html) && /type:\s*["'](?:WATCHPLAY_UNAVAILABLE|VIP_UNAVAILABLE)["']/.test(html)) return { state: 'unavailable', reason: 'resolver_unavailable' };
+    const htmlAudio: PlaybackHealthAudio = key === 'srv_vip' ? vipAudioFromHtml(html) : watchAudioFromHtml(html);
     if (!source) {
       if (key === 'srv_watchplay' && /createMyPlayer\s*\(/i.test(html)) {
         // Tri-state: playlist morta provada = unavailable (apaga presença);
@@ -266,19 +300,20 @@ router.get('/api/playback-health' , async (req, res) => {
         // HTML já reescrito (token relativo): prova pelo caminho do
         // proxy local, o mesmo que o cliente usa — sem expor assinatura.
         const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2000, { proxyOrigin: origin });
-        if (verdict === 'live') return { state: 'available', reason: 'hls_verified_server_side', audio: 'dub' as const };
+        if (verdict === 'live') return { state: 'available', reason: 'hls_verified_server_side', audio: htmlAudio };
         return verdict === 'dead'
           ? { state: 'unavailable', reason: 'not_found' }
-          : { state: 'unknown', reason: 'cdn_inconclusive', audio: 'dub' as const };
+          : { state: 'unknown', reason: 'cdn_inconclusive', audio: htmlAudio };
       }
-      return { state: 'unknown', reason: 'requires_player' };
+      return { state: 'unknown', reason: 'requires_player', audio: htmlAudio };
     }
-    // Watch/VIP são dublados PT-BR (badge/catálogo do projeto); fonte no
-    // HTML já é evidência de conteúdo mesmo se a mídia der transitório.
-    recordLookupPresence(key, 'dub');
+    // Fonte no HTML é evidência de conteúdo mesmo se a mídia der
+    // transitório; áudio só o provado (VIP: lang da opção via marcador;
+    // Watch: MyPlayerAudio) — sem prova, unknown, nunca dub fixo (A1).
+    recordLookupPresence(key, htmlAudio);
     const media = await probeHealthMedia(localMedia(source, ['/api/anime/hls-proxy', '/api/live-stream-proxy', '/api/byse-stream']), signal);
-    return { ...media, audio: 'dub' as const };
-    });
+    return { ...media, audio: htmlAudio };
+    }, playbackHealthBudgetMs(key));
     // Evidência já paga alimenta os hints da próxima abertura/seletor sem
     // rede nova: mídia verificada = listed+warm; unavailable definitivo
     // apaga presença registrada; unknown (transitório) não mexe em nada.

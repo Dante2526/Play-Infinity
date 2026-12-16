@@ -179,7 +179,7 @@ export function AdminPushNotifications() {
       <div className="w-full max-w-4xl mb-10">
         {statsLoading ? (
           <div className="flex flex-col items-center justify-center p-10 text-white/40 gap-3">
-            <Loader2 className="w-6 h-6 animate-spin text-purple-500" />
+            <Loader2 className="w-6 h-6 motion-safe:animate-spin text-purple-500" />
             <span className="text-sm font-medium">Carregando status das notificações...</span>
           </div>
         ) : notifStats ? (
@@ -365,7 +365,7 @@ export function AdminPushNotifications() {
               <div className="max-h-64 overflow-y-auto bg-[#141414]/80 border border-white/5 rounded-[20px] p-2 custom-scrollbar flex flex-col gap-1 shadow-inner">
                 {usersList.length === 0 ? (
                   <div className="flex flex-col items-center justify-center p-8 text-white/40 gap-2">
-                    <Loader2 className="w-5 h-5 animate-spin text-purple-500" />
+                    <Loader2 className="w-5 h-5 motion-safe:animate-spin text-purple-500" />
                     <span className="text-xs font-medium">Carregando usuários...</span>
                   </div>
                 ) : (
@@ -479,7 +479,7 @@ export function AdminPushNotifications() {
             className="w-full px-8 py-3.5 bg-purple-600 hover:bg-purple-500 active:scale-[0.98] text-white font-bold text-sm rounded-[20px] transition-all disabled:opacity-50 shadow-[0_4px_14px_rgba(147,51,234,0.4)] flex items-center justify-center gap-2"
           >
             {loading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
+              <Loader2 className="w-4 h-4 motion-safe:animate-spin" />
             ) : (
               <Send className="w-4 h-4" />
             )}

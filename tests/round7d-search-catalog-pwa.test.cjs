@@ -43,8 +43,10 @@ test('snapshot embutido tipado: gerador emite movieIds/seriesIds e consulta usa 
 
 test('catálogo: faixa de anos real e paginação visível em página vazia', () => {
   const page = read('src/pages/GlobalCatalogPage.tsx');
-  assert.match(page, /range: \{ from: 2020, to: 2022 \}/);
-  assert.match(page, /range: \{ from: 2010, to: 2019 \}/);
+  // Faixas relativas ao ano corrente (caçada catálogo 2026-12-15):
+  // anos fixos envelheciam e a virada de ano deixava ano sem chip.
+  assert.match(page, /range: \{ from: CURRENT_YEAR - 6, to: CURRENT_YEAR - 4 \}/);
+  assert.match(page, /range: \{ from: CURRENT_YEAR - 16, to: CURRENT_YEAR - 7 \}/);
   assert.match(page, /totalPages > 1 && \(/);
   const tmdb = read('src/services/tmdb.ts');
   assert.match(tmdb, /primary_release_date\.gte=/);

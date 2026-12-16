@@ -19,6 +19,12 @@ module.exports = {
       wait_ready: true,
       listen_timeout: 30000,
       kill_timeout: drainTimeout + 30000,
+      // Heap por worker: o código inteiro pressupõe 384 MB
+      // (boundedCache, npm start), mas o PM2 subia sem teto — numa
+      // VPS de 1 GB com 2 workers, um vazamento lento só parava no
+      // OOM do sistema. max_memory_restart segue como rede de
+      // segurança de RSS (heap + buffers + SQLite nativo).
+      node_args: "--max-old-space-size=384",
       max_memory_restart: "1G",
       env: {
         NODE_ENV: "production",

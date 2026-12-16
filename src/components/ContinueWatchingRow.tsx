@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect, useCallback } from "react";
 import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2, Info } from "lucide-react";
+import { resizeTmdbImageUrl } from "../utils/tmdbImage";
 
 // ---------------------------------------------------------------------------
 // Regras de retomada das superfícies (card/hero/detalhes/busca/
@@ -377,8 +378,12 @@ function ContinueWatchingRowInner({
   const scrollLeftRef = useRef(0);
   const hasDraggedRef = useRef(false);
 
-  // Calcula limites de rolagem e proporção do indicador
-  const updateScrollState = useCallback(() => {
+  const scrollRafRef = useRef<number | null>(null);
+
+  // Calcula limites de rolagem e proporção do indicador.
+  // rAF: evento de scroll dispara várias vezes por frame durante o
+  // scroll suave/arraste e cada um re-renderizava a fileira inteira.
+  const updateScrollStateNow = () => {
     if (!rowRef.current) return;
     const { scrollLeft, scrollWidth, clientWidth } = rowRef.current;
     const maxScroll = scrollWidth - clientWidth;
@@ -401,7 +406,16 @@ function ContinueWatchingRowInner({
     // Largura relativa do indicador slim (entre 18% e 45% da trilha)
     const ratio = Math.max(0.18, Math.min(0.45, clientWidth / scrollWidth));
     setThumbRatio(ratio);
+  };
+
+  const updateScrollState = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      updateScrollStateNow();
+    });
   }, []);
+
 
   useEffect(() => {
     updateScrollState();
@@ -414,6 +428,7 @@ function ContinueWatchingRowInner({
     return () => {
       el.removeEventListener("scroll", updateScrollState);
       window.removeEventListener("resize", updateScrollState);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, [items.length, updateScrollState]);
 
@@ -423,7 +438,7 @@ function ContinueWatchingRowInner({
     const scrollAmount = rowRef.current.clientWidth * 0.75;
     rowRef.current.scrollBy({
       left: direction === "left" ? -scrollAmount : scrollAmount,
-      behavior: "smooth",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
     });
   };
 
@@ -568,10 +583,9 @@ function ContinueWatchingRowInner({
         onMouseDown={handleMouseDown}
         style={{
           touchAction: "pan-y pan-x pinch-zoom",
-          scrollBehavior: isDragging ? "auto" : "smooth",
         }}
         className={`flex gap-4 md:gap-6 overflow-x-auto overflow-y-hidden scrollbar-hide select-none pt-2 pb-4 pl-5 pr-8 sm:pl-6 sm:pr-10 scroll-pl-5 scroll-pr-8 sm:scroll-pl-6 sm:scroll-pr-10 ${
-          isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-mandatory"
+          isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-proximity"
         }`}
         tabIndex={0}
         role="region"
@@ -584,7 +598,16 @@ function ContinueWatchingRowInner({
             role="button"
             data-tv-focusable="true"
             onFocus={(e) => {
-              e.currentTarget.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+              const el = e.currentTarget;
+              // Idem ContentRow: TV rola pelo motor espacial; clique/
+              // toque não desliza o card sob o cursor; teclado rola o mínimo.
+              if (el.dataset.tvFocused !== "true" && el.matches(":focus-visible")) {
+                el.scrollIntoView({
+                  block: "nearest",
+                  inline: "nearest",
+                  behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+                });
+              }
             }}
             onClick={() => handleCardClick(item)}
             onKeyDown={(e) => {
@@ -596,10 +619,11 @@ function ContinueWatchingRowInner({
             className="snap-start shrink-0 relative group cursor-pointer w-[270px] sm:w-[300px] md:w-[320px] h-[155px] sm:h-[170px] md:h-[180px] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80 hover:border-orange-500/60 transition-all outline-none"
           >
             <img
-              src={item.imageUrl}
+              src={resizeTmdbImageUrl(item.imageUrl, "w780")}
               alt={item.title}
-              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+              className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none"
               loading="lazy"
+              decoding="async"
               onError={(e) => onPosterError(e, item.backdropUrl)}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent pointer-events-none" />
@@ -617,7 +641,7 @@ function ContinueWatchingRowInner({
               aria-label={`Opções de ${item.title}`}
               aria-haspopup="menu"
               aria-expanded={openMenuKey === `cw-${item.id}-${idx}`}
-              className="absolute top-1 right-1 z-30 w-11 h-11 flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer group/menu"
+              className="absolute top-1 right-1 z-30 w-11 h-11 flex items-center justify-center opacity-100 sm:opacity-0 sm:[@media(hover:hover)]:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:group-[.tv-focused]:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer group/menu"
             >
               <span className="w-8 h-8 rounded-full bg-black/80 group-hover/menu:bg-orange-600 text-white flex items-center justify-center backdrop-blur-md border border-white/20 transition-all duration-200 group-active/menu:scale-95 shadow-xl">
                 <MoreVertical className="w-4 h-4 text-white" />
@@ -677,8 +701,8 @@ function ContinueWatchingRowInner({
             )}
 
             {/* Play Overlay */}
-            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/25 pointer-events-none">
-              <div className="w-7 h-7 sm:w-8 sm:h-8 bg-orange-600/95 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_12px_rgba(234,88,12,0.6)]">
+            <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none bg-black/25 pointer-events-none">
+              <div className="w-7 h-7 sm:w-8 sm:h-8 bg-orange-600/95 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_12px_rgba(234,88,12,0.6)]">
                 <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-white text-white ml-0.5" />
               </div>
             </div>
@@ -711,7 +735,7 @@ function ContinueWatchingRowInner({
               {/* Progress Bar do Vídeo */}
               <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-orange-500 transition-all duration-300 shadow-[0_0_8px_rgba(234,88,12,0.8)]"
+                  className="h-full bg-orange-500 transition-[width] duration-300 motion-reduce:transition-none shadow-[0_0_8px_rgba(234,88,12,0.8)]"
                   style={{ width: `${item.progress || 0}%` }}
                 />
               </div>
@@ -725,7 +749,7 @@ function ContinueWatchingRowInner({
         <div className="px-5 sm:px-6 pt-1 flex items-center justify-start">
           <div className="w-36 sm:w-48 md:w-56 h-[3px] bg-white/10 rounded-full overflow-hidden relative shadow-inner">
             <div
-              className="h-full bg-gradient-to-r from-orange-500 to-amber-500 rounded-full transition-all duration-150 ease-out"
+              className="h-full bg-gradient-to-r from-orange-500 to-amber-500 rounded-full"
               style={{
                 width: `${thumbRatio * 100}%`,
                 transform: `translateX(${(scrollProgress * (1 - thumbRatio) / thumbRatio) * 100}%)`,

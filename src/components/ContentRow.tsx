@@ -1,6 +1,7 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { checkIsCam, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
+import { resizeTmdbImageUrl } from "../utils/tmdbImage";
 import { audioBadgeLabel } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
 
@@ -112,7 +113,7 @@ function ContentRowInner({
     const scrollAmount = rowRef.current.clientWidth * 0.75;
     rowRef.current.scrollBy({
       left: direction === "left" ? -scrollAmount : scrollAmount,
-      behavior: "smooth"
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
     });
   };
 
@@ -231,8 +232,7 @@ function ContentRowInner({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
         style={{
-          scrollSnapType: isDragging ? "none" : "x mandatory",
-          scrollBehavior: isDragging ? "auto" : "smooth",
+          scrollSnapType: isDragging ? "none" : "x proximity",
           touchAction: "pan-y pan-x pinch-zoom"
         }}
         className={`flex gap-4 md:gap-6 overflow-x-auto overflow-y-hidden scrollbar-hide select-none ${
@@ -240,7 +240,7 @@ function ContentRowInner({
             ? "pt-5 pb-8 md:pt-6 lg:pb-10 pl-6 md:pl-8 pr-6 md:pr-8 scroll-pl-6 scroll-pr-6 md:scroll-pl-8 md:scroll-pr-8" 
             : "pt-5 pb-8 pl-5 md:pl-6 pr-6 md:pr-8 scroll-pl-5 md:scroll-pl-6 scroll-pr-6 md:scroll-pr-8"
         } ${
-          isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-mandatory"
+          isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-proximity"
         }`}
       >
         {items.map((item, idx) => (
@@ -303,7 +303,19 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
       onMouseEnter={prewarmCard}
       onMouseLeave={() => cancelBysePrewarm(false)}
       onFocus={(e) => {
-        e.currentTarget.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+        const el = e.currentTarget;
+        // TV: o motor espacial (useSmartTV) já rola só quando o card
+        // está na borda; recentralizar aqui a cada passo do D-pad
+        // brigava com ele. Mouse/toque: focar não pode deslizar o card
+        // para fora do cursor (o clique se perdia no vizinho/ancestral).
+        // Só teclado (focus-visible) rola, e só o mínimo (nearest).
+        if (el.dataset.tvFocused !== "true" && el.matches(":focus-visible")) {
+          el.scrollIntoView({
+            block: "nearest",
+            inline: "nearest",
+            behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          });
+        }
         prewarmCard();
       }}
       onKeyDown={(e) => {
@@ -320,7 +332,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
         }
         onItemClick && onItemClick(item.id, item);
       }} 
-      className={`snap-start shrink-0 relative group cursor-pointer transition-transform duration-300 hover:scale-105 hover:z-20 origin-bottom transform-gpu outline-none ${
+      className={`snap-start shrink-0 relative group cursor-pointer transition-transform duration-300 motion-reduce:transition-none motion-safe:[@media(hover:hover)]:hover:scale-105 hover:z-20 origin-bottom outline-none ${
         isTop10 ? "rounded-2xl" : "rounded-xl"
       }`}
     >
@@ -339,7 +351,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
              )}
              <AudioBadge item={item} className="bottom-2 right-2" />
              <img
-               src={item.backdropUrl || item.imageUrl}
+               src={resizeTmdbImageUrl(item.backdropUrl || item.imageUrl, "w780")}
                alt={item.title}
                draggable={false}
                className="w-full h-full object-cover pointer-events-none"
@@ -368,10 +380,10 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
             </span>
           )}
           <img 
-            src={item.imageUrl} 
+            src={resizeTmdbImageUrl(item.imageUrl, aspect === 'landscape' ? "w780" : "w500")}
             alt={item.title} 
             draggable={false}
-            className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500 pointer-events-none" 
+            className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-110 transition-transform duration-500 motion-reduce:transition-none pointer-events-none" 
             loading="lazy" 
             decoding="async"
             onError={(e) => handlePosterError(e, item.backdropUrl)}

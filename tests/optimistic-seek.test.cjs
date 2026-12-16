@@ -255,7 +255,7 @@ test('skin: ±10s, scrubber e voz usam o mesmo caminho; pausa/episódio/servidor
   assert.match(relative, /beginOptimisticSeek\("relative"/);
   assert.match(skin, /beginOptimisticSeek\("scrub"/, 'scrubber');
   assert.match(skin, /beginOptimisticSeek\("absolute"/, 'seek por voz (fração)');
-  assert.match(skin, /onSeekRelative: \(seconds\) => handleSeekRelative\(seconds\)/, 'gesto ±10s');
+  assert.match(skin, /onSeekRelative: \(seconds\) => \{ if \(!watchPartyGuestRef\.current\) handleSeekRelative\(seconds\); \}/, 'gesto ±10s');
   // Cancelamentos: pausa manual, voz, wake, PiP, troca de episódio/servidor.
   assert.ok((skin.match(/cancelOptimisticSeek\(\)/g) || []).length >= 6);
   const recovery = slice(skin, 'const performSeekRecovery =', '// Watchdog/cobertura');

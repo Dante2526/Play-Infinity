@@ -171,7 +171,10 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); }, []);
+  // Sem return antecipado: quem fecha é o AnimatePresence abaixo,
+  // senão o exit nunca roda e o modal some seco.
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -400,7 +403,8 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
     if (pixData?.payload) {
       navigator.clipboard.writeText(pixData.payload);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
     }
   };
 
@@ -434,7 +438,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   return (
     <AnimatePresence>
       {isOpen && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+        <div key="paywall" className="fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -526,7 +530,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       className="w-full py-3 sm:py-3.5 rounded-xl border border-dashed border-emerald-400/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 hover:text-emerald-200 font-semibold text-sm sm:text-base transition-all cursor-pointer disabled:opacity-70 flex items-center justify-center gap-2"
                     >
                       {trialLoading ? (
-                        <div className="w-5 h-5 border-2 border-emerald-300/30 border-t-emerald-300 rounded-full animate-spin" />
+                        <div className="w-5 h-5 border-2 border-emerald-300/30 border-t-emerald-300 rounded-full motion-safe:animate-spin" />
                       ) : (
                         <Zap size={18} className="shrink-0" />
                       )}
@@ -581,7 +585,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       className="w-full py-3 sm:py-3.5 bg-purple-600 hover:bg-purple-500 rounded-xl text-white font-bold text-sm sm:text-base transition-all shadow-md shadow-purple-600/30 flex items-center justify-center gap-2"
                     >
                       {loading ? (
-                        <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                        <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full motion-safe:animate-spin" />
                       ) : (
                         "Já paguei / Atualizar"
                       )}
@@ -805,7 +809,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       <div className="absolute inset-0 bg-gradient-to-r from-purple-600 to-blue-600 transition-all group-hover:scale-[1.02]" />
                       <span className="relative flex items-center justify-center gap-2 text-white">
                         {loading ? (
-                          <div className="w-5 h-5 sm:w-6 sm:h-6 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                          <div className="w-5 h-5 sm:w-6 sm:h-6 border-2 border-white/30 border-t-white rounded-full motion-safe:animate-spin" />
                         ) : activeTab === 'PIX' ? (
                           <>
                             Gerar PIX de R$ {monthlyFeeText} <Check size={18} className="sm:w-5 sm:h-5" />

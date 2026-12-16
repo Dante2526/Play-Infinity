@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { collection, query, orderBy, onSnapshot, doc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { adminFetch } from '../services/adminApi';
@@ -39,6 +39,11 @@ export function AdminBugReports() {
   const [reportToDelete, setReportToDelete] = useState<BugReport | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const toastTimersRef = useRef<{ success?: ReturnType<typeof setTimeout>; error?: ReturnType<typeof setTimeout> }>({});
+  useEffect(() => () => { [toastTimersRef.current.success, toastTimersRef.current.error].forEach((t) => { if (t) clearTimeout(t); }); }, []);
+  // Acao repetida reinicia o prazo do toast (timer antigo apagava o novo cedo).
+  const flashSuccess = (msg: string) => { setActionSuccess(msg); if (toastTimersRef.current.success) clearTimeout(toastTimersRef.current.success); toastTimersRef.current.success = setTimeout(() => setActionSuccess(null), 3500); };
+  const flashError = (msg: string) => { setActionError(msg); if (toastTimersRef.current.error) clearTimeout(toastTimersRef.current.error); toastTimersRef.current.error = setTimeout(() => setActionError(null), 4000); };
 
   useEffect(() => {
     const q = query(collection(db, 'bug_reports'), orderBy('createdAt', 'desc'));
@@ -72,12 +77,10 @@ export function AdminBugReports() {
         status: 'resolved',
         adminResponse: resp
       });
-      setActionSuccess('Resposta enviada e bug marcado como resolvido!');
-      setTimeout(() => setActionSuccess(null), 3500);
+      flashSuccess('Resposta enviada e bug marcado como resolvido!');
     } catch (err: any) {
       console.error('Erro ao resolver bug:', err);
-      setActionError('Falha ao atualizar o bug: ' + (err?.message || 'erro desconhecido'));
-      setTimeout(() => setActionError(null), 4000);
+      flashError('Falha ao atualizar o bug: ' + (err?.message || 'erro desconhecido'));
     } finally {
       setResolvingId(null);
     }
@@ -103,14 +106,12 @@ export function AdminBugReports() {
       }
       // 2. Remove o documento do Firestore
       await deleteDoc(doc(db, 'bug_reports', reportToDelete.id));
-      setActionSuccess('Relatório e imagem excluídos com sucesso!');
+      flashSuccess('Relatório e imagem excluídos com sucesso!');
       setReportToDelete(null);
-      setTimeout(() => setActionSuccess(null), 3500);
     } catch (err: any) {
       console.error('Erro ao excluir bug:', err);
-      setActionError('Falha ao excluir o relatório: ' + (err?.message || 'erro desconhecido'));
+      flashError('Falha ao excluir o relatório: ' + (err?.message || 'erro desconhecido'));
       setReportToDelete(null);
-      setTimeout(() => setActionError(null), 4000);
     } finally {
       setDeletingId(null);
     }
@@ -133,14 +134,14 @@ export function AdminBugReports() {
       )}
       <div className="bg-[#1c1c1e]/60 border border-white/5 backdrop-blur-xl rounded-[28px] p-6 sm:p-8 shadow-xl">
           <div className="flex items-center gap-3 mb-6">
-            <div className="w-7 h-7 rounded-lg bg-red-500/20 animate-pulse" />
-            <div className="h-7 w-48 bg-white/10 rounded-md animate-pulse" />
+            <div className="w-7 h-7 rounded-lg bg-red-500/20 motion-safe:animate-pulse" />
+            <div className="h-7 w-48 bg-white/10 rounded-md motion-safe:animate-pulse" />
           </div>
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
             {[1, 2].map((i) => (
               <div
                 key={i}
-                className="bg-[#141414] border border-white/10 rounded-2xl p-5 flex flex-col justify-between space-y-4 animate-pulse"
+                className="bg-[#141414] border border-white/10 rounded-2xl p-5 flex flex-col justify-between space-y-4 motion-safe:animate-pulse"
               >
                 <div className="space-y-3">
                   <div className="flex justify-between items-start">

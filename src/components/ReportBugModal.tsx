@@ -1,9 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useBackInterceptor } from '../hooks/useBackInterceptor';
 import { createPortal } from 'react-dom';
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { db, storage, auth } from '../services/firebase';
+import { db, auth } from '../services/firebase';
 import { getClientId } from '../utils/clientId';
 import { AlertTriangle, X, UploadCloud, Image as ImageIcon, Send } from 'lucide-react';
 
@@ -28,9 +27,20 @@ export function ReportBugModal({
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
-  // Voltar fecha só o report, não a tela/player atrás.
-  useBackInterceptor(isOpen, onClose);
   const [error, setError] = useState<string | null>(null);
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Fechar no X durante os 3s de sucesso (e reabrir) nao pode deixar o
+  // timer antigo fechar o modal novo nem apagar o texto recem-digitado.
+  useEffect(() => () => {
+    if (successTimerRef.current) clearTimeout(successTimerRef.current);
+  }, []);
+  const handleClose = () => {
+    if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    successTimerRef.current = null;
+    onClose();
+  };
+  // Voltar fecha só o report, não a tela/player atrás.
+  useBackInterceptor(isOpen, handleClose);
 
   if (!isOpen) return null;
 
@@ -114,7 +124,8 @@ export function ReportBugModal({
       });
 
       setSuccess(true);
-      setTimeout(() => {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = setTimeout(() => {
         setSuccess(false);
         setDescription('');
         setImageFile(null);
@@ -129,12 +140,12 @@ export function ReportBugModal({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-300">
-      <div className="bg-[#0a0a0a]/90 backdrop-blur-3xl border border-white/10 rounded-3xl max-w-md w-full p-6 sm:p-8 relative overflow-hidden shadow-[0_0_50px_-12px_rgba(239,68,68,0.2)] animate-in zoom-in-95 duration-300">
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-300 motion-reduce:animate-none">
+      <div className="bg-[#0a0a0a]/90 backdrop-blur-3xl border border-white/10 rounded-3xl max-w-md w-full p-6 sm:p-8 relative overflow-hidden shadow-[0_0_50px_-12px_rgba(239,68,68,0.2)] animate-in zoom-in-95 duration-300 motion-reduce:animate-none">
         <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-red-600 to-orange-500"></div>
         
         <button
-          onClick={onClose}
+          onClick={handleClose}
           disabled={isSubmitting}
           className="absolute top-5 right-5 text-zinc-500 hover:text-white transition-colors disabled:opacity-50 hover:bg-white/10 p-1.5 rounded-full"
         >
@@ -219,7 +230,7 @@ export function ReportBugModal({
             <div className="pt-3 flex justify-end gap-3">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleClose}
                 disabled={isSubmitting}
                 className="px-5 py-2.5 text-sm font-semibold text-zinc-400 hover:text-white hover:bg-white/5 rounded-xl transition-all disabled:opacity-50"
               >
@@ -232,7 +243,7 @@ export function ReportBugModal({
               >
                 {isSubmitting ? (
                   <>
-                    <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24">
+                    <svg className="motion-safe:animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24">
                       <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                     </svg>

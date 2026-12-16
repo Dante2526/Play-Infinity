@@ -164,11 +164,10 @@ const handleSkipIntro = (customSeconds?: number) => {
   window.postMessage({ type: "SKIP_INTRO", seconds: sec }, "*");
 
   setLastSkippedSeconds(sec);
+  // Prazo do notice é do dono único no VideoPlayerModal (4s, com nonce);
+  // timer local aqui apagava o notice seguinte antes da hora.
   setSkipNotice(`Abertura pulada (+${sec}s)`);
   setIsIntroActive(false);
-  setTimeout(() => {
-    setSkipNotice(null);
-  }, 4000);
 };
 
 // Função para desfazer o salto caso tenha passado do ponto
@@ -185,9 +184,6 @@ const handleUndoSkip = () => {
   window.postMessage({ type: "SKIP_INTRO", seconds: secToRewind }, "*");
   setLastSkippedSeconds(null);
   setSkipNotice(`Retornado (${Math.abs(secToRewind)}s)`);
-  setTimeout(() => {
-    setSkipNotice(null);
-  }, 3000);
 };
 
 // Alterar tempo padrão do salto de abertura
@@ -320,12 +316,15 @@ const handleEpisodeChange = async (newEpisode: number) => {
 
   if (await tryOfflineEpisode(season, newEpisode, selectionEpoch)) return;
   let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
-  // Fonte já preparada perto do fim (probe/ticket quentes): swap direto,
+  // Continuidade é preferência fraca (userPreferred=false, M5): servidor
+  // do episódio anterior ordena dentro do grupo de áudio, mas dublado
+  // confirmado vence legendado automático; manual/salva segue explícita
+  // na abertura. Fonte já preparada perto do fim (probe/ticket quentes): swap direto,
   // sem re-probe. Plano ausente/vencido => startup completo, com o
   // fallback inteiro preservado via startupPlanRef abaixo.
   const preparedEp=consumePreparedStartup?.(season,newEpisode) ?? null;
   if(preparedEp){startupPlanRef.current={identity:preparedEp.identity,candidates:preparedEp.candidates,urls:preparedEp.urls,hints:preparedEp.hints};targetKey=preparedEp.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,targetKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(season,newEpisode,selectionEpoch,targetKey,undefined,false,false);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   // Resolve o fileId do novo episódio para alimentar o cache de todos os servidores
   let fid: string | null = null;
@@ -395,7 +394,7 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
   const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}
-  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,targetKey,undefined,false,true);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
+  else{startupPlanRef.current=null;try{const chosen=await prepareStartup(newSeason,targetEpisode,selectionEpoch,targetKey,undefined,false,false);if(!chosen){if(selectionEpoch!==serverSelectionEpochRef.current)return;setError('Nenhum servidor com este episódio no momento.');setIsLoading(false);return;}targetKey=chosen;}catch{if(selectionEpoch!==serverSelectionEpochRef.current)return;startupPlanRef.current=null;}}
   if(selectionEpoch!==serverSelectionEpochRef.current)return;setSelectedServerKey(targetKey);
   if (!startupPlanRef.current && targetKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(newSeason, targetEpisode));
   if (selectionEpoch !== serverSelectionEpochRef.current) return;

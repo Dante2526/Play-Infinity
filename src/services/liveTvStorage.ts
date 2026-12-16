@@ -1,6 +1,7 @@
 import { LiveChannel, INITIAL_LIVE_CHANNELS, dedupeLiveServers, mergeCustomLiveServers, normalizeLiveSearchText } from '../data/liveChannels';
 import { getLocalChannelSettings, mergeChannelsWithSettings } from './liveChannelService';
 import { resolveChannelLogo } from '../utils/channelLogos';
+import { scopedStorageKey } from './profileScope';
 import { getLiveCatalogue } from './liveCatalogue';
 
 const FAVORITES_KEY = 'play_infinity_live_favorites';
@@ -15,24 +16,38 @@ const LAST_CHANNEL_KEY = 'play_infinity_last_channel_id';
  */
 export const LIVE_USER_STORAGE_KEYS = [FAVORITES_KEY, CUSTOM_CHANNELS_KEY, LAST_CHANNEL_KEY] as const;
 
-export function getFavoriteChannelIds(): string[] {
+/**
+ * Favoritos por perfil: o padrão usa a chave legada (migração — quem
+ * já tinha favoritos continua com eles no perfil principal); demais
+ * perfis, incluindo criança, têm lista própria e começam vazios, sem
+ * herdar favorito adulto. Limpeza de conta apaga pelo sufixo __p_.
+ */
+export function favoriteChannelStorageKey(profileId?: string | null): string {
+  return scopedStorageKey(FAVORITES_KEY, profileId);
+}
+
+export function getFavoriteChannelIds(profileId?: string | null): string[] {
+  // Sem profileId explícito, scopedStorageKey resolve o ativo; o seed
+  // legado só vale quando a chave resolvida é a legada (padrão).
+  const key = favoriteChannelStorageKey(profileId);
+  const seed = key === FAVORITES_KEY ? ['premiere-1', 'ge-fast', 'globo'] : [];
   try {
-    const raw = localStorage.getItem(FAVORITES_KEY);
-    if (!raw) return ['premiere-1', 'ge-fast', 'globo'];
+    const raw = localStorage.getItem(key);
+    if (!raw) return seed;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id) : ['premiere-1', 'ge-fast', 'globo'];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id) : seed;
   } catch (err) {
     console.error("Erro em liveTvStorage (getFavorites):", err);
-    return ['premiere-1', 'ge-fast'];
+    return key === FAVORITES_KEY ? ['premiere-1', 'ge-fast'] : [];
   }
 }
 
-export function toggleFavoriteChannel(channelId: string): boolean {
-  const favs = getFavoriteChannelIds();
+export function toggleFavoriteChannel(channelId: string, profileId?: string | null): boolean {
+  const favs = getFavoriteChannelIds(profileId);
   const exists = favs.includes(channelId);
   const updated = exists ? favs.filter(id => id !== channelId) : [...favs, channelId];
   try {
-    localStorage.setItem(FAVORITES_KEY, JSON.stringify(updated));
+    localStorage.setItem(favoriteChannelStorageKey(profileId), JSON.stringify(updated));
   } catch (err) {
     console.warn('Erro ao salvar canal favorito:', err);
   }

@@ -14,7 +14,7 @@ import {
   Mic
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
-import { CastModal } from './CastModal';
+import { CastModal, endCastSession, getCastSessionState, reloadCastMedia, subscribeCastSession } from './CastModal';
 import {
   liveQualityOptions, resolvePreferredLevelIndex, effectiveQualityHeight,
   loadLiveQualityPreference, saveLiveQualityPreference, initialAbrEstimateBps,
@@ -84,7 +84,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const [showControls, setShowControls] = useState<boolean>(true);
   const [showChannelList, setShowChannelList] = useState<boolean>(false);
   const [showCastModal, setShowCastModal] = useState<boolean>(false);
+  // Cast Live ativo: TV é quem toca; local fica pausado e zap/troca de
+  // servidor recarrega a mídia na TV (antes os dois tocavam e a TV
+  // ficava no canal antigo).
+  const [castActive, setCastActive] = useState<boolean>(() => {
+    const session = getCastSessionState();
+    return session.active && session.isLive;
+  });
+  const castActiveRef = useRef(castActive);
+  castActiveRef.current = castActive;
   const [showServerMenu, setShowServerMenu] = useState<boolean>(false);
+  const [showQualityMenu, setShowQualityMenu] = useState<boolean>(false);
   const [streamHealth, setStreamHealth] = useState<'online' | 'connecting' | 'error'>('connecting');
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   // Embed suspenso em background: iframe desmontado (único jeito de
@@ -140,6 +150,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   }, []);
 
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // Foco de teclado/TV dentro dos controles segura o auto-hide
+  // (esconder embaixo do foco + inert jogava o foco p/ o body).
+  const controlsFocusedRef = useRef<boolean>(false);
   const stallCountRef = useRef<number>(0);
   const lastStallTimeRef = useRef<number>(0);
   const failedServersRef = useRef<Set<number>>(new Set());
@@ -236,12 +249,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
     setShowControls(true);
     controlsTimeoutRef.current = setTimeout(() => {
-      if (isPlaying && !isMiniPlayer) {
+      // Drawer/menu aberto segura os controles: esconder por baixo
+      // deixava menu invisivel montado e fechava a gaveta na leitura.
+      if (isPlaying && !isMiniPlayer && !showChannelList && !showServerMenu && !showQualityMenu && !controlsFocusedRef.current) {
         setShowControls(false);
-        setShowChannelList(false);
       }
     }, 4000);
-  }, [isPlaying, isMiniPlayer]);
+  }, [isPlaying, isMiniPlayer, showChannelList, showServerMenu, showQualityMenu]);
 
   useEffect(() => {
     resetControlsTimeout();
@@ -396,6 +410,87 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     reloadNonce,
     Capacitor.isNativePlatform(),
   );
+
+  // Sessão observável: encerramento externo (fechar player, logout,
+  // kids removendo canal) reflete aqui sem badge fantasma.
+  useEffect(() => subscribeCastSession((session) => {
+    setCastActive(session.active && session.isLive);
+  }), []);
+
+  // Com cast ativo o local NÃO toca: pausa na entrada/troca e barra
+  // qualquer play automático (recovery/zap limpam userPausedRef).
+  useEffect(() => {
+    if (!castActive) return;
+    userPausedRef.current = true;
+    const video = videoRef.current;
+    if (video && !video.paused) video.pause();
+    setIsPlaying(false);
+    if (!video) return;
+    const keepPaused = () => {
+      if (castActiveRef.current && !video.paused) video.pause();
+    };
+    video.addEventListener('play', keepPaused);
+    return () => video.removeEventListener('play', keepPaused);
+  }, [castActive, channel.id, streamUrl]);
+
+  // Zap/troca de servidor/resolução kids: TV acompanha a URL atual.
+  // Servidor embed/DASH não é transmissível: encerra o cast em vez de
+  // deixar a TV no canal/servidor anterior (inclusive custom adulto).
+  const castReloadInFlightRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!castActive) return;
+    if (isEmbedStream || isDashStream || !streamUrl) {
+      void endCastSession();
+      userPausedRef.current = false;
+      setIsPlaying(true);
+      return;
+    }
+    let absoluteUrl = '';
+    try {
+      absoluteUrl = new URL(streamUrl, 'https://play-infinity.stream').href;
+    } catch {
+      return;
+    }
+    if (getCastSessionState().url === absoluteUrl) return;
+    if (castReloadInFlightRef.current.has(absoluteUrl)) return;
+    castReloadInFlightRef.current.add(absoluteUrl);
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true }).then((ok) => {
+      if (ok) {
+        castReloadInFlightRef.current.delete(absoluteUrl);
+        return;
+      }
+      // Uma nova tentativa espaçada; se a TV não aceitar, encerra a
+      // sessão em vez de fingir sincronia com canal errado na TV.
+      retryTimer = setTimeout(() => {
+        if (!castActiveRef.current) return;
+        void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true }).then((retryOk) => {
+          castReloadInFlightRef.current.delete(absoluteUrl);
+          if (!retryOk && castActiveRef.current) {
+            void endCastSession();
+            userPausedRef.current = false;
+            const video = videoRef.current;
+            if (video) void video.play().then(() => setIsPlaying(true)).catch(() => {});
+          }
+        });
+      }, 2500);
+    });
+    return () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        castReloadInFlightRef.current.delete(absoluteUrl);
+      }
+    };
+  }, [castActive, channel.id, channel.name, streamUrl, isEmbedStream, isDashStream]);
+
+  const stopCastingAndResumeLocal = () => {
+    void endCastSession();
+    setCastActive(false);
+    userPausedRef.current = false;
+    const video = videoRef.current;
+    if (video) void video.play().then(() => setIsPlaying(true)).catch(() => {});
+    else setIsPlaying(true);
+  };
 
   // Embed em background: sem <video> p/ pausar, o iframe seguia
   // tocando áudio escondido (tela bloqueada/Home sem PiP/aba oculta/
@@ -1347,10 +1442,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   toggleFullscreenRef.current = toggleFullscreen;
   useEffect(() => {
     if (!isFullscreen || isMiniPlayer || isNativePiP) return;
+    // Prioridade "expanded": overlay aberto (gaveta/menu/cast) vence
+    // o sair-do-expandido mesmo tendo sido aberto antes dele.
     return registerBackInterceptor(() => {
       void toggleFullscreenRef.current();
       return true;
-    });
+    }, "expanded");
   }, [isFullscreen, isMiniPlayer, isNativePiP]);
 
   const reloadStream = () => {
@@ -1559,6 +1656,24 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isMiniPlayer) return; // mini: teclado é da página
+      // Campo editável/slider focado: tecla é dele (setas ajustam o
+      // volume nativo, não zappam canal nem duplicam o passo).
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName))) return;
+      // Gaveta/menu/modal aberto: Escape fecha só o overlay e atalhos
+      // não agem atrás dele (antes Escape fechava o player inteiro e
+      // setas zappavam com a gaveta aberta). Teclas de mídia seguem.
+      const overlayOpen = showChannelList || showServerMenu || showQualityMenu || showCastModal;
+      if (overlayOpen && !resolveLiveMediaKey(e)) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setShowChannelList(false);
+          setShowServerMenu(false);
+          setShowQualityMenu(false);
+          setShowCastModal(false);
+        }
+        return;
+      }
       // Teclas de mídia do controle (Fire TV/Android TV): play/pause e
       // FF/RW = próximo/anterior canal (mesmo contrato das setas).
       const mediaAction = resolveLiveMediaKey(e);
@@ -1599,18 +1714,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentIndex, allChannels, isPlaying, isMuted, volume, isMiniPlayer]);
+  }, [currentIndex, allChannels, isPlaying, isMuted, volume, isMiniPlayer, showChannelList, showServerMenu, showQualityMenu, showCastModal]);
 
-  // Esconder controles após inatividade
-  const handleMouseMove = () => {
-    setShowControls(true);
-    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-    controlsTimeoutRef.current = setTimeout(() => {
-      if (isPlaying && !showChannelList) {
-        setShowControls(false);
-      }
-    }, 3500);
-  };
+  // Esconder controles após inatividade: mesmo dono/prazo (4s) e
+  // mesmas guardas do toque — antes mouse tinha timer proprio de
+  // 3,5s sem guarda de menu, e os dois disputavam o mesmo ref.
+  const handleMouseMove = resetControlsTimeout;
+  // Estado dos controles no toque: touchstart ja mostra (reset), entao
+  // o click decide pelo snapshot — senao toque que chama escondia.
+  const controlsVisibleAtTapRef = useRef<boolean | null>(null);
 
   return (
     <div 
@@ -1620,6 +1732,20 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }}
       data-live-player="true"
       onMouseMove={handleMouseMove}
+      onTouchStartCapture={() => { controlsVisibleAtTapRef.current = showControls; }}
+      onTouchStart={resetControlsTimeout}
+      onFocusCapture={(e) => {
+        try {
+          if ((e.target as Element).matches?.(':focus-visible')) controlsFocusedRef.current = true;
+        } catch {}
+        resetControlsTimeout();
+      }}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          controlsFocusedRef.current = false;
+          resetControlsTimeout();
+        }
+      }}
       style={
         isMiniPlayer && miniPosition
           ? { left: `${miniPosition.x}px`, top: `${miniPosition.y}px`, right: 'auto', bottom: 'auto' }
@@ -1700,8 +1826,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         <div
           style={{ position: 'relative', width: '100%', height: '100%' }}
           className="flex items-center justify-center bg-black overflow-hidden select-none"
-          onMouseMove={resetControlsTimeout}
-          onTouchStart={resetControlsTimeout}
         >
         {currentServer?.isEmbed && embedSuspended ? (
           <button
@@ -1751,8 +1875,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             if (isMuted) {
               toggleMute();
             } else {
-              setShowControls(prev => !prev);
-              resetControlsTimeout();
+              const wasVisible = controlsVisibleAtTapRef.current ?? showControls;
+              controlsVisibleAtTapRef.current = null;
+              if (wasVisible) {
+                if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+                setShowControls(false);
+              } else {
+                resetControlsTimeout();
+              }
             }
           }}
           onPlay={() => {
@@ -1926,6 +2056,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           effectiveHeight: effectiveQualityHeight(qualityOptions.map((o) => ({ height: o.height })), preferredQualityHeight),
           label: activeResolutionLabel,
           onSelectQuality: handleSelectQuality,
+          onOpenChange: setShowQualityMenu,
         }}
         onClose={handleClose}
         onToggleChannelList={() => setShowChannelList(!showChannelList)}
@@ -1993,10 +2124,27 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           )}
         </>
       )}
+      {castActive && !isMiniPlayer && (
+        <button
+          type="button"
+          onClick={stopCastingAndResumeLocal}
+          className="absolute left-4 bottom-24 z-40 flex min-h-[44px] items-center gap-2 rounded-full border border-orange-500/50 bg-black/85 px-4 py-2 text-xs font-bold text-white shadow-2xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
+          aria-label="Transmitindo para a TV. Toque para encerrar e voltar a assistir aqui"
+        >
+          <span className="h-2 w-2 rounded-full bg-orange-500 animate-pulse" aria-hidden="true" />
+          Transmitindo para a TV · Encerrar
+        </button>
+      )}
       {showCastModal && !isEmbedStream && !isDashStream && (
         <CastModal onClose={() => setShowCastModal(false)} title={channel.name}
           streamUrl={new URL(streamUrl, 'https://play-infinity.stream').href}
-          isLive videoElement={videoRef.current} />
+          isLive videoElement={videoRef.current}
+          onCastStarted={() => {
+            setCastActive(true);
+            userPausedRef.current = true;
+            videoRef.current?.pause();
+            setIsPlaying(false);
+          }} />
       )}
     </div>
   );

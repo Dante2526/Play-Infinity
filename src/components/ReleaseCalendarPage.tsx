@@ -27,6 +27,7 @@ import {
   resolveFavoriteItems,
   fetchDynamicScheduleForFavorites,
   getAllCatalogItems,
+  localDateString,
   SERIES_EPISODE_SCHEDULE
 } from "../services/favorites";
 
@@ -57,7 +58,8 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
   onNavigateToSeries
 }) => {
   const kidsProfile = useKidsProfile();
-  const CACHE_KEY = "playinfinity_schedule_cache_v2";
+  const CACHE_KEY = "playinfinity_schedule_cache_v3";
+  const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
@@ -67,7 +69,17 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
     try {
       const cached = localStorage.getItem(CACHE_KEY);
       if (cached) {
-        return JSON.parse(cached);
+        const parsed = JSON.parse(cached);
+        // Cache com validade e assinatura dos favoritos: o v2 não tinha
+        // nenhum dos dois — "Estreia Hoje" de ontem e agenda de outro
+        // perfil/conta sobreviviam indefinidamente.
+        const signature = [...getFavoriteIds()].sort((a, b) => a - b).join(',');
+        if (parsed && Array.isArray(parsed.episodes)
+          && parsed.signature === signature
+          && typeof parsed.savedAt === 'number'
+          && Date.now() - parsed.savedAt < CACHE_TTL_MS) {
+          return parsed.episodes;
+        }
       }
     } catch(e){console.warn("Silenced error:", e);}
     return [];
@@ -107,6 +119,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
     let isMounted = true;
     if (favoriteIds.length === 0) {
       setDynamicEpisodes([]);
+      try { localStorage.removeItem(CACHE_KEY); } catch {}
       setLoadingSchedule(false);
       return;
     }
@@ -114,12 +127,16 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
     setLoadingSchedule(true);
     fetchDynamicScheduleForFavorites(favoriteIds).then(episodes => {
       if (isMounted) {
-        if (episodes && episodes.length > 0) {
-          setDynamicEpisodes(episodes);
-          try {
-            localStorage.setItem(CACHE_KEY, JSON.stringify(episodes));
-          } catch(e){console.warn("Silenced error:", e);}
-        }
+        // Agenda vazia também é resposta: limpa a antiga em vez de
+        // manter episódio fantasma pra sempre.
+        setDynamicEpisodes(Array.isArray(episodes) ? episodes : []);
+        try {
+          localStorage.setItem(CACHE_KEY, JSON.stringify({
+            savedAt: Date.now(),
+            signature: [...favoriteIds].sort((a, b) => a - b).join(','),
+            episodes: Array.isArray(episodes) ? episodes : [],
+          }));
+        } catch(e){console.warn("Silenced error:", e);}
         setLoadingSchedule(false);
       }
     }).catch(err => {
@@ -165,8 +182,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
           type: 'series',
           genres: [],
           synopsis: ep.synopsis || '',
-          year: parseInt(ep.airDate?.substring(0, 4)) || new Date().getFullYear(),
-          rating: '8.5 ★',
+          year: undefined,
           duration: 'Série',
           provider: ep.provider,
           playerUrl: ep.playerUrl
@@ -181,13 +197,24 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
   const visibleFollowedSeries = kidsProfile
     ? followedSeries.filter((series) => isAllowedForKids(series as any) && isKidsSafe(series as any))
     : followedSeries;
+  const todayDate = new Date();
+  const todayStr = localDateString(todayDate);
+  const nextWeekStr = localDateString(new Date(Date.now() + 7 * 86400000));
+  // Status derivado da data local de hoje, não do carimbo do fetch/cache:
+  // episódio de ontem não continua "Estreia Hoje" depois da meia-noite.
+  const statusFreshEpisodes = rawScheduledEpisodes.map((ep) => {
+    if (ep.status === 'season_ended' || ep.status === 'series_ended') return ep;
+    const status = ep.airDate === todayStr ? 'today' as const
+      : ep.airDate < todayStr ? 'released' as const : 'upcoming' as const;
+    return status === ep.status ? ep : { ...ep, status };
+  });
   const scheduledEpisodes = kidsProfile
-    ? rawScheduledEpisodes.filter((ep) =>
+    ? statusFreshEpisodes.filter((ep) =>
         visibleFollowedSeries.some(
           (series) => series.id === ep.seriesId || (ep.tmdbId && (series.tmdbId === ep.tmdbId || series.id === ep.tmdbId)),
         ),
       )
-    : rawScheduledEpisodes;
+    : statusFreshEpisodes;
 
   const handleSeriesClick = (ep: SeriesScheduleEpisode) => {
     const existing =
@@ -204,20 +231,13 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
       type: 'series',
       genres: [],
       synopsis: ep.synopsis || '',
-      year: parseInt(ep.airDate?.substring(0, 4)) || new Date().getFullYear(),
-      rating: '8.5 ★',
+      year: undefined,
       duration: 'Série',
       provider: ep.provider,
       playerUrl: ep.playerUrl
     };
     onItemClick(itemData.id, itemData);
   };
-
-  // Datas calculadas em tempo real (data real de hoje)
-  const todayDate = new Date();
-  const todayStr = todayDate.toISOString().split('T')[0];
-  const nextWeekDate = new Date(Date.now() + 7 * 86400000);
-  const nextWeekStr = nextWeekDate.toISOString().split('T')[0];
 
   const daysOfWeek = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
   const dayNamesPt = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
@@ -459,7 +479,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                             {/* Poster da Série */}
                             <div
                               onClick={() => handleSeriesClick(ep)}
-                              className="w-16 sm:w-20 aspect-[2/3] rounded-xl overflow-hidden shadow-lg border border-neutral-800 shrink-0 cursor-pointer group-hover:scale-105 transition-transform bg-[#1a1a1a]"
+                              className="w-16 sm:w-20 aspect-[2/3] rounded-xl overflow-hidden shadow-lg border border-neutral-800 shrink-0 cursor-pointer motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform motion-reduce:transition-none bg-[#1a1a1a]"
                             >
                               <img
                                 src={ep.seriesPoster}
@@ -491,7 +511,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                                 {isToday ? (
                                   <span className="px-2.5 py-0.5 rounded-full bg-emerald-500 text-black text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm whitespace-nowrap shrink-0">
                                     <span className="w-1.5 h-1.5 rounded-full bg-black animate-ping shrink-0"></span>
-                                    Estreia Hoje ({ep.airTime})
+                                    Estreia Hoje{ep.airTime ? ` (${ep.airTime})` : ''}
                                   </span>
                                 ) : isSeasonEnded ? (
                                   <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 text-[10px] font-bold flex items-center gap-1 shrink-0 max-w-full overflow-hidden">
@@ -513,7 +533,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                                   </span>
                                 ) : (
                                   <span className="px-2.5 py-0.5 rounded-full bg-orange-500/10 text-orange-400 border border-orange-500/20 text-[10px] font-semibold whitespace-nowrap shrink-0">
-                                    {ep.dayOfWeek} às {ep.airTime}
+                                    {ep.dayOfWeek}{ep.airTime ? ` às ${ep.airTime}` : ''}
                                   </span>
                                 )}
                               </div>
@@ -540,7 +560,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                                   {isEnded ? "Último exibido: " : ""}
                                   {new Date(ep.airDate + "T12:00:00").toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' })}
                                 </span>
-                                {!isEnded && (
+                                {!isEnded && ep.airTime && (
                                   <>
                                     <span>•</span>
                                     <span className="flex items-center gap-1">
@@ -707,7 +727,7 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
                         <img
                           src={series.posterUrl || series.imageUrl}
                           alt={series.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none"
                           loading="lazy"
                           onError={(e) => {
                             e.currentTarget.onerror = null;

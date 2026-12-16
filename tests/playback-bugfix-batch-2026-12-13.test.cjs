@@ -208,8 +208,10 @@ test('5: ended rearma e restore escopado por identidade', () => {
 test('6: troca de servidor reseta relógio de pausa longa', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   const switchBlock = modal.slice(modal.indexOf('const handleServerSwitch'), modal.indexOf('const handleSilentFallback'));
-  assert.ok(switchBlock.includes('pausedAtRef.current = null'));
-  assert.ok(switchBlock.includes('hasPlayedRef.current = false'));
+  // Troca manual pausada preserva a intenção de pausa (não retoma
+  // tocando); nos demais casos o relógio de pausa longa reseta.
+  assert.ok(switchBlock.includes('pausedAtRef.current = wasPausedManual ? (pausedAtRef.current ?? Date.now()) : null'));
+  assert.ok(switchBlock.includes('hasPlayedRef.current = wasPausedManual ? hasPlayedRef.current : false'));
 });
 
 test('8: voz usa áudio conhecido, badge é fallback', () => {

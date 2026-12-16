@@ -39,7 +39,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, isMediaAvailable, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
 import { 
   searchMulti, 
   getDetails, 
@@ -113,7 +113,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
-import { catalogTotalPages, interleaveCatalogBlocks, mergeCatalogPage, tmdbPagesForCatalogPage } from "../services/catalogPaging";
+import { catalogTotalPages, interleaveCatalogBlocks, mergeCatalogPage, paginationWindow, tmdbPagesForCatalogPage } from "../services/catalogPaging";
 
 const PROVIDER_GENRES = [
   "Ação", "Aventura", "Animação", "Comédia", "Crime",
@@ -151,7 +151,10 @@ export function ProviderPage({
 }) {
   const initialCatalogs = providerCatalogs[provider] || [];
   
-  const [items, setItems] = useState<CatalogItem[]>(initialCatalogs);
+  // Inicial já no recorte padrão (séries c/ fonte): o catálogo cru
+  // misturava filmes e títulos sem fonte enquanto o fetch não voltava.
+  const [items, setItems] = useState<CatalogItem[]>(
+    () => initialCatalogs.filter(c => c.type === 'series' && isMediaAvailable(c)));
   const [loading, setLoading] = useState<boolean>(true);
   // Abre direto nos lançamentos do ano (pedido do Near), não em Todos Gêneros.
   const [sortBy, setSortBy] = useState<'popularity.desc' | 'vote_average.desc' | 'first_air_date.desc'>('first_air_date.desc');
@@ -184,10 +187,13 @@ export function ProviderPage({
     const effectivePage = providerChanged ? 1 : currentPage;
     const effectiveGenre = providerChanged ? 'all' : filterGenre;
     const effectiveSort = providerChanged ? 'first_air_date.desc' : sortBy;
+    const effectiveType = providerChanged ? 'series' : filterType;
     if (providerChanged) {
       if (currentPage !== 1) setCurrentPage(1);
       if (filterGenre !== 'all') setFilterGenre('all');
       if (sortBy !== 'first_air_date.desc') setSortBy('first_air_date.desc');
+      if (filterType !== 'series') setFilterType('series');
+      setItems(initialCatalogs.filter(c => c.type === 'series' && isMediaAvailable(c)));
     }
     setLoading(true);
 
@@ -198,6 +204,13 @@ export function ProviderPage({
         const moviesSortBy = isReleases ? 'primary_release_date.desc' : effectiveSort;
         const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
         const releaseDateParam = isReleases ? today : undefined;
+        // "2026 Lançamentos" é o ano corrente, não só ordenação por data:
+        // sem o piso, páginas profundas mostravam título antigo sob o chip.
+        const releaseDateGte = isReleases ? `${new Date().getFullYear()}-01-01` : undefined;
+        const localFallback = (type?: 'movie' | 'series') => initialCatalogs.filter(c =>
+          (!type || c.type === type) && isMediaAvailable(c) &&
+          (effectiveGenre === 'all' || (c.genres || []).includes(effectiveGenre)) &&
+          (!isReleases || Number(c.year) === new Date().getFullYear()));
 
         const mapProviderTmdbItem = (item: TMDBItem, itemType: 'movie' | 'series'): CatalogItem => {
           const poster = formatPosterUrl(item);
@@ -211,61 +224,63 @@ export function ProviderPage({
             type: itemType,
             genres: getGenreNames(item.genre_ids || []),
             synopsis: item.overview || "Sinopse não disponível.",
-            year: parseInt(((itemType === 'movie' ? item.release_date : item.first_air_date) || '').substring(0, 4) || '2024'),
-            rating: `${item.vote_average ? item.vote_average.toFixed(1) : '8.0'} ★`,
+            year: parseInt(((itemType === 'movie' ? item.release_date : item.first_air_date) || '').substring(0, 4)) || undefined,
+            rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : undefined,
             duration: itemType === 'movie' ? "Filme" : "Série",
-            match: Math.min(99, Math.round((item.vote_average || 7.5) * 10) + 5),
+            adult: item.adult === true,
+            original_language: item.original_language,
+            genre_ids: item.genre_ids || [],
             playerUrl: itemType === 'movie'
               ? `https://v1.watchplay.shop/movie/${item.id}`
               : `https://v1.watchplay.shop/tvshow/${item.id}/1/1`
           };
         };
 
-        if (filterType === 'movie') {
-          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId)));
+        if (effectiveType === 'movie') {
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId, releaseDateGte)));
           if (!isMounted) return;
           const res = pages[0];
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
-              .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name))
+              .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name) && isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }))
               .map((m: TMDBItem) => mapProviderTmdbItem(m, 'movie'))), item => `movie-${item.id}`);
             setItems(formatted);
             setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || formatted.length);
           } else {
-            setItems(initialCatalogs.filter(c => c.type === 'movie'));
+            setItems(localFallback('movie'));
             setTotalPages(1);
           }
-        } else if (filterType === 'series') {
-          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId)));
+        } else if (effectiveType === 'series') {
+          const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId, releaseDateGte)));
           if (!isMounted) return;
           const res = pages[0];
           if (res && res.results && res.results.length > 0) {
             const formatted: CatalogItem[] = mergeCatalogPage(pages.map(pg => (pg.results || [])
-              .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title))
+              .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title) && isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }))
               .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series'))), item => `series-${item.id}`);
             setItems(formatted);
             setTotalPages(catalogTotalPages(res.total_pages || 1));
             setTotalCount(res.total_results || formatted.length);
           } else {
-            setItems(initialCatalogs.filter(c => c.type === 'series'));
+            setItems(localFallback('series'));
             setTotalPages(1);
           }
         } else {
           // Both (séries + filmes)
           const tmdbPages = tmdbPagesForCatalogPage(effectivePage);
           const [seriesPages, moviesPages] = await Promise.all([
-            Promise.all(tmdbPages.map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId))),
-            Promise.all(tmdbPages.map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId)))
+            Promise.all(tmdbPages.map(pg => getProviderSeries(provider, pg, effectiveSort, releaseDateParam, genreId, releaseDateGte))),
+            Promise.all(tmdbPages.map(pg => getProviderMovies(provider, pg, moviesSortBy, releaseDateParam, genreId, releaseDateGte)))
           ]);
           if (!isMounted) return;
           const seriesRes = seriesPages[0];
           const moviesRes = moviesPages[0];
           const seriesItems = seriesPages.flatMap(pg => (pg.results || [])
-            .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title))
+            .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title) && isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }))
             .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series')));
           const movieItems = moviesPages.flatMap(pg => (pg.results || [])
-            .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name))
+            .filter((m: TMDBItem) => hasTmdbArtwork(m) && (m.title || m.name) && isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }))
             .map((m: TMDBItem) => mapProviderTmdbItem(m, 'movie')));
           const combined = mergeCatalogPage([interleaveCatalogBlocks(seriesItems, movieItems)], item => `${item.type}-${item.id}`);
 
@@ -274,14 +289,19 @@ export function ProviderPage({
             setTotalPages(catalogTotalPages(Math.max(seriesRes?.total_pages || 1, moviesRes?.total_pages || 1)));
             setTotalCount((seriesRes?.total_results || 0) + (moviesRes?.total_results || 0));
           } else {
-            setItems(initialCatalogs);
+            setItems(localFallback());
             setTotalPages(1);
           }
         }
       } catch (err) {
         console.error("Erro ao buscar catálogo do streaming:", err);
         if (isMounted) {
-          setItems(initialCatalogs);
+          // Fallback de erro respeita tipo/gênero/ano ativos (antes
+          // devolvia o catálogo inteiro sem filtro como se fosse o recorte).
+          setItems(initialCatalogs.filter(c =>
+            (effectiveType === 'all' || c.type === effectiveType) && isMediaAvailable(c) &&
+            (effectiveGenre === 'all' || (c.genres || []).includes(effectiveGenre)) &&
+            (effectiveSort !== 'first_air_date.desc' || Number(c.year) === new Date().getFullYear())));
           setTotalPages(1);
         }
       } finally {
@@ -300,7 +320,12 @@ export function ProviderPage({
   }, [provider, filterType, currentPage, sortBy, filterGenre]);
 
   // get all unique genres from the current loaded items
-  const availableGenres = PROVIDER_GENRES;
+  // Romance/Terror/Thriller não existem como gênero de TV no TMDB:
+  // o chip em Séries filtrava por id que nenhuma série carrega (grade
+  // vazia/fallback local disfarçando). Em Filmes/Todos eles valem.
+  const availableGenres = filterType === 'series'
+    ? PROVIDER_GENRES.filter(g => !['Romance', 'Terror', 'Thriller'].includes(g))
+    : PROVIDER_GENRES;
 
   const kidsProfile = useKidsProfile();
   // Gênero já filtrado no TMDB (with_genres); filtrar de novo aqui
@@ -328,7 +353,7 @@ export function ProviderPage({
               {provider}
             </h1>
             <p className="text-neutral-400 mt-3 max-w-2xl text-base md:text-lg">
-              Catálogo completo de séries, temporadas e filmes originais do streaming <span className="text-white font-semibold">{provider}</span> integrados ao nosso player.
+              Séries e filmes do streaming <span className="text-white font-semibold">{provider}</span> integrados ao nosso player.
             </p>
           </div>
         </div>
@@ -356,6 +381,7 @@ export function ProviderPage({
                 active={filterType === 'series'} 
                 tabIndex={0} role="button" onClick={() => {
                   setFilterType('series');
+                  if (['Romance', 'Terror', 'Thriller'].includes(filterGenre)) setFilterGenre('all');
                   setCurrentPage(1);
                 }} 
               />
@@ -411,13 +437,13 @@ export function ProviderPage({
           )}
         </div>
 
-        {loading ? (
+        {loading && filteredItems.length === 0 ? (
           <div ref={gridSectionRef} className="flex flex-col items-center justify-center py-28 text-neutral-400 space-y-4 scroll-mt-20">
             <Loader2 className="w-10 h-10 animate-spin text-orange-500" />
             <p className="text-base font-semibold">Carregando catálogo completo do {provider}...</p>
           </div>
         ) : filteredItems.length > 0 ? (
-          <section ref={gridSectionRef} className="space-y-6 scroll-mt-20">
+          <section ref={gridSectionRef} className="space-y-6 scroll-mt-20" aria-busy={loading}>
             <div className="flex items-center justify-between gap-4 pb-2 border-b border-white/5">
               <h2 className="text-lg md:text-2xl font-bold text-white uppercase tracking-tight whitespace-nowrap overflow-hidden text-ellipsis">
                 {filterType === 'series' ? 'Séries do Streaming' : filterType === 'movie' ? 'Filmes do Streaming' : 'Catálogo Disponível'}
@@ -458,9 +484,11 @@ export function ProviderPage({
                         {item.type === 'series' ? 'Série' : 'Filme'}
                       </span>
                     </div>
-                    <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-[10px] font-bold text-orange-400 border border-white/10">
-                      {item.rating || "8.5 ★"}
-                    </span>
+                    {item.rating ? (
+                      <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-[10px] font-bold text-orange-400 border border-white/10">
+                        {item.rating}
+                      </span>
+                    ) : <span />}
                   </div>
 
                   {/* Play Overlay */}
@@ -497,9 +525,7 @@ export function ProviderPage({
                       {item.title}
                     </span>
                     <div className="flex items-center justify-center gap-1.5 text-xs text-neutral-400 mt-1">
-                      <span>{item.year}</span>
-                      <span>•</span>
-                      <span className="truncate max-w-[120px]">{item.duration || item.genres?.[0]}</span>
+                      <span>{[item.year, item.duration || item.genres?.[0]].filter(Boolean).join(' • ')}</span>
                     </div>
                   </div>
                 </div>
@@ -526,14 +552,7 @@ export function ProviderPage({
                     <ChevronLeft className="w-4 h-4" />
                   </button>
 
-                  {Array.from({ length: Math.min(totalPages, 7) }, (_, i) => {
-                    let pageNum = i + 1;
-                    if (totalPages > 7) {
-                      if (currentPage > 4) {
-                        pageNum = currentPage - 3 + i;
-                        if (pageNum > totalPages) pageNum = totalPages - (6 - i);
-                      }
-                    }
+                  {paginationWindow(currentPage, totalPages, 7).map((pageNum) => {
                     return (
                       <button
                         key={pageNum}
@@ -572,6 +591,21 @@ export function ProviderPage({
             <Film className="w-16 h-16 mb-4 opacity-50" />
             <h3 className="text-xl font-bold text-neutral-400">Catálogo Vazio</h3>
             <p className="mt-1 text-sm">Nenhum conteúdo encontrado para este filtro.</p>
+            {totalPages > 1 && (
+              <div className="flex items-center gap-2 mt-6">
+                <button type="button" disabled={currentPage <= 1}
+                  onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 text-white text-xs font-bold disabled:opacity-30 flex items-center gap-1 cursor-pointer">
+                  <ChevronLeft className="w-4 h-4" /> Anterior
+                </button>
+                <span className="text-xs text-neutral-400">Página {currentPage} de {totalPages}</span>
+                <button type="button" disabled={currentPage >= totalPages}
+                  onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 text-white text-xs font-bold disabled:opacity-30 flex items-center gap-1 cursor-pointer">
+                  Próxima <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </main>

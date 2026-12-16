@@ -43,6 +43,23 @@ export async function startTrial(): Promise<boolean> {
   }
 }
 
+/** Estado da verificação de assinatura (B4): 'confirmed' = snapshot do
+ * Firestore (ou signout/admin) decidiu; 'unverified' = safety timeout
+ * estourou sem snapshot — NÃO é "sem acesso confirmado"; 'pending' =
+ * ainda verificando. Quem fecha player/paywall deve olhar isto, não
+ * só isPremium=false + loading=false. */
+export type SubscriptionAccessState = 'pending' | 'confirmed' | 'unverified';
+
+export function subscriptionAccessState(input: {
+  snapshotReceived: boolean;
+  safetyTimedOut: boolean;
+  signedOutConfirmed?: boolean;
+  adminConfirmed?: boolean;
+}): SubscriptionAccessState {
+  if (input.snapshotReceived || input.signedOutConfirmed || input.adminConfirmed) return 'confirmed';
+  return input.safetyTimedOut ? 'unverified' : 'pending';
+}
+
 export function useSubscription() {
   const isDev = isAiStudioOrDevEnvironment();
   // Anti-flash de cobrança: lê o cache síncrono do localStorage ANTES do
@@ -55,6 +72,8 @@ export function useSubscription() {
   const [isPlus, setIsPlus] = useState<boolean>(initialCache?.isPlus ?? false);
   const [isVitalicio, setIsVitalicio] = useState<boolean>(initialCache?.isVitalicio ?? false);
   const [loading, setLoading] = useState<boolean>(!isDev);
+  const [accessState, setAccessState] = useState<SubscriptionAccessState>(isDev ? 'confirmed' : 'pending');
+  const [snapshotReceived, setSnapshotReceived] = useState<boolean>(false);
 
   useEffect(() => {
     const expiryTimerRef: { current: number | null } = { current: null };
@@ -72,6 +91,12 @@ export function useSubscription() {
     // estado inicial null do onAuthStateChanged (que dispara antes da sessão
     // persistida restaurar). O cache só é limpo no primeiro caso.
     let sawSignedInUser = false;
+    let snapshotReceivedRef = false;
+    const markSnapshotReceived = () => {
+      snapshotReceivedRef = true;
+      setSnapshotReceived(true);
+      setAccessState('confirmed');
+    };
 
     // Timeout de segurança contra travamento de verificação:
     // Em deploys pesados (download de novos chunks + cold boot do Auth/Firestore),
@@ -97,6 +122,10 @@ export function useSubscription() {
           setIsPlus(false);
           setIsVitalicio(false);
         }
+        // Sem snapshot até aqui: unverified, não sem-acesso-confirmado.
+        // loading destrava pra UI não travar, mas accessState denuncia
+        // que isPremium=false é ausência de prova, não prova de ausência.
+        if (!snapshotReceivedRef) setAccessState('unverified');
         setLoading(false);
       }
     }, 8000);
@@ -141,6 +170,7 @@ export function useSubscription() {
 
     const applyStatus = (data: any) => {
       if (disposed) return;
+      markSnapshotReceived();
       dataRef.current = data;
       // Passa o e-mail: administradores recebem isPremium/isVitalicio direto,
       // sem verificação de expiração (prioridade absoluta anti-cobrança-fantasma).
@@ -183,6 +213,9 @@ export function useSubscription() {
           setIsPlus(false);
           setIsVitalicio(false);
           setLoading(!isDev);
+          snapshotReceivedRef = false;
+          setSnapshotReceived(false);
+          setAccessState(isDev ? 'confirmed' : 'pending');
           clearCachedSubscription();
         }
         uidRef.current = user.uid;
@@ -191,6 +224,7 @@ export function useSubscription() {
         // Bypass administrativo imediato: contas do dono já liberam Premium/Vitalício
         // antes mesmo do onSnapshot responder — imune a cache frio pós-deploy.
         if (isAdminEmail(user.email)) {
+          setAccessState('confirmed');
           setIsPremium(true);
           setIsVitalicio(true);
           writeCachedSubscription({
@@ -258,6 +292,7 @@ export function useSubscription() {
                   console.warn("Silenced error:", e);
                 }
                 clearExpiryTimer();
+                markSnapshotReceived();
                 if (isAdminEmail(emailRef.current)) {
                   setIsPremium(true);
                   setIsVitalicio(true);
@@ -368,6 +403,7 @@ export function useSubscription() {
           setTrial(NO_TRIAL);
           setIsPlus(false);
           setIsVitalicio(false);
+          setAccessState('confirmed');
           setLoading(false);
         };
         // No boot pós-deploy, aguarda authStateReady() antes de derrubar o
@@ -390,5 +426,5 @@ export function useSubscription() {
     };
   }, []);
 
-  return { isPremium, trial, isPlus, isVitalicio, loading };
+  return { isPremium, trial, isPlus, isVitalicio, loading, accessState, snapshotReceived };
 }

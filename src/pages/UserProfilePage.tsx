@@ -196,6 +196,9 @@ export function UserProfilePage({
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState("");
   const [resubscribeOpen, setResubscribeOpen] = useState(false);
+  // Monta na 1ª abertura e fica: desmontar no fechamento cortava o exit.
+  const [resubscribeEverOpened, setResubscribeEverOpened] = useState(false);
+  useEffect(() => { if (resubscribeOpen) setResubscribeEverOpened(true); }, [resubscribeOpen]);
 
   // Estados do Modal de Troca de Senha
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
@@ -1171,7 +1174,7 @@ export function UserProfilePage({
         </div>
       )}
 
-      {resubscribeOpen && (
+      {(resubscribeOpen || resubscribeEverOpened) && (
         <React.Suspense fallback={null}>
           <PaywallModal isOpen={resubscribeOpen} onClose={() => setResubscribeOpen(false)} allowResubscribe />
         </React.Suspense>

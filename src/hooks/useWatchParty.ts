@@ -8,9 +8,11 @@ import {
   publishWatchRoom,
   sendWatchChatMessage,
   subscribeWatchChat,
+  touchWatchPartyPresence,
   subscribeWatchRoom,
 } from "../services/watchParty";
 import {
+  WATCH_PARTY_GUEST_HEARTBEAT_MS,
   WATCH_PARTY_PENDING_KEY,
   buildPartyLink,
   canSendChatMessage,
@@ -363,6 +365,23 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       chatSendInFlightRef.current = false;
     }
   }, []);
+
+  // Convidado: heartbeat leve de presença (lastSeenMs) — sem ele a
+  // entrada virava stale e lotava a sala p/ sempre. Voltar do
+  // background renova na hora.
+  useEffect(() => {
+    if (status !== "guest" || !code) return;
+    const touch = () => { void touchWatchPartyPresence(code); };
+    const timer = setInterval(touch, WATCH_PARTY_GUEST_HEARTBEAT_MS);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") touch();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [status, code]);
 
   // Anfitrião: publica ações + heartbeat (poll leve, sem tocar nos
   // handlers do player).

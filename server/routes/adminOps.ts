@@ -473,22 +473,53 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // Testam os endpoints de LOOKUP (disponibilidade) — não o streaming direto.
   // Usam TMDB ID numérico + nome real para evitar 400/403.
   const baseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
-  const playbackTargets: Array<{ name: string; url: string; category: "playback"; serverKey: string }> = [
+  type PlaybackTarget = {
+    name: string;
+    url: string;
+    category: "playback";
+    serverKey: string;
+    proofLabel: string;
+    // Título de teste que o provedor realmente tem, provado via
+    // /api/playback-health (lookup + prefixo de mídia) — verde só com
+    // mídia verificada (M6), igual aos servidores individuais.
+    health: { id: number; type: "movie" | "tv"; name: string; s?: number; e?: number };
+    // Título reserva comprovado: só é sondado quando o primário responde
+    // available=false (sem fonte), nunca em erro/timeout — ausência num
+    // título não é provedor caído, mas erro não pode ser mascarado.
+    fallbacks?: Array<{ url: string; proofLabel: string; health: PlaybackTarget["health"] }>;
+  };
+  const playbackTargets: PlaybackTarget[] = [
     // Saimo: usa /api/saimo-lookup com id numérico (The Shawshank Redemption = 278);
     // o endpoint lê req.query.id — tmdb_id retornava 400 e marcava OFFLINE à toa.
-    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&id=278`, category: "playback", serverKey: "srv_saimo_hls" },
-    // AnimesDigital: One Piece (TMDB 37854) S1E1 — confirmado available=true
-    // dublado em produção em 2026-12-12. (O id antigo, 1399, é Game of
-    // Thrones, não Attack on Titan — nunca teve fonte de anime.)
-    { name: "AnimesDigital (lookup)", url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=37854&s=1&e=1&name=One%20Piece`, category: "playback", serverKey: "srv_anidigital" },
+    // Confirmado available=true dublado em produção em 2026-12-15.
+    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&id=278`, category: "playback", serverKey: "srv_saimo_hls", proofLabel: "Um Sonho de Liberdade", health: { id: 278, type: "movie", name: "Um Sonho de Liberdade" } },
+    // AnimesDigital: o teste TEM que ser título/episódio que o provedor
+    // tem. One Piece S1E1 NÃO tem fonte dublada nele (available=false +
+    // playback-health not_in_anidigital_catalog em 2026-12-15; a numeração
+    // dublada dele é absoluta e o começo não está no catálogo) — testar
+    // E1 deixava o card amarelo permanente sem provar nada. One Piece
+    // Ep. 324 dublado e, de reserva, Dragon Ball Z (12971) S1E1 dublado:
+    // os dois com mídia verificada (media_verified) em produção na mesma
+    // data. (O id antigo, 1399, é Game of Thrones — nunca teve anime.)
+    {
+      name: "AnimesDigital (lookup)",
+      url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=37854&s=1&e=324&name=One%20Piece`,
+      category: "playback",
+      serverKey: "srv_anidigital",
+      proofLabel: "One Piece Ep. 324",
+      health: { id: 37854, type: "tv", name: "One Piece", s: 1, e: 324 },
+      fallbacks: [
+        { url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=12971&s=1&e=1&name=Dragon%20Ball%20Z`, proofLabel: "Dragon Ball Z S1E1", health: { id: 12971, type: "tv", name: "Dragon Ball Z", s: 1, e: 1 } },
+      ],
+    },
     // Streamberry Vidara/Lulu: Rauls (TMDB 336108) S1E1 — título do
     // catálogo Streamberry com player VIDARA DUB e LULU DUB. Lulu
     // confirmado available=true dublado em produção 2× em 2026-12-12
     // (8,9s frio / 3,3s). Vidara: extração era paralela e tomava 429 em
     // todos os candidatos no IP da VPS — serializada na mesma data;
     // verde exige available=true + mídia, sem atalho.
-    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_vidara" },
-    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_lulu" },
+    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_vidara", proofLabel: "Rauls S1E1", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 } },
+    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_lulu", proofLabel: "Rauls S1E1", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 } },
   ];
 
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
@@ -496,10 +527,9 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // os demais alvos (servidores de vídeo individuais + TMDB) seguem com fetch
   // simples + medição de velocidade de download.
   // Health checks dos endpoints de playback (novos servidores).
-  // ONLINE exige available=true E evidência de mídia no corpo: streamUrl
-  // quando o endpoint o expõe (probe interno loopback) ou dub/leg (Saimo).
-  // available=true sem streamUrl exposto (base pública não-loopback oculta
-  // a URL) continua ONLINE, com nota.
+  // ONLINE exige available=true com mídia no lookup E prova de mídia via
+  // /api/playback-health no título de teste (M6): lookup available +
+  // streamUrl/dub sem mídia verificada é NAO_CONFIRMADO, nunca verde.
   // HTTP 200 com {available:false} NÃO é OFFLINE: o lookup respondeu
   // saudável, só não tem fonte pro título de teste — estado distinto
   // SEM_FONTE (âmbar). OFFLINE fica pra erro/timeout/5xx/corpo inválido e
@@ -527,28 +557,73 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       }
       try {
         const start = Date.now();
-        const response = await fetch(target.url, {
-          redirect: "follow",
-          // Lookup Streamberry frio leva ~9-13s; 10s marcava timeout à toa.
-          signal: AbortSignal.timeout(cacheable ? 20000 : 10000),
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          }
-        });
-        const latency = Date.now() - start;
-        const { text: body, speedKbps } = await readBodyWithSpeed(response);
+        const attempts = [{ url: target.url, proofLabel: target.proofLabel, health: target.health }, ...(target.fallbacks || [])];
+        let response: Awaited<ReturnType<typeof fetch>> | null = null;
+        let body = "";
+        let speedKbps: number | null | undefined;
         let lookup: any = null;
-        try { lookup = JSON.parse(body); } catch { /* corpo não-JSON */ }
-        const httpOk = response.status >= 200 && response.status < 400;
+        let httpOk = false;
+        let proofLabel = target.proofLabel;
+        let healthTitle = target.health;
+        let usedFallback = false;
+        for (let i = 0; i < attempts.length; i++) {
+          response = await fetch(attempts[i].url, {
+            redirect: "follow",
+            // Lookup Streamberry frio leva ~9-13s; 10s marcava timeout à toa.
+            signal: AbortSignal.timeout(cacheable ? 20000 : 10000),
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            }
+          });
+          const read = await readBodyWithSpeed(response);
+          body = read.text;
+          speedKbps = read.speedKbps;
+          lookup = null;
+          try { lookup = JSON.parse(body); } catch { /* corpo não-JSON */ }
+          httpOk = response.status >= 200 && response.status < 400;
+          proofLabel = attempts[i].proofLabel;
+          healthTitle = attempts[i].health;
+          usedFallback = i > 0;
+          // Só available=false (lookup saudável, título sem fonte) chama o
+          // reserva. Erro/timeout/corpo inválido encerra aqui: é o estado
+          // real do provedor e não pode virar verde pelo título reserva.
+          if (!(httpOk && lookup?.available === false && i < attempts.length - 1)) break;
+        }
         const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
         const mediaFieldPresent = lookup && ("streamUrl" in lookup || "dub" in lookup || "leg" in lookup);
-        const online = httpOk && lookup?.available === true && hasMedia;
-        const unproven = httpOk && lookup?.available === true && !hasMedia;
+        const lookupCandidate = httpOk && lookup?.available === true && hasMedia;
+        // Prova de mídia (M6): playback-health no título de teste que o
+        // provedor tem. Sem available provado, NAO_CONFIRMADO.
+        let proofState: string | null = null;
+        let proofReason = "";
+        if (lookupCandidate) {
+          try {
+            const q = new URLSearchParams({
+              id: String(healthTitle.id), type: healthTitle.type, name: healthTitle.name,
+              servers: target.serverKey, startup: "1",
+            });
+            if (healthTitle.type === "tv") { q.set("s", String(healthTitle.s || 1)); q.set("e", String(healthTitle.e || 1)); }
+            const proofRes = await fetch(`${baseUrl}/api/playback-health?${q}`, {
+              signal: AbortSignal.timeout(cacheable ? 20000 : 15000),
+              headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+            });
+            const proofData: any = await proofRes.json().catch(() => null);
+            const verdict = proofData?.servers?.[target.serverKey];
+            proofState = proofRes.ok && verdict?.state ? verdict.state : "unknown";
+            proofReason = verdict?.reason || `upstream_${proofRes.status}`;
+          } catch (proofError: any) {
+            proofState = "unknown";
+            proofReason = proofError?.name === "TimeoutError" ? "timeout" : "network";
+          }
+        }
+        const latency = Date.now() - start;
+        const online = lookupCandidate && proofState === "available";
+        const unproven = httpOk && lookup?.available === true && !online;
         // Lookup saudável (HTTP ok + JSON com available booleano) sem fonte
         // pro título de teste: SEM_FONTE, não OFFLINE.
         const semFonte = httpOk && lookup?.available === false;
         const error = !httpOk
-          ? `HTTP ${response.status}`
+          ? `HTTP ${response!.status}`
           : lookup?.available === true
             ? "lookup available=true mas sem mídia (streamUrl/dub/leg ausentes)"
             : "lookup respondeu sem o campo available (corpo inesperado)";
@@ -559,15 +634,31 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           serverKey: target.serverKey,
           status: online ? ("ONLINE" as const) : unproven ? ("NAO_CONFIRMADO" as const) : semFonte ? ("SEM_FONTE" as const) : ("OFFLINE" as const),
           latencyMs: latency,
-          statusCode: response.status,
+          statusCode: response!.status,
           ...(speedKbps ? { speedKbps } : {}),
-          ...(unproven ? { note: "available=true, mas sem mídia verificada neste probe (streamUrl não exposto) — reprodução não provada." } : {}),
+          ...(online
+            ? {
+                note: (() => {
+                  const audioLabel = lookup?.dub === true || lookup?.audio === "dub"
+                    ? " dublado"
+                    : lookup?.leg === true || lookup?.audio === "leg"
+                      ? " legendado"
+                      : "";
+                  return usedFallback
+                    ? `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (título reserva — ${target.proofLabel} sem fonte neste probe).`
+                    : `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (playback-health).`;
+                })(),
+              }
+            : {}),
+          ...(unproven ? { note: proofState
+            ? `Lookup available, mas mídia não provada no playback-health (${proofLabel}: ${proofState}${proofReason ? `/${proofReason}` : ""}) — reprodução não provada, re-sonda automática.`
+            : "available=true, mas sem mídia verificada neste probe (streamUrl/dub/leg ausentes) — reprodução não provada." } : {}),
           ...(semFonte
             ? {
                 note:
                   lookup?.reason === "rate_limited"
                     ? "Upstream limitou o IP da VPS (429) na extração — re-sonda automática após a janela; não é título sem fonte."
-                    : "Lookup respondeu (HTTP 200), mas sem fonte pro título de teste — provedor no ar, título não confirmado.",
+                    : `Lookup respondeu (HTTP 200), mas sem fonte pro título de teste (${[target.proofLabel, ...(target.fallbacks || []).map((f) => f.proofLabel)].join(" / ")}) — provedor no ar, título não confirmado.`,
               }
             : {}),
           ...(online || semFonte || unproven ? {} : { error }),

@@ -63,8 +63,10 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       loadNotifications();
-      // Automatically mark all as read when modal opens
-      setTimeout(() => {
+      // Automatically mark all as read when modal opens.
+      // Cleanup: fechar antes dos 500ms nao marca como lido o que o
+      // usuario nem chegou a ver.
+      const timer = setTimeout(() => {
         const favIds = getFavoriteIds();
         const list = getFavoriteEpisodeNotifications(favIds);
         if (list.some(n => n.isNew)) {
@@ -72,6 +74,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
           loadNotifications(); // Reload after marking as read to remove 'isNew' status locally if needed
         }
       }, 500); // Slight delay so the user still perceives them before they are formally cleared from badge
+      return () => clearTimeout(timer);
     }
   }, [isOpen]);
 
@@ -240,7 +243,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                     loading="lazy"
                   />
                   <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 flex items-center justify-center transition-colors">
-                    <div className="w-7 h-7 rounded-full bg-orange-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-lg">
+                    <div className="w-7 h-7 rounded-full bg-orange-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shadow-lg">
                       <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
                     </div>
                   </div>
@@ -257,7 +260,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                       {notif.releasedAgoText}
                     </span>
                     {notif.isToday && (
-                      <span className="text-[9px] font-black uppercase px-1.5 py-0.2 rounded bg-red-600 text-white tracking-wider animate-pulse">
+                      <span className="text-[9px] font-black uppercase px-1.5 py-0.2 rounded bg-red-600 text-white tracking-wider motion-safe:animate-pulse">
                         HOJE
                       </span>
                     )}

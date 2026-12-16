@@ -162,13 +162,16 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
     if (attempt) attempts.set(item.id, attempt);
   }
 
-  const publish = () => {
+  const publish = (force = false) => {
     if (signal.aborted) return;
     const items = candidates
       .filter((item) => confirmed.has(item.id)
         && !isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type }))
       .slice(0, 20);
     if (items.length) { saveHomeReleases(type, items); onUpdate(items); }
+    // Fim do ciclo com confirmados que morreram: avisa vazio pra fileira
+    // sair. Nada confirmado (falha transitória) NÃO esvazia a fileira boa.
+    else if (force && confirmed.size > 0) onUpdate([]);
   };
   publish();
 
@@ -179,7 +182,7 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
     lastAttempt: attempts,
     now,
   });
-  if (!queue.length) return;
+  if (!queue.length) { publish(true); return; }
   for (const entry of queue) {
     if (lastAttempt.size >= 500) lastAttempt.delete(lastAttempt.keys().next().value!);
     lastAttempt.set(hintKey(type, entry.item.id), Date.now());
@@ -256,4 +259,5 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
     }
     publish();
   }
+  publish(true);
 }

@@ -134,7 +134,7 @@ export function CustomDatePicker({ value, onChange, label }: CustomDatePickerPro
         <div 
           className={`absolute left-0 ${
             openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          } p-3 bg-[#18181b] border border-white/15 rounded-2xl shadow-[0_12px_40px_rgba(0,0,0,0.9)] z-50 w-full min-w-[260px] max-w-[310px] animate-fade-in backdrop-blur-xl`}
+          } p-3 bg-[#18181b] border border-white/15 rounded-2xl shadow-[0_12px_40px_rgba(0,0,0,0.9)] z-50 w-full min-w-[260px] max-w-[310px] animate-fade-in motion-reduce:animate-none`}
         >
           <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-white/5">
             <button 

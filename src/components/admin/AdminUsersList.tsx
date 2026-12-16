@@ -330,7 +330,7 @@ export function AdminUsersList({
                     <div key={client.id} className="flex flex-col gap-2">
                       <div className="bg-black/50 hover:bg-black/70 border border-white/10 hover:border-white/20 rounded-[22px] p-4 sm:p-5 transition-all flex flex-col xl:flex-row xl:items-center xl:justify-start gap-4 xl:gap-6 max-w-full overflow-hidden shadow-lg relative">
                       {/* Coluna 1: Perfil & Identificação (Largura fixa uniforme em desktop para alinhamento vertical estrito) */}
-                      <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0 w-full xl:w-[410px] 2xl:w-[460px] shrink-0">
+                      <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0 w-full xl:w-auto xl:flex-1 xl:min-w-[300px] 2xl:max-w-[460px]">
                         <div className="relative shrink-0 mt-0.5 sm:mt-0">
                           <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-gradient-to-tr from-orange-600 to-orange-400 flex items-center justify-center font-black text-base sm:text-lg text-white shadow-[0_0_15px_rgba(234,88,12,0.4)]">
                             {initial}
@@ -563,9 +563,9 @@ export function AdminUsersList({
                       </div>
 
                       {/* Coluna 2: Credenciais & Ações (Largura fixa uniforme em desktop para alinhamento vertical estrito) */}
-                      <div className="flex flex-col gap-2 w-full xl:w-[360px] 2xl:w-[380px] shrink-0 text-xs text-white/70">
+                      <div className="flex flex-col gap-2 w-full xl:w-[340px] 2xl:w-[380px] shrink-0 text-xs text-white/70">
                         {/* Linha 1: Senha e Vencimento */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
+                        <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] gap-2 w-full">
                           {/* Senha */}
                           <div className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 flex items-center justify-between gap-2 min-w-0">
                             <div className="flex items-center gap-1.5 shrink-0">
@@ -609,7 +609,7 @@ export function AdminUsersList({
                               }`} />
                               <span className="text-white/40 text-[11px] sm:text-xs">Vence:</span>
                             </div>
-                            <span className="font-medium text-[11px] sm:text-xs truncate">{expireLabel}</span>
+                            <span className="font-medium text-[11px] sm:text-xs whitespace-nowrap truncate" title={`Vence: ${expireLabel}`}>{expireLabel}</span>
                           </div>
                         </div>
 
@@ -697,12 +697,12 @@ export function AdminUsersList({
 
                       {/* Coluna 3: Ações Rápidas de Extensão de Tempo (Alinhada verticalmente em desktop) */}
                       <div className="w-full xl:w-auto shrink-0 flex items-center">
-                        <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 sm:px-2.5 sm:py-1.5 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-1.5 w-full sm:w-auto">
+                        <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 sm:px-2.5 sm:py-1.5 flex flex-col sm:flex-row xl:flex-col 2xl:flex-row sm:items-center xl:items-stretch 2xl:items-center gap-2 sm:gap-1.5 w-full sm:w-auto">
                           <span className="text-white/40 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider flex items-center gap-1 mr-0.5 shrink-0">
                             <Timer className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                             Tempo:
                           </span>
-                          <div className="grid grid-cols-4 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-1 w-full sm:w-auto">
+                          <div className="grid grid-cols-4 sm:flex sm:flex-wrap xl:grid xl:grid-cols-4 2xl:flex items-center gap-1.5 sm:gap-1 w-full sm:w-auto">
                             <button
                               type="button"
                               disabled={quickExtendLoadingId === client.id}

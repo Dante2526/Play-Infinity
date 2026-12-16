@@ -66,10 +66,11 @@ test('media budget follows the documented contract per provider/alternative/prep
  assert.equal(api.startupMediaLimit('srv_mixdrop',true,false),12000);
  assert.equal(api.startupMediaLimit('srv_mixdrop',false,true),12000);
  assert.equal(api.startupMediaLimit('srv_mixdrop',true,true),12000);
- // Demais provedores: 12s em qualquer cenário.
+ // Demais provedores: 12s em qualquer cenário. WatchPlay (reserva):
+ // teto de 10s alinhado ao providerTimeout do modal.
  for(const alt of [false,true])for(const prep of [false,true]) {
   assert.equal(api.startupMediaLimit('srv_saimo_mp4',alt,prep),12000);
-  assert.equal(api.startupMediaLimit('srv_watchplay',alt,prep),12000);
+  assert.equal(api.startupMediaLimit('srv_watchplay',alt,prep),10000);
  }
 });
 
@@ -132,7 +133,9 @@ test('cold BYSE (warm=false) skips 10.5s wait when fast dubbed hosts exist, even
    'srv_byse',
    true
   ),
-  ['srv_saimo_hls']
+  // Dublado confirmado vence; preferido explícito legendado segue
+  // no fallback (não some, não desce silencioso).
+  ['srv_saimo_hls', 'srv_byse']
  );
 });
 
@@ -325,4 +328,60 @@ test('Bug #13: troca manual zera o plano, mas hints verificados mantêm listado 
  assert.match(modal,/if\(!automatic\)\{\s*startupPlanRef\.current=null;[\s\S]{0,400}?startupExpandedRef\.current=false;/);
  assert.ok(!modal.includes('startupPlanRef.current?.hints ?? {}'),'fallback não julga mais só pelo health');
  assert.match(modal,/resolveVerifiedHints<CatalogueHint>\(startupPlanRef\.current, startupHintsRef\.current, healthIdentityRef\.current\)/);
+});
+
+// --- Caso Near 2026-12-15: Hora de Aventura T7E25 só existe no Saimo ---
+test('T7E25: preferido inconclusivo (Watch unknown) não vence fonte provada (Saimo available)',async()=>{
+ const keys=['srv_byse','srv_saimo_hls','srv_saimo_mp4','srv_mixdrop','srv_vip','srv_streamtape','srv_vidara','srv_lulu','srv_watchplay'];
+ const hints={
+  srv_byse:{listed:false,warm:false,audioPriority:2},
+  srv_streamtape:{listed:false,warm:false,audioPriority:2},
+  srv_mixdrop:{listed:false,warm:false,audioPriority:2},
+  srv_saimo:{listed:true,warm:true,audioPriority:0},
+  srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
+ };
+ const f=fixture(hints,{
+  srv_saimo_mp4:{state:'available'},
+  srv_watchplay:{state:'unknown'},
+  srv_vip:{state:'unavailable'},
+  srv_vidara:{state:'unavailable'},
+ });
+ const p=await api.preparePlaybackStartup(
+  {...input,keys,preferred:'srv_watchplay',userPreferred:true},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_saimo_mp4','fonte provada abre direto, sem queimar 12s no Watch inconclusivo');
+ assert.equal(p.candidates[0],'srv_saimo_mp4');
+});
+
+test('T7E25: preferido com ausência confirmada (listed=false) não vira primário nem é sondado',async()=>{
+ const keys=['srv_byse','srv_saimo_mp4','srv_mixdrop','srv_vip','srv_vidara','srv_watchplay'];
+ const hints={
+  srv_byse:{listed:false,warm:false,audioPriority:2},
+  srv_mixdrop:{listed:false,warm:false,audioPriority:2},
+  srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
+ };
+ assert.deepEqual(
+  api.startupOrder(keys,hints,'srv_mixdrop',true)[0],'srv_saimo_mp4',
+  'servidor atual da troca de episódio não ressuscita episódio que ele não tem');
+ const f=fixture(hints,{
+  srv_saimo_mp4:{state:'available'},
+  srv_vip:{state:'unavailable'},
+  srv_vidara:{state:'unavailable'},
+ });
+ const p=await api.preparePlaybackStartup(
+  {...input,keys,preferred:'srv_mixdrop',userPreferred:true},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_saimo_mp4');
+ assert.ok(!f.calls.slice(1).some(x=>x.searchParams.get('servers')==='srv_mixdrop'),'ausente confirmado fora do probe');
+ assert.ok(!p.candidates.includes('srv_mixdrop')&&!p.candidates.includes('srv_byse'));
+});
+
+test('preferido inconclusivo sem alternativa provada continua selecionado (manual respeitado)',async()=>{
+ const f=fixture(
+  {srv_mixdrop:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{state:'unknown'},srv_vidara:{state:'unknown'}});
+ const p=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_vidara'],preferred:'srv_vidara',userPreferred:true},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_vidara','sem prova de nenhum lado, a preferência manda');
 });

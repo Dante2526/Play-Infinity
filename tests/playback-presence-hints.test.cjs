@@ -129,7 +129,7 @@ test('peek integra hints de 1ª abertura: Streamberry/VIP cacheados listam sem r
     assert.equal(hints.srv_vidara.audioPriority, 0);
     assert.equal(hints.srv_vidara.warm, false, 'player em catálogo não é stream resolvido');
     assert.equal(hints.srv_vip.listed, true, 'VIP verificado lista sem probe novo');
-    assert.equal(hints.srv_vip.audioPriority, 0);
+    assert.equal(hints.srv_vip.audioPriority, 1, 'presença VIP sem prova de áudio não afirma dublado (A1/B1)');
     // Sem nome, peek Streamberry não roda (chave inclui título).
     assert.equal(api.getPlaybackCataloguePresence(990010, 1, 1).srv_vidara, undefined);
     // Episódio sem player no catálogo não herda o hint.

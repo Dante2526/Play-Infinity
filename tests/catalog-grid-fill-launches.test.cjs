@@ -64,6 +64,6 @@ test('catálogo geral e provider abrem nos lançamentos e usam a paginação che
   assert.match(provider, /interleaveCatalogBlocks/);
 
   const tmdb = read('src/services/tmdb.ts');
-  assert.match(tmdb, /getProviderMovies = async \([^)]*genreId\?: number\)/);
-  assert.match(tmdb, /getProviderSeries = async \([^)]*genreId\?: number\)/);
+  assert.match(tmdb, /getProviderMovies = async \([^)]*genreId\?: number/);
+  assert.match(tmdb, /getProviderSeries = async \([^)]*genreId\?: number/);
 });

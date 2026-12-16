@@ -163,8 +163,8 @@ test('episode advancement remains available independently of the removed Vizer p
     // nesse estado (nenhum botão de servidor exposto).
     // Download offline não espera verificação de rede (só ele aparece);
     // streaming segue skeleton até verificar, sem lista completa.
-    assertStrict.match(modalSrc, /serversLoading=\{selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
-    assertStrict.match(modalSrc, /serversList=\{selectedServerKey === "srv_download"\s*\? \[\{ key: "srv_download"/);
+    assertStrict.match(modalSrc, /serversLoading=\{!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
+    assertStrict.match(modalSrc, /serversList=\{isOfflineMediaUrl \|\| selectedServerKey === "srv_download"\s*\? \[\{ key: "srv_download"/);
     assertStrict.match(modalSrc, /: startupVerifiedIdentity !== healthIdentity \? \[\] : filterServersWithContent\(/);
     // Marca verificado: sucesso, sem selecionado terminal e erro não-cancelado.
     assertStrict.ok((modalSrc.match(/setStartupVerifiedIdentity\(identity\)/g) || []).length >= 3);

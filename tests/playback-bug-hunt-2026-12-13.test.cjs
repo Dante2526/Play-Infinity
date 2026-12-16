@@ -66,7 +66,7 @@ test('wiring: ended espúrio, plano velho, watch party, download web, ticket', (
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /handleSeasonChange\(targetSeason, targetEpisode\)/);
   const dl = read('src/services/downloadService.ts');
-  assert.match(dl, /hasOfflineBlob: false \/\/ web/);
+  assert.match(dl, /hasOfflineBlob: false, \/\/ web: download p\/ o SO, sem blob offline provado[\s\S]{0,80}downloadState: \"external\"/);
   const checks = read('server/services/playbackChecks.ts');
   assert.doesNotMatch(checks, /clearTimeout\(timeout\);\n      if \(!res\.ok\)/);
   const mix = read('server/routes/mixdrop.ts');

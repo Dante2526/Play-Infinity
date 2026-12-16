@@ -1,6 +1,6 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence } from '../utils/playerIntegration';
-import type { ServerHealthMap } from './playbackHealth';
+import { normalizePlaybackHealth, type ServerHealthMap } from './playbackHealth';
 
 export { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence };
 
@@ -13,6 +13,14 @@ export type StartupInput = {
   keys: string[];
   preferred?: string;
   userPreferred?: boolean;
+  /**
+   * Força da preferência (M5): 'explicit' = troca manual/salva (vence
+   * inclusive grupo de áudio — manual legendado é respeitado);
+   * 'continuity' = servidor do episódio anterior, preferência FRACA
+   * dentro do mesmo grupo de áudio (dublado confirmado vence legendado
+   * de continuidade). Ausente = explicit quando userPreferred.
+   */
+  preferenceStrength?: 'explicit' | 'continuity';
   refresh?: boolean;
 };
 
@@ -30,7 +38,12 @@ function computeStartupOrder(
     const protocols = ['srv_saimo_hls', 'srv_saimo_mp4'].filter(k => hints[k]?.listed);
     if (protocols.length) keys = keys.filter(k => k === 'srv_saimo' ? !protocols.some(p => keys.includes(p)) : !k.startsWith('srv_saimo_') || protocols.includes(k));
   }
-  const isUserTarget = (k: string) => Boolean(userPreferred && preferred && k === preferred);
+  // Preferência (servidor atual na troca de episódio / escolha salva) nunca
+  // ressuscita ausência confirmada: hint listed=false é prova de que este
+  // episódio não está lá — virar primário só queimava slot de probe e
+  // tempo de cascata (Hora de Aventura T7E25: MixDrop/Byse sem o episódio).
+  const isUserTarget = (k: string) =>
+    Boolean(userPreferred && preferred && k === preferred && hints[k]?.listed !== false);
   const listed = keys.filter(k => hints[k]?.listed || isUserTarget(k));
   // Sem nenhum listado, todos são candidatos primários (comportamento
   // histórico, sem reserva). Com listado, os não-listados presentes em
@@ -48,11 +61,15 @@ function computeStartupOrder(
   const effectiveAudioPriority = (k: string) =>
     isUserTarget(k) && !hints[k]?.listed ? 0 : (hints[k]?.audioPriority ?? 1);
   const hasDubbed = [...primary, ...reserve].some(k => effectiveAudioPriority(k) === 0);
+  // Manual legendado explícito é respeitado (M5): não é filtrado do
+  // grupo mesmo com dublado disponível. Continuidade chega aqui com
+  // userPreferred=false e continua perdendo pro dublado.
+  const keepExplicitPreferred = (k: string) => Boolean(userPreferred && preferred && k === preferred);
   const usablePrimary = hasDubbed
-    ? primary.filter(k => effectiveAudioPriority(k) !== 2)
+    ? primary.filter(k => effectiveAudioPriority(k) !== 2 || keepExplicitPreferred(k))
     : primary;
   const usableReserve = (hasDubbed
-    ? reserve.filter(k => effectiveAudioPriority(k) !== 2)
+    ? reserve.filter(k => effectiveAudioPriority(k) !== 2 || keepExplicitPreferred(k))
     : reserve
   // Reserva também rebaixa o WatchPlay pro fim do grupo de áudio dele.
   ).sort((a, b) =>
@@ -111,9 +128,10 @@ export function startupOrder(
  */
 export function orderStartupCandidates(
   candidates: string[],
-  health: ServerHealthMap,
+  rawHealth: ServerHealthMap,
   hints: Record<string, CatalogueHint> = {},
 ) {
+  const health = normalizePlaybackHealth(rawHealth);
   const healthRank = (k: string) =>
     health[k]?.state === 'available' ? 0 : health[k]?.state === 'unavailable' ? 2 : 1;
   // Sem hint de catálogo, o áudio que o probe confirmou conta: dublado
@@ -203,6 +221,42 @@ export function startupProbeKeys(
   return [...primaryProbe, ...extras].slice(0, 4);
 }
 
+export const STARTUP_PROBE_ROUND_SIZE = 4;
+/** Teto total explícito de probes por prepare (rodadas de até 4). */
+export const MAX_STARTUP_PROBES = 12;
+
+/**
+ * Próxima rodada de sondagem da expansão (M1, pura): quem ainda não foi
+ * sondado, é sondável (BYSE frio fora, como na abertura) e não tem
+ * ausência confirmada, na ordem da cascata, até 4 por rodada e dentro
+ * do orçamento total restante. Sem isto a expansão única de 4 probes
+ * podia nunca sondar a reserva (Watch) atrás de 4 indisponíveis.
+ */
+export function nextStartupProbeRound(
+  orderedKeys: string[],
+  probed: ReadonlySet<string>,
+  hints: Record<string, CatalogueHint> = {},
+  health: ServerHealthMap = {},
+  remainingBudget = MAX_STARTUP_PROBES,
+): string[] {
+  const limit = Math.min(STARTUP_PROBE_ROUND_SIZE, Math.max(0, remainingBudget));
+  if (!limit) return [];
+  const fresh = normalizePlaybackHealth(health);
+  const family = (k: string) => (k.startsWith('srv_saimo') ? 'srv_saimo' : k);
+  const seen = new Set<string>();
+  const round: string[] = [];
+  for (const key of orderedKeys) {
+    if (round.length >= limit) break;
+    if (probed.has(key) || seen.has(family(key))) continue;
+    if (!PROBEABLE_SERVERS.includes(key)) continue;
+    if (key === 'srv_byse' && !hints[key]?.warm) continue;
+    if (serverContentEvidence(key, hints, fresh) === 'absent') continue;
+    seen.add(family(key));
+    round.push(key);
+  }
+  return round;
+}
+
 const apiOrigin = getApiBaseUrl;
 
 export async function preparePlaybackStartup(
@@ -219,7 +273,9 @@ export async function preparePlaybackStartup(
     e: String(input.episode),
     name: input.name || '',
     refresh: input.refresh ? '1' : '0',
-    ...(input.userPreferred && input.preferred ? { preferred: input.preferred } : {})
+    ...(input.userPreferred && input.preferenceStrength !== 'continuity' && input.preferred
+      ? { preferred: input.preferred }
+      : {})
   });
 
   let hints: Record<string, CatalogueHint> = {};
@@ -240,8 +296,12 @@ export async function preparePlaybackStartup(
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
+  // Continuidade (episódio anterior) é preferência fraca: preferred
+  // continua ordenando dentro do grupo de áudio, mas não vira alvo
+  // explícito nem vence dublado confirmado (M5).
+  const explicitPreferred = !!input.userPreferred && input.preferenceStrength !== 'continuity';
   const { primary, reserve, ordered: candidates } =
-    computeStartupOrder(input.keys, hints, input.preferred, !!input.userPreferred);
+    computeStartupOrder(input.keys, hints, input.preferred, explicitPreferred);
 
   // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros
   if (
@@ -266,66 +326,127 @@ export async function preparePlaybackStartup(
   // listado dublado "unknown" vence reserva "available" (PT-BR primeiro);
   // listado "unavailable" confirmado perde pra reserva "available", que é
   // selecionada já na abertura.
-  const probeKeys = startupProbeKeys(primary, reserve, hints);
-
   const health: ServerHealthMap = {};
   const urls: Record<string, string> = {};
-  const ctrl = new AbortController();
-  const abort = () => ctrl.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(abort, 7500);
+  const probed = new Set<string>();
 
-  // settled: depois que a seleção fecha, probe tardio não pode mais mutar
-  // health/onHealth (rotulava o servidor em reprodução como indisponível).
-  let settled = false;
-  const jobs = probeKeys.map(async key => {
+  const runProbeRound = async (probeKeys: string[]): Promise<string | undefined> => {
+    if (!probeKeys.length) return undefined;
+    for (const key of probeKeys) probed.add(key);
+    const ctrl = new AbortController();
+    const abort = () => ctrl.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, 7500);
+    // settled: depois que a seleção fecha, probe tardio não pode mais mutar
+    // health/onHealth (rotulava o servidor em reprodução como indisponível).
+    let settled = false;
+    const jobs = probeKeys.map(async key => {
+      try {
+        const r = await fetcher(apiOrigin() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { signal: ctrl.signal });
+        const d = await r.json();
+        const value = d.servers?.[key];
+        if (!settled && !signal.aborted && !ctrl.signal.aborted && r.ok && d.identity === identity && value && ['available', 'unknown', 'unavailable'].includes(value.state) && Number.isFinite(value.checkedAt)) {
+          health[key] = value;
+          onHealth({ ...health });
+          if (value.state === 'available') return key;
+        }
+      } catch {}
+      throw Error('Not verified');
+    });
+    let selected: string | undefined;
     try {
-      const r = await fetcher(apiOrigin() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { signal: ctrl.signal });
-      const d = await r.json();
-      const value = d.servers?.[key];
-      if (!settled && !signal.aborted && !ctrl.signal.aborted && r.ok && d.identity === identity && value && ['available', 'unknown', 'unavailable'].includes(value.state) && Number.isFinite(value.checkedAt)) {
-        health[key] = value;
-        onHealth({ ...health });
-        if (value.state === 'available') return key;
+      selected = await Promise.any(jobs);
+      // Reserva rápida NÃO aborta primário listado ainda sondando: era o
+      // furo em que Watch "available" vencia primário "unknown" só porque
+      // o probe do primário foi abortado antes de responder. Espera os
+      // primários sondados assentarem (o deadline de 7,5s continua
+      // valendo via ctrl) e só então fecha a seleção — primário
+      // disponível/inconclusivo fica acima da reserva na ordenação, e
+      // primário "unavailable" confirmado entrega pra reserva.
+      if (selected && reserve.includes(selected) &&
+          !(explicitPreferred && selected === input.preferred)) {
+        const primaryJobs = jobs.filter((_, i) => primary.includes(probeKeys[i]));
+        if (primaryJobs.length) {
+          await Promise.race([
+            Promise.allSettled(primaryJobs),
+            new Promise<void>(resolve => {
+              if (ctrl.signal.aborted) resolve();
+              else ctrl.signal.addEventListener('abort', () => resolve(), { once: true });
+            }),
+          ]);
+        }
       }
     } catch {}
-    throw Error('Not verified');
-  });
-
-  let selected: string | undefined;
-  try {
-    selected = await Promise.any(jobs);
-    // Reserva rápida NÃO aborta primário listado ainda sondando: era o
-    // furo em que Watch "available" vencia primário "unknown" só porque
-    // o probe do primário foi abortado antes de responder. Espera os
-    // primários sondados assentarem (o deadline de 7,5s continua
-    // valendo via ctrl) e só então fecha a seleção — primário
-    // disponível/inconclusivo fica acima da reserva na ordenação, e
-    // primário "unavailable" confirmado entrega pra reserva.
-    if (selected && reserve.includes(selected) &&
-        !(input.userPreferred && selected === input.preferred)) {
-      const primaryJobs = jobs.filter((_, i) => primary.includes(probeKeys[i]));
-      if (primaryJobs.length) {
-        await Promise.race([
-          Promise.allSettled(primaryJobs),
-          new Promise<void>(resolve => {
-            if (ctrl.signal.aborted) resolve();
-            else ctrl.signal.addEventListener('abort', () => resolve(), { once: true });
-          }),
-        ]);
-      }
+    finally {
+      settled = true;
+      ctrl.abort();
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
     }
-  } catch {}
-  finally {
-    // Aborta o probe perdedor em vez de deixá-lo completar e atualizar
-    // estado depois da escolha.
-    settled = true;
-    ctrl.abort();
-  }
+    return selected;
+  };
 
-  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-  clearTimeout(timer);
-  signal.removeEventListener('abort', abort);
+  const computeSelection = (raceSelected: string | undefined) => {
+    // Ordena por (áudio PT-BR, saúde): dublado "unknown" fica na frente de
+    // legendado "available" e é o selecionado — se falhar, o fallback do
+    // modal desce para o próximo da lista ordenada.
+    const ordered = orderStartupCandidates(candidates, health, hints);
+    // Elegibilidade da cascata = mesma evidência do seletor: confirmado
+    // (listed/probe available) ou inconclusivo (probe unknown). Reserva
+    // não-sondada NÃO entra nos candidates; só entra sondada (rodadas
+    // abaixo / expansão do modal), com prova. Escolha explícita do
+    // usuário é a exceção do ativo: entra mesmo sem hint, salvo ausência
+    // confirmada. Continuidade não ganha essa exceção.
+    const eligibleSet = new Set(fallbackEligibleServerKeys(ordered, hints, health));
+    if (
+      explicitPreferred && input.preferred && ordered.includes(input.preferred) &&
+      serverContentEvidence(input.preferred, hints, health) !== 'absent'
+    ) {
+      eligibleSet.add(input.preferred);
+    }
+    const eligible = ordered.filter(k => eligibleSet.has(k));
+    // Troca manual respeitada: preferência explícita vence a ordem da
+    // cascata (inclusive rebaixamento do WatchPlay e grupo de áudio —
+    // manual legendado é escolha do usuário), salvo ausência confirmada
+    // e salvo BYSE frio com alternativa dublada rápida.
+    const coldByseWithFastAlternative =
+      input.preferred === 'srv_byse' && !hints.srv_byse?.warm &&
+      eligible.some(k => k !== 'srv_byse' && hints[k]?.listed &&
+        (hints[k]?.audioPriority ?? 1) !== 2);
+    // Preferência só vence com prova própria ou sem alternativa provada:
+    // preferido inconclusivo NÃO passa na frente de fonte available
+    // verificada (Saimo T7E25).
+    const preferredProvenOrUnopposed =
+      input.preferred &&
+      (health[input.preferred]?.state === 'available' ||
+        !eligible.some(k => k !== input.preferred && health[k]?.state === 'available'));
+    const finalSelected = (
+      explicitPreferred && input.preferred && eligibleSet.has(input.preferred) &&
+      health[input.preferred]?.state !== 'unavailable' && !coldByseWithFastAlternative &&
+      preferredProvenOrUnopposed
+        ? input.preferred
+        : undefined
+    ) || eligible.find(k => health[k]?.state !== 'unavailable') ||
+      (raceSelected && eligibleSet.has(raceSelected) ? raceSelected : undefined);
+    return { selected: finalSelected, candidates: eligible };
+  };
+
+  // Rodadas de até 4 probes até selecionar, esgotar os sondáveis ou o
+  // teto total (M1): a rodada seguinte só roda sem seleção — ou seja,
+  // sondados indisponíveis confirmados (resposta rápida) e nenhum
+  // elegível — então não adiciona espera ao caminho que já seleciona.
+  let roundKeys = startupProbeKeys(primary, reserve, hints);
+  let selection = computeSelection(undefined);
+  while (true) {
+    const raceSelected = await runProbeRound(roundKeys);
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    selection = computeSelection(raceSelected);
+    if (selection.selected) break;
+    roundKeys = nextStartupProbeRound(
+      candidates, probed, hints, health, MAX_STARTUP_PROBES - probed.size,
+    );
+    if (!roundKeys.length) break;
+  }
 
   // Mapeia URLs prontas retornadas por qualquer probe
   for (const [key, value] of Object.entries(health)) {
@@ -355,50 +476,11 @@ export async function preparePlaybackStartup(
     }
   }
 
-  // Ordena por (áudio PT-BR, saúde): dublado "unknown" fica na frente de
-  // legendado "available" e é o selecionado — se falhar, o fallback do
-  // modal desce para o próximo da lista ordenada.
-  const ordered = orderStartupCandidates(candidates, health, hints);
-
-  // Elegibilidade da cascata = mesma evidência do seletor: confirmado
-  // (listed/probe available) ou inconclusivo (probe unknown). Reserva
-  // não-sondada — fora do orçamento de 4 probes ou com probe abortado
-  // quando outro servidor venceu o Promise.any — NÃO entra nos
-  // candidates: era assim que Watch/VIP surgiam no fallback sem nunca
-  // terem aparecido no seletor. Esgotados os elegíveis, o modal roda a
-  // expansão sondada sobre o restante e só então ela entra, com prova.
-  // Escolha explícita do usuário (userPreferred) é a exceção do ativo:
-  // entra mesmo sem hint, salvo ausência confirmada.
-  const eligibleSet = new Set(fallbackEligibleServerKeys(ordered, hints, health));
-  if (
-    input.userPreferred && input.preferred && ordered.includes(input.preferred) &&
-    serverContentEvidence(input.preferred, hints, health) !== 'absent'
-  ) {
-    eligibleSet.add(input.preferred);
-  }
-  const eligible = ordered.filter(k => eligibleSet.has(k));
-
-  // Troca manual respeitada: preferência explícita do usuário vence a
-  // ordem da cascata (inclusive o rebaixamento do WatchPlay), salvo
-  // ausência confirmada (já fora do eligibleSet nesse caso) e salvo o
-  // BYSE frio com alternativa dublada rápida — preferência salva não
-  // trava a abertura por 10,5s (contrato antigo, teste cold BYSE).
-  const coldByseWithFastAlternative =
-    input.preferred === 'srv_byse' && !hints.srv_byse?.warm &&
-    eligible.some(k => k !== 'srv_byse' && hints[k]?.listed &&
-      (hints[k]?.audioPriority ?? 1) !== 2);
-  const finalSelected = (
-    input.userPreferred && input.preferred && eligibleSet.has(input.preferred) &&
-    health[input.preferred]?.state !== 'unavailable' && !coldByseWithFastAlternative
-      ? input.preferred
-      : undefined
-  ) || eligible.find(k => health[k]?.state !== 'unavailable') ||
-    (selected && eligibleSet.has(selected) ? selected : undefined);
-
-  return { selected: finalSelected, candidates: eligible, hints, urls };
+  return { selected: selection.selected, candidates: selection.candidates, hints, urls };
 }
 
-export function nextStartupKey(keys: string[], attempted: Set<string>, health: ServerHealthMap, hints?: Record<string, CatalogueHint>) {
+export function nextStartupKey(keys: string[], attempted: Set<string>, rawHealth: ServerHealthMap, hints?: Record<string, CatalogueHint>) {
+  const health = normalizePlaybackHealth(rawHealth);
   // Mesma evidência do seletor: com hints, só confirmado/inconclusivo
   // entra na cascata — hint AUSENTE (Watch/VIP sem presença registrada)
   // não é passe livre, era o bug: `listed !== false` deixava reserva
@@ -450,6 +532,10 @@ export function createStartupMediaClock() {
  */
 export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean) {
   if (key === 'srv_streamtape') return !hasAlternative && !prepared ? 20000 : 14000;
+  // WatchPlay é reserva: teto alinhado ao providerTimeout histórico do
+  // modal (10s), não os 12s genéricos — inconclusivo sem fonte não
+  // segura a tela 12s antes do fallback/erro.
+  if (key === 'srv_watchplay') return 10000;
   if (!hasAlternative && !prepared) {
     if (key === 'srv_byse') return 45000;
     if (key === 'srv_mixdrop') return 18000;
@@ -486,7 +572,8 @@ export function startupNoMetadataLimit(
   health: ServerHealthMap,
   opts: { coldByse?: boolean } = {},
 ) {
-  const verified = (k: string) => health[k]?.state === 'available';
+  const freshHealth = normalizePlaybackHealth(health);
+  const verified = (k: string) => freshHealth[k]?.state === 'available';
   const alternativeVerified = candidates.some(
     k => k !== selectedKey && !attempted.has(k) && verified(k),
   );
@@ -498,7 +585,7 @@ export function startupNoMetadataLimit(
   // o corte rápido acima continua valendo.
   if (selectedKey === 'srv_byse' && opts.coldByse) return 14500;
   const untriedAlternatives = candidates.filter(
-    k => k !== selectedKey && !attempted.has(k) && health[k]?.state !== 'unavailable',
+    k => k !== selectedKey && !attempted.has(k) && freshHealth[k]?.state !== 'unavailable',
   ).length;
   return untriedAlternatives >= 2 ? 7500 : 10500;
 }

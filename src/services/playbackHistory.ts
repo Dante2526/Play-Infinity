@@ -1969,6 +1969,48 @@ function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number;
 // aplicar (posição volta perto do salvo), a guarda some.
 const regressionGuards = new Map<string, { startedAt: number; attempts: number; storedTime: number }>();
 
+// Intenção explícita de "reassistir do início" (Continue/Detalhes via
+// initialTime=0 com ponto salvo): vale até o 1º save CONFIRMADO perto
+// do início — esse save é explicitSeek e a anti-regressão não segura
+// nem ressuscita o ponto antigo. Fonte que ignora o seek e toca do
+// ponto antigo NÃO consome a intenção nem enfraquece a guarda: save
+// perto do ponto antigo segue o fluxo normal e a intenção expira.
+export const EXPLICIT_RESTART_INTENT_TTL_MS = 10 * 60 * 1000;
+const explicitRestartIntents = new Map<string, number>();
+
+function explicitRestartKey(profileId: string, episodeKeyOrTitleKey: string): string {
+  return `${profileId}:${episodeKeyOrTitleKey}`;
+}
+
+export function markExplicitRestartIntent(input: {
+  id: string | number;
+  tmdbId?: number;
+  type?: 'movie' | 'series';
+  mediaType?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  profileId?: string;
+  nowMs?: number;
+}): void {
+  const canonicalId = input.tmdbId || input.id;
+  if (!canonicalId) return;
+  const type = normalizeHistoryMediaType(input.type || input.mediaType);
+  const profileId = sanitizeProfileId(input.profileId ?? readActiveProfileId());
+  const key = playbackEpisodeKey(canonicalId, type, input.season, input.episode);
+  explicitRestartIntents.set(
+    explicitRestartKey(profileId, key),
+    (input.nowMs ?? Date.now()) + EXPLICIT_RESTART_INTENT_TTL_MS,
+  );
+}
+
+/** Save perto do início confirma o restart (consome); longe, não. */
+export function isConfirmedRestartSave(existingCurrentTime: number, newCurrentTime: number): boolean {
+  const existing = Number(existingCurrentTime);
+  const next = Number(newCurrentTime);
+  if (!Number.isFinite(existing) || !Number.isFinite(next)) return false;
+  return isAbruptProgressRegression(existing, next) && next <= 180;
+}
+
 /**
  * Salva ou atualiza o progresso de reprodução atual de um título.
  * Grava a entrada do episódio (séries) E o pointer do título.
@@ -2132,8 +2174,21 @@ export function savePlaybackProgress(item: {
   // sobrescreve o ponto bom; rewind intencional que persiste por
   // ~30s de saves é liberado (reassistir continua funcionando).
   const guardKey = `${profileId}:${episodeKey || key}`;
+  // Restart explícito confirmado perto do início: explicitSeek de
+  // fato (consome a intenção). Save longe do início não consome.
+  const restartIntentKey = explicitRestartKey(profileId, episodeKey || key);
+  const restartExpiresAt = explicitRestartIntents.get(restartIntentKey);
+  if (restartExpiresAt !== undefined && Date.now() > restartExpiresAt) {
+    explicitRestartIntents.delete(restartIntentKey);
+  }
+  const confirmedRestart = Boolean(
+    restartExpiresAt !== undefined && Date.now() <= restartExpiresAt &&
+    existing && !existing.completed && !isCompleted &&
+    isConfirmedRestartSave(existing.currentTime, currentTime),
+  );
+  if (confirmedRestart) explicitRestartIntents.delete(restartIntentKey);
   if (
-    existing && !item.explicitSeek && !existing.completed && !isCompleted &&
+    existing && !item.explicitSeek && !confirmedRestart && !existing.completed && !isCompleted &&
     isAbruptProgressRegression(existing.currentTime, currentTime)
   ) {
     const now = Date.now();

@@ -55,6 +55,8 @@ function pageResponse(url, totalBytes = 120 * 1024) {
 const fetchLog = [];
 let lookupAvailable = true;
 let streamberryLookupBroken = false;
+let anidigitalPrimaryAvailable = true;
+let anidigitalPrimaryBroken = false;
 async function mockFetch(url, options = {}) {
   const href = String(url);
   fetchLog.push(href);
@@ -95,6 +97,14 @@ async function mockFetch(url, options = {}) {
   // como os lookups reais respondem pro título de teste.
   if (href.includes('/api/streamberry-lookup') && streamberryLookupBroken) {
     return new Response(JSON.stringify({ available: false, error: 'Erro ao consultar Streamberry' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  // AnimesDigital: primário (One Piece Ep. 324) sem fonte ou quebrado,
+  // reserva (Dragon Ball Z S1E1) segue o lookupAvailable geral.
+  if (href.includes('/api/anidigital-lookup') && href.includes('tmdb_id=37854') && anidigitalPrimaryBroken) {
+    return new Response(JSON.stringify({ available: false, error: 'Erro ao consultar AnimesDigital' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  if (href.includes('/api/anidigital-lookup') && href.includes('tmdb_id=37854') && !anidigitalPrimaryAvailable) {
+    return new Response(JSON.stringify({ available: false, dub: true, leg: false }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/streamberry-lookup')) {
     return new Response(
@@ -228,6 +238,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     }
   }
   assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1 com mídia verificada/);
+  assert.match(byName['AnimesDigital (lookup)'].note, /Prova de reprodução: One Piece Ep\. 324 dublado/);
+  assert.match(byName['Saimo (lookup)'].note, /Prova de reprodução: Um Sonho de Liberdade dublado/);
   assert.match(byName['Catálogo Saimo TV'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup Saimo/);
   assert.match(byName['Catálogo AnimesDigital'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup AnimesDigital/);
   // Byse responde 403 ao probe de homepage (anti-bot), mas prova reprodução
@@ -317,8 +329,13 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
     assert.equal(byName['Byse'].status, 'ONLINE');
     assert.equal(byName['Byse'].statusCode, 403);
     assert.match(byName['Byse'].note, /Anti-bot/);
-    // Título de teste do AnimesDigital é One Piece (37854), não o 1399.
-    assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854')), 'Ani deveria testar One Piece 37854');
+    // Título de teste do AnimesDigital é One Piece Ep. 324 (37854) — o
+    // provedor NÃO tem o S1E1 dublado (amarelo permanente sem sentido) —
+    // com Dragon Ball Z S1E1 (12971) de reserva, os dois comprovados.
+    assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854') && u.includes('e=324')), 'Ani deveria testar One Piece Ep. 324');
+    assert.ok(!fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854') && u.includes('e=1&')), 'Ani não deveria testar One Piece S1E1 (sem fonte no provedor)');
+    assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=12971')), 'Ani deveria sondar o reserva Dragon Ball Z quando o primário não tem fonte');
+    assert.match(byName['AnimesDigital (lookup)'].note, /One Piece Ep\. 324 \/ Dragon Ball Z S1E1/);
     // Vidara/Lulu testam Rauls S1E1 (fonte real), não o filme 278.
     for (const provider of ['vidara', 'lulu']) {
       assert.ok(
@@ -397,5 +414,37 @@ test('catálogo/site fora é OFFLINE, timeout é NAO_CONFIRMADO transitório e v
     assert.equal(data.results.filter(r => r.status === 'OFFLINE').length >= 1, true);
   } finally {
     global.fetch = previous;
+  }
+});
+
+test('AnimesDigital: primário sem fonte cai pro título reserva comprovado e fica ONLINE', async () => {
+  anidigitalPrimaryAvailable = false;
+  try {
+    const results = await getResults(true);
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    assert.equal(byName['AnimesDigital (lookup)'].status, 'ONLINE');
+    assert.match(byName['AnimesDigital (lookup)'].note, /Dragon Ball Z S1E1 dublado com mídia verificada \(título reserva/);
+    assert.equal(byName['Catálogo AnimesDigital'].status, 'ONLINE');
+    assert.match(byName['Catálogo AnimesDigital'].note, /Prova de reprodução confirmada pelo lookup AnimesDigital/);
+  } finally {
+    anidigitalPrimaryAvailable = true;
+  }
+});
+
+test('AnimesDigital: erro no primário NÃO é mascarado pelo título reserva', async () => {
+  anidigitalPrimaryBroken = true;
+  const lookupsBefore = fetchLog.filter(u => u.includes('tmdb_id=12971')).length;
+  try {
+    const results = await getResults(true);
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    assert.equal(byName['AnimesDigital (lookup)'].status, 'OFFLINE');
+    assert.equal(byName['AnimesDigital (lookup)'].statusCode, 502);
+    assert.equal(
+      fetchLog.filter(u => u.includes('tmdb_id=12971')).length,
+      lookupsBefore,
+      'reserva só entra em available=false, nunca em erro'
+    );
+  } finally {
+    anidigitalPrimaryBroken = false;
   }
 });

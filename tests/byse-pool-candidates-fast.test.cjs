@@ -86,17 +86,21 @@ test('pool: default (MixDrop/StreamTape) measures cold copies in parallel, faste
 // (Asserções de fonte no padrão de tests/encontrei-live-discovery.test.cjs; o
 // handler depende de catálogos/stores reais e não é isolável sem refactor.)
 
-test('playback-candidates: discovery only blocks when no catalogue hoster is listed',()=>{
+test('playback-candidates: discovery only blocks when nothing at all is listed',()=>{
   const route=fs.readFileSync(path.join(__dirname,'../server/routes/playbackHealth.ts'),'utf8');
   const handler=route.slice(route.indexOf("router.get('/api/playback-candidates'"),route.indexOf("router.get('/api/playback-health'"));
-  assert.match(handler,/srv_byse.*srv_mixdrop.*srv_streamtape/,'hoster list preserved');
-  assert.match(handler,/if\(!hasCatalogueHoster&&entry\)\{/,'bounded wait only when nothing is listed');
+  // Qualquer fonte listada (Saimo inclusive) sustenta a abertura: esperar
+  // discovery de Byse/MixDrop/StreamTape com Saimo listado atrasava os
+  // hints até perto do teto do cliente (T7E25 só tinha Saimo).
+  assert.match(handler,/hasAnyListed=Object\.values\(hints\)\.some/,'any listed source counts');
+  assert.match(handler,/if\(!hasAnyListed&&entry\)\{/,'bounded wait only when nothing is listed');
+  assert.match(handler,/created\.sources\?\.length\?600000:300000/,'discovery assentada: positiva 10min, negativa 5min (A2), sem re-scrape a cada abertura');
   assert.match(handler,/setTimeout\(\(\)=>r\(\[\]\),4000\)/,'wait stays inside the client 5s hints budget');
   assert.doesNotMatch(handler,/7000/,'old 7s blocking discovery wait is gone');
   assert.match(handler,/inflight/,'inflight discovery is deduplicated per title');
   assert.match(handler,/activeDiscovery<4/,'discovery concurrency cap preserved');
   // Formato da resposta intacto; warm real (Byse pelo cache aquecido, demais
   // pela presença/store — sem warm fictício pra não-Byse); frio nunca sondado aqui.
-  assert.match(handler,/listed:value\.listed,audioPriority:value\.audioPriority,warm:key==='srv_byse'\?value\.fileIds\.some\(hasWarmByseStream\):value\.warm===true/);
+  assert.match(handler,/if\(value\.listed\)return\[key,\{listed:true,audioPriority:value\.audioPriority,warm:key==='srv_byse'\?\(value\.fileIds\|\|\[\]\)\.some\(hasWarmByseStream\):value\.warm===true\}\]/);
   assert.doesNotMatch(handler,/probeHealthMedia|getWarmByseStream/,'candidates never probes/resolves a cold stream');
 });

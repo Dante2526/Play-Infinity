@@ -140,6 +140,9 @@ export function FavoritesPage({
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
   const [typeFilter, setTypeFilter] = useState<'all' | 'series' | 'movies'>('all');
+  // Favorito dinâmico resolve via TMDB: sem isto a página piscava
+  // "Nenhum favorito encontrado" (e contagem 0) com favoritos salvos.
+  const [resolving, setResolving] = useState<boolean>(() => getFavoriteIds().length > 0);
   // Perfil criança: favorito de perfil convertido/adulto não aparece;
   // play passa pelos detalhes (gate de classificação), nunca direto.
   const kidsProfile = useKidsProfile();
@@ -148,9 +151,10 @@ export function FavoritesPage({
   // Resolve favoritos completos (catálogo estático + TMDB para itens fora do catálogo local)
   useEffect(() => {
     let mounted = true;
+    if (favoriteIds.length > 0) setResolving(true);
     resolveFavoriteItems(favoriteIds).then(items => {
-      if (mounted) setFavoriteItems(items);
-    });
+      if (mounted) { setFavoriteItems(items); setResolving(false); }
+    }).catch(() => { if (mounted) setResolving(false); });
     return () => { mounted = false; };
   }, [favoriteIds]);
 
@@ -275,7 +279,7 @@ export function FavoritesPage({
                   <img 
                     src={item.posterUrl || item.imageUrl} 
                     alt={item.title} 
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 absolute inset-0" 
+                    className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none absolute inset-0" 
                     loading="lazy" 
                     onError={(e) => handlePosterError(e, item.backdropUrl)}
                   />
@@ -305,7 +309,7 @@ export function FavoritesPage({
                   </div>
 
                   {/* Play Overlay */}
-                  <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity z-10 pointer-events-none">
+                  <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none z-10 pointer-events-none">
                     <div 
                       tabIndex={0} role="button" onClick={(e) => {
                         e.stopPropagation();
@@ -327,7 +331,7 @@ export function FavoritesPage({
                           item.posterUrl
                         );
                       }}
-                      className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white hover:scale-110 pointer-events-auto cursor-pointer"
+                      className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white motion-safe:[@media(hover:hover)]:hover:scale-110 pointer-events-auto cursor-pointer"
                       title="Assistir agora"
                     >
                       <Play className="w-5 h-5 fill-white text-white ml-0.5" />
@@ -340,12 +344,17 @@ export function FavoritesPage({
                       {item.title}
                     </span>
                     <span className="block text-[11px] text-neutral-300 mt-0.5">
-                      {item.year} • {item.genres?.[0] || item.rating}
+                      {[item.year, item.genres?.[0] || item.rating].filter(Boolean).join(' • ')}
                     </span>
                   </div>
                 </div>
               );
             })}
+          </div>
+        ) : resolving && favoriteIds.length > 0 ? (
+          <div className="flex flex-col items-center justify-center py-20 text-neutral-400" role="status">
+            <Loader2 className="w-10 h-10 animate-spin text-orange-500 mb-4" />
+            <p className="text-sm font-semibold">Carregando seus favoritos…</p>
           </div>
         ) : (
           <div className="bg-[#121212] border border-white/5 rounded-3xl p-12 text-center my-6 flex flex-col items-center">

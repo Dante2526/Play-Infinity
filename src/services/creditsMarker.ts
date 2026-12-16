@@ -580,6 +580,10 @@ interface CacheEntry {
   segments: RawEpisodeSegments | null;
   sourcesAgreeing?: Record<SegmentKind, number>;
   responseDurationMs?: number | null;
+  /** Duração (s) da versão/corte que originou a consulta. Marcador de
+   * outro corte (duração divergente) não reaplica: é miss + nova
+   * consulta com duration_ms da versão atual (positivo E negativo). */
+  sourceDurationSec?: number | null;
   /** Espelho legado do crédito (leitura por versões antigas). */
   marker: CreditsMarker | null;
   /** Nem todas as fontes responderam: TTL curto (ver constante). */
@@ -616,6 +620,23 @@ export function creditsMarkerCacheKey(query: CreditsMarkerQuery): string | null 
       : null;
   if (!id) return null;
   return `${id}:s${query.season}e${query.episode}`;
+}
+
+/** Tolerância de duração p/ reusar marcador cacheado (mesmo corte). */
+export const CREDITS_MARKER_DURATION_TOLERANCE_SEC = 15;
+
+/**
+ * Cache só vale p/ a mesma versão: duração de origem conhecida e
+ * |Δ| <= 15s da atual. Origem desconhecida (legado) ou corte
+ * diferente = miss. Query sem duração conhecida não julga (reusa).
+ */
+export function isMarkerCacheDurationCompatible(
+  sourceDurationSec: number | null | undefined,
+  queryDurationSec: number,
+): boolean {
+  if (!Number.isFinite(queryDurationSec) || queryDurationSec <= 0) return true;
+  if (typeof sourceDurationSec !== "number" || !Number.isFinite(sourceDurationSec) || sourceDurationSec <= 0) return false;
+  return Math.abs(sourceDurationSec - queryDurationSec) <= CREDITS_MARKER_DURATION_TOLERANCE_SEC;
 }
 
 function entryHasSegment(entry: CacheEntry): boolean {
@@ -678,6 +699,9 @@ export function readEpisodeSegmentsCache(
   if (!mem && memoryCache.has(key)) memoryCache.delete(key); // vencida não fica retida
   const entry = mem ?? usableEntry(readStored(storage)[key], now);
   if (!entry) return undefined;
+  // Outro corte/duração: miss sem apagar a entrada (ela segue válida
+  // p/ a versão de origem; a nova consulta sobrescreve se confirmar).
+  if (!isMarkerCacheDurationCompatible(entry.sourceDurationSec, query.durationSec)) return undefined;
   if (!mem) setMemoryCache(key, entry);
   return validateEpisodeSegments(
     entry.segments,
@@ -702,6 +726,7 @@ export function writeEpisodeSegmentsCache(
     segments,
     sourcesAgreeing,
     responseDurationMs,
+    sourceDurationSec: Number.isFinite(query.durationSec) && query.durationSec > 0 ? query.durationSec : null,
     marker: segments?.credits ?? null,
     ...(partial ? { partial: true } : {}),
     savedAt: now,
@@ -803,7 +828,7 @@ export async function fetchEpisodeSegments(
   writeEpisodeSegmentsCache(
     query,
     hasAny ? consensus.segments : null,
-    null,
+    results.find((r) => r.responseDurationMs)?.responseDurationMs ?? null,
     now,
     storage,
     consensus.sourcesAgreeing,

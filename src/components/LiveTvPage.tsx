@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
 import { useKidsProfile } from '../hooks/useKidsProfile';
-import { filterLiveChannelsForKids, isLiveChannelAllowedForKids } from '../services/profileScope';
+import { PROFILES_UPDATED_EVENT, filterLiveChannelsForKids, isLiveChannelAllowedForKids } from '../services/profileScope';
 import { LiveChannel, INITIAL_LIVE_CHANNELS, liveChannelMatchesSearch, mergeEditedLiveChannel, normalizeLiveSearchText } from '../data/liveChannels';
 import { subscribeLiveChannelSettings } from '../services/liveChannelService';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
@@ -101,7 +101,7 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
               {channel.name}
             </h4>
             <span className="flex items-center gap-1 text-[8px] sm:text-[9px] font-black uppercase px-1.5 py-0.2 rounded-full bg-red-600 text-white tracking-wider shrink-0">
-              <span className="w-1 h-1 rounded-full bg-white animate-ping"></span>
+              <span className="w-1 h-1 rounded-full bg-white"></span>
               AO VIVO
             </span>
             <span className="text-[9px] font-bold px-1 sm:px-1.5 py-0.2 rounded bg-white/5 text-neutral-400 shrink-0">
@@ -198,7 +198,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
 
           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0 -mr-1.5 -mt-1.5 sm:mr-0 sm:mt-0">
             <span className="flex items-center gap-1 text-[8px] sm:text-[9px] font-black uppercase px-1.5 sm:px-2 py-0.5 rounded-full bg-red-600 text-white tracking-widest shadow-sm">
-              <span className="w-1 sm:w-1.5 h-1 sm:h-1.5 rounded-full bg-white animate-ping"></span>
+              <span className="w-1 sm:w-1.5 h-1 sm:h-1.5 rounded-full bg-white"></span>
               <span className="hidden xs:inline">AO VIVO</span>
             </span>
 
@@ -396,7 +396,25 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     ? allCategories.filter((cat) => cat.id === 'Todos' || cat.id === 'Infantil' || cat.id === 'Favoritos')
     : allCategories;
 
+  // Trocar p/ perfil criança com categoria adulta selecionada deixava
+  // a grade vazia (filtro exigia categoria fora do recorte kids).
+  useEffect(() => {
+    if (kidsProfile && selectedCategory !== 'Todos' &&
+        selectedCategory !== 'Infantil' && selectedCategory !== 'Favoritos') {
+      setSelectedCategory('Todos');
+    }
+  }, [kidsProfile, selectedCategory]);
+
+  // Favoritos são por perfil: trocar de perfil relê a lista dele.
+  useEffect(() => {
+    const syncFavorites = () => setFavoriteIds(getFavoriteChannelIds());
+    syncFavorites();
+    window.addEventListener(PROFILES_UPDATED_EVENT, syncFavorites);
+    return () => window.removeEventListener(PROFILES_UPDATED_EVENT, syncFavorites);
+  }, [kidsProfile]);
+
   // Filtro de canais
+  const isSearching = searchQuery.trim().length > 0;
   const filteredChannels = useMemo(() => {
     return visibleChannels.filter(ch => {
       const matchesSearch = liveChannelMatchesSearch(ch, searchQuery) ||
@@ -404,11 +422,14 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
       if (!matchesSearch) return false;
 
+      // Busca varre todos os canais visíveis do perfil (antes ficava
+      // presa à categoria e "não achava" canal de outra categoria).
+      if (isSearching) return true;
       if (selectedCategory === 'Todos') return true;
       if (selectedCategory === 'Favoritos') return favoriteIdSet.has(ch.id);
       return ch.category === selectedCategory;
     });
-  }, [visibleChannels, searchQuery, selectedCategory, favoriteIdSet]);
+  }, [visibleChannels, searchQuery, selectedCategory, favoriteIdSet, isSearching]);
 
   // Performance Optimization: Progressive Rendering for large M3U playlists
   const [visibleCount, setVisibleCount] = useState(36);
@@ -530,6 +551,14 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   };
 
   const [toastMsg, setToastMsg] = useState<string>('');
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Timer unico: toast novo cancela o prazo do anterior (antes o
+  // primeiro apagava o segundo no meio).
+  const showToast = (msg: string, ms: number) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), ms);
+  };
 
   const customChannelsCount = useMemo(() => {
     return channels.filter(c => c.isCustom).length;
@@ -539,8 +568,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     if (kidsProfile) return;
     clearAllCustomChannels();
     refreshChannels();
-    setToastMsg('Todos os canais personalizados foram removidos!');
-    setTimeout(() => setToastMsg(''), 3000);
+    showToast('Todos os canais personalizados foram removidos!', 3000);
   };
 
   const handleDeleteChannel = useCallback((channelId: string, e: React.MouseEvent) => {
@@ -552,8 +580,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     if (activeChannelIdRef.current === channelId) {
       onCloseActiveChannel();
     }
-    setToastMsg('Canal removido com sucesso!');
-    setTimeout(() => setToastMsg(''), 2500);
+    showToast('Canal removido com sucesso!', 2500);
   }, [refreshChannels, onCloseActiveChannel, kidsProfile]);
 
   return (
@@ -793,6 +820,12 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {isSearching && selectedCategory !== 'Todos' && (
+        <p className="text-xs text-neutral-400 mb-2" role="status">
+          Buscando em todos os canais{/* categoria volta a valer ao limpar a busca */}.
+        </p>
       )}
 
       {/* CHIPS DE CATEGORIAS (Scroll fluido com espaço seguro para foco e contornos) */}

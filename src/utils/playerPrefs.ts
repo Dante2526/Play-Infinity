@@ -181,7 +181,10 @@ export function nextEpisodeTarget(input: {
   availableSeasons: number[];
   offlineIndex?: Record<number, number[]> | null;
 }): { season: number; episode: number; isNextSeason: boolean } | null {
-  if (input.offlineIndex && Object.keys(input.offlineIndex).length > 0) {
+  // offlineIndex PRESENTE (mesmo vazio) = intenção offline: nada
+  // baixado => sem alvo. Antes {} caía no alvo online e o countdown
+  // em modo avião avançava p/ episódio que só terminaria em erro.
+  if (input.offlineIndex) {
     const seasons = Object.keys(input.offlineIndex)
       .map(Number)
       .filter((s) => Number.isInteger(s) && s >= input.season)

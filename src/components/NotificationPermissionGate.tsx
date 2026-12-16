@@ -252,8 +252,8 @@ export function NotificationPermissionGate({
   if (phase === "hidden" || !enabled) return null;
 
   return (
-    <div className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/70 backdrop-blur-md p-4 sm:p-6 animate-fade-in">
-      <div className="bg-[#1c1c1e]/95 backdrop-blur-3xl border border-white/10 w-full max-w-sm overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)] rounded-[28px]">
+    <div className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/70 backdrop-blur-md p-4 sm:p-6 animate-fade-in motion-reduce:animate-none">
+      <div className="bg-[#1c1c1e]/95 backdrop-blur-3xl border border-white/10 w-full max-w-sm overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)] rounded-[28px] animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none">
         {(phase === "prompt" || phase === "instructions") && (
           <button
             type="button"
@@ -286,7 +286,7 @@ export function NotificationPermissionGate({
           {/* ===== Fases transientes ===== */}
           {phase === "working" && (
             <div className="w-full mt-1 py-3 flex items-center justify-center gap-2 text-white/60 text-sm font-medium">
-              <Loader2 className="w-4 h-4 animate-spin text-orange-400" />
+              <Loader2 className="w-4 h-4 motion-safe:animate-spin text-orange-400" />
               Ativando notificações...
             </div>
           )}

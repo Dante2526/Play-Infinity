@@ -190,8 +190,30 @@ export function castContentType(url: string, isLive: boolean): string {
   return 'video/mp4';
 }
 
+/**
+ * Posição inicial do cast VOD: explícita (inclusive 0 = do início)
+ * vence; salva/atual só retoma se passou do começo e não concluiu
+ * (>=95% ou a <30s do fim = concluído, recomeça). Live = 0 sempre.
+ */
+export function resolveCastStartTime(input: {
+  isLive?: boolean;
+  explicitStartSec?: number | null;
+  currentTimeSec?: number | null;
+  durationSec?: number | null;
+}): number {
+  if (input.isLive) return 0;
+  if (typeof input.explicitStartSec === "number" && Number.isFinite(input.explicitStartSec)) {
+    return Math.max(0, Math.floor(input.explicitStartSec));
+  }
+  const current = Number(input.currentTimeSec) || 0;
+  const duration = Number(input.durationSec) || 0;
+  if (!Number.isFinite(current) || current < 5) return 0;
+  if (duration > 0 && (current >= duration * 0.95 || duration - current < 30)) return 0;
+  return Math.floor(current);
+}
+
 /** Monta o LoadRequest (MediaInfo + metadata + autoplay) para o receiver default. */
-export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string }): any {
+export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string; startTimeSec?: number }): any {
   const chromeAny = (window as any).chrome;
   const mediaInfo = new chromeAny.cast.media.MediaInfo(
     opts.url,
@@ -205,5 +227,11 @@ export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; ti
   mediaInfo.metadata = metadata;
   const request = new chromeAny.cast.media.LoadRequest(mediaInfo);
   request.autoplay = true;
+  // Retomada na TV (antes o cast VOD sempre começava do zero).
+  const startTime = resolveCastStartTime({
+    isLive: opts.isLive,
+    explicitStartSec: typeof opts.startTimeSec === "number" ? opts.startTimeSec : null,
+  });
+  if (startTime > 0) request.currentTime = startTime;
   return request;
 }

@@ -49,6 +49,28 @@ export interface BuildPlayerServersOptions {
   buildMixdropFallbackUrl: (targetSeason?: number, targetEpisode?: number) => string;
 }
 
+/** Áudio conhecido deste título/episódio (health/hints), nunca o badge. */
+export type KnownServerAudio = 'dub' | 'leg' | 'unknown';
+
+/**
+ * Badge exibido derivado da evidência (A1): remove qualquer afirmação
+ * de áudio do badge estático e só afirma dublado/legendado com áudio
+ * conhecido deste título. Sem prova, badge neutro — VIP/Watch/Vidara/
+ * Lulu/MixDrop legendados não são exibidos como dublados.
+ */
+export function serverBadgeForAudio(
+  badge: string | undefined,
+  audio: KnownServerAudio | undefined,
+): string | undefined {
+  const parts = (badge || '')
+    .split('•')
+    .map(part => part.trim())
+    .filter(part => part && !/dublado|legendado|pt-br|portugu/i.test(part));
+  if (audio === 'dub') parts.push('Áudio Dublado PT-BR');
+  else if (audio === 'leg') parts.push('Áudio Legendado');
+  return parts.length ? parts.join(' • ') : undefined;
+}
+
 export function buildPlayerServers({
   isSeries,
   isAnimeMedia,
@@ -76,7 +98,7 @@ export function buildPlayerServers({
       {
         key: "srv_mixdrop",
         label: "MixDrop",
-        badge: "MixDrop VIP HD • Áudio Dublado PT-BR • Skin Netflix",
+        badge: "MixDrop VIP HD • Skin Netflix",
         buildUrl: (id: string, s?: number, e?: number) => {
           const epS = s ?? season ?? 1;
           const epE = e ?? episode ?? 1;
@@ -98,7 +120,7 @@ export function buildPlayerServers({
       {
         key: "srv_vip",
         label: "VIP Player",
-        badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
+        badge: "VIP Player HD • Sem Anúncios",
         buildUrl: (id: string, s?: number, e?: number) => {
           // VIP resolve por tmdb_id e, quando o Ajax só devolve fontes
           // blacklisted, o backend retenta resolvendo pelo nome (catálogo
@@ -139,7 +161,7 @@ export function buildPlayerServers({
       {
         key: "srv_mixdrop",
         label: "MixDrop",
-        badge: "MixDrop VIP HD • Áudio Dublado PT-BR • Skin Netflix",
+        badge: "MixDrop VIP HD • Skin Netflix",
         buildUrl: () => {
           if (effectiveMovieId || tmdbId) return buildBalancedMixdropUrl(mixdropFileId)!;
           // Prioridade 1: fileId do catálogo encontrei.me (HD, sem marca d'água)
@@ -159,7 +181,7 @@ export function buildPlayerServers({
       {
         key: "srv_vip",
         label: "VIP Player",
-        badge: "VIP Player HD • Áudio Dublado PT-BR • Sem Anúncios",
+        badge: "VIP Player HD • Sem Anúncios",
         buildUrl: (id: string) =>
           `/api/myembed-stream?id=${imdbId || effectiveMovieId || id}&type=movie&cb=${Date.now()}`,
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
@@ -286,7 +308,7 @@ export function buildPlayerServers({
 
   const streamberryTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
 
-  // ── Streamberry: Vidara HD & Lulu HD (HLS 1080p Dublado PT-BR • Skin Netflix • Sem Anúncios) ──
+  // ── Streamberry: Vidara HD & Lulu HD (HLS 1080p • Skin Netflix • Sem Anúncios; áudio vem da evidência) ──
   if (streamberryTitle.length >= 2 && !isAnimeMedia) {
     const makeStreamberryBuilder = (provider: 'vidara' | 'lulu') => (id: string, s?: number, e?: number) => {
       const epS = s ?? season ?? 1;
@@ -312,7 +334,7 @@ export function buildPlayerServers({
         key: 'srv_vidara',
         label: 'Vidara HD',
         name: 'Vidara',
-        badge: 'Vidara 1080p • Áudio Dublado PT-BR • Sem Anúncios',
+        badge: 'Vidara 1080p • Sem Anúncios',
         buildUrl: makeStreamberryBuilder('vidara'),
         isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=vidara'),
       },
@@ -320,7 +342,7 @@ export function buildPlayerServers({
         key: 'srv_lulu',
         label: 'Lulu HD',
         name: 'Lulu',
-        badge: 'Lulu 1080p • Áudio Dublado PT-BR • Sem Anúncios',
+        badge: 'Lulu 1080p • Sem Anúncios',
         buildUrl: makeStreamberryBuilder('lulu'),
         isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=lulu'),
       }
@@ -335,7 +357,7 @@ export function buildPlayerServers({
   list.push({
     key: "srv_watchplay",
     label: "WatchPlayer",
-    badge: "WatchPlayer Oficial • Dublado em Português (Brasil)",
+    badge: "WatchPlayer Oficial",
     // Abertura pela rota sanitizada same-origin — exatamente o que o
     // probe de saúde sonda (v2 + /api/watchplayer-stream): filtro PT-BR,
     // fail-fast e skin Netflix. Playlist/segmentos vão pelo proxy HLS

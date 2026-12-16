@@ -45,7 +45,8 @@ import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { 
   checkMovieDownloadAvailability, 
   checkEpisodeDownloadAvailability, 
-  triggerDirectDownload, 
+  triggerDirectDownload,
+  downloadIntentStillValid,
   DownloadAvailability 
 } from "../services/downloadService";
 
@@ -343,7 +344,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getEpisodeResume, getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { isKidsProfileActive } from "../services/profiles";
-import { certificationAge, extractTmdbCertification, isAllowedForKids, PROFILES_UPDATED_EVENT, resolveKidsPlaybackGate } from "../services/profileScope";
+import { certificationAge, extractTmdbCertification, isAllowedForKids, PROFILES_UPDATED_EVENT, readActiveProfileId, readActiveProfileKind, resolveKidsPlaybackGate } from "../services/profileScope";
 import {
   findHistoryEntry,
   formatRemainingTime,
@@ -405,8 +406,6 @@ export function DetailsPage({
       type: 'series',
       genres: [],
       synopsis: '',
-      year: new Date().getFullYear(),
-      rating: '★',
       playerUrl: `https://v1.watchplay.shop/tvshow/${itemId}/1/1`
     } as CatalogItem;
   });
@@ -418,7 +417,7 @@ export function DetailsPage({
   const [tmdbSimilar, setTmdbSimilar] = useState<CatalogItem[]>([]);
   const [loadingTmdb, setLoadingTmdb] = useState(false);
   const [selectedSeason, setSelectedSeason] = useState(1);
-  const [seasonData, setSeasonData] = useState<Season | null>(null);
+  const [seasonDataState, setSeasonDataState] = useState<{ id: number; season: number; data: Season } | null>(null);
   const [loadingSeason, setLoadingSeason] = useState<boolean>(false);
   const [castUrl, setCastUrl] = useState<string | null>(null);
   const [castMediaDetails, setCastMediaDetails] = useState<{ mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number } | undefined>(undefined);
@@ -442,15 +441,13 @@ export function DetailsPage({
           type: 'series',
           genres: [],
           synopsis: '',
-          year: new Date().getFullYear(),
-          rating: '★',
           playerUrl: `https://v1.watchplay.shop/tvshow/${itemId}/1/1`
         } as CatalogItem));
       }
     }
   }, [itemId, initialItem, allCatalogs]);
 
-  const [isFavorite, setIsFavorite] = useState<boolean>(() => isItemFavorite(itemId, item.tmdbId));
+  const [isFavorite, setIsFavorite] = useState<boolean>(() => isItemFavorite(itemId, item.tmdbId, item.type));
   const [, setWatchedUpdateTick] = useState(0);
   const [trailerVideo, setTrailerVideo] = useState<TrailerVideo | null>(null);
   const [trailerVideosList, setTrailerVideosList] = useState<TrailerVideo[]>([]);
@@ -510,25 +507,19 @@ export function DetailsPage({
 
   // Sincronizar estado de favoritos
   useEffect(() => {
-    const checkFav = () => {
-      const ids = getFavoriteIds();
-      const idToMatch = [itemId, item.id, item.tmdbId].filter(Boolean) as number[];
-      return idToMatch.some(id => ids.includes(Number(id)));
-    };
+    const checkFav = () => isItemFavorite(itemId, item.tmdbId || item.id, item.type);
 
     setIsFavorite(checkFav());
 
-    const handleFavUpdate = (e: any) => {
-      const ids: number[] = e.detail || getFavoriteIds();
-      const idToMatch = [itemId, item.id, item.tmdbId].filter(Boolean) as number[];
-      setIsFavorite(idToMatch.some(id => ids.includes(Number(id))));
+    const handleFavUpdate = () => {
+      setIsFavorite(checkFav());
     };
 
     window.addEventListener("playinfinity:favorites_updated", handleFavUpdate);
     return () => {
       window.removeEventListener("playinfinity:favorites_updated", handleFavUpdate);
     };
-  }, [itemId, item.id, item.tmdbId]);
+  }, [itemId, item.id, item.tmdbId, item.type]);
 
   const handleToggleFavorite = () => {
     const favTargetId = Number(item.tmdbId || item.id || itemId);
@@ -546,7 +537,13 @@ export function DetailsPage({
       duration: item.duration,
       match: item.match,
       playerUrl: item.playerUrl,
-      imdbId: item.imdbId
+      imdbId: item.imdbId,
+      adult: item.adult,
+      original_language: item.original_language,
+      genre_ids: item.genre_ids,
+      isAnime: item.isAnime,
+      isDorama: item.isDorama,
+      certification: item.certification
     });
     setIsFavorite(newState);
   };
@@ -678,7 +675,9 @@ export function DetailsPage({
                 year: Number.isInteger(year) && year > 0 ? year : undefined,
                 rating: r.vote_average ? `${r.vote_average.toFixed(1)} ★` : undefined,
                 genres: getGenreNames(r.genre_ids || []),
-                match: r.vote_average ? Math.round(r.vote_average * 10) : undefined,
+                genre_ids: r.genre_ids || [],
+                adult: r.adult === true,
+                original_language: r.original_language,
                 playerUrl: isSeries
                   ? `https://v1.watchplay.shop/tvshow/${r.id}/1/1`
                   : `https://v1.watchplay.shop/movie/${r.id}`,
@@ -732,8 +731,19 @@ export function DetailsPage({
   const effectiveTmdbId = item.tmdbId || item.id;
   const isAnimeItem = Boolean(item.isAnime || initialItem?.isAnime);
   const isDoramaItem = Boolean(item.isDorama || initialItem?.isDorama);
+  // Episódios só valem p/ o título+temporada que os geraram: na troca de
+  // temporada a lista anterior aparecia rotulada como a nova (clicável,
+  // marcável e envenenando a contagem conhecida da temporada nova).
+  const seasonData = seasonDataState
+    && seasonDataState.id === Number(effectiveTmdbId)
+    && seasonDataState.season === selectedSeason
+    ? seasonDataState.data
+    : null;
 
-  const [catalogSeasons, setCatalogSeasons] = useState<number[] | null>(null);
+  const [catalogSeasonsState, setCatalogSeasonsState] = useState<{ id: number; seasons: number[] } | null>(null);
+  // Temporadas verificadas de outro título (correção de identidade) não vazam.
+  const catalogSeasons = catalogSeasonsState && catalogSeasonsState.id === Number(effectiveTmdbId)
+    ? catalogSeasonsState.seasons : null;
 
   // Consulta se a série possui temporadas verificadas com conteúdo reproduzível nos servidores
   useEffect(() => {
@@ -748,7 +758,7 @@ export function DetailsPage({
 
     getAvailableSeasonsForSeries(effectiveTmdbId, candidates.length > 0 ? candidates : undefined).then((seasons) => {
       if (isMounted && seasons && seasons.length > 0) {
-        setCatalogSeasons(seasons);
+        setCatalogSeasonsState({ id: Number(effectiveTmdbId), seasons });
       }
     });
     return () => {
@@ -872,7 +882,7 @@ export function DetailsPage({
     getSeasonDetails(Number(effectiveTmdbId), selectedSeason)
       .then(data => {
         if (isMounted && data && !('status_code' in (data as any))) {
-          setSeasonData(data);
+          setSeasonDataState({ id: Number(effectiveTmdbId), season: selectedSeason, data });
           if (data.catalogEpisodes) return;
           const totalCount = data.episodes?.length || 24;
           getAvailableEpisodes(Number(effectiveTmdbId), selectedSeason, totalCount)
@@ -916,24 +926,23 @@ export function DetailsPage({
       return eps.map(ep => ({
         ep: ep.episode_number,
         name: ep.name && ep.name.trim() !== "" ? ep.name : `Episódio ${ep.episode_number}`,
-        duration: (ep as any).runtime ? `${(ep as any).runtime}m` : "24m",
-        desc: ep.overview && ep.overview.trim() !== ""
-          ? ep.overview
-          : `Acompanhe o episódio ${ep.episode_number} da Temporada ${selectedSeason} de ${item.title}.`,
+        duration: (ep as any).runtime ? `${(ep as any).runtime}m` : "",
+        desc: ep.overview && ep.overview.trim() !== "" ? ep.overview : "",
         stillPath: ep.still_path ? formatImageUrl(ep.still_path, 'w300') : null,
         airDate: ep.air_date || null
       }));
     }
 
-    // Fallback dinâmico caso a API falhe ou ainda esteja carregando
-    const count = seasonData?.episode_count || tmdbDetails?.seasons?.find(s => s.season_number === selectedSeason)?.episode_count || 6;
+    // Fallback só com contagem REAL conhecida (TMDB/catálogo). Sem ela,
+    // nada de inventar 6 episódios clicáveis de 45m que talvez não existam.
+    const count = seasonData?.episode_count || tmdbDetails?.seasons?.find(s => s.season_number === selectedSeason)?.episode_count || 0;
     return Array.from({ length: count }, (_, idx) => {
       const epNum = idx + 1;
       return {
         ep: epNum,
         name: `Episódio ${epNum}`,
-        duration: "45m",
-        desc: `Acompanhe o episódio ${epNum} da Temporada ${selectedSeason} de ${item.title}.`,
+        duration: "",
+        desc: "",
         stillPath: null,
         airDate: null
       };
@@ -943,6 +952,11 @@ export function DetailsPage({
 
 
   const totalSeasonEpisodes = currentEpisodes.length;
+  // Marcar temporada = só episódios já lançados, nos números reais da
+  // grade (verificada pode ser não-contígua; futuro não nasce assistido).
+  const releasedEpisodeNumbers = currentEpisodes
+    .filter(ep => isSeasonEpisodeReleased(ep.airDate, ep.ep, seasonData?.catalogVerifiedEpisodes))
+    .map(ep => ep.ep);
 
   // Atualiza contagem quando a temporada ativa carrega seus episódios reais
   useEffect(() => {
@@ -1147,11 +1161,19 @@ export function DetailsPage({
     );
   };
 
-  const synopsis = item.synopsis || "Uma experiência cinematográfica envolvente com alta definição e elenco renomado.";
-  const year = item.year || 2024;
-  const rating = item.rating || "14";
-  const duration = item.duration || (item.type === 'movie' ? "1h 55m" : "1 Temporada");
-  const match = item.match || 94;
+  const synopsis = item.synopsis || "Sinopse não disponível em português.";
+  const year = item.year || undefined;
+  // rating mistura nota ("7,9 ★") e classificação ("16") conforme a origem:
+  // cada um só aparece com o rótulo certo, e ausência não inventa "14".
+  const voteRating = item.rating && item.rating.includes('★') ? item.rating : undefined;
+  const certRating = !voteRating && item.rating && /^(L|\d{1,2})$/.test(item.rating.trim())
+    ? item.rating.trim() : undefined;
+  const tmdbRuntime = !isSeries && tmdbDetails?.runtime
+    ? `${Math.floor(tmdbDetails.runtime / 60)}h ${String(tmdbDetails.runtime % 60).padStart(2, '0')}m`
+    : isSeries && tmdbDetails?.number_of_seasons
+      ? `${tmdbDetails.number_of_seasons} ${tmdbDetails.number_of_seasons === 1 ? 'Temporada' : 'Temporadas'}`
+      : undefined;
+  const duration = item.duration && !/^(Filme|Série)$/.test(item.duration) ? item.duration : tmdbRuntime;
   const displayBackdrop = item.backdropUrl || item.imageUrl;
   const displayPoster = item.posterUrl || item.imageUrl;
 
@@ -1247,6 +1269,10 @@ export function DetailsPage({
 
   const handleEpisodeDownload = React.useCallback((epNum: number) => {
     if (kidsGate !== "allowed") return;
+    // Intenção amarrada ao perfil do clique: a espera do gate e da
+    // disponibilidade não pode atravessar troca p/ kids e gravar o
+    // download com dono errado.
+    const intent = { profileId: readActiveProfileId(), profileKind: readActiveProfileKind() };
     guardDownload(async () => {
     setDownloadingEp(epNum);
     try {
@@ -1254,6 +1280,12 @@ export function DetailsPage({
       if (!info || !info.available) {
         const tmdbNum = Number(effectiveTmdbId);
         info = await checkEpisodeDownloadAvailability(tmdbNum, selectedSeason, epNum, item.title);
+      }
+      if (!downloadIntentStillValid(intent, {
+        profileId: readActiveProfileId(),
+        profileKind: readActiveProfileKind(),
+      })) {
+        return;
       }
       if (info && info.directDownloadUrl) {
         triggerDirectDownload(info.directDownloadUrl, info.fileName, {
@@ -1264,7 +1296,9 @@ export function DetailsPage({
           episode: epNum,
           posterUrl: item.posterUrl || item.imageUrl,
           backdropUrl: item.backdropUrl,
-          quality: "HD"
+          quality: "HD",
+          intentProfileId: intent.profileId,
+          intentProfileKind: intent.profileKind
         });
       } else {
         alert("Download indisponível para este episódio no momento.");
@@ -1378,21 +1412,19 @@ export function DetailsPage({
 
             {/* Metadados */}
             <div className="flex flex-wrap items-center gap-3 md:gap-4 text-sm md:text-base font-semibold text-neutral-200 mb-6 drop-shadow-md">
-              <span className="text-orange-500 font-bold flex items-center gap-1">
-                <Star className="w-4 h-4 fill-orange-500" />
-                {match}% Relevante
-              </span>
-              <span className="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-              <span>{year}</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-              <span className="px-2 py-0.5 border border-neutral-600 rounded text-xs text-neutral-300 font-bold">{rating}</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-              <span>{duration}</span>
+              {voteRating && (
+                <span className="text-orange-500 font-bold flex items-center gap-1">
+                  <Star className="w-4 h-4 fill-orange-500" />
+                  {voteRating.replace(' ★', '')}
+                </span>
+              )}
+              {year && <span>{year}</span>}
+              {certRating && (
+                <span className="px-2 py-0.5 border border-neutral-600 rounded text-xs text-neutral-300 font-bold">{certRating}</span>
+              )}
+              {duration && <span>{duration}</span>}
               {item.provider && (
-                <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-                  <span className="text-xs uppercase tracking-wider text-neutral-400">{item.provider}</span>
-                </>
+                <span className="text-xs uppercase tracking-wider text-neutral-400">{item.provider}</span>
               )}
             </div>
 
@@ -1461,6 +1493,9 @@ export function DetailsPage({
                       type="button"
                       onClick={() => guardDownload(() => {
                         if (!movieDownloadInfo.directDownloadUrl) return;
+                        // Gate já garante mesmo perfil/conta do clique
+                        // (pending amarrado); intenção segue p/ o commit.
+                        const intent = { profileId: readActiveProfileId(), profileKind: readActiveProfileKind() };
                         setIsDownloading(true);
                         triggerDirectDownload(movieDownloadInfo.directDownloadUrl, movieDownloadInfo.fileName, {
                           tmdbId: item.tmdbId || item.id || itemId,
@@ -1468,7 +1503,9 @@ export function DetailsPage({
                           type: "movie",
                           posterUrl: item.posterUrl || item.imageUrl,
                           backdropUrl: item.backdropUrl,
-                          quality: item.quality || "HD"
+                          quality: item.quality || "HD",
+                          intentProfileId: intent.profileId,
+                          intentProfileKind: intent.profileKind
                         });
                         setTimeout(() => setIsDownloading(false), 4000);
                       })}
@@ -1564,7 +1601,7 @@ export function DetailsPage({
         <div className="lg:col-span-2 space-y-10">
 
           {/* BANNER DE CRONOGRAMA DE EPISÓDIOS (Se for série com agendamento) */}
-          {isSeries && SERIES_EPISODE_SCHEDULE[item.id] && (
+          {isSeries && SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)] && (
             <div className="bg-gradient-to-r from-[#171412] via-[#1a1512] to-[#121212] border border-orange-500/30 rounded-2xl p-5 md:p-6 shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-4">
                 <div className="w-12 h-12 rounded-xl bg-orange-600/20 text-orange-500 border border-orange-500/30 flex items-center justify-center shrink-0 shadow-[0_0_15px_rgba(234,88,12,0.2)]">
@@ -1576,14 +1613,14 @@ export function DetailsPage({
                       Agenda de Lançamentos
                     </span>
                     <span className="px-2 py-0.2 rounded-full bg-orange-500/10 text-orange-400 border border-orange-500/20 text-[10px] font-semibold">
-                      {SERIES_EPISODE_SCHEDULE[item.id].length} episódios programados
+                      {SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)].length} episódios programados
                     </span>
                   </div>
                   <h4 className="font-bold text-white text-base mt-0.5">
-                    Próximo: {SERIES_EPISODE_SCHEDULE[item.id][0]?.episodeTitle}
+                    Próximo: {SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)][0]?.episodeTitle}
                   </h4>
                   <p className="text-xs text-neutral-400 mt-0.5">
-                    {SERIES_EPISODE_SCHEDULE[item.id][0]?.dayOfWeek} às {SERIES_EPISODE_SCHEDULE[item.id][0]?.airTime} • {isFavorite ? 'Série salva nos seus Favoritos' : 'Favorite a série para seguir'}
+                    {SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)][0]?.dayOfWeek} às {SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)][0]?.airTime} • {isFavorite ? 'Série salva nos seus Favoritos' : 'Favorite a série para seguir'}
                   </p>
                 </div>
               </div>
@@ -1663,19 +1700,19 @@ export function DetailsPage({
                   {/* Botão Marcar Temporada como Vista (Largura padronizada sem layout shift) */}
                   <button
                     tabIndex={0} role="button" onClick={() => {
-                      const fullyWatched = isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes);
-                      markSeasonWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, !fullyWatched);
+                      const fullyWatched = isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers);
+                      markSeasonWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, !fullyWatched, releasedEpisodeNumbers);
                     }}
                     className={`shrink-0 justify-center px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 border backdrop-blur-sm active:scale-95 ${
-                      isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes)
+                      isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers)
                         ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
                         : "bg-white/5 text-neutral-300 border-white/10 hover:bg-white/10 hover:text-white hover:border-white/20"
                     }`}
                     title="Marcar ou desmarcar todos os episódios desta temporada como vistos"
                   >
-                    <Check className={`w-3.5 h-3.5 ${isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes) ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
+                    <Check className={`w-3.5 h-3.5 ${isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers) ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
                     <span>
-                      {isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes) ? `T${selectedSeason} Vista` : `Marcar T${selectedSeason}`}
+                      {isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers) ? `T${selectedSeason} Vista` : `Marcar T${selectedSeason}`}
                     </span>
                   </button>
 
@@ -1709,7 +1746,9 @@ export function DetailsPage({
                         const tmdbEpCount = tmdbDetails?.seasons?.find(season => season.season_number === s)?.episode_count || 0;
                         const seasonEpCount = (s === selectedSeason && totalSeasonEpisodes > 0)
                           ? totalSeasonEpisodes
-                          : Math.max(knownSeasonCounts[s] || 0, tmdbEpCount || 0) || 6;
+                          : Math.max(knownSeasonCounts[s] || 0, tmdbEpCount || 0);
+                        // Contagem desconhecida não vira 6: temporada de 24
+                        // com 6 assistidos ganhava o selo de concluída.
                         const seasonDone = isSeasonFullyWatched(effectiveTmdbId, s, seasonEpCount);
                         const isCurrent = selectedSeason === s;
                         return (
@@ -1764,7 +1803,7 @@ export function DetailsPage({
                   <span>Carregando episódios da Temporada {selectedSeason}...</span>
                 </div>
               )}
-              {!loadingSeason && seasonData?.catalogEpisodes && currentEpisodes.length === 0 && (
+              {!loadingSeason && currentEpisodes.length === 0 && (
                 <p className="py-4 text-sm text-neutral-400" role="status">
                   Não foi possível confirmar a lista de episódios desta temporada. Tente novamente em instantes.
                 </p>
@@ -1827,7 +1866,7 @@ export function DetailsPage({
           )}
 
           {/* Seção Dedicada: Trailer Oficial */}
-          {(trailerVideosList.length > 0 || trailerVideo) && (() => {
+          {kidsGate === "allowed" && (trailerVideosList.length > 0 || trailerVideo) && (() => {
             const activeTrailer = trailerVideosList[selectedTrailerIndex] || trailerVideo;
             if (!activeTrailer) return null;
             return (

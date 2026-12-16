@@ -70,7 +70,7 @@ const entryServers = (entry: any): string[] => {
 };
 
 /** Extrai hints de áudio de mapas {id: 'dub'} / {'movie:123': {audio:'sub'}}. */
-function collectAudioMap(raw: unknown, into: Map<string, AudioHint>, fallbackType?: MediaKind): void {
+function collectAudioMap(raw: unknown, into: Map<string, AudioHint>, fallbackType?: MediaKind, untyped?: Map<number, AudioHint>): void {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     const hint = normalizeAudioHint(value);
@@ -80,11 +80,12 @@ function collectAudioMap(raw: unknown, into: Map<string, AudioHint>, fallbackTyp
       into.set(hintKey(typed[1] === 'movie' ? 'movie' : 'tv', Number(typed[2])), hint);
     } else if (/^\d+$/.test(key) && fallbackType) {
       into.set(hintKey(fallbackType, Number(key)), hint);
-    } else if (/^\d+$/.test(key)) {
-      // Sem tipo: vale para os dois lados; o id numérico pode colidir entre
-      // filme e série, mas o hint só é lido para título confirmado em tela.
-      into.set(hintKey('movie', Number(key)), hint);
-      into.set(hintKey('tv', Number(key)), hint);
+    } else if (/^\d+$/.test(key) && untyped) {
+      // Sem tipo: guarda à parte. Filme e série compartilham o espaço
+      // numérico — aplicar aos dois lados pintava o selo do título errado.
+      // Quem tem contexto (batch) resolve pelo tipo pedido; snapshot, sem
+      // contexto, descarta (selo errado é pior que selo nenhum).
+      untyped.set(Number(key), hint);
     }
   }
 }
@@ -114,31 +115,44 @@ export function parsePlayableBatch(
     || Array.isArray(data.playableIds) || Array.isArray(data.playableMovieIds) || Array.isArray(data.playableSeriesIds);
 
   const audioMap = new Map<string, AudioHint>();
-  collectAudioMap(data.audioHints ?? data.audioById ?? data.audio, audioMap);
+  const untypedAudio = new Map<number, AudioHint>();
+  collectAudioMap(data.audioHints ?? data.audioById ?? data.audio, audioMap, undefined, untypedAudio);
   collectAudioMap(data.movieAudioHints, audioMap, 'movie');
   collectAudioMap(data.seriesAudioHints, audioMap, 'tv');
 
   const entries = [data.items, data.results, data.details, data.playable]
     .find((v) => Array.isArray(v)) as any[] | undefined;
   const byKey = new Map<string, any>();
+  const untypedEntries = new Map<number, any>();
   for (const entry of entries || []) {
     if (!entry || typeof entry !== 'object') continue;
     const id = entryId(entry);
     if (!id) continue;
     const type = entryType(entry);
     if (type) byKey.set(hintKey(type, id), entry);
-    else {
-      byKey.set(hintKey('movie', id), entry);
-      byKey.set(hintKey('tv', id), entry);
-    }
+    else untypedEntries.set(id, entry);
     const hint = normalizeAudioHint(entry.audio ?? entry.audioHint);
     if (hint) {
       if (type) audioMap.set(hintKey(type, id), hint);
-      else {
-        audioMap.set(hintKey('movie', id), hint);
-        audioMap.set(hintKey('tv', id), hint);
-      }
+      else untypedAudio.set(id, hint);
     }
+  }
+
+  // Entrada/hint sem tipo só vale se o id foi pedido num tipo só; pedido
+  // como filme E série, é ambíguo e não confirma nem ganha selo.
+  const requestedTypesById = new Map<number, Set<MediaKind>>();
+  for (const req of requested) {
+    const set = requestedTypesById.get(req.id) || new Set<MediaKind>();
+    set.add(req.type);
+    requestedTypesById.set(req.id, set);
+  }
+  for (const [id, entry] of untypedEntries) {
+    const types = requestedTypesById.get(id);
+    if (types && types.size === 1) byKey.set(hintKey([...types][0], id), entry);
+  }
+  for (const [id, hint] of untypedAudio) {
+    const types = requestedTypesById.get(id);
+    if (types && types.size === 1) audioMap.set(hintKey([...types][0], id), hint);
   }
 
   for (const req of requested) {
@@ -230,7 +244,7 @@ export function parseRuntimeSnapshot(data: any): RuntimeSnapshot | null {
     if (!id || !hint) continue;
     const type = entryType(entry);
     if (type) audio.set(hintKey(type, id), hint);
-    else { audio.set(hintKey('movie', id), hint); audio.set(hintKey('tv', id), hint); }
+    // Sem tipo no snapshot: ambíguo entre filme/série de mesmo id, descarta.
   }
 
   const usable = movieIds.size > 0 || seriesIds.size > 0

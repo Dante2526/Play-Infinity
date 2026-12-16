@@ -18,20 +18,48 @@ export interface EncontreiResult {
 // Teto LRU: maratona longa cacheava 1 entrada/episódio p/ sempre na
 // sessão (fileIds de centenas de episódios retidos sem uso).
 const ENCONTREI_CACHE_MAX = 120;
-const _cache = new Map<string, EncontreiResult | null>();
-function cacheGet(key: string): EncontreiResult | null | undefined {
-  if (!_cache.has(key)) return undefined;
-  const value = _cache.get(key) ?? null;
-  _cache.delete(key);
-  _cache.set(key, value); // LRU: hit renova a posição
-  return value;
+/** Negativo (lookup sem nenhuma fonte) expira rápido: título que entra
+ * no catálogo / lookup que falhou não envenena a sessão inteira (M7). */
+export const ENCONTREI_NEGATIVE_TTL_MS = 60 * 1000;
+/** Positivo tem TTL próprio: fileId morto não fica pra sempre. */
+export const ENCONTREI_POSITIVE_TTL_MS = 10 * 60 * 1000;
+
+export function encontreiResultHasSource(result: EncontreiResult | null): boolean {
+  return Boolean(result && (
+    result.mixdrop || result.mixdrop_encontrei || result.mixdrop_vizer ||
+    result.streamtape || result.doodstream
+  ));
 }
-function cacheSet(key: string, value: EncontreiResult | null): void {
+export function encontreiCacheTtlMs(result: EncontreiResult | null): number {
+  return encontreiResultHasSource(result)
+    ? ENCONTREI_POSITIVE_TTL_MS
+    : ENCONTREI_NEGATIVE_TTL_MS;
+}
+/**
+ * Chave inclui presença de nome (M7): lookup sem nome (cast/download)
+ * que volta vazio não contamina o lookup do player com nome — e vice-
+ * versa. refresh continua furando a leitura do cache.
+ */
+export function encontreiCacheKey(base: string, name?: string): string {
+  return `${base}:${name && name.trim() ? 'named' : 'anon'}`;
+}
+
+interface EncontreiCacheEntry { value: EncontreiResult | null; expiresAt: number }
+const _cache = new Map<string, EncontreiCacheEntry>();
+function cacheGet(key: string, now = Date.now()): EncontreiResult | null | undefined {
+  const entry = _cache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) { _cache.delete(key); return undefined; }
+  _cache.delete(key);
+  _cache.set(key, entry); // LRU: hit renova a posição (não o TTL)
+  return entry.value;
+}
+function cacheSet(key: string, value: EncontreiResult | null, now = Date.now()): void {
   if (_cache.has(key)) _cache.delete(key);
   while (_cache.size >= ENCONTREI_CACHE_MAX) {
     _cache.delete(_cache.keys().next().value!);
   }
-  _cache.set(key, value);
+  _cache.set(key, { value, expiresAt: now + encontreiCacheTtlMs(value) });
 }
 
 // CRITICAL: sempre faz await mesmo no cache hit, pra dar tempo pro
@@ -54,7 +82,7 @@ async function fetchLookupJson(url: string): Promise<any | null> {
 }
 
 export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false, name?: string): Promise<EncontreiResult | null> {
-  const cacheKey = `movie:${tmdbId}`;
+  const cacheKey = encontreiCacheKey(`movie:${tmdbId}`, name);
   const cached = !refresh ? cacheGet(cacheKey) : undefined;
   if (cached !== undefined) {
     await yieldToEventLoop();
@@ -79,7 +107,7 @@ export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false
 }
 
 export async function findEpisode(tmdbId: number, season: number, episode: number, refresh: boolean = false, name?: string): Promise<EncontreiResult | null> {
-  const cacheKey = `tv:${tmdbId}:${season}:${episode}`;
+  const cacheKey = encontreiCacheKey(`tv:${tmdbId}:${season}:${episode}`, name);
   const cached = !refresh ? cacheGet(cacheKey) : undefined;
   if (cached !== undefined) {
     await yieldToEventLoop();

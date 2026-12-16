@@ -71,7 +71,7 @@ export function ConfirmModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in motion-reduce:animate-none"
       onClick={() => {
         if (!loading) onCancel();
       }}
@@ -81,7 +81,7 @@ export function ConfirmModal({
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
-        className="bg-[#1c1c1e] border border-white/10 rounded-2xl sm:rounded-3xl p-5 sm:p-6 max-w-sm sm:max-w-md w-full shadow-2xl relative space-y-4 animate-scale-up"
+        className="bg-[#1c1c1e] border border-white/10 rounded-2xl sm:rounded-3xl p-5 sm:p-6 max-w-sm sm:max-w-md w-full shadow-2xl relative space-y-4 animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Cabeçalho */}
@@ -133,7 +133,7 @@ export function ConfirmModal({
           >
             {loading ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-4 h-4 motion-safe:animate-spin" />
                 <span>Processando...</span>
               </>
             ) : (

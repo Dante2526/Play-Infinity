@@ -397,7 +397,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
             onClick={() => setIsOpen(true)}
             role="button"
             tabIndex={0}
-            className="mb-2 px-3 py-1.5 rounded-2xl bg-[#18181b]/95 border border-red-500/40 text-white text-xs font-semibold shadow-2xl backdrop-blur-md flex items-center gap-1.5 animate-bounce cursor-pointer max-w-[220px] truncate"
+            className="mb-2 px-3 py-1.5 rounded-2xl bg-[#18181b]/95 border border-red-500/40 text-white text-xs font-semibold shadow-2xl backdrop-blur-md flex items-center gap-1.5 animate-in fade-in slide-in-from-bottom-2 duration-200 motion-reduce:animate-none cursor-pointer max-w-[220px] truncate"
           >
             <span className="w-2 h-2 rounded-full bg-red-500 shrink-0"></span>
             <span className="truncate">{alertCount} {alertCount === 1 ? "alerta pendente!" : "alertas pendentes!"}</span>
@@ -521,7 +521,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
         {/* Modal / Card Expansível do Mascote */}
         {isOpen && (
           <div
-            className={`absolute w-[calc(100vw-32px)] max-w-sm sm:w-96 bg-[#121214]/95 border border-white/15 rounded-3xl p-4 sm:p-5 shadow-2xl backdrop-blur-2xl flex flex-col gap-3.5 animate-in fade-in zoom-in-95 duration-200 ${
+            className={`absolute w-[calc(100vw-32px)] max-w-sm sm:w-96 bg-[#121214]/95 border border-white/15 rounded-3xl p-4 sm:p-5 shadow-2xl backdrop-blur-2xl flex flex-col gap-3.5 animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none ${
               openUpward ? "bottom-16" : "top-16"
             } ${alignRight ? "right-0" : "left-0"}`}
           >
@@ -529,7 +529,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
             {/* Header do Card */}
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div className="flex items-center gap-2 min-w-0">
-                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${mood === "alert" ? "bg-red-500 animate-pulse" : mood === "warning" ? "bg-orange-500" : mood === "sleep" ? "bg-cyan-400 animate-pulse" : "bg-emerald-500"}`} />
+                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${mood === "alert" ? "bg-red-500 motion-safe:animate-pulse" : mood === "warning" ? "bg-orange-500" : mood === "sleep" ? "bg-cyan-400 motion-safe:animate-pulse" : "bg-emerald-500"}`} />
                 <h3 className="text-white font-bold text-sm tracking-wide truncate">
                   Guardião da Plataforma
                 </h3>
@@ -704,7 +704,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                 disabled={probingNow}
                 className="w-auto px-6 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 transition-all shadow-md shadow-orange-600/20 active:scale-95 cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${probingNow ? "animate-spin" : ""}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${probingNow ? "motion-safe:animate-spin" : ""}`} />
                 <span>{probingNow ? "Testando..." : "Testar Agora"}</span>
               </button>
             </div>

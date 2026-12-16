@@ -22,6 +22,15 @@ export const WATCH_PARTY_HEARTBEAT_MS = 10_000;
 /** Sem publish do anfitrião além disto: ele provavelmente saiu/fechou. */
 export const WATCH_PARTY_STALE_MS = 90_000;
 export const WATCH_PARTY_MAX_PARTICIPANTS = 20;
+/** Heartbeat leve de presença do convidado (só a própria entrada). */
+export const WATCH_PARTY_GUEST_HEARTBEAT_MS = 45_000;
+/**
+ * Sem heartbeat além disto, convidado é stale e sai da lista/contagem
+ * (janela generosa: aba em background tem timer estrangulado e o
+ * celular pode suspender o JS por minutos). Anfitrião nunca expira
+ * por presença — quem manda nele é o stale da sala.
+ */
+export const WATCH_PARTY_PARTICIPANT_STALE_MS = 10 * 60 * 1000;
 /** Drift tolerado tocando (extrapolação cobre o resto). */
 export const WATCH_PARTY_DRIFT_TOLERANCE_SEC = 3;
 /** Drift tolerado pausado/na entrada: ponto de pausa é exato. */
@@ -241,7 +250,40 @@ export function timestampToMs(value: unknown): number {
   return 0;
 }
 
-export function sanitizeWatchRoom(raw: unknown, code: string): WatchRoom | null {
+/** Participante presente agora? Host sempre; guest pelo lastSeenMs. */
+export function isParticipantFresh(
+  participant: WatchPartyParticipant,
+  hostUid: string,
+  nowMs: number,
+): boolean {
+  if (participant.uid === hostUid || participant.role === "host") return true;
+  if (!participant.lastSeenMs || participant.lastSeenMs <= 0) return false;
+  return nowMs - participant.lastSeenMs <= WATCH_PARTY_PARTICIPANT_STALE_MS;
+}
+
+/** Lista/contagem sem stale: sala não lota com quem já foi embora. */
+export function freshParticipants(
+  participants: WatchPartyParticipant[],
+  hostUid: string,
+  nowMs: number,
+): WatchPartyParticipant[] {
+  return participants.filter((participant) => isParticipantFresh(participant, hostUid, nowMs));
+}
+
+/** Cabe mais um? Reentrada do mesmo UID sempre cabe. */
+export function canJoinWatchRoom(
+  participants: WatchPartyParticipant[],
+  hostUid: string,
+  uid: string,
+  nowMs: number,
+): boolean {
+  if (uid === hostUid) return true;
+  const fresh = freshParticipants(participants, hostUid, nowMs);
+  if (fresh.some((participant) => participant.uid === uid)) return true;
+  return fresh.length < WATCH_PARTY_MAX_PARTICIPANTS;
+}
+
+export function sanitizeWatchRoom(raw: unknown, code: string, nowMs?: number): WatchRoom | null {
   if (!raw || typeof raw !== "object" || !isValidPartyCode(code)) return null;
   const doc = raw as Record<string, unknown>;
   const hostUid = cleanString(doc.hostUid, 128);
@@ -262,10 +304,21 @@ export function sanitizeWatchRoom(raw: unknown, code: string): WatchRoom | null 
         joinedAtMs: clamp(p.joinedAtMs, 0, 4_102_444_800_000, 0),
         lastSeenMs: clamp(p.lastSeenMs, 0, 4_102_444_800_000, 0),
       });
-      if (participants.length >= WATCH_PARTY_MAX_PARTICIPANTS) break;
+      // Teto de sanidade bem acima do da sala: cortar em 20 aqui
+      // escondia participante fresco atrás de stale antigos no mapa.
+      if (participants.length >= 200) break;
     }
   }
-  participants.sort((a, b) =>
+  const present = typeof nowMs === "number" && nowMs > 0
+    ? freshParticipants(participants, hostUid, nowMs)
+    : participants;
+  // Teto da sala vale p/ presentes: host + mais recentes primeiro.
+  const capped = [...present]
+    .sort((a, b) =>
+      a.role === b.role ? b.lastSeenMs - a.lastSeenMs : a.role === "host" ? -1 : 1,
+    )
+    .slice(0, WATCH_PARTY_MAX_PARTICIPANTS);
+  capped.sort((a, b) =>
     a.role === b.role ? a.joinedAtMs - b.joinedAtMs : a.role === "host" ? -1 : 1,
   );
   return {
@@ -274,7 +327,7 @@ export function sanitizeWatchRoom(raw: unknown, code: string): WatchRoom | null 
     hostName: sanitizeDisplayName(doc.hostName, "Anfitrião"),
     media,
     state,
-    participants,
+    participants: capped,
     updatedAtMs: timestampToMs(doc.updatedAt) || state.updatedAtMs,
     expiresAtMs: timestampToMs(doc.expiresAt),
   };

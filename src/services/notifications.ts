@@ -24,7 +24,7 @@ export interface EpisodeNotification {
 }
 
 const READ_NOTIFICATIONS_STORAGE_KEY = "playinfinity_read_notifications";
-const SCHEDULE_CACHE_KEY = "playinfinity_schedule_cache_v2";
+const SCHEDULE_CACHE_KEY = "playinfinity_schedule_cache_v3";
 
 let isSyncingDynamicSchedule = false;
 let lastDynamicSyncTime = 0;
@@ -44,12 +44,16 @@ export const syncNotificationsInBackground = (favoriteIds: number[]) => {
 
   fetchDynamicScheduleForFavorites(favoriteIds)
     .then(episodes => {
-      if (episodes && episodes.length > 0) {
-        try {
-          localStorage.setItem(SCHEDULE_CACHE_KEY, JSON.stringify(episodes));
-          window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
-        } catch(e){console.warn("Silenced error:", e);}
-      }
+      try {
+        // Mesmo formato do calendário (v3: validade + assinatura) e
+        // agenda vazia limpa a antiga, sem episódio fantasma no sino.
+        localStorage.setItem(SCHEDULE_CACHE_KEY, JSON.stringify({
+          savedAt: Date.now(),
+          signature: [...favoriteIds].sort((a, b) => a - b).join(','),
+          episodes: Array.isArray(episodes) ? episodes : [],
+        }));
+        window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
+      } catch(e){console.warn("Silenced error:", e);}
     })
     .catch(() => {})
     .finally(() => {
@@ -138,12 +142,14 @@ export const markAllNotificationsAsRead = (notificationIds: string[]) => {
 };
 
 const formatReleasedAgo = (airDate: string): string => {
-  const today = new Date();
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const [y, m, d] = airDate.split('-').map(Number);
   const release = new Date(y, m - 1, d);
-  
-  const diffTime = today.getTime() - release.getTime();
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+
+  // Diferença por DIA de calendário: com hora, episódio de ontem às
+  // 01:00 de hoje virava "Hoje" (floor de 1h/24h = 0).
+  const diffDays = Math.round((today.getTime() - release.getTime()) / (1000 * 60 * 60 * 24));
 
   if (diffDays === 0) return "Hoje";
   if (diffDays === 1) return "Ontem";

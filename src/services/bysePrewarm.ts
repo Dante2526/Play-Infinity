@@ -61,6 +61,12 @@ interface ActivePrewarm {
 let pending: PendingPrewarm | null = null;
 let active: ActivePrewarm | null = null;
 const warmedKeys = new Map<string, number>();
+// Cache negativo: episódio sem fonte no Byse (404) não re-dispara a cada
+// hover/foco — era a fileira de byse-resolve 502 no console do T7E25.
+// 10min cobre a sessão de navegação; catálogo que ganha o episódio
+// aparece na próxima janela ou na abertura real (que não usa prewarm).
+export const BYSE_PREWARM_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+const failedKeys = new Map<string, number>();
 
 function prewarmKey(isTv: boolean, id: number, season: number, episode: number): string {
   return `${isTv ? 'tv' : 'movie'}:${id}:${season}:${episode}`;
@@ -97,6 +103,9 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
   const warmedUntil = warmedKeys.get(key);
   if (warmedUntil && warmedUntil > Date.now()) return Promise.resolve('warmed');
   if (warmedUntil) warmedKeys.delete(key);
+  const failedUntil = failedKeys.get(key);
+  if (failedUntil && failedUntil > Date.now()) return Promise.resolve('failed');
+  if (failedUntil) failedKeys.delete(key);
 
   // Mesmo item já pendente/em andamento: junta-se a ele (sem duplicar) e
   // eleva a prioridade se quem chegou agora é mais importante — assim um
@@ -154,11 +163,11 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     })
-      .then((res) => {
-        if (!res.ok) return null;
-        return res.json().catch(() => null);
+      .then(async (res) => {
+        if (!res.ok) return { data: null, status: res.status };
+        return { data: await res.json().catch(() => null), status: res.status };
       })
-      .then((data) => {
+      .then(({ data, status }) => {
         let result: BysePrewarmResult;
         if (data?.success && data?.fileId) {
           if (warmedKeys.size >= 80) warmedKeys.delete(warmedKeys.keys().next().value!);
@@ -166,6 +175,12 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
           result = 'warmed';
         } else {
           result = controller.signal.aborted ? 'aborted' : 'failed';
+          // Só o 404 definitivo entra no cache negativo; 502/timeout é
+          // transitório e pode aquecer na próxima intenção.
+          if (result === 'failed' && status === 404) {
+            if (failedKeys.size >= 80) failedKeys.delete(failedKeys.keys().next().value!);
+            failedKeys.set(key, Date.now() + BYSE_PREWARM_NEGATIVE_TTL_MS);
+          }
         }
         // Limpa o ativo ANTES de resolver: quem aguarda a promise (fila da
         // Home) precisa enxergar o slot livre ao disparar o próximo item.

@@ -9,6 +9,8 @@ import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/wa
 import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { isWatchLegendadoHtml, selectWatchPlayerChoice } from "../services/playbackHealth";
+export { isWatchLegendadoHtml, selectWatchPlayerChoice };
 import {
   acquireWatchStreamSlot,
   deepRewriteWatchStreamUrls,
@@ -274,14 +276,11 @@ const router = Router();
         `);
       }
 
-      // 0.05 Filtro de Idioma: Detecta se o WatchPlayer retornou a versão Legendada / Inglês
-      // Se for Legendado, aciona o fallback silencioso do frontend para buscar a versão Dublada nos outros servidores (VIP/MixDrop).
-      const isLegendado = html.includes('MyPlayerAudio="Legendado"') || 
-                          html.includes("MyPlayerAudio='Legendado'") ||
-                          html.includes('MyPlayerAudio="Inglês"') ||
-                          html.includes("MyPlayerAudio='Inglês'");
-
-      if (isLegendado) {
+      // 0.05 Filtro de Idioma: versão Legendada/Inglês provada aciona o
+      // fallback pra buscar Dublado nos outros servidores. O filtro é
+      // repetido DEPOIS da tela de escolha (A1): a página inicial pode
+      // não ter marcador e a opção escolhida ser a legendada.
+      const sendLegendadoUnavailable = () => {
         console.warn(`[WatchPlayer Stream]: Versão Legendada/Inglês detectada (${effectiveTargetUrl}). Acionando fallback para buscar versão PT-BR.`);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(404).send(`
@@ -296,8 +295,8 @@ const router = Router();
           <body>
             <script>
               try {
-                window.parent.postMessage({ 
-                  type: "WATCHPLAY_UNAVAILABLE", 
+                window.parent.postMessage({
+                  type: "WATCHPLAY_UNAVAILABLE",
                   reason: "english_language",
                   playerFrameUrl: window.location.href
                 }, "*");
@@ -306,7 +305,8 @@ const router = Router();
           </body>
           </html>
         `);
-      }
+      };
+      if (isWatchLegendadoHtml(html)) return sendLegendadoUnavailable();
 
       // 0.0 Se o WatchPlayer retornou uma página de escolha de players intermediária (ex: "Escolha uma opção de player"),
       // auto-seleciona a opção prioritária (Dublado PT-BR / ?player=0) no próprio servidor de forma invisível
@@ -319,18 +319,13 @@ const router = Router();
         const optionMatches = [
           ...html.matchAll(/<a[^>]*class=["'][^"']*player-choice-option[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)
         ];
-        let selectedHref = "";
-        // Prioriza estritamente Dublado PT-BR
-        for (const match of optionMatches) {
-          const href = match[1];
-          const text = match[2];
-          if (/dublado|pt-br|nacional|portugu/i.test(text)) {
-            selectedHref = href;
-            break;
-          }
-        }
+        // Prioriza estritamente Dublado PT-BR; só-legendado explícito
+        // é indisponível pra cascata dublada (não escolhe a primeira).
+        let selectedHref = selectWatchPlayerChoice(
+          optionMatches.map(match => ({ href: match[1], text: match[2] })),
+        ) || "";
         if (!selectedHref && optionMatches.length > 0) {
-          selectedHref = optionMatches[0][1];
+          return sendLegendadoUnavailable();
         }
         if (!selectedHref && !effectiveTargetUrl.includes("player=")) {
           selectedHref = "?player=0";
@@ -385,6 +380,9 @@ const router = Router();
           }
         }
       }
+
+      // A1: repete o filtro de idioma na página pós-escolha.
+      if (isWatchLegendadoHtml(html)) return sendLegendadoUnavailable();
 
       // 0. Bloqueio definitivo do Superflix via heurística robusta (regex multi-domínio, meta refresh, scripts e redirects)
       const isFallbackMode = isSuperflixDetected(html, effectiveTargetUrl) || (upstreamRes?.url ? isSuperflixDetected("", upstreamRes.url) : false);
@@ -1028,6 +1026,7 @@ const router = Router();
                     var score = 0;
                     if (txt.includes('cam') || txt.includes('cinema') || txt.includes('ts') || href.includes('cam')) score -= 100;
                     if (txt.includes('dublado') || txt.includes('pt-br')) score += 10;
+                    if (txt.includes('legendado') || txt.includes('inglês') || txt.includes('ingles')) score -= 100;
                     if (txt.includes('hd') || txt.includes('fhd') || txt.includes('1080')) score += 50;
                     
                     score += (c * 0.1); // Desempate preferindo as últimas opções (frequentemente as em HD)
@@ -1059,6 +1058,7 @@ const router = Router();
                     var score = 0;
                     if (sTxt.includes('cam') || sTxt.includes('cinema') || sTxt.includes('ts')) score -= 100;
                     if (sTxt.includes('dublado') || sTxt.includes('pt-br')) score += 10;
+                    if (sTxt.includes('legendado') || sTxt.includes('inglês') || sTxt.includes('ingles')) score -= 100;
                     if (sTxt.includes('hd') || sTxt.includes('fhd') || sTxt.includes('1080')) score += 50;
                     
                     score += (s * 0.1);

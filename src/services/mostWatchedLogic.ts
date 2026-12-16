@@ -27,6 +27,11 @@ export interface MostWatchedLike {
   playerUrl?: string;
   views?: number;
   lastWatched?: string;
+  genres?: string[];
+  genre_ids?: number[];
+  adult?: boolean;
+  original_language?: string;
+  certification?: string;
 }
 
 export interface MostWatchedCard {
@@ -42,6 +47,11 @@ export interface MostWatchedCard {
   playerUrl?: string;
   views: number;
   lastWatched: string;
+  genres?: string[];
+  genre_ids?: number[];
+  adult?: boolean;
+  original_language?: string;
+  certification?: string;
 }
 
 /** Foto genérica que o servidor usava como "capa" de título novo. */
@@ -131,6 +141,13 @@ export function normalizeMostWatchedItem(
     playerUrl: typeof raw.playerUrl === "string" && raw.playerUrl ? raw.playerUrl : undefined,
     views: Number.isFinite(views) && views > 0 ? views : 0,
     lastWatched: typeof raw.lastWatched === "string" ? raw.lastWatched : "",
+    // Metadados kids preservados quando o registro os traz; sem eles o
+    // card não prova segurança p/ perfil criança (ver HomePage).
+    genres: Array.isArray(raw.genres) ? raw.genres.filter(g => typeof g === "string") : undefined,
+    genre_ids: Array.isArray(raw.genre_ids) ? raw.genre_ids.filter(g => Number.isInteger(g)) : undefined,
+    adult: raw.adult === true ? true : undefined,
+    original_language: typeof raw.original_language === "string" ? raw.original_language : undefined,
+    certification: typeof raw.certification === "string" ? raw.certification : undefined,
   };
 }
 

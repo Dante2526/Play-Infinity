@@ -127,10 +127,14 @@ test('pickMixdrop strictly prioritizes PT-BR servers_dub over servers_leg and ex
   });
 });
 
-test('playback-candidates checks catalogue hosters explicitly (not Saimo alone) and grants > 800ms discovery window', () => {
+test('playback-candidates: qualquer fonte listada (Saimo inclusive) dispensa espera de discovery', () => {
   const root = path.resolve(__dirname, '..');
   const src = fs.readFileSync(path.join(root, 'server/routes/playbackHealth.ts'), 'utf8');
-  assert.match(src, /srv_byse.*srv_mixdrop.*srv_streamtape/);
+  // Contrato revisto 2026-12-15 (T7E25 só no Saimo): esperar discovery de
+  // Byse/MixDrop/StreamTape com fonte provada listada atrasava os hints
+  // até perto do teto de 5s do cliente; estourando, cascata cega.
+  assert.match(src, /hasAnyListed=Object\.values\(hints\)\.some/);
+  assert.match(src, /if\(!hasAnyListed&&entry\)/);
   assert.doesNotMatch(src, /new Promise<any\[\]>\(r=>\{timer=setTimeout\(\(\)=>r\(\[\]\),800\)\}\)/);
 });
 

@@ -130,8 +130,10 @@ test('wiring: home sem fallback inventado, fonte confirmada, some sem dado', () 
   assert.ok(!home.includes('useState<any[]>(mostWatched)'), 'sem lista estática inicial');
   assert.match(home, /rankMostWatched\(mostWatchedCandidates/);
   assert.match(home, /\.filter\(item => isMediaAvailable\(item\)\)/);
-  assert.match(home, /mostWatchedItems\.length > 0 && \(/);
-  assert.match(home, /mostWatchedItems\.length >= 10 \? "10 Mais Assistidos" : "Mais Assistidos"/);
+  // Exibição passa por displayedMostWatched (filtro kids com metadado
+  // provado, caçada catálogo 2026-12-15); seção some sem dado real.
+  assert.match(home, /displayedMostWatched\.length > 0 && \(/);
+  assert.match(home, /displayedMostWatched\.length >= 10 \? "10 Mais Assistidos" : "Mais Assistidos"/);
 });
 
 test('wiring: servidor registra arte real, limpa episódio e não semeia ranking', () => {

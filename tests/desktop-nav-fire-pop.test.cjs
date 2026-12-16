@@ -14,9 +14,10 @@ test('header desktop usa o mesmo pop de fogo da barra inferior, sem duplicar', (
   // Mobile e desktop consomem o mesmo hook/burst.
   assert.strictEqual((nav.match(/useNavFirePop\(isActive\)/g) || []).length, 2);
   assert.strictEqual((nav.match(/<NavFireBurst burstId=\{burstId\} \/>/g) || []).length, 2);
-  // Só dispara ao se tornar ativo; burst decorativo e limpo em 750ms.
+  // Só dispara ao se tornar ativo; burst decorativo e limpo em 800ms
+  // (última faísca: delay 110 + 650 = 760ms; 750 cortava o fim).
   assert.match(nav, /if \(isActive && !wasActiveRef\.current\)/);
-  assert.match(nav, /setTimeout\(\(\) => setBurstId\(0\), 750\)/);
+  assert.match(nav, /setTimeout\(\(\) => setBurstId\(0\), 800\)/);
   assert.match(nav, /aria-hidden="true"/);
   assert.match(nav, /pointer-events-none/);
   // Os 6 itens do header desktop passam pelo DesktopNavButton.

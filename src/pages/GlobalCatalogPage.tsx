@@ -19,7 +19,7 @@ import {
 import { getAllCatalogItems } from "../services/favorites";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 import { OnPlayHandler } from "../types";
-import { catalogTotalPages, mergeCatalogPage, tmdbPagesForCatalogPage } from "../services/catalogPaging";
+import { catalogTotalPages, mergeCatalogPage, paginationWindow, tmdbPagesForCatalogPage } from "../services/catalogPaging";
 
 const CURRENT_YEAR = new Date().getFullYear();
 export const LAUNCHES_YEAR_LABEL = `${CURRENT_YEAR} (Lançamentos)`;
@@ -53,7 +53,14 @@ export function GlobalCatalogPage({
     [allCatalogs, typeFilter]
   );
 
-  const [items, setItems] = useState<CatalogItem[]>(initialLocalItems);
+  // Inicial já no recorte que abre a página (lançamentos do ano c/
+  // fonte): o catálogo local cru mostrava título antigo/sem fonte
+  // sob o chip de lançamentos enquanto o fetch não voltava.
+  const initialVisibleItems = React.useMemo(
+    () => initialLocalItems.filter(item => isMediaAvailable(item) && Number(item.year) === CURRENT_YEAR),
+    [initialLocalItems],
+  );
+  const [items, setItems] = useState<CatalogItem[]>(initialVisibleItems);
   const kidsProfile = useKidsProfile();
   const visibleItems = React.useMemo(
     () => filterForKidsProfile<CatalogItem>(items, kidsProfile),
@@ -61,8 +68,8 @@ export function GlobalCatalogPage({
   );
   const [loading, setLoading] = useState<boolean>(initialLocalItems.length === 0);
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [totalPages, setTotalPages] = useState<number>(500);
-  const [totalCount, setTotalCount] = useState<number>(10000);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [totalCount, setTotalCount] = useState<number>(0);
   const [filterGenre, setFilterGenre] = useState<string>('all');
   // Abre direto nos lançamentos do ano (pedido do Near), não em todos os anos/gêneros.
   const [filterYear, setFilterYear] = useState<string>(LAUNCHES_YEAR_LABEL);
@@ -78,27 +85,29 @@ export function GlobalCatalogPage({
       const offsetPosition = elementPosition + window.pageYOffset - navOffset;
       window.scrollTo({
         top: Math.max(0, offsetPosition),
-        behavior: 'smooth'
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
       });
     }
   };
 
+  // Romance/Terror/Thriller não são gêneros de TV no TMDB: em Séries o
+  // chip filtrava por id que nenhuma série carrega.
   const availableGenres = [
     "Ação", "Aventura", "Animação", "Comédia", "Crime",
     "Documentário", "Drama", "Família", "Fantasia",
     "Ficção científica", "Mistério", "Romance", "Terror", "Thriller"
-  ];
+  ].filter(genre => type !== 'series' || !['Romance', 'Terror', 'Thriller'].includes(genre));
 
+  // Anos relativos ao corrente: fixos em 2023-2025, a virada de ano
+  // deixava o ano anterior sem chip e as faixas envelheciam.
   const yearRanges = [
     { label: "Todos os Anos", value: "all" },
     { label: LAUNCHES_YEAR_LABEL, year: CURRENT_YEAR },
-    { label: "2025", year: 2025 },
-    { label: "2024", year: 2024 },
-    { label: "2023", year: 2023 },
-    // Faixa de verdade: antes "2020-2022" filtrava só 2022 e
-    // "2010-2019" só 2015.
-    { label: "2020 - 2022", range: { from: 2020, to: 2022 } },
-    { label: "2010 - 2019", range: { from: 2010, to: 2019 } },
+    { label: String(CURRENT_YEAR - 1), year: CURRENT_YEAR - 1 },
+    { label: String(CURRENT_YEAR - 2), year: CURRENT_YEAR - 2 },
+    { label: String(CURRENT_YEAR - 3), year: CURRENT_YEAR - 3 },
+    { label: `${CURRENT_YEAR - 6} - ${CURRENT_YEAR - 4}`, range: { from: CURRENT_YEAR - 6, to: CURRENT_YEAR - 4 } },
+    { label: `${CURRENT_YEAR - 16} - ${CURRENT_YEAR - 7}`, range: { from: CURRENT_YEAR - 16, to: CURRENT_YEAR - 7 } },
   ];
 
   // Fetch from TMDB Discover API
@@ -110,6 +119,7 @@ export function GlobalCatalogPage({
     const effectiveGenre = typeChanged ? 'all' : filterGenre;
     const effectiveYear = typeChanged ? LAUNCHES_YEAR_LABEL : filterYear;
     if (typeChanged) {
+      setItems(initialVisibleItems);
       if (currentPage !== 1) setCurrentPage(1);
       if (filterGenre !== 'all') setFilterGenre('all');
       if (filterYear !== LAUNCHES_YEAR_LABEL) setFilterYear(LAUNCHES_YEAR_LABEL);
@@ -117,11 +127,21 @@ export function GlobalCatalogPage({
     setLoading(true);
 
     const loadCatalog = async () => {
+      const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
+      const selectedYearObj = yearRanges.find(r => r.label === effectiveYear);
+      const targetYear = (selectedYearObj as any)?.year;
+      const targetRange = (selectedYearObj as any)?.range;
+      // Fallback local respeita os filtros ativos: antes, filtro sem
+      // resultado no TMDB (ou erro) mostrava o catálogo inteiro sem
+      // filtro como se fosse o resultado do filtro.
+      const localFiltered = () => initialLocalItems.filter(isMediaAvailable).filter(item => {
+        if (effectiveGenre !== 'all' && !(item.genres || []).includes(effectiveGenre)) return false;
+        const y = Number(item.year) || 0;
+        if (targetRange) return y >= targetRange.from && y <= targetRange.to;
+        if (targetYear) return y === targetYear;
+        return true;
+      });
       try {
-        const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
-        const selectedYearObj = yearRanges.find(r => r.label === effectiveYear);
-        const targetYear = (selectedYearObj as any)?.year;
-        const targetRange = (selectedYearObj as any)?.range;
 
         if (type === 'movies') {
           const pages = await Promise.all(tmdbPagesForCatalogPage(effectivePage).map(pg => discoverMovies(pg, genreId, sortBy, targetYear, targetRange)));
@@ -143,18 +163,20 @@ export function GlobalCatalogPage({
                   type: 'movie',
                   genres: getGenreNames(m.genre_ids || []),
                   synopsis: m.overview || "Sinopse não disponível no momento.",
-                  year: parseInt(m.release_date?.substring(0, 4) || '2024'),
-                  rating: `${m.vote_average ? m.vote_average.toFixed(1) : '8.0'} ★`,
+                  year: parseInt(m.release_date?.substring(0, 4) || '') || undefined,
+                  rating: m.vote_average ? `${m.vote_average.toFixed(1)} ★` : undefined,
                   duration: "Filme",
-                  match: Math.min(99, Math.round((m.vote_average || 7.5) * 10) + 5),
+                  adult: m.adult === true,
+                  original_language: m.original_language,
+                  genre_ids: m.genre_ids || [],
                   playerUrl: `https://v1.watchplay.shop/movie/${m.id}`,
                 };
               })), item => `movie-${item.id}`);
             setItems(formatted);
             setTotalPages(catalogTotalPages(res.total_pages || 1));
-            setTotalCount(res.total_results || 10000);
+            setTotalCount(res.total_results || 0);
           } else {
-            setItems(initialLocalItems.filter(isMediaAvailable));
+            setItems(localFiltered());
             setTotalPages(1);
           }
         } else {
@@ -178,25 +200,27 @@ export function GlobalCatalogPage({
                   type: 'series',
                   genres: getGenreNames(s.genre_ids || []),
                   synopsis: s.overview || "Sinopse não disponível no momento.",
-                  year: parseInt(s.first_air_date?.substring(0, 4) || '2024'),
-                  rating: `${s.vote_average ? s.vote_average.toFixed(1) : '8.0'} ★`,
+                  year: parseInt(s.first_air_date?.substring(0, 4) || '') || undefined,
+                  rating: s.vote_average ? `${s.vote_average.toFixed(1)} ★` : undefined,
                   duration: "Série",
-                  match: Math.min(99, Math.round((s.vote_average || 7.5) * 10) + 5),
+                  adult: s.adult === true,
+                  original_language: s.original_language,
+                  genre_ids: s.genre_ids || [],
                   playerUrl: `https://v1.watchplay.shop/tvshow/${s.id}/1/1`,
                 };
               })), item => `series-${item.id}`);
             setItems(formatted);
             setTotalPages(catalogTotalPages(res.total_pages || 1));
-            setTotalCount(res.total_results || 10000);
+            setTotalCount(res.total_results || 0);
           } else {
-            setItems(initialLocalItems.filter(isMediaAvailable));
+            setItems(localFiltered());
             setTotalPages(1);
           }
         }
       } catch (err) {
         console.error("Erro ao carregar catálogo completo:", err);
         if (isMounted) {
-          setItems(initialLocalItems);
+          setItems(localFiltered());
           setTotalPages(1);
         }
       } finally {
@@ -205,19 +229,16 @@ export function GlobalCatalogPage({
     };
 
     loadCatalog();
-    if (currentPage > 1) {
-      scrollToGrid();
-    }
 
     return () => {
       isMounted = false;
     };
-  }, [type, currentPage, filterGenre, filterYear, sortBy]);
+  }, [type, currentPage, filterGenre, filterYear, sortBy, initialVisibleItems]);
 
   const pageTitle = type === 'movies' ? 'Catálogo de Filmes' : 'Catálogo de Séries';
-  const pageDescription = type === 'movies' 
-    ? 'Acesso direto a mais de 500.000 filmes em alta definição.' 
-    : 'Acesso completo a dezenas de milhares de séries, temporadas e episódios com multi-servidores.';
+  const pageDescription = type === 'movies'
+    ? 'Filmes com fonte confirmada no catálogo, em alta definição.'
+    : 'Séries com fonte confirmada no catálogo, com temporadas e episódios.';
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">
@@ -252,7 +273,7 @@ export function GlobalCatalogPage({
         </div>
       </div>
 
-      <main className="flex-1 px-4 md:px-12 py-4 md:py-6 space-y-6 md:space-y-8 bg-[#0a0a0a] animate-in fade-in duration-500">
+      <main className="flex-1 px-4 md:px-12 py-4 md:py-6 space-y-6 md:space-y-8 bg-[#0a0a0a]">
         {/* FILTERS */}
         <div className="space-y-4 bg-neutral-950/60 p-3.5 md:p-5 rounded-2xl border border-neutral-800/80 text-center">
           {/* Gêneros */}
@@ -296,14 +317,14 @@ export function GlobalCatalogPage({
         </div>
 
         {/* LOADING STATE */}
-        {loading ? (
+        {loading && visibleItems.length === 0 ? (
           <div ref={gridSectionRef} className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 py-4 scroll-mt-20">
             {Array.from({ length: 20 }).map((_, i) => (
               <div key={i} className="aspect-[2/3] rounded-xl bg-neutral-900/60 animate-pulse border border-neutral-800/60" />
             ))}
           </div>
         ) : visibleItems.length > 0 ? (
-          <section ref={gridSectionRef} className="space-y-8 scroll-mt-20">
+          <section ref={gridSectionRef} className="space-y-8 scroll-mt-20" aria-busy={loading}>
             <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
               {visibleItems.map((item, idx) => (
                 <div 
@@ -312,7 +333,14 @@ export function GlobalCatalogPage({
                   role="button" 
                   data-tv-focusable="true"
                   onFocus={(e) => {
-                    e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+                    const el = e.currentTarget;
+                    if (el.dataset.tvFocused !== "true" && el.matches(":focus-visible")) {
+                      el.scrollIntoView({
+                        block: "nearest",
+                        inline: "nearest",
+                        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+                      });
+                    }
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || (e as any).keyCode === 13) {
@@ -326,7 +354,7 @@ export function GlobalCatalogPage({
                   <img 
                     src={item.posterUrl || item.imageUrl || FALLBACK_POSTER_IMAGE} 
                     alt={item.title} 
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 bg-neutral-900" 
+                    className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none bg-neutral-900" 
                     loading="lazy" 
                     decoding="async"
                     onError={(e) => handlePosterError(e, item.backdropUrl)}
@@ -340,9 +368,11 @@ export function GlobalCatalogPage({
                         CAM
                       </span>
                     ) : <span />}
-                    <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-[10px] font-bold text-orange-400 border border-white/10">
-                      {item.rating || "8.5 ★"}
-                    </span>
+                    {item.rating ? (
+                      <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-[10px] font-bold text-orange-400 border border-white/10">
+                        {item.rating}
+                      </span>
+                    ) : <span />}
                   </div>
 
                   {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) && (
@@ -352,7 +382,7 @@ export function GlobalCatalogPage({
                   )}
 
                   {/* Play Overlay */}
-                  <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none">
                     <div 
                       tabIndex={0} role="button" onClick={(e) => {
                         e.stopPropagation();
@@ -373,7 +403,7 @@ export function GlobalCatalogPage({
                           item.posterUrl
                         );
                       }}
-                      className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 group-hover:scale-100 transition-all shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white hover:scale-110"
+                      className="w-12 h-12 bg-orange-600 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_20px_rgba(234,88,12,0.6)] text-white motion-safe:[@media(hover:hover)]:hover:scale-110"
                       title="Assistir agora"
                     >
                       <Play className="w-5 h-5 fill-white text-white ml-0.5" />
@@ -385,7 +415,7 @@ export function GlobalCatalogPage({
                       {item.title}
                     </span>
                     <span className="block text-center text-xs text-neutral-400 mt-0.5">
-                      {item.year || 2024} • {item.genres?.[0] || (type === 'movies' ? 'Filme' : 'Série')}
+                      {[item.year, item.genres?.[0] || (type === 'movies' ? 'Filme' : 'Série')].filter(Boolean).join(' • ')}
                     </span>
                   </div>
                 </div>
@@ -414,13 +444,7 @@ export function GlobalCatalogPage({
                 </button>
 
                 <div className="flex items-center gap-1">
-                  {[...Array(Math.min(5, totalPages))].map((_, i) => {
-                    let pageNum = currentPage;
-                    if (currentPage <= 3) pageNum = i + 1;
-                    else if (currentPage >= totalPages - 2) pageNum = totalPages - 4 + i;
-                    else pageNum = currentPage - 2 + i;
-
-                    if (pageNum < 1 || pageNum > totalPages) return null;
+                  {paginationWindow(currentPage, totalPages, 5).map((pageNum) => {
 
                     return (
                       <button

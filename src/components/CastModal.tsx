@@ -8,7 +8,7 @@ import { registerPlugin } from '@capacitor/core';
 const RokuDiscovery = registerPlugin<any>('RokuDiscovery');
 
 import { findMovieByTmdbId, findEpisode, buildMixdropStreamUrl } from '../services/encontreiCatalog';
-import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType } from '../services/webCastSdk';
+import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType, resolveCastStartTime } from '../services/webCastSdk';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export interface CastMediaDetails {
@@ -32,7 +32,97 @@ export interface CastMediaDetails {
  *   app externo é dono da sessão, não há API p/ encerrar daqui.
  * Retorna true só quando uma API de encerramento aceitou o pedido.
  */
+export interface CastSessionState {
+  active: boolean;
+  isLive: boolean;
+  url: string | null;
+  title: string | null;
+  startedAtMs: number | null;
+}
+
+let castSessionState: CastSessionState = { active: false, isLive: false, url: null, title: null, startedAtMs: null };
+const castSessionListeners = new Set<(state: CastSessionState) => void>();
+
+function publishCastSession(next: CastSessionState): void {
+  castSessionState = next;
+  for (const listener of [...castSessionListeners]) {
+    try { listener(castSessionState); } catch { /* ouvinte quebrado não derruba o cast */ }
+  }
+}
+
+export function getCastSessionState(): CastSessionState {
+  return castSessionState;
+}
+
+/** Sessão de cast observável: player pausa o local e acompanha zap/troca. */
+export function subscribeCastSession(listener: (state: CastSessionState) => void): () => void {
+  castSessionListeners.add(listener);
+  return () => { castSessionListeners.delete(listener); };
+}
+
+function markCastStarted(input: { url: string; title?: string; isLive: boolean }): void {
+  publishCastSession({
+    active: true,
+    isLive: input.isLive,
+    url: input.url,
+    title: input.title || null,
+    startedAtMs: Date.now(),
+  });
+}
+
+/**
+ * Recarrega a mídia da sessão ativa (zap de canal, troca de servidor,
+ * resolução kids trocando servidores): sem isto a TV seguia no canal/
+ * servidor anterior enquanto o celular já tinha trocado. Retorna
+ * false quando não há sessão nossa p/ recarregar (nada fingido).
+ */
+export async function reloadCastMedia(input: {
+  url: string;
+  title?: string;
+  isLive: boolean;
+  startTimeSec?: number;
+}): Promise<boolean> {
+  if (!castSessionState.active || !input.url) return false;
+  if (castSessionState.url === input.url && castSessionState.isLive === input.isLive) return true;
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const anyCast = Chromecast as any;
+      if (typeof anyCast.loadMedia !== 'function') return false;
+      const startTime = resolveCastStartTime({
+        isLive: input.isLive,
+        explicitStartSec: typeof input.startTimeSec === 'number' ? input.startTimeSec : null,
+      });
+      await anyCast.loadMedia({
+        contentId: input.url,
+        contentType: castContentType(input.url, input.isLive),
+        streamType: input.isLive ? 'live' : 'buffered',
+        autoPlay: true,
+        ...(startTime > 0 ? { currentTime: startTime } : {}),
+        metadata: { title: input.title || 'Play Infinity' },
+      });
+    } else {
+      const CastContext = (window as any)?.cast?.framework?.CastContext;
+      const session = CastContext?.getInstance?.()?.getCurrentSession?.();
+      if (!session || typeof session.loadMedia !== 'function') return false;
+      await session.loadMedia(buildWebCastLoadRequest({
+        url: input.url,
+        isLive: input.isLive,
+        title: input.title,
+        startTimeSec: input.startTimeSec,
+      }));
+    }
+  } catch {
+    return false;
+  }
+  markCastStarted(input);
+  return true;
+}
+
 export async function endCastSession(): Promise<boolean> {
+  const wasActive = castSessionState.active;
+  if (wasActive) {
+    publishCastSession({ active: false, isLive: false, url: null, title: null, startedAtMs: null });
+  }
   try {
     if (Capacitor.isNativePlatform()) {
       const anyCast = Chromecast as any;
@@ -63,9 +153,13 @@ interface CastModalProps {
   mediaDetails?: CastMediaDetails;
   isLive?: boolean;
   videoElement?: HTMLVideoElement | null;
+  /** Posição explícita p/ TV (0 = do início); ausente = atual/salva. */
+  startTimeSec?: number;
+  /** loadMedia confirmado na TV: quem chama pausa o player local. */
+  onCastStarted?: (info: { url: string; title?: string; isLive: boolean }) => void;
 }
 
-export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title, mediaDetails, isLive = false, videoElement }) => {
+export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title, mediaDetails, isLive = false, videoElement, startTimeSec, onCastStarted }) => {
   // Diálogo de verdade: foco inicial dentro, Tab/setas restritos ao
   // modal (antes vazavam p/ página/player atrás), Escape/Voltar fecha
   // só o Cast — o trap registra o interceptor de voltar (LIFO).
@@ -211,6 +305,52 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     return finalUrl;
   };
 
+  // Posição p/ TV: explícita > elemento tocando agora > salva no
+  // histórico do episódio/título exato. Concluído recomeça do zero.
+  const resolveStartTimeSec = async (): Promise<number> => {
+    if (isLive) return 0;
+    if (typeof startTimeSec === 'number') {
+      return resolveCastStartTime({ explicitStartSec: startTimeSec });
+    }
+    if (videoElement && Number.isFinite(videoElement.currentTime)) {
+      return resolveCastStartTime({
+        currentTimeSec: videoElement.currentTime,
+        durationSec: Number.isFinite(videoElement.duration) ? videoElement.duration : null,
+      });
+    }
+    if (mediaDetails) {
+      try {
+        const { getItemPlayback } = await import('../services/playbackHistory');
+        const entry = getItemPlayback(
+          mediaDetails.tmdbId,
+          mediaDetails.mediaType,
+          mediaDetails.season,
+          mediaDetails.episode,
+        );
+        if (entry) {
+          // Pointer de outro episódio não empresta posição p/ este.
+          if (mediaDetails.mediaType === 'series' && mediaDetails.season && mediaDetails.episode &&
+              (Number(entry.season) !== mediaDetails.season || Number(entry.episode) !== mediaDetails.episode)) {
+            return 0;
+          }
+          return resolveCastStartTime({
+            currentTimeSec: entry.currentTime,
+            durationSec: entry.duration,
+          });
+        }
+      } catch { /* sem histórico legível: TV começa do início */ }
+    }
+    return 0;
+  };
+
+  // TV assumiu: registra a sessão observável, pausa o local (celular
+  // e TV tocando juntos era o bug) e avisa quem abriu o modal.
+  const confirmCastStarted = (url: string) => {
+    markCastStarted({ url, title, isLive });
+    try { videoElement?.pause(); } catch { /* elemento já saiu do DOM */ }
+    try { onCastStarted?.({ url, title, isLive }); } catch { /* callback do pai */ }
+  };
+
   const handleExternalPlayerInner = async () => {
     setStatusMsg("Buscando link direto do vídeo...");
     try {
@@ -299,7 +439,11 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     setStatusMsg("Iniciando transmissão na TV...");
     try {
       const absoluteUrl = new URL(directUrl, window.location.origin).href;
-      await session.loadMedia(buildWebCastLoadRequest({ url: absoluteUrl, isLive, title }));
+      const startAt = await resolveStartTimeSec();
+      const loadRequest = buildWebCastLoadRequest({ url: absoluteUrl, isLive, title });
+      if (startAt > 0) loadRequest.currentTime = startAt;
+      await session.loadMedia(loadRequest);
+      confirmCastStarted(absoluteUrl);
       onClose();
     } catch (mediaErr: any) {
       console.error("Cast loadMedia (web)", mediaErr);
@@ -369,6 +513,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               autoPlay: true,
               metadata: { title: title || 'TV ao vivo' }
             });
+            if (streamUrl) confirmCastStarted(streamUrl);
           } catch (mediaErr: any) {
             console.error("Chromecast loadMedia error", mediaErr);
             setStatusMsg("A TV não conseguiu reproduzir este canal. Tente outro servidor do canal ou use o App Externo de Transmissão.");
@@ -378,13 +523,16 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
           const absoluteUrl = preResolvedUrl as string;
           setStatusMsg("Iniciando transmissão na TV...");
           try {
+            const startAt = await resolveStartTimeSec();
             await anyCast.loadMedia({
               contentId: absoluteUrl,
               contentType: castContentType(absoluteUrl, false),
               streamType: 'buffered',
               autoPlay: true,
+              ...(startAt > 0 ? { currentTime: startAt } : {}),
               metadata: { title: title || 'Play Infinity' }
             });
+            confirmCastStarted(absoluteUrl);
           } catch (mediaErr: any) {
             console.error("Chromecast VOD loadMedia error", mediaErr);
             setStatusMsg("A TV não conseguiu reproduzir este conteúdo. Tente outro servidor ou use o App Externo de Transmissão.");

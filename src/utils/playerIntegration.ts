@@ -37,6 +37,16 @@ export function preferredPlaybackServer(keys: string[], explicit?: string | null
   return [explicit,saved,'srv_byse',...keys].find(key=>!!key&&keys.includes(key)) || 'srv_byse';
 }
 
+/**
+ * Chave da preferência manual de servidor por título. Série mantém a
+ * chave legada; filme ganha namespace próprio — ids TMDB de filme e
+ * série colidem, e antes filme nem salvava/lia a preferência (reabrir
+ * o filme ignorava a troca manual feita nele).
+ */
+export function preferredServerStorageKey(tmdbId: string | number, isSeries: boolean): string {
+  return isSeries ? `preferred_server_${tmdbId}` : `preferred_server_movie_${tmdbId}`;
+}
+
 export interface SelectableServerItem {
   key: string;
   internalOnly?: boolean;
@@ -80,6 +90,20 @@ export interface ServerContentHint {
 
 export interface ServerContentHealth {
   state?: string;
+  checkedAt?: number;
+}
+
+/**
+ * Health expirado (mesmos TTLs de playbackHealth: available 75s, demais
+ * 20s) não é prova atual — nem available confirmado, nem absent eterno.
+ * Sem checkedAt finito não expira (legado/fixtures; produção grava sempre).
+ */
+export function isServerHealthExpired(
+  value: ServerContentHealth | undefined,
+  now = Date.now(),
+): boolean {
+  if (!value || !Number.isFinite(value.checkedAt)) return false;
+  return now - (value.checkedAt as number) > (value.state === 'available' ? 75000 : 20000);
 }
 
 /**
@@ -105,13 +129,17 @@ export function serverContentEvidence(
   key: string,
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
+  now = Date.now(),
 ): ServerContentEvidence {
-  const state = health[key]?.state;
+  const expired = isServerHealthExpired(health[key], now);
+  const state = expired ? undefined : health[key]?.state;
   if (state === 'available') return 'confirmed';
   if (state === 'unavailable') return 'absent';
   if (hints[key]?.listed === true) return 'confirmed';
   if (hints[key]?.listed === false) return 'absent';
-  if (state === 'unknown') return 'inconclusive';
+  // Expirado = inconclusivo re-sondável (expansão sonda de novo), nunca
+  // absent eterno nem confirmed velho mandando no seletor/cascata.
+  if (state === 'unknown' || expired) return 'inconclusive';
   return 'unprobed';
 }
 
@@ -125,6 +153,9 @@ export function hasAnyServerContentEvidence(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
 ): boolean {
+  // Health expirado ainda é evidência de que houve verificação: conta
+  // pra existência (não volta à lista cega), mas serverContentEvidence
+  // o trata como inconclusivo re-sondável, não como prova atual.
   return (
     Object.values(hints).some((h) => typeof h?.listed === 'boolean') ||
     Object.values(health).some((h) => h?.state === 'available' || h?.state === 'unavailable')

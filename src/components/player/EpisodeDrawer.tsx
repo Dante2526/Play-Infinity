@@ -142,11 +142,16 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
       : null;
     const entry = epEntry || (
       historyEntry && Number(historyEntry.season) === season &&
-      Number(historyEntry.episode) === epNum && !isResumeCompleted(historyEntry)
+      Number(historyEntry.episode) === epNum
         ? historyEntry
         : null
     );
     if (entry) {
+      // Concluído no histórico (créditos/≥95%) é "Assistido" mesmo sem
+      // watchedEpisodes (ex.: concluído antes desta marcação existir).
+      if (isResumeCompleted(entry)) {
+        return { watched: true, progressPercent: 100, durationSeconds: entry.duration || undefined };
+      }
       const percent = Number(entry.progressPercent) ||
         (entry.duration ? (entry.currentTime / entry.duration) * 100 : 0);
       if (percent > 0) {

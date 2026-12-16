@@ -52,7 +52,7 @@ export const SkinResumeCover = React.memo(function SkinResumeCover({
           ? `Indo para ${positionLabel} em ${title || "vídeo"}`
           : `Retomando ${title || "vídeo"} em ${positionLabel}`
       }
-      className="absolute inset-0 z-[5] pointer-events-none overflow-hidden bg-neutral-950 animate-in fade-in duration-200"
+      className="absolute inset-0 z-[5] pointer-events-none overflow-hidden bg-neutral-950"
     >
       <CoverBackdrop imageUrls={imageUrls} />
       <div className="absolute inset-x-0 bottom-[18%] flex flex-col items-center gap-2 px-6 text-center">

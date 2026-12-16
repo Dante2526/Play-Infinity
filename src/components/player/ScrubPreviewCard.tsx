@@ -1,6 +1,5 @@
 import React from "react";
 import { Film } from "lucide-react";
-import { PLAYER_REDUCED_MOTION } from "./playerUi";
 import type { StoryboardCue } from "./storyboard";
 
 // Card de prévia do scrub (timeline). Honesto por padrão: os stills do
@@ -51,7 +50,7 @@ export const ScrubPreviewCard = React.memo(function ScrubPreviewCard({
     <div
       aria-hidden="true"
       style={style}
-      className={`pointer-events-none flex flex-col items-center animate-in fade-in zoom-in-95 duration-150 origin-bottom ${PLAYER_REDUCED_MOTION} ${className}`}
+      className={`pointer-events-none flex flex-col items-center origin-bottom ${className}`}
     >
       <div className="w-32 sm:w-44 bg-neutral-950 border border-white/20 rounded-xl overflow-hidden shadow-[0_15px_40px_rgba(0,0,0,0.95)] ring-1 ring-orange-500/30">
         <div className="relative w-full aspect-video bg-neutral-900 overflow-hidden">

@@ -7,7 +7,7 @@ const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 test('skin liga gestos, duplo toque e HUD de seek', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /gestureHandlers/);
-  assert.match(skin, /onSeekRelative: \(seconds\) => handleSeekRelative\(seconds\)/);
+  assert.match(skin, /onSeekRelative: \(seconds\) => \{ if \(!watchPartyGuestRef\.current\) handleSeekRelative\(seconds\); \}/);
   assert.match(skin, /seekHud/);
   assert.match(skin, /data-player-open="true"/);
 });
@@ -25,7 +25,7 @@ test('preview honesto, sem blur, qualidade e legenda configurável', () => {
   assert.doesNotMatch(skin, /backdrop-blur/);
   assert.doesNotMatch(skin, /seasonEpisodeStills/);
   assert.match(skin, /quality=\{quality\}/);
-  assert.match(skin, /subtitleAppearanceStyle\(subtitleAppearance\)/);
+  assert.match(skin, /subtitleAppearanceStyle\(subtitleAppearance, skinSize\.width \|\| 320\)/);
   assert.match(skin, /role="slider"/);
 });
 

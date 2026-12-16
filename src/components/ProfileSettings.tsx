@@ -279,14 +279,14 @@ export function ProfileSwitcherModal({ isOpen, onClose }: { isOpen: boolean; onC
   if (!isOpen) return null;
   return (
     <div
-      className="fixed inset-0 z-[130] flex items-end sm:items-center justify-center bg-black/70 p-3 sm:p-6"
+      className="fixed inset-0 z-[130] flex items-end sm:items-center justify-center bg-black/70 p-3 sm:p-6 animate-fade-in motion-reduce:animate-none"
       role="dialog"
       aria-modal="true"
       aria-label="Trocar de perfil"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-[#161616] border border-white/10 p-5 shadow-2xl"
+        className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-[#161616] border border-white/10 p-5 shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-200 motion-reduce:animate-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-4">

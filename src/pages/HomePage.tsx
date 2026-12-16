@@ -121,8 +121,14 @@ function releaseCards(items: TMDBItem[], type: 'movie' | 'tv') {
     type: type === 'movie' ? 'movie' as const : 'series' as const,
     quality: type === 'movie' && checkIsCam(item.title || item.name) ? 'CAM' as const : 'HD' as const,
     audioHint: item.audioHint ?? getAudioHint(item.id, type) ?? undefined,
+    // Metadados p/ filtro kids: sem gênero/adulto/idioma o card passava
+    // no perfil criança mesmo sendo terror 18+ (filtro cego).
+    genres: getGenreNames(item.genre_ids || []),
+    genre_ids: item.genre_ids || [],
+    adult: item.adult === true,
+    original_language: item.original_language,
     rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
-    year: (item.release_date || item.first_air_date || '').substring(0, 4) || new Date().getFullYear().toString(),
+    year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
     playerUrl: type === 'movie'
       ? `https://v1.watchplay.shop/movie/${item.id}`
       : `https://v1.watchplay.shop/tvshow/${item.id}/${item.releaseSeason || 1}/${item.releaseEpisode || 1}`,
@@ -238,7 +244,8 @@ export function HomePage({
   // Agora heroItems inicializa como [] (vazio) e mostra SKELETON loading
   // enquanto fetchTopTrending não completa. UX mais limpa e profissional.
   // Segunda visita usa o cache do localStorage (instantâneo).
-  const HERO_CACHE_KEY = "playinfinity_hero_trending_v1";
+  // v2: cache v1 não tinha adult/genre_ids/idioma e cegava o filtro kids.
+  const HERO_CACHE_KEY = "playinfinity_hero_trending_v2";
   const HERO_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 horas
 
   const loadCachedHero = (): any[] => {
@@ -294,6 +301,84 @@ export function HomePage({
     ? visibleHeroItems[heroIndex % visibleHeroItems.length]
     : null;
   const isHeroLoading = visibleHeroItems.length === 0;
+  // Skeleton do hero não pode pulsar pra sempre: se o fetch assentou
+  // (ou estourou o watchdog) e nada sobrou visível, o hero recolhe e
+  // as fileiras sobem, em vez de 85vh de placeholder eterno.
+  const [heroSettled, setHeroSettled] = useState(false);
+  const heroUnavailable = isHeroLoading && heroSettled;
+  useEffect(() => {
+    if (!isHeroLoading || heroSettled) return;
+    const timer = setTimeout(() => setHeroSettled(true), 12000);
+    return () => clearTimeout(timer);
+  }, [isHeroLoading, heroSettled]);
+
+  // Crossfade do backdrop: a capa anterior fica montada embaixo até a
+  // nova carregar e entrar com fade. Antes o <img key> remontava e a
+  // tela caía no gradiente preto até o backdrop baixar (transition-all
+  // não anima troca de src).
+  type HeroBackdropLayer = { key: string; src: string; srcSet?: string; alt: string };
+  const [heroBackdrop, setHeroBackdrop] = useState<
+    (HeroBackdropLayer & { loaded: boolean; prev: HeroBackdropLayer | null }) | null
+  >(null);
+  const heroBackdropKey = heroItem ? `${heroItem.id}:${heroItem.imageUrl}` : null;
+  useEffect(() => {
+    if (!heroItem || !heroBackdropKey) return;
+    setHeroBackdrop((cur) => {
+      if (cur?.key === heroBackdropKey) return cur;
+      return {
+        key: heroBackdropKey,
+        src: heroItem.imageUrl,
+        srcSet: buildBackdropSrcSet(heroItem.imageUrl),
+        alt: heroItem.title || "",
+        // Primeira capa entra direto (sem fade a partir do preto);
+        // trocas seguintes esperam o load sobre a capa anterior.
+        loaded: !cur,
+        prev: cur ? { key: cur.key, src: cur.src, srcSet: cur.srcSet, alt: cur.alt } : null,
+      };
+    });
+    // heroItem muda de identidade a cada render; a chave é o gatilho.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heroBackdropKey]);
+  useEffect(() => {
+    if (!heroBackdrop?.loaded || !heroBackdrop.prev) return;
+    const timer = setTimeout(() => {
+      setHeroBackdrop((cur) => (cur && cur.key === heroBackdrop.key ? { ...cur, prev: null } : cur));
+    }, 750);
+    return () => clearTimeout(timer);
+  }, [heroBackdrop?.loaded, heroBackdrop?.prev, heroBackdrop?.key]);
+
+  // Pré-carrega os vizinhos do carrossel: na rotação automática a capa
+  // já está em cache e o crossfade não espera a rede.
+  useEffect(() => {
+    if (visibleHeroItems.length <= 1) return;
+    const len = visibleHeroItems.length;
+    const idx = ((heroIndex % len) + len) % len;
+    for (const neighbor of [visibleHeroItems[(idx + 1) % len], visibleHeroItems[(idx - 1 + len) % len]]) {
+      if (!neighbor?.imageUrl) continue;
+      const img = new Image();
+      const srcSet = buildBackdropSrcSet(neighbor.imageUrl);
+      if (srcSet) {
+        img.srcset = srcSet;
+        img.sizes = "100vw";
+      }
+      img.src = neighbor.imageUrl;
+    }
+    // visibleHeroItems é derivado a cada render; índice/tamanho bastam.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heroIndex, visibleHeroItems.length]);
+
+  const heroSectionRef = useRef<HTMLElement | null>(null);
+  const heroInViewRef = useRef(true);
+  useEffect(() => {
+    const el = heroSectionRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => { heroInViewRef.current = entries[0]?.isIntersecting ?? true; },
+      { threshold: 0.15 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [heroUnavailable]);
 
   // Gestos touch e drag no Banner Destaque Principal
   const heroTouchStartXRef = useRef(0);
@@ -332,16 +417,23 @@ export function HomePage({
     heroIsSwipingRef.current = false;
   };
 
-  // Rotação suave automática do banner de destaque a cada 8 segundos
-  // Pausa quando o player está aberto por cima ou a aba está oculta (evita re-renders invisíveis)
+  // Rotação suave automática do banner de destaque a cada 8 segundos.
+  // Pausa com player aberto, aba oculta, hero fora da tela, foco dentro
+  // do hero (CTA/setas: o título não troca sob o foco do D-pad/teclado)
+  // e movimento reduzido. Depender de heroIndex reinicia o relógio a
+  // cada troca manual — antes o swipe podia ser atropelado 0,5s depois
+  // pela rotação automática.
   useEffect(() => {
     if (visibleHeroItems.length <= 1 || isOverlayActive) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (document.hidden || !heroInViewRef.current) return;
+      const section = heroSectionRef.current;
+      if (section && document.activeElement && section.contains(document.activeElement)) return;
       setHeroIndex(prev => (prev + 1) % visibleHeroItems.length);
     }, 8000);
     return () => clearInterval(timer);
-  }, [visibleHeroItems.length, isOverlayActive]);
+  }, [visibleHeroItems.length, isOverlayActive, heroIndex]);
 
   // Lançamentos: última lista válida em cache, com fallback inicial estático
   const [movieReleases, setMovieReleases] = useState<any[]>(() => {
@@ -367,6 +459,15 @@ export function HomePage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [mostWatchedCandidates, availabilitySnapshotVersion],
   );
+  // Registro de audiência não traz gênero/classificação: no perfil
+  // criança, card sem metadado que prove segurança não entra (o filtro
+  // kids era cego e terror do ranking aparecia p/ criança).
+  const displayedMostWatched = kidsProfile
+    ? kidsFilter(mostWatchedItems.filter((item: any) =>
+        item.certification || item.adult === true ||
+        (Array.isArray(item.genre_ids) && item.genre_ids.length > 0) ||
+        (Array.isArray(item.genres) && item.genres.length > 0)))
+    : mostWatchedItems;
   // Seções especiais de Animes e Doramas
   const [animeReleases, setAnimeReleases] = useState<any[]>(animes);
   const [doramaReleases, setDoramaReleases] = useState<any[]>(doramas);
@@ -388,7 +489,16 @@ export function HomePage({
       }
       rawList = combined;
     }
-    return rawList.filter(item => item && isKidsSafe(item));
+    // Dedupe tipado: o mesmo título pode vir da lista estática e da
+    // dinâmica (ou de filmes e séries) e duplicava na fileira.
+    const seenKids = new Set<string>();
+    return rawList.filter(item => {
+      if (!item || !isKidsSafe(item)) return false;
+      const key = `${item.type === 'series' ? 'series' : 'movie'}:${item.tmdbId || item.id}`;
+      if (seenKids.has(key)) return false;
+      seenKids.add(key);
+      return true;
+    });
   }, [kidsReleases, kidsSeriesReleases]);
 
   // Seção LGBT+ (Filmes e Séries sobre a temática LGBTQIA+)
@@ -755,6 +865,10 @@ export function HomePage({
               posterUrl: formatImageUrl(item.poster_path, 'w500'),
               backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path),
               quality: checkIsCam(title) ? 'CAM' as const : 'HD' as const,
+              genres: getGenreNames(item.genre_ids || []),
+              genre_ids: item.genre_ids || [],
+              adult: item.adult === true,
+              original_language: item.original_language,
               rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
               year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
               playerUrl: isSeries
@@ -982,7 +1096,7 @@ export function HomePage({
           const validTrending = finalItems.map((item: TMDBItem) => {
             const rawTitle = (item.title || item.name || "").trim();
             const isSeries = item.media_type === 'tv' || !!item.first_air_date || !!item.name;
-            const year = (item.release_date || item.first_air_date || "").substring(0, 4) || new Date().getFullYear().toString();
+            const year = (item.release_date || item.first_air_date || "").substring(0, 4) || undefined;
             const genres = getGenreNames(item.genre_ids || []);
 
             return {
@@ -992,10 +1106,13 @@ export function HomePage({
               type: isSeries ? ('series' as const) : ('movie' as const),
               year,
               duration: isSeries ? "Série" : "Filme",
-              rating: item.vote_average ? Number(item.vote_average.toFixed(1)) : 4.8,
+              rating: item.vote_average ? Number(item.vote_average.toFixed(1)) : undefined,
               quality: checkIsCam(rawTitle) ? "CAM" : "HD",
               audioHint: getAudioHint(item.id, isSeries ? 'tv' : 'movie') ?? undefined,
-              genres: genres.length > 0 ? genres.slice(0, 3) : ["Em Alta", "Destaque"],
+              genres: genres.slice(0, 3),
+              genre_ids: item.genre_ids || [],
+              adult: item.adult === true,
+              original_language: item.original_language,
               description: item.overview,
               imageUrl: formatResponsiveBackdropUrl(item.backdrop_path),
               posterUrl: formatImageUrl(item.poster_path, 'w500'),
@@ -1024,6 +1141,8 @@ export function HomePage({
         }
       } catch (err) {
         console.warn("[HomePage] Erro ao sincronizar destaques automáticos:", err);
+      } finally {
+        if (isMounted) setHeroSettled(true);
       }
     };
 
@@ -1090,8 +1209,12 @@ export function HomePage({
                 type: 'series' as const,
                 quality: "HD" as const,
                 isAnime: true,
+                genres: getGenreNames(a.genre_ids || []),
+                genre_ids: a.genre_ids || [],
+                adult: a.adult === true,
+                original_language: a.original_language,
                 rating: a.vote_average ? a.vote_average.toFixed(1) : undefined,
-                year: a.first_air_date ? a.first_air_date.substring(0, 4) : new Date().getFullYear().toString(),
+                year: a.first_air_date ? a.first_air_date.substring(0, 4) : undefined,
                 playerUrl: `https://v2.watchplay.shop/tvshow/${a.id}/1/1`
               }));
 
@@ -1113,8 +1236,12 @@ export function HomePage({
                 type: 'series' as const,
                 quality: "HD" as const,
                 isDorama: true,
+                genres: getGenreNames(d.genre_ids || []),
+                genre_ids: d.genre_ids || [],
+                adult: d.adult === true,
+                original_language: d.original_language,
                 rating: d.vote_average ? d.vote_average.toFixed(1) : undefined,
-                year: d.first_air_date ? d.first_air_date.substring(0, 4) : new Date().getFullYear().toString(),
+                year: d.first_air_date ? d.first_air_date.substring(0, 4) : undefined,
                 playerUrl: `https://v2.watchplay.shop/tvshow/${d.id}/1/1`
               }));
 
@@ -1140,8 +1267,12 @@ export function HomePage({
                 backdropUrl: formatResponsiveBackdropUrl(m.backdrop_path),
                 type: 'movie' as const,
                 quality: checkIsCam(m.title || m.name) ? "CAM" : "HD",
+                genres: getGenreNames(m.genre_ids || []),
+                genre_ids: m.genre_ids || [],
+                adult: m.adult === true,
+                original_language: m.original_language,
                 rating: m.vote_average ? m.vote_average.toFixed(1) : undefined,
-                year: m.release_date ? m.release_date.substring(0, 4) : new Date().getFullYear().toString(),
+                year: m.release_date ? m.release_date.substring(0, 4) : undefined,
                 playerUrl: `https://v2.watchplay.shop/movie/${m.id}`
               }));
 
@@ -1167,8 +1298,12 @@ export function HomePage({
                 backdropUrl: formatResponsiveBackdropUrl(s.backdrop_path),
                 type: 'series' as const,
                 quality: "HD" as const,
+                genres: getGenreNames(s.genre_ids || []),
+                genre_ids: s.genre_ids || [],
+                adult: s.adult === true,
+                original_language: s.original_language,
                 rating: s.vote_average ? s.vote_average.toFixed(1) : undefined,
-                year: s.first_air_date ? s.first_air_date.substring(0, 4) : new Date().getFullYear().toString(),
+                year: s.first_air_date ? s.first_air_date.substring(0, 4) : undefined,
                 playerUrl: `https://v2.watchplay.shop/tvshow/${s.id}/1/1`
               }));
 
@@ -1324,8 +1459,8 @@ export function HomePage({
       clearTimeout(retry);
       try {
         const results = await Promise.allSettled([
-          loadHomeReleases('movie', controller.signal, items => { if (items.length >= 4) setMovieReleases(releaseCards(items, 'movie')); }),
-          loadHomeReleases('tv', controller.signal, items => { if (items.length >= 4) setSeriesReleases(releaseCards(items, 'tv')); }),
+          loadHomeReleases('movie', controller.signal, items => { if (items.length >= 4 || items.length === 0) setMovieReleases(releaseCards(items, 'movie')); }),
+          loadHomeReleases('tv', controller.signal, items => { if (items.length >= 4 || items.length === 0) setSeriesReleases(releaseCards(items, 'tv')); }),
         ]);
         // A transient TMDB failure must not leave the static fallback all session.
         if (!controller.signal.aborted && results.some(result => result.status === 'rejected')) retry = setTimeout(() => void refresh(), 60000);
@@ -1382,10 +1517,13 @@ export function HomePage({
     <>
       {/* FEATURED / HERO SECTION */}
       <section
+        ref={heroSectionRef}
         onTouchStart={handleHeroTouchStart}
         onTouchMove={handleHeroTouchMove}
         onTouchEnd={handleHeroTouchEnd}
-        className="relative w-full min-h-[85vh] md:min-h-[88vh] lg:min-h-[92vh] flex flex-col justify-end flex-shrink-0 select-none group/hero touch-pan-y"
+        className={heroUnavailable
+          ? "hidden"
+          : "relative w-full min-h-[85vh] md:min-h-[88vh] lg:min-h-[92vh] flex flex-col justify-end flex-shrink-0 select-none group/hero touch-pan-y"}
       >
         {isHeroLoading ? (
           // ─── SKELETON LOADING ───
@@ -1429,16 +1567,39 @@ export function HomePage({
           </div>
         ) : (
         <>
-        {/* Background Image (LCP otimizado com <img>, fetchPriority="high" e srcSet responsivo) */}
+        {/* Background em camadas (LCP com <img>, fetchPriority="high"):
+            capa anterior embaixo, nova entra com fade ao carregar —
+            nunca cai pra tela preta entre destaques. */}
+        {heroBackdrop?.prev && (
+          <img
+            key={`prev-${heroBackdrop.prev.key}`}
+            src={heroBackdrop.prev.src}
+            srcSet={heroBackdrop.prev.srcSet}
+            sizes="100vw"
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            className="absolute inset-0 w-full h-full object-cover object-top pointer-events-none select-none"
+          />
+        )}
         <img
-          key={heroItem!.id}
-          src={heroItem!.imageUrl}
-          srcSet={buildBackdropSrcSet(heroItem!.imageUrl)}
+          key={heroBackdrop?.key ?? heroItem!.id}
+          src={heroBackdrop?.src ?? heroItem!.imageUrl}
+          srcSet={heroBackdrop?.srcSet ?? buildBackdropSrcSet(heroItem!.imageUrl)}
           sizes="100vw"
           alt={heroItem!.title}
           fetchPriority="high"
           decoding="async"
-          className="absolute inset-0 w-full h-full object-cover object-top transition-all duration-700 ease-out pointer-events-none select-none"
+          ref={(img) => {
+            // Capa já em cache pode completar antes do onLoad ligar:
+            // sem isto ela ficaria presa em opacity-0 sobre a anterior.
+            if (img?.complete && img.naturalWidth > 0) {
+              setHeroBackdrop((cur) => (cur && !cur.loaded ? { ...cur, loaded: true } : cur));
+            }
+          }}
+          onLoad={() => setHeroBackdrop((cur) => (cur && !cur.loaded ? { ...cur, loaded: true } : cur))}
+          onError={() => setHeroBackdrop((cur) => (cur ? { ...cur, loaded: true, prev: null } : cur))}
+          className={`absolute inset-0 w-full h-full object-cover object-top motion-safe:transition-opacity motion-safe:duration-700 ease-out pointer-events-none select-none ${heroBackdrop && !heroBackdrop.loaded ? "opacity-0" : "opacity-100"}`}
         />
         {/* Gradients to blend with background */}
         <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0a] via-[#0a0a0a]/60 to-black/40 pointer-events-none"></div>
@@ -1451,14 +1612,14 @@ export function HomePage({
           <>
             <button
               onClick={() => setHeroIndex(prev => (prev - 1 + visibleHeroItems.length) % visibleHeroItems.length)}
-              className="hidden md:flex absolute left-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 group-hover/hero:opacity-100 transition-all cursor-pointer hover:scale-110 shadow-xl"
+              className="hidden md:flex absolute left-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 [@media(hover:hover)]:group-hover/hero:opacity-100 focus-visible:opacity-100 transition-[opacity,background-color,transform] motion-reduce:transition-none cursor-pointer motion-safe:[@media(hover:hover)]:hover:scale-110 shadow-xl"
               aria-label="Destaque anterior"
             >
               <ChevronLeft className="w-6 h-6 stroke-[2.5]" />
             </button>
             <button
               onClick={() => setHeroIndex(prev => (prev + 1) % visibleHeroItems.length)}
-              className="hidden md:flex absolute right-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 group-hover/hero:opacity-100 transition-all cursor-pointer hover:scale-110 shadow-xl"
+              className="hidden md:flex absolute right-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-black/60 hover:bg-orange-600 text-white items-center justify-center backdrop-blur-md border border-white/10 opacity-0 [@media(hover:hover)]:group-hover/hero:opacity-100 focus-visible:opacity-100 transition-[opacity,background-color,transform] motion-reduce:transition-none cursor-pointer motion-safe:[@media(hover:hover)]:hover:scale-110 shadow-xl"
               aria-label="Próximo destaque"
             >
               <ChevronRight className="w-6 h-6 stroke-[2.5]" />
@@ -1488,20 +1649,19 @@ export function HomePage({
 
             {/* Meta details */}
             <div className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm md:text-base font-medium text-neutral-300 mb-3 flex-wrap justify-center md:justify-start">
-              <span>{heroItem?.year}</span>
-              <span className="w-1 h-1 rounded-full bg-neutral-600"></span>
-              <div className="flex items-center gap-[2px]">
-                <Tv className="w-4 h-4 mr-1 opacity-70" />
-                <span>{heroItem?.duration}</span>
-              </div>
-              <span className="w-1 h-1 rounded-full bg-neutral-600"></span>
-              <div className="flex text-orange-500">
-                <Star className="w-4 h-4 fill-orange-500" />
-                <Star className="w-4 h-4 fill-orange-500" />
-                <Star className="w-4 h-4 fill-orange-500" />
-                <Star className="w-4 h-4 fill-orange-500" />
-                <StarHalf className="w-4 h-4 fill-orange-500" />
-              </div>
+              {heroItem?.year && <span>{heroItem.year}</span>}
+              {heroItem?.duration && (
+                <div className="flex items-center gap-[2px]">
+                  <Tv className="w-4 h-4 mr-1 opacity-70" />
+                  <span>{heroItem.duration}</span>
+                </div>
+              )}
+              {typeof heroItem?.rating === 'number' && heroItem.rating > 0 && (
+                <span className="flex items-center gap-1 text-orange-500 font-bold">
+                  <Star className="w-4 h-4 fill-orange-500" />
+                  {heroItem.rating.toFixed(1).replace('.', ',')}
+                </span>
+              )}
             </div>
 
             {/* Genres */}
@@ -1569,7 +1729,7 @@ export function HomePage({
                       key={`hero-ind-${item.id || idx}`}
                       tabIndex={-1}
                       onClick={() => setHeroIndex(idx)}
-                      className={`h-2 rounded-full transition-all duration-300 cursor-pointer ${
+                      className={`h-2 rounded-full transition-[width,background-color] duration-300 motion-reduce:transition-none cursor-pointer ${
                         idx === heroIndex % Math.max(1, visibleHeroItems.length)
                           ? "w-8 bg-orange-500 shadow-lg shadow-orange-500/50" 
                           : "w-2 bg-white/30 hover:bg-white/60"
@@ -1609,7 +1769,7 @@ export function HomePage({
                       alt={p} 
                       loading="lazy"
                       decoding="async"
-                      className={`${logoInfo.customClass || "h-5 md:h-7"} object-contain transition-transform duration-300 group-hover:scale-110`}
+                      className={`${logoInfo.customClass || "h-5 md:h-7"} object-contain transition-transform duration-300 motion-reduce:transition-none motion-safe:[@media(hover:hover)]:group-hover:scale-110`}
                       style={{ filter: logoInfo.filter }} 
                     />
                   ) : (
@@ -1652,7 +1812,7 @@ export function HomePage({
                 <div className="flex items-center gap-3 w-full md:w-auto">
                   <button
                     onClick={onNavigateToLiveTv}
-                    className="flex-1 md:flex-initial flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs md:text-sm transition-all shadow-lg shadow-orange-600/30 hover:scale-105 cursor-pointer"
+                    className="flex-1 md:flex-initial flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs md:text-sm transition-all shadow-lg shadow-orange-600/30 motion-safe:[@media(hover:hover)]:hover:scale-105 cursor-pointer"
                   >
                     <Play className="w-4 h-4 fill-white" />
                     Assistir TV Ao Vivo
@@ -1689,7 +1849,7 @@ export function HomePage({
                   <div className="flex items-center gap-3 w-full md:w-auto">
                     <button
                       onClick={onNavigateToSagas}
-                      className="flex-1 md:flex-initial flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs md:text-sm transition-all shadow-lg shadow-blue-600/30 hover:scale-105 cursor-pointer"
+                      className="flex-1 md:flex-initial flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs md:text-sm transition-all shadow-lg shadow-blue-600/30 motion-safe:[@media(hover:hover)]:hover:scale-105 cursor-pointer"
                     >
                       <Play className="w-4 h-4 fill-white" />
                       Assista uma saga
@@ -1735,10 +1895,10 @@ export function HomePage({
 
 
         {/* Mais Assistidos (audiência real; sem dado verdadeiro, sem fileira) */}
-        {mostWatchedItems.length > 0 && (
+        {displayedMostWatched.length > 0 && (
           <ContentRow
-            title={mostWatchedItems.length >= 10 ? "10 Mais Assistidos" : "Mais Assistidos"}
-            items={kidsFilter(mostWatchedItems)}
+            title={displayedMostWatched.length >= 10 ? "10 Mais Assistidos" : "Mais Assistidos"}
+            items={displayedMostWatched}
             isTop10
             startNumber={1}
             onItemClick={onItemClick}

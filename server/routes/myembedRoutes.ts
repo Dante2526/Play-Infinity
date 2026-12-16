@@ -13,6 +13,7 @@ import {
   vipMyembedHtmlBreaker,
   vipPlayerflixHtmlBreaker,
 } from "../services/vipCircuitBreaker";
+import { classifyVipLang } from "../services/playbackHealth";
 
 // Extraído de videoScrapers.ts (Fase 3 da refatoração, sem mudança de
 // comportamento): handler movido verbatim, incluindo arquivo de blocks
@@ -178,13 +179,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 );
               })
               .sort((a: any, b: any) => {
-                const aLang = (a.lang || "").toLowerCase();
-                const bLang = (b.lang || "").toLowerCase();
-                const aDub = aLang.includes("pt") || aLang.includes("br") || aLang.includes("dub");
-                const bDub = bLang.includes("pt") || bLang.includes("br") || bLang.includes("dub");
-                if (aDub && !bDub) return -1;
-                if (!aDub && bDub) return 1;
-                return 0;
+                // Dublado provado > desconhecido > legendado (A1):
+                // só-legendado continua válido, mas rotulado leg.
+                const rank = (opt: any) => {
+                  const audio = classifyVipLang(opt.lang);
+                  return audio === "dub" ? 0 : audio === "unknown" ? 1 : 2;
+                };
+                return rank(a) - rank(b);
               });
 
             if (validOptions.length > 0) {
@@ -302,6 +303,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       window.confirm = function() { return false; };
 
       var hlsUrl = "${proxiedStreamUrl}";
+      var vipAudio = "${classifyVipLang(vipOption.lang)}";
       window.__PI_SCRUB_SOURCE__ = { url: hlsUrl, kind: "hls" };
       ${SCRUB_CAPTURE_SCRIPT}
 
@@ -947,6 +949,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           }
         </style>
         <script>
+          var vipAudio = "unknown";
           window.open = function() {
             console.warn('[Play Infinity Anti-Popup] Popup bloqueado.');
             return null;

@@ -33,6 +33,16 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     }
     const name = String(query.name || '').slice(0,160);
     let sources = id ? await deps.sources(id, season, episode, name) : [{ fileId: String(query.fileId || ''), audio: 'Dublado', source: 'direct' as const }];
+    // Sem nenhuma fonte já na 1ª passada: a discovery acabou de scrapear
+    // os catálogos ao vivo (encontrei+vizer+streamberry) — a 2ª passada
+    // com refresh repetia o mesmo scrape pra confirmar o vazio e dobrava
+    // o tempo do 502. Ausência é definitiva nesta chamada (404), não
+    // falha transitória de resolução.
+    if (id && !sources.length) {
+      const error = new Error('No BYSE source for this content');
+      (error as any).code = 'BYSE_NO_SOURCE';
+      throw error;
+    }
     const tried = new Set<string>();
     for (let pass=0;pass<(id?2:1);pass++) {
       if(query.refresh==='1' && id)pool.refresh(String(query.fileId||''));
@@ -109,9 +119,12 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       const msg = error instanceof Error ? error.message : String(error);
       const isTest = process.env.NODE_ENV === 'test' || process.argv.some(a => a.includes('test'));
       if (!isTest) console.warn(`[byse] ${req.path} 502 (id=${req.query.id || req.query.fileId || '?'} s=${req.query.s || '-'} e=${req.query.e || '-'}): ${msg}`);
-      const reason = error instanceof Error && error.message === 'timeout' ? 'byse_resolution_timeout' : 'byse_resolution_failed';
-      if (req.path === '/api/byse-resolve') return res.status(502).json({success:false,reason,error:'BYSE indisponível para este conteúdo.'});
-      res.status(502).type('html').send(buildSilentPlayerErrorPage({ reason: "BYSE indisponível", exhaustedKey: "byseExhausted" }));
+      const noSource = (error as any)?.code === 'BYSE_NO_SOURCE';
+      const reason = noSource ? 'byse_no_source' : error instanceof Error && error.message === 'timeout' ? 'byse_resolution_timeout' : 'byse_resolution_failed';
+      // 404 = sem fonte (definitivo; health/prewarm tratam como ausência,
+      // não transitório). 502 fica pra resolução que falhou de verdade.
+      if (req.path === '/api/byse-resolve') return res.status(noSource ? 404 : 502).json({success:false,reason,error:'BYSE indisponível para este conteúdo.'});
+      res.status(noSource ? 404 : 502).type('html').send(buildSilentPlayerErrorPage({ reason: "BYSE indisponível", exhaustedKey: "byseExhausted" }));
     } finally { clearTimeout(timer); }
   });
   router.get('/api/byse-stream', async (req,res) => {

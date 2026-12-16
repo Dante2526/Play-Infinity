@@ -22,12 +22,85 @@ export function lookupFailureHealth(status: number | null | undefined): Omit<Pla
   return { state: 'unknown', reason: status ? 'upstream_' + status : 'network' };
 }
 
+/** Orçamento de probe por provedor (B3): lookup frio legítimo de
+ * Vidara/Lulu leva 9-13s e MixDrop/StreamTape resolvem catálogo em até
+ * ~9s — teto único de 7s transformava isso em unknown cacheado. */
+export function playbackHealthBudgetMs(serverKey: string): number {
+  switch (serverKey) {
+    case 'srv_vidara':
+    case 'srv_lulu':
+      return 14000;
+    case 'srv_mixdrop':
+    case 'srv_streamtape':
+      return 12000;
+    case 'srv_vip':
+    case 'srv_watchplay':
+      return 10000;
+    default:
+      return 7000;
+  }
+}
+
+/** Timeout/busy não cacheia (B3): unknown transitório não pode segurar
+ * a próxima abertura por 15s; re-sonda imediata é o comportamento certo. */
+export function shouldCachePlaybackHealth(result: Omit<PlaybackHealthResult, 'checkedAt'>): boolean {
+  return result.reason !== 'timeout' && result.reason !== 'busy';
+}
+
+/** Classifica o lang de uma opção VIP (A1): dub só com prova PT-BR. */
+export function classifyVipLang(lang: unknown): PlaybackHealthAudio {
+  const value = String(lang || '').trim().toLowerCase();
+  if (!value) return 'unknown';
+  if (/pt[-_ ]?br|portugu|dublad|nacional|\bdub\b/.test(value)) return 'dub';
+  if (/legendad|\bleg\b|\bsub\b|original|ingl|english|\ben\b|espanhol|spanish|\bes\b|audio original/.test(value)) return 'leg';
+  // "pt" sozinho no Ajax do VIP é a faixa portuguesa (dublada no catálogo).
+  if (value === 'pt' || value.startsWith('pt-') || value.startsWith('pt_')) return 'dub';
+  return 'unknown';
+}
+
+/** Áudio provado no HTML do Watch (MyPlayerAudio); sem marcador = unknown. */
+export function watchAudioFromHtml(html: string): PlaybackHealthAudio {
+  const match = String(html || '').match(/MyPlayerAudio\s*=\s*["']([^"']+)["']/i);
+  if (!match) return 'unknown';
+  const value = match[1].trim().toLowerCase();
+  if (/dublad|portugu|pt[-_ ]?br|nacional/.test(value)) return 'dub';
+  if (/legendad|ingl|english|original/.test(value)) return 'leg';
+  return 'unknown';
+}
+
+/** Áudio provado no HTML do VIP (marcador emitido pela rota myembed). */
+export function vipAudioFromHtml(html: string): PlaybackHealthAudio {
+  const match = String(html || '').match(/var\s+vipAudio\s*=\s*["'](dub|leg|unknown)["']/i);
+  return (match?.[1]?.toLowerCase() as PlaybackHealthAudio) || 'unknown';
+}
+
+/** HTML do Watch é legendado/inglês provado (MyPlayerAudio). Pura. */
+export function isWatchLegendadoHtml(html: string): boolean {
+  return watchAudioFromHtml(html) === 'leg';
+}
+
+/**
+ * Escolha da tela de opções do Watch (A1, pura): dublado primeiro;
+ * sem dublado, primeira opção sem marca de legendado/inglês; se TODAS
+ * são legendado/inglês explícito, null — indisponível pra cascata
+ * dublada em vez de descer silencioso pra legendado.
+ */
+export function selectWatchPlayerChoice(
+  options: Array<{ href: string; text: string }>,
+): string | null {
+  const dubbed = options.find(o => /dublado|pt-br|nacional|portugu/i.test(o.text));
+  if (dubbed) return dubbed.href;
+  const unmarked = options.find(o => !/legendado|ingl[eê]s|english|original|\bleg\b|\bsub\b/i.test(o.text));
+  return unmarked ? unmarked.href : null;
+}
+
 /** Bounded per-worker cache and admission control; concurrent viewers share probes. */
 export function createPlaybackHealthCache(options: { timeoutMs?: number; concurrency?: number; maxEntries?: number } = {}) {
   const cache = new Map<string, { result: PlaybackHealthResult; expires: number }>();
   const inflight = new Map<string, Promise<PlaybackHealthResult>>();
   let active = 0;
-  return async (key: string, probe: (signal: AbortSignal) => Promise<Omit<PlaybackHealthResult, 'checkedAt'>>) => {
+  return async (key: string, probe: (signal: AbortSignal) => Promise<Omit<PlaybackHealthResult, 'checkedAt'>>, timeoutOverrideMs?: number) => {
+    const timeoutMs = timeoutOverrideMs && timeoutOverrideMs > 0 ? timeoutOverrideMs : (options.timeoutMs ?? 7000);
     const cached = cache.get(key);
     if (cached && cached.expires > Date.now()) return cached.result;
     if (inflight.has(key)) return inflight.get(key)!;
@@ -57,17 +130,23 @@ export function createPlaybackHealthCache(options: { timeoutMs?: number; concurr
     const deadline = new Promise<Omit<PlaybackHealthResult, 'checkedAt'>>(resolve => {
       timer = setTimeout(() => {
         controller.abort();
+        // Timeout não cacheia nem segura o inflight: próxima abertura
+        // re-sonda já (o slot de admissão segue preso até o probe
+        // órfão terminar ou a graça vencer, via release).
+        if (inflight.get(key) === pending) inflight.delete(key);
         resolve({ state: 'unknown', reason: 'timeout' });
         if (!released) {
-          graceTimer = setTimeout(release, options.timeoutMs ?? 7000);
+          graceTimer = setTimeout(release, timeoutMs);
           if (typeof (graceTimer as any)?.unref === 'function') (graceTimer as any).unref();
         }
-      }, options.timeoutMs ?? 7000);
+      }, timeoutMs);
     });
     pending = Promise.race([work, deadline]).then(result => {
       const value = { ...result, checkedAt: Date.now() };
-      if (cache.size >= (options.maxEntries ?? 2000)) cache.delete(cache.keys().next().value!);
-      cache.set(key, { result: value, expires: Date.now() + (result.state === 'available' ? 60000 : 15000) });
+      if (shouldCachePlaybackHealth(result)) {
+        if (cache.size >= (options.maxEntries ?? 2000)) cache.delete(cache.keys().next().value!);
+        cache.set(key, { result: value, expires: Date.now() + (result.state === 'available' ? 60000 : 15000) });
+      }
       return value;
     }).finally(() => {
       clearTimeout(timer);

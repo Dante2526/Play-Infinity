@@ -299,7 +299,7 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   const overlay = read('src/components/player/ModalLoadingOverlay.tsx');
   const skin = read('src/components/NetflixPlayerSkin.tsx');
 
-  assert.match(modal, /maybeNearEndRef\.current\(incomingTime, incomingDuration, isPaused\)/, 'tick de perto-do-fim no status');
+  assert.match(modal, /maybeNearEndRef\.current\(incomingTime, incomingDuration, isPaused, data\.buffering === true/, 'tick de perto-do-fim no status c/ buffering+rate');
   assert.match(modal, /preparePlaybackStartup\(\s*\{ id, type: 'tv', season: target\.season/, 'probe do próximo em background');
   assert.match(modal, /fetchEpisodeSegments\(\{/, 'marcadores por consenso multi-fonte, assíncrono');
   assert.match(modal, /countdownDismissedForRef/, 'cancelar não reabre no ended');

@@ -614,7 +614,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                     return (
                       <span className={`px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold ${
                         isExp 
-                          ? 'bg-red-500/20 text-red-400 border border-red-500/30 animate-pulse' 
+                          ? 'bg-red-500/20 text-red-400 border border-red-500/30 motion-safe:animate-pulse'
                           : 'bg-green-500/20 text-green-400 border border-green-500/30'
                       }`}>
                         {isExp ? 'Expirado' : 'Válido / Ativo'}
@@ -922,7 +922,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                   disabled={editLoading}
                   className="px-4 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold transition-all disabled:opacity-50 shadow-md shadow-orange-600/30 flex items-center gap-1.5"
                 >
-                  {editLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  {editLoading ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                   {editLoading ? "Salvando..." : "Salvar Alterações"}
                 </button>
               </div>

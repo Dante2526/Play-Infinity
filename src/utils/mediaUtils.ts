@@ -40,6 +40,10 @@ export type CatalogItem = {
   /** Classificação indicativa TMDB quando conhecida (perfil criança). */
   certification?: string;
   adult?: boolean;
+  original_language?: string;
+  /** Ids de gênero TMDB crus: o filtro kids não pode depender só do nome
+   * traduzido (mapper que corta a lista de nomes cegava o filtro). */
+  genre_ids?: number[];
   /** Selo de áudio confirmado pelo backend; ausente/null = desconhecido, sem selo. */
   audioHint?: AudioHint | null;
 };
@@ -274,7 +278,9 @@ export function checkIsCam(title?: string, quality?: string): boolean {
   if (quality === 'CAM' || quality === 'TS') return true;
   if (!title) return false;
   const upper = title.toUpperCase();
-  if (upper.includes('CAM') || upper.includes('CINEMA') || upper.includes('TS')) return true;
+  // Fronteira de palavra: substring crua marcava "O Caminho", "Cats" e
+  // "Cinema Paradiso" como CAM. Só o marcador de release isolado conta.
+  if (/(^|[^A-Z0-9])(CAM|HDCAM|HDTS|TS|TELESYNC)(?=$|[^A-Z0-9])/.test(upper)) return true;
   if (upper.includes('HOMEM-ARANHA: UM NOVO DIA') || upper.includes('HOMEM-ARANHA 4')) return true;
   return false;
 }

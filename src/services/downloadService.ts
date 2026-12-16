@@ -2,7 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
-import { saveBlob, getBlob, deleteBlob, clearAllBlobs } from "./offlineStorage";
+import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate } from "./offlineStorage";
 import { canPlayDownloadOffline, offlineEpisodeIndexForSeries, readActiveProfileId, readActiveProfileKind } from "./profileScope";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
@@ -44,6 +44,16 @@ export interface DownloadHistoryItem {
   /** Legenda PT-BR (VTT) salva junto no aparelho, quando achada. */
   subtitleOffline?: boolean;
   subtitleLabel?: string;
+  /** Estado honesto quando NÃO há blob offline pronto:
+   *  interrupted = app fechou/falhou no meio (baixar de novo);
+   *  external = baixado pelo navegador, sem offline dentro do site;
+   *  incompatible = arquivo não reproduz neste aparelho;
+   *  no-space / too-large = barrado antes de gastar a transferência. */
+  downloadState?: "interrupted" | "external" | "incompatible" | "no-space" | "too-large";
+  /** Legenda offline: missing = tentou e não achou (retry só do VTT). */
+  subtitleState?: "ready" | "missing";
+  /** Áudio p/ o qual a legenda salva vale (troca de áudio invalida). */
+  subtitleAudio?: "dub" | "leg" | "unknown";
 }
 
 const DOWNLOAD_HISTORY_STORAGE_KEY = "playinfinity_download_history";
@@ -180,11 +190,104 @@ export function validateDownloadedBody(input: {
   return { ok: true };
 }
 
+export type DownloadRecordState = NonNullable<DownloadHistoryItem["downloadState"]>;
+
+/**
+ * Reconcilia registros sem blob e sem download ativo (app morto no
+ * meio, por exemplo): nunca mais "Preparando offline..." eterno.
+ * Nativo vira interrompido (baixar de novo); web vira externo
+ * (arquivo do navegador, sem promessa de offline interno).
+ */
+export function reconcileDownloadItems(
+  items: DownloadHistoryItem[],
+  activeIds: Iterable<string>,
+  isNative: boolean,
+): DownloadHistoryItem[] {
+  const active = new Set(activeIds);
+  return items.map((item) => {
+    if (item.hasOfflineBlob && item.downloadState !== "incompatible") {
+      return item.downloadState ? { ...item, downloadState: undefined } : item;
+    }
+    if (item.downloadState === "incompatible") {
+      return item.hasOfflineBlob ? { ...item, hasOfflineBlob: false } : item;
+    }
+    if (active.has(item.id)) {
+      return item.downloadState === "interrupted" || item.downloadState === "no-space"
+        ? { ...item, downloadState: undefined }
+        : item;
+    }
+    if (!isNative) {
+      return item.downloadState === "external" ? item : { ...item, downloadState: "external" as const };
+    }
+    if (item.downloadState === "external" || item.downloadState === "no-space" || item.downloadState === "too-large") {
+      return item;
+    }
+    return item.downloadState === "interrupted" ? item : { ...item, downloadState: "interrupted" as const };
+  });
+}
+
+/** Cabe no espaço livre conhecido? Desconhecido nunca bloqueia. */
+export function decideStorageFit(
+  contentLength: number,
+  freeBytes: number | null | undefined,
+): { ok: boolean; reason?: "no-space" } {
+  const needed = Number(contentLength) || 0;
+  if (needed <= 0) return { ok: true };
+  if (typeof freeBytes !== "number" || !Number.isFinite(freeBytes) || freeBytes < 0) return { ok: true };
+  // Reserva pequena p/ metadados/legenda e respiro do sistema.
+  return needed + 32 * 1024 * 1024 <= freeBytes ? { ok: true } : { ok: false, reason: "no-space" };
+}
+
+/**
+ * Risco de RAM do download nativo (chunks inteiros em memória até o
+ * Blob): arquivo grande ou sem tamanho transfere sozinho; acima do
+ * teto, erro honesto antes de estourar o WebView. O teto é generoso
+ * p/ não quebrar filme grande que hoje baixa.
+ */
+export function decideDownloadMemory(contentLength: number): { heavy: boolean; tooLarge: boolean } {
+  const size = Number(contentLength) || 0;
+  return {
+    heavy: size === 0 || size > 384 * 1024 * 1024,
+    tooLarge: size > 2560 * 1024 * 1024,
+  };
+}
+
+/** Intenção capturada no clique continua válida na gravação? */
+export function downloadIntentStillValid(
+  captured: { profileId?: string; profileKind?: "adult" | "kids" } | null | undefined,
+  current: { profileId: string; profileKind: "adult" | "kids" },
+): boolean {
+  if (!captured || (!captured.profileId && !captured.profileKind)) return true;
+  if (captured.profileId && captured.profileId !== current.profileId) return false;
+  if (captured.profileKind && captured.profileKind !== current.profileKind) return false;
+  return true;
+}
+
+/** Legenda antiga só sobrevive a re-download do mesmo áudio. */
+export function shouldPreserveOfflineSubtitle(
+  previousAudio: string | undefined,
+  nextAudio: string | undefined,
+  previousHasSubtitle: boolean | undefined,
+): boolean {
+  if (!previousHasSubtitle) return false;
+  const known = (a: string | undefined) => a === "dub" || a === "leg";
+  if (known(previousAudio) && known(nextAudio) && previousAudio !== nextAudio) return false;
+  return true;
+}
+
+/** Probe de reprodução: só erro definitivo marca incompatível. */
+export function decideDownloadPlayability(
+  probe: "playable" | "error" | "timeout" | "unsupported",
+): { ok: boolean; reason?: "incompatible" } {
+  return probe === "error" ? { ok: false, reason: "incompatible" } : { ok: true };
+}
+
 /** Limitador global de transferências simultâneas (FIFO, abortável). */
 export function createDownloadLimiter(maxConcurrent: number) {
   const max = Math.max(1, Math.floor(maxConcurrent) || 1);
   let active = 0;
   const waiters: Array<{
+    id?: string;
     resolve: (release: () => void) => void;
     reject: (err: Error) => void;
     signal?: AbortSignal;
@@ -209,7 +312,7 @@ export function createDownloadLimiter(maxConcurrent: number) {
     };
   };
   return {
-    acquire(signal?: AbortSignal): Promise<() => void> {
+    acquire(signal?: AbortSignal, id?: string): Promise<() => void> {
       if (signal?.aborted) {
         return Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
       }
@@ -218,7 +321,7 @@ export function createDownloadLimiter(maxConcurrent: number) {
         return Promise.resolve(makeRelease());
       }
       return new Promise<() => void>((resolve, reject) => {
-        const waiter: (typeof waiters)[number] = { resolve, reject, signal };
+        const waiter: (typeof waiters)[number] = { id, resolve, reject, signal };
         if (signal) {
           waiter.onAbort = () => {
             const idx = waiters.indexOf(waiter);
@@ -232,6 +335,16 @@ export function createDownloadLimiter(maxConcurrent: number) {
     },
     activeCount: () => active,
     waitingCount: () => waiters.length,
+    waitingIds: () => waiters.map((w) => w.id).filter((id): id is string => Boolean(id)),
+    /** Reordena quem espera slot (fila visível); ativo não se move. */
+    reorder(id: string, direction: -1 | 1): boolean {
+      const idx = waiters.findIndex((w) => w.id === id);
+      const target = idx + direction;
+      if (idx < 0 || target < 0 || target >= waiters.length) return false;
+      const [moved] = waiters.splice(idx, 1);
+      waiters.splice(target, 0, moved);
+      return true;
+    },
   };
 }
 
@@ -330,12 +443,24 @@ export function recordDownload(item: Omit<DownloadHistoryItem, "timestamp">): vo
     const history = getDownloadHistory();
     const previous = history.find(h => h.id === item.id);
     // Re-download preserva o offline válido até o blob novo provar sucesso.
+    const preserveSubtitle = shouldPreserveOfflineSubtitle(
+      previous?.subtitleAudio ?? previous?.audio,
+      item.audio ?? previous?.audio,
+      previous?.subtitleOffline,
+    );
     const updatedItem: DownloadHistoryItem = preserveOfflineState(previous, {
       ...item,
       isAnime: item.isAnime ?? previous?.isAnime,
       audio: item.audio ?? previous?.audio,
-      subtitleOffline: item.subtitleOffline ?? previous?.subtitleOffline,
-      subtitleLabel: item.subtitleLabel ?? previous?.subtitleLabel,
+      // Legenda antiga só vale p/ o mesmo episódio (id) e mesmo áudio:
+      // re-download dublado não herda VTT do legendado (e vice-versa).
+      subtitleOffline: item.subtitleOffline ?? (preserveSubtitle ? previous?.subtitleOffline : undefined),
+      subtitleLabel: item.subtitleLabel ?? (preserveSubtitle ? previous?.subtitleLabel : undefined),
+      subtitleState: item.subtitleState ?? (preserveSubtitle ? (previous?.subtitleState ?? "ready") : undefined),
+      subtitleAudio: item.subtitleAudio ?? (preserveSubtitle ? (previous?.subtitleAudio ?? previous?.audio) : undefined),
+      // Nova tentativa limpa estado de falha anterior (quem grava o
+      // estado externo/interrompido passa explicitamente).
+      downloadState: item.downloadState,
       // Dono não muda em re-download/automático: quem baixou primeiro
       // continua dono (automático rodando no perfil criança não
       // transfere título adulto p/ ela).
@@ -351,6 +476,9 @@ export function recordDownload(item: Omit<DownloadHistoryItem, "timestamp">): vo
     const evicted = combined.slice(DOWNLOAD_HISTORY_LIMIT);
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(newHistory));
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: newHistory }));
+    if (previous?.subtitleOffline && !preserveSubtitle && item.subtitleOffline !== true) {
+      trackPendingBlobDelete(subtitleBlobIdFor(item.id), deleteBlob(subtitleBlobIdFor(item.id)));
+    }
     for (const old of evicted) {
       bumpDownloadGeneration(old.id);
       // Rastreado igual remove/clear: re-download imediato do despejado
@@ -450,6 +578,7 @@ export function markOfflineBlobReady(id: string, blobSize: number, generation?: 
     history[idx] = {
       ...history[idx],
       hasOfflineBlob: true,
+      downloadState: undefined,
       blobSize,
     };
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
@@ -457,6 +586,41 @@ export function markOfflineBlobReady(id: string, blobSize: number, generation?: 
     console.log(`[DownloadService] Item "${id}" marcado como offline-ready (${(blobSize / 1024 / 1024).toFixed(1)}MB)`);
   } catch (err) {
     console.warn("[DownloadService] Erro ao marcar offline-ready:", err);
+  }
+}
+
+/** Primeiro erro local / probe: marca incompatível sem fingir pronto. */
+export function markDownloadIncompatible(id: string): void {
+  try {
+    const history = getDownloadHistory();
+    const idx = history.findIndex((h) => h.id === id);
+    if (idx === -1) return;
+    history[idx] = { ...history[idx], hasOfflineBlob: false, downloadState: "incompatible" };
+    safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+  } catch {}
+}
+
+/**
+ * Abertura da página de downloads: registro sem blob e sem download
+ * ativo nesta sessão vira estado honesto (interrompido/externo),
+ * nunca "Preparando offline..." eterno de um app morto no meio.
+ */
+export function reconcileInterruptedDownloads(): DownloadHistoryItem[] {
+  try {
+    const history = getDownloadHistory();
+    const activeIds = [...activeDownloads.values()]
+      .filter((d) => d.status === "queued" || d.status === "starting" || d.status === "downloading")
+      .map((d) => d.id);
+    const reconciled = reconcileDownloadItems(history, activeIds, Capacitor.isNativePlatform());
+    const changed = reconciled.some((item, i) => item !== history[i]);
+    if (changed) {
+      safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(reconciled));
+      window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: reconciled }));
+    }
+    return reconciled;
+  } catch {
+    return getDownloadHistory();
   }
 }
 
@@ -574,6 +738,9 @@ const activeDownloadControllers = new Map<string, AbortController>();
 // corrida remove/re-download nunca apaga o arquivo novo.
 const downloadGenerations = new Map<string, number>();
 const downloadLimiter = createDownloadLimiter(MAX_CONCURRENT_DOWNLOADS);
+// Arquivo grande/sem tamanho transfere sozinho (chunks em RAM).
+const heavyDownloadLimiter = createDownloadLimiter(1);
+const activeDownloadBytes = new Map<string, number>();
 // Deleções físicas em voo: um re-download do mesmo id espera a deleção
 // terminar antes de gravar, senão a varredura de órfãos apaga o novo.
 const pendingBlobDeletes = new Map<string, Promise<void>>();
@@ -668,6 +835,91 @@ export function startActiveDownloadProgress(
 }
 
 /**
+ * Cancelar explícito (≠ apagar): para a transferência/fila e mantém
+ * o card como interrompido p/ baixar de novo. Offline válido anterior
+ * continua pronto. Pausar/retomar não existe sem parcial persistido
+ * (chunks vivem em RAM) — não fingimos suporte.
+ */
+export function cancelActiveDownload(id: string): boolean {
+  const active = activeDownloads.get(id);
+  if (!active || active.status === "completed" || active.status === "error" || active.status === "external") return false;
+  bumpDownloadGeneration(id);
+  const ctrl = activeDownloadControllers.get(id);
+  if (ctrl) {
+    ctrl.abort();
+    activeDownloadControllers.delete(id);
+  }
+  activeDownloadBytes.delete(id);
+  dismissActiveDownload(id);
+  const history = getDownloadHistory();
+  const idx = history.findIndex((h) => h.id === id);
+  if (idx >= 0 && !history[idx].hasOfflineBlob) {
+    history[idx] = { ...history[idx], downloadState: "interrupted" };
+    safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+  }
+  return true;
+}
+
+/** Move um download aguardando slot na fila (cima/baixo). */
+export function reorderQueuedDownload(id: string, direction: -1 | 1): boolean {
+  if (!downloadLimiter.reorder(id, direction)) return false;
+  const entries = [...activeDownloads.entries()];
+  const queuedIds = downloadLimiter.waitingIds();
+  const queuedEntries = queuedIds
+    .map((queuedId) => entries.find(([entryId]) => entryId === queuedId))
+    .filter((entry): entry is [string, ActiveDownload] => Boolean(entry));
+  const queuedInMap = entries.filter(([, entry]) => entry.status === "queued").length;
+  if (queuedInMap !== queuedEntries.length) {
+    publishActiveDownloads();
+    return true;
+  }
+  let cursor = 0;
+  const rebuilt = entries.map((entry) =>
+    entry[1].status === "queued" && queuedEntries[cursor] ? queuedEntries[cursor++] : entry,
+  );
+  activeDownloads.clear();
+  for (const [entryId, entry] of rebuilt) activeDownloads.set(entryId, entry);
+  publishActiveDownloads();
+  return true;
+}
+
+/** Probe real no motor de reprodução local (metadata do Blob). */
+export async function probeDownloadPlayable(
+  blob: Blob,
+): Promise<"playable" | "error" | "timeout" | "unsupported"> {
+  if (typeof document === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+    return "unsupported";
+  }
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement("video");
+  try {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (result: "playable" | "error" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = window.setTimeout(() => finish("timeout"), 8000);
+      video.preload = "metadata";
+      video.muted = true;
+      video.playsInline = true;
+      video.onloadedmetadata = () => finish(video.duration > 0 || video.readyState >= 1 ? "playable" : "timeout");
+      video.onerror = () => finish("error");
+      video.src = url;
+    });
+  } finally {
+    try {
+      video.removeAttribute("src");
+      video.load();
+    } catch {}
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+}
+
+/**
  * Dispara o download 100% DENTRO da plataforma (sem salvar arquivo no SO).
  * O vídeo é baixado via fetch com progresso real e salvo no IndexedDB (web)
  * ou no Filesystem do app (mobile). Depois fica disponível pro "Reproduzir"
@@ -689,8 +941,19 @@ export function triggerDirectDownload(
     profileId?: string;
     isAnime?: boolean;
     audio?: "dub" | "leg" | "unknown";
+    /** Perfil capturado no clique: troca p/ kids/outro perfil antes
+     *  de gravar cancela a intenção (dono nunca é o perfil errado). */
+    intentProfileId?: string;
+    intentProfileKind?: "adult" | "kids";
   }
-) {
+): boolean {
+  const intentValidNow = () => downloadIntentStillValid(
+    meta ? { profileId: meta.intentProfileId, profileKind: meta.intentProfileKind } : null,
+    { profileId: readActiveProfileId(), profileKind: readActiveProfileKind() },
+  );
+  if (meta && (meta.intentProfileId || meta.intentProfileKind) && !intentValidNow()) {
+    return false;
+  }
   const isNative = Capacitor.isNativePlatform();
   const resolvedFileName = fileName || (meta ? `${meta.title}.mp4` : "video.mp4");
   // Dono resolvido UMA vez (mesma regra do recordDownload: dono
@@ -703,6 +966,7 @@ export function triggerDirectDownload(
         ? `movie:${meta.tmdbId}`
         : `tv:${meta.tmdbId}:${meta.season || 1}:${meta.episode || 1}`))?.profileId
       || meta.profileId
+      || meta.intentProfileId
       || readActiveProfileId()
     : undefined;
 
@@ -728,7 +992,8 @@ export function triggerDirectDownload(
         profileId: ownerProfileId,
         isAnime: meta.isAnime,
         audio: meta.audio,
-        hasOfflineBlob: false // web: download p/ o SO, sem blob offline provado
+        hasOfflineBlob: false, // web: download p/ o SO, sem blob offline provado
+        downloadState: "external" // estado próprio: não promete offline no site
       });
 
       startActiveDownloadProgress({
@@ -767,7 +1032,7 @@ export function triggerDirectDownload(
       console.warn("[downloadService] Falha ao disparar download no navegador:", linkErr);
       window.open(url, "_blank");
     }
-    return;
+    return true;
   }
 
   // 📱 APP ANDROID NATIVO: Armazenamento privado em Directory.Data
@@ -822,7 +1087,7 @@ export function triggerDirectDownload(
     const isCurrent = () =>
       downloadGenerations.get(id) === generation && !abortController.signal.aborted;
 
-    const markDownloadFailed = (reasonLabel: string) => {
+    const markDownloadFailed = (reasonLabel: string, keepState?: DownloadRecordState) => {
       // Só a geração importa aqui: stall aborta o controller, mas a
       // falha ainda precisa limpar o registro quebrado. Remove/novo
       // download bumpam a geração e bloqueiam este caminho.
@@ -836,9 +1101,16 @@ export function triggerDirectDownload(
       // (re-download que falhou), o registro fica intacto.
       const existing = getDownloadHistory().find(h => h.id === id);
       if (existing && !existing.hasOfflineBlob) {
-        const filtered = getDownloadHistory().filter(h => h.id !== id);
-        safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(filtered));
-        window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: filtered }));
+        if (keepState) {
+          const kept = getDownloadHistory().map(h =>
+            h.id === id ? { ...h, downloadState: keepState } : h);
+          safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(kept));
+          window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: kept }));
+        } else {
+          const filtered = getDownloadHistory().filter(h => h.id !== id);
+          safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(filtered));
+          window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: filtered }));
+        }
       }
     };
 
@@ -847,12 +1119,13 @@ export function triggerDirectDownload(
     // teto global de transferências simultâneas.
     (async () => {
       let releaseSlot: (() => void) | null = null;
+      let releaseHeavySlot: (() => void) | null = null;
       try {
         // Remove/clear anterior ainda apagando o físico: espera terminar
         // para a deleção não varrer o arquivo novo.
         await awaitPendingBlobDeletes(id);
         if (!isCurrent()) return;
-        releaseSlot = await downloadLimiter.acquire(abortController.signal);
+        releaseSlot = await downloadLimiter.acquire(abortController.signal, id);
         if (!isCurrent()) return;
         updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
 
@@ -885,6 +1158,33 @@ export function triggerDirectDownload(
         const targetFileName = fileName || `${meta.title}.mp4`;
         console.log(`[downloadService] Tamanho total: ${contentLength > 0 ? (contentLength / 1024 / 1024).toFixed(1) + "MB" : "desconhecido"}`);
 
+        // Pré-checagens ANTES de ler chunks: espaço livre conhecido e
+        // teto de memória. Erro específico, sem gastar transferência.
+        const memoryDecision = decideDownloadMemory(contentLength);
+        if (memoryDecision.tooLarge) {
+          try { await response.body?.cancel(); } catch {}
+          markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
+          return;
+        }
+        if (contentLength > 0) {
+          let freeBytes: number | null = null;
+          try {
+            const estimate = await getStorageEstimate();
+            if (estimate.quota > 0) freeBytes = Math.max(0, estimate.quota - estimate.usage);
+          } catch { /* estimativa indisponível não bloqueia */ }
+          if (!isCurrent()) return;
+          if (!decideStorageFit(contentLength, freeBytes).ok) {
+            try { await response.body?.cancel(); } catch {}
+            markDownloadFailed("Sem espaço livre suficiente neste aparelho", "no-space");
+            return;
+          }
+        }
+        if (memoryDecision.heavy) {
+          updateActiveDownload(id, { status: "starting", speed: "Aguardando vez (arquivo grande)…", progress: 0 });
+          releaseHeavySlot = await heavyDownloadLimiter.acquire(abortController.signal, id);
+          if (!isCurrent()) return;
+        }
+
         const commitBlob = async (blob: Blob, head: Uint8Array | null) => {
           const verdict = validateDownloadedBody({
             receivedBytes: blob.size,
@@ -899,6 +1199,35 @@ export function triggerDirectDownload(
             return;
           }
           if (!isCurrent()) return;
+          // Perfil trocou (ex.: p/ criança) durante a transferência:
+          // intenção cancelada antes de gravar, dono nunca errado.
+          if ((meta.intentProfileId || meta.intentProfileKind) && !intentValidNow()) {
+            markDownloadFailed("Download cancelado: o perfil trocou", "interrupted");
+            return;
+          }
+          if (decideDownloadMemory(blob.size).tooLarge) {
+            markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
+            return;
+          }
+          // Reproduzibilidade provada no motor local antes de virar
+          // "offline pronto": contêiner conhecido com codec que o
+          // aparelho não decodifica vira incompatível honesto. Probe
+          // inconclusivo (timeout) não quebra formato que toca.
+          const probe = await probeDownloadPlayable(blob);
+          if (!isCurrent()) return;
+          if (!decideDownloadPlayability(probe).ok) {
+            const existing = getDownloadHistory().find(h => h.id === id);
+            if (existing?.hasOfflineBlob && existing.downloadState !== "incompatible") {
+              // Re-download incompatível não derruba o offline válido.
+              markDownloadFailed("Esta cópia não reproduz neste aparelho; mantida a anterior");
+            } else {
+              markDownloadFailed(
+                "Este formato não reproduz neste aparelho — baixe outra fonte",
+                "incompatible",
+              );
+            }
+            return;
+          }
           // saveBlob grava em arquivo próprio da geração e só troca os
           // metadados se esta geração ainda for a vigente; supersedido/
           // removido no meio, ele limpa o próprio arquivo e devolve false
@@ -977,6 +1306,13 @@ export function triggerDirectDownload(
           }
           chunks.push(value);
           receivedLength += value.length;
+          activeDownloadBytes.set(id, receivedLength);
+          const totalInMemory = [...activeDownloadBytes.values()].reduce((sum, n) => sum + n, 0);
+          if (decideDownloadMemory(receivedLength).tooLarge || totalInMemory > 2560 * 1024 * 1024) {
+            try { await reader.cancel(); } catch {}
+            markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
+            return;
+          }
           // Content-Length mentiroso para menos: corpo maior que o
           // declarado não é o arquivo prometido.
           if (contentLength > 0 && receivedLength > contentLength) {
@@ -1027,13 +1363,17 @@ export function triggerDirectDownload(
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
         markDownloadFailed(err?.name === "DownloadStallError" ? "Conexão travou" : "Erro no download");
       } finally {
+        activeDownloadBytes.delete(id);
+        if (releaseHeavySlot) releaseHeavySlot();
         if (releaseSlot) releaseSlot();
         if (activeDownloadControllers.get(id) === abortController) {
           activeDownloadControllers.delete(id);
         }
       }
     })();
+    return true;
   }
+  return false;
 }
 
 
@@ -1043,13 +1383,36 @@ export function isValidSubtitleVtt(text: string): boolean {
     text.replace(/^\uFEFF/, "").trimStart().startsWith("WEBVTT");
 }
 
-function markSubtitleOfflineReady(id: string, label: string, generation?: number): void {
+function markSubtitleOfflineReady(
+  id: string,
+  label: string,
+  generation?: number,
+  audio?: "dub" | "leg" | "unknown",
+): void {
   try {
     if (generation !== undefined && downloadGenerations.get(id) !== generation) return;
     const history = getDownloadHistory();
     const idx = history.findIndex((h) => h.id === id);
     if (idx === -1) return;
-    history[idx] = { ...history[idx], subtitleOffline: true, subtitleLabel: label };
+    history[idx] = {
+      ...history[idx],
+      subtitleOffline: true,
+      subtitleLabel: label,
+      subtitleState: "ready",
+      subtitleAudio: audio ?? history[idx].audio,
+    };
+    safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+  } catch {}
+}
+
+function markSubtitleOfflineMissing(id: string, generation?: number): void {
+  try {
+    if (generation !== undefined && downloadGenerations.get(id) !== generation) return;
+    const history = getDownloadHistory();
+    const idx = history.findIndex((h) => h.id === id);
+    if (idx === -1 || history[idx].subtitleOffline) return;
+    history[idx] = { ...history[idx], subtitleState: "missing" };
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
   } catch {}
@@ -1061,11 +1424,24 @@ function markSubtitleOfflineReady(id: string, label: string, generation?: number
  * disponível o download segue válido, só sem VTT offline.
  */
 async function saveOfflineSubtitleFor(
-  meta: { tmdbId: number; title: string; type: "movie" | "series"; season?: number; episode?: number },
+  meta: {
+    tmdbId: number; title: string; type: "movie" | "series";
+    season?: number; episode?: number; audio?: "dub" | "leg" | "unknown";
+  },
   id: string,
   generation: number,
   isCurrent: () => boolean,
-): Promise<void> {
+): Promise<boolean> {
+  // Falha vira estado visível "sem legenda offline" (retry só do VTT),
+  // exceto cópia dublada (legenda não é necessária) e legenda antiga
+  // válida do mesmo episódio/áudio, que continua valendo.
+  const fail = (): boolean => {
+    const existing = getDownloadHistory().find((h) => h.id === id);
+    if (meta.audio !== "dub" && !existing?.subtitleOffline && isCurrent()) {
+      markSubtitleOfflineMissing(id, generation);
+    }
+    return false;
+  };
   try {
     const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
     const params = new URLSearchParams({
@@ -1087,25 +1463,54 @@ async function saveOfflineSubtitleFor(
     const lookup = await fetch(`${apiBase}/api/subtitles?${params}`, {
       signal: timeoutSignal(15000),
     });
-    if (!lookup.ok || !isCurrent()) return;
+    if (!lookup.ok || !isCurrent()) return fail();
     const data = await lookup.json().catch(() => null);
     const rawUrl = typeof data?.url === "string" ? data.url : null;
-    if (!rawUrl) return;
+    if (!rawUrl) return fail();
     const vttUrl = rawUrl.startsWith("/") ? `${apiBase}${rawUrl}` : rawUrl;
     const vttResponse = await fetch(vttUrl, { signal: timeoutSignal(15000) });
-    if (!vttResponse.ok || !isCurrent()) return;
+    if (!vttResponse.ok || !isCurrent()) return fail();
     const text = await vttResponse.text();
-    if (!isValidSubtitleVtt(text) || !isCurrent()) return;
+    if (!isValidSubtitleVtt(text) || !isCurrent()) return fail();
     const committed = await saveBlob(
       subtitleBlobIdFor(id),
       new Blob([text], { type: "text/vtt" }),
       `${meta.title}.pt-BR.vtt`,
       { generation, isCurrent },
     );
-    if (committed && isCurrent()) markSubtitleOfflineReady(id, "Legenda PT-BR", generation);
+    if (committed && isCurrent()) {
+      markSubtitleOfflineReady(id, "Legenda PT-BR", generation, meta.audio);
+      return true;
+    }
+    return fail();
   } catch {
     // Sem legenda junto: vídeo offline continua válido.
+    return fail();
   }
+}
+
+/** Retry só da legenda (VTT), sem re-baixar o vídeo. */
+export async function retryOfflineSubtitle(id: string): Promise<boolean> {
+  const item = getDownloadHistory().find((h) => h.id === id);
+  if (!item?.hasOfflineBlob || item.downloadState === "incompatible") return false;
+  const active = activeDownloads.get(id);
+  if (active && (active.status === "queued" || active.status === "starting" || active.status === "downloading")) {
+    return false;
+  }
+  const generation = bumpDownloadGeneration(id);
+  return saveOfflineSubtitleFor(
+    {
+      tmdbId: item.tmdbId,
+      title: item.title,
+      type: item.type,
+      season: item.season,
+      episode: item.episode,
+      audio: item.audio,
+    },
+    id,
+    generation,
+    () => downloadGenerations.get(id) === generation,
+  );
 }
 
 let activeResolvedOfflineSubtitleUrl: string | null = null;
@@ -1196,6 +1601,7 @@ export async function resolveOfflinePlaybackFor(input: {
     episode: input.episode,
   });
   const item = getDownloadHistory().find((h) => h.id === id);
+  if (item?.downloadState === "incompatible") return null;
   if (!canPlayDownloadOffline(item, readActiveProfileId(), readActiveProfileKind() === "kids")) {
     return null;
   }

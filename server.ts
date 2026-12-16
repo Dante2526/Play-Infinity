@@ -56,8 +56,12 @@ import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
 import { startCatalogSyncCron } from "./server/services/catalogueSync";
 import { renewExpiringByseTokens, syncByseSharedCache } from "./server/services/byse/core";
 import { startByseTopWatchedPrewarm } from "./server/services/byse/prewarmTopWatched";
+import { compressionMiddleware } from "./server/utils/compression";
 
 export const app = express();
+// Gzip textual (assets/JSON/HTML) antes de qualquer rota; stream e
+// manifesto nunca entram (allowlist de content-type no middleware).
+app.use(compressionMiddleware);
 app.use(subtitlesRouter);
 const PORT = Number(process.env.PORT || 3000);
 

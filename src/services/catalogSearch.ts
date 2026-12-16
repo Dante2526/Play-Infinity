@@ -1,6 +1,6 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { searchMulti, formatImageUrl, formatResponsiveBackdropUrl, getGenreNames, type TMDBItem } from './tmdb';
-import { getAudioHint, rememberAudioHint, type CatalogItem } from '../utils/mediaUtils';
+import { getAudioHint, isMediaConfirmedDead, rememberAudioHint, type CatalogItem } from '../utils/mediaUtils';
 import { lookupResponseHasSource, normalizeAudioHint, parsePlayableBatch } from './availabilityHints';
 
 const confirmed = new Map<string, number>();
@@ -20,8 +20,14 @@ function formatResult(item: TMDBItem): CatalogItem {
     type: tv ? 'series' : 'movie', genres: getGenreNames(item.genre_ids || []),
     synopsis: item.overview || 'Sem sinopse disponível em português.',
     year: parseInt((item.release_date || item.first_air_date || '').slice(0, 4)) || undefined,
-    rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : '14', duration: tv ? 'Série' : 'Filme',
-    match: Math.min(99, Math.max(70, Math.round((item.vote_average || 7.5) * 10))),
+    // Sem voto no TMDB = sem nota. Antes virava '14' (classificação
+    // inventada exibida como nota) e match 70-99 inventado.
+    rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : undefined,
+    duration: tv ? 'Série' : 'Filme',
+    adult: item.adult === true,
+    original_language: (item as any).original_language,
+    genre_ids: item.genre_ids || [],
+    isAnime: (item.genre_ids || []).includes(16) && (item as any).original_language === 'ja',
     playerUrl: tv ? `https://v1.watchplay.shop/tvshow/${item.id}/1/1` : `https://v1.watchplay.shop/movie/${item.id}`,
   };
 }
@@ -31,10 +37,21 @@ function formatResult(item: TMDBItem): CatalogItem {
 export async function searchCatalog(
   query: string, local: CatalogItem[], signal: AbortSignal,
   onUpdate: (items: CatalogItem[]) => void,
+  // Filtro da UI (tipo/anime/kids) aplicado ANTES do teto de 60: cortar
+  // primeiro e filtrar depois esvaziava a aba Séries/Animes quando os 60
+  // mais relevantes eram todos filmes (e o kids idem).
+  predicate?: (item: CatalogItem) => boolean,
 ): Promise<void> {
   const normalized = normalizeCatalogSearch(query);
   if (!normalized || signal.aborted) return;
-  const localMatches = local.filter(item => normalizeCatalogSearch(item.title).includes(normalized));
+  const queryTokens = normalized.split(' ').filter(Boolean);
+  const localMatches = local.filter(item => {
+    if (isMediaConfirmedDead(item)) return false;
+    const title = normalizeCatalogSearch(item.title);
+    // Tokens fora de ordem também casam ("aranha homem"); antes só a
+    // frase contígua casava no snapshot local.
+    return title.includes(normalized) || queryTokens.every(token => title.includes(token));
+  });
   // Metadata failure must not discard matching entries already in our catalogue.
   let metadata: TMDBItem[] = [];
   try { metadata = (await searchMulti(query)).results || []; } catch { /* Keep local matches. */ }
@@ -44,6 +61,10 @@ export async function searchCatalog(
     (item.media_type === 'movie' || item.media_type === 'tv' || (!item.media_type && (item.title || item.name))) &&
     Number.isInteger(item.id) && item.id > 0 && (item.title || item.name)
   ).map(formatResult)]) {
+    // Morto confirmado não ressuscita nem pelo cache de confirmação
+    // positivo (10 min) nem pelo snapshot local.
+    if (isMediaConfirmedDead(item)) continue;
+    if (predicate && !predicate(item)) continue;
     const key = catalogSearchKey(item);
     if (!candidates.has(key)) candidates.set(key, item);
   }
@@ -54,7 +75,10 @@ export async function searchCatalog(
     const title = normalizeCatalogSearch(item.title);
     if (title === normalized) return 0;
     if (title.startsWith(normalized)) return 1;
-    if (title.split(' ').some(word => word.startsWith(normalized))) return 2;
+    const words = title.split(' ');
+    // Consulta com espaço nunca é prefixo de uma palavra só: exige cada
+    // token como prefixo de alguma palavra do título.
+    if (queryTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
     return 3;
   };
   const items = [...candidates.values()]
@@ -70,7 +94,7 @@ export async function searchCatalog(
   if (!items.length) { onUpdate([]); return; }
   const available = new Set(localMatches.map(catalogSearchKey));
   for (const item of items) if ((confirmed.get(catalogSearchKey(item)) || 0) > Date.now()) available.add(catalogSearchKey(item));
-  const publish = () => { if (!signal.aborted) onUpdate(items.filter(item => available.has(catalogSearchKey(item)))); };
+  const publish = () => { if (!signal.aborted) onUpdate(items.filter(item => available.has(catalogSearchKey(item)) && !isMediaConfirmedDead(item))); };
   publish();
 
   const controller = new AbortController();

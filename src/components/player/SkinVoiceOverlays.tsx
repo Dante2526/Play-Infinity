@@ -39,7 +39,7 @@ export const SkinVoiceOverlays = React.memo(function SkinVoiceOverlays({
     <>
   {/* Aura Neon de Cinema no Perímetro do Player APENAS quando o Assistente desperta para a voz humana */}
   {(voiceAwake || (voiceFeedback.visible && voiceFeedback.type === 'listening')) && (
-    <div aria-hidden="true" className="absolute inset-0 pointer-events-none z-40 transition-opacity duration-300 ring-2 ring-inset ring-orange-500/60 shadow-[inset_0_0_50px_rgba(249,115,22,0.28)] rounded-none sm:rounded-2xl animate-pulse motion-reduce:animate-none" />
+    <div aria-hidden="true" className="absolute inset-0 pointer-events-none z-40 transition-opacity duration-300 ring-2 ring-inset ring-orange-500/60 shadow-[inset_0_0_50px_rgba(249,115,22,0.28)] rounded-none sm:rounded-2xl" />
   )}
 
   {/* Aviso clicável quando o navegador bloqueia requestFullscreen automático em comando de voz */}
@@ -80,11 +80,11 @@ export const SkinVoiceOverlays = React.memo(function SkinVoiceOverlays({
       {voiceFeedback.type === "listening" ? (
         /* Equalizador Animado de Ondas Sonoras (Soundwave Visualizer) */
         <div className="flex items-center gap-1 h-5 px-1">
-          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.6s_ease-in-out_infinite] h-3.5" />
-          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.4s_ease-in-out_infinite_0.15s] h-5" />
-          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.7s_ease-in-out_infinite_0.3s] h-2.5" />
-          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.5s_ease-in-out_infinite_0.45s] h-4" />
-          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.65s_ease-in-out_infinite_0.2s] h-3" />
+          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.6s_ease-in-out_infinite] motion-reduce:animate-none h-3.5" />
+          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.4s_ease-in-out_infinite_0.15s] motion-reduce:animate-none h-5" />
+          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.7s_ease-in-out_infinite_0.3s] motion-reduce:animate-none h-2.5" />
+          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.5s_ease-in-out_infinite_0.45s] motion-reduce:animate-none h-4" />
+          <span className="w-1 bg-gradient-to-t from-orange-500 to-amber-300 rounded-full animate-[pulse_0.65s_ease-in-out_infinite_0.2s] motion-reduce:animate-none h-3" />
         </div>
       ) : voiceFeedback.type === "success" ? (
         <div className="flex items-center justify-center w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.5)]">
@@ -95,7 +95,7 @@ export const SkinVoiceOverlays = React.memo(function SkinVoiceOverlays({
           <MicOff className="w-4 h-4 stroke-[2.5]" />
         </div>
       ) : (
-        <Sparkles className="w-5 h-5 text-amber-400 animate-spin [animation-duration:6s]" />
+        <Sparkles className="w-5 h-5 text-amber-400 animate-spin [animation-duration:6s] motion-reduce:animate-none" />
       )}
 
       <div className="flex flex-col min-w-0">

@@ -98,9 +98,11 @@ const LiveTvPage = lazyWithRetry(() => import("./components/LiveTvPage"));
 const SagasPage = lazyWithRetry(() => import("./components/SagasPage"));
 const LivePlayerModal = lazyWithRetry(() => import("./components/LivePlayerModal"), {player:true});
 const NotificationModal = lazyWithRetry(() => import("./components/NotificationModal"));
-import { VirtualRemote } from "./components/VirtualRemote";
-import { BugFeedbackListener } from "./components/BugFeedbackListener";
-import { NotificationPermissionGate } from "./components/NotificationPermissionGate";
+// Componentes de fundo/fora do caminho crítico: chunk próprio, fora do
+// parse inicial. silent: se o chunk falhar, somem sem bloco de erro.
+const VirtualRemote = lazyWithRetry(() => import("./components/VirtualRemote").then(m => ({ default: m.VirtualRemote })), { silent: true });
+const BugFeedbackListener = lazyWithRetry(() => import("./components/BugFeedbackListener").then(m => ({ default: m.BugFeedbackListener })), { silent: true });
+const NotificationPermissionGate = lazyWithRetry(() => import("./components/NotificationPermissionGate").then(m => ({ default: m.NotificationPermissionGate })), { silent: true });
 import {
   getFavoriteIds,
   toggleFavorite,
@@ -129,12 +131,12 @@ import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybac
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
 import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
-import { ProfileSwitcherModal } from "./components/ProfileSettings";
+const ProfileSwitcherModal = lazyWithRetry(() => import("./components/ProfileSettings").then(m => ({ default: m.ProfileSwitcherModal })));
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
 import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
 import { downloadIdForPlayback, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
-import { registerDeviceSession } from "./services/deviceSessionService";
+import { registerDeviceSession, buildDeviceSessionPayload } from "./services/deviceSessionService";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -166,10 +168,10 @@ const ProviderPage = lazyWithRetry(() => import('./pages/ProviderPage').then(m =
 const PrivacyPolicyPage = lazyWithRetry(() => import('./pages/PrivacyPolicyPage').then(m => ({ default: m.default })));
 const VideoPlayerModal = lazyWithRetry(() => import("./components/VideoPlayerModal").then(m => ({ default: m.VideoPlayerModal })), {player:true});
 import { NavItem, DesktopNavButton } from './components/NavItem';
-import { FloatingDownloadWidget } from './components/FloatingDownloadWidget';
+const FloatingDownloadWidget = lazyWithRetry(() => import('./components/FloatingDownloadWidget').then(m => ({ default: m.FloatingDownloadWidget })), { silent: true });
 const WhatsNewModal = lazyWithRetry(() => import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
 import { AppUpdateBanner } from './components/AppUpdateBanner';
-import { TravelExpiryBanner } from './components/TravelExpiryBanner';
+const TravelExpiryBanner = lazyWithRetry(() => import('./components/TravelExpiryBanner').then(m => ({ default: m.TravelExpiryBanner })), { silent: true });
 import { startSmartDownloads } from './services/smartDownloads';
 
 const AdminPage = lazyWithRetry(() => import("./pages/AdminPage").then(m => ({ default: m.AdminPage })));
@@ -458,6 +460,10 @@ export default function App() {
   const [isAuthInitialized, setIsAuthInitialized] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isPaywallOpen, setIsPaywallOpen] = useState(false);
+  // Paywall monta na 1ª abertura (lazy preservado) e fica montado:
+  // desmontar junto com o fechamento cortava a animação de saída.
+  const [paywallEverOpened, setPaywallEverOpened] = useState(false);
+  useEffect(() => { if (isPaywallOpen) setPaywallEverOpened(true); }, [isPaywallOpen]);
   // Aviso do gate kids central (openPlayer/party): título fora do
   // perfil criança não abre e a criança/responsável vê o porquê.
   const [kidsBlockedNotice, setKidsBlockedNotice] = useState<string>("");
@@ -471,7 +477,7 @@ export default function App() {
     if (kidsBlockedNoticeTimerRef.current) clearTimeout(kidsBlockedNoticeTimerRef.current);
     kidsBlockedNoticeTimerRef.current = setTimeout(() => setKidsBlockedNotice(""), 5000);
   }, []);
-  const { isPremium, trial, loading: subscriptionLoading } = useSubscription();
+  const { isPremium, trial, loading: subscriptionLoading, accessState } = useSubscription();
   const isTrialActive = trial.isTrialActive;
   liveAccessStateRef.current = {
     subscriptionLoading,
@@ -501,13 +507,52 @@ export default function App() {
       return;
     }
     const graceUid = currentUser.uid;
+    // Snapshot nunca chegou (unverified) não é "sem acesso confirmado":
+    // janela maior p/ não derrubar premium em rede lenta no boot; se o
+    // snapshot confirmar sem acesso, o efeito roda de novo com 8s.
     const graceTimer = window.setTimeout(() => {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
       // Só cobra se ainda é a mesma conta que entrou na grace.
       if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
-    }, 8000);
+    }, accessState === "unverified" ? 60000 : 8000);
     return () => window.clearTimeout(graceTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment, currentUser]);
+  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment, currentUser, accessState]);
+
+  // Aviso discreto do fim do teste de 30 min no VOD: faltando 5 e
+  // 1 min, um por marco, sem pausar nem cobrir controles. Assinante
+  // não vê; Live concedido segue como está (decisão aberta do dono).
+  const [trialWarning, setTrialWarning] = useState<string>("");
+  const trialWarningShownRef = useRef<Set<string>>(new Set());
+  const trialWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    const trialUntil = trial.trialUntil;
+    if (!playerModal.isOpen || isPremium || !isTrialActive || !trialUntil || isDevEnvironment) {
+      return;
+    }
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const showWarning = (minutes: number) => {
+      const key = `${trialUntil}:${minutes}`;
+      if (trialWarningShownRef.current.has(key)) return;
+      trialWarningShownRef.current.add(key);
+      setTrialWarning(
+        minutes === 1
+          ? "Seu teste grátis termina em 1 minuto."
+          : "Seu teste grátis termina em 5 minutos.",
+      );
+      if (trialWarningTimerRef.current) clearTimeout(trialWarningTimerRef.current);
+      trialWarningTimerRef.current = setTimeout(() => setTrialWarning(""), 6000);
+    };
+    for (const minutes of [5, 1]) {
+      const delay = trialUntil - minutes * 60_000 - Date.now();
+      if (delay > 0) {
+        timers.push(setTimeout(() => showWarning(minutes), delay));
+      } else if (trialUntil - Date.now() > (minutes === 5 ? 60_000 : 0)) {
+        // Abriu já dentro da janela do marco: avisa uma vez agora.
+        showWarning(minutes);
+      }
+    }
+    return () => timers.forEach((timer) => clearTimeout(timer));
+  }, [playerModal.isOpen, isPremium, isTrialActive, trial.trialUntil, isDevEnvironment]);
 
   // Mesma tolerância p/ o Live aberto otimista durante o loading: se a
   // assinatura resolver SEM acesso e a sessão não tiver começado com
@@ -530,9 +575,9 @@ export default function App() {
       liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
       if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
-    }, 8000);
+    }, accessState === "unverified" ? 60000 : 8000);
     return () => window.clearTimeout(graceTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser]);
+  }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser, accessState]);
 
   // Logout/troca de conta/revogação derrubam Live E VOD na hora:
   // concessão do Live morre, listas/base somem, paywall não abre
@@ -1018,26 +1063,43 @@ export default function App() {
       if (viewStateTypeRef.current === 'admin') {
         return;
       }
+      // Aba oculta sem vídeo tocando não está "assistindo agora": pular
+      // economiza escrita no Firestore (e o onSnapshot que ela dispara
+      // em todos os aparelhos da conta). PiP/áudio em segundo plano
+      // continua contando; ao voltar pra tela, atualiza na hora abaixo.
+      if (typeof document !== "undefined" && document.hidden) {
+        const playing = Array.from(document.querySelectorAll("video")).some(
+          (v) => !v.paused && !v.ended && v.readyState > 2,
+        );
+        if (!playing) return;
+      }
+      // Presença + sessão do aparelho numa escrita só (antes eram dois
+      // updateDoc no mesmo documento a cada 3 min = dobro de writes e
+      // de snapshots propagados).
+      const nowIso = new Date().toISOString();
+      const device = buildDeviceSessionPayload();
+      const payload = {
+        ultimoAcesso: nowIso,
+        lastActive: nowIso,
+        [`devices.${device.id}`]: device,
+      };
       try {
-        const userRef = doc(db, "usuarios", currentUser.uid);
         // Usa updateDoc para não recriar documento se ele tiver sido excluído
-        await updateDoc(userRef, {
-          ultimoAcesso: new Date().toISOString(),
-          lastActive: new Date().toISOString()
-        });
-        registerDeviceSession(currentUser.uid);
+        await updateDoc(doc(db, "usuarios", currentUser.uid), payload);
       } catch (err) {
         try {
-          await updateDoc(doc(db, "users", currentUser.uid), {
-            ultimoAcesso: new Date().toISOString(),
-            lastActive: new Date().toISOString()
-          });
+          await updateDoc(doc(db, "users", currentUser.uid), payload);
         } catch(e){console.warn("Silenced error:", e);}
       }
     };
     updatePresence();
     const interval = setInterval(updatePresence, 3 * 60000); // A cada 3 minutos
-    return () => clearInterval(interval);
+    const onVisible = () => { if (!document.hidden) void updatePresence(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [currentUser]);
 
   // Carrega e atualiza a contagem de episódios novos das séries favoritas
@@ -1437,7 +1499,7 @@ export default function App() {
       });
       if (offline) {
         resolvedUrl = offline.url;
-        resolvedServerKey = "srv_mixdrop";
+        resolvedServerKey = "srv_download"; // cópia baixada, fonte honesta
       }
     }
 
@@ -1628,21 +1690,21 @@ export default function App() {
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'home' })}
             isActive={viewState.type === 'home' || viewState.type === 'provider'}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'home' || viewState.type === 'provider' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'home' || viewState.type === 'provider' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Início
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'movies' })}
             isActive={viewState.type === 'movies'}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'movies' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'movies' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Filmes
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'series' })}
             isActive={viewState.type === 'series'}
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all cursor-pointer ${viewState.type === 'series' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'series' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Séries
           </DesktopNavButton>
@@ -1650,7 +1712,7 @@ export default function App() {
             onClick={() => navigateTo({ type: 'live-tv' })}
             isActive={viewState.type === 'live-tv'}
             contentClassName="gap-1.5 lg:gap-2"
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-red-500 animate-pulse"></span>
             <span className="whitespace-nowrap">TV Ao Vivo</span>
@@ -1659,7 +1721,7 @@ export default function App() {
             onClick={() => navigateTo({ type: 'calendar' })}
             isActive={viewState.type === 'calendar'}
             contentClassName="gap-1 lg:gap-1.5"
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <CalendarDays className="w-3 h-3 lg:w-3.5 lg:h-3.5" />
             <span className="whitespace-nowrap">Calendário</span>
@@ -1668,7 +1730,7 @@ export default function App() {
             onClick={() => navigateTo({ type: 'downloads' })}
             isActive={viewState.type === 'downloads'}
             contentClassName="gap-1 lg:gap-1.5"
-            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-all flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-3 lg:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             <ArrowDownToLine className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-blue-400" />
             <span className="whitespace-nowrap">Downloads</span>
@@ -1734,7 +1796,7 @@ export default function App() {
           >
             <Bell className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
             {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg animate-pulse">
+              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
               </span>
             )}
@@ -1754,7 +1816,7 @@ export default function App() {
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs lg:text-sm cursor-pointer hover:scale-105 transition-all outline-none overflow-hidden ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
+            className={`w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs lg:text-sm cursor-pointer motion-safe:[@media(hover:hover)]:hover:scale-105 transition-[transform,border-color,box-shadow] motion-reduce:transition-none outline-none overflow-hidden ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
             title={viewState.type === 'profile' || viewState.type === 'favorites' ? 'Fechar Perfil' : 'Meu Perfil'}
           >
             {activeProfile.id === DEFAULT_PROFILE_ID && currentUser?.photoURL ? (
@@ -1785,7 +1847,7 @@ export default function App() {
           <button 
             tabIndex={0}
             onClick={() => navigateTo({ type: 'downloads' })}
-            className={`p-2 rounded-full border active:scale-95 transition-all shadow-md cursor-pointer ${
+            className={`p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
               viewState.type === 'downloads'
                 ? 'bg-blue-600/30 text-blue-400 border-blue-500/50 shadow-[0_0_12px_rgba(59,130,246,0.5)]'
                 : 'bg-[#161616]/90 backdrop-blur-md border-white/10 text-neutral-300 hover:text-white'
@@ -1805,12 +1867,12 @@ export default function App() {
               markAllNotificationsAsRead(notifs.map(n => n.id));
               setUnreadNotificationsCount(0);
             }}
-            className="relative p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white active:scale-95 transition-all shadow-md cursor-pointer"
+            className="relative p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
             title="Notificações de Episódios"
           >
             <Bell className="w-4 h-4" />
             {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg animate-pulse">
+              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
               </span>
             )}
@@ -1820,7 +1882,7 @@ export default function App() {
           <button
             tabIndex={0}
             onClick={() => setProfileSwitcherOpen(true)}
-            className="p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white active:scale-95 transition-all shadow-md cursor-pointer"
+            className="p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
             title={`Perfil: ${activeProfile.name} — trocar`}
             aria-label={`Trocar de perfil (atual: ${activeProfile.name})`}
           >
@@ -1831,7 +1893,7 @@ export default function App() {
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-9 h-9 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-all active:scale-95 outline-none overflow-hidden ${
+            className={`w-9 h-9 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-[transform,border-color,box-shadow] motion-reduce:transition-none motion-safe:active:scale-95 outline-none overflow-hidden ${
               viewState.type === 'profile' || viewState.type === 'favorites' 
                 ? 'border-white ring-2 ring-orange-500 shadow-[0_0_15px_rgba(234,88,12,0.8)] scale-105' 
                 : 'border-white/20 hover:border-orange-500'
@@ -1852,7 +1914,7 @@ export default function App() {
       <React.Suspense fallback={<PageLoading view={viewState.type} />}>
         {viewState.type === 'details' && viewState.id ? (
         <DetailsPage 
-          key={`details-${viewState.id}`}
+          key={`details-${viewState.itemData?.type || 'unknown'}-${viewState.id}`}
           itemId={Number(viewState.id)} 
           initialItem={viewState.itemData}
           onBack={handleBack} 
@@ -2011,22 +2073,34 @@ export default function App() {
       )}
 
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
-        <VirtualRemote isHidden={playerModal.isOpen || !!activeLiveChannel} />
+        <React.Suspense fallback={null}><VirtualRemote isHidden={playerModal.isOpen || !!activeLiveChannel} /></React.Suspense>
       )}
       
       {/* Auth & Paywall Modals (Carregados sob demanda) */}
-      <ProfileSwitcherModal isOpen={profileSwitcherOpen} onClose={() => setProfileSwitcherOpen(false)} />
+      {profileSwitcherOpen && (
+        <React.Suspense fallback={<DialogLoading onClose={() => setProfileSwitcherOpen(false)} />}>
+          <ProfileSwitcherModal isOpen={profileSwitcherOpen} onClose={() => setProfileSwitcherOpen(false)} />
+        </React.Suspense>
+      )}
       {isAuthModalOpen && (
         <React.Suspense fallback={null}>
           <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />
         </React.Suspense>
       )}
-      {isPaywallOpen && (
+      {(isPaywallOpen || paywallEverOpened) && (
         <React.Suspense fallback={null}>
           <PaywallModal isOpen={isPaywallOpen} onClose={() => setIsPaywallOpen(false)} />
         </React.Suspense>
       )}
       <GlobalErrorModal />
+      {trialWarning && (
+        <div
+          role="status"
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/85 border border-white/20 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
+        >
+          {trialWarning}
+        </div>
+      )}
       {kidsBlockedNotice && (
         <div
           role="alert"
@@ -2040,8 +2114,10 @@ export default function App() {
           <React.Suspense fallback={null}>
             <WhatsNewModal />
           </React.Suspense>
-          <FloatingDownloadWidget onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
-          <TravelExpiryBanner onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+          <React.Suspense fallback={null}>
+            <FloatingDownloadWidget onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+            <TravelExpiryBanner onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+          </React.Suspense>
         </>
       )}
 
@@ -2132,16 +2208,18 @@ export default function App() {
           )}
         </AnimatePresence></React.Suspense>
         
-        <BugFeedbackListener />
+        <React.Suspense fallback={null}><BugFeedbackListener /></React.Suspense>
 
         {/* Gate global de permissão de push: modal educativo na primeira visita
             (logado), respeita quem recusou — nunca re-pergunta. Oculto no painel
             admin (registro próprio pelo mascote) e em Smart TVs. */}
-        <NotificationPermissionGate
-          currentUser={currentUser}
-          isAuthInitialized={isAuthInitialized}
-          enabled={!isSmartTV && viewState.type !== 'admin'}
-        />
+        <React.Suspense fallback={null}>
+          <NotificationPermissionGate
+            currentUser={currentUser}
+            isAuthInitialized={isAuthInitialized}
+            enabled={!isSmartTV && viewState.type !== 'admin'}
+          />
+        </React.Suspense>
       </>
 
       {/* CSS Utility for hiding scrollbar while keeping functionality */}

@@ -861,17 +861,23 @@ export function toggleEpisodeWatched(seriesId: number | string, season: number, 
   return !current;
 }
 
-export function markSeasonWatched(seriesId: number | string, season: number, episodeCount: number, watched: boolean = true): void {
+export function markSeasonWatched(seriesId: number | string, season: number, episodeCount: number, watched: boolean = true, episodeNumbers?: number[]): void {
   if (!seriesId || !Number.isInteger(Number(season)) || Number(season) <= 0) return;
   const count = Math.floor(Number(episodeCount));
-  if (!Number.isFinite(count) || count <= 0) return;
+  // Números reais quando conhecidos: grade verificada pode ser não-contígua
+  // (ex.: 1, 2, 5) e só episódios lançados devem ser marcados — marcar
+  // 1..count acertava episódio sem fonte e episódio futuro.
+  const numbers = Array.isArray(episodeNumbers)
+    ? [...new Set(episodeNumbers.filter(n => Number.isInteger(n) && n > 0))]
+    : null;
+  if (numbers ? numbers.length === 0 : (!Number.isFinite(count) || count <= 0)) return;
   const profileId = readActiveProfileId();
   const store = getStore(profileId);
   const values = { ...store.values };
   const meta = { ...store.meta };
   const now = Date.now();
   const uid = auth?.currentUser?.uid;
-  for (let ep = 1; ep <= count; ep++) {
+  for (const ep of numbers ?? Array.from({ length: count }, (_, i) => i + 1)) {
     const key = makeEpisodeKey(seriesId, season, ep);
     values[key] = watched;
     meta[key] = { watched, updatedAt: now, uid: uid || undefined };
@@ -889,8 +895,15 @@ export function getSeasonWatchedCount(seriesId: number | string, season: number,
   return count;
 }
 
-export function isSeasonFullyWatched(seriesId: number | string, season: number, episodeCount: number): boolean {
-  if (!seriesId || episodeCount <= 0) return false;
+export function isSeasonFullyWatched(seriesId: number | string, season: number, episodeCount: number, episodeNumbers?: number[]): boolean {
+  if (!seriesId) return false;
+  if (Array.isArray(episodeNumbers)) {
+    const numbers = [...new Set(episodeNumbers.filter(n => Number.isInteger(n) && n > 0))];
+    if (numbers.length === 0) return false;
+    const { values } = getStore();
+    return numbers.every(ep => values[makeEpisodeKey(seriesId, season, ep)]);
+  }
+  if (episodeCount <= 0) return false;
   const { values } = getStore();
   const prefix = `${seriesId}_s${season}_e`;
   let maxWatchedEp = 0;

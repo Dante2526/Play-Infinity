@@ -150,7 +150,7 @@ test('VIP and WatchPlayer probes use exact episode adapters and verify media', a
     const data = await response.json();
     assert.equal(data.servers.srv_watchplay.state, 'unavailable');
     assert.equal(data.servers.srv_vip.state, 'available');
-    assert.equal(data.servers.srv_vip.audio, 'dub', 'VIP é dublado PT-BR e o health devolve o áudio');
+    assert.equal(data.servers.srv_vip.audio, 'unknown', 'VIP sem lang provado no HTML não afirma dublado (A1)');
   } finally { global.fetch = nativeFetch; }
 });
 

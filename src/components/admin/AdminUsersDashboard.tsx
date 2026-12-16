@@ -28,7 +28,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
           <span className="font-semibold">Contas Criadas</span>
         </div>
         {loadingUsers ? (
-          <div className="h-10 min-w-[48px] w-12 bg-white/10 rounded-xl animate-pulse my-0.5" />
+          <div className="h-10 min-w-[48px] w-12 bg-white/10 rounded-xl motion-safe:animate-pulse my-0.5" />
         ) : (
           <div className="min-w-[48px] w-fit text-center text-4xl font-black text-white whitespace-nowrap">{stats.total}</div>
         )}
@@ -44,7 +44,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
           <span className="font-semibold">Assinaturas Ativas</span>
         </div>
         {loadingUsers ? (
-          <div className="h-10 min-w-[48px] w-12 bg-green-500/20 rounded-xl animate-pulse my-0.5" />
+          <div className="h-10 min-w-[48px] w-12 bg-green-500/20 rounded-xl motion-safe:animate-pulse my-0.5" />
         ) : (
           <div className="min-w-[48px] w-fit text-center text-4xl font-black text-green-400 whitespace-nowrap">{stats.active}</div>
         )}
@@ -60,7 +60,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
           <span className="font-semibold">Inativas / Atrasadas</span>
         </div>
         {loadingUsers ? (
-          <div className="h-10 min-w-[48px] w-12 bg-red-500/20 rounded-xl animate-pulse my-0.5" />
+          <div className="h-10 min-w-[48px] w-12 bg-red-500/20 rounded-xl motion-safe:animate-pulse my-0.5" />
         ) : (
           <div className="min-w-[48px] w-fit text-center text-4xl font-black text-red-400 whitespace-nowrap">{stats.inactive}</div>
         )}
@@ -78,7 +78,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
         <div className="absolute top-0 right-0 w-32 h-32 bg-orange-500/10 rounded-full blur-3xl -mr-10 -mt-10 pointer-events-none"></div>
         <div className="flex items-center justify-between mb-4 text-white/90">
           <div className="flex items-center gap-3">
-            <div className="p-3 bg-orange-500 text-white rounded-[18px] shadow-lg animate-pulse">
+            <div className="p-3 bg-orange-500 text-white rounded-[18px] shadow-lg motion-safe:animate-pulse">
               <Activity className="w-6 h-6" />
             </div>
             <span className="font-bold text-lg">Assistindo Agora</span>
@@ -88,13 +88,13 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
           </div>
         </div>
         {loadingUsers ? (
-          <div className="h-12 min-w-[48px] w-12 bg-orange-500/20 rounded-xl animate-pulse my-0.5" />
+          <div className="h-12 min-w-[48px] w-12 bg-orange-500/20 rounded-xl motion-safe:animate-pulse my-0.5" />
         ) : (
           <div className="min-w-[48px] w-fit text-center text-5xl font-black text-white drop-shadow-md whitespace-nowrap">{stats.watchingNow}</div>
         )}
         <p className="text-orange-200/60 text-sm mt-2 font-medium flex items-center gap-2">
           <span className="relative flex h-2 w-2 ml-1">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+            <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
           </span>
           Ativos nos últimos 5 minutos
@@ -110,7 +110,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
           <span className="font-semibold">Aparelhos Conectados</span>
         </div>
         {loadingUsers ? (
-          <div className="h-10 min-w-[48px] w-12 bg-cyan-500/20 rounded-xl animate-pulse my-0.5" />
+          <div className="h-10 min-w-[48px] w-12 bg-cyan-500/20 rounded-xl motion-safe:animate-pulse my-0.5" />
         ) : (
           <div className="min-w-[48px] w-fit text-center text-4xl font-black text-cyan-400 whitespace-nowrap">{stats.totalDevices}</div>
         )}

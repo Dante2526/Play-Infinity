@@ -88,5 +88,5 @@ test('useProgressScrubber preserva previews, seek absoluto com resume e transiç
   assert.match(scrubber, /window\.addEventListener\("touchmove", handleGlobalTouchMove, \{ passive: false \}\)/);
   // Seek otimista continua atualizando o playerStatus na skin e agora
   // também abre o estado de seek otimista (cobertura sem spinner).
-  assert.match(skin, /onSeekOptimistic: \(time\) => \{\s*beginOptimisticSeek\("scrub", currentTimeRef\.current, time, !playerStatus\.paused\);\s*setPlayerStatus\(\(p\) => \(\{ \.\.\.p, currentTime: time \}\)\);/);
+  assert.match(skin, /onSeekOptimistic: \(time\) => \{\s*if \(watchPartyGuestRef\.current\) return;\s*beginOptimisticSeek\("scrub", currentTimeRef\.current, time, !playerStatus\.paused\);\s*setPlayerStatus\(\(p\) => \(\{ \.\.\.p, currentTime: time \}\)\);/);
 });

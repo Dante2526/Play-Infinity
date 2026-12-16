@@ -47,6 +47,10 @@ export function useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayM
     }
 
     const currentMovieId = tmdbId || (resolvedId && !resolvedId.startsWith('tt') ? Number(resolvedId) : null);
+    // Troca de filme sem desmontar: continuação do anterior sai já —
+    // senão o card/tela de fim do novo oferecia ele mesmo (A->B mantinha
+    // nextMovieInfo=B até a busca da continuação de B resolver).
+    setNextMovieInfo(null);
     if (!currentMovieId) return;
 
     let isMounted = true;
@@ -64,6 +68,14 @@ export function useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayM
             const cIdx = parts.findIndex((p: any) => p.id === Number(currentMovieId));
             if (cIdx !== -1 && cIdx < parts.length - 1) {
               const nextPart = parts[cIdx + 1];
+              // Sequência anunciada e ainda não lançada não tem fonte:
+              // oferecer o card só terminava em erro de reprodução.
+              const releaseDate = String(nextPart.release_date || '');
+              if (/^\d{4}-\d{2}-\d{2}$/.test(releaseDate) &&
+                  releaseDate > new Date().toISOString().slice(0, 10)) {
+                if (isMounted) setNextMovieInfo(null);
+                return;
+              }
               const nextDetails = await getDetails(nextPart.id, 'movie').catch(() => null);
               if (isMounted) {
                 setNextMovieInfo({
@@ -130,7 +142,7 @@ export function useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayM
         0,
         false,
         movie.poster_path ? `https://image.tmdb.org/t/p/w500${movie.poster_path}` : undefined,
-        movie.backdrop_path ? `https://image.tmdb.org/t/p/original${movie.backdrop_path}` : undefined,
+        movie.backdrop_path ? `https://image.tmdb.org/t/p/w1280${movie.backdrop_path}` : undefined,
         movie.poster_path ? `https://image.tmdb.org/t/p/w500${movie.poster_path}` : undefined,
         false,
         selectedServerKey

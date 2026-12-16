@@ -319,7 +319,8 @@ test('fiação modal: kids no switchTitle, offline countdown/cache, guest', () =
   assert.match(modal, /não está disponível no perfil criança/);
   assert.doesNotMatch(modal, /if \(!isOpen \|\| !isSeries \|\| error \|\| isOfflineMediaRef\.current\) return;/);
   assert.match(modal, /readEpisodeSegmentsCache\(markerQuery\)/);
-  assert.match(modal, /offlineIndex,/);
+  // Rodada reprodução 2026-12-15: índice offline presente mesmo vazio ({} = sem próximo baixado, nunca alvo online)
+  assert.match(modal, /offlineIndex: offlineIndex \?\? \{\}/);
   assert.match(modal, /handleSeasonChange\(target\.season, target\.episode\)/);
   assert.match(modal, /onOfflineEpisode:/);
   assert.match(modal, /watchPartyGuest=\{watchParty\.role === "guest"\}/);
