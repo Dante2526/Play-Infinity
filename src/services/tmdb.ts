@@ -792,7 +792,8 @@ export function mergeSimilarResults(
 // HBO / Max: network 49 / 3186, provider 1899 / 384
 // Amazon Prime: network 1024, provider 119
 // Apple TV+: network 2552, provider 350
-// Globoplay: network 3290, provider 307
+// Globoplay: network 3290 (originais) + 60 TV Globo (novelas — Avenida
+// Brasil/Vale Tudo são network 60, sem o 60 o card não mostra novela), provider 307
 export const getProviderSeries = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number, releaseDateGte?: string): Promise<TMDBResponse> => {
   let networkId: number | string = 213; // default Netflix
   const p = provider.toLowerCase();
@@ -810,7 +811,7 @@ export const getProviderSeries = async (provider: string, page: number = 1, sort
   } else if (p.includes('paramount')) {
     networkId = 4330;
   } else if (p.includes('globo')) {
-    networkId = 3290;
+    networkId = '60|3290'; // TV Globo (novelas) + Globoplay (originais)
   }
 
   let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${sortBy}&page=${page}&with_networks=${networkId}&watch_region=BR`;

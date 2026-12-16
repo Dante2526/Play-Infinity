@@ -5,24 +5,13 @@ import { doc, updateDoc, increment, collection, query, orderBy, limit, getDocs }
 import { seasonAvailabilityCache } from "../utils/caches";
 import { db } from "../../server";
 import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit } from "../utils/helpers";
-import { WatchedItem, mostWatchedMemoryCache, getMostWatched, scheduleAsyncSaveMostWatched } from "../services/mostWatched";
-import { cleanMostWatchedTitle, hasEpisodeSuffix, isRealMostWatchedArtwork } from "../../src/services/mostWatchedLogic";
+import { WatchedItem, mostWatchedMemoryCache, getMostWatched, scheduleAsyncSaveMostWatched, syncMostWatchedFromDisk, MAX_MOST_WATCHED_ITEMS } from "../services/mostWatched";
+import { customStreamStore, type CustomStreamItem } from "../services/customStreams";
+import { cleanMostWatchedTitle, hasEpisodeSuffix, isRealMostWatchedArtwork, findMostWatchedMatch, trimMostWatchedItems, mostWatchedKey } from "../../src/services/mostWatchedLogic";
 import { verifyWatchPlayerHtmlStreamVerdict } from "./encontreiLookup";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { readTextWithCap } from "../utils/httpSecurity";
 
-interface StreamItem {
-  id: string;
-  title: string;
-  type: "movie" | "series";
-  season?: number;
-  episode?: number;
-  playerUrl: string;
-  imageUrl?: string;
-  createdAt: string;
-}
-
-const customStreams: StreamItem[] = [];
 const episodesAvailabilityCache = new Map<string, { timestamp: number; episodes: number[] }>();
 const episodesAvailabilityInflight = new Map<string, Promise<{ episodes: number[]; complete: boolean }>>();
 const EPISODES_CACHE_TTL = 30 * 60 * 1000; // 30 minutos
@@ -96,8 +85,9 @@ const router = Router();
       });
     }
 
-    const newItem: StreamItem = {
-      id: "custom-" + Date.now(),
+    const newItem: CustomStreamItem = {
+      // UUID: Date.now() colidia no mesmo ms (e entre os 2 workers PM2).
+      id: "custom-" + crypto.randomUUID(),
       title: String(title).slice(0, 150),
       type: type === "movie" ? "movie" : "series",
       season: season ? Number(season) : undefined,
@@ -107,14 +97,18 @@ const router = Router();
       createdAt: new Date().toISOString(),
     };
 
-    customStreams.unshift(newItem);
+    // Store compartilhado/persistente entre workers (data/custom-streams.json),
+    // com deduplicação e teto — array em memória sumia no outro worker/restart.
+    const stored = customStreamStore.add(newItem);
 
-    console.log(`[Webhook] Novo item recebido com sucesso: ${newItem.title} (${newItem.type})`);
+    console.log(`[Webhook] Novo item recebido com sucesso: ${stored.item.title} (${stored.item.type})`);
 
-    return res.status(201).json({
+    return res.status(stored.inserted ? 201 : 200).json({
       success: true,
-      message: "Episódio adicionado e disponível instantaneamente!",
-      item: newItem,
+      message: stored.inserted
+        ? "Episódio adicionado e disponível instantaneamente!"
+        : "Episódio já existia e foi atualizado.",
+      item: stored.item,
     });
   });
 
@@ -122,7 +116,7 @@ const router = Router();
   router.get("/api/custom-episodes", (_req, res) => {
     res.json({
       success: true,
-      items: customStreams,
+      items: customStreamStore.list(),
     });
   });
 
@@ -146,7 +140,12 @@ const router = Router();
   // API 3.6: Registrar reprodução iniciada por um usuário (Protegido por rate-limit e sanitização)
   router.post("/api/track-play", (req, res) => {
     try {
-      const clientIp = ((req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim()) || req.socket.remoteAddress || "127.0.0.1";
+      // req.ip com trust proxy=1 (server.ts): o Express só confia no
+      // hop do Nginx e devolve o IP real que ele anexou. Ler o
+      // x-forwarded-for bruto pegava o primeiro valor, que o cliente
+      // forja à vontade — anti-inflação contornável trocando o header.
+      const clientIp = String(req.ip || req.socket.remoteAddress || "127.0.0.1")
+        .replace(/^::ffff:/i, "");
       const { tmdbId, imdbId, title, type, imageUrl, backdropUrl, posterUrl, quality, playerUrl } = req.body;
 
       // 1. Sanitização e validação de título. Título de episódio
@@ -187,13 +186,21 @@ const router = Router();
       const safeImageUrl = safeBackdropUrl || art(imageUrl) || safePosterUrl;
       const safePlayerUrl = sanitizeString(playerUrl, 500);
 
+      // Cluster PM2: adota o que o outro worker já persistiu antes de
+      // incrementar, pra views não divergirem entre workers.
+      syncMostWatchedFromDisk();
       // Identidade é tipo+TMDB (filme e série com mesmo TMDB ID nunca
       // colidem; título/id soltos não fundem títulos diferentes).
-      let existing = mostWatchedMemoryCache.find(
-        (it) => it.type === safeType && Number(it.tmdbId || it.id) === safeTmdbId
+      // Legado sem type só é adotado com ID+título batendo.
+      let existing = findMostWatchedMatch(
+        mostWatchedMemoryCache, safeType, safeTmdbId, cleanTitle,
       );
 
       if (existing) {
+        // Adoção do legado: grava tipo/ID canônicos sem perder views.
+        existing.type = safeType;
+        existing.tmdbId = safeTmdbId;
+        existing.id = safeTmdbId;
         // Incrementa view apenas se passou da janela de cooldown do IP (anti-flood)
         if (rateCheck.shouldIncrement) {
           existing.views += 1;
@@ -226,10 +233,16 @@ const router = Router();
         mostWatchedMemoryCache.push(newItem);
         existing = newItem;
 
-        // Limite máximo de 100 títulos no cache em RAM para evitar estouro de memória
-        if (mostWatchedMemoryCache.length > 100) {
-          mostWatchedMemoryCache.sort((a, b) => b.views - a.views);
-          mostWatchedMemoryCache.splice(100);
+        // Teto de 100 sem congelar a lista: o título que acabou de
+        // entrar (1 view) é protegido e quem sai é o menor views/
+        // mais antigo. Sort+splice puro removia justamente o novo.
+        if (mostWatchedMemoryCache.length > MAX_MOST_WATCHED_ITEMS) {
+          const kept = trimMostWatchedItems(
+            mostWatchedMemoryCache,
+            MAX_MOST_WATCHED_ITEMS,
+            new Set([mostWatchedKey(newItem)]),
+          );
+          mostWatchedMemoryCache.splice(0, mostWatchedMemoryCache.length, ...kept);
         }
       }
 

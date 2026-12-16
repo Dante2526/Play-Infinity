@@ -37,6 +37,8 @@ interface SkinVerticalSlidersProps {
   playerStatus: NetflixPlayerStatus;
   setPlayerStatus: React.Dispatch<React.SetStateAction<NetflixPlayerStatus>>;
   sendCommand: (command: Record<string, any>) => void;
+  autoplayMutedBanner?: boolean;
+  setAutoplayMutedBanner?: (v: boolean) => void;
 }
 
 export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
@@ -62,6 +64,8 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
   playerStatus,
   setPlayerStatus,
   sendCommand,
+  autoplayMutedBanner = false,
+  setAutoplayMutedBanner,
 }: SkinVerticalSlidersProps) {
   // Unico controle/feedback de brilho e volume: sem HUD central duplicado.
   // Gesto vertical (touchHud) revela os proprios sliders mesmo com os
@@ -164,8 +168,11 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
         type="button"
         onClick={(e) => {
           e.stopPropagation();
-          const newMuted = !playerStatus.muted;
+          // Banner de autoplay mudo é mudo real mesmo se muted local ainda
+          // não sincronizou: toggle desmuta e limpa o banner (item 5).
+          const newMuted = !(playerStatus.muted || autoplayMutedBanner);
           sendCommand({ type: "SET_MUTED", muted: newMuted });
+          if (!newMuted) setAutoplayMutedBanner?.(false);
           setPlayerStatus((p) => ({ ...p, muted: newMuted }));
         }}
         aria-label={playerStatus.muted ? "Desmutar áudio" : "Mutar áudio"}

@@ -153,31 +153,58 @@ export type WatchPlayerStreamVerdict = "live" | "dead" | "unknown";
  * daqui é prova SERVER-SIDE (fetch da VPS, mesmo egress de quem assina);
  * quem prova o caminho do cliente é a reprodução via /api/watch-hls.
  */
+const WATCH_STREAM_URL_RE = /url\s*:\s*["'](\/api\/watch-hls\?[^"']+|https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i;
+
+/** A página carrega uma URL de stream do player? (estrutura, não texto solto) */
+export function watchPlayerHtmlHasStreamUrl(html: string): boolean {
+  return Boolean(html && WATCH_STREAM_URL_RE.test(html));
+}
+
+/**
+ * Página de ausência/login do WatchPlayer — só decide quando NÃO há URL
+ * de stream na página. Frase solta ("série não encontrada", "404" num
+ * script/id) numa página que carrega o player NÃO prova ausência: quem
+ * decide é o veredito do stream (playlist 404/410 = dead, transitório =
+ * unknown). Sem stream, a frase é só o rótulo do motivo — a ausência já
+ * está provada pela falta da URL.
+ */
+export function isWatchPlayerUnavailablePage(content: string, url: string, status: number): boolean {
+  if (status === 404 || status === 410) return true;
+  if (status >= 400) return false; // 401/403/429/5xx: inconclusivo, não ausência
+  if (watchPlayerHtmlHasStreamUrl(content || "")) return false;
+  const lowerUrl = (url || "").toLowerCase();
+  if (lowerUrl.includes("/login") || lowerUrl.includes("/admin") || lowerUrl.includes("/painel")) return true;
+  const lower = (content || "").toLowerCase();
+  return (
+    lower.includes("login-card") ||
+    lower.includes("login-page") ||
+    lower.includes("entrar • myplayer") ||
+    lower.includes("painel administrativo") ||
+    (lower.includes("myplayer") && (lower.includes("bem-vindo") || lower.includes("bem vindo"))) ||
+    lower.includes("série não encontrada") ||
+    lower.includes("serie não encontrada") ||
+    lower.includes("filme não encontrado") ||
+    lower.includes("acesso protegido por sessão segura")
+  );
+}
+
 export async function verifyWatchPlayerHtmlStreamVerdict(
   html: string,
   timeoutMs = 2200,
   opts: { proxyOrigin?: string; fetchImpl?: typeof fetch } = {}
 ): Promise<WatchPlayerStreamVerdict> {
-  if (!html || html.length < 300) return "dead";
-  const lower = html.toLowerCase();
-  if (
-    lower.includes("404") ||
-    lower.includes("login-card") ||
-    lower.includes("login-page") ||
-    lower.includes("não encontrado") ||
-    lower.includes("série não encontrada") ||
-    lower.includes("filme não encontrado")
-  ) {
-    return "dead";
-  }
-
+  if (!html) return "dead";
+  // Sem o pré-filtro por substring ("404"/"não encontrado" em qualquer
+  // lugar da página): ele matava página viva cujo script/id continha a
+  // frase. Estrutura manda — sem URL de stream é dead; com URL, o
+  // status/corpo da playlist decide (404/410 dead, transitório unknown).
   // O HTML que o playback-health busca já vem REESCRITO: a URL assinada
   // virou token relativo (/api/watch-hls?tok=...). O regex antigo só
   // aceitava URL absoluta, então todo Watch provado caía em "dead" e a
   // presença era apagada. Token relativo prova pelo caminho do proxy
   // (proxyOrigin local) ou, sem origem, pelo upstream dentro do token
   // autêntico — a assinatura nunca sai daqui (sem log, sem retorno).
-  const match = html.match(/url\s*:\s*["'](\/api\/watch-hls\?[^"']+|https?:\\\/\\\/[^"']+|https?:\/\/[^"']+)["']/i);
+  const match = html.match(WATCH_STREAM_URL_RE);
   if (!match || !match[1]) return "dead";
   const found = match[1].replace(/\\\//g, "/").trim();
 

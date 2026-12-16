@@ -274,6 +274,10 @@ test('saimo-proxy-iframe?prefer=hls com título SÓ MP4 → cai pro MP4', async 
   const html = String(res._sent);
   assert.ok(html.includes('var isHls = false'), 'sem HLS no catálogo → video.src direto');
   assert.ok(html.includes('prefer=mp4'), 'prefer efetivo é mp4');
+  // T7E25: erro nativo transitório não pode trocar pra hls.js parsear
+  // MP4 como manifesto — família inexistente já nasce tentada.
+  assert.ok(html.includes('var triedHls = isHls || true'), 'só-MP4: retry HLS desligado');
+  assert.ok(html.includes('var triedNative = !isHls || false'), 'só-MP4: nativo é o caminho');
 });
 
 test('saimo-proxy-iframe?prefer=mp4 com título SÓ HLS → usa HLS', async () => {
@@ -283,6 +287,8 @@ test('saimo-proxy-iframe?prefer=mp4 com título SÓ HLS → usa HLS', async () =
   const html = String(res._sent);
   assert.ok(html.includes('var isHls = true'), 'sem MP4 no catálogo → hls.js');
   assert.ok(html.includes('prefer=hls'), 'prefer efetivo é hls');
+  assert.ok(html.includes('var triedNative = !isHls || true'), 'só-HLS: retry nativo desligado');
+  assert.ok(html.includes('var triedHls = isHls || false'), 'só-HLS: hls.js é o caminho');
 });
 
 // ---------------------------------------------------------------------------

@@ -41,6 +41,11 @@ const BLOCKS_DIR = path.dirname(BLOCKS_FILE);
 let _blocks: ServerBlock[] = [];
 let _blocksByTmdb: Map<number, Set<string>> = new Map(); // tmdbId → Set<serverKey>
 let _loaded = false;
+// Cluster PM2 (2 workers): sem sync, block criado num worker era
+// invisível no outro até restart — e um save do worker velho
+// ressuscitava block removido/apagava block novo. Sync por mtime+size.
+let _blocksDiskMtimeMs = 0;
+let _blocksDiskSize = -1;
 
 const ADMIN_TOKEN_HEADER = "x-admin-token";
 
@@ -89,6 +94,16 @@ function loadBlocks(): void {
     console.warn("[server-blocks] Falha ao carregar:", err);
     _blocks = [];
   }
+  rebuildBlocksIndex();
+  _loaded = true;
+  try {
+    const stat = fs.statSync(BLOCKS_FILE);
+    _blocksDiskMtimeMs = stat.mtimeMs;
+    _blocksDiskSize = stat.size;
+  } catch { /* próximo sync relê */ }
+}
+
+function rebuildBlocksIndex(): void {
   _blocksByTmdb.clear();
   for (const b of _blocks) {
     if (!_blocksByTmdb.has(b.tmdbId)) {
@@ -96,14 +111,28 @@ function loadBlocks(): void {
     }
     _blocksByTmdb.get(b.tmdbId)!.add(b.serverKey);
   }
-  _loaded = true;
 }
 
-/** Garante que o cache está carregado antes de qualquer operação */
-function ensureLoaded(): void {
+/**
+ * Garante cache carregado E sincronizado com o disco. force=true relê
+ * sempre (antes de mutar: POST/DELETE/PATCH partem do estado que o
+ * outro worker gravou, nunca da cópia velha deste).
+ */
+function ensureLoaded(force = false): void {
   if (!_loaded) {
     loadBlocks();
+    return;
   }
+  if (force) {
+    loadBlocks();
+    return;
+  }
+  try {
+    const stat = fs.statSync(BLOCKS_FILE);
+    if (stat.mtimeMs > _blocksDiskMtimeMs || stat.size !== _blocksDiskSize) {
+      loadBlocks();
+    }
+  } catch { /* arquivo ausente: mantém memória */ }
 }
 
 /**
@@ -140,7 +169,12 @@ function persistBlocks(): void {
     if (!fs.existsSync(BLOCKS_DIR)) {
       fs.mkdirSync(BLOCKS_DIR, { recursive: true });
     }
-    fs.writeFileSync(BLOCKS_FILE, JSON.stringify(_blocks.map(publicBlock), null, 2), "utf-8");
+    const tmpFile = `${BLOCKS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(_blocks.map(publicBlock), null, 2), "utf-8");
+    fs.renameSync(tmpFile, BLOCKS_FILE);
+    const stat = fs.statSync(BLOCKS_FILE);
+    _blocksDiskMtimeMs = stat.mtimeMs;
+    _blocksDiskSize = stat.size;
   } catch (err) {
     console.error("[server-blocks] Falha ao persistir:", err);
   }
@@ -286,7 +320,7 @@ router.post("/api/admin/server-blocks", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "contentType deve ser 'movie' ou 'series'" });
     }
 
-    ensureLoaded();
+    ensureLoaded(true);
 
     const id = `${tmdbId}_${serverKey}`;
     const newBlock: ServerBlock = {
@@ -337,7 +371,7 @@ router.delete("/api/admin/server-blocks/:id", async (req: Request, res: Response
       return res.status(400).json({ error: "id obrigatório" });
     }
 
-    ensureLoaded();
+    ensureLoaded(true);
 
     const before = _blocks.length;
     const removed = _blocks.find(b => b.id === id);
@@ -347,14 +381,7 @@ router.delete("/api/admin/server-blocks/:id", async (req: Request, res: Response
       return res.status(404).json({ error: "Block não encontrado" });
     }
 
-    // Rebuild índice por tmdbId (remoção)
-    _blocksByTmdb.clear();
-    for (const b of _blocks) {
-      if (!_blocksByTmdb.has(b.tmdbId)) {
-        _blocksByTmdb.set(b.tmdbId, new Set());
-      }
-      _blocksByTmdb.get(b.tmdbId)!.add(b.serverKey);
-    }
+    rebuildBlocksIndex();
 
     persistBlocks();
 
@@ -386,7 +413,7 @@ router.patch("/api/admin/server-blocks/:id", async (req: Request, res: Response)
     }
 
     const { reason } = req.body || {};
-    ensureLoaded();
+    ensureLoaded(true);
 
     const block = _blocks.find(b => b.id === id);
     if (!block) {

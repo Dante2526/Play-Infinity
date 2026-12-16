@@ -19,18 +19,25 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
   const select = async (query: any) => {
     const id = Number(query.id || 0), season = query.s === undefined ? undefined : Number(query.s), episode = query.e === undefined ? undefined : Number(query.e);
     if (query.id && (!Number.isInteger(id) || id < 1 || (season === undefined) !== (episode === undefined) || (season !== undefined && (!Number.isInteger(season) || season < 1 || season > 999 || !Number.isInteger(episode) || episode! < 1 || episode! > 9999)))) throw new Error('Invalid identity');
+    // Bloqueio do admin é por servidor (srv_byse), não por fileId: o pool
+    // só compara exclude com fileIds, então empurrar a chave pra exclude
+    // era silenciosamente ignorado. Checar antes de qualquer caminho
+    // (inclusive o prepared, que nem passa pelo pool) e como ausência
+    // definitiva (404), sem gastar discovery/resolução.
+    if (id && (await getBlockedServerKeysForTmdb(id)).has('srv_byse')) {
+      const error = new Error('BYSE blocked for this content');
+      (error as any).code = 'BYSE_NO_SOURCE';
+      throw error;
+    }
     if(query.prepared) {
       const media=deps.tickets().openMedia(String(query.prepared));
       const identity=`${season===undefined?'movie':'tv'}:${id}:${season===undefined?'':`${season}:${episode}`}`;
       if(!id||media.context!==identity||!allowedByseMediaUrl(media.url)||!media.fileId)throw Error('Invalid prepared source');
       return {fileId:media.fileId,m3u8:media.url,expiresAt:Date.now()+30000,source:'prepared'};
     }
+    // Exclude continua sendo por fileId (cópia morta que o cliente já
+    // tentou); bloqueio de servidor foi tratado acima.
     const exclude = String(query.exclude || '').split(',').filter(Boolean);
-    // Adiciona servidores bloqueados pelo admin para este tmdbId
-    if (id) {
-      const blocked = await getBlockedServerKeysForTmdb(id);
-      for (const key of blocked) exclude.push(key);
-    }
     const name = String(query.name || '').slice(0,160);
     let sources = id ? await deps.sources(id, season, episode, name) : [{ fileId: String(query.fileId || ''), audio: 'Dublado', source: 'direct' as const }];
     // Sem nenhuma fonte já na 1ª passada: a discovery acabou de scrapear
@@ -77,14 +84,23 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       const renewalIdentity=new URLSearchParams(identity);renewalIdentity.delete('fileId');
       const renewal = '/api/byse-resolve?' + renewalIdentity;
       // Bounded renewals on manifest failure/expiry: at most 8 per session with
-      // a 30s cooldown between attempts, so a long film can renew on each
-      // expiry without looping on a dead source. A guard timer covers the
-      // renewed manifest never producing loadedmetadata: without it, the
-      // fatal swallowed while renewing would leave an endless spinner.
-      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var renewalCount = 0; var lastRenewalAt = 0; var renewalGuardTimer = null; var currentFileId = ${JSON.stringify(resolved.fileId)};`);
+      // a 30s cooldown, so a long film can renew on each expiry without
+      // looping on a dead source. A guard timer covers the renewed manifest
+      // never producing loadedmetadata: without it, the fatal swallowed
+      // while renewing would leave an endless spinner.
+      // Renewal FAILURE (fetch catch / guard expiry) must go straight to
+      // the modal fallback, never re-enter the renewal gate: the fetch
+      // deadline is 45s and the cooldown is 30s from attempt start, so a
+      // timed-out renewal re-entering reportFatal always found the
+      // cooldown already elapsed and renewed again — up to 8 cycles
+      // (~6min) with no WATCHPLAY_ERROR. renewalFailedFatal latches that
+      // direct path. On success the cooldown restarts at loadedmetadata,
+      // so a renewed source dying right after a slow fetch also falls
+      // back instead of immediately renewing again.
+      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var renewalCount = 0; var lastRenewalAt = 0; var renewalGuardTimer = null; var renewalFailedFatal = false; var currentFileId = ${JSON.stringify(resolved.fileId)};`);
       html = html.replace('function reportFatal(reason, resume) {', `function reportFatal(reason, resume) {
         if (renewing || fatalReported) return;
-        if (renewalCount < 8 && (!lastRenewalAt || Date.now() - lastRenewalAt >= 30000)) {
+        if (!renewalFailedFatal && renewalCount < 8 && (!lastRenewalAt || Date.now() - lastRenewalAt >= 30000)) {
           renewalCount++; renewalAttempted = true; lastRenewalAt = Date.now();
           var position=resume ? pausedPosition : (v.currentTime||pausedPosition||initialSeek||0);
           desiredPaused = resume ? false : v.paused; renewing=true;
@@ -97,6 +113,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
             var onMeta=function(){
               if(settled)return; settled=true;
               if(renewalGuardTimer){clearTimeout(renewalGuardTimer);renewalGuardTimer=null;}
+              lastRenewalAt=Date.now();
               v.currentTime=position;renewing=false;pausedAt=null;
               if(!desiredPaused)v.play().catch(function(){});else v.pause();
             };
@@ -108,10 +125,10 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
             renewalGuardTimer=setTimeout(function(){
               if(settled)return; settled=true; renewalGuardTimer=null; renewing=false;
               if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
-              reportFatal(reason, resume);
+              renewalFailedFatal=true; reportFatal(reason, resume);
             },15000);
             v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
-          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; v.play().catch(function(){}); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) reportFatal(reason); },6000); } } else { reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; v.play().catch(function(){}); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);

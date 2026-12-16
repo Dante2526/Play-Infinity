@@ -12,6 +12,103 @@ import { filterLivePlaylistLines, extractLiveMasterVariantUrl, resolveLiveSegmen
 // via caches importados (singletons em ../utils/caches).
 const router = Router();
 
+/** Duração alvo do segmento sintético de TS contínuo (ver abaixo). */
+export const CONTINUOUS_TS_SEGMENT_SECONDS = 6;
+/** Teto de bytes do segmento sintético (~11 Mbps × 6s): burst de
+ *  backlog do upstream não vira fragmento gigante na RAM do player. */
+export const CONTINUOUS_TS_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Corta um stream MPEG-TS CONTÍNUO (sem EOF: canal .ts/up.kiwi que só
+ * entrega bytes para sempre) num fragmento HLS finito.
+ *
+ * Sem o corte, a playlist sintética apontava o "segmento" para o
+ * stream infinito e o hls.js nunca completava o fragmento
+ * (fragLoadingTimeOut de 30s → retry → troca de servidor): o canal
+ * nunca tocava. Aqui o fragmento encerra limpo (EOF) após
+ * `maxMs` contados do PRIMEIRO byte (setup da conexão não conta;
+ * stream ao vivo entrega ~tempo real, então ~maxMs de mídia) ou
+ * `maxBytes`, o que vier primeiro — sempre em fronteira de pacote TS
+ * de 188 bytes quando o stream é TS de verdade (sync 0x47), para o
+ * demuxer não receber pacote partido. EOF natural do upstream antes
+ * do corte entrega tudo, inclusive o resto < 188 bytes.
+ *
+ * Só é aplicado a pedidos marcados `continuous_ts=1` (gerados pela
+ * própria playlist sintética): segmento real de playlist HLS, chave,
+ * init fMP4 etc. seguem o pipe integral de sempre.
+ */
+export function continuousTsSegmentChunks(
+  source: AsyncIterable<Buffer> & { destroy?: () => void },
+  options: {
+    maxMs?: number;
+    maxBytes?: number;
+    setTimer?: (fn: () => void, ms: number) => unknown;
+    clearTimer?: (handle: unknown) => void;
+  } = {},
+): AsyncGenerator<Buffer> {
+  return (async function* (): AsyncGenerator<Buffer> {
+  const maxMs = options.maxMs && options.maxMs > 0 ? options.maxMs : CONTINUOUS_TS_SEGMENT_SECONDS * 1000;
+  const maxBytes = options.maxBytes && options.maxBytes > 0 ? options.maxBytes : CONTINUOUS_TS_MAX_BYTES;
+  const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => {
+    const timer = setTimeout(fn, ms);
+    if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+    return timer;
+  });
+  const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as any));
+  const iterator = source[Symbol.asyncIterator]();
+  let pending: Buffer = Buffer.alloc(0);
+  let isTs: boolean | null = null;
+  let sent = 0;
+  let deadline: Promise<"timeout"> | null = null;
+  let deadlineTimer: unknown;
+  try {
+    for (;;) {
+      if (!deadline && isTs !== null) {
+        // Relógio só arma com o primeiro byte na mão.
+        deadline = new Promise<"timeout">((resolve) => {
+          deadlineTimer = setTimer(() => resolve("timeout"), maxMs);
+        });
+      }
+      const next = deadline
+        ? await Promise.race([
+            iterator.next().then((result) => ({ kind: "chunk" as const, result })),
+            deadline.then(() => ({ kind: "timeout" as const, result: null })),
+          ])
+        : { kind: "chunk" as const, result: await iterator.next() };
+      if (next.kind === "timeout") break; // fragmento fecha limpo; próximo abre upstream fresco
+      const result = next.result as IteratorResult<Buffer>;
+      if (result.done) {
+        if (pending.length > 0) yield pending; // EOF natural: entrega o resto
+        return;
+      }
+      const chunk = Buffer.isBuffer(result.value) ? result.value : Buffer.from(result.value as any);
+      if (chunk.length === 0) continue;
+      if (isTs === null) isTs = chunk[0] === 0x47;
+      pending = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+      // TS: só pacotes inteiros de 188. Não-TS: repassa como veio.
+      let flushable = isTs ? pending.length - (pending.length % 188) : pending.length;
+      const room = maxBytes - sent;
+      if (flushable > room) {
+        flushable = isTs ? room - (room % 188) : room;
+        if (flushable > 0) yield pending.subarray(0, flushable);
+        break;
+      }
+      if (flushable > 0) {
+        yield pending.subarray(0, flushable);
+        sent += flushable;
+        pending = pending.subarray(flushable);
+      }
+      if (sent >= maxBytes) break;
+    }
+  } finally {
+    if (deadlineTimer !== undefined) clearTimer(deadlineTimer);
+    // Corte/timeout/erro/cliente fechou: não seguir baixando o canal.
+    try { source.destroy?.(); } catch {}
+    try { void iterator.return?.(); } catch {}
+  }
+  })();
+}
+
   // ==========================================
   // API TV AO VIVO: PROXY HLS ANTI-CORS & CATÁLOGO DE CANAIS
   // ========================================================
@@ -472,14 +569,26 @@ const router = Router();
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-        const seq = Math.floor(Date.now() / 4000);
+        // O upstream é TS contínuo sem EOF: cada "segmento" é um corte
+        // finito dele (continuous_ts=1 → continuousTsSegmentChunks),
+        // senão o fragmento nunca completa no player. Dois segmentos
+        // na janela: o hls.js carrega o próximo assim que o anterior
+        // fecha (~6s de download em tempo real), então a emenda fica
+        // perto da borda ao vivo em vez de esperar o reload da
+        // playlist. Sequência avança no mesmo passo do EXTINF
+        // (antes: seq a cada 4s com EXTINF 6 — SN pulava/repetia).
+        // 6000ms = CONTINUOUS_TS_SEGMENT_SECONDS (literal p/ o bloco
+        // seguir autossuficiente, como era antes do corte).
+        const seq = Math.floor(Date.now() / 6000);
         const manifest = [
           "#EXTM3U",
           "#EXT-X-VERSION:3",
           "#EXT-X-TARGETDURATION:6",
           `#EXT-X-MEDIA-SEQUENCE:${seq}`,
-          "#EXTINF:6.0,",
-          `/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}${agenteParam}${typeof req.query.referer === "string" ? `&referer=${encodeURIComponent(req.query.referer)}` : ""}&sig=${signProxyUrl(finalUrl)}&is_segment=true&_ts=${Date.now()}`
+          ...[seq, seq + 1].flatMap((segmentSeq) => [
+            "#EXTINF:6.0,",
+            `/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}${agenteParam}${typeof req.query.referer === "string" ? `&referer=${encodeURIComponent(req.query.referer)}` : ""}&sig=${signProxyUrl(finalUrl)}&is_segment=true&continuous_ts=1&_ts=${segmentSeq}`,
+          ]),
         ].join("\n");
         return res.send(manifest);
       }
@@ -492,14 +601,29 @@ const router = Router();
         // extensão decide quando o upstream mascara o Content-Type.
         finalContentType = resolveLiveSegmentContentType(finalUrl, contentType);
       }
+      // Corte finito SÓ do segmento sintético de TS contínuo
+      // (continuous_ts=1, gerado pela playlist acima). Arquivo finito
+      // com Content-Length dentro do teto entrega inteiro como antes;
+      // sem tamanho (chunked ao vivo) ou gigante, corta em ~6s/8MB
+      // p/ o fragmento completar. Segmento real de playlist HLS não
+      // traz a marca e segue integral — canal que funciona não muda.
+      const isContinuousTsSegment =
+        isExplicitSegment &&
+        req.query.continuous_ts === "1" &&
+        !(upstreamContentLength > 0 && upstreamContentLength <= CONTINUOUS_TS_MAX_BYTES);
       res.setHeader("Content-Type", finalContentType);
-      res.setHeader("Cache-Control", "public, max-age=60, immutable");
+      res.setHeader(
+        "Cache-Control",
+        isContinuousTsSegment ? "no-cache, no-store, must-revalidate" : "public, max-age=60, immutable",
+      );
 
       if (upstreamText !== null) {
         return res.send(Buffer.from(upstreamText, "utf-8"));
       } else if (sniffedPassthroughStream || upstreamRes.body) {
-        // Transmite o segmento de vídeo de forma contínua e eficiente sem cortes artificiais
-        const stream = sniffedPassthroughStream || Readable.fromWeb(upstreamRes.body as any);
+        const upstreamStream = sniffedPassthroughStream || Readable.fromWeb(upstreamRes.body as any);
+        const stream = isContinuousTsSegment
+          ? Readable.from(continuousTsSegmentChunks(upstreamStream as AsyncIterable<Buffer> & { destroy?: () => void }))
+          : upstreamStream;
         // Idle-timeout + erro da origem + fechamento do cliente:
         // pipe() puro pendurava resposta/socket em stall/reset.
         pipeUpstreamToResponse(stream, res, { idleMs: 15000 });

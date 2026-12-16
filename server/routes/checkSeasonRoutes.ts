@@ -1,7 +1,40 @@
 import { Router } from "express";
 import { seasonAvailabilityCache, seasonAvailabilityCacheTtlMs, watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
-import { checkVipSeason, checkVizerSeason, getEncontreiSeasonEpisodes, verifyWatchPlayerHtmlHasLiveStream } from "./encontreiLookup";
-import { readTextWithCap } from "../utils/httpSecurity";
+import { getEncontreiSeasonEpisodes } from "../services/catalogueStore";
+import { isWatchPlayerUnavailablePage, verifyWatchPlayerHtmlStreamVerdict } from "../services/playbackChecks";
+import { classifyHttpFailureStatus, readTextWithCap } from "../utils/httpSecurity";
+
+/**
+ * Catálogo local só é DEFINITIVO (front pode ocultar episódio) quando
+ * cobre TODOS os episódios pedidos 1..count. Catálogo vazio ou com
+ * tamanho >= count mas buraco no meio (ex.: 1–24,27,28 p/ count=26)
+ * NÃO prova ausência do que falta — outro servidor pode ter (foi o
+ * caso Hora de Aventura T7E25/E26, só no Saimo). Tamanho não é cobertura.
+ */
+export function checkSeasonCatalogVerified(catalog: Iterable<number>, count: number): boolean {
+  if (!Number.isInteger(count) || count < 1) return false;
+  const set = new Set(catalog);
+  for (let ep = 1; ep <= count; ep++) {
+    if (!set.has(ep)) return false;
+  }
+  return true;
+}
+
+/**
+ * Alvos de sondagem: só episódios pedidos que o catálogo NÃO tem.
+ * Episódio já no catálogo entra na resposta pela união — sondar ele
+ * de novo no upstream era fan-out puro (temporada de 26 com 24 no
+ * catálogo gerava 26 fetches Watch + verificações de stream p/ provar
+ * 2). Agora gera 2.
+ */
+export function checkSeasonProbeTargets(catalog: Iterable<number>, count: number): number[] {
+  const set = new Set(catalog);
+  const targets: number[] = [];
+  for (let ep = 1; ep <= count; ep++) {
+    if (!set.has(ep)) targets.push(ep);
+  }
+  return targets;
+}
 
 // Extraído de videoScrapers.ts (Fase 3 da refatoração, sem mudança de
 // comportamento). O watchPlayerWorkingPrefixCache é o singleton de
@@ -15,7 +48,7 @@ const router = Router();
 export const CHECK_SEASON_DEADLINE_MS = 25000;
 // Dedup inflight por episódio: viewers simultâneos da mesma temporada
 // compartilham o probe de cada episódio em vez de multiplicar fetches.
-const checkEpisodeInflight = new Map<string, Promise<boolean>>();
+const checkEpisodeInflight = new Map<string, Promise<boolean | null>>();
 
   // API 6.5: Verificação Real de Disponibilidade de Episódios por Temporada
   // Usada pelo front-end (src/services/episodeAvailability.ts) para esconder da grade de
@@ -47,6 +80,7 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
           id: tmdbId,
           season,
           availableEpisodes: cached.episodes,
+          inconclusiveEpisodes: cached.inconclusiveEpisodes || [],
           totalAvailable: cached.episodes.length,
           cached: true,
           // Preserva a origem do resultado: sondagem parcial em cache NÃO
@@ -71,28 +105,35 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
       }
 
       // Se o catálogo não tem NENHUM episódio para esta temporada, retorna vazio imediatamente
-      // (evita false positives de live checks que ignoram o parâmetro 'season')
+      // (evita false positives de live checks que ignoram o parâmetro 'season'
+      // e o fan-out de sondar a temporada inteira). Mas catálogo vazio NÃO
+      // é prova de ausência — outro servidor pode ter a temporada — então
+      // verifiedFromCatalog=false e tudo inconclusivo: o front mantém a
+      // grade do TMDB visível em vez de esconder episódio que existe.
       if (catalogEpisodeNumbers.size === 0) {
+        const inconclusiveEpisodes = checkSeasonProbeTargets(catalogEpisodeNumbers, count);
         // Negativo do catálogo: TTL curto (a temporada pode entrar no
         // catálogo a qualquer momento), não os 20 min do resultado completo.
         seasonAvailabilityCache.set(
           cacheKey,
-          { episodes: [], timestamp: Date.now(), verifiedFromCatalog: true },
-          { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: 0, requestedCount: count, verifiedFromCatalog: true }) }
+          { episodes: [], inconclusiveEpisodes, timestamp: Date.now(), verifiedFromCatalog: false },
+          { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: 0, requestedCount: count, verifiedFromCatalog: false }) }
         );
         return res.json({
           success: true,
           id: tmdbId,
           season,
           availableEpisodes: [],
+          inconclusiveEpisodes,
           totalAvailable: 0,
           cached: false,
-          verifiedFromCatalog: true,
+          verifiedFromCatalog: false,
         });
       }
 
-      // Se temos todos os episódios solicitados já no catálogo local, podemos retornar direto
-      if (catalogEpisodeNumbers.size >= count) {
+      // Definitivo só com cobertura total 1..count (tamanho >= count com
+      // buraco no meio escondia episódio que outro servidor tem).
+      if (checkSeasonCatalogVerified(catalogEpisodeNumbers, count)) {
         const sortedEps = Array.from(catalogEpisodeNumbers).sort((a, b) => a - b);
         seasonAvailabilityCache.set(
           cacheKey,
@@ -112,45 +153,18 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
         });
       }
 
-      // Mesma heurística já usada em /api/watchplayer-stream para detectar quando o
-      // WatchPlayer devolve uma página de "não encontrado" / login em vez do player real.
-      const isCheckUnavailable = (content: string, url: string, status: number): boolean => {
-        if (status >= 400) return true;
-        const lowerUrl = (url || "").toLowerCase();
-        if (lowerUrl.includes("/login") || lowerUrl.includes("/admin") || lowerUrl.includes("/painel")) return true;
-        const lower = (content || "").toLowerCase();
-        return (
-          lower.includes("login-card") ||
-          lower.includes("login-page") ||
-          lower.includes("entrar • myplayer") ||
-          lower.includes("painel administrativo") ||
-          (lower.includes("myplayer") && (lower.includes("bem-vindo") || lower.includes("bem vindo"))) ||
-          lower.includes("série não encontrada") ||
-          lower.includes("serie não encontrada") ||
-          lower.includes("filme não encontrado") ||
-          lower.includes("acesso protegido por sessão segura")
-        );
-      };
-
       const cachedPrefixObj = watchPlayerWorkingPrefixCache.get(tmdbId);
       const prefix = (cachedPrefixObj && (Date.now() - cachedPrefixObj.timestamp < PREFIX_CACHE_TTL)) ? cachedPrefixObj.prefix : "tvshow";
-      const checkEpisodeUncached = async (episode: number): Promise<boolean> => {
-        // Só provedores homologados contam para a grade de episódios.
-        const fallbackCheck = async (): Promise<boolean> => {
-          if (catalogEpisodeNumbers.size > 0 && !catalogEpisodeNumbers.has(episode)) {
-            return false;
-          }
-          try {
-            const vizerOk = await checkVizerSeason(numericId, season);
-            if (vizerOk) return true;
-          } catch {}
-          try {
-            const vipOk = await checkVipSeason(numericId, season);
-            if (vipOk) return true;
-          } catch {}
-          return false;
-        };
-
+      // Tri-state por episódio: true = stream provado; false = ausência
+      // provada NESTE provedor (404/410, página de ausência sem stream,
+      // playlist morta); null = inconclusivo (timeout/rede/429/5xx/403,
+      // redirect p/ login, corpo estourado, CDN inconclusiva).
+      // Transitório NUNCA vira ausência: null sai em
+      // inconclusiveEpisodes e o front mantém o episódio visível.
+      // (O fallback Vizer/VIP antigo era código morto p/ episódio fora
+      // do catálogo — retornava false na primeira linha — e check de
+      // temporada não prova episódio; saiu junto, menos upstream.)
+      const checkEpisodeUncached = async (episode: number): Promise<boolean | null> => {
         const url = `https://v2.watchplay.shop/${prefix}/${encodeURIComponent(tmdbId)}/${season}/${episode}`;
         const commonHeaders = {
           "Referer": "https://v2.watchplay.shop/",
@@ -171,37 +185,41 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
             const loc = upstream.headers.get("location") || "";
             if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
               clearTimeout(timeoutId);
-              return await fallbackCheck();
+              return null; // parede de login = recusa, não ausência provada
             }
             try {
               const redirectedUrl = new URL(loc, url).toString();
               upstream = await fetch(redirectedUrl, { headers: commonHeaders, signal: controller.signal });
             } catch {
               clearTimeout(timeoutId);
-              return await fallbackCheck();
+              return null;
             }
           }
 
           if (upstream.status >= 400) {
             clearTimeout(timeoutId);
-            return await fallbackCheck();
+            try { await upstream.body?.cancel(); } catch {}
+            return classifyHttpFailureStatus(upstream.status) === "transient" ? null : false;
           }
 
           const { text: html, exceeded: htmlExceeded } = await readTextWithCap(upstream, 1024 * 1024);
           clearTimeout(timeoutId);
-          if (htmlExceeded) return await fallbackCheck();
-          const wpHtmlOk = !isCheckUnavailable(html, upstream.url || url, upstream.status);
-          const wpAvailable = wpHtmlOk && (await verifyWatchPlayerHtmlHasLiveStream(html, 2200));
-          if (wpAvailable) return true;
-          return await fallbackCheck();
+          if (htmlExceeded) return null;
+          // Frase de ausência só decide sem URL de stream na página;
+          // com stream, o veredito da playlist decide.
+          if (isWatchPlayerUnavailablePage(html, upstream.url || url, upstream.status)) return false;
+          const verdict = await verifyWatchPlayerHtmlStreamVerdict(html, 2200);
+          if (verdict === "live") return true;
+          if (verdict === "dead") return false;
+          return null;
         } catch {
-          return await fallbackCheck();
+          return null; // timeout/rede: inconclusivo, nunca ausência
         }
       };
 
       // Verifica os episódios em paralelo com um limite de concorrência, para não
       // sobrecarregar o servidor de origem nem travar a requisição por muito tempo.
-      const checkEpisode = (episode: number): Promise<boolean> => {
+      const checkEpisode = (episode: number): Promise<boolean | null> => {
         const key = `${tmdbId}:${season}:${episode}`;
         const existing = checkEpisodeInflight.get(key);
         if (existing) return existing;
@@ -213,40 +231,48 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
       };
 
       const CONCURRENCY = 5;
-      const isAvailable: boolean[] = new Array(count).fill(false);
+      // Só sonda quem o catálogo não tem (ver checkSeasonProbeTargets).
+      const probeTargets = checkSeasonProbeTargets(catalogEpisodeNumbers, count);
+      const probeResults = new Map<number, boolean | null>();
       let cursor = 0;
-      let probedCount = 0;
       const deadlineAt = Date.now() + CHECK_SEASON_DEADLINE_MS;
-      const workers = Array.from({ length: Math.min(CONCURRENCY, count) }, async () => {
-        while (cursor < count && Date.now() < deadlineAt) {
-          const idx = cursor++;
-          isAvailable[idx] = await checkEpisode(idx + 1);
-          probedCount++;
+      const workers = Array.from({ length: Math.min(CONCURRENCY, probeTargets.length) }, async () => {
+        while (cursor < probeTargets.length && Date.now() < deadlineAt) {
+          const episode = probeTargets[cursor++];
+          probeResults.set(episode, await checkEpisode(episode));
         }
       });
       await Promise.all(workers);
-      const probeComplete = probedCount >= count;
+      const probeComplete = probeResults.size >= probeTargets.length;
+      // Deadline cortou: alvo não sondado é inconclusivo, não ausente.
+      const inconclusiveEpisodes = probeTargets
+        .filter((ep) => probeResults.get(ep) === null || !probeResults.has(ep))
+        .sort((a, b) => a - b);
 
       const availableEpisodes = Array.from(
         new Set([
           ...Array.from(catalogEpisodeNumbers),
-          ...isAvailable
-            .map((ok, idx) => (ok ? idx + 1 : null))
-            .filter((n): n is number => n !== null)
+          ...probeTargets.filter((ep) => probeResults.get(ep) === true),
         ])
       ).sort((a, b) => a - b);
 
       // Sondagem vazia/parcial é transitória (falha de probe != episódio
       // inexistente): TTL negativo curto em vez de congelar a grade por
       // 20 min. Só sondagem completa ganha TTL maior — e mesmo assim
-      // continua verifiedFromCatalog=false no hit.
+      // continua verifiedFromCatalog=false no hit. Com inconclusivo no
+      // meio, o TTL também é o curto: re-sonda logo em vez de congelar
+      // o "não confirmado" como se fosse grade.
       // Sondagem cortada pelo deadline não cacheia: o parcial de hoje
       // não pode virar a grade dos próximos minutos.
       if (probeComplete) {
         seasonAvailabilityCache.set(
           cacheKey,
-          { episodes: availableEpisodes, timestamp: Date.now(), verifiedFromCatalog: false },
-          { ttl: seasonAvailabilityCacheTtlMs({ episodeCount: availableEpisodes.length, requestedCount: count, verifiedFromCatalog: false }) }
+          { episodes: availableEpisodes, inconclusiveEpisodes, timestamp: Date.now(), verifiedFromCatalog: false },
+          {
+            ttl: inconclusiveEpisodes.length > 0
+              ? seasonAvailabilityCacheTtlMs({ episodeCount: 0, requestedCount: count, verifiedFromCatalog: false })
+              : seasonAvailabilityCacheTtlMs({ episodeCount: availableEpisodes.length, requestedCount: count, verifiedFromCatalog: false }),
+          }
         );
       }
 
@@ -255,6 +281,7 @@ const checkEpisodeInflight = new Map<string, Promise<boolean>>();
         id: tmdbId,
         season,
         availableEpisodes,
+        inconclusiveEpisodes,
         totalAvailable: availableEpisodes.length,
         cached: false,
         // Resposta baseada em sondagem de rede (não definitiva): o front NÃO deve

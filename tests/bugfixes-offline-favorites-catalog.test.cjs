@@ -50,7 +50,11 @@ test('Bug 3: favorites e /api/track-play isolam movie vs series com o mesmo TMDB
 
   const catalog = read('server/routes/catalog.ts');
   assert.match(catalog, /tmdb:\$\{safeType\}:\$\{safeTmdbId\}/);
-  assert.match(catalog, /it\.type === safeType/);
+  // Item 6 da bateria: o find inline virou findMostWatchedMatch
+  // (chave tipo:tmdbId + adoção de legado sem type só com título
+  // batendo); o isolamento movie vs series segue o mesmo contrato.
+  assert.match(catalog, /findMostWatchedMatch\(/);
+  assert.match(read('src/services/mostWatchedLogic.ts'), /const key = `\$\{type\}:\$\{tmdbId\}`/);
 });
 
 test('Bug 4: GlobalCatalogPage e ProviderPage resetam paginação sincronamente sem fetch fantasma', () => {

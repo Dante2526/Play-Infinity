@@ -7,6 +7,7 @@ import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { animeDirectStreamCache, vixsrcStreamCache } from "../utils/caches";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { classifyVipLang, selectPlayerflixOptions } from "../services/playbackHealth";
 
 const router = Router();
 
@@ -145,21 +146,17 @@ const speedtestLimiter = rateLimit({
             if (ajaxRes.ok) {
               const ajaxData = await readJsonWithCap(ajaxRes, 2 * 1024 * 1024);
               if (ajaxData?.status && Array.isArray(ajaxData?.data?.options) && ajaxData.data.options.length > 0) {
-                const options = ajaxData.data.options;
-                // Sort options to prioritize ad-free / clean players (like WatchPlayer) and pt-br dublado
-                const sortedOptions = [...options].sort((a: any, b: any) => {
-                  const aIsClean = (a.embed || "").includes("watchplay") ? -1 : 0;
-                  const bIsClean = (b.embed || "").includes("watchplay") ? -1 : 0;
-                  if (aIsClean !== bIsClean) return aIsClean - bIsClean;
-
-                  const aIsPt = a.lang === "pt-br" ? -1 : 1;
-                  const bIsPt = b.lang === "pt-br" ? -1 : 1;
-                  return aIsPt - bIsPt;
-                });
+                // Sem embed/blacklisted nunca entra (url undefined na lista
+                // é servidor fantasma); idioma manda na ordenação —
+                // dublado PT-BR primeiro, "sem popups" só desempata no
+                // mesmo idioma (selectPlayerflixOptions, mesmo contrato
+                // do /api/myembed-stream).
+                const sortedOptions = selectPlayerflixOptions(ajaxData.data.options, isServerBlacklisted);
 
                 availablePlayers = sortedOptions.map((opt: any, idx: number) => {
-                  const isClean = (opt.embed || "").includes("watchplay");
-                  const audioLabel = opt.lang === "pt-br" ? "Dublado" : "Legendado";
+                  const isClean = opt.embed.includes("watchplay");
+                  const audio = classifyVipLang(opt.lang);
+                  const audioLabel = audio === "dub" ? "Dublado" : audio === "leg" ? "Legendado" : "Áudio não confirmado";
                   const cleanBadge = isClean ? " • Sem Popups" : "";
                   return {
                     id: String(idx + 1),

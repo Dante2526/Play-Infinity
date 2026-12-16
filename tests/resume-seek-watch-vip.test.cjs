@@ -1,6 +1,6 @@
-// Retomada/troca de servidor: quem honra ?t= na URL do iframe e quem
-// só obedece ao postMessage SEEK. WatchPlayer/VIP ignoram t — suprimir
-// o SEEK deles voltava pra 00:00 (bug crítico 2026-12-13).
+// Retomada/troca de servidor: quem honra ?t= na URL do iframe.
+// WatchPlayer/VIP ignoravam t (bug crítico 2026-12-13); wrappers passaram
+// a ler req.query.t (bateria Drive 2026-12-16, item 11) e agora honram.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -26,25 +26,23 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
 test('honram t: wrappers que leem req.query.t e fazem seek inicial', () => {
   for (const key of ['srv_mixdrop', 'srv_streamtape', 'srv_byse', 'srv_vidara',
-    'srv_lulu', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital']) {
+    'srv_lulu', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_watchplay', 'srv_vip']) {
     assert.equal(keys.serverHonorsResumeTimeParam(key), true, key);
   }
 });
 
-test('não honram t: WatchPlayer e VIP (só SEEK via postMessage)', () => {
-  assert.equal(keys.serverHonorsResumeTimeParam('srv_watchplay'), false);
-  assert.equal(keys.serverHonorsResumeTimeParam('srv_vip'), false);
+test('não honram t: chave nula/desconhecida', () => {
   assert.equal(keys.serverHonorsResumeTimeParam(null), false);
   assert.equal(keys.serverHonorsResumeTimeParam('srv_desconhecido'), false);
 });
 
-test('Watch/VIP com &t=2700 NÃO suprimem o SEEK (retomada em 45:00)', () => {
+test('Watch/VIP com &t=2700 suprimem o SEEK duplicado (wrapper posiciona)', () => {
   assert.equal(keys.urlAlreadyCarriesResumeTime(
-    'srv_watchplay', '/api/watchplayer-stream?url=https%3A%2F%2Fv2.watchplay.shop%2Ftvshow%2F1%2F1%2F1&t=2700', 2700), false);
+    'srv_watchplay', '/api/watchplayer-stream?url=https%3A%2F%2Fv2.watchplay.shop%2Ftvshow%2F1%2F1%2F1&t=2700', 2700), true);
   assert.equal(keys.urlAlreadyCarriesResumeTime(
-    'srv_vip', '/api/vip-proxy-iframe?id=1&s=1&e=1&t=2700', 2700), false);
+    'srv_vip', '/api/vip-proxy-iframe?id=1&s=1&e=1&t=2700', 2700), true);
   assert.equal(keys.urlAlreadyCarriesResumeTime(
-    'srv_vip', '/api/myembed-stream?id=1&type=movie&t=2700', 2700), false);
+    'srv_vip', '/api/myembed-stream?id=1&type=movie&t=2700', 2700), true);
 });
 
 test('quem honra t perto do alvo suprime o SEEK duplicado', () => {

@@ -385,7 +385,7 @@ process.on("uncaughtException", (err) => {
   app.use(globalLimiter);
   
   // Serve arquivos estáticos do frontend (precisa vir ANTES dos proxies para evitar interceptação do /assets)
-  if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
+  if (process.env.NODE_ENV === "production") {
     const distPath = path.join(process.cwd(), "dist");
     // Union of hashed assets from retained releases: open tabs can still load
     // lazy chunks after new workers start serving requests.
@@ -575,7 +575,7 @@ app.use(externalRouter);
 app.use(saimoLiveRouter);
 
   // Em produção, isso pode ser útil, mas no ambiente DEV rouba os assets do Vite!
-  if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
+  if (process.env.NODE_ENV === "production") {
     app.get("/assets/:file", async (req, res, next) => {
       const file = req.params.file;
       if (file && (file.endsWith(".js") || file.endsWith(".css") || file.endsWith(".svg") || file.endsWith(".png"))) {
@@ -652,7 +652,7 @@ app.use(saimoLiveRouter);
   });
 
   async function startServer() {
-    if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+    if (process.env.NODE_ENV !== "production") {
       const viteName = "vite";
       const { createServer: createViteServer } = await import(viteName);
       const vite = await createViteServer({
@@ -691,58 +691,56 @@ app.use(saimoLiveRouter);
     }
   });
 
-    if (!process.env.VERCEL) {
-      const server = app.listen(PORT, process.env.APP_BIND_HOST || "0.0.0.0", () => {
-        console.log(`\n  ➜  Local:   http://localhost:${PORT}`);
-        try {
-          const os = require("os");
-          const interfaces = os.networkInterfaces();
-          for (const name of Object.keys(interfaces)) {
-            for (const iface of interfaces[name]) {
-              if ((iface.family === "IPv4" || iface.family === 4) && !iface.internal) {
-                console.log(`  ➜  Network: http://${iface.address}:${PORT}`);
-              }
+    const server = app.listen(PORT, process.env.APP_BIND_HOST || "0.0.0.0", () => {
+      console.log(`\n  ➜  Local:   http://localhost:${PORT}`);
+      try {
+        const os = require("os");
+        const interfaces = os.networkInterfaces();
+        for (const name of Object.keys(interfaces)) {
+          for (const iface of interfaces[name]) {
+            if ((iface.family === "IPv4" || iface.family === 4) && !iface.internal) {
+              console.log(`  ➜  Network: http://${iface.address}:${PORT}`);
             }
           }
-        } catch (e) { /* ignore */ }
-        console.log("");
-      });
-      configureServerLifecycle(server);
-      server.setTimeout(30000);
-      if (process.env.APP_PROBE !== "1") {
-        startCatalogWatcher();
-        startAdminSentinel();
-        // Revalidação de fonte morta da home (Byte letra J): só primária,
-        // degradação reportada ao Sentinela (alerta agregado anti-spam).
-        startDeadSourceRevalidation(reportDeadSourceDegradationToByte);
-        // Sync do catálogo externo de canais (Saimo) no boot + cron 6h.
-        // APP_PROBE=1 pula (mesma condição dos demais services de background).
-        startSaimoSyncCron();
-        // Sync incremental Encontrei/Vizer (6–12h, só primária) + snapshot
-        // runtime de IDs; secundárias só aplicam o overlay em disco.
-        startCatalogSyncCron();
-        startSaimoLiveTokenWatcher();
-        // Push de lançamentos (filmes/séries novas) para usuários com notif ON.
-        startNewReleasesWatcher();
-        // Push de retenção (saudação) para ex-assinantes inadimplentes.
-        startDunningWatcher();
-        // Cofre de senhas: migra o legado em texto puro p/ criptografado
-        // (idempotente; sem PASSWORD_ENCRYPTION_KEY não toca em nada).
-        void runPasswordVaultBootMigration();
+        }
+      } catch (e) { /* ignore */ }
+      console.log("");
+    });
+    configureServerLifecycle(server);
+    server.setTimeout(30000);
+    if (process.env.APP_PROBE !== "1") {
+      startCatalogWatcher();
+      startAdminSentinel();
+      // Revalidação de fonte morta da home (Byte letra J): só primária,
+      // degradação reportada ao Sentinela (alerta agregado anti-spam).
+      startDeadSourceRevalidation(reportDeadSourceDegradationToByte);
+      // Sync do catálogo externo de canais (Saimo) no boot + cron 6h.
+      // APP_PROBE=1 pula (mesma condição dos demais services de background).
+      startSaimoSyncCron();
+      // Sync incremental Encontrei/Vizer (6–12h, só primária) + snapshot
+      // runtime de IDs; secundárias só aplicam o overlay em disco.
+      startCatalogSyncCron();
+      startSaimoLiveTokenWatcher();
+      // Push de lançamentos (filmes/séries novas) para usuários com notif ON.
+      startNewReleasesWatcher();
+      // Push de retenção (saudação) para ex-assinantes inadimplentes.
+      startDunningWatcher();
+      // Cofre de senhas: migra o legado em texto puro p/ criptografado
+      // (idempotente; sem PASSWORD_ENCRYPTION_KEY não toca em nada).
+      void runPasswordVaultBootMigration();
 
-        // BYSE: sync do cache compartilhado no boot (cluster PM2: o outro
-        // processo pode ter tokens quentes/renovados em disco).
-        syncByseSharedCache();
+      // BYSE: sync do cache compartilhado no boot (cluster PM2: o outro
+      // processo pode ter tokens quentes/renovados em disco).
+      syncByseSharedCache();
 
-        // BYSE: renovação proativa de tokens (limiar de 15min no core;
-        // check imediato no boot + a cada 2 min, só instância primária)
-        renewExpiringByseTokens();
-        setInterval(() => renewExpiringByseTokens(), 2 * 60 * 1000).unref();
+      // BYSE: renovação proativa de tokens (limiar de 15min no core;
+      // check imediato no boot + a cada 2 min, só instância primária)
+      renewExpiringByseTokens();
+      setInterval(() => renewExpiringByseTokens(), 2 * 60 * 1000).unref();
 
-        // BYSE: prewarm dos top mais assistidos (fileIds resolvidos via
-        // getByseSources; a cada 10 min, só instância primária)
-        startByseTopWatchedPrewarm();
-      }
+      // BYSE: prewarm dos top mais assistidos (fileIds resolvidos via
+      // getByseSources; a cada 10 min, só instância primária)
+      startByseTopWatchedPrewarm();
     }
   }
 

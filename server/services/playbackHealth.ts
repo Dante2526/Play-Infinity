@@ -58,6 +58,41 @@ export function classifyVipLang(lang: unknown): PlaybackHealthAudio {
   return 'unknown';
 }
 
+export interface PlayerflixOptionLike {
+  embed?: unknown;
+  lang?: unknown;
+  label?: unknown;
+}
+
+/**
+ * Opções do Ajax playerflix/myembed prontas pra lista e pro bestPlayer.
+ * Contrato (mesmo do /api/myembed-stream): opção sem embed válido ou
+ * blacklisted nunca entra — item clicável com url undefined é servidor
+ * fantasma. Ordenação: idioma primeiro (dublado provado > desconhecido >
+ * legendado, regra mandatória PT-BR), "sem popups" (watchplay) só
+ * desempata dentro do mesmo idioma — legendado limpo nunca vence
+ * dublado de outro servidor.
+ */
+export function selectPlayerflixOptions<T extends PlayerflixOptionLike>(
+  options: readonly T[] | null | undefined,
+  isBlocked: (url: string) => boolean = () => false,
+): Array<T & { embed: string }> {
+  const audioRank = (opt: PlayerflixOptionLike) => {
+    const audio = classifyVipLang(opt.lang);
+    return audio === 'dub' ? 0 : audio === 'unknown' ? 1 : 2;
+  };
+  return (options || [])
+    .filter((opt): opt is T & { embed: string } =>
+      typeof opt?.embed === 'string' && opt.embed.trim().length > 0 && !isBlocked(opt.embed))
+    .sort((a, b) => {
+      const byAudio = audioRank(a) - audioRank(b);
+      if (byAudio !== 0) return byAudio;
+      const aClean = a.embed.includes('watchplay') ? 0 : 1;
+      const bClean = b.embed.includes('watchplay') ? 0 : 1;
+      return aClean - bClean;
+    });
+}
+
 /** Áudio provado no HTML do Watch (MyPlayerAudio); sem marcador = unknown. */
 export function watchAudioFromHtml(html: string): PlaybackHealthAudio {
   const match = String(html || '').match(/MyPlayerAudio\s*=\s*["']([^"']+)["']/i);

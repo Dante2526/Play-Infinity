@@ -67,6 +67,14 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         return res.status(400).send("Parâmetros inválidos.");
       }
       
+      // ?t=<segundos> de retomada (deep link / redirect vip-proxy-iframe):
+      // os dois wrappers abaixo posicionam no início; antes era ignorado
+      // e só o SEEK do modal salvava a posição. <=2s é começo, não seek.
+      const initialSeekSec = (() => {
+        const t = Math.floor(Number(req.query.t) || 0);
+        return t > 2 ? Math.min(t, 86400) : 0;
+      })();
+
       // Episódio absoluto de anime contínuo mora na T1 só quando a
       // temporada pedida é a 1/ausente; temporada explícita é respeitada.
       if (parseInt(episode) > 50 && parseInt(season) <= 1) {
@@ -302,6 +310,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       window.alert = function() {};
       window.confirm = function() { return false; };
 
+      var _vipNativeErrorWhileOffline = false;
+      var _vipWasPlayingBeforeOffline = false;
       var hlsUrl = "${proxiedStreamUrl}";
       var vipAudio = "${classifyVipLang(vipOption.lang)}";
       window.__PI_SCRUB_SOURCE__ = { url: hlsUrl, kind: "hls" };
@@ -359,6 +369,11 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 if (data && data.fatal) {
                   switch (data.type) {
                     case Hls.ErrorTypes.NETWORK_ERROR:
+                      // Offline não mata: com buffer o vídeo segue e o
+                      // evento online retoma o load. Contar retry aqui
+                      // destruía o HLS em segundos mesmo com minutos
+                      // de buffer. Erro real (online) segue o teto abaixo.
+                      if (navigator.onLine === false) break;
                       _fatalNetworkRetries++;
                       var v = art.video || document.querySelector("video");
                       var isPlaying = v && v.currentTime > 0 && !v.paused;
@@ -405,6 +420,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
               video.src = url;
               video.addEventListener("error", function() {
+                // Offline: não derruba o que o buffer ainda toca; se o
+                // erro persistir ao voltar a rede, o online emite.
+                if (navigator.onLine === false) { _vipNativeErrorWhileOffline = true; return; }
                 try {
                   window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_video_error", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
                 } catch(e) {}
@@ -549,6 +567,32 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
       setInterval(sendStatus, 250);
 
+      // Posição inicial do ?t=: aplica no metadata/canplay. SEEK do modal
+      // (alvo proporcional pode diferir) cancela — quem manda é o modal,
+      // o ?t= só garante a posição sem ele (deep link/redirect legado).
+      var initialSeek = ${initialSeekSec};
+      var _initialSeekPending = initialSeek > 0;
+      var _initialSeekArmedAt = Date.now();
+      function applyInitialSeek() {
+        if (!_initialSeekPending) return;
+        var v = art.video || document.querySelector("video");
+        if (!v || v.readyState < 1) return;
+        var dur = (v.duration && isFinite(v.duration)) ? v.duration : (window.__streamDuration || 0);
+        // Sem duração conhecida, seek além do fim encerraria o título:
+        // espera até 8s pela duração; depois aplica (modal já teria
+        // cancelado via SEEK se fosse ele o dono da retomada).
+        if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
+        _initialSeekPending = false;
+        if (dur > 0 && initialSeek >= dur - 2) return;
+        try { art.seek = initialSeek; } catch(e) {}
+        try { v.currentTime = initialSeek; } catch(e) {}
+        if (art.hls && typeof art.hls.startLoad === "function") startLoadOnceForSeek(art.hls, initialSeek);
+        monitorMyembedSeekProgress(initialSeek);
+        sendStatus();
+      }
+      art.on("video:loadedmetadata", applyInitialSeek);
+      art.on("video:canplay", applyInitialSeek);
+
       // Watchdog de seek: só OBSERVA. startLoad() a cada 400ms abortava o
       // download do fragmento e recomeçava do zero, sabotando seek >4s em
       // rede comum. Recuperação tardia ÚNICA: >2,8s sem progresso nenhum
@@ -691,6 +735,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           case "SEEK":
           case "seek":
           case "SEEK_ABSOLUTE":
+            _initialSeekPending = false;
                     var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
             if (typeof t === "number" && !isNaN(t)) {
               if (art) {
@@ -711,6 +756,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             }
             break;
           case "SEEK_RELATIVE":
+            _initialSeekPending = false;
             var delta = Number(e.data.seconds) || 0;
             var curTime = (v ? v.currentTime : (art ? art.currentTime : 0)) || 0;
             var maxDur = (v && v.duration > 0 ? v.duration : (window.__streamDuration || 99999));
@@ -741,6 +787,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             sendStatus();
             break;
           case "SKIP_INTRO":
+            _initialSeekPending = false;
             var sec = Number(e.data.seconds) || 85;
             var curIntro = (v ? v.currentTime : (art ? art.currentTime : 0)) || 0;
             var maxD = (v && v.duration > 0 ? v.duration : (window.__streamDuration || 99999));
@@ -752,9 +799,17 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           case "SET_VOLUME":
           case "setVolume":
             markUserVolumeControl();
-            if (typeof e.data.volume === "number") {
-              if (art) art.volume = e.data.volume;
-              if (v) v.volume = e.data.volume;
+            if (typeof e.data.volume === "number" && isFinite(e.data.volume)) {
+              var vol = Math.max(0, Math.min(1, e.data.volume));
+              if (art) art.volume = vol;
+              if (v) v.volume = vol;
+              // Volume >0 é pedido de som: sem desmutar, o autoplay
+              // mudo ficava mudo p/ sempre (tryUnmute desligado pelo
+              // markUserVolumeControl) com a UI mostrando som.
+              if (vol > 0) {
+                if (art) art.muted = false;
+                if (v) v.muted = false;
+              }
               sendStatus();
             }
             break;
@@ -773,10 +828,33 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         }
       });
 
+      // Offline NÃO derruba a fonte: o buffer segue tocando, o modal
+      // mostra o banner offline e só erro real/stall decide fallback.
+      // Antes o UNAVAILABLE imediato matava stream com buffer.
       window.addEventListener('offline', function() {
-        try {
-          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_network_offline" }, "*");
-        } catch(e) {}
+        var v = art.video || document.querySelector("video");
+        _vipWasPlayingBeforeOffline = !!(v && !v.paused);
+        sendStatus();
+      });
+      window.addEventListener('online', function() {
+        var v = art.video || document.querySelector("video");
+        if (_vipNativeErrorWhileOffline) {
+          _vipNativeErrorWhileOffline = false;
+          if (v && v.error) {
+            try {
+              window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_video_error", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
+            } catch(e) {}
+            return;
+          }
+        }
+        if (art && art.hls && typeof art.hls.startLoad === "function") {
+          try { art.hls.startLoad(); } catch(e) {}
+        }
+        if (_vipWasPlayingBeforeOffline && v && v.paused && !v.ended) {
+          v.play().catch(function() {});
+        }
+        _vipWasPlayingBeforeOffline = false;
+        sendStatus();
       });
 
       art.on("video:ended", notifyEnded);
@@ -1003,6 +1081,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           var fastFailInterval = setInterval(function() {
             var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
             if (!v) return;
+            // Offline não mata o que o buffer toca; se o erro persistir
+            // ao voltar a rede, o próximo tick emite.
+            if (navigator.onLine === false) return;
             if (v.error || v.networkState === 3) {
               console.warn('[Play Infinity VIP] Erro fatal nativo detectado (networkState 3 ou v.error). Emitindo VIP_UNAVAILABLE.');
               clearInterval(fastFailInterval);
@@ -1032,6 +1113,46 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               }, '*');
             } catch(e) {}
           }
+
+          // Posição inicial do ?t= (o <video> do upstream nasce depois do
+          // clique na opção): poll até metadata; SEEK do modal cancela.
+          var initialSeek = ${initialSeekSec};
+          var _initialSeekPending = initialSeek > 0;
+          var _initialSeekArmedAt = Date.now();
+          if (_initialSeekPending) {
+            var _initialSeekPoll = setInterval(function() {
+              if (!_initialSeekPending || Date.now() - _initialSeekArmedAt > 60000) {
+                clearInterval(_initialSeekPoll);
+                return;
+              }
+              var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+              if (!v || v.readyState < 1) return;
+              var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+              if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
+              _initialSeekPending = false;
+              clearInterval(_initialSeekPoll);
+              if (dur > 0 && initialSeek >= dur - 2) return;
+              try { v.currentTime = initialSeek; } catch(e) {}
+              sendStatus();
+            }, 400);
+          }
+
+          // Offline não derruba a fonte (buffer segue; modal mostra o
+          // banner e erro real/stall decide). Online retoma se tocava.
+          var _vipFallbackWasPlaying = false;
+          window.addEventListener('offline', function() {
+            var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+            _vipFallbackWasPlaying = !!(v && !v.paused);
+            sendStatus();
+          });
+          window.addEventListener('online', function() {
+            var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+            if (_vipFallbackWasPlaying && v && v.paused && !v.ended) {
+              v.play().catch(function() {});
+            }
+            _vipFallbackWasPlaying = false;
+            sendStatus();
+          });
 
           // Auto-elimina overlay de "Carregando" e seleciona a opção automaticamente continuamente
           var optionClicked = false;
@@ -1262,10 +1383,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 sendStatus(); 
                 break;
               case 'SEEK': case 'seek': case 'SEEK_ABSOLUTE':
+                _initialSeekPending = false;
                 var t = typeof e.data.time === 'number' ? e.data.time : e.data.targetTime;
                 if (typeof t === 'number' && !isNaN(t)) { v.currentTime = t; sendStatus(); }
                 break;
               case 'SEEK_RELATIVE':
+                _initialSeekPending = false;
                 var delta = Number(e.data.seconds) || 0;
                 v.currentTime = Math.max(0, Math.min(v.currentTime + delta, (v.duration || 99999)));
                 sendStatus();
@@ -1275,14 +1398,26 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 sendStatus();
                 break;
               case 'SKIP_INTRO':
+                _initialSeekPending = false;
                 var sec = Number(e.data.seconds) || 85;
                 v.currentTime = Math.max(0, Math.min(v.currentTime + sec, (v.duration || 99999) - 5));
                 sendStatus();
                 break;
               case 'SET_VOLUME': case 'setVolume':
-                if (typeof e.data.volume === 'number') { v.volume = e.data.volume; sendStatus(); }
+                if (typeof e.data.volume === 'number' && isFinite(e.data.volume)) {
+                  var vol = Math.max(0, Math.min(1, e.data.volume));
+                  v.volume = vol;
+                  // Volume >0 é pedido de som (autoplay mudo não pode
+                  // ficar mudo com a UI mostrando volume).
+                  if (vol > 0) {
+                    if (window.artInstance) { try { window.artInstance.muted = false; } catch(err) {} }
+                    v.muted = false;
+                  }
+                  sendStatus();
+                }
                 break;
               case 'SET_MUTED': case 'setMuted':
+                if (window.artInstance) { try { window.artInstance.muted = !!e.data.muted; } catch(err) {} }
                 v.muted = !!e.data.muted;
                 sendStatus();
                 break;

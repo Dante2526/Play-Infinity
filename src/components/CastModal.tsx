@@ -251,10 +251,17 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
   // App Externo de Transmissão e pela transmissão web do Google Cast.
   const resolveCastStreamUrl = async (): Promise<string> => {
     let finalUrl = streamUrl || currentUrl;
-    const isDefaultWatchplay = finalUrl.includes("watchplay.shop") || !streamUrl;
+    // Link já direto (byse-stream/saimo-stream/streamberry-hls/mp4/m3u8)
+    // vai como está. Wrapper HTML/embed de QUALQUER servidor primário
+    // (watchplayer/myembed/md-stream, página WatchPlay etc.) a TV não
+    // toca: resolve o link direto sempre que o finalUrl não for direto
+    // — antes só o WatchPlay resolvia e os demais caíam na rejeição de
+    // isDirectCastUrl sem nenhuma tentativa. Live nunca resolve: a URL
+    // do canal não pode ser trocada por fonte VOD do título.
+    const needsDirectResolution = !isLive && !!mediaDetails && !isDirectCastUrl(finalUrl);
 
-    // Se temos os detalhes da mídia e estamos no player padrão, buscamos a melhor fonte disponível
-    if (mediaDetails && isDefaultWatchplay) {
+    // Se temos os detalhes da mídia e a URL não é direta, buscamos a melhor fonte disponível
+    if (mediaDetails && needsDirectResolution) {
         let mixdropFileId: string | null = null;
 
         if (mediaDetails.mediaType === 'series' && mediaDetails.season && mediaDetails.episode) {
@@ -275,7 +282,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             const jsonRes = await fetchWithTimeout(`${baseMixdrop}&format=json`);
             if (jsonRes.ok) {
               const data = await jsonRes.json();
-              if (data.videoUrl) {
+              if (data.videoUrl && isDirectCastUrl(data.videoUrl)) {
                 finalUrl = data.videoUrl;
                 gotMixdrop = true;
               }
@@ -292,7 +299,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
             const serverRes = await fetchWithTimeout(`/api/find-cast-source?${qs}`, 25000);
             if (serverRes.ok) {
               const data = await serverRes.json();
-              if (data.success && data.url) {
+              if (data.success && data.url && isDirectCastUrl(data.url)) {
                 finalUrl = data.url;
               }
             }
@@ -360,7 +367,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
       // Sem link direto (resolução falhou e sobrou a página embed), o
       // app externo só mostraria erro na TV. Erro honesto aqui.
       if (!isLive && !isDirectCastUrl(absoluteUrl)) {
-        setStatusMsg("Não foi possível obter o link direto deste título agora. Tente de novo em instantes ou use o Código QR.");
+        setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
         return;
       }
 
@@ -412,7 +419,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     const directUrl = await resolveCastStreamUrl();
     const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
     if (!isLive && !isDirectCastUrl(absoluteDirectUrl)) {
-      setStatusMsg("Não foi possível obter o link direto deste título agora. Tente de novo em instantes ou use o App Externo de Transmissão.");
+      setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
       return true;
     }
 
@@ -470,7 +477,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
           const baseOrigin = getApiBaseUrl() || window.location.origin;
           preResolvedUrl = directUrl ? new URL(directUrl, baseOrigin).href : null;
           if (!preResolvedUrl || !isDirectCastUrl(preResolvedUrl)) {
-            setStatusMsg("Não foi possível obter o link direto de transmissão para este título. Tente de novo em instantes ou use o App Externo de Transmissão.");
+            setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
             return;
           }
         }

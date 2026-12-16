@@ -1,5 +1,6 @@
 /**
- * Endpoint: GET /api/bolodechocolate?canal=premiereclubes
+ * Endpoint: GET /api/bolodechocolate?canal=Premiere%20Clubes
+ * (`canal` é o nome real do canal, com espaço; slug legado também passa)
  * 
  * Faz fetch do bolodechocolate.fit, decodifica o array DCI (base64),
  * extrai o DASH MPD URL + ClearKey DRM.
@@ -19,6 +20,44 @@ import { readTextWithCap } from "../utils/httpSecurity";
 const router = Router();
 
 const BREADCRUMB_BASE = 17890309;
+
+/**
+ * Nome de canal aceito no parâmetro `canal`: é o NOME real do canal
+ * ("Premiere Clubes", "SporTV 2", "DAZN (Jogo 1)"), não um slug — o
+ * catálogo (liveChannels + getPublicLiveChannels via encodeURIComponent)
+ * manda o nome com espaço/acento/pontuação e o Express decodifica %20
+ * antes daqui. A regex antiga sem espaço devolvia 400 nos 5 canais DASH
+ * HD do catálogo (e em qualquer canal externo com espaço) ANTES da
+ * busca Saimo, que espera justamente o nome. Mesmo alfabeto de
+ * validateExternalChannelName: letras unicode, dígitos, espaço e
+ * pontuação comum — sem `/`, `\`, `%`, `<`, `>` (sem path traversal
+ * nem injeção). Retorna o nome normalizado (trim + espaços colapsados)
+ * ou null.
+ */
+export function validateBoloChannelName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return null; // controle não vira espaço
+  const name = raw.trim().replace(/\s+/g, " ");
+  if (!name || name.length > 80) return null;
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} &().\-+':,!_]*$/u.test(name)) return null;
+  if (name.includes("..")) return null;
+  return name;
+}
+
+/**
+ * Slug do path upstream (`/embed/<slug>.html`): só [a-z0-9_-], sem
+ * acento/espaço/pontuação — "Premiere Clubes" → "premiereclubes"
+ * (formato do exemplo no topo), "SporTV 2" → "sportv2", slug legado
+ * com hífen/underscore passa intacto. O nome cru NUNCA entra no path,
+ * então liberar espaço na validação não abre injeção na URL upstream.
+ */
+export function boloChannelSlug(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "");
+}
 
 // Cache em memória indexado por canal (5 min de TTL)
 const boloCacheMap = new Map<string, { url: string; ck_id: string; ck_key: string; expires: number }>();
@@ -64,8 +103,11 @@ router.get("/api/bolodechocolate", async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=60");
 
-    const canal = typeof req.query.canal === "string" ? req.query.canal.trim() : "";
-    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(canal)) {
+    // Nome real do canal (com espaço/acento), validado sem caracteres
+    // de path: é este nome que getSaimoDashSource/getSaimoLiveDashSource
+    // esperam (normalizam por dentro). O slug só nasce p/ o upstream.
+    const canal = validateBoloChannelName(req.query.canal);
+    if (!canal || !boloChannelSlug(canal)) {
       return res.status(400).json({ error: "canal obrigatorio" });
     }
 
@@ -85,14 +127,18 @@ router.get("/api/bolodechocolate", async (req, res) => {
       });
     }
 
-    // Cache check por canal (5 min)
-    const cached = boloCacheMap.get(canal);
+    // Cache check por canal (5 min). Chave pelo nome normalizado, não
+    // pelo slug: "Canal +1" e "Canal 1" têm o mesmo slug mas são
+    // canais distintos e não podem compartilhar entrada.
+    const cacheKey = canal.toLowerCase();
+    const cached = boloCacheMap.get(cacheKey);
     if (cached && cached.expires > Date.now()) {
       return res.json({ mpd_url: cached.url, ck_id: cached.ck_id, ck_key: cached.ck_key, cached: true });
     }
 
-    // Fetch do bolodechocolate.fit
-    const embedUrl = `https://bolodechocolate.fit/embed/${canal}.html`;
+    // Fetch do bolodechocolate.fit: só o slug [a-z0-9_-] entra no
+    // path (encodeURIComponent por defesa em profundidade).
+    const embedUrl = `https://bolodechocolate.fit/embed/${encodeURIComponent(boloChannelSlug(canal))}.html`;
     const upstream = await fetch(embedUrl, { signal: AbortSignal.timeout(15000),
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
@@ -115,14 +161,15 @@ router.get("/api/bolodechocolate", async (req, res) => {
     }
 
     // Atualiza cache por canal (5 min)
-    setBoundedMapEntry(boloCacheMap, canal, {
+    setBoundedMapEntry(boloCacheMap, cacheKey, {
       url: decoded.url,
       ck_id: decoded.ck_id,
       ck_key: decoded.ck_key,
       expires: Date.now() + 5 * 60 * 1000,
     }, 200);
 
-    console.log(`[bolodechocolate] Canal: ${canal} | URL: ${decoded.url.substring(0, 80)}...`);
+    // Sem URL no log: mpd_url carrega token da CDN.
+    console.log(`[bolodechocolate] Canal: ${canal} | fonte decodificada`);
 
     return res.json({
       mpd_url: decoded.url,

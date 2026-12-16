@@ -16,14 +16,14 @@ export const isSkinSupportedServerKey = (key: string | null | undefined): boolea
 
 // Quem HONRA o ?t=<segundos> da URL do iframe (wrapper lê req.query.t e
 // faz o seek inicial sozinho): MixDrop, StreamTape, Byse, Vidara/Lulu
-// (Streamberry), Saimo e AnimesDigital. WatchPlayer e VIP NÃO leem t —
-// são páginas ArtPlayer proxiadas (watchplayerRoutes/myembedRoutes) que
-// só obedecem ao postMessage SEEK/SEEK_ABSOLUTE. Suprimir o SEEK deles
-// assumindo que a URL carrega o tempo fazia retomada/troca de servidor
-// voltar pra 00:00. Servidor novo só entra aqui com wrapper que lê t.
+// (Streamberry), Saimo, AnimesDigital, WatchPlayer e VIP (wrappers
+// watchplayerRoutes/myembedRoutes passaram a ler req.query.t e posicionar
+// na carga — bateria Drive 2026-12-16, item 11). Servidor novo só entra
+// aqui com wrapper que lê t.
 export const serverHonorsResumeTimeParam = (key: string | null | undefined): boolean =>
   key === 'srv_mixdrop' || key === 'srv_streamtape' || key === 'srv_byse' ||
-  key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  key === 'srv_vidara' || key === 'srv_lulu' || key === 'srv_watchplay' || key === 'srv_vip' ||
+  isSaimoServerKey(key) || isAnidigitalServerKey(key);
 
 // A URL já carrega a retomada de verdade? Só se o servidor honra t E o
 // t da URL está perto do alvo (corte proporcional longe pede SEEK

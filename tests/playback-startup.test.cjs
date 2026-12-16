@@ -251,6 +251,19 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_byse',['srv_byse','srv_vidara'],new Set(),{},{coldByse:true}),14500,'BYSE frio última alternativa não morre em 10,5s');
  assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),health,{coldByse:true}),6000,'alternativa verificada corta BYSE frio em 6s');
  assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{}),7500,'BYSE quente mantém cascata rápida');
+ // T7E25: atual é a ÚNICA verificada, alternativas unknown — não
+ // abandona a fonte provada em 7,5s por reserva sem prova.
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{srv_saimo_mp4:{state:'available'},srv_byse:{state:'unknown'},srv_vidara:{state:'unknown'}}),10500,'única verificada mantém 10,5s');
+});
+
+test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
+ const cand=['srv_saimo_mp4','srv_anidigital','srv_mixdrop'];
+ const health={srv_saimo_mp4:{state:'available',checkedAt:Date.now()-3600000},srv_anidigital:{state:'unknown'},srv_mixdrop:{state:'unknown'}};
+ const attempted=new Set(cand);
+ assert.equal(api.provenSourceRetryKey(cand,attempted,health,new Set()),'srv_saimo_mp4','available da abertura, mesmo expirado, retoma uma vez');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,health,new Set(['srv_saimo_mp4'])),undefined,'retomada gasta não repete');
+ assert.equal(api.provenSourceRetryKey(cand,new Set(['srv_anidigital']),health,new Set()),undefined,'provada não tentada não é retomada');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set()),undefined,'sem prova, sem retomada');
 });
 
 // --- Seletor × cascata: mesma evidência (caso Near: 3 no seletor, VIP no fallback) ---

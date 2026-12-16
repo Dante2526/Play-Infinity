@@ -334,7 +334,7 @@ router.get("/api/native-player", async (req, res) => {
         } else if (frozenTicks >= 10 && !freezeFatalSent) {
           freezeFatalSent = true;
           try {
-            window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'frame_freeze_unrecoverable' }, '*');
+            window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'frame_freeze_unrecoverable', playerFrameUrl: window.location.href }, '*');
           } catch(e){}
         }
       } else {

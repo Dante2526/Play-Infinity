@@ -959,16 +959,20 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           if (playPromise !== undefined) {
             playPromise.then(() => {
               if (isMounted) {
-                setIsPlaying(true);
+                if (!video.paused) setIsPlaying(true);
                 clearLoadingState();
               }
             }).catch(() => {
+              // Pausa do usuário com play() pendente também rejeita:
+              // retry mudo desfaria a pausa dele. Só autoplay bloqueado
+              // (sem pausa intencional) cai no mudo.
+              if (userPausedRef.current) { clearLoadingState(); return; }
               // Se o navegador bloquear autoplay com som (política Chrome/Mobile), inicia em mudo
               video.muted = true;
               setIsMuted(true);
               video.play().then(() => {
                 if (isMounted) {
-                  setIsPlaying(true);
+                  if (!video.paused) setIsPlaying(true);
                   clearLoadingState();
                 }
               }).catch(() => {});
@@ -1124,6 +1128,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           const playPromise = video.play();
           if (playPromise !== undefined) {
             playPromise.catch(() => {
+              if (userPausedRef.current) return; // pausa dele, não autoplay bloqueado
               video.muted = true;
               setIsMuted(true);
               video.play().catch(() => {});
@@ -1160,11 +1165,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         if (v.readyState >= 2 || v.currentTime > 0) {
           setIsLoading(false);
           setIsBuffering(false);
-          setIsPlaying(true);
+          // Frame pronto ≠ tocando: pausado (usuário/cast/autoplay
+          // bloqueado) não pode acender isPlaying — controles e
+          // MediaSession mentiam "tocando" sobre vídeo parado.
+          setIsPlaying(!v.paused);
         }
         if (v.paused && !userPausedRef.current && (hlsRef.current || preferNativeAppleHls)) {
           console.log('[LivePlayer] Disparando playback pelo watchdog inicial...');
           v.play().catch(() => {
+            // Pausa do usuário durante o play() pendente rejeita a
+            // promessa: retry mudo aqui desfaria a pausa dele.
+            if (userPausedRef.current) return;
             v.muted = true;
             setIsMuted(true);
             v.play().catch(() => {});
@@ -1242,7 +1253,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
       setIsLoading(false);
       setIsBuffering(false);
-      setIsPlaying(true);
+      if (!video.paused) setIsPlaying(true);
       setStreamHealth('online');
       noteStableLivePlayback(true);
     };
@@ -1257,7 +1268,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
       setIsLoading(false);
       setIsBuffering(false);
-      setIsPlaying(true);
+      // timeupdate também dispara pausado (seek/último tick antes do
+      // pause): só afirma "tocando" com o elemento de fato tocando.
+      if (!video.paused) setIsPlaying(true);
       setStreamHealth('online');
 
       // Guarda de segurança em runtime: se o vídeo tocar por >1.5s mas o browser
@@ -1460,15 +1473,20 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       clearTimeout(singleServerReloadTimerRef.current);
       singleServerReloadTimerRef.current = null;
     }
+    // Reload manual é intenção de assistir em QUALQUER servidor:
+    // limpa a pausa intencional e sai da suspensão embed antes de
+    // recarregar/trocar. Só o ramo embed resetava — pausar HLS/DASH e
+    // tocar em recarregar remontava o player com userPausedRef=true e
+    // o MANIFEST_PARSED/watchdog respeitavam a pausa velha: spinner
+    // "sintonizando" sobre vídeo pausado, sem tocar. (Com cast ativo,
+    // o efeito do cast volta a pausar o local ao mudar a streamUrl.)
+    embedSuspendedRef.current = false;
+    setEmbedSuspended(false);
+    setIsPlaying(true);
+    userPausedRef.current = false;
     if (isEmbedStream) {
       // Recarrega o MESMO embed (nonce entra no src do iframe) em vez
-      // de trocar de servidor ou ser no-op com servidor único. Reload
-      // manual também sai da suspensão (senão o nonce mudava com o
-      // iframe desmontado e nada voltava).
-      embedSuspendedRef.current = false;
-      setEmbedSuspended(false);
-      setIsPlaying(true);
-      userPausedRef.current = false;
+      // de trocar de servidor ou ser no-op com servidor único.
       setReloadNonce(prev => prev + 1);
     } else if (servers.length > 1) {
       setSelectedServerIndex(prev => (prev + 1) % servers.length);
@@ -1714,7 +1732,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentIndex, allChannels, isPlaying, isMuted, volume, isMiniPlayer, showChannelList, showServerMenu, showQualityMenu, showCastModal]);
+    // isEmbedStream/embedSuspended/isFullscreen entram nas deps: os
+    // handlers chamados aqui (togglePlay/mudo/volume/fullscreen) leem
+    // esse estado direto, não os refs — sem eles, trocar HLS↔embed ou
+    // entrar em fullscreen (nativo é CSS, sem document.fullscreenElement)
+    // sem mudar nenhuma outra dep deixava o teclado agindo no estado
+    // velho (espaço no embed novo tentava pausar <video> inexistente;
+    // 'f' re-entrava em vez de sair).
+  }, [currentIndex, allChannels, isPlaying, isMuted, volume, isMiniPlayer, showChannelList, showServerMenu, showQualityMenu, showCastModal, isEmbedStream, embedSuspended, isFullscreen]);
 
   // Esconder controles após inatividade: mesmo dono/prazo (4s) e
   // mesmas guardas do toque — antes mouse tinha timer proprio de

@@ -30,7 +30,9 @@ test('Bug 3 (Pass 2): MixDrop passa initialTime ao MSE e mseNative (MixDrop + St
   assert.match(mixdrop, /var initialResumeAt = \$\{Math\.max\(0, Number\(req\.query\.t\) \|\| 0\)\};/);
   assert.match(mixdrop, /initialTime:\s*initialResumeAt > 2 \? initialResumeAt : 0/);
   assert.match(mixdrop, /var started = false;\s*var startPlayback = function \(\) \{\s*if \(started\) return;\s*started = true;/);
-  assert.match(mixdrop, /if \(startPaused\)/);
+  // Bateria Drive item 7b: pausa do usuário (userPauseIntent/wasPaused), não só startPaused inicial.
+  assert.match(mixdrop, /var userPauseIntent = startPaused;/);
+  assert.match(mixdrop, /if \(wasPaused \|\| userPauseIntent\)/);
 
   const streamtape = read('server/routes/streamtapeRoutes.ts');
   assert.match(streamtape, /var started = false;\s*var startPlayback = function \(\) \{\s*if \(started\) return;\s*started = true;/);

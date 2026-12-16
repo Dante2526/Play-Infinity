@@ -140,6 +140,33 @@ export function saimoRangeStart(rangeHeader: unknown): number | null {
 }
 
 /**
+ * Range do cliente só vai pra fonte progressiva (MP4). Em manifesto HLS
+ * (.m3u8/.txt/embedplayer2) um probe bytes=0-0 devolvia 206 com "#" e o
+ * manifesto "inválido" envenenava cache negativo/breaker de fonte
+ * saudável — mesmo contrato do watchProxyRangeHeader do WatchPlayer,
+ * aqui cobrindo também .txt/embedplayer2 (isHlsSourceUrl).
+ */
+export function saimoUpstreamRangeHeader(
+  url: string,
+  range: string | undefined,
+): string | undefined {
+  if (!range) return undefined;
+  return isHlsSourceUrl(url) ? undefined : range;
+}
+
+/**
+ * Clamp de seek pra [0, duration]; duration desconhecida/Infinity (live)
+ * só limita o piso. Injetada no iframe via toString (mesma lógica).
+ */
+export function clampSaimoSeekTarget(target: number, duration: number): number {
+  const t = Number(target);
+  if (!Number.isFinite(t)) return 0;
+  const d = Number(duration);
+  const upper = Number.isFinite(d) && d > 0 ? d : Infinity;
+  return Math.max(0, Math.min(t, upper));
+}
+
+/**
  * Ordena candidatos: família preferida primeiro (protoScore), dentro da
  * família a fonte pinada antes das demais, e URL em cache negativo por
  * último (ainda tentável se for a única opção). Estável pra empates.
@@ -600,22 +627,47 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
          vez. O /api/saimo-stream ordena as fontes pelo prefer, mas pode
          cair na outra família se as preferidas morrerem — os retries
          abaixo trocam o protocolo UMA vez antes de reportar fatal. */
-      var triedHls = isHls;
-      var triedNative = !isHls;
+      /* Família inexistente no catálogo já nasce "tentada": título só
+         MP4 (Hora de Aventura T7E25) com erro nativo transitório
+         trocava pra hls.js, que parseava o MP4 como manifesto e
+         reportava fatal — a única fonte morria sem retomada. Idem
+         só-HLS trocando pro nativo com m3u8. */
+      var triedHls = isHls || ${hlsSources.length === 0 ? "true" : "false"};
+      var triedNative = !isHls || ${mp4Sources.length === 0 ? "true" : "false"};
       var fatalReported = false;
       var statusInterval = null;
       var hls = null;
       var pausedAtMs = null;
-      /* Retomada após pausa longa: manifesto/segmentos assinados envelhecem
-         pausados. Recarregar o manifesto na posição atual (startLoad) antes
-         do erro de fragmento evita tela preta; resetar _netRecoveredOnce
-         devolve o orçamento de recuperação que a pausa consumiu. */
+      var netRenewedOnce = false;
+      var clampSeekTarget = ${clampSaimoSeekTarget.toString()};
+      /* Renovação HLS de verdade: manifesto VOD (ENDLIST) já parseado não
+         é rebuscado por startLoad — ele só retoma o carregamento de
+         fragmentos com as URLs de segmento velhas (expiradas após pausa
+         longa). Recriar a instância na mesma posição força manifesto +
+         sub-playlists + URLs de segmento frescos do /api/saimo-stream
+         (que re-seleciona fonte e re-assina o rewrite), sem perder o
+         ponto: startPosition/applySeek usam initialSeek. Faixas de
+         áudio/legenda são reaplicadas no MANIFEST_PARSED (pickTracks). */
+      function recreateHlsAtPosition() {
+        var pos = v.currentTime || 0;
+        var dur = Number(v.duration) || 0;
+        if (dur > 10 && pos >= dur - 5) pos = 0;
+        initialSeek = pos > 0 ? pos : 0;
+        appliedInitial = false;
+        try { if (hls) hls.destroy(); } catch(e) {}
+        hls = null;
+        startHls();
+      }
+      /* Retomada após pausa longa (>2min): URLs assinadas envelhecem
+         pausadas — renova o HLS inteiro na posição em vez de só
+         startLoad, e devolve o orçamento de recuperação de rede. */
       function resumeAfterLongPause() {
-        if (pausedAtMs && Date.now() - pausedAtMs > 120000 && hls) {
-          hls._netRecoveredOnce = false;
-          try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch(e) {}
-        }
+        var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
         pausedAtMs = null;
+        if (longPause && hls) {
+          netRenewedOnce = false;
+          recreateHlsAtPosition();
+        }
       }
       ${buildPlayerAudioNormalizerScript("v")}
 
@@ -741,9 +793,15 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           if (!data.fatal) return;
           switch (data.type) {
             case window.Hls.ErrorTypes.NETWORK_ERROR:
-              if (v.currentTime > 0 && !hls._netRecoveredOnce) {
-                hls._netRecoveredOnce = true;
-                try { hls.startLoad(); break; } catch(e) {}
+              /* URL de segmento expirada no meio do VOD: startLoad
+                 reusaria as URLs velhas do manifesto ENDLIST já
+                 parseado. Recria uma vez na posição (manifesto/URLs
+                 frescos); flag fora da instância evita loop — a nova
+                 instância nasce sem _netRecoveredOnce próprio. */
+              if (v.currentTime > 0 && !netRenewedOnce) {
+                netRenewedOnce = true;
+                recreateHlsAtPosition();
+                break;
               }
               reportFatal("HLS rede: " + details);
               break;
@@ -762,7 +820,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         });
         hls.on(window.Hls.Events.FRAG_LOADED, function() {
-          if (hls) hls._netRecoveredOnce = false;
+          netRenewedOnce = false;
         });
         hls.on(window.Hls.Events.FRAG_BUFFERED, function() {
           if (hls) hls._mediaFails = 0;
@@ -774,7 +832,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
           var dur = Number(v.duration) || 0;
-          var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+          var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : clampSeekTarget(initialSeek, v.duration);
           if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
           try { v.currentTime = safeTarget; } catch(e) {}
         }
@@ -890,30 +948,48 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+          var seekTarget = clampSeekTarget(d.targetTime, v.duration);
           if (v.readyState >= 1) {
-            v.currentTime = d.targetTime;
+            v.currentTime = seekTarget;
             sendStatus();
           } else {
-            initialSeek = d.targetTime;
+            initialSeek = seekTarget;
             appliedInitial = false;
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+          var absTarget = clampSeekTarget(d.time, v.duration);
           if (v.readyState >= 1) {
-            v.currentTime = d.time;
+            v.currentTime = absTarget;
             sendStatus();
           } else {
-            initialSeek = d.time;
+            initialSeek = absTarget;
             appliedInitial = false;
           }
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
-          v.currentTime = Math.max(0, v.currentTime + d.seconds);
+          var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+          var relTarget = clampSeekTarget(relBase + d.seconds, v.duration);
+          if (v.readyState >= 1) {
+            v.currentTime = relTarget;
+          } else {
+            initialSeek = relTarget;
+            appliedInitial = false;
+          }
           sendStatus();
         }
         if (d.type === "SKIP_INTRO" && v) {
           var secIntro = typeof d.seconds === "number" ? d.seconds : 40;
-          v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+          var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+          var introRaw = introBase + secIntro;
+          if (isFinite(v.duration) && v.duration > 0) introRaw = Math.min(introRaw, v.duration - 5);
+          var introTarget = clampSeekTarget(introRaw, v.duration);
+          if (v.readyState >= 1) {
+            v.currentTime = introTarget;
+          } else {
+            initialSeek = introTarget;
+            appliedInitial = false;
+          }
           sendStatus();
         }
         if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
@@ -1107,34 +1183,78 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     clientAborted.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const headers: Record<string, string> = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      // Range só pra MP4: em manifesto HLS o probe bytes=0-0 truncava o
+      // #EXTM3U e a fonte saudável era marcada morta (cache/breaker).
+      let rangeForwarded = false;
+      const fetchCandidate = async (includeRange: boolean) => {
+        const headers: Record<string, string> = {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        };
+        if (streamUrl.includes("embedplayer2.xyz")) {
+          headers["Referer"] = "https://embedplayer2.xyz/";
+          headers["Origin"] = "https://embedplayer2.xyz";
+        }
+        if (includeRange) {
+          const range = saimoUpstreamRangeHeader(
+            streamUrl,
+            typeof req.headers.range === "string" ? req.headers.range : undefined,
+          );
+          if (range) {
+            headers["Range"] = range;
+            rangeForwarded = true;
+          }
+        }
+        return fetchWithValidatedRedirects(streamUrl, {
+          headers,
+          signal: timeoutCtrl.signal,
+          maxRedirects: 4,
+          checkPrivateHost: isPrivateOrLocalHost,
+          validateUrl: (u) => isSaimoUrlAllowed(u.toString()),
+        });
       };
-      if (streamUrl.includes("embedplayer2.xyz")) {
-        headers["Referer"] = "https://embedplayer2.xyz/";
-        headers["Origin"] = "https://embedplayer2.xyz";
-      }
-      if (req.headers.range) {
-        headers["Range"] = req.headers.range;
-      }
 
-      const upstreamRes = await fetchWithValidatedRedirects(streamUrl, {
-        headers,
-        signal: timeoutCtrl.signal,
-        maxRedirects: 4,
-        checkPrivateHost: isPrivateOrLocalHost,
-        validateUrl: (u) => isSaimoUrlAllowed(u.toString()),
-      });
+      let upstreamRes = await fetchCandidate(true);
 
       clearTimeout(timer);
-      clientAborted.signal.removeEventListener("abort", onAbort);
 
       if (!upstreamRes.ok && upstreamRes.status !== 206) {
-        markSourceFailed(streamUrl, upstreamRes.status === 404 || upstreamRes.status === 410);
+        clientAborted.signal.removeEventListener("abort", onAbort);
+        // 416 é Range fora do arquivo (probe/seek além do fim), não
+        // prova de fonte morta: não envenena cache/breaker nem solta pin.
+        if (upstreamRes.status !== 416) {
+          markSourceFailed(streamUrl, upstreamRes.status === 404 || upstreamRes.status === 410);
+        }
         continue;
       }
 
-      const contentType = upstreamRes.headers.get("content-type") || "";
+      let contentType = upstreamRes.headers.get("content-type") || "";
+
+      // Manifesto sem extensão classificado como MP4 (CT de playlist)
+      // que honrou o Range e veio 206 truncado: rebusca inteiro sem
+      // Range dentro do orçamento do candidato — nunca julga (nem
+      // marca morta) a fonte pelo pedaço. Mesmo contrato do WatchPlayer.
+      if (upstreamRes.status === 206 && rangeForwarded &&
+          (contentType.includes("mpegurl") || contentType.includes("text/plain"))) {
+        try { await upstreamRes.body?.cancel(); } catch {}
+        const retryTimer = setTimeout(
+          () => timeoutCtrl.abort(),
+          Math.max(1, candidateDeadlineAt - Date.now()),
+        );
+        try {
+          upstreamRes = await fetchCandidate(false);
+        } finally {
+          clearTimeout(retryTimer);
+        }
+        if (!upstreamRes.ok && upstreamRes.status !== 206) {
+          clientAborted.signal.removeEventListener("abort", onAbort);
+          if (upstreamRes.status !== 416) {
+            markSourceFailed(streamUrl, upstreamRes.status === 404 || upstreamRes.status === 410);
+          }
+          continue;
+        }
+        contentType = upstreamRes.headers.get("content-type") || "";
+      }
+      clientAborted.signal.removeEventListener("abort", onAbort);
 
       // Verifica se é manifesto HLS (.m3u8 ou .txt começando com #EXTM3U)
       const isHlsUrl = isHlsSourceUrl(streamUrl);
@@ -1151,13 +1271,16 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
           idleTimeoutMs: Math.min(4000, Math.max(1, candidateDeadlineAt - Date.now())),
         });
         if (exceeded) {
-          markSourceFailed(streamUrl);
+          // 206 é pedaço pedido por Range, não prova de morte.
+          if (upstreamRes.status !== 206) markSourceFailed(streamUrl);
           continue;
         }
         const trimmed = text.trimStart();
-        // Se for HTML de erro (404, nginx, etc) ou security error
+        // Se for HTML de erro (404, nginx, etc) ou security error.
+        // Manifesto truncado por Range (206, ex. probe bytes=0-0 → "#")
+        // nunca marca a fonte morta: pedaço não prova ausência.
         if (trimmed.startsWith("<") || trimmed.includes("security error") || !trimmed.startsWith("#EXTM3U")) {
-          markSourceFailed(streamUrl);
+          if (upstreamRes.status !== 206) markSourceFailed(streamUrl);
           continue;
         }
 

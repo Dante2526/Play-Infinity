@@ -49,6 +49,9 @@ export const searchCache = new LRUCache<string, any>({
 // (e sobrecarregar) o WatchPlayer a cada vez que alguém abre a mesma série/temporada.
 export interface SeasonAvailabilityCacheEntry {
   episodes: number[];
+  /** Episódios cuja sondagem foi inconclusiva (transitório/429/timeout):
+   * não são ausência — o front mantém visível e re-sonda depois. */
+  inconclusiveEpisodes?: number[];
   timestamp: number;
   /**
    * true somente quando a resposta veio do catálogo local (definitiva: o front

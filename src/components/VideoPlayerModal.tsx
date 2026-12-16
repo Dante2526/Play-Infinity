@@ -1,4 +1,4 @@
-import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
+import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
@@ -1378,7 +1378,11 @@ export function VideoPlayerModal({
     try {
       result=await preparePlaybackStartup({id,type,season:targetSeason,episode:targetEpisode,keys:keys||serversRef.current.map(s=>s.key),preferred,userPreferred,name:cleanName,refresh},controller.signal,health=>{
         if(epoch!==serverSelectionEpochRef.current||controller.signal.aborted)return;
-        healthRef.current={identity,servers:health};setServerHealth({identity,servers:health});
+        // Merge, nunca sobrescrever: a expansão sondada só sonda as
+        // chaves restantes e apagava a prova (available) da fonte
+        // original — a cascata esquecia quem tinha o episódio.
+        const mergedHealth=healthRef.current.identity===identity?{...healthRef.current.servers,...health}:health;
+        healthRef.current={identity,servers:mergedHealth};setServerHealth({identity,servers:mergedHealth});
         const plan=startupPlanRef.current;
         if(plan?.identity===identity){const url=health.srv_byse?.iframeUrl;if(url?.startsWith('/api/byse-proxy-iframe?'))plan.urls.srv_byse=url;}
       });
@@ -1408,7 +1412,13 @@ export function VideoPlayerModal({
       setActiveIframeUrl(null);setIsLoading(false);setError('Nenhuma fonte respondeu disponível para este conteúdo. Tente novamente.');return null;
     }
     setStartupVerifiedIdentity(identity);
-    startupPlanRef.current={identity,candidates:result.candidates,urls:result.urls,hints:result.hints};
+    // Plano da expansão soma ao da abertura (mesma identity): candidates/
+    // urls da fonte provada original não somem quando a reserva entra.
+    const prevPlan=startupPlanRef.current?.identity===identity?startupPlanRef.current:null;
+    startupPlanRef.current={identity,
+      candidates:prevPlan?[...new Set([...prevPlan.candidates,...result.candidates])]:result.candidates,
+      urls:prevPlan?{...prevPlan.urls,...result.urls}:result.urls,
+      hints:mergedHints};
     // Se BYSE está listado mas frio (warm=false) e abrimos outro servidor rápido sem esperar 10.5s,
     // aquece o BYSE silenciosamente em background para troca instantânea ou reabertura.
     if (result.selected !== 'srv_byse' && result.hints?.srv_byse?.listed && !result.hints?.srv_byse?.warm && !isAnimeMedia && Number(id) > 0) {
@@ -2076,6 +2086,8 @@ export function VideoPlayerModal({
   const fallbackAttemptsRef = useRef<Set<string>>(new Set());
   const retrySameServerRef = useRef<boolean>(false);
   const forceRetrySameServerRef = useRef<boolean>(false);
+  // Retomada única da fonte provada por identity (ver provenSourceRetryKey).
+  const provenRetryRef = useRef<{identity:string;keys:Set<string>}>({identity:'',keys:new Set()});
   const hasPlayedRef = useRef<boolean>(false);
   const pausedAtRef = useRef<number | null>(null);
 
@@ -2115,7 +2127,24 @@ export function VideoPlayerModal({
           if(recovered){void handleServerSwitch(recovered,true);return;}
         }catch{if(epoch!==serverSelectionEpochRef.current)return;}
       }
-      setActiveIframeUrl(null);setIsLoading(false);setError('Não foi possível iniciar nas fontes disponíveis. Tente novamente.');return;
+      // Cascata esgotada, mas há fonte PROVADA já tentada: uma retomada
+      // fresca antes do erro (falha transitória de rede/seleção no
+      // aparelho não apaga a prova — T7E25 só tinha Saimo provado).
+      if(provenRetryRef.current.identity!==plan.identity)provenRetryRef.current={identity:plan.identity,keys:new Set()};
+      const provenHealth=healthRef.current.identity===plan.identity?healthRef.current.servers:health;
+      const provenKey=provenSourceRetryKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,provenHealth,provenRetryRef.current.keys);
+      if(provenKey){
+        provenRetryRef.current.keys.add(provenKey);
+        fallbackAttemptsRef.current.delete(provenKey);
+        console.warn(`[VideoPlayerModal] Retomando fonte provada (${provenKey}) antes do erro final.`);
+        void handleServerSwitch(provenKey,true);return;
+      }
+      const hadProven=plan.candidates.some(key=>provenHealth[key]?.state==='available');
+      setActiveIframeUrl(null);setIsLoading(false);
+      setError(hadProven
+        ? 'A fonte deste episódio existe, mas não iniciou neste aparelho/rede agora. Toque em Tentar novamente.'
+        : 'Nenhuma fonte confirmada respondeu para este episódio agora. Tente novamente.');
+      return;
     }
 
     // The iframe reports its actual selected file; do not infer it from the

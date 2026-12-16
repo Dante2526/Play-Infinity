@@ -428,6 +428,12 @@ const router = Router();
               var initialResumeAt = ${Math.max(0, Number(req.query.t) || 0)};
               var resumeAt = ${Math.max(0, Number(req.query.t) || 0)};
               var startPaused = ${req.query.paused === '1'};
+              // Intenção de pausa do usuário (comandos da skin) e se o
+              // playback já começou alguma vez: el.paused sozinho não
+              // distingue "usuário pausou" de "ainda não começou" (autoplay
+              // inicial/fallback cedo), e startPaused só cobre a abertura.
+              var userPauseIntent = startPaused;
+              var playbackEverStarted = false;
 
               // Opção A: transmuxing MP4 → fMP4 via MSE — baixa o vídeo em janelas
               // de ~6s (fetch Range) e alimenta o MediaSource com buffer controlado.
@@ -438,9 +444,20 @@ const router = Router();
                   try { window.__piMseEngine.destroy(); } catch (e) {}
                   window.__piMseEngine = null;
                 }
-                if (window.__piMseNative) return; // já está no nativo (recovery pode ter recarregado)
-                window.__piMseNative = true;
+                if (window.__piMseNative) return true; // já está no nativo (recovery pode ter recarregado)
                 var el = (window.artInstance && window.artInstance.video) || document.querySelector('video');
+                // Sem elemento não assumiu a carga: quem chamou atribui o
+                // src direto (customType). Marcar __piMseNative aqui sem
+                // elemento travaria qualquer retry posterior.
+                if (!el) return false;
+                window.__piMseNative = true;
+                // Pausa vigente ANTES de src/load (load reseta o elemento):
+                // intenção do usuário, ou el.paused depois de já ter tocado
+                // (pausa da recovery/holding não é do usuário). Antes só
+                // startPaused contava — fallback MSE após pausa do usuário
+                // dava play sozinho.
+                var recoveryHolding = typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.holding;
+                var wasPaused = startPaused || userPauseIntent || (!!el.paused && playbackEverStarted && !recoveryHolding);
                 var pos = (el && el.currentTime) || initialResumeAt || 0;
                 // load() reseta playbackRate p/ 1: preserva velocidade/volume.
                 var savedRate = (el && el.playbackRate) || 1;
@@ -460,7 +477,9 @@ const router = Router();
                       try { el.currentTime = pos; } catch (e) {}
                     }
                     try { el.playbackRate = savedRate; el.volume = savedVolume; el.muted = savedMuted; } catch (e) {}
-                    if (startPaused) {
+                    // userPauseIntent relido aqui: pausa pedida entre o
+                    // load e o canplay também segura o play.
+                    if (wasPaused || userPauseIntent) {
                       try { el.pause(); } catch (e) {}
                       return;
                     }
@@ -485,6 +504,7 @@ const router = Router();
                     startPlayback();
                   }
                 }
+                return true;
               };
 
               ${ARTPLAYER_VOLUME_FIX_SNIPPET}
@@ -501,10 +521,12 @@ const router = Router();
                         onFallback: function (reason) { mseNative(reason); }
                       });
                       window.__piMseEngine = engine;
-                      if (!engine) mseNative('attach_null');
+                      if (!engine && !mseNative('attach_null')) video.src = url;
                     } else {
-                      mseNative('no_mse');
-                      video.src = url;
+                      // mseNative já atribui src+load; atribuir video.src
+                      // de novo abortava a carga recém-iniciada (iOS/Safari
+                      // sem MSE). Só atribui se ele não achou o elemento.
+                      if (!mseNative('no_mse')) video.src = url;
                     }
                   }
                 },
@@ -538,6 +560,7 @@ const router = Router();
               function sendStatus() {
                 var v = art.video || document.querySelector("video");
                 if (!v) return;
+                if (!v.paused) playbackEverStarted = true;
                 var dur = v.duration || art.duration || 0;
                 var cur = v.currentTime || 0;
                 var bufferedEnd = 0;
@@ -691,7 +714,7 @@ const router = Router();
                   v.setAttribute("referrerpolicy", "no-referrer");
                   v.setAttribute("playsinline", "true");
                 }
-                if (${req.query.paused === '1'}) { art.pause(); return; }
+                if (${req.query.paused === '1'} || userPauseIntent) { art.pause(); return; }
                 // Autoplay com fallback: tenta com som, se navegador bloquear, tenta mudo
                 art.play().catch(function() {
                   console.log("[MixDrop] Autoplay com som bloqueado pelo navegador, tentando mudo...");
@@ -956,7 +979,7 @@ const router = Router();
                       freezeFatalSent = true;
                       console.log("%c[MixDrop Auto-Healer] 🚨 Frame freeze persistente (>10s). Notificando parent...", "color:#ef4444;font-weight:bold;");
                       try {
-                        window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "frame_freeze_unrecoverable" }, "*");
+                        window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "frame_freeze_unrecoverable", mixdropFileId: ${scriptJson(fileId)}, playerFrameUrl: window.location.href }, "*");
                       } catch(e) {}
                     }
                   } else {
@@ -998,6 +1021,7 @@ const router = Router();
                 btn.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="white"><path d="M8 5v14l11-7z"/></svg>';
                 overlay.appendChild(btn);
                 overlay.addEventListener("click", function() {
+                  userPauseIntent = false;
                   art.muted = false;
                   art.play().then(function() {
                     _playBlocked = false;
@@ -1043,6 +1067,7 @@ const router = Router();
                 var v = art.video || document.querySelector("video");
 
                 if (e.data.type === "TOGGLE_PLAY" && bufferRecovery.holding) {
+                  userPauseIntent = true;
                   bufferRecovery.command("PAUSE");
                   art.pause();
                   sendStatus();
@@ -1051,6 +1076,7 @@ const router = Router();
                 bufferRecovery.command(String(e.data.type || ""));
                 switch (e.data.type) {
                   case "PLAY":
+                    userPauseIntent = false;
                     _playBlocked = false;
                     var existingOv = document.getElementById("mixdrop-play-overlay");
                     if (existingOv) existingOv.remove();
@@ -1072,6 +1098,7 @@ const router = Router();
                     }
                     break;
                   case "PAUSE":
+                    userPauseIntent = true;
                     if (art) art.pause();
                     else if (v) v.pause();
                     sendStatus();
@@ -1079,6 +1106,7 @@ const router = Router();
                   case "TOGGLE_PLAY":
                     if (_playBlocked) { showPlayOverlay(); return; }
                     if (v) {
+                      userPauseIntent = !v.paused;
                       if (!v.paused) {
                         if (art) art.pause();
                         else v.pause();
@@ -1120,6 +1148,7 @@ const router = Router();
                       if (art) art.currentTime = t;
                       else if (v) v.currentTime = t;
                       if (e.data.resumePlay && v && v.paused) {
+                        userPauseIntent = false;
                         try { v.play().catch(function() {}); } catch(err) {}
                       }
                       sendStatus();

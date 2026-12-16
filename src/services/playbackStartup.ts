@@ -563,6 +563,10 @@ export function startupMediaLimit(key: string, hasAlternative: boolean, prepared
  * - nenhuma verificada mas ≥2 alternativas por tentar (cascata cega,
  *   probes todos unknown): 7,5s — metadados normais chegam bem antes;
  *   esperar 10,5s em cada um de 6 servidores é o que somava ~60s
+ * - atual é a ÚNICA verificada e as alternativas são unknown: 10,5s —
+ *   abandonar em 7,5s a única fonte provada (Hora de Aventura T7E25,
+ *   só Saimo MP4) pra tentar reserva sem prova terminava em
+ *   "Indisponível" com a fonte boa nunca retomada
  * - resto (última alternativa): 10,5s (histórico)
  */
 export function startupNoMetadataLimit(
@@ -587,7 +591,32 @@ export function startupNoMetadataLimit(
   const untriedAlternatives = candidates.filter(
     k => k !== selectedKey && !attempted.has(k) && freshHealth[k]?.state !== 'unavailable',
   ).length;
+  // Única fonte verificada não perde a vez pra alternativa sem prova:
+  // o corte de 7,5s é pra cascata cega (ninguém verificado), não pra
+  // abandonar quem o probe provou em favor de unknown.
+  if (verified(selectedKey)) return 10500;
   return untriedAlternatives >= 2 ? 7500 : 10500;
+}
+
+/**
+ * Fonte provada (health available) já tentada que merece UMA retomada
+ * antes do erro final: falha de watchdog/sem-metadados no aparelho é
+ * transitória (rede/seleção lenta), e a cascata esgotar nas reservas
+ * unknown não apaga a prova de que esta fonte existe e responde.
+ * Retorna undefined quando nenhuma provada foi tentada ou a retomada
+ * já foi gasta — erro final só depois disso.
+ */
+export function provenSourceRetryKey(
+  candidates: string[],
+  attempted: ReadonlySet<string>,
+  rawHealth: ServerHealthMap,
+  alreadyRetried: ReadonlySet<string>,
+): string | undefined {
+  // Sem normalizar por expiração: available da abertura continua sendo
+  // prova de existência pra UMA retomada, mesmo que a cascata pelas
+  // reservas tenha passado do TTL de ordenação (75s).
+  return candidates.find(k =>
+    attempted.has(k) && !alreadyRetried.has(k) && rawHealth[k]?.state === 'available');
 }
 
 export type PlaybackStartedStatus = {

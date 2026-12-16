@@ -108,8 +108,13 @@ test('modal: renovação em background, watchdog, visibilidade e evento p/ skin'
 });
 
 test('wrappers HLS recarregam manifesto na retomada longa', () => {
+  // Bateria Drive item 12: Saimo recria a instância HLS (manifesto VOD
+  // ENDLIST não rebusca com startLoad; URLs expiradas renovam de verdade).
+  const saimo = read('server/routes/saimoRoutes.ts');
+  assert.match(saimo, /function resumeAfterLongPause\(\)/);
+  assert.match(saimo, /function recreateHlsAtPosition\(\)/);
+  assert.match(saimo, /pausedAtMs = Date\.now\(\)/);
   for (const rel of [
-    'server/routes/saimoRoutes.ts',
     'server/services/streamberryResolver.ts',
     'server/services/anidigitalResolver.ts',
   ]) {
@@ -124,5 +129,6 @@ test('wrappers HLS recarregam manifesto na retomada longa', () => {
 test('BYSE: falha de renovação na retomada não vira spinner eterno', () => {
   const src = read('server/routes/byseRoutes.ts');
   assert.match(src, /resumePos/);
-  assert.match(src, /reportFatal\(reason\); \},6000\)/);
+  // Bateria Drive item 4a: falha de renovação trava renewalFailedFatal e cai pro fallback sem loop.
+  assert.match(src, /renewalFailedFatal=true; reportFatal\(reason\); \} \},6000\)/);
 });

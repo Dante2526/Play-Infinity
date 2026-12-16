@@ -528,6 +528,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   // Autoplay mudo pelo navegador (política de autoplay) — sugere um clique para ativar o som
   const [autoplayMutedBanner, setAutoplayMutedBanner] = useState<boolean>(false);
+  // Espelho p/ callbacks estáveis (slider de volume): banner ativo é mudo
+  // real do iframe mesmo quando playerStatus.muted ainda não sincronizou.
+  const autoplayMutedBannerRef = useRef(autoplayMutedBanner);
+  autoplayMutedBannerRef.current = autoplayMutedBanner;
 
   // Bloqueio de tela (Lock Mode da Netflix)
   const [isLocked, setIsLocked] = useState<boolean>(false);
@@ -1012,6 +1016,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       volume: playerStatus.volume,
       onVolumeChange: (newV) => {
         sendCommand({ type: "SET_VOLUME", volume: newV });
+        // Mesmo contrato do slider/teclado/voz: volume>0 desmuta de
+        // verdade no iframe e limpa o banner de autoplay mudo — só
+        // SET_VOLUME deixava o vídeo mudo com o estado local "com som".
+        if (newV > 0) {
+          sendCommand({ type: "SET_MUTED", muted: false });
+          setAutoplayMutedBanner(false);
+        }
         setPlayerStatus((p) => ({ ...p, volume: newV, muted: newV === 0 }));
       },
       onSeekRelative: (seconds) => { if (!watchPartyGuestRef.current) handleSeekRelative(seconds); },
@@ -2070,6 +2081,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const reasonStr = String(e.data.reason || "");
 
           if (reasonStr.includes("frame_freeze")) {
+            // Mesmo guard do waiting abaixo: o MixDrop tem healer interno
+            // limitado (nudge +0.01/-0.2 e fatal próprio no iframe).
+            // Nudge/fatal da skin aqui disputava o seek com ele e comutava
+            // de servidor antes do healer interno esgotar.
+            if (reasonStr.startsWith("MixDrop:")) return;
             const stages = freezeHealStagesRef.current;
             if (dur < 2) { stages.nudge1 = false; stages.nudge2 = false; stages.fatal = false; }
             const nudge = () => {
@@ -2832,12 +2848,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const applyVolumeRatio = useCallback(
     (ratio: number) => {
       const clampedRatio = Math.round(Math.max(0, Math.min(1, ratio)) * 100) / 100;
-      if (lastVolumeValRef.current === clampedRatio && !(clampedRatio > 0 && isMutedRef.current)) return;
+      // Banner de autoplay mudo é mudo real mesmo sem muted local: sem
+      // isto o slider subia o volume, ninguém desmutava e o banner ficava.
+      const effectivelyMuted = isMutedRef.current || autoplayMutedBannerRef.current;
+      if (lastVolumeValRef.current === clampedRatio && !(clampedRatio > 0 && effectivelyMuted)) return;
       lastVolumeValRef.current = clampedRatio;
 
       sendCommand({ type: "SET_VOLUME", volume: clampedRatio });
-      if (clampedRatio > 0 && isMutedRef.current) {
+      if (clampedRatio > 0 && effectivelyMuted) {
         sendCommand({ type: "SET_MUTED", muted: false });
+        setAutoplayMutedBanner(false);
       }
       setPlayerStatus((p) => ({
         ...p,
@@ -2862,84 +2882,99 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // Atalhos de teclado: dono único (S/N/F inclusive); SmartTV intercepta
   // setas em capture quando a navegação espacial é dona, então não há
   // ação dupla. Resolve puro em playerKeyboardShortcuts.
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Menu/modal aberto: atalhos do player não agem atrás dele
-      // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
-      // focus-trap; Enter segue nativo no botão focado.
-      if (showAudioSubtitleModal || showEpisodeDrawer || showSpeedMenu || showShortcutsHelp || modalOverlayOpen) return;
-      if (isMiniPlayer) return; // mini: teclado é da página, não do vídeo minimizado
-      if (isLocked) return; // tela travada: teclado/controle não age
-      if (!!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-      if (e.key === "Enter") {
-        if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
-          e.preventDefault();
-          handleTogglePlay();
-        }
-        return;
-      }
-      // Espaço com botão focado é clique NATIVO desse botão (Cancelar/
-      // Assistir agora/foco TV), não toggle-play sequestrado.
-      if ((e.key === " " || e.key === "Spacebar") &&
-          document.activeElement?.tagName === "BUTTON") return;
-      if (e.key === "Escape" && showShortcutsHelp) {
+  // Handler em ref sempre fresco (mesmo padrão dos demais *Ref da skin):
+  // o listener é registrado 1x — efeito sem deps removia/readicionava a
+  // cada render, e ticks de status renderizam até ~4x/s tocando. Deps
+  // com os valores usados também churnariam: handleTogglePlay/
+  // handleSeekRelative e props do modal são recriados a cada render.
+  const handleKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  handleKeyDownRef.current = (e: KeyboardEvent) => {
+    // Menu/modal aberto: atalhos do player não agem atrás dele
+    // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
+    // focus-trap; Enter segue nativo no botão focado.
+    if (showAudioSubtitleModal || showEpisodeDrawer || showSpeedMenu || showShortcutsHelp || modalOverlayOpen) return;
+    if (isMiniPlayer) return; // mini: teclado é da página, não do vídeo minimizado
+    if (isLocked) return; // tela travada: teclado/controle não age
+    if (!!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+    if (e.key === "Enter") {
+      if (!document.activeElement || document.activeElement.tagName !== "BUTTON") {
         e.preventDefault();
-        setShowShortcutsHelp(false);
-        return;
+        handleTogglePlay();
       }
-      const action = resolvePlayerShortcut(e, {
-        isEditableTarget: !!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName),
-        isSeries,
-      });
-      if (!action) return;
+      return;
+    }
+    // Espaço com botão focado é clique NATIVO desse botão (Cancelar/
+    // Assistir agora/foco TV), não toggle-play sequestrado.
+    if ((e.key === " " || e.key === "Spacebar") &&
+        document.activeElement?.tagName === "BUTTON") return;
+    if (e.key === "Escape" && showShortcutsHelp) {
       e.preventDefault();
-      switch (action.type) {
-        case "toggle-play": handleTogglePlay(); break;
-        case "play": if (playerStatus.paused) handleTogglePlay(); break;
-        case "pause": if (!playerStatus.paused) handleTogglePlay(); break;
-        case "seek-relative": handleSeekRelative(action.seconds); break;
-        case "seek-percent":
-          if (durationRef.current > 0) handleSeekRelative((durationRef.current * action.percent) / 100 - currentTimeRef.current);
-          break;
-        case "volume-delta": {
-          const v = Math.max(0, Math.min(1, Math.round((playerStatus.volume + action.delta) * 100) / 100));
-          sendCommand({ type: "SET_VOLUME", volume: v });
-          if (v > 0 && playerStatus.muted) sendCommand({ type: "SET_MUTED", muted: false });
-          setPlayerStatus((prev) => ({ ...prev, volume: v, muted: v === 0 }));
-          handleUserActivity();
-          break;
+      setShowShortcutsHelp(false);
+      return;
+    }
+    const action = resolvePlayerShortcut(e, {
+      isEditableTarget: !!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName),
+      isSeries,
+    });
+    if (!action) return;
+    e.preventDefault();
+    switch (action.type) {
+      case "toggle-play": handleTogglePlay(); break;
+      case "play": if (playerStatus.paused) handleTogglePlay(); break;
+      case "pause": if (!playerStatus.paused) handleTogglePlay(); break;
+      case "seek-relative": handleSeekRelative(action.seconds); break;
+      case "seek-percent":
+        if (durationRef.current > 0) handleSeekRelative((durationRef.current * action.percent) / 100 - currentTimeRef.current);
+        break;
+      case "volume-delta": {
+        const v = Math.max(0, Math.min(1, Math.round((playerStatus.volume + action.delta) * 100) / 100));
+        sendCommand({ type: "SET_VOLUME", volume: v });
+        if (v > 0) {
+          sendCommand({ type: "SET_MUTED", muted: false });
+          setAutoplayMutedBanner(false);
         }
-        case "toggle-mute":
-          sendCommand({ type: "SET_MUTED", muted: !playerStatus.muted });
-          setPlayerStatus((prev) => ({ ...prev, muted: !prev.muted }));
-          break;
-        case "toggle-fullscreen":
-          if (needsNativeFullscreenPrompt && onRequestNativeFullscreen) onRequestNativeFullscreen();
-          else onToggleFullscreen();
-          break;
-        case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
-        case "toggle-help": setShowShortcutsHelp((v) => !v); break;
-        case "next-episode": handlePlayNextRef.current?.(); break;
-        case "previous-episode": {
-          const prevEp = previousAvailableEpisodeNumber(
-            episodesList?.map((e) => Number(e.episode_number)), episode,
-          ) ?? (episode > 1 ? episode - 1 : null);
-          if (!(nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) && prevEp != null) {
-            flushProgressRef.current();
-            onEpisodeChange?.(prevEp);
-          }
-          break;
-        }
-        case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
-        case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
-        case "frame-step":
-          if (playerStatus.paused) handleSeekRelative(action.frames / 30);
-          break;
+        setPlayerStatus((prev) => ({ ...prev, volume: v, muted: v === 0 }));
+        handleUserActivity();
+        break;
       }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  });
+      case "toggle-mute": {
+        // Banner ativo = mudo real no iframe: alternar pelo muted local
+        // (ainda false) mutaria de novo em vez de ativar o som.
+        const effectivelyMuted = playerStatus.muted || autoplayMutedBanner;
+        sendCommand({ type: "SET_MUTED", muted: !effectivelyMuted });
+        if (effectivelyMuted) setAutoplayMutedBanner(false);
+        setPlayerStatus((prev) => ({ ...prev, muted: !effectivelyMuted }));
+        break;
+      }
+      case "toggle-fullscreen":
+        if (needsNativeFullscreenPrompt && onRequestNativeFullscreen) onRequestNativeFullscreen();
+        else onToggleFullscreen();
+        break;
+      case "toggle-subtitles": chooseSubtitle(selectedSubtitle === "on" ? "off" : "on"); break;
+      case "toggle-help": setShowShortcutsHelp((v) => !v); break;
+      case "next-episode": handlePlayNextRef.current?.(); break;
+      case "previous-episode": {
+        const prevEp = previousAvailableEpisodeNumber(
+          episodesList?.map((e) => Number(e.episode_number)), episode,
+        ) ?? (episode > 1 ? episode - 1 : null);
+        if (!(nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) && prevEp != null) {
+          flushProgressRef.current();
+          onEpisodeChange?.(prevEp);
+        }
+        break;
+      }
+      case "skip-intro": setHasSkippedThisEpisode(true); handleSkipIntroAction(); break;
+      case "speed-delta": handlePlaybackRate(normalizePlaybackRate(playerStatus.playbackRate + action.delta)); break;
+      case "frame-step":
+        if (playerStatus.paused) handleSeekRelative(action.frames / 30);
+        break;
+    }
+  };
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => handleKeyDownRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
   // Cálculos da timeline
   const hasValidDuration = playerStatus.duration > 0 && !isNaN(playerStatus.duration) && playerStatus.duration !== Infinity;
@@ -3364,6 +3399,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         playerStatus={playerStatus}
         setPlayerStatus={setPlayerStatus}
         sendCommand={sendCommand}
+        autoplayMutedBanner={autoplayMutedBanner}
+        setAutoplayMutedBanner={setAutoplayMutedBanner}
       />
 
       <div className={canControlTransport ? undefined : "absolute inset-0 pointer-events-none opacity-60"} aria-hidden={!canControlTransport || undefined} inert={!canControlTransport || undefined}>

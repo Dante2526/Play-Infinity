@@ -82,6 +82,19 @@ async function selectIdentitySource(
 }
 const safeScriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
 
+/**
+ * Clamp de seek pra [0, duration]; duration desconhecida/Infinity só
+ * limita o piso. Injetada no iframe via toString (mesma lógica) e usada
+ * antes de recovery.seek/currentTime em todos os comandos de seek.
+ */
+export function clampStreamtapeSeekTarget(target: number, duration: number): number {
+  const t = Number(target);
+  if (!Number.isFinite(t)) return 0;
+  const d = Number(duration);
+  const upper = Number.isFinite(d) && d > 0 ? d : Infinity;
+  return Math.max(0, Math.min(t, upper));
+}
+
 /** Shared, bounded resolution used by the iframe and media-token renewal. */
 export async function resolveStreamTapeToken(fileId: string, refresh = false): Promise<string | null> {
   return (await resolveStreamTapeDetails(fileId, refresh)).directUrl;
@@ -201,6 +214,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       var readySent = false;
       var initialSeek = ${initialTime};
       var streamUrl = ${JSON.stringify(streamUrl)};
+      var clampSeekTarget = ${clampStreamtapeSeekTarget.toString()};
       window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
       ${SCRUB_CAPTURE_SCRIPT}
 
@@ -303,7 +317,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         if (window.__piMseEngine && !window.__piMseNative) return;
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
-          try { v.currentTime = initialSeek; } catch(e) {}
+          try { v.currentTime = clampSeekTarget(initialSeek, v.duration); } catch(e) {}
         }
       };
       v.addEventListener("loadedmetadata", applySeek);
@@ -389,29 +403,52 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           }
         }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
-          recovery.seek(d.targetTime);
+          var seekTarget = clampSeekTarget(d.targetTime, v.duration);
+          recovery.seek(seekTarget);
           if (v.readyState >= 1) {
-            v.currentTime = d.targetTime;
+            v.currentTime = seekTarget;
             sendStatus();
           } else {
-            initialSeek = d.targetTime;
+            initialSeek = seekTarget;
             appliedInitial = false;
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
-          recovery.seek(d.time);
+          var absTarget = clampSeekTarget(d.time, v.duration);
+          recovery.seek(absTarget);
           if (v.readyState >= 1) {
-            v.currentTime = d.time;
+            v.currentTime = absTarget;
             sendStatus();
           } else {
-            initialSeek = d.time;
+            initialSeek = absTarget;
             appliedInitial = false;
           }
         }
-        if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") { v.currentTime = Math.max(0, v.currentTime + d.seconds); sendStatus(); }
+        if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+          var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+          var relTarget = clampSeekTarget(relBase + d.seconds, v.duration);
+          recovery.seek(relTarget);
+          if (v.readyState >= 1) {
+            v.currentTime = relTarget;
+          } else {
+            initialSeek = relTarget;
+            appliedInitial = false;
+          }
+          sendStatus();
+        }
         if (d.type === "SKIP_INTRO" && v) {
           var secIntro = typeof d.seconds === "number" ? d.seconds : 40;
-          v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+          var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+          var introRaw = introBase + secIntro;
+          if (isFinite(v.duration) && v.duration > 0) introRaw = Math.min(introRaw, v.duration - 5);
+          var introTarget = clampSeekTarget(introRaw, v.duration);
+          recovery.seek(introTarget);
+          if (v.readyState >= 1) {
+            v.currentTime = introTarget;
+          } else {
+            initialSeek = introTarget;
+            appliedInitial = false;
+          }
           sendStatus();
         }
         if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }

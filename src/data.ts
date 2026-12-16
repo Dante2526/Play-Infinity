@@ -86,6 +86,7 @@ export const providers = [
   "Prime Video",
   "Apple TV+",
   "Paramount+",
+  "Globoplay",
 ];
 
 export const continueWatching = [

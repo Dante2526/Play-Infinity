@@ -219,6 +219,11 @@ const PROVIDER_LOGOS: Record<string, { url: string; filter?: string; customClass
     filter: "brightness(0) invert(1) opacity(0.95)",
     customClass: "h-5 sm:h-5.5 md:h-6.5"
   },
+  "Globoplay": {
+    // Vermelho da marca já lê no fundo escuro (igual Netflix): sem filter.
+    url: "https://upload.wikimedia.org/wikipedia/commons/f/f8/Globoplay2020_red.svg",
+    customClass: "h-5 sm:h-5.5 md:h-6.5"
+  },
 };
 
 export function HomePage({ 
@@ -1754,22 +1759,26 @@ export function HomePage({
           <div 
             className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-wrap md:justify-center gap-2.5 sm:gap-3 md:gap-3.5 w-full items-center"
           >
-            {providers.map((p) => {
+            {providers.map((p, providerIdx) => {
               const logoInfo = PROVIDER_LOGOS[p];
+              // Ímpar de cards: o último ocupa a linha inteira no grid
+              // (celular 2 col / sm 3 col) em vez de sobrar cortado na
+              // esquerda; md+ é flex-wrap centralizado, largura normal.
+              const isOddLast = providers.length % 2 === 1 && providerIdx === providers.length - 1;
 
               return (
                 <button
                   key={p}
                   tabIndex={0} role="button" onClick={() => onProviderSelect(p)}
-                  className={`group w-full md:w-[135px] lg:w-[150px] xl:w-[160px] h-14 sm:h-16 md:h-18 lg:h-20 px-3 sm:px-4 md:px-5 backdrop-blur-md border rounded-xl sm:rounded-2xl flex items-center justify-center transition-all bg-white/5 hover:bg-white/10 border-white/5 hover:border-orange-500/30 cursor-pointer shadow-sm active:scale-95`}
+                  className={`group w-full md:w-[135px] lg:w-[150px] xl:w-[150px] h-14 sm:h-16 md:h-18 lg:h-20 px-3 sm:px-4 md:px-5 backdrop-blur-md border rounded-xl sm:rounded-2xl flex items-center justify-center transition-all bg-white/5 hover:bg-white/10 border-white/5 hover:border-orange-500/30 cursor-pointer shadow-sm active:scale-95 ${isOddLast ? "col-span-2 sm:col-span-3 md:col-auto" : ""}`}
                 >
                   {logoInfo ? (
-                    <img 
-                      src={logoInfo.url} 
-                      alt={p} 
+                    <img
+                      src={logoInfo.url}
+                      alt={p}
                       loading="lazy"
                       decoding="async"
-                      className={`${logoInfo.customClass || "h-5 md:h-7"} object-contain transition-transform duration-300 motion-reduce:transition-none motion-safe:[@media(hover:hover)]:group-hover:scale-110`}
+                      className={`${logoInfo.customClass || "h-5 md:h-7"} max-w-full object-contain transition-transform duration-300 motion-reduce:transition-none motion-safe:[@media(hover:hover)]:group-hover:scale-110`}
                       style={{ filter: logoInfo.filter }} 
                     />
                   ) : (

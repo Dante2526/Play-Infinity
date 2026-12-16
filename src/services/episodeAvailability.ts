@@ -8,6 +8,8 @@ interface AvailableEpisodesResponse {
   id: string;
   season: number;
   availableEpisodes: number[];
+  /** Sondagem inconclusiva (transitório/429/timeout): NÃO é ausência. */
+  inconclusiveEpisodes?: number[];
   totalAvailable: number;
   cached?: boolean;
   // true => resposta definitiva derivada do catálogo local (confiável p/ ocultar eps fantasmas)
@@ -17,6 +19,8 @@ interface AvailableEpisodesResponse {
 
 export interface EpisodeAvailabilityInfo {
   episodes: number[];
+  /** Episódios não confirmados na sondagem — manter visíveis/clicáveis. */
+  inconclusiveEpisodes?: number[];
   verifiedFromCatalog: boolean;
   requested: number;
   /** Temporada a que esta disponibilidade pertence (anti-vazamento
@@ -31,7 +35,7 @@ function fullRange(count: number): number[] {
 // Cache em memória no cliente para transições ultra-rápidas
 // TTL curto pra evitar problema de cache stale quando catálogo server-side ganha
 // temporadas novas (ex: T5 do Ghosts adicionado depois do cache populado)
-const clientAvailabilityCache = new Map<string, { timestamp: number; episodes: number[]; verifiedFromCatalog: boolean }>();
+const clientAvailabilityCache = new Map<string, { timestamp: number; episodes: number[]; inconclusiveEpisodes?: number[]; verifiedFromCatalog: boolean }>();
 const clientSeasonsCache = new Map<string, { timestamp: number; seasons: number[] }>();
 const clientPlayableCache = new Map<string, boolean>();
 // Tetos FIFO: TTL só invalidava a leitura, nunca removia — sessão
@@ -197,6 +201,7 @@ export async function getAvailableEpisodes(
   if (cached && Date.now() - cached.timestamp < CLIENT_CACHE_TTL) {
     return {
       episodes: cached.episodes,
+      inconclusiveEpisodes: cached.inconclusiveEpisodes || [],
       verifiedFromCatalog: cached.verifiedFromCatalog,
       requested: totalSeasonEpisodes,
       season,
@@ -217,15 +222,21 @@ export async function getAvailableEpisodes(
     if (data && data.success && Array.isArray(data.availableEpisodes) && data.availableEpisodes.length > 0) {
       const info: EpisodeAvailabilityInfo = {
         episodes: data.availableEpisodes,
+        inconclusiveEpisodes: Array.isArray(data.inconclusiveEpisodes) ? data.inconclusiveEpisodes : [],
         verifiedFromCatalog: Boolean(data.verifiedFromCatalog),
         requested: totalSeasonEpisodes,
         season,
       };
-      setCapped(clientAvailabilityCache, cacheKey, {
-        timestamp: Date.now(),
-        episodes: info.episodes,
-        verifiedFromCatalog: info.verifiedFromCatalog,
-      }, AVAILABILITY_CACHE_MAX);
+      // Com inconclusivo no meio, não congela no cache do cliente:
+      // re-sonda na próxima abertura em vez de segurar o transitório.
+      if (!info.inconclusiveEpisodes?.length) {
+        setCapped(clientAvailabilityCache, cacheKey, {
+          timestamp: Date.now(),
+          episodes: info.episodes,
+          inconclusiveEpisodes: info.inconclusiveEpisodes,
+          verifiedFromCatalog: info.verifiedFromCatalog,
+        }, AVAILABILITY_CACHE_MAX);
+      }
       return info;
     }
   } catch (err) {

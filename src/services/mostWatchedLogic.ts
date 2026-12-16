@@ -106,6 +106,74 @@ export function mostWatchedKey(raw: MostWatchedLike): string {
   return title ? `${type}:title:${title}` : "";
 }
 
+/** O registro declara o tipo (movie/series/tv), ou é legado sem tipo? */
+export function hasExplicitMostWatchedType(raw: MostWatchedLike): boolean {
+  const t = String(raw?.type || raw?.mediaType || "").toLowerCase();
+  return t === "movie" || t === "series" || t === "tv";
+}
+
+/**
+ * Acha o registro de uma reprodução (tipo+TMDB). Filme e série com o
+ * mesmo TMDB ID são títulos diferentes (namespaces separados) e nunca
+ * fundem; mesmo título também não funde sem o ID bater. Resíduo legado:
+ * registro antigo sem `type` só é adotado quando ID e título batem —
+ * sem essa prova ele fica como está (contagem preservada no arquivo) e
+ * a reprodução cria o registro tipado ao lado.
+ */
+export function findMostWatchedMatch<T extends MostWatchedLike>(
+  items: readonly T[],
+  type: "movie" | "series",
+  tmdbId: number,
+  title: string,
+): T | undefined {
+  const key = `${type}:${tmdbId}`;
+  const exact = (items || []).find((it) => it && mostWatchedKey(it) === key);
+  if (exact) return exact;
+  const wanted = cleanMostWatchedTitle(title).toUpperCase();
+  if (!wanted) return undefined;
+  return (items || []).find((it) =>
+    it
+    && !hasExplicitMostWatchedType(it)
+    && (positiveInt(it.tmdbId) || positiveInt(it.id)) === tmdbId
+    && cleanMostWatchedTitle(it.title).toUpperCase() === wanted,
+  );
+}
+
+/**
+ * Teto do cache sem congelar a lista: mantém os mais assistidos
+ * (desempate: reprodução mais recente) e SEMPRE protege quem acabou
+ * de ser assistido (protectedKeys + o lastWatched mais novo). Sem a
+ * proteção, título novo com 1 view era o último da ordenação e o
+ * corte o removia na hora — depois de 100 títulos nada novo entrava,
+ * embora a API respondesse sucesso. Quem sai é o menor views e, no
+ * empate, o assistido há mais tempo (fim do ranking, fora da fileira).
+ */
+export function trimMostWatchedItems<T extends MostWatchedLike>(
+  items: readonly T[],
+  limit: number,
+  protectedKeys: ReadonlySet<string> = new Set(),
+): T[] {
+  const ranked = [...(items || [])].sort((a, b) => {
+    const byViews = (Number(b.views) || 0) - (Number(a.views) || 0);
+    if (byViews !== 0) return byViews;
+    return String(b.lastWatched || "").localeCompare(String(a.lastWatched || ""));
+  });
+  if (limit <= 0) return [];
+  if (ranked.length <= limit) return ranked;
+  const newest = [...ranked].sort((a, b) =>
+    String(b.lastWatched || "").localeCompare(String(a.lastWatched || "")))[0];
+  const keep = new Set<T>();
+  for (const item of ranked) {
+    if (keep.size >= limit) break;
+    if (item === newest || protectedKeys.has(mostWatchedKey(item))) keep.add(item);
+  }
+  for (const item of ranked) {
+    if (keep.size >= limit) break;
+    keep.add(item);
+  }
+  return ranked.filter((item) => keep.has(item));
+}
+
 /**
  * Normaliza um registro bruto. Retorna null quando não dá pra exibir
  * com verdade: sem TMDB (clique não abre o título), sem título ou sem

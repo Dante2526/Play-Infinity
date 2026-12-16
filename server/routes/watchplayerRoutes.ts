@@ -5,6 +5,7 @@ import { validateSafeUrl, isSuperflixDetected, isPrivateOrLocalHost } from "../u
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { verifyWatchPlayerHtmlStreamVerdict } from "./encontreiLookup";
+import { isWatchPlayerUnavailablePage } from "../services/playbackChecks";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
 import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
@@ -62,6 +63,25 @@ const router = Router();
         return !(await isPrivateOrLocalHost(host));
       };
       const targetUrl = req.query.url as string;
+      // ?t=<segundos> de retomada (playerRedirects repassa no redirect
+      // legado): o wrapper ignorava e a posição pedida se perdia quando
+      // não havia SEEK do modal. Sanitizado aqui, seek inicial no
+      // script injetado (SEEK explícito/restore do AV Sync vencem).
+      const rawResumeT = typeof req.query.t === "string" ? Number(req.query.t) : NaN;
+      const initialResumeTime = Number.isFinite(rawResumeT) && rawResumeT > 2 ? Math.floor(rawResumeT) : 0;
+      // Origem desta requisição p/ absolutizar URL nossa embutida no
+      // HTML final: com <base> do Watch, '/api/watch-hls?tok=' relativo
+      // à raiz resolveria pro host do Watch (fetch/XHR/src resolvem
+      // contra document.baseURI), nunca pra VPS. Host validado por
+      // charset — nada de ecoar header cru no HTML.
+      const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+      const requestProto = forwardedProto === "https" || forwardedProto === "http"
+        ? forwardedProto
+        : (req.protocol === "https" ? "https" : "http");
+      const requestHost = String(req.headers.host || "");
+      const requestOrigin = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(requestHost)
+        ? `${requestProto}://${requestHost}`
+        : "";
       const validation = validateSafeUrl(targetUrl);
       if (!validation.valid) {
         return res.status(403).send(`Acesso bloqueado por segurança: ${validation.error}`);
@@ -95,26 +115,10 @@ const router = Router();
         return res.json(deepRewriteWatchStreamUrls(signData, { page: targetUrl }));
       }
 
-      const isWatchPlayerUnavailable = (content: string, url: string, status: number): boolean => {
-        if (status >= 400) return true;
-        const lowerUrl = (url || "").toLowerCase();
-        if (lowerUrl.includes("/login") || lowerUrl.includes("/admin") || lowerUrl.includes("/painel")) return true;
-        const lower = (content || "").toLowerCase();
-        if (
-          lower.includes("login-card") ||
-          lower.includes("login-page") ||
-          lower.includes("entrar • myplayer") ||
-          lower.includes("painel administrativo") ||
-          (lower.includes("myplayer") && (lower.includes("bem-vindo") || lower.includes("bem vindo"))) ||
-          lower.includes("série não encontrada") ||
-          lower.includes("serie não encontrada") ||
-          lower.includes("filme não encontrado") ||
-          lower.includes("acesso protegido por sessão segura")
-        ) {
-          return true;
-        }
-        return false;
-      };
+      // Heurística compartilhada (playbackChecks): frase de ausência só
+      // decide sem URL de stream — página viva com "não encontrada" num
+      // script não cai mais pra variante/fallback à toa.
+      const isWatchPlayerUnavailable = isWatchPlayerUnavailablePage;
 
       const buildSilentChoiceUnavailable = () => `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}</style></head><body><script>try{window.parent.postMessage({type:"WATCHPLAY_UNAVAILABLE",reason:"choice_blocked",playerFrameUrl:window.location.href},"*");}catch(e){}</script></body></html>`;
       const parsedTarget = new URL(targetUrl);
@@ -455,8 +459,14 @@ const router = Router();
       html = html.replace(/AUTO_PLAY_ENABLED && options\.length == 1/g, "true");
 
       // 2. Redirecionar requisições da API interna para o proxy local e garantir carregamento dos assets (suporta v1 e v2)
-      html = html.replace(/var HOME_URL = ['"]https:\/\/v[12]\.watchplay\.shop['"];/g, "var HOME_URL = '/api/watchplay-proxy';");
-      html = html.replace(/\$\{HOME_URL\}\/api/g, "/api/watchplay-proxy-api");
+      // URL nossa NUNCA relativa à raiz: o <base> do Watch (5.1) faz
+      // fetch/XHR resolverem '/api/...' contra o host do Watch, não
+      // contra a VPS. Absoluta com window.location.origin (a origem
+      // real do iframe, sem depender de Host/forwarded no servidor).
+      html = html.replace(/(?:var|let|const)\s+HOME_URL\s*=\s*['"]https:\/\/v[12]\.watchplay\.shop\/?['"];?/g, "var HOME_URL = window.location.origin + '/api/watchplay-proxy';");
+      html = html.replace(/\$\{HOME_URL\}\/api/g, () => "${window.location.origin}/api/watchplay-proxy-api");
+      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api\//g, "window.location.origin$1/api/watchplay-proxy-api/");
+      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api(?=['"])/g, "window.location.origin$1/api/watchplay-proxy-api");
       html = html.replace(/src=["']\/assets\//g, 'src="https://v2.watchplay.shop/assets/');
       html = html.replace(/href=["']\/assets\//g, 'href="https://v2.watchplay.shop/assets/');
 
@@ -530,7 +540,17 @@ const router = Router();
 
       // 5.1 Garantir que todos os scripts, estilos e fontes carreguem da CDN oficial (v2.watchplay.shop) sem redirect 301 em cascata
       html = html.replace(/(src|href)=["']\/assets\/([^"']+)["']/gi, '$1="https://v2.watchplay.shop/assets/$2"');
-      html = html.replace(/<head>/i, '<head><base href="https://v2.watchplay.shop/">');
+      // <base> MANTIDA: asset relativo fora de /assets (src="assets/…",
+      // poster, CSS url(…), href relativo) só resolve pro Watch com
+      // ela — removê-la quebraria esses. O preço é que URL nossa
+      // relativa à raiz seria sequestrada pro host do Watch, por isso
+      // toda URL /api/watch* nossa sai absoluta com a nossa origem
+      // (HOME_URL acima, piOwnApiUrl/piWatchProxySource e o token
+      // embutido no HTML final). Primeira da página (logo após <head>,
+      // com ou sem atributos): vence eventual <base> do upstream, que
+      // o sanitizador mantém só se for do Watch; CSP base-uri trava
+      // troca posterior.
+      html = html.replace(/<head[^>]*>/i, (tag) => `${tag}<base href="https://v2.watchplay.shop/">`);
 
       // 6. Injetar CSS de blackout absoluto e script de monitoramento no <head>
       const autoPlayInjection = `
@@ -730,16 +750,68 @@ const router = Router();
               } catch(err) {}
             }
 
+            // URL nossa (/api/watch*) absoluta na nossa origem: com o
+            // <base> do Watch no documento, '/api/watch-hls?tok=' e
+            // '/api/watchplay-proxy-api' relativos à raiz resolviam
+            // contra document.baseURI e iam pro host do Watch, nunca
+            // pra VPS. Relativa, já nossa ou já sequestrada pelo base
+            // (host do Watch com path nosso) vira origin+path+query;
+            // qualquer outra URL passa intacta.
+            function piOwnApiUrl(url) {
+              try {
+                if (typeof url !== 'string') return url;
+                var parsed = new URL(url, window.location.href);
+                var ownPaths = ['/api/watch-hls', '/api/watchplay-proxy', '/api/watchplay-proxy-api', '/api/watchplayer-stream'];
+                if (ownPaths.indexOf(parsed.pathname) === -1) return url;
+                if (url.charAt(0) === '/' || parsed.origin === window.location.origin ||
+                    parsed.hostname === 'watchplay.shop' || parsed.hostname.endsWith('.watchplay.shop')) {
+                  return window.location.origin + parsed.pathname + parsed.search;
+                }
+              } catch(e) {}
+              return url;
+            }
+
+            // Irmãos dinâmicos: fetch/XHR do player com URL nossa
+            // relativa (token vindo do JSON da API, segmento fora do
+            // loadSource) também resolvem contra o <base>. Guarda
+            // estreita: só reescreve os paths nossos acima.
+            try {
+              if (typeof window.fetch === 'function' && !window.fetch.__piOwnApiGuard) {
+                var origFetch = window.fetch;
+                var guardedFetch = function(input, init) {
+                  try {
+                    if (typeof input === 'string') input = piOwnApiUrl(input);
+                    else if (typeof URL !== 'undefined' && input instanceof URL) input = piOwnApiUrl(input.toString());
+                  } catch(e) {}
+                  return origFetch.call(this, input, init);
+                };
+                guardedFetch.__piOwnApiGuard = true;
+                window.fetch = guardedFetch;
+              }
+              if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype &&
+                  !XMLHttpRequest.prototype.__piOwnApiGuard) {
+                var origXhrOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                  var args = Array.prototype.slice.call(arguments);
+                  try { if (typeof url === 'string') args[1] = piOwnApiUrl(url); } catch(e) {}
+                  return origXhrOpen.apply(this, args);
+                };
+                XMLHttpRequest.prototype.__piOwnApiGuard = true;
+              }
+            } catch(e) {}
+
             // Playlist/segmento do Watch passam pelo proxy da VPS (mesmo
             // egress de quem assinou): URL do CDN montada no navegador
             // (getepi/action_secure_sign) é reescrita pro proxy; token
-            // já emitido pelo servidor passa direto. 401/403 fatal de
-            // rede = UMA re-tentativa com re-assinatura (rs=1) antes do
-            // fallback de servidor; segunda falha cai no fluxo normal.
+            // já emitido pelo servidor passa direto — ABSOLUTO na nossa
+            // origem, senão o loadSource do Hls.js resolve o relativo
+            // contra o <base> do Watch. 401/403 fatal de rede = UMA
+            // re-tentativa com re-assinatura (rs=1) antes do fallback
+            // de servidor; segunda falha cai no fluxo normal.
             function piWatchProxySource(url) {
               try {
                 if (typeof url !== 'string') return url;
-                if (url.indexOf('/api/watch-hls') !== -1) return url;
+                if (url.indexOf('/api/watch-hls') !== -1) return piOwnApiUrl(url);
                 var parsed = new URL(url, window.location.href);
                 var host = parsed.hostname.toLowerCase();
                 // endsWith, não slice: '.watchplay.shop' tem 15 chars e
@@ -748,7 +820,7 @@ const router = Router();
                 var isWatchCdn = host === 'hclod.qzz.io' || host.endsWith('.hclod.qzz.io') ||
                   host === 'watchplay.shop' || host.endsWith('.watchplay.shop');
                 if (parsed.protocol === 'https:' && isWatchCdn && /\\.m3u8($|\\?)/i.test(parsed.pathname + parsed.search)) {
-                  return '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
+                  return window.location.origin + '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
                 }
               } catch(e) {}
               return url;
@@ -914,11 +986,60 @@ const router = Router();
               } catch(e) { return window.location.pathname; }
             }
 
+            // ?t=<segundos> da URL do iframe: posiciona na carga, uma
+            // vez, quando houver metadados. Não briga com a retomada
+            // existente: SEEK explícito da skin cancela o pendente e o
+            // restore do AV Sync (posição mais recente, pós-reload)
+            // vence o t. t no fim/além da duração não seeka (concluído
+            // é decisão do modal, não pula pro ended).
+            var initialResumeTime = ${initialResumeTime};
+            var piInitialSeekDone = initialResumeTime <= 2;
+            var piExplicitSeekReceived = false;
+            function piAvsyncRestorePending() {
+              try {
+                var rawRestore = sessionStorage.getItem('_pi_avsync_seek_pos');
+                if (!rawRestore) return false;
+                var savedRestore = JSON.parse(rawRestore);
+                return !!(savedRestore && typeof savedRestore === 'object' &&
+                  savedRestore.identity === piAvsyncIdentity() &&
+                  typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000 &&
+                  parseFloat(savedRestore.pos) > 1);
+              } catch(e) { return false; }
+            }
+            function applyInitialResumeSeek(v) {
+              if (piInitialSeekDone || piExplicitSeekReceived || !v) return;
+              if (window._piAvsyncRestoreApplied || piAvsyncRestorePending()) {
+                piInitialSeekDone = true;
+                return;
+              }
+              var dur = v.duration;
+              if (v.readyState < 1 || !dur || isNaN(dur) || dur === Infinity) return;
+              if (initialResumeTime >= dur - 5 || (v.currentTime || 0) >= initialResumeTime - 2) {
+                piInitialSeekDone = true;
+                return;
+              }
+              piInitialSeekDone = true;
+              // Sem play() aqui: quem toca é o autoplay/fluxo existente
+              // (seek não pode atropelar pausa nem autoplay bloqueado).
+              try { if (window.artInstance) window.artInstance.seek = initialResumeTime; } catch(e) {}
+              try { v.currentTime = initialResumeTime; } catch(e) {}
+            }
+
             // 2. Auto-Start rápido e resiliente para filmes e séries
             var tries = 0;
             var optionClicked = false;
             var autoStartTimer = setInterval(function() {
-              tries++;
+              // Orçamento de 6s NÃO corre durante a re-assinatura
+              // 401/403 (janela própria de 30s) nem com a aba oculta
+              // (timer/autoplay congelados): timeout_no_stream no meio
+              // derrubava a re-tentativa/a abertura em segundo plano
+              // pro fallback. Teto de 50 ticks durante o pending deixa
+              // ~3s pós-sucesso pra duração/play aparecerem; se a
+              // re-assinatura falhar, o erro fatal decide, não este
+              // timer. O resto do tick (play, getepi, opção) continua.
+              var piAutoStartHeld = !!window.__piWatchResignRetryPending || document.hidden;
+              if (!piAutoStartHeld) tries++;
+              else if (window.__piWatchResignRetryPending && tries > 50) tries = 50;
 
               // D) Detecção proativa do vídeo (Filmes via #tv-player e Séries)
               var v = getVideoElement();
@@ -962,6 +1083,8 @@ const router = Router();
                             // Marca como restaurado e limpa sessionStorage
                             sessionStorage.removeItem('_pi_avsync_seek_pos');
                             window._piSeekRestored = true;
+                            // Restore aplicado vence o ?t= inicial.
+                            window._piAvsyncRestoreApplied = true;
                           }
                         } catch(e) {
                           console.warn('[A/V Sync v2] Erro no seek de restore:', e?.message || e);
@@ -979,6 +1102,10 @@ const router = Router();
                     }
                   } catch(e) {}
                 }
+
+                // Posiciona no ?t= antes do play audível (uma vez;
+                // SEEK da skin/restore do AV Sync têm precedência).
+                applyInitialResumeSeek(v);
 
                 // Se o vídeo estiver pausado mas já com metadados ou pronto, tenta dar play
                 if (v.paused && (v.readyState >= 1 || v.currentTime > 0)) {
@@ -1044,7 +1171,31 @@ const router = Router();
                   if (bestChoice && bestChoice.getAttribute('href')) {
                     optionClicked = true;
                     var optHref = bestChoice.getAttribute('href');
-                    if (optHref) window.location.href = optHref;
+                    if (optHref) {
+                      // href da opção resolveria contra o <base> e
+                      // navegaria pro player cru do Watch, sem
+                      // sanitização/skin/bridge. Reabre pela rota
+                      // same-origin, preservando o ?t= de retomada.
+                      var choiceTarget = null;
+                      try {
+                        if (optHref.indexOf('/api/') === 0) {
+                          choiceTarget = window.location.origin + optHref;
+                        } else {
+                          var paramsNow = new URLSearchParams(window.location.search);
+                          var embedTarget = paramsNow.get('url') || 'https://v2.watchplay.shop/';
+                          var resolvedChoice = new URL(optHref, embedTarget);
+                          if (resolvedChoice.protocol === 'https:' &&
+                              (resolvedChoice.hostname === 'watchplay.shop' ||
+                               resolvedChoice.hostname.endsWith('.watchplay.shop'))) {
+                            choiceTarget = window.location.origin +
+                              '/api/watchplayer-stream?url=' + encodeURIComponent(resolvedChoice.toString());
+                            var resumeT = parseInt(paramsNow.get('t') || '0', 10);
+                            if (resumeT > 2) choiceTarget += '&t=' + resumeT;
+                          }
+                        }
+                      } catch(e) {}
+                      window.location.href = choiceTarget || optHref;
+                    }
                     return;
                   }
                 }
@@ -1075,7 +1226,8 @@ const router = Router();
                   bestItem.click();
                 } else if (!document.querySelector('#tv-player') && !document.querySelector('video') && !window.artInstance) {
                   // Só aciona indisponibilidade se NÃO for um player direto de filme (#tv-player) e não houver vídeo após tempo razoável
-                  if (tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
+                  // (nunca durante re-assinatura pendente/aba oculta)
+                  if (!piAutoStartHeld && tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
                     clearInterval(autoStartTimer);
                     try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "no_sources" }, "*"); } catch(e){}
                     return;
@@ -1083,8 +1235,9 @@ const router = Router();
                 }
               }
 
-              // Timeout após 100 ticks (6.0 segundos sem stream válido)
-              if (tries > 100) {
+              // Timeout após 100 ticks (6.0 segundos sem stream válido,
+              // fora da janela de re-assinatura e com a aba visível)
+              if (!piAutoStartHeld && tries > 100) {
                 clearInterval(autoStartTimer);
                 if (!v || (!v.duration && v.currentTime === 0 && v.paused)) {
                   try {
@@ -1280,7 +1433,12 @@ const router = Router();
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              // Legenda same-origin relativa à raiz
+                              // resolveria contra o <base> do Watch.
+                              track.src = (typeof e.data.url === 'string' &&
+                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
+                                ? window.location.origin + e.data.url
+                                : e.data.url;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -1319,6 +1477,9 @@ const router = Router();
 
                 case "SEEK":
                 case "SEEK_ABSOLUTE":
+                  // SEEK explícito da skin vence o ?t= ainda pendente.
+                  piExplicitSeekReceived = true;
+                  piInitialSeekDone = true;
                   var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
                   if (typeof t === "number" && !isNaN(t)) {
                     var maxDur = (v && v.duration > 0) ? v.duration : ((window.artInstance && window.artInstance.duration > 0) ? window.artInstance.duration : 99999);
@@ -1343,6 +1504,8 @@ const router = Router();
                   break;
 
                 case "SEEK_RELATIVE":
+                  piExplicitSeekReceived = true;
+                  piInitialSeekDone = true;
                   if (typeof e.data.seconds === "number" && !isNaN(e.data.seconds)) {
                     var curT = (v && typeof v.currentTime === "number") ? v.currentTime : ((window.artInstance && window.artInstance.currentTime) || 0);
                     var maxD = (v && v.duration > 0) ? v.duration : ((window.artInstance && window.artInstance.duration > 0) ? window.artInstance.duration : 99999);
@@ -1500,6 +1663,10 @@ const router = Router();
             setInterval(function() {
               var v = getVideoElement();
               if (v) {
+                // Rede de segurança do ?t=: o autoStart pode encerrar
+                // (play) antes dos metadados; aqui o seek inicial
+                // ainda pousa uma vez, sem rewind se já passou dele.
+                applyInitialResumeSeek(v);
                 sendPlayerStatus(v);
                 if (!v.paused) {
                   handleVideoTimeUpdate(v);
@@ -1528,8 +1695,25 @@ const router = Router();
             }, true);
 
             window.addEventListener('offline', function() {
+              // 'offline' isolado NÃO derruba o stream: é sinal
+              // transitório (flap de rede/Wi-Fi trocando) e com buffer
+              // à frente a reprodução atravessa a queda. Sem buffer,
+              // quem decide o fallback é o erro fatal real do Hls.js /
+              // stall / timeout de abertura — não este evento, que
+              // matava stream saudável com buffer no primeiro flap.
+              // Aqui só telemetria pro modal enxergar o estado.
               try {
-                window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "network_offline" }, "*");
+                var v = getVideoElement();
+                var bufferedAhead = 0;
+                if (v && v.buffered && v.buffered.length > 0) {
+                  for (var b = 0; b < v.buffered.length; b++) {
+                    if ((v.currentTime || 0) >= v.buffered.start(b) - 0.2) {
+                      bufferedAhead = Math.max(bufferedAhead, v.buffered.end(b) - (v.currentTime || 0));
+                    }
+                  }
+                }
+                if (v) sendPlayerStatus(v);
+                if (bufferedAhead > 2) return;
               } catch(err) {}
             });
 
@@ -1594,7 +1778,10 @@ const router = Router();
                 // congela mesmo com o audio andando. Sem esta guarda o healer via
                 // "imagem congelada" falsa e curava/derrubava ao minimizar.
                 // Reancora as baselines pra volta nao curar no 1o tick visivel.
-                if (document.hidden) {
+                // Idem durante a re-assinatura 401/403: frame parado no
+                // rebuffer não é congelamento, e curar/reload/UNAVAILABLE
+                // aqui abortaria a re-tentativa em andamento.
+                if (document.hidden || window.__piWatchResignRetryPending) {
                   stallTicks = 0;
                 consecutiveFreshTicks = 0;
                   lastFrameCallbackTime = Date.now();
@@ -1860,6 +2047,13 @@ const router = Router();
       // HLS: cliente baixa da VPS (mesmo egress de quem assinou), nunca
       // direto do CDN com outro IP (403 de assinatura IP-bound).
       html = rewriteWatchStreamUrlsInText(html, { page: effectiveTargetUrl });
+      // Token embutido absoluto na nossa origem: no caminho HLS
+      // nativo (video.src) e em string do player, '/api/watch-hls?tok='
+      // relativo à raiz resolveria contra o <base> do Watch. Só
+      // ?tok= (o script injetado usa ?u= já com window.location.origin).
+      if (requestOrigin) {
+        html = html.replace(/(^|["'=:(])\/api\/watch-hls\?tok=/gm, `$1${requestOrigin}/api/watch-hls?tok=`);
+      }
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy",

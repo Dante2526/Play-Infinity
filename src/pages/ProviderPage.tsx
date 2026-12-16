@@ -39,7 +39,8 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, isMediaAvailable, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, isMediaAvailable, WATCHPLAY_DORAMA_IDS, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAudioHint, subscribeAudioHints, getAudioHintVersion } from "../utils/mediaUtils";
+import { audioBadgeLabel } from "../services/availabilityHints";
 import { 
   searchMulti, 
   getDetails, 
@@ -163,6 +164,12 @@ export function ProviderPage({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [totalPages, setTotalPages] = useState<number>(1);
   const [totalCount, setTotalCount] = useState<number>(0);
+  // Snapshot runtime confirma título que o embutido ainda não tem (ex.:
+  // novelas Globo via Saimo) e traz o selo de áudio: sem assinar, a grade
+  // filtrava pela foto velha e nunca re-renderizava quando ele chegava.
+  const snapshotVersion = React.useSyncExternalStore(subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAvailabilitySnapshotVersion);
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
+  useEffect(() => { void ensureRuntimeSnapshot(); }, []);
   const gridSectionRef = useRef<HTMLDivElement>(null);
   const isInitialMount = useRef<boolean>(true);
   const prevProviderRef = useRef(provider);
@@ -317,7 +324,7 @@ export function ProviderPage({
     return () => {
       isMounted = false;
     };
-  }, [provider, filterType, currentPage, sortBy, filterGenre]);
+  }, [provider, filterType, currentPage, sortBy, filterGenre, snapshotVersion]);
 
   // get all unique genres from the current loaded items
   // Romance/Terror/Thriller não existem como gênero de TV no TMDB:
@@ -490,6 +497,12 @@ export function ProviderPage({
                       </span>
                     ) : <span />}
                   </div>
+                  {/* Selo de áudio só com hint confirmado (igual catálogo/busca) */}
+                  {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) && (
+                    <span className={`absolute top-10 left-2.5 z-10 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                      {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type))}
+                    </span>
+                  )}
 
                   {/* Play Overlay */}
                   <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
