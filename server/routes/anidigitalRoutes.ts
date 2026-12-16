@@ -23,6 +23,25 @@ export function isHlsManifestText(text: string): boolean {
 }
 
 /**
+ * Range do cliente só vai pra segmento: em manifesto (.m3u8) um probe
+ * bytes=0-0 devolvia 206 com "#" — mesmo contrato de saimo/watchplayer.
+ * (A rota /api/anidigital-stream já nunca encaminhava Range.)
+ */
+export function anidigitalUpstreamRangeHeader(
+  url: string,
+  range: string | undefined,
+): string | undefined {
+  if (!range) return undefined;
+  return /\.m3u8?(\?|$)/i.test(url) ? undefined : range;
+}
+
+/** Peek é manifesto inteiro ou prefixo dele (probe truncado "#", "#EX"…)? */
+export function isAnidigitalManifestPeek(text: string): boolean {
+  const t = String(text || "").replace(/^\uFEFF/, "").trimStart();
+  return t.length > 0 && ("#EXTM3U".startsWith(t.slice(0, 7)) || t.startsWith("#EXTM3U"));
+}
+
+/**
  * Content-Type de segmento anidigital. A CDN mascara TS como image/webp
  * (vira video/mp2t), mas .m4s/.aac/.vtt/.mp4 não podem ser forçados a
  * mp2t — a extensão decide nesses casos, mesmo com CT mascarado.
@@ -209,8 +228,9 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     if (!upstream.ok) {
       clearTimeout(timer);
       // Manifesto morto (401/403/404/410): invalida resolução + marca a
-      // URL pra o catálogo SQLite não ressuscitá-la.
-      invalidateAnidigitalByMediaUrl(targetUrl, upstream.status);
+      // URL pra o catálogo SQLite não ressuscitá-la. 206 é pedaço, nunca
+      // prova de morte: não invalida cache saudável.
+      if (upstream.status !== 206) invalidateAnidigitalByMediaUrl(targetUrl, upstream.status);
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
@@ -224,8 +244,9 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     }
     const trimmed = text.trimStart();
     if (!trimmed.startsWith("#EXTM3U") || trimmed.startsWith("<")) {
-      // 200 com HTML de erro = token morto disfarçado (404 sentinela).
-      invalidateAnidigitalByMediaUrl(targetUrl, 404);
+      // 200 com HTML de erro = token morto disfarçado (404 sentinela);
+      // 206 truncado nunca invalida.
+      if (upstream.status !== 206) invalidateAnidigitalByMediaUrl(targetUrl, 404);
       return res.status(502).send("Manifesto HLS inválido");
     }
 
@@ -293,20 +314,28 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
       Origin: "https://api.anivideo.net",
       Referer: "https://api.anivideo.net/",
     };
-    if (typeof req.headers.range === "string" && req.headers.range) {
-      upstreamHeaders.Range = req.headers.range;
-    }
+    const clientRange = typeof req.headers.range === "string" && req.headers.range
+      ? req.headers.range
+      : undefined;
+    const fetchUpstream = (includeRange: boolean) => {
+      const h = { ...upstreamHeaders };
+      const range = includeRange
+        ? anidigitalUpstreamRangeHeader(targetUrl, clientRange)
+        : undefined;
+      if (range) h.Range = range;
+      return fetchWithValidatedRedirects(targetUrl, {
+        headers: h,
+        signal: controller.signal,
+        maxRedirects: 3,
+        checkPrivateHost: isPrivateOrLocalHost,
+        validateUrl: (u) => {
+          const s = u.toString();
+          return isAnidigitalCdnUrl(s) && !isServerBlacklisted(s);
+        },
+      });
+    };
 
-    const upstream = await fetchWithValidatedRedirects(targetUrl, {
-      headers: upstreamHeaders,
-      signal: controller.signal,
-      maxRedirects: 3,
-      checkPrivateHost: isPrivateOrLocalHost,
-      validateUrl: (u) => {
-        const s = u.toString();
-        return isAnidigitalCdnUrl(s) && !isServerBlacklisted(s);
-      },
-    });
+    const upstream = await fetchUpstream(true);
     if (!upstream.ok && upstream.status !== 206) {
       clearTimeout(timer);
       // Segmento 401/403/404/410 = token morto: derruba a resolução
@@ -350,12 +379,42 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
     // segmento longo / cliente lento não são cortados por relógio global.
     clearTimeout(timer);
     const firstChunk: Buffer | null = first.done ? null : first.value;
-    const hasRange = typeof req.headers.range === "string" && !!req.headers.range;
+
+    // Playlist extensionless pedida com Range veio 206 truncada (probe
+    // bytes=0-0 → "#"): busca inteira sem Range e reescreve — nunca
+    // entrega #EXTM3U como video/mp2t nem invalida cache pelo pedaço.
+    if (
+      firstChunk &&
+      upstream.status === 206 &&
+      isAnidigitalManifestPeek(firstChunk.toString("utf-8"))
+    ) {
+      nodeStream.destroy();
+      const retryTimer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const retry = await fetchUpstream(false);
+        if (!retry.ok && retry.status !== 206) {
+          if (retry.status !== 206) invalidateAnidigitalByMediaUrl(targetUrl, retry.status);
+          return res.status(502).send(`Segment HTTP ${retry.status}`);
+        }
+        const { text, exceeded } = await readTextWithCap(retry, 2 * 1024 * 1024);
+        if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite de tamanho");
+        if (!isHlsManifestText(text)) {
+          if (retry.status !== 206) invalidateAnidigitalByMediaUrl(targetUrl, 404);
+          return res.status(502).send("Manifesto HLS inválido");
+        }
+        res.status(200);
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Cache-Control", "no-cache");
+        return res.send(rewriteAnidigitalForProxy(text, retry.url || targetUrl));
+      } finally {
+        clearTimeout(retryTimer);
+      }
+    }
 
     if (
       firstChunk &&
       upstream.status === 200 &&
-      !hasRange &&
       isHlsManifestText(firstChunk.toString("utf-8"))
     ) {
       const chunks: Buffer[] = [firstChunk];

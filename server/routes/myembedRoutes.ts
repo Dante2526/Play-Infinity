@@ -443,6 +443,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       });
 
       window.artInstance = art;
+      window.addEventListener("pagehide", function() {
+        try { if (art && art.hls) art.hls.destroy(); } catch(e) {}
+      });
       try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {}
       ${buildPlayerAudioNormalizerScript('art.video || document.querySelector("video")')}
 
@@ -505,6 +508,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       // a "restaurar". Sem watchdog de volume.
       var _userVolumeControl = false;
       var _autoplayMutedNotified = false;
+      // Navegador puniu o unmute automático pausando (sem gesto válido
+      // neste frame — userActivation ausente ou hasBeenActive não basta
+      // p/ a política): nunca tentar de novo nesta fonte, senão vira
+      // ping-pong unmute→pause→remuta+play→unmute. O banner da skin
+      // (SET_MUTED false, gesto real) continua desmutando.
+      var _unmuteBlocked = false;
+      var _userPauseIntent = false;
       function markUserVolumeControl() { _userVolumeControl = true; }
       window.addEventListener("pointerdown", markUserVolumeControl, true);
       window.addEventListener("keydown", markUserVolumeControl, true);
@@ -516,7 +526,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       }
 
       function tryUnmute() {
-        if (_userVolumeControl) return;
+        if (_userVolumeControl || _unmuteBlocked) return;
         var v = art.video || document.querySelector("video");
         if (!v || !v.muted) return;
         // Sem gesto do usuário, desmutar autoplay mudo faz Chrome/Safari/
@@ -524,12 +534,30 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         // avisa a skin (banner "toque para som" → SET_MUTED false).
         var ua = navigator.userActivation;
         if (ua && !ua.hasBeenActive) { notifyAutoplayMuted(); return; }
+        var wasPlaying = !v.paused;
         try {
           // Só desmuta: nunca sobrescreve o volume (escolhido ou salvo).
           v.muted = false;
           if (art) { art.muted = false; }
         } catch(e) {}
         sendStatus();
+        if (!wasPlaying) return;
+        // Sem userActivation (Safari/WebView antigos) ou gesto que a
+        // política não aceita: o navegador pausa logo após o unmute.
+        // Detecta e encerra o ciclo — remuta, retoma mudo, avisa a skin
+        // e marca _unmuteBlocked p/ nenhum evento/timeout repetir.
+        setTimeout(function() {
+          if (_userVolumeControl || _userPauseIntent || _unmuteBlocked) return;
+          if (!v.paused || v.ended) return;
+          _unmuteBlocked = true;
+          try {
+            v.muted = true;
+            if (art) { art.muted = true; }
+          } catch(e) {}
+          notifyAutoplayMuted();
+          try { v.play().catch(function() {}); } catch(e) {}
+          sendStatus();
+        }, 350);
       }
 
       function tryAutoPlay() {
@@ -538,9 +566,11 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         try {
           var p = v.play();
           if (p && typeof p.catch === "function") {
-            p.catch(function() {
+            p.catch(function(err) {
+              if (!err || err.name !== "NotAllowedError") return;
               // Autoplay com som bloqueado: toca mudo e avisa a skin,
               // sem pausar nem forçar unmute depois.
+              _unmuteBlocked = true;
               try {
                 v.muted = true;
                 if (art) { art.muted = true; }
@@ -681,7 +711,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              // Legenda nossa relativa à raiz resolveria
+                              // contra o <base> do upstream: absolutiza.
+                              track.src = (typeof e.data.url === 'string' &&
+                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
+                                ? window.location.origin + e.data.url
+                                : e.data.url;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -705,10 +740,15 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         switch (msgType) {
           case "PLAY":
           case "play":
+            _userPauseIntent = false;
             if (v) {
               var playRes = (art && typeof art.play === "function") ? art.play() : v.play();
               if (playRes && typeof playRes.then === "function") {
-                playRes.then(sendStatus).catch(function() {
+                playRes.then(sendStatus).catch(function(err) {
+                  if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
+                  // Play com som barrado: remuta e não deixa o tryUnmute
+                  // desmutar de novo no playing (ping-pong).
+                  _unmuteBlocked = true;
                   v.muted = true;
                   v.play().then(function() {
                     try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
@@ -722,12 +762,14 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             break;
           case "PAUSE":
           case "pause":
+            _userPauseIntent = true;
             if (art) art.pause();
             else if (v) v.pause();
             sendStatus();
             break;
           case "TOGGLE_PLAY":
           case "togglePlay":
+            _userPauseIntent = !(v && v.paused);
             if (art) art.toggle();
             else if (v) { v.paused ? v.play().catch(function() {}) : v.pause(); }
             sendStatus();
@@ -930,6 +972,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       // só memória). Falha aqui nunca bloqueia o Ajax nem grava em
       // data/server-blocks.json; bloqueio manual do admin continua valendo.
       let playerHtml = "";
+      // Origem de onde o HTML veio: vira o <base> do documento servido
+      // (assets/Ajax relativos do upstream resolvem lá, não 404 aqui).
+      let htmlSourceOrigin = "https://playerflix.ink";
       const playerflixHtmlGate = playerflixManuallyBlocked ? "open" : vipPlayerflixHtmlBreaker.tryAcquire();
       let primaryBlocked = playerflixHtmlGate === "open";
 
@@ -989,6 +1034,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
         vipMyembedHtmlBreaker.recordSuccess();
         playerHtml = fallbackHtml;
+        htmlSourceOrigin = "https://myembed.biz";
       }
 
       // Remove disable-devtool e scripts que forçam tela preta
@@ -997,8 +1043,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       playerHtml = playerHtml.replace(/aHR0cHM6Ly9kZXZlbG9wZXJzb25lLmNvbS5ici9sb2FkLnBocD9yPXBvcA==/g, '');
       playerHtml = playerHtml.replace(/aHR0cHM6Ly9teXBvcGFkcy5jb20vcmVxdWVzdHMvZGlzcGxheS5waHA/g, '');
 
-      // Redireciona Ajax para proxy local
+      // BASE_URL '' + <base> da origem (injetado abaixo): o Ajax do
+      // upstream (BASE_URL + '/inc/...' ou relativo) resolve contra o
+      // host de origem, não contra a nossa origem (404 — não existe
+      // proxy local /inc). Assets relativos idem.
       playerHtml = playerHtml.replace(/BASE_URL:\s*['"]https:\/\/(playerflix\.ink|myembed\.biz)['"]/gi, `BASE_URL: ''`);
+      // <base> nosso vence eventual <base> do upstream (primeiro vence).
+      playerHtml = playerHtml.replace(/<base[^>]*>/gi, '');
       playerHtml = playerHtml.replace(/<iframe(.*?)>/i, '<iframe$1 sandbox="allow-scripts allow-same-origin allow-presentation">');
 
       // Escudo Anti-Popup e Destruidor de 'Carregando'
@@ -1114,6 +1165,10 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             } catch(e) {}
           }
 
+          window.addEventListener("pagehide", function() {
+            try { if (window.artInstance && window.artInstance.hls) window.artInstance.hls.destroy(); } catch(e) {}
+            try { if (window.__lastHlsInstance) window.__lastHlsInstance.destroy(); } catch(e) {}
+          });
           // Posição inicial do ?t= (o <video> do upstream nasce depois do
           // clique na opção): poll até metadata; SEEK do modal cancela.
           var initialSeek = ${initialSeekSec};
@@ -1333,7 +1388,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              // Legenda nossa relativa à raiz resolveria
+                              // contra o <base> do upstream: absolutiza.
+                              track.src = (typeof e.data.url === 'string' &&
+                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
+                                ? window.location.origin + e.data.url
+                                : e.data.url;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -1359,7 +1419,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 if (window.artInstance && typeof window.artInstance.play === "function") {
                   try { window.artInstance.play(); } catch(err) {}
                 }
-                v.play().then(sendStatus).catch(function(){
+                v.play().then(sendStatus).catch(function(err){
+                  if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
                   v.muted = true;
                   v.play().then(function(){
                     try { window.parent.postMessage({ type: 'WATCHPLAY_AUTOPLAY_MUTED' }, '*'); } catch(e){}
@@ -1429,10 +1490,16 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         </script>
       `;
 
-      if (playerHtml.includes("<head>")) {
-        playerHtml = playerHtml.replace("<head>", "<head>" + shieldScript);
+      // <base> logo após <head> (antes de qualquer asset relativo do
+      // upstream). URL NOSSA nunca relativa aqui dentro: a legenda é
+      // absolutizada com location.origin no handler SET_SUBTITLE_URL
+      // do shield (mesmo cuidado do WatchPlayer) — /api/... relativo
+      // resolveria contra o host do upstream.
+      const baseTag = `<base href="${htmlSourceOrigin}/">`;
+      if (/<head[^>]*>/i.test(playerHtml)) {
+        playerHtml = playerHtml.replace(/<head[^>]*>/i, (tag) => tag + baseTag + shieldScript);
       } else {
-        playerHtml = shieldScript + playerHtml;
+        playerHtml = baseTag + shieldScript + playerHtml;
       }
 
       playerHtml = playerHtml

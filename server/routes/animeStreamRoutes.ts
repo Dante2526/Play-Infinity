@@ -14,6 +14,18 @@ import { classifyLiveHlsUriTag, resolveLiveSegmentContentType } from "../utils/l
 // contrato HTTP e foi preservado.
 const router = Router();
 
+// ?t=<segundos> de retomada: os wrappers posicionam no inicio; antes
+// era ignorado e so o SEEK do modal salvava a posicao (deep link/
+// redirect perdia). <=2s e comeco, nao seek. Mesmo padrao do VIP.
+const parseResumeTimeParam = (raw: unknown): number => {
+  const t = Math.floor(Number(raw) || 0);
+  return t > 2 ? Math.min(t, 86400) : 0;
+};
+const resumeTimeQuery = (raw: unknown): string => {
+  const t = parseResumeTimeParam(raw);
+  return t > 0 ? `&t=${t}` : "";
+};
+
   router.get("/api/anime/hls-proxy", async (req, res) => {
     try {
       const rawUrl = req.query.url as string;
@@ -94,7 +106,11 @@ const router = Router();
       // Segmento (após #EXTINF), init fMP4 (EXT-X-MAP) e chave (EXT-X-KEY)
       // continuam is_segment=true, com Content-Type resolvido abaixo.
       const rewritePlaylist = (text: string): string => {
-        const basePath = rawUrl.substring(0, rawUrl.lastIndexOf("/") + 1);
+        // Base é a URL EFETIVA (pós-redirect) inteira: lastIndexOf("/")
+        // sobre rawUrl caía dentro da query com "/" e resolvia segmento
+        // relativo contra lixo/host errado. new URL(uri, effectiveUrl)
+        // cobre absoluto, protocol-relative e query-only.
+        const effectiveUrl = upstreamRes.url || rawUrl;
         let prevTag = "";
         return text.split("\n").map(line => {
           const trimmed = line.trim();
@@ -104,7 +120,7 @@ const router = Router();
             const isManifestUri = classifyLiveHlsUriTag(trimmed, uriMatch ? uriMatch[1] : "") === "manifest";
             prevTag = trimmed.split(":")[0].toUpperCase();
             return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
-              const fullUri = uri.startsWith("http") ? uri : new URL(uri, basePath).toString();
+              const fullUri = new URL(uri, effectiveUrl).toString();
               return `URI="/api/anime/hls-proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(referer)}${isManifestUri ? "" : "&is_segment=true"}"`;
             });
           }
@@ -114,7 +130,7 @@ const router = Router();
           }
           const isVariant = prevTag === "#EXT-X-STREAM-INF";
           prevTag = "";
-          const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, basePath).toString();
+          const fullSegUrl = new URL(trimmed, effectiveUrl).toString();
           return `/api/anime/hls-proxy?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}${isVariant ? "" : "&is_segment=true"}`;
         }).join("\n");
       };
@@ -231,6 +247,7 @@ const router = Router();
   // API 4.8: Servidor Nativo Vixsrc com Stream Direto HLS em Artplayer com Skin Netflix
   router.get("/api/vixsrc-stream", async (req, res) => {
     const { id, type = "movie", s = "1", e = "1" } = req.query;
+    const initialSeekSec = parseResumeTimeParam(req.query.t);
     const tmdbId = String(id || "");
     const mediaType = type === "tv" ? "tv" : "movie";
     const seasonNum = parseInt(String(s || "1"), 10) || 1;
@@ -375,6 +392,34 @@ const router = Router();
                 ${buildPlayerAudioNormalizerScript('art.video || document.querySelector("video")')}
 
                 window.artInstance = art;
+
+                // Posicao inicial do ?t=: aplica no metadata/canplay. SEEK do
+                // modal cancela — quem manda e o modal, o ?t= so garante a
+                // posicao sem ele (deep link/redirect).
+                var initialSeek = ${initialSeekSec};
+                var _initialSeekPending = initialSeek > 0;
+                var _initialSeekArmedAt = Date.now();
+                function applyInitialSeek() {
+                  if (!_initialSeekPending) return;
+                  var v = art.video || document.querySelector("video");
+                  if (!v || v.readyState < 1) return;
+                  var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+                  if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
+                  _initialSeekPending = false;
+                  if (dur > 0 && initialSeek >= dur - 2) return;
+                  try { art.currentTime = initialSeek; } catch(e) {}
+                  try { v.currentTime = initialSeek; } catch(e) {}
+                  if (art.hls && typeof art.hls.startLoad === "function") {
+                    try { art.hls.startLoad(initialSeek); } catch(e) {}
+                  }
+                  sendStatus();
+                }
+                art.on("video:loadedmetadata", applyInitialSeek);
+                art.on("video:canplay", applyInitialSeek);
+                window.addEventListener("pagehide", function() {
+                  try { if (art && art.hls) art.hls.destroy(); } catch(e) {}
+                });
+
 
                 function sendStatus() {
                   var v = art.video || document.querySelector("video");
@@ -546,7 +591,8 @@ const router = Router();
                       if (v) {
                         var playTarget = (art && typeof art.play === "function") ? art.play() : v.play();
                         if (playTarget && typeof playTarget.then === "function") {
-                          playTarget.then(sendStatus).catch(function() {
+                          playTarget.then(sendStatus).catch(function(err) {
+                            if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
                             v.muted = true;
                             v.play().then(function() {
                               try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
@@ -570,14 +616,18 @@ const router = Router();
                       break;
                     case "SEEK":
                     case "SEEK_ABSOLUTE":
+                      _initialSeekPending = false;
                       var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
-                      if (typeof t === "number" && !isNaN(t)) {
+                      if (typeof t === "number" && isFinite(t)) {
+                        var maxT = (v && v.duration > 0 && isFinite(v.duration)) ? v.duration : Infinity;
+                        t = Math.max(0, Math.min(t, maxT));
                         if (art) art.currentTime = t;
                         else if (v) v.currentTime = t;
                         sendStatus();
                       }
                       break;
                     case "SEEK_RELATIVE":
+                      _initialSeekPending = false;
                       var deltaRel = Number(e.data.seconds);
                       var curRel = (art ? art.currentTime : (v ? v.currentTime : 0)) || 0;
                       var maxRel = (v && v.duration > 0 ? v.duration : (art && art.duration > 0 ? art.duration : 99999));
@@ -591,6 +641,7 @@ const router = Router();
                       }
                       break;
                     case "SKIP_INTRO":
+                      _initialSeekPending = false;
                       var rawSec = Number(e.data.seconds);
                       var sec = Number.isFinite(rawSec) ? rawSec : 85;
                       var cur = (v ? v.currentTime : 0) || 0;
@@ -636,16 +687,17 @@ const router = Router();
       }
 
       // Se Vixsrc não tiver o stream, comuta para o WatchPlayer
-      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}${resumeTimeQuery(req.query.t)}`);
     } catch (err: any) {
       console.error("[Vixsrc Stream Route Error]:", err.message);
-      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}${resumeTimeQuery(req.query.t)}`);
     }
   });
 
   // API 5: Servidor Nativo de Anime e Alternativas
   router.get("/api/anime-stream", async (req, res) => {
     const { provider = "consumet", id, s = "1", e = "1", title = "", type = "tv" } = req.query;
+    const initialSeekSec = parseResumeTimeParam(req.query.t);
     const isMovie = type === "movie";
     const tmdbId = String(id || "");
     let animeTitle = String(title || "");
@@ -709,13 +761,21 @@ const router = Router();
               </div>
               <script>
                 (function() {
-                  var curTime = 0;
+                  // ?t= de retomada vira a posicao inicial estimada
+                  // (o iframe do Blogger nao aceita seek; mesmo contrato
+                  // do SEEK do modal neste wrapper).
+                  var curTime = ${initialSeekSec};
                   var isPaused = true;
-                  var endedSent = false;
                   var playbackRate = 1;
                   var volume = 1;
                   var muted = false;
-                  var dur = 1440; // 24 minutos (duração de episódio padrão)
+                  // Duracao DESCONHECIDA (0): o iframe cross-origin nao
+                  // expoe duration/ended. Inventar 1440s fazia o modal
+                  // aceitar o ended sintetico (remaining=0), marcar
+                  // assistido e avancar episodio longo/pausado no meio.
+                  // Sem duracao real nao ha ended sintetico — fim so
+                  // pelo usuario/modal, nunca por relogio inventado.
+                  var dur = 0;
                   var frame = document.getElementById("blogger-frame");
 
                   function sendStatus() {
@@ -727,7 +787,7 @@ const router = Router();
                         paused: isPaused,
                         muted: muted,
                         volume: volume,
-                        buffered: curTime + 60,
+                        buffered: curTime,
                         playbackRate: playbackRate,
                         readyState: 4
                       }, "*");
@@ -742,16 +802,10 @@ const router = Router();
                     }
                   });
 
-                  // Incrementa o tempo segundo a segundo quando não pausado
+                  // Incrementa o tempo segundo a segundo quando não
+                  // pausado — sem teto e sem ended sintetico (acima).
                   setInterval(function() {
-                    if (!isPaused && curTime < dur) {
-                      curTime = Math.min(dur, curTime + playbackRate);
-                    }
-                    if (!isPaused && curTime >= dur && !endedSent) {
-                      endedSent = true;
-                      isPaused = true;
-                      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
-                    }
+                    if (!isPaused) curTime += playbackRate;
                     sendStatus();
                   }, 1000);
 
@@ -792,7 +846,6 @@ const router = Router();
                     if (!e.data) return;
                     switch(e.data.type) {
                       case "PLAY":
-                        if (endedSent || curTime >= dur) { curTime = 0; endedSent = false; }
                         isPaused = false;
                         sendStatus();
                         break;
@@ -801,16 +854,14 @@ const router = Router();
                         sendStatus();
                         break;
                       case "TOGGLE_PLAY":
-                        if (isPaused && (endedSent || curTime >= dur)) { curTime = 0; endedSent = false; }
                         isPaused = !isPaused;
                         sendStatus();
                         break;
                       case "SEEK":
                       case "SEEK_ABSOLUTE":
                         var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
-                        if (typeof t === "number" && !isNaN(t)) {
-                          curTime = Math.max(0, Math.min(t, dur));
-                          if (curTime < dur) endedSent = false;
+                        if (typeof t === "number" && isFinite(t)) {
+                          curTime = Math.max(0, t);
                           sendStatus();
                         }
                         break;
@@ -819,17 +870,15 @@ const router = Router();
                         var tRel = typeof e.data.time === "number" && !isNaN(e.data.time)
                           ? e.data.time
                           : (Number.isFinite(deltaRel) ? curTime + deltaRel : NaN);
-                        if (typeof tRel === "number" && !isNaN(tRel)) {
-                          curTime = Math.max(0, Math.min(tRel, dur));
-                          if (curTime < dur) endedSent = false;
+                        if (typeof tRel === "number" && isFinite(tRel)) {
+                          curTime = Math.max(0, tRel);
                           sendStatus();
                         }
                         break;
                       case "SKIP_INTRO":
                         var rawSec = Number(e.data.seconds);
                         var skipSec = Number.isFinite(rawSec) ? rawSec : 85;
-                        curTime = Math.max(0, Math.min(curTime + skipSec, dur - 5));
-                        if (curTime < dur) endedSent = false;
+                        curTime = Math.max(0, curTime + skipSec);
                         sendStatus();
                         break;
                       case "SET_PLAYBACK_RATE":
@@ -1009,6 +1058,34 @@ const router = Router();
 
                   window.artInstance = art;
 
+                  // Posicao inicial do ?t=: aplica no metadata/canplay. SEEK do
+                  // modal cancela — quem manda e o modal, o ?t= so garante a
+                  // posicao sem ele (deep link/redirect).
+                  var initialSeek = ${initialSeekSec};
+                  var _initialSeekPending = initialSeek > 0;
+                  var _initialSeekArmedAt = Date.now();
+                  function applyInitialSeek() {
+                    if (!_initialSeekPending) return;
+                    var v = art.video || document.querySelector("video");
+                    if (!v || v.readyState < 1) return;
+                    var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+                    if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
+                    _initialSeekPending = false;
+                    if (dur > 0 && initialSeek >= dur - 2) return;
+                    try { art.currentTime = initialSeek; } catch(e) {}
+                    try { v.currentTime = initialSeek; } catch(e) {}
+                    if (art.hls && typeof art.hls.startLoad === "function") {
+                      try { art.hls.startLoad(initialSeek); } catch(e) {}
+                    }
+                    sendStatus();
+                  }
+                  art.on("video:loadedmetadata", applyInitialSeek);
+                  art.on("video:canplay", applyInitialSeek);
+                  window.addEventListener("pagehide", function() {
+                    try { if (art && art.hls) art.hls.destroy(); } catch(e) {}
+                  });
+
+
                   function sendStatus() {
                     var v = art.video || document.querySelector("video");
                     if (!v) return;
@@ -1179,7 +1256,8 @@ const router = Router();
                         if (v) {
                           var playTarget = (art && typeof art.play === "function") ? art.play() : v.play();
                           if (playTarget && typeof playTarget.then === "function") {
-                            playTarget.then(sendStatus).catch(function() {
+                            playTarget.then(sendStatus).catch(function(err) {
+                              if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
                               v.muted = true;
                               v.play().then(function() {
                                 try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
@@ -1203,14 +1281,18 @@ const router = Router();
                         break;
                       case "SEEK":
                       case "SEEK_ABSOLUTE":
+                        _initialSeekPending = false;
                         var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
-                        if (typeof t === "number" && !isNaN(t)) {
+                        if (typeof t === "number" && isFinite(t)) {
+                          var maxT = (v && v.duration > 0 && isFinite(v.duration)) ? v.duration : Infinity;
+                          t = Math.max(0, Math.min(t, maxT));
                           if (art) art.currentTime = t;
                           else if (v) v.currentTime = t;
                           sendStatus();
                         }
                         break;
                       case "SEEK_RELATIVE":
+                        _initialSeekPending = false;
                         var deltaRel = Number(e.data.seconds);
                         var curRel = (art ? art.currentTime : (v ? v.currentTime : 0)) || 0;
                         var maxRel = (v && v.duration > 0 ? v.duration : 99999);
@@ -1224,6 +1306,7 @@ const router = Router();
                         }
                         break;
                       case "SKIP_INTRO":
+                        _initialSeekPending = false;
                         var rawSec = Number(e.data.seconds);
                         var sec = Number.isFinite(rawSec) ? rawSec : 85;
                         var cur = (v ? v.currentTime : 0) || 0;
@@ -1269,14 +1352,14 @@ const router = Router();
         }
 
         // Fallback silencioso automático para o WatchPlayer oficial caso a extração direta falhe
-        return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+        return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}${resumeTimeQuery(req.query.t)}`);
       }
 
       // Fallback padrão
-      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}${resumeTimeQuery(req.query.t)}`);
     } catch (err: any) {
       console.error("[Anime Stream Error]:", err.message);
-      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}`);
+      return res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(wpTarget)}${resumeTimeQuery(req.query.t)}`);
     }
   });
 

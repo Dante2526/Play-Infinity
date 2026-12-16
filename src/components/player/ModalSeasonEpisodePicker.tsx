@@ -62,7 +62,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
         <div className="px-4 sm:px-6 py-2.5 bg-gradient-to-r from-[#121214] via-[#161618] to-[#121214] border-b border-white/5 flex flex-wrap items-center justify-between gap-3 shadow-inner">
 
           {/* Bloco de Temporadas */}
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap min-w-0 max-w-full">
             <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300">
               <Layers className="w-3.5 h-3.5 text-orange-500" />
               <span>Temporada:</span>
@@ -79,6 +79,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
                 return (
                   <button
                     key={s}
+                    onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
                     onClick={() => handleSeasonChange(s)}
                     className={`relative min-h-[44px] min-w-[44px] px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black flex items-center gap-1 shrink-0 ${isCurrent
                         ? "bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold"
@@ -145,7 +146,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
               <span>Temporada não disponível no momento.</span>
             </div>
           ) : (
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
               <button
                 onClick={() => handleEpisodeChange(episode - 1)}
                 aria-label="Episódio anterior"
@@ -164,6 +165,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
                     <button
                       key={ep}
                       ref={isCurrent ? activeEpisodeBtnRef : null}
+                      onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
                       onClick={() => handleEpisodeChange(ep)}
                       aria-label={watched ? `Episódio ${ep}, assistido` : `Episódio ${ep}`}
                       aria-current={isCurrent ? "true" : undefined}

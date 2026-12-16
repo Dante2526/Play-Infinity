@@ -152,6 +152,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     const done=isScrub?()=>{}:pool.begin(fileId);
     const ctl = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
     let clientDisconnected = false;
+    let saw206Playlist = false;
     const arm = (ms: number) => {clearTimeout(timer);timer=setTimeout(()=>ctl.abort(),ms)};
     const stop = () => {clientDisconnected = true;clearTimeout(timer);ctl.abort()};
     res.once('close',stop);req.once('aborted',stop);
@@ -160,23 +161,38 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       const range = req.headers.range;
       if (range && !/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) return res.status(416).end();
       arm(/\.m3u8(?:\?|$)/i.test(url) ? 15000 : 8000);
-      for (let hop=0;hop<4;hop++) {
-        if (!allowedByseMediaUrl(url)) throw new Error('redirect');
-        upstream = await deps.fetch(url,{redirect:'manual',signal:ctl.signal,headers:{'User-Agent':BYSE_USER_AGENT,'Accept-Encoding':'identity',...(range?{Range:range}:{})}});
-        if (upstream.status<300 || upstream.status>=400) break;
-        const location=upstream.headers.get('location');await upstream.body?.cancel();if(!location||hop===3)throw new Error('redirect');url=new URL(location,url).href;
+      // Range só pra segmento: em manifesto (.m3u8) probe bytes=0-0
+      // devolvia 206 "#" e a fonte saudável era reportada morta.
+      const fetchHops = async (includeRange: boolean) => {
+        let current = url;
+        for (let hop=0;hop<4;hop++) {
+          if (!allowedByseMediaUrl(current)) throw new Error('redirect');
+          const sendRange = includeRange && range && !/\.m3u8(?:\?|$)/i.test(current);
+          const response = await deps.fetch(current,{redirect:'manual',signal:ctl.signal,headers:{'User-Agent':BYSE_USER_AGENT,'Accept-Encoding':'identity',...(sendRange?{Range:range}:{})}});
+          if (response.status<300 || response.status>=400) { url = current; return response; }
+          const location=response.headers.get('location');await response.body?.cancel();if(!location||hop===3)throw new Error('redirect');current=new URL(location,current).href;
+        }
+        throw new Error('redirect');
+      };
+      upstream = await fetchHops(true);
+      // Manifesto que mesmo assim veio 206 (redirect pra .m3u8 honrando
+      // Range): busca inteiro sem Range; 206 nunca invalida/reporta.
+      if (upstream.status === 206 && (/\.m3u8(?:\?|$)/i.test(url) || /mpegurl/i.test(upstream.headers.get('content-type')||''))) {
+        await upstream.body?.cancel().catch(()=>{});
+        arm(15000);
+        upstream = await fetchHops(false);
       }
       if (!upstream?.ok || !upstream.body || /text\/html|application\/json/i.test(upstream.headers.get('content-type')||'')) {
         // Token morto provado pelo upstream: invalida a resolução cacheada
         // para a próxima tentativa re-resolver em vez de repetir o m3u8 morto.
-        if (upstream) invalidateByseStream(fileId, undefined, upstream.status);
+        if (upstream && upstream.status !== 206) invalidateByseStream(fileId, undefined, upstream.status);
         throw new Error('upstream');
       }
       res.setHeader('Cache-Control','no-store');res.setHeader('X-Accel-Buffering','no');
       if (/\.m3u8(?:\?|$)/i.test(url) || /mpegurl/i.test(upstream.headers.get('content-type')||'')) {
         const reader=upstream.body.getReader();const chunks:Uint8Array[]=[];let size=0;
         try {while(true){const part=await reader.read();if(part.done)break;size+=part.value.length;if(size>512*1024)throw new Error('size');chunks.push(part.value);arm(15000)}}finally{await reader.cancel().catch(()=>{})}
-        const body=Buffer.concat(chunks).toString();if(!body.trimStart().startsWith('#EXTM3U'))throw new Error('playlist');
+        const body=Buffer.concat(chunks).toString();if(!body.trimStart().startsWith('#EXTM3U')){if(upstream.status===206)saw206Playlist=true;throw new Error('playlist');}
         return res.type('application/vnd.apple.mpegurl').send(rewriteM3u8(body,url,target=>proxy(target,fileId)));
       }
       res.status(upstream.status);
@@ -188,7 +204,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       await pipeUpstreamToResponse(stream,res,{idleMs:8000,onTimeout:()=>ctl.abort()});
     } catch {
       const isClientCancellation = clientDisconnected || req.destroyed || res.destroyed || res.writableEnded;
-      if (!isClientCancellation && !isScrub) {
+      if (!isClientCancellation && !isScrub && !saw206Playlist) {
         pool.report(fileId,false);
       }
       if (res.headersSent) {

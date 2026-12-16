@@ -336,7 +336,14 @@ export async function preparePlaybackStartup(
     const ctrl = new AbortController();
     const abort = () => ctrl.abort();
     signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, 7500);
+    // Única fonte listada (ex.: Saimo no T7E25/E26): a seleção já é ela
+    // mesmo com probe inconclusivo — esperar os 7,5s inteiros pelo probe
+    // só atrasava a abertura no celular e o health chegava unknown,
+    // fazendo a cascata tratar fonte provada por catálogo como cascata
+    // cega. Teto de espera 4s: prova rápida entra, senão abre já.
+    const listedKeys = candidates.filter(k => hints[k]?.listed);
+    const soleListed = listedKeys.length === 1 && probeKeys.includes(listedKeys[0]);
+    const timer = setTimeout(abort, soleListed ? 4000 : 7500);
     // settled: depois que a seleção fecha, probe tardio não pode mais mutar
     // health/onHealth (rotulava o servidor em reprodução como indisponível).
     let settled = false;
@@ -530,7 +537,14 @@ export function createStartupMediaClock() {
  *   demais voltam a 12s.
  * - Demais provedores: 12s.
  */
-export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean) {
+export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean, soleProven = false) {
+  // Única fonte provada/listada: seleção upstream + TTFB + moov no 4G
+  // passa dos 12s genéricos (T7E25/E26: TTFB ~1,7s daqui, seleção no
+  // servidor tem deadline próprio de 12s) — matar aos 12s e cair em
+  // reserva sem prova terminava em erro com a fonte boa. 20s cobre a
+  // seleção inteira + primeiro frame; BYSE/MixDrop solo já têm tetos
+  // próprios maiores abaixo.
+  if (soleProven && key !== 'srv_byse' && key !== 'srv_mixdrop') return 20000;
   if (key === 'srv_streamtape') return !hasAlternative && !prepared ? 20000 : 14000;
   // WatchPlay é reserva: teto alinhado ao providerTimeout histórico do
   // modal (10s), não os 12s genéricos — inconclusivo sem fonte não
@@ -574,7 +588,7 @@ export function startupNoMetadataLimit(
   candidates: string[],
   attempted: ReadonlySet<string>,
   health: ServerHealthMap,
-  opts: { coldByse?: boolean } = {},
+  opts: { coldByse?: boolean; hints?: Record<string, CatalogueHint> } = {},
 ) {
   const freshHealth = normalizePlaybackHealth(health);
   const verified = (k: string) => freshHealth[k]?.state === 'available';
@@ -595,6 +609,17 @@ export function startupNoMetadataLimit(
   // o corte de 7,5s é pra cascata cega (ninguém verificado), não pra
   // abandonar quem o probe provou em favor de unknown.
   if (verified(selectedKey)) return 10500;
+  // Listado no catálogo é prova de existência mesmo quando o probe não
+  // confirmou a tempo no aparelho (health unknown): abandonar em 7,5s
+  // a única fonte listada pra tentar reserva sem prova era o defeito
+  // residual do T7E26 no celular. Única listada ganha 15s sem
+  // metadados; listada com outra listada por tentar mantém 10,5s.
+  if (opts.hints?.[selectedKey]?.listed) {
+    const otherListed = candidates.some(
+      k => k !== selectedKey && !attempted.has(k) && opts.hints?.[k]?.listed,
+    );
+    return otherListed ? 10500 : 15000;
+  }
   return untriedAlternatives >= 2 ? 7500 : 10500;
 }
 
@@ -611,12 +636,16 @@ export function provenSourceRetryKey(
   attempted: ReadonlySet<string>,
   rawHealth: ServerHealthMap,
   alreadyRetried: ReadonlySet<string>,
+  hints?: Record<string, CatalogueHint>,
 ): string | undefined {
   // Sem normalizar por expiração: available da abertura continua sendo
   // prova de existência pra UMA retomada, mesmo que a cascata pelas
-  // reservas tenha passado do TTL de ordenação (75s).
+  // reservas tenha passado do TTL de ordenação (75s). Listado no
+  // catálogo também é prova: probe que não confirmou a tempo no
+  // aparelho (unknown) não apaga o episódio do catálogo do provedor.
   return candidates.find(k =>
-    attempted.has(k) && !alreadyRetried.has(k) && rawHealth[k]?.state === 'available');
+    attempted.has(k) && !alreadyRetried.has(k) &&
+    (rawHealth[k]?.state === 'available' || hints?.[k]?.listed === true));
 }
 
 export type PlaybackStartedStatus = {

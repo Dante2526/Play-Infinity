@@ -485,7 +485,8 @@ const router = Router();
                     }
                     var p = el.play();
                     if (p && p.catch) {
-                      p.catch(function () {
+                      p.catch(function (err) {
+                        if (!err || err.name !== "NotAllowedError") return;
                         el.muted = true;
                         el.play().then(function () {
                           try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
@@ -716,7 +717,8 @@ const router = Router();
                 }
                 if (${req.query.paused === '1'} || userPauseIntent) { art.pause(); return; }
                 // Autoplay com fallback: tenta com som, se navegador bloquear, tenta mudo
-                art.play().catch(function() {
+                art.play().catch(function(err) {
+                  if (!err || err.name !== "NotAllowedError") return;
                   console.log("[MixDrop] Autoplay com som bloqueado pelo navegador, tentando mudo...");
                   art.muted = true;
                   art.play().then(function() {

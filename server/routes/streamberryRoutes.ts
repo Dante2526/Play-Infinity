@@ -52,8 +52,29 @@ export function shouldInvalidateStreamberryCache(
 }
 
 function invalidateStreamberryDeadMedia(status: number, mediaUrl: string): void {
+  // 206 é pedaço pedido por Range, nunca prova de morte: não invalida.
+  if (status === 206) return;
   if (!shouldInvalidateStreamberryCache(status)) return;
   invalidateStreamberryByMediaUrl(mediaUrl);
+}
+
+/**
+ * Range do cliente só vai pra segmento: em manifesto (.m3u8) um probe
+ * bytes=0-0 devolvia 206 com "#" e o manifesto "inválido" invalidava o
+ * cache saudável + 502 — mesmo contrato de saimo/watchplayer.
+ */
+export function streamberryUpstreamRangeHeader(
+  url: string,
+  range: string | undefined,
+): string | undefined {
+  if (!range) return undefined;
+  return /\.m3u8?(\?|$)/i.test(url) ? undefined : range;
+}
+
+/** Peek é manifesto inteiro ou prefixo dele (probe truncado "#", "#EX"…)? */
+export function isStreamberryManifestPeek(text: string): boolean {
+  const t = String(text || "").replace(/^\uFEFF/, "").trimStart();
+  return t.length > 0 && ("#EXTM3U".startsWith(t.slice(0, 7)) || t.startsWith("#EXTM3U"));
 }
 
 /**
@@ -280,17 +301,25 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
         /* ignore */
       }
     }
-    if (typeof req.headers.range === "string" && req.headers.range) {
-      headers.Range = req.headers.range;
-    }
+    const clientRange = typeof req.headers.range === "string" && req.headers.range
+      ? req.headers.range
+      : undefined;
+    const fetchUpstream = (includeRange: boolean) => {
+      const h = { ...headers };
+      const range = includeRange
+        ? streamberryUpstreamRangeHeader(targetUrl, clientRange)
+        : undefined;
+      if (range) h.Range = range;
+      return fetchWithValidatedRedirects(targetUrl, {
+        headers: h,
+        signal: controller.signal,
+        maxRedirects: 4,
+        checkPrivateHost: isPrivateOrLocalHost,
+        validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
+      });
+    };
 
-    const upstream = await fetchWithValidatedRedirects(targetUrl, {
-      headers,
-      signal: controller.signal,
-      maxRedirects: 4,
-      checkPrivateHost: isPrivateOrLocalHost,
-      validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
-    });
+    let upstream = await fetchUpstream(true);
     if (!upstream.ok && upstream.status !== 206) {
       if (timer) clearTimeout(timer);
       // 401/403/404/410 = URL resolvida morta/expirada: derruba só a
@@ -300,12 +329,32 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       return res.status(502).send(`Upstream HTTP ${upstream.status}`);
     }
 
-    const finalUrl = upstream.url || targetUrl;
-    const ct = (upstream.headers.get("content-type") || "").toLowerCase();
-    const isManifest =
+    let finalUrl = upstream.url || targetUrl;
+    let ct = (upstream.headers.get("content-type") || "").toLowerCase();
+    let isManifest =
       /\.m3u8?(\?|$)/i.test(finalUrl) ||
       ct.includes("mpegurl") ||
       ct.includes("vnd.apple");
+
+    // Manifesto conhecido que mesmo assim veio 206 (redirect pra .m3u8
+    // ou upstream honrando Range indevido): busca inteiro sem Range —
+    // nunca julga nem invalida cache pelo pedaço.
+    if (isManifest && upstream.status === 206) {
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      arm(15000);
+      upstream = await fetchUpstream(false);
+      if (!upstream.ok && upstream.status !== 206) {
+        if (timer) clearTimeout(timer);
+        invalidateStreamberryDeadMedia(upstream.status, targetUrl);
+        return res.status(502).send(`Upstream HTTP ${upstream.status}`);
+      }
+      finalUrl = upstream.url || targetUrl;
+      ct = (upstream.headers.get("content-type") || "").toLowerCase();
+      isManifest =
+        /\.m3u8?(\?|$)/i.test(finalUrl) ||
+        ct.includes("mpegurl") ||
+        ct.includes("vnd.apple");
+    }
 
     if (isManifest) {
       // O timer inicial continua armado durante a leitura do corpo:
@@ -317,7 +366,8 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       if (!isStreamberryManifestText(text)) {
         // 200 com HTML de login/erro = resolução morta disfarçada: mesma
         // invalidação dos status "gone" (404 é só o código sentinela aqui).
-        invalidateStreamberryDeadMedia(404, targetUrl);
+        // 206 truncado nunca invalida (pedaço não prova ausência).
+        if (upstream.status !== 206) invalidateStreamberryDeadMedia(404, targetUrl);
         return res.status(502).send("Manifesto HLS inválido");
       }
       const rewritten = rewriteStreamberryPlaylist(text, finalUrl, (absUrl) =>
@@ -362,12 +412,43 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     const first = { done: peekDone && peekBytes === 0, value: Buffer.concat(peekChunks) };
     if (timer) clearTimeout(timer);
     const firstChunk: Buffer | null = first.done ? null : first.value;
-    const hasRange = typeof req.headers.range === "string" && !!req.headers.range;
+
+    // Playlist extensionless pedida com Range veio 206 truncada (probe
+    // bytes=0-0 → "#"): descarta e busca inteira sem Range pra reescrever
+    // — nunca entrega #EXTM3U como video/mp2t nem invalida cache.
+    if (
+      firstChunk &&
+      upstream.status === 206 &&
+      isStreamberryManifestPeek(firstChunk.toString("utf-8"))
+    ) {
+      nodeStream.destroy();
+      arm(15000);
+      const retry = await fetchUpstream(false);
+      if (!retry.ok && retry.status !== 206) {
+        if (timer) clearTimeout(timer);
+        invalidateStreamberryDeadMedia(retry.status, targetUrl);
+        return res.status(502).send(`Upstream HTTP ${retry.status}`);
+      }
+      const { text, exceeded } = await readTextWithCap(retry, 2 * 1024 * 1024);
+      if (timer) clearTimeout(timer);
+      if (exceeded) return res.status(502).send("Manifesto HLS excedeu limite");
+      if (!isStreamberryManifestText(text)) {
+        if (retry.status !== 206) invalidateStreamberryDeadMedia(404, targetUrl);
+        return res.status(502).send("Manifesto HLS inválido");
+      }
+      const rewritten = rewriteStreamberryPlaylist(text, retry.url || targetUrl, (absUrl) =>
+        buildSignedHlsUrl(absUrl, referer)
+      );
+      res.status(200);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-cache");
+      return res.send(rewritten);
+    }
 
     if (
       firstChunk &&
       upstream.status === 200 &&
-      !hasRange &&
       isStreamberryManifestText(firstChunk.toString("utf-8"))
     ) {
       const chunks: Buffer[] = [firstChunk];

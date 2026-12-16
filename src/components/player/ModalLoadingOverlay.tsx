@@ -86,7 +86,7 @@ export const ModalLoadingOverlay = memo(function ModalLoadingOverlay({
       role="status"
       aria-live="polite"
       aria-label={transitionLabel || (isSeries ? `Carregando episódio ${episode}` : `Carregando ${title || "vídeo"}`)}
-      className="absolute inset-0 bg-neutral-950 z-50 flex flex-col items-center justify-center gap-3.5 select-none overflow-hidden"
+      className="absolute inset-0 bg-neutral-950 z-50 flex flex-col items-center justify-center gap-2.5 sm:gap-3.5 select-none overflow-y-auto p-3"
     >
       <CoverBackdrop imageUrls={imageUrls} />
       <button

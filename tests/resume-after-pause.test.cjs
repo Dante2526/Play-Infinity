@@ -120,8 +120,8 @@ test('wrappers HLS recarregam manifesto na retomada longa', () => {
   ]) {
     const src = read(rel);
     assert.match(src, /function resumeAfterLongPause\(\)/, rel);
-    assert.match(src, /hls\.startLoad\(Math\.floor\(v\.currentTime/, rel);
-    assert.match(src, /hls\._netRecoveredOnce = false/, rel);
+    assert.match(src, /function recreateHlsAtPosition\(\)/, rel); // item9: recria, não startLoad
+    assert.match(src, /netRenewedOnce = false/, rel);
     assert.match(src, /pausedAtMs = Date\.now\(\)/, rel);
   }
 });

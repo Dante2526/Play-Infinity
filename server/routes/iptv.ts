@@ -3,7 +3,7 @@ import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
-import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer } from "../services/watchHlsProxy";
+import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer, deriveWatchRequestOrigin } from "../services/watchHlsProxy";
 
 const router = Router();
 
@@ -707,6 +707,13 @@ router.get("/api/admin/probe-channel", async (req, res) => {
       return res.json(deepRewriteWatchStreamUrls(data, {
         page,
         onlySigned: action === "getPlayer",
+        // Absolutiza o token: HLS nativo (Safari/iOS) resolveria o
+        // relativo contra o <base> do Watch e tomava 404.
+        origin: deriveWatchRequestOrigin(
+          req.headers.host,
+          req.headers["x-forwarded-proto"] as string | undefined,
+          req.protocol,
+        ),
       }));
     } catch (err: any) {
       console.error("[WatchPlay Proxy API Error]:", err.message);

@@ -151,7 +151,7 @@ test('wiring skin: isSyncStale consumido com orçamento', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /nextSyncStaleAction\(/);
   assert.match(skin, /sync_stale_unrecoverable/);
-  assert.match(skin, /if \(!isSyncStale\)/);
+  assert.match(skin, /if \(!isSyncStale \|\| watchPartyGuest\)/); // guest nao recupera
 });
 
 test('wiring deadlines: legenda e catálogo de fileId', () => {

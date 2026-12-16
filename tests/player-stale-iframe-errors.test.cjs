@@ -113,7 +113,7 @@ test('VideoPlayerModal: cadeia de confiança original intacta (isTrustedPlayerEv
 
 test('VideoPlayerModal: frameFatal só é marcado DEPOIS do guard de transição aprovar o erro', () => {
   const branch = errorBranch();
-  const fatalIdx = branch.indexOf('frameFatalRef.current = true');
+  const fatalIdx = branch.indexOf('frameFatalRef.current = true', branch.indexOf('const msSinceTransition')); // item5: erro offline/local marca antes do guard, de propósito
   const guardIdx = branch.indexOf('const msSinceTransition');
   assert.ok(fatalIdx !== -1, 'branch de erro marca frameFatalRef');
   // Erro ignorado (iframe anterior em descarte) não pode marcar o frame

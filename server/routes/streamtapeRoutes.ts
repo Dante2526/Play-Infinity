@@ -222,8 +222,9 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         if (!v || userPaused || hasEverPlayed || !(v.currentSrc || v.src)) return;
         var p = v.play();
         if (p && typeof p.catch === "function") {
-          p.catch(function() {
+          p.catch(function(err) {
             if (userPaused) return;
+            if (!err || err.name !== "NotAllowedError") return;
             v.muted = true;
             try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
             v.play().catch(function(){});

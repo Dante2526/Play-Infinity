@@ -52,6 +52,13 @@ export function useControlsVisibility({
   pausedByWakeRef,
   isTouchDevice,
 }: UseControlsVisibilityOptions) {
+  // Timers nao vazam apos unmount (setState em componente morto /
+  // esconder controles de uma montagem nova pelo timer velho).
+  useEffect(() => () => {
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    if (unlockPromptTimerRef.current) clearTimeout(unlockPromptTimerRef.current);
+  }, [hideTimerRef, unlockPromptTimerRef]);
+
   const autoHideBlocked =
     isScrubbing ||
     isDraggingBrightness ||

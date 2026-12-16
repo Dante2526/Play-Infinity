@@ -15,6 +15,7 @@ export { isWatchLegendadoHtml, selectWatchPlayerChoice };
 import {
   acquireWatchStreamSlot,
   deepRewriteWatchStreamUrls,
+  deriveWatchRequestOrigin,
   findWatchPlaylistReplacement,
   getCachedWatchPlaylist,
   invalidateWatchResignCache,
@@ -72,16 +73,13 @@ const router = Router();
       // Origem desta requisição p/ absolutizar URL nossa embutida no
       // HTML final: com <base> do Watch, '/api/watch-hls?tok=' relativo
       // à raiz resolveria pro host do Watch (fetch/XHR/src resolvem
-      // contra document.baseURI), nunca pra VPS. Host validado por
-      // charset — nada de ecoar header cru no HTML.
-      const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-      const requestProto = forwardedProto === "https" || forwardedProto === "http"
-        ? forwardedProto
-        : (req.protocol === "https" ? "https" : "http");
-      const requestHost = String(req.headers.host || "");
-      const requestOrigin = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(requestHost)
-        ? `${requestProto}://${requestHost}`
-        : "";
+      // contra document.baseURI), nunca pra VPS. Host só da allowlist
+      // (deriveWatchRequestOrigin) — nada de ecoar header cru.
+      const requestOrigin = deriveWatchRequestOrigin(
+        req.headers.host,
+        req.headers["x-forwarded-proto"] as string | undefined,
+        req.protocol,
+      );
       const validation = validateSafeUrl(targetUrl);
       if (!validation.valid) {
         return res.status(403).send(`Acesso bloqueado por segurança: ${validation.error}`);
@@ -112,7 +110,7 @@ const router = Router();
         // A URL assinada não vai pro cliente: vira token do proxy HLS
         // (mesmo egress de quem assinou — assinatura IP-bound recusava
         // o navegador do cliente com 403).
-        return res.json(deepRewriteWatchStreamUrls(signData, { page: targetUrl }));
+        return res.json(deepRewriteWatchStreamUrls(signData, { page: targetUrl, origin: requestOrigin }));
       }
 
       // Heurística compartilhada (playbackChecks): frase de ausência só
@@ -1109,7 +1107,8 @@ const router = Router();
 
                 // Se o vídeo estiver pausado mas já com metadados ou pronto, tenta dar play
                 if (v.paused && (v.readyState >= 1 || v.currentTime > 0)) {
-                  v.play().catch(function() {
+                  v.play().catch(function(err) {
+                    if (!err || err.name !== "NotAllowedError") return;
                     v.muted = true;
                     v.play().then(function() {
                       try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
@@ -1229,7 +1228,7 @@ const router = Router();
                   // (nunca durante re-assinatura pendente/aba oculta)
                   if (!piAutoStartHeld && tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
                     clearInterval(autoStartTimer);
-                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "no_sources" }, "*"); } catch(e){}
+                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "no_sources", playerFrameUrl: window.location.href }, "*"); } catch(e){}
                     return;
                   }
                 }
@@ -1241,7 +1240,7 @@ const router = Router();
                 clearInterval(autoStartTimer);
                 if (!v || (!v.duration && v.currentTime === 0 && v.paused)) {
                   try {
-                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "timeout_no_stream" }, "*");
+                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "timeout_no_stream", playerFrameUrl: window.location.href }, "*");
                   } catch(e) {}
                 }
               }
@@ -1268,7 +1267,8 @@ const router = Router();
               }
               var v = getVideoElement();
               if (v) {
-                v.play().catch(function() {
+                v.play().catch(function(err) {
+                  if (!err || err.name !== "NotAllowedError") return;
                   v.muted = true;
                   v.play().then(function() {
                     try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
@@ -1689,7 +1689,7 @@ const router = Router();
                 // pro fallback ainda; se ela falhar, o próximo erro cai aqui.
                 if (window.__piWatchResignRetryPending) return;
                 try {
-                  window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "video_playback_error" }, "*");
+                  window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "video_playback_error", playerFrameUrl: window.location.href }, "*");
                 } catch(err) {}
               }
             }, true);
@@ -1888,7 +1888,7 @@ const router = Router();
                           // 2 reloads em 60s não resolveram — desistir e notificar parent pra trocar de servidor
                           console.error('[Play Infinity A/V Sync] Player persiste congelado após 2 reloads em 60s. Acionando fallback de servidor.');
                           try {
-                            window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "av_sync_persistent_freeze" }, "*");
+                            window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "av_sync_persistent_freeze", playerFrameUrl: window.location.href }, "*");
                           } catch(e) {}
                           if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
                           try { sessionStorage.removeItem('_pi_avsync_state'); } catch(e) {}
@@ -1935,6 +1935,8 @@ const router = Router();
               // pagehide é mais confiável em mobile (iOS especialmente)
               window.addEventListener('pagehide', function() {
                 if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+                try { if (window.artInstance && window.artInstance.hls) window.artInstance.hls.destroy(); } catch(e) {}
+                try { if (window.__lastHlsInstance) window.__lastHlsInstance.destroy(); } catch(e) {}
               });
             })();
 
@@ -1975,7 +1977,7 @@ const router = Router();
                   window.artInstance.on('video:ended', notifyEpisodeEnded);
                   window.artInstance.on('error', function() {
                     if (window.__piWatchResignRetryPending) return;
-                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "art_error" }, "*"); } catch(e) {}
+                    try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "art_error", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                   });
                   window.artInstance.on('video:timeupdate', function() {
                     var v = window.artInstance.video;
@@ -2017,7 +2019,7 @@ const router = Router();
               <body style="background:#000;">
                 <script>
                   try {
-                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "cdn_404" }, "*");
+                    window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "cdn_404", playerFrameUrl: window.location.href }, "*");
                   } catch(e) {}
                 </script>
               </body>
@@ -2046,7 +2048,7 @@ const router = Router();
       // Playlist assinada embutida (createMyPlayer) vira token do proxy
       // HLS: cliente baixa da VPS (mesmo egress de quem assinou), nunca
       // direto do CDN com outro IP (403 de assinatura IP-bound).
-      html = rewriteWatchStreamUrlsInText(html, { page: effectiveTargetUrl });
+      html = rewriteWatchStreamUrlsInText(html, { page: effectiveTargetUrl, origin: requestOrigin });
       // Token embutido absoluto na nossa origem: no caminho HLS
       // nativo (video.src) e em string do player, '/api/watch-hls?tok='
       // relativo à raiz resolveria contra o <base> do Watch. Só
@@ -2079,7 +2081,7 @@ const router = Router();
         <body>
           <script>
             try {
-              window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "stream_error" }, "*");
+              window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "stream_error", playerFrameUrl: window.location.href }, "*");
             } catch(e) {}
           </script>
         </body>

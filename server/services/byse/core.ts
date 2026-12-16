@@ -1325,6 +1325,21 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, hasStartedPlayback = false, startupPauseRetries = 0, lastPlayCmdAt = 0;
 
+    /* Só NotAllowedError é autoplay bloqueado: AbortError (play
+       interrompido por load/pause/seek) e NotSupportedError (sem fonte
+       ainda, ex.: play antes do attachMedia/MSE pronto) NÃO podem forçar
+       mute nem avisar WATCHPLAY_AUTOPLAY_MUTED — era auto-mute falso. */
+    function playOrMutedFallback() {
+      var p = v.play();
+      if (p !== undefined) {
+        p.then(function() { sendStatus(); }).catch(function(err) {
+          if (!err || err.name !== "NotAllowedError") return;
+          v.muted = true;
+          v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {});
+        });
+      }
+    }
+
     function requestPlay() {
 
       desiredPaused = false;
@@ -1333,13 +1348,19 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (pausedAt !== null && Date.now() - pausedAt > 180000) {
 
-        initialSeek = pausedPosition; pausedAt = null;
-
-        reportFatal("Byse: renovando após pausa longa", true); return;
+        /* Pausa gravada no fim (pause antes do ended): PLAY depois da
+           tela de fim é replay do zero, nunca renovação pro fim. */
+        if (v.duration > 10 && pausedPosition >= v.duration - 5) {
+          pausedAt = null; pausedPosition = 0;
+          try { v.currentTime = 0; } catch (e) {}
+        } else {
+          initialSeek = pausedPosition; pausedAt = null;
+          reportFatal("Byse: renovando após pausa longa", true); return;
+        }
 
       }
 
-      pausedAt = null; lastPlayCmdAt = Date.now(); var p = v.play(); if (p !== undefined) { p.then(function() { sendStatus(); }).catch(function() { v.muted = true; v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {}); }); }
+      pausedAt = null; lastPlayCmdAt = Date.now(); playOrMutedFallback();
 
     }
 
@@ -1347,13 +1368,13 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     function applySeek() {
 
-      if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
+      if (!appliedInitial && v && v.readyState >= 1 && initialSeek >= 0) {
 
         appliedInitial = true;
 
         var dur = Number(v.duration) || 0;
         var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
-        if (typeof hls !== "undefined" && hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
+        if (activeHls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
         try { v.currentTime = safeTarget; } catch (e) {}
 
       }
@@ -1416,17 +1437,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     v.addEventListener("canplay", function() {
       applySeek();
-      if (!desiredPaused && v.paused) {
-        var p = v.play();
-        if (p !== undefined) {
-          p.catch(function() {
-            v.muted = true;
-            v.play().then(function() {
-              try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
-            }).catch(function() {});
-          });
-        }
-      }
+      if (!desiredPaused && v.paused) playOrMutedFallback();
     });
 
     v.addEventListener("play", function() {
@@ -1449,6 +1460,10 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
     v.addEventListener("playing", function() { hasStartedPlayback = true; startupPauseRetries = 0; });
     v.addEventListener("ended", function() {
+
+      /* Fim não é pausa longa: limpa a posição pra um PLAY/Assistir de
+         novo minutos depois não renovar de volta pro fim. */
+      pausedAt = null; pausedPosition = 0; desiredPaused = true;
 
       try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch (e) {}
 
@@ -1474,25 +1489,30 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "PLAY" && v) requestPlay();
 
-      if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
-
-        if (v.readyState >= 1) v.currentTime = d.targetTime; else initialSeek = d.targetTime;
-
+      /* Seek explícito (ex.: Assistir de novo = SEEK 0 + PLAY no mesmo
+         tick) vence a pausa longa: sem limpar pausedAt/pausedPosition o
+         requestPlay seguinte renovava de volta pra posição pausada (o
+         fim). Deferido (readyState < 1) rearma appliedInitial, senão o
+         alvo nunca era aplicado. */
+      if (d.type === "SEEK" && v && typeof d.targetTime === "number" && isFinite(d.targetTime)) { d = Object.assign({}, d, { targetTime: Math.max(0, Math.min(d.targetTime, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
+        pausedAt = null; pausedPosition = d.targetTime;
+        if (v.readyState >= 1) v.currentTime = d.targetTime; else { initialSeek = d.targetTime; appliedInitial = false; }
       }
 
-      if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
-
-        if (v.readyState >= 1) v.currentTime = d.time; else initialSeek = d.time;
-
+      if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number" && isFinite(d.time)) { d = Object.assign({}, d, { time: Math.max(0, Math.min(d.time, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
+        pausedAt = null; pausedPosition = d.time;
+        if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
       }
 
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") v.currentTime = Math.max(0, v.currentTime + d.seconds);
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else initialSeek = relTarget; pausedPosition = relTarget; }
 
       if (d.type === "SKIP_INTRO" && v) {
 
         var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
 
+        pausedAt = null;
         v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+        pausedPosition = v.currentTime;
 
       }
 
@@ -1569,17 +1589,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
         hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
           applySeek();
-          if (!desiredPaused) {
-            var p = v.play();
-            if (p !== undefined) {
-              p.catch(function() {
-                v.muted = true;
-                v.play().then(function() {
-                  try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
-                }).catch(function() {});
-              });
-            }
-          }
+          if (!desiredPaused) playOrMutedFallback();
         });
 
         hls.on(window.Hls.Events.ERROR, function(evt, data) {
@@ -1634,19 +1644,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-    var playPromise = v.play();
-
-    if (playPromise !== undefined) {
-
-      playPromise.catch(function() {
-
-        v.muted = true;
-
-        v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {});
-
-      });
-
-    }
+    playOrMutedFallback();
 
   })();
 

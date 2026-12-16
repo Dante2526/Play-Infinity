@@ -2092,6 +2092,16 @@ export function VideoPlayerModal({
   const pausedAtRef = useRef<number | null>(null);
 
   const handleSilentFallback = useCallback(async () => {
+    // Download local (blob:/capacitor://) NUNCA cai p/ servidor online:
+    // erro do arquivo em modo avião virava cascata de rede, apagava o
+    // erro honesto do download e consumia internet/mensagem errada.
+    // Todo disparador (erro da ponte local, gesto sem confirmação,
+    // watchdog) encerra aqui no erro local.
+    if (isOfflineMediaRef.current) {
+      setIsLoading(false);
+      setError("Não foi possível reproduzir o arquivo baixado. Pode estar corrompido.");
+      return;
+    }
     // Troca manual que falhou antes de confirmar: volta primeiro ao
     // servidor que estava tocando (posição preservada), não à ordem
     // genérica. Uma vez só — se ele também falhar, cascata normal.
@@ -2132,14 +2142,14 @@ export function VideoPlayerModal({
       // aparelho não apaga a prova — T7E25 só tinha Saimo provado).
       if(provenRetryRef.current.identity!==plan.identity)provenRetryRef.current={identity:plan.identity,keys:new Set()};
       const provenHealth=healthRef.current.identity===plan.identity?healthRef.current.servers:health;
-      const provenKey=provenSourceRetryKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,provenHealth,provenRetryRef.current.keys);
+      const provenKey=provenSourceRetryKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,provenHealth,provenRetryRef.current.keys,plan.hints);
       if(provenKey){
         provenRetryRef.current.keys.add(provenKey);
         fallbackAttemptsRef.current.delete(provenKey);
         console.warn(`[VideoPlayerModal] Retomando fonte provada (${provenKey}) antes do erro final.`);
         void handleServerSwitch(provenKey,true);return;
       }
-      const hadProven=plan.candidates.some(key=>provenHealth[key]?.state==='available');
+      const hadProven=plan.candidates.some(key=>provenHealth[key]?.state==='available'||plan.hints?.[key]?.listed);
       setActiveIframeUrl(null);setIsLoading(false);
       setError(hadProven
         ? 'A fonte deste episódio existe, mas não iniciou neste aparelho/rede agora. Toque em Tentar novamente.'
@@ -2409,6 +2419,9 @@ export function VideoPlayerModal({
   // Arma o watchdog quando o usuário pede PLAY após pausa longa (intenção
   // via skin ou status paused=false). Só confirma avanço real do relógio.
   const armResumeWatchdog = useCallback((pausedMs: number) => {
+    // Arquivo local não expira token: watchdog de retomada só existe
+    // p/ fonte online (o status da ponte local também arma por aqui).
+    if (isOfflineMediaRef.current) return;
     const r = resumeRef.current;
     const serverKey = resumeIdentityRef.current.selectedServerKey;
     if (r.timer || !isLongPause(serverKey, pausedMs)) return;
@@ -2582,6 +2595,9 @@ export function VideoPlayerModal({
   // troca imediatamente para o primeiro servidor elegível válido.
   useEffect(() => {
     if (!isOpen || blockedServerKeys.size === 0) return;
+    // Download local não é servidor bloqueável: nunca trocar o arquivo
+    // por streaming por causa da lista de bloqueios.
+    if (isOfflineMediaRef.current) return;
     if (isBlockedByAdmin(selectedServerKey, blockedServerKeys)) {
       // Mesma cascata elegível do fallback (confirmado/inconclusivo),
       // não o primeiro da lista sem prova de conteúdo.
@@ -2641,7 +2657,13 @@ export function VideoPlayerModal({
     const plan=startupPlanRef.current;
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
-    const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey]);
+    // Única provada/listada: reserva unknown não é alternativa real —
+    // teto maior pra seleção+primeiro frame no aparelho (T7E26).
+    const soleProven=!!plan&&plan.identity===healthIdentityRef.current&&
+      (health[selectedServerKey]?.state==='available'||plan.hints?.[selectedServerKey]?.listed===true)&&
+      !plan.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&
+        (health[key]?.state==='available'||plan.hints?.[key]?.listed===true));
+    const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven);
     const frameClockKey=`${activeIframeUrl}:${transitionEpochRef.current}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
       ? startupClockRef.current.remaining(frameClockKey,limit)
@@ -2672,13 +2694,13 @@ export function VideoPlayerModal({
     // Sem metadados: prazo encurta quando há alternativa já verificada
     // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
     const coldByse = selectedServerKey === 'srv_byse' && !plan?.urls[selectedServerKey] && !plan?.hints?.srv_byse?.warm;
-    const noMetaLimit = alternative
-      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse })
+    const noMetaLimit = (alternative || soleProven)
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, hints: plan?.hints })
       : coldByse ? 14500 : 10500;
     // Prazo sem-metadados contado do nascimento do frame (relógio por
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
-    const fastMetaTimer = alternative && timeoutDuration > noMetaRemaining ? setTimeout(() => {
+    const fastMetaTimer = (alternative || soleProven) && timeoutDuration > noMetaRemaining ? setTimeout(() => {
       if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
@@ -3558,6 +3580,15 @@ export function VideoPlayerModal({
         event.data.type === "VIP_UNAVAILABLE" ||
         event.data.type === "STREAM_DISCONNECTED"
       ) {
+        // Erro do download local encerra no erro honesto do arquivo:
+        // sem janela de transição engolindo, sem retry de token e sem
+        // fallback p/ servidor online (modo avião não tem rede).
+        if (isOfflineMediaRef.current || event.data.reason === "local_video_error") {
+          frameFatalRef.current = true;
+          setIsLoading(false);
+          setError("Não foi possível reproduzir o arquivo baixado. Pode estar corrompido.");
+          return;
+        }
         // JANELA DE TRANSIÇÃO: durante um reload transparente ou troca de
         // servidor, o iframe ANTIGO continua montado por um instante e seus
         // erros de agonia (token expirado, recovery esgotada) ainda chegam
@@ -4709,11 +4740,11 @@ export function VideoPlayerModal({
               </div>
             )}
             {showEndScreen && watchParty.role !== "guest" && !autoplayCountdown && (
-              <div className="absolute inset-0 z-[70] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-center p-6">
+              <div className="absolute inset-0 z-[70] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2 sm:gap-3 text-center p-3 sm:p-6 overflow-y-auto">
                 <p className="text-white font-bold text-base">{isSeries ? `Fim do Episódio ${episode}` : "Fim do filme"}</p>
                 <p className="text-xs text-neutral-400 max-w-sm">{title}</p>
                 <div className="flex gap-2 flex-wrap justify-center mt-1">
-                  <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); pendingSeekRef.current = null; userSeekedRef.current = true; armResumePlan({ savedTimeSec: 0, cold: false, label: "replay" }); lastKnownTimeRef.current = 0; }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
+                  <button onClick={() => { setShowEndScreen(false); const t = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow; t?.postMessage({ type: "SEEK_ABSOLUTE", time: 0 }, "*"); t?.postMessage({ type: "PLAY" }, "*"); pendingSeekRef.current = null; userSeekedRef.current = true; armResumePlan({ savedTimeSec: 0, cold: false, label: "replay" }); lastKnownTimeRef.current = 0; /* Nova exibição: sem limpar, o 2º fim era rejeitado como duplicado (filme/último episódio não passa pelo seek-back do maybeNearEnd, que retorna sem próximo) e a tela de fim nunca voltava. lastSeekBack armado barra ended tardio do fim anterior na janela de guarda. */ handledEndedKeyRef.current = ""; seekBackStreakRef.current = 0; lastSeekBackRef.current = { at: Date.now(), remainingSec: lastKnownDurationRef.current }; countdownDismissedForRef.current = ""; setNextCardLatchKey(""); setAutoplayCountdown(null); setCountdownFrozenStable(false); }} className="px-4 py-2.5 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir de novo</button>
                   {isSeries && nextEpisodeNavTarget() && (
                     <button onClick={() => { const t = nextEpisodeNavTarget()!; setShowEndScreen(false); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="px-4 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl cursor-pointer active:scale-95">Próximo episódio</button>
                   )}
@@ -4787,13 +4818,16 @@ export function VideoPlayerModal({
                     const vid = e.currentTarget;
                     if (offlinePlayAfterSeekRef.current) {
                       offlinePlayAfterSeekRef.current = false;
-                      vid.play().catch(() => {
+                      vid.play().catch((err) => {
+                        if (err?.name !== "NotAllowedError") return;
                         vid.muted = true;
                         vid.play().then(() => {
                           try {
                             window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
                           } catch {}
-                        }).catch(() => setAwaitingGesture(true));
+                        }).catch((err2) => {
+                          if (err2?.name === "NotAllowedError") setAwaitingGesture(true);
+                        });
                       });
                     }
                   }}
@@ -4844,7 +4878,21 @@ export function VideoPlayerModal({
                         offlineResumeSeekPendingRef.current = false;
                         if (offlinePlayAfterSeekRef.current) {
                           offlinePlayAfterSeekRef.current = false;
-                          vid.play().catch(() => {});
+                          // Catch vazio prendia no loading se o autoplay
+                          // com som fosse bloqueado. So NotAllowedError
+                          // vira mudo/aguardando gesto (AbortError de
+                          // pause/seek nao muta nem pede gesto).
+                          vid.play().catch((err) => {
+                            if (err?.name !== "NotAllowedError") return;
+                            vid.muted = true;
+                            vid.play().then(() => {
+                              try {
+                                window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
+                              } catch {}
+                            }).catch((err2) => {
+                              if (err2?.name === "NotAllowedError") setAwaitingGesture(true);
+                            });
+                          });
                         }
                       }, 3000);
                       return;
@@ -4859,17 +4907,18 @@ export function VideoPlayerModal({
                     if (vid && vid.paused) {
                       const p = vid.play();
                       if (p && typeof p.catch === "function") {
-                        p.catch(() => {
+                        p.catch((err) => {
+                          if (err?.name !== "NotAllowedError") return;
                           vid.muted = true;
                           vid.play().then(() => {
                             try {
                               window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
                             } catch {}
-                          }).catch(() => {
+                          }).catch((err2) => {
                             // Nem mudo o navegador deixou tocar: aguardando
                             // gesto (botão sobre a capa), sem fingir que
                             // confirmou reprodução.
-                            setAwaitingGesture(true);
+                            if (err2?.name === "NotAllowedError") setAwaitingGesture(true);
                           });
                         });
                       }
@@ -4929,26 +4978,42 @@ export function VideoPlayerModal({
                 />
               )
             ) : error ? (
-              <div className="absolute inset-0 overflow-hidden flex flex-col items-center justify-center p-6 text-center text-neutral-300 space-y-4">
+              <div className="absolute inset-0 overflow-y-auto flex flex-col items-center justify-center p-3 sm:p-6 text-center text-neutral-300">
                 <CoverBackdrop imageUrls={[transitionImageUrl, backdropUrl, posterUrl, imageUrl]} />
-                <div className="relative z-[1] flex flex-col items-center space-y-4">
-                <div className="w-14 h-14 rounded-full bg-orange-500/10 border border-orange-500/20 flex items-center justify-center text-orange-500">
-                  <AlertCircle className="w-7 h-7" />
+                {/* Erro inteiro visível sem rolar: no celular em pé a área
+                    16:9 é baixa (~220px) e o bloco antigo (ícone 56px +
+                    gaps + botões) estourava com overflow-hidden, cortando
+                    título e botões na base (Near, 2026-12-16). Compacto
+                    no mobile, tamanho cheio em sm+; overflow-y-auto é só
+                    rede de segurança pra alturas extremas. */}
+                <div className="relative z-[1] flex flex-col items-center gap-1.5 sm:gap-4 my-auto max-h-full">
+                <div className="w-9 h-9 sm:w-14 sm:h-14 shrink-0 rounded-full bg-orange-500/10 border border-orange-500/20 flex items-center justify-center text-orange-500">
+                  <AlertCircle className="w-5 h-5 sm:w-7 sm:h-7" />
                 </div>
-                <h3 className="font-bold text-white text-base">Conteúdo Indisponível</h3>
-                <p className="text-xs text-neutral-200 leading-relaxed max-w-md drop-shadow">{error}</p>
-                <div className="pt-2 flex gap-3 flex-wrap justify-center">
+                <h3 className="font-bold text-white text-sm sm:text-base leading-tight">Conteúdo Indisponível</h3>
+                <p className="text-[11px] sm:text-xs text-neutral-200 leading-snug sm:leading-relaxed max-w-md drop-shadow">{error}</p>
+                <div className="pt-1 sm:pt-2 flex gap-2 sm:gap-3 flex-wrap justify-center">
                   <button
                     onClick={() => {
                       fallbackAttemptsRef.current.clear();
                       startupExpandedRef.current = false;
+                      provenRetryRef.current = { identity: '', keys: new Set() };
                       setError(null);
                       setIsLoading(true);
+                      // Erro de download local: tentar de novo é remontar
+                      // o arquivo baixado, nunca cair p/ servidor online.
+                      if (isOfflineMediaUrl) { handleExtract(urlInput); return; }
                       const retryHealth = serverHealth.identity === healthIdentity ? serverHealth.servers : {};
+                      const retryHints = startupHints.identity === healthIdentity ? startupHints.hints : {};
                       let preferredRetry: string | null = null;
                       try { preferredRetry = normalizeVisibleServerKey(localStorage.getItem(preferredServerStorageKey(tmdbId, isSeries)), servers); } catch {}
                       const reconnectKey = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferredRetry });
-                      const srv = (reconnectKey && playbackHealthState(retryHealth, reconnectKey) !== 'unavailable' ? servers.find((s) => s.key === reconnectKey) : undefined)
+                      // Fonte provada/listada primeiro: preferência salva
+                      // sem o episódio não pode roubar o retry da única
+                      // fonte que existe (Saimo T7E25/E26).
+                      const srv = servers.find((s) => retryHealth[s.key]?.state === 'available')
+                        || servers.find((s) => retryHints[s.key]?.listed && playbackHealthState(retryHealth, s.key) !== 'unavailable')
+                        || (reconnectKey && playbackHealthState(retryHealth, reconnectKey) !== 'unavailable' ? servers.find((s) => s.key === reconnectKey) : undefined)
                         || servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
                       if (srv) {
                         handleServerSwitch(srv.key, true);
@@ -4956,13 +5021,13 @@ export function VideoPlayerModal({
                         handleExtract(urlInput);
                       }
                     }}
-                    className="px-5 py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-lg shadow-orange-600/20 active:scale-95"
+                    className="px-3.5 py-2 sm:px-5 sm:py-2.5 bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-lg shadow-orange-600/20 active:scale-95"
                   >
                     <RefreshCw className="w-4 h-4" /> Tentar novamente
                   </button>
                   <button
                     onClick={handleCloseModal}
-                    className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer active:scale-95"
+                    className="px-3.5 py-2 sm:px-5 sm:py-2.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer active:scale-95"
                   >
                     Voltar ao Catálogo
                   </button>
@@ -4970,7 +5035,7 @@ export function VideoPlayerModal({
                 </div>
               </div>
             ) : (
-              <div className="absolute inset-0 overflow-hidden flex flex-col items-center justify-center text-neutral-300 space-y-2">
+              <div className="absolute inset-0 overflow-y-auto flex flex-col items-center justify-center text-neutral-300 space-y-2 p-3 text-center">
                 <CoverBackdrop imageUrls={[backdropUrl, posterUrl, imageUrl]} />
                 <Play className="relative z-[1] w-12 h-12 opacity-60" />
                 <p className="relative z-[1] text-sm drop-shadow">Clique em "Reproduzir" para iniciar</p>

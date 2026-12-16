@@ -195,6 +195,32 @@ input[type="number"] {
   scrollbar-color: #ea580c rgba(255, 255, 255, 0.08);
 }
 
+/* Fileiras horizontais arrastáveis no toque: html/body têm
+   touch-action: pan-y (sem pan-x) e a interseção com os ancestrais
+   até o scroller matava o arrastar lateral no celular — temporadas/
+   episódios cortados não rolavam (Near, 2026-12-16). O scroller e
+   os filhos declaram pan-x explicitamente; overscroll contido pra
+   não arrastar a página/modal junto. Vale pra toda fileira
+   overflow-x-auto do app (home, chips, filtros, picker). */
+.season-scrollbar,
+.scrollbar-hide,
+.no-scrollbar,
+.scrollbar-none,
+[class*="overflow-x-auto"] {
+  touch-action: pan-x pan-y pinch-zoom;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.season-scrollbar *,
+.scrollbar-hide *,
+.no-scrollbar *,
+.scrollbar-none *,
+[class*="overflow-x-auto"] * {
+  touch-action: pan-x pan-y pinch-zoom;
+}
+.scrollbar-none::-webkit-scrollbar { display: none !important; }
+.scrollbar-none { -ms-overflow-style: none !important; scrollbar-width: none !important; }
+
 /* Utilitário para ocultar scrollbars completamente */
 .scrollbar-hide::-webkit-scrollbar,
 .no-scrollbar::-webkit-scrollbar {

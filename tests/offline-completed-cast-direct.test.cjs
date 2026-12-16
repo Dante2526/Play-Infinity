@@ -59,7 +59,7 @@ test('modal: alvo <=2 limpa o pending offline e seeka p/ o alvo antes do PLAY', 
 test('modal: onLoadedMetadata usa resolveResumeTarget e não toca por cima de pending', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   const start = modal.indexOf('onLoadedMetadata={(e) => {');
-  const handler = modal.slice(start, modal.indexOf('</video>', start) > 0 ? modal.indexOf('/>', start) : start + 4000);
+  const handler = modal.slice(start, modal.indexOf('/>', start) > 0 ? modal.indexOf('/>', start) : start + 8000); // handler cresceu (item11)
   assert.match(handler, /resolveResumeTarget\(\{/);
   assert.match(handler, /savedTimeSec: resumePlan \? resumePlan\.savedTimeSec : lastKnownTimeRef\.current/);
   assert.match(handler, /cold: resumePlan\?\.cold \?\? false/);

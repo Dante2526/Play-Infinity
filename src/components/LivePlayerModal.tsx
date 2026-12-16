@@ -276,6 +276,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
   // Função centralizada para alternar de servidor automaticamente em caso de queda ou erro
   const switchToNextServer = useCallback((reason?: string) => {
+    // Cast ativo: quem toca é a TV, carregando a URL por conta própria.
+    // Erro/timeout/codec do player LOCAL não prova nada sobre a TV e
+    // trocar aqui recarregaria a mídia na TV à toa. Troca manual e zap
+    // não passam por aqui e continuam valendo (a TV acompanha).
+    if (castActiveRef.current) return;
     if (servers.length <= 1) {
       // Servidor único morto NÃO recarrega para sempre: teto de 3
       // reloads com backoff crescente (mesma política do freeze) e
@@ -303,6 +308,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           setIsLoading(true);
           singleServerReloadTimerRef.current = setTimeout(() => {
             singleServerReloadTimerRef.current = null;
+            // Cast entrou durante o backoff: reload local não roda
+            // (ao encerrar o cast, a retomada remonta o player).
+            if (castActiveRef.current) return;
             singleServerReloadsRef.current += 1;
             lastSingleServerReloadAtRef.current = Date.now();
             setReloadNonce(prev => prev + 1);
@@ -361,7 +369,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     const handleOnline = () => {
       // Pausado pelo usuário: reconectar não pode dar play nem recarregar
       // por cima da pausa — ele retoma quando quiser (toggle/reload).
-      if (userPausedRef.current) return;
+      // Cast ativo idem: reconexão local não troca o servidor da TV.
+      if (userPausedRef.current || castActiveRef.current) return;
       console.log('[LivePlayer] Conexão restaurada. Tentando reconectar transmissão...');
       failedServersRef.current.clear();
       freezeReloadsRef.current = 0;
@@ -432,6 +441,22 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     video.addEventListener('play', keepPaused);
     return () => video.removeEventListener('play', keepPaused);
   }, [castActive, channel.id, streamUrl]);
+
+  // Cast ativo não mantém HLS local baixando: ao entrar, para o load
+  // da instância atual (zap/troca durante o cast nem cria outra — o
+  // efeito do player retorna cedo); ao encerrar (botão, TV desconectou,
+  // embed/DASH, falha de reload), remonta o player local na borda ao
+  // vivo via nonce — sem isso o play local ficava sem fonte.
+  const prevCastActiveRef = useRef(castActive);
+  useEffect(() => {
+    const wasCastActive = prevCastActiveRef.current;
+    prevCastActiveRef.current = castActive;
+    if (castActive) {
+      try { hlsRef.current?.stopLoad(); } catch {}
+      return;
+    }
+    if (wasCastActive) setReloadNonce((n) => n + 1);
+  }, [castActive]);
 
   // Zap/troca de servidor/resolução kids: TV acompanha a URL atual.
   // Servidor embed/DASH não é transmissível: encerra o cast em vez de
@@ -590,6 +615,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     showServerNotice,
     switchToNextServer,
     manualOverrideIndexRef: manualEmbedOverrideRef,
+    castActive,
   });
 
   // Inicializa e carrega o stream com Hls.js com ABR 100% automático baseado na conexão
@@ -617,6 +643,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
     const video = videoRef.current;
     if (!video || !streamUrl) return;
+    // Cast ativo: a TV toca; não criar Hls()/dash/src local consumindo
+    // banda em paralelo. Zap/troca manual durante o cast só recarrega
+    // a TV (efeito de cast); encerrar o cast remonta daqui via nonce.
+    if (castActiveRef.current) {
+      setIsLoading(false);
+      setIsBuffering(false);
+      setStreamHealth('online');
+      setIsPlaying(false);
+      return;
+    }
 
     // Só esquece os servidores que falharam após reprodução estável
     // comprovada (fragmento bufferizado + currentTime avançando ~10s).
@@ -1028,6 +1064,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!isMounted) return;
+          // Cast ativo: erro da instância local parada não religa o
+          // download nem troca o servidor da TV.
+          if (castActiveRef.current) return;
           clearRecoveryTimeout();
           
           if (data.fatal) {
@@ -1184,8 +1223,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
     }, 2500);
 
-    const initialTimeoutServerSwitchTimer = setTimeout(() => {
+    // Pausa do usuário/cast não dispara troca: adia a checagem e só
+    // decide quando ele retomar (sem frame até lá = servidor morto).
+    let initialTimeoutServerSwitchTimer: ReturnType<typeof setTimeout>;
+    const checkInitialTimeout = () => {
       if (!isMounted) return;
+      if (userPausedRef.current || castActiveRef.current) {
+        initialTimeoutServerSwitchTimer = setTimeout(checkInitialTimeout, 5000);
+        return;
+      }
       const v = videoRef.current;
       // Sem frame após 18s troca mesmo se manifesto/metadados chegaram:
       // manifesto sem segmento decodificável é servidor morto, não sintonia.
@@ -1197,7 +1243,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           handleFreezeRecovery('timeout de sintonia');
         }
       }
-    }, 18000);
+    };
+    initialTimeoutServerSwitchTimer = setTimeout(checkInitialTimeout, 18000);
 
     // Detecção e recuperação ultra-rápida de travamentos (Buffer Stalls / Freeze Healer)
     let bufferStallTimer: NodeJS.Timeout | null = null;
@@ -1219,6 +1266,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // Tentativa de recarga suave aos 4 segundos para destravar a fila de rede
       recoveryAttemptTimer = setTimeout(() => {
         if (!isMounted || !videoRef.current) return;
+        // Cast ativo: startLoad local voltaria a baixar em paralelo
+        // com a TV. Pausa do usuário mantém o preload (comentário abaixo).
+        if (castActiveRef.current) return;
         const v = videoRef.current;
         if (hlsRef.current) {
           hlsRef.current.startLoad();
@@ -1230,12 +1280,19 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         }
       }, 4000);
 
-      // Se ficar congelado no buffering por mais de 35s seguidos, alterna para o próximo servidor se houver
-      bufferStallTimer = setTimeout(() => {
+      // Se ficar congelado no buffering por mais de 35s seguidos, alterna para o próximo servidor se houver.
+      // Pausa do usuário/cast durante o buffering adia a decisão: só
+      // recupera quando ele retomar e o stall persistir (playing limpa).
+      const checkBufferStall = () => {
         if (!isMounted) return;
+        if (userPausedRef.current || castActiveRef.current) {
+          bufferStallTimer = setTimeout(checkBufferStall, 5000);
+          return;
+        }
         console.log('[LivePlayer] Buffering persistente (35s) detectado.');
         handleFreezeRecovery('buffering prolongado');
-      }, 35000);
+      };
+      bufferStallTimer = setTimeout(checkBufferStall, 35000);
     };
 
     const handlePlaying = () => {

@@ -33,6 +33,8 @@ interface UseEmbedProbeOptions {
    * na hora. Limpo ao trocar de canal/servidor manualmente.
    */
   manualOverrideIndexRef?: MutableRefObject<number | null>;
+  /** Cast ativo barra a auto-troca; ao encerrar, o efeito reavalia. */
+  castActive?: boolean;
 }
 
 export function useEmbedProbe({
@@ -47,6 +49,7 @@ export function useEmbedProbe({
   showServerNotice,
   switchToNextServer,
   manualOverrideIndexRef,
+  castActive,
 }: UseEmbedProbeOptions) {
   // ─────────────────────────────────────────────────────────────────────────
   // Probe de vida dos servidores embed — dispara em paralelo quando o canal
@@ -112,6 +115,7 @@ export function useEmbedProbe({
   // probe. Roda só quando o status muda (não a cada render) e respeita o
   // fluxo existente de failedServersRef (não entra em loop infinito).
   useEffect(() => {
+    if (castActive) return;
     if (!currentServer?.isEmbed) return;
     const status = embedStatus[selectedServerIndex];
     if (status !== 'dead') return;
@@ -125,5 +129,5 @@ export function useEmbedProbe({
     }
     showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000, true);
     switchToNextServer('embed morto (probe /api/embed-probe)');
-  }, [embedStatus, selectedServerIndex, currentServer, servers, showServerNotice, switchToNextServer]);
+  }, [embedStatus, selectedServerIndex, currentServer, servers, showServerNotice, switchToNextServer, castActive]);
 }

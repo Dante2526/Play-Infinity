@@ -538,10 +538,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const [isLocking, setIsLocking] = useState<boolean>(false);
   const [showUnlockPrompt, setShowUnlockPrompt] = useState<boolean>(false);
   const unlockPromptTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lockTimerRef = useRef<NodeJS.Timeout | null>(null);
+  useEffect(() => () => {
+    if (lockTimerRef.current) clearTimeout(lockTimerRef.current);
+  }, []);
 
   const handleLockScreen = () => {
     setIsLocking(true);
-    setTimeout(() => {
+    if (lockTimerRef.current) clearTimeout(lockTimerRef.current);
+    lockTimerRef.current = setTimeout(() => {
+      lockTimerRef.current = null;
       setIsLocked(true);
       setIsLocking(false);
       setControlsVisible(false);
@@ -1616,6 +1622,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [playerStatus.duration, playerStatus.currentTime, playerStatus.playbackRate, playerStatus.paused]);
 
   const resumeIfPausedByWake = useCallback(() => {
+    if (watchPartyGuestRef.current) { pausedByWakeRef.current = false; return; }
     if (pausedByWakeRef.current) {
       const now = Date.now();
       pausedByWakeRef.current = false;
@@ -1632,6 +1639,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // única vez, no mesmo servidor. Nunca troca de servidor nem marca
   // indisponível — seek travado não é prova de servidor morto.
   const performSeekRecovery = useCallback((state: OptimisticSeekState) => {
+    if (watchPartyGuestRef.current) return; // transporte do anfitriao
     const now = Date.now();
     seekOriginTimeRef.current = state.originSec;
     lastSeekTargetRef.current = state.targetSec;
@@ -1655,6 +1663,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     };
     const tick = () => {
       const state = optimisticSeekRef.current;
+      if (watchPartyGuestRef.current) {
+        // Virou guest com seek pendente: cancela sem re-SEEK/PLAY.
+        optimisticSeekRef.current = null;
+        setSeekCover(null);
+        setIsSeekingTransition(false);
+        stop();
+        return;
+      }
       if (!state) {
         setSeekCover((prev) => (prev ? null : prev));
         stop();
@@ -2080,6 +2096,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const buf = Number(e.data.bufferAhead) || 0;
           const reasonStr = String(e.data.reason || "");
 
+          // Guest: nudge (seek+play) e fatal (troca de servidor) sao
+          // transporte do anfitriao — telemetria vira so log.
+          if (watchPartyGuestRef.current) return;
           if (reasonStr.includes("frame_freeze")) {
             // Mesmo guard do waiting abaixo: o MixDrop tem healer interno
             // limitado (nudge +0.01/-0.2 e fatal próprio no iframe).
@@ -2186,6 +2205,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
         // Pausa por voz pedida durante loading/transição: reaplica na
         // fonte nova a cada tick "tocando" até ela confirmar pausada.
+        if (pendingPauseRef.current && watchPartyGuestRef.current) {
+          pendingPauseRef.current = null;
+        }
         if (pendingPauseRef.current) {
           const verdict = decidePendingPause({
             pending: pendingPauseRef.current,
@@ -2342,7 +2364,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
         const nowMs = Date.now();
         const isPlayLocked = nowMs < playLockUntilRef.current;
-        if (data.paused === true && isPlayLocked && nowMs - lastPlayRetryAtRef.current >= 400) {
+        if (data.paused === true && isPlayLocked && !watchPartyGuestRef.current && nowMs - lastPlayRetryAtRef.current >= 400) {
           lastPlayRetryAtRef.current = nowMs;
           sendCommand({ type: "PLAY" });
         }
@@ -2495,7 +2517,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // watchdog próprio) nunca contam como stall punível.
   const syncStaleRecoveryRef = useRef<{ startedAt: number; actionsTaken: number }>({ startedAt: 0, actionsTaken: 0 });
   useEffect(() => {
-    if (!isSyncStale) {
+    // Guest nao controla transporte: probe/nudge/fallback daqui
+    // trocaria o servidor do convidado fora de sincronia com a sala.
+    if (!isSyncStale || watchPartyGuest) {
       syncStaleRecoveryRef.current = { startedAt: 0, actionsTaken: 0 };
       return;
     }
@@ -2503,7 +2527,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       syncStaleRecoveryRef.current = { startedAt: Date.now(), actionsTaken: 0 };
     }
     const tick = () => {
-      if (resumeCover || seekCover) return;
+      if (resumeCover || seekCover || watchPartyGuestRef.current) return;
       const recovery = syncStaleRecoveryRef.current;
       // Reset por volta de aba oculta zera o relógio com stale ainda
       // ligado: rearma a contagem em vez de cair direto no fallback.
@@ -2517,6 +2541,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         paused: playerStatus.paused,
         documentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
         externalPlayer: isEffectiveExternal,
+        guest: watchPartyGuestRef.current,
       });
       if (!action) return;
       recovery.actionsTaken += 1;
@@ -2535,7 +2560,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [isSyncStale, playerStatus.paused, isEffectiveExternal, resumeCover, seekCover, sendCommand, iframeRef]);
+  }, [isSyncStale, playerStatus.paused, isEffectiveExternal, resumeCover, seekCover, watchPartyGuest, sendCommand, iframeRef]);
 
   // Volta de aba oculta: status estrangulado em background não é stall —
   // relógio de stale ganha graça e pede status fresco já.
@@ -2718,6 +2743,23 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // que aquela ação pode não ter chegado ao vídeo de fato — em vez de fingir
   // pra sempre que está tudo sincronizado.
   const actionUnconfirmedTimerRef = useRef<NodeJS.Timeout | null>(null);
+  // Timer de confirmacao nao vaza entre episodios/servidores/unmount:
+  // disparar na identidade nova marcava isSyncStale nela (e o recovery
+  // agia sobre o episodio errado). Idem seekTransition: flag nao fica
+  // presa nem o timer velho limpa a transicao do seek novo.
+  useEffect(() => {
+    return () => {
+      if (actionUnconfirmedTimerRef.current) {
+        clearTimeout(actionUnconfirmedTimerRef.current);
+        actionUnconfirmedTimerRef.current = null;
+      }
+      if (seekTransitionTimerRef.current) {
+        clearTimeout(seekTransitionTimerRef.current);
+        seekTransitionTimerRef.current = null;
+      }
+      setIsSeekingTransition(false);
+    };
+  }, [currentIdentity, activeServerKey, seekTransitionTimerRef, setIsSeekingTransition]);
   const requestActionConfirmation = useCallback(() => {
     const statusAtRequest = lastRealStatusAtRef.current;
     if (actionUnconfirmedTimerRef.current) clearTimeout(actionUnconfirmedTimerRef.current);

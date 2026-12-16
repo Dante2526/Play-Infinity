@@ -19,7 +19,7 @@ test('rotas anime vivem em animeStreamRoutes.ts e saíram do videoScrapers', () 
     assert.ok(!scrapers.includes(`router.get("${route}"`), `${route} não deve restar em videoScrapers`);
   }
   // Contrato HTTP preservado: erro do anime-stream redireciona pro watchplayer
-  assert.match(anime, /res\.redirect\(`\/api\/watchplayer-stream\?url=\$\{encodeURIComponent\(wpTarget\)\}`\)/);
+  assert.match(anime, /res\.redirect\(`\/api\/watchplayer-stream\?url=\$\{encodeURIComponent\(wpTarget\)\}/); // + ?t= preservado (item10)
   assert.match(anime, /export default router;/);
 });
 

@@ -254,6 +254,13 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  // T7E25: atual é a ÚNICA verificada, alternativas unknown — não
  // abandona a fonte provada em 7,5s por reserva sem prova.
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{srv_saimo_mp4:{state:'available'},srv_byse:{state:'unknown'},srv_vidara:{state:'unknown'}}),10500,'única verificada mantém 10,5s');
+ // T7E26 no celular: probe não confirmou a tempo (unknown), mas o
+ // catálogo lista só o Saimo — listado é prova, não cascata cega.
+ const soleHints={srv_saimo_mp4:{listed:true,warm:true,audioPriority:0}};
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{srv_saimo_mp4:{state:'unknown'}},{hints:soleHints}),15000,'única listada ganha 15s sem metadados');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{...soleHints,srv_vidara:{listed:true,warm:true}}}),10500,'listada com outra listada mantém 10,5s');
+ assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,true),20000,'única provada: teto de mídia 20s');
+ assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,false),12000,'com alternativa real mantém 12s');
 });
 
 test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
@@ -264,6 +271,7 @@ test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
  assert.equal(api.provenSourceRetryKey(cand,attempted,health,new Set(['srv_saimo_mp4'])),undefined,'retomada gasta não repete');
  assert.equal(api.provenSourceRetryKey(cand,new Set(['srv_anidigital']),health,new Set()),undefined,'provada não tentada não é retomada');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set()),undefined,'sem prova, sem retomada');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:true}}),'srv_saimo_mp4','listado no catálogo retoma mesmo com probe unknown');
 });
 
 // --- Seletor × cascata: mesma evidência (caso Near: 3 no seletor, VIP no fallback) ---

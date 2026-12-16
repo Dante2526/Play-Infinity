@@ -111,7 +111,7 @@ router.get("/api/native-player", async (req, res) => {
         sendStatus();
       });
       video.addEventListener('error', function() {
-        window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'native_src_error' }, '*');
+        window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'native_src_error', playerFrameUrl: window.location.href }, '*');
       });
       setInterval(sendStatus, 1000);
       sendStatus();
@@ -157,7 +157,8 @@ router.get("/api/native-player", async (req, res) => {
       try {
         if (cmd.type === 'PLAY' || cmd.type === 'play') {
           if (resumeSeekPending) { resumePlayIntent = true; sendStatus(); return; }
-          video.play().then(sendStatus).catch(function(){
+          video.play().then(sendStatus).catch(function(err){
+            if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
             video.muted = true;
             video.play().then(function(){
               try { window.parent.postMessage({ type: 'WATCHPLAY_AUTOPLAY_MUTED' }, '*'); } catch(e){}

@@ -99,7 +99,7 @@ test('#5: erro do elemento com hls.js acoplado não aborta antes do recovery', (
 test('#5: nenhum mute de autoplay silencioso (todo v.muted=true de fallback avisa a skin)', () => {
   const core = read('server/services/byse/core.ts');
   const sites = [...core.matchAll(/v\.muted = true;/g)];
-  assert.ok(sites.length >= 4, `sites de mute: ${sites.length}`);
+  assert.ok(sites.length >= 2, `sites de mute: ${sites.length}`); // bateria Drive2 item1: fallback centralizado em playOrMutedFallback
   for (const site of sites) {
     const around = core.slice(site.index, site.index + 400);
     const isMuteCommand = /d\.type === "MUTE"/.test(core.slice(Math.max(0, site.index - 60), site.index));
@@ -206,7 +206,7 @@ test('#6: vixsrc e anime direto têm Hls.Events.ERROR com recovery limitado e SE
 });
 
 // ---------- #6 Blogger ----------
-test('#6: Blogger emite WATCHPLAY_VIDEO_ENDED uma vez ao atingir o fim (e PLAY recomeça)', async () => {
+test('#6: Blogger NÃO emite ended sintético (duração desconhecida, bateria Drive2 item10)', async () => {
   const html = await (await nativeFetch(`${base}/api/anime-stream?provider=native&id=1&s=1&e=1`)).text();
   const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((x) => x[1]).find((s) => s.includes('blogger-frame'));
   assert.ok(script, 'script do Blogger presente');
@@ -230,21 +230,17 @@ test('#6: Blogger emite WATCHPLAY_VIDEO_ENDED uma vez ao atingir o fim (e PLAY r
 
   onMessage({ data: { type: 'SEEK', time: 1439 } });
   onMessage({ data: { type: 'PLAY' } });
-  tick(); // 1439 -> 1440 = dur
-  assert.equal(ended(), 1);
-  assert.equal(status().paused, true);
-  tick(); tick();
-  assert.equal(ended(), 1, 'não repete o ENDED');
+  tick(); tick(); tick(); // passa dos antigos 1440s inventados
+  assert.equal(ended(), 0, 'sem ended sintético: episódio longo/pausado não é cortado');
+  assert.equal(status().duration, 0, 'duração desconhecida, não inventada');
+  assert.equal(status().paused, false);
 
   // Rate entra no relógio fake e no status.
   onMessage({ data: { type: 'SET_PLAYBACK_RATE', rate: 2 } });
   assert.equal(status().playbackRate, 2);
 
-  // PLAY após o fim recomeça do zero em vez de ficar preso no fim.
-  onMessage({ data: { type: 'PLAY' } });
-  assert.equal(status().currentTime, 0);
-  assert.equal(status().paused, false);
+  const before = status().currentTime;
   tick();
-  assert.equal(status().currentTime, 2, 'relógio avança na velocidade pedida');
-  assert.equal(ended(), 1);
+  assert.equal(status().currentTime, before + 2, 'relógio avança na velocidade pedida');
+  assert.equal(ended(), 0);
 });

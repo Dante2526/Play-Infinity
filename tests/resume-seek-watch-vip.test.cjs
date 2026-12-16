@@ -85,7 +85,7 @@ test('VIP: sem watchdog de volume e sem forçar volume=1 no unmute', () => {
   const vip = read('server/routes/myembedRoutes.ts');
   assert.doesNotMatch(vip, /v\.muted \|\| v\.volume < 0\.1/);
   assert.doesNotMatch(vip, /function tryUnmute\(\) \{[^}]*v\.volume = 1/);
-  assert.match(vip, /if \(_userVolumeControl\) return;/);
+  assert.match(vip, /if \(_userVolumeControl \|\| _unmuteBlocked\) return;/); // item8: flag anti-loop
   assert.match(vip, /ua && !ua\.hasBeenActive\) \{ notifyAutoplayMuted\(\); return; \}/);
   assert.match(vip, /type: "WATCHPLAY_AUTOPLAY_MUTED"/);
 });

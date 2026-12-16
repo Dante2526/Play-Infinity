@@ -123,8 +123,49 @@ export function parseWatchHlsToken(
   }
 }
 
-export function watchHlsProxyUrl(payload: Omit<WatchHlsTokenPayload, "exp">): string {
-  return `/api/watch-hls?tok=${mintWatchHlsToken(payload)}`;
+/**
+ * Origem nossa validada pra absolutizar token em JSON/HTML: com o
+ * <base> do Watch no documento, '/api/watch-hls?tok=' relativo resolve
+ * contra o host do Watch — fetch/XHR/loadSource têm guarda no script
+ * injetado, mas o HLS NATIVO (video.src, Safari/iOS) não passa por
+ * nenhuma e tomava 404. Host só da allowlist (produção + loopback de
+ * dev + WATCH_ALLOWED_HOSTS); header forjado fora dela devolve "" e a
+ * URL fica relativa (comportamento anterior), nunca ecoa host cru.
+ */
+export function deriveWatchRequestOrigin(
+  hostHeader: string | undefined | null,
+  protoHeader: string | undefined | null,
+  fallbackProto?: string,
+): string {
+  const host = String(hostHeader || "").trim().toLowerCase();
+  if (!/^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/.test(host)) return "";
+  const hostname = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0];
+  const extra = String(process.env.WATCH_ALLOWED_HOSTS || "")
+    .split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const allowed =
+    hostname === "play-infinity.stream" ||
+    hostname.endsWith(".play-infinity.stream") ||
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    extra.includes(hostname) ||
+    extra.includes(host);
+  if (!allowed) return "";
+  const forwarded = String(protoHeader || "").split(",")[0].trim();
+  const proto = forwarded === "https" || forwarded === "http"
+    ? forwarded
+    : (fallbackProto === "https" ? "https" : "http");
+  return `${proto}://${host}`;
+}
+
+export function watchHlsProxyUrl(
+  payload: Omit<WatchHlsTokenPayload, "exp">,
+  origin?: string,
+): string {
+  const prefix = origin && /^https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(origin)
+    ? origin
+    : "";
+  return `${prefix}/api/watch-hls?tok=${mintWatchHlsToken(payload)}`;
 }
 
 /**
@@ -176,6 +217,9 @@ export function hasWatchSignatureParams(rawUrl: string): boolean {
 
 export interface WatchRewriteContext {
   page?: string;
+  /** Origem nossa validada (deriveWatchRequestOrigin): absolutiza o
+   * token pra o HLS nativo não resolver contra o <base> do Watch. */
+  origin?: string;
   /**
    * Só tokeniza URL já assinada. No getPlayer a URL vem CRUA e quem
    * assina é o player (action_secure_sign, que a nossa rota tokeniza
@@ -199,7 +243,7 @@ export function rewriteWatchStreamUrlsInText(text: string, ctx: WatchRewriteCont
     const clean = match.replace(/\\\//g, "/");
     if (!isWatchProxyEntryUrl(clean)) return match;
     if (ctx.onlySigned && !hasWatchSignatureParams(clean)) return match;
-    return watchHlsProxyUrl({ u: clean, p: ctx.page });
+    return watchHlsProxyUrl({ u: clean, p: ctx.page }, ctx.origin);
   });
 }
 
@@ -241,6 +285,12 @@ export function deriveWatchPageFromReferer(referer: string | undefined | null): 
 /** Corpo começa como playlist HLS (peek em URL sem extensão)? */
 export function looksLikeWatchPlaylist(text: string): boolean {
   return String(text || "").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+}
+
+/** Peek truncado por Range (probe bytes=0-0 → "#") também é playlist. */
+export function isWatchPlaylistPeek(text: string): boolean {
+  const t = String(text || "").replace(/^\uFEFF/, "").trimStart();
+  return t.length > 0 && ("#EXTM3U".startsWith(t.slice(0, 7)) || t.startsWith("#EXTM3U"));
 }
 
 /**
@@ -307,7 +357,7 @@ export async function peekWatchPlaylistBody(
   try {
     Object.defineProperty(response, "url", { value: upstream.url, configurable: true });
   } catch {}
-  return { isPlaylist: looksLikeWatchPlaylist(prefix), response };
+  return { isPlaylist: isWatchPlaylistPeek(prefix), response };
 }
 
 /** Playlist só entra no cache inteira (200) — 206 nunca é cacheado. */

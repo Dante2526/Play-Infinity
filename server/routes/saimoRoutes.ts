@@ -154,6 +154,12 @@ export function saimoUpstreamRangeHeader(
   return isHlsSourceUrl(url) ? undefined : range;
 }
 
+/** Peek é manifesto inteiro ou prefixo dele (probe truncado "#", "#EX"…)? */
+export function isSaimoManifestPeek(text: string): boolean {
+  const t = String(text || "").replace(/^﻿/, "").trimStart();
+  return t.length > 0 && ("#EXTM3U".startsWith(t.slice(0, 7)) || t.startsWith("#EXTM3U"));
+}
+
 /**
  * Clamp de seek pra [0, duration]; duration desconhecida/Infinity (live)
  * só limita o piso. Injetada no iframe via toString (mesma lógica).
@@ -348,7 +354,10 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
  * deixa de ser um proxy aberto de hosts públicos arbitrários.
  */
 function rewriteHlsPlaylist(text: string, sourceUrl: string, referer: string): string {
-  const basePath = sourceUrl.substring(0, sourceUrl.lastIndexOf("/") + 1);
+  // Base é a URL efetiva inteira (callers passam effectiveUrl):
+  // lastIndexOf("/") caía dentro da query com "/" e resolvia segmento
+  // relativo contra lixo. new URL(uri, sourceUrl) cobre absoluto,
+  // protocol-relative e query-only.
   const proxyUrl = (absoluteUrl: string): string => {
     const sig = signProxyUrl(absoluteUrl);
     return `/api/saimo-hls-segment?url=${encodeURIComponent(absoluteUrl)}&referer=${encodeURIComponent(referer)}&sig=${sig}`;
@@ -358,12 +367,12 @@ function rewriteHlsPlaylist(text: string, sourceUrl: string, referer: string): s
     if (!trimmed) return line;
     if (trimmed.includes('URI="')) {
       return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
-        const fullUri = uri.startsWith("http") ? uri : new URL(uri, basePath).toString();
+        const fullUri = uri.startsWith("http") ? uri : new URL(uri, sourceUrl).toString();
         return `URI="${proxyUrl(fullUri)}"`;
       });
     }
     if (trimmed.startsWith("#")) return trimmed;
-    const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, basePath).toString();
+    const fullSegUrl = trimmed.startsWith("http") ? trimmed : new URL(trimmed, sourceUrl).toString();
     return proxyUrl(fullSegUrl);
   }).join("\n");
 }
@@ -683,7 +692,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           window.parent.postMessage({
             type: "WATCHPLAY_ERROR",
             saimoExhausted: true,
-            reason: reason || "Saimo Play: erro fatal na reprodução"
+            reason: reason || "Saimo Play: erro fatal na reprodução",
+            playerFrameUrl: window.location.href
           }, "*");
         } catch(e) {}
       }
@@ -691,7 +701,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       function autoPlay() {
         var p = v.play();
         if (p !== undefined) {
-          p.catch(function() {
+          p.catch(function(err) {
+            /* Só NotAllowedError é autoplay bloqueado; AbortError/
+               NotSupportedError não forçam mute (auto-mute falso). */
+            if (!err || err.name !== "NotAllowedError") return;
             v.muted = true;
             v.play().then(function() {
               try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
@@ -868,6 +881,11 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       }
 
       statusInterval = setInterval(sendStatus, 300);
+      window.addEventListener("pagehide", function() {
+        if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+        try { if (hls) hls.destroy(); } catch(e) {}
+        hls = null;
+      });
 
       v.addEventListener("play", function() {
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch(e) {}
@@ -1253,6 +1271,57 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
           continue;
         }
         contentType = upstreamRes.headers.get("content-type") || "";
+      }
+
+      // Manifesto extensionless mascarado de octet-stream: o refetch acima
+      // só cobre CT de playlist. Probe pequeno do início (bytes=0-0/0-1023)
+      // vindo 206 é peeked: se for prefixo de #EXTM3U, rebusca inteiro sem
+      // Range; se for MP4 de verdade, serve os bytes bufferizados como veio
+      // (nunca pina nem serve "#" como vídeo).
+      if (upstreamRes.status === 206 && rangeForwarded && rangeStart === 0) {
+        const peekLen = Number(upstreamRes.headers.get("content-length") || "0");
+        const peekCt = contentType.toLowerCase();
+        if (peekLen > 0 && peekLen <= 8192 &&
+            (!peekCt || peekCt.includes("octet-stream"))) {
+          const peekBuf = Buffer.from(await upstreamRes.arrayBuffer());
+          if (isSaimoManifestPeek(peekBuf.toString("utf-8"))) {
+            const retryTimer = setTimeout(
+              () => timeoutCtrl.abort(),
+              Math.max(1, candidateDeadlineAt - Date.now()),
+            );
+            try {
+              upstreamRes = await fetchCandidate(false);
+            } finally {
+              clearTimeout(retryTimer);
+            }
+            if (!upstreamRes.ok && upstreamRes.status !== 206) {
+              clientAborted.signal.removeEventListener("abort", onAbort);
+              if (upstreamRes.status !== 416) {
+                markSourceFailed(streamUrl, upstreamRes.status === 404 || upstreamRes.status === 410);
+              }
+              continue;
+            }
+            contentType = upstreamRes.headers.get("content-type") || "";
+            // Refetch sem Range de manifesto extensionless octet-stream:
+            // força o caminho de manifesto abaixo pelo conteúdo.
+            if (!contentType.includes("mpegurl") && !contentType.includes("text/plain")) {
+              contentType = "application/vnd.apple.mpegurl";
+            }
+          } else {
+            clientAborted.signal.removeEventListener("abort", onAbort);
+            markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
+            res.status(206);
+            res.setHeader("Content-Type", contentType || "video/mp4");
+            res.setHeader("Accept-Ranges", "bytes");
+            res.setHeader("Content-Length", String(peekBuf.length));
+            const cr = upstreamRes.headers.get("content-range");
+            if (cr) res.setHeader("Content-Range", cr);
+            res.setHeader("Access-Control-Allow-Origin", "*");
+            res.setHeader("Cache-Control", "no-store");
+            res.setHeader("X-Accel-Buffering", "no");
+            return res.send(peekBuf);
+          }
+        }
       }
       clientAborted.signal.removeEventListener("abort", onAbort);
 

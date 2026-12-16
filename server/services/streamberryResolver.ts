@@ -1176,11 +1176,11 @@ export function rewriteStreamberryPlaylist(
   playlistUrl: string,
   rewriteUri: (absUrl: string) => string
 ): string {
-  const basePath = playlistUrl.substring(0, playlistUrl.lastIndexOf("/") + 1);
-  const resolveTarget = (u: string): string => {
-    const abs = u.startsWith("http") ? u : new URL(u, basePath).toString();
-    return rewriteUri(abs);
-  };
+  // Base é a URL efetiva da playlist inteira: lastIndexOf("/") caía
+  // dentro da query quando ela tinha "/" (assinatura com path) e
+  // resolvia segmento relativo contra lixo. new URL(uri, playlistUrl)
+  // também cobre absoluto, protocol-relative e query-only.
+  const resolveTarget = (u: string): string => rewriteUri(new URL(u, playlistUrl).toString());
   return text
     .split("\n")
     .map((line) => {
@@ -1241,16 +1241,47 @@ export function buildStreamberryWrapperHtml(
   var statusInterval = null;
   var hls = null;
   var pausedAtMs = null;
-  /* Retomada após pausa longa: manifesto/segmentos assinados envelhecem
-     pausados. startLoad na posição recarrega o manifesto antes do erro de
-     fragmento; resetar _netRecoveredOnce devolve o orçamento de recuperação. */
-  function resumeAfterLongPause() {
-    if (pausedAtMs && Date.now() - pausedAtMs > 120000 && hls) {
-      hls._netRecoveredOnce = false;
-      try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch(e) {}
-    }
-    pausedAtMs = null;
+  var netRenewedOnce = false;
+  /* Renovação HLS de verdade (mesmo padrão do Saimo): manifesto VOD
+     (ENDLIST) já parseado não é rebuscado por startLoad — ele só retoma
+     fragmentos com as URLs de segmento velhas/expiradas. Recriar a
+     instância na posição força manifesto/URLs frescos do proxy. */
+  function recreateHlsAtPosition() {
+    if (fatalReported || !window.Hls || !window.Hls.isSupported()) return;
+    var pos = v.currentTime || 0;
+    var dur = Number(v.duration) || 0;
+    if (dur > 10 && pos >= dur - 5) pos = 0;
+    initialSeek = pos > 0 ? pos : 0;
+    appliedInitial = false;
+    try { if (hls) hls.destroy(); } catch(e) {}
+    hls = null;
+    startHls();
   }
+  /* Retomada após pausa longa (>2min): URLs assinadas envelhecem
+     pausadas — renova o HLS inteiro na posição em vez de só startLoad,
+     e devolve o orçamento de recuperação de rede. */
+  function resumeAfterLongPause() {
+    var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
+    pausedAtMs = null;
+    if (longPause && hls) {
+      netRenewedOnce = false;
+      recreateHlsAtPosition();
+    }
+  }
+  function clampSeekTarget(target) {
+    var t = Number(target);
+    if (!isFinite(t)) return 0;
+    var d = Number(v.duration);
+    var upper = isFinite(d) && d > 0 ? d : Infinity;
+    return Math.max(0, Math.min(t, upper));
+  }
+  /* pagehide: iframe removido/aba fechando não segue baixando segmento
+     nem segurando worker do hls.js. */
+  window.addEventListener("pagehide", function() {
+    if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+    try { if (hls) hls.destroy(); } catch(e) {}
+    hls = null;
+  });
 
   function reportFatal(reason) {
     if (fatalReported) return;
@@ -1275,7 +1306,9 @@ export function buildStreamberryWrapperHtml(
         autoPlayInFlight = false;
       }).catch(function(err) {
         autoPlayInFlight = false;
-        if (err && err.name === "AbortError") return;
+        /* Só NotAllowedError é autoplay bloqueado (AbortError/
+           NotSupportedError não forçam mute). */
+        if (!err || err.name !== "NotAllowedError") return;
         v.muted = true;
         v.play().then(function() {
           try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
@@ -1386,21 +1419,26 @@ export function buildStreamberryWrapperHtml(
       }
     }
     if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
-      if (v.readyState >= 1) { v.currentTime = d.targetTime; sendStatus(); }
-      else { initialSeek = d.targetTime; appliedInitial = false; }
+      var seekTarget = clampSeekTarget(d.targetTime);
+      if (v.readyState >= 1) { v.currentTime = seekTarget; sendStatus(); }
+      else { initialSeek = seekTarget; appliedInitial = false; }
     }
     if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+      var absTarget = clampSeekTarget(d.time);
       if (v.readyState >= 1) {
-        v.currentTime = d.time;
+        v.currentTime = absTarget;
         if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
         sendStatus();
       } else {
-        initialSeek = d.time;
+        initialSeek = absTarget;
         appliedInitial = false;
       }
     }
     if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
-      v.currentTime = Math.max(0, v.currentTime + d.seconds);
+      var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+      var relTarget = clampSeekTarget(relBase + d.seconds);
+      if (v.readyState >= 1) { v.currentTime = relTarget; }
+      else { initialSeek = relTarget; appliedInitial = false; }
       if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
       sendStatus();
     }
@@ -1424,7 +1462,8 @@ export function buildStreamberryWrapperHtml(
     if (d.type === "REQUEST_STATUS") { sendStatus(); }
   });
 
-  if (window.Hls && window.Hls.isSupported()) {
+  function startHls() {
+    if (hls || fatalReported) return;
     hls = new window.Hls({
       enableWorker: true,
       startPosition: initialSeek > 0 ? initialSeek : -1,
@@ -1442,9 +1481,14 @@ export function buildStreamberryWrapperHtml(
       var details = data.details || "";
       switch (data.type) {
         case window.Hls.ErrorTypes.NETWORK_ERROR:
-          if (v.currentTime > 0 && !hls._netRecoveredOnce) {
-            hls._netRecoveredOnce = true;
-            try { hls.startLoad(Math.floor(v.currentTime)); break; } catch(e) {}
+          /* Segmento expirado no meio do VOD: startLoad reusaria as
+             URLs velhas do manifesto ENDLIST já parseado. Recria uma
+             vez na posição (manifesto/URLs frescos); flag fora da
+             instância evita loop de recriação. */
+          if (v.currentTime > 0 && !netRenewedOnce) {
+            netRenewedOnce = true;
+            recreateHlsAtPosition();
+            break;
           }
           reportFatal("${safeLabel} HLS rede: " + details);
           break;
@@ -1462,11 +1506,15 @@ export function buildStreamberryWrapperHtml(
       }
     });
     hls.on(window.Hls.Events.FRAG_LOADED, function() {
-      if (hls) hls._netRecoveredOnce = false;
+      netRenewedOnce = false;
     });
     hls.on(window.Hls.Events.FRAG_BUFFERED, function() {
       if (hls) hls._mediaFails = 0;
     });
+  }
+
+  if (window.Hls && window.Hls.isSupported()) {
+    startHls();
   } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
     v.src = streamUrl;
     v.load();
