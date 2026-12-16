@@ -175,8 +175,15 @@ streamberryRouter.get("/api/streamberry-lookup", async (req: Request, res: Respo
         provider: params.provider,
         audio: resolved.audio,
         // Motivo sem dado sensível: monitor/admin distinguem rate-limit
-        // (429 do upstream) de título sem fonte.
-        ...(resolved.rateLimited ? { reason: "rate_limited" } : {}),
+        // (429 do upstream) e falha transitória de extração de título
+        // sem fonte de verdade — available=false sozinho misturava os
+        // três e o monitor pintava SEM_FONTE num Rauls que o Vidara tem
+        // (2026-12-16: amarelo transitório, lookup seguinte available).
+        reason: resolved.rateLimited
+          ? "rate_limited"
+          : resolved.failureKind === "transient"
+            ? "transient"
+            : "no_source",
       });
     }
     const remoteAddr = req.socket?.remoteAddress || "";

@@ -246,7 +246,11 @@ test('M5: continuidade legendada perde pra dublado; manual legendado é respeita
 test('M6: cards lookup provam via playback-health; sem prova NAO_CONFIRMADO', () => {
   const admin = read('server/routes/adminOps.ts');
   assert.match(admin, /lookupCandidate && proofState === "available"/);
-  assert.match(admin, /const unproven = httpOk && lookup\?\.available === true && !online/);
+  // Contrato 2026-12-16: transitório/429 no lookup também é unproven
+  // (NAO_CONFIRMADO), nunca SEM_FONTE — título que o provedor tem não
+  // pode pintar ausência por falha de extração.
+  assert.match(admin, /const unproven = \(httpOk && lookup\?\.available === true && !online\) \|\| transientLookup/);
+  assert.match(admin, /const semFonte = httpOk && lookup\?\.available === false && !transientLookup/);
   assert.match(admin, /health: \{ id: 278, type: "movie"/);
   assert.match(admin, /health: \{ id: 37854, type: "tv", name: "One Piece", s: 1, e: 324 \}/);
   assert.match(admin, /health: \{ id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 \}/);

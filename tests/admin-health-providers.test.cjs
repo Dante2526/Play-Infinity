@@ -55,6 +55,10 @@ function pageResponse(url, totalBytes = 120 * 1024) {
 const fetchLog = [];
 let lookupAvailable = true;
 let streamberryLookupBroken = false;
+// 'ok' | 'primary_no_source' (E1 sem fonte, E2 reserva prova) |
+// 'transient' | 'rate_limited' — available=false com reason, como os
+// lookups reais passaram a responder (2026-12-16).
+let streamberryLookupMode = 'ok';
 let anidigitalPrimaryAvailable = true;
 let anidigitalPrimaryBroken = false;
 async function mockFetch(url, options = {}) {
@@ -97,6 +101,14 @@ async function mockFetch(url, options = {}) {
   // como os lookups reais respondem pro título de teste.
   if (href.includes('/api/streamberry-lookup') && streamberryLookupBroken) {
     return new Response(JSON.stringify({ available: false, error: 'Erro ao consultar Streamberry' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  if (href.includes('/api/streamberry-lookup') && streamberryLookupMode !== 'ok') {
+    const episode = new URL(href).searchParams.get('e');
+    if (streamberryLookupMode === 'primary_no_source' && episode === '2') {
+      return new Response(JSON.stringify({ available: true, audio: 'dub', streamUrl: '/api/fixture-stream.m3u8' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const reason = streamberryLookupMode === 'primary_no_source' ? 'no_source' : streamberryLookupMode;
+    return new Response(JSON.stringify({ available: false, audio: 'unknown', reason }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   // AnimesDigital: primário (One Piece Ep. 324) sem fonte ou quebrado,
   // reserva (Dragon Ball Z S1E1) segue o lookupAvailable geral.
@@ -446,5 +458,55 @@ test('AnimesDigital: erro no primário NÃO é mascarado pelo título reserva', 
     );
   } finally {
     anidigitalPrimaryBroken = false;
+  }
+});
+
+test('Vidara/Lulu: primário sem fonte cai pro reserva Rauls S1E2 comprovado e fica ONLINE', async () => {
+  streamberryLookupMode = 'primary_no_source';
+  try {
+    const results = await getResults(true);
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+      assert.equal(byName[name].status, 'ONLINE', `${name} deveria provar pelo reserva`);
+      assert.match(byName[name].note, /Rauls S1E2 dublado com mídia verificada \(título reserva — Rauls S1E1 sem fonte neste probe\)/);
+    }
+  } finally {
+    streamberryLookupMode = 'ok';
+  }
+});
+
+test('Vidara/Lulu: falha transitória de extração é NAO_CONFIRMADO, nunca SEM_FONTE', async () => {
+  streamberryLookupMode = 'transient';
+  try {
+    const results = await getResults(true);
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+      assert.equal(byName[name].status, 'NAO_CONFIRMADO', `${name} transitório não é título sem fonte`);
+      assert.match(byName[name].note, /falha transitória/);
+      assert.match(byName[name].note, /Rauls S1E1 \/ Rauls S1E2/);
+      assert.ok(!byName[name].error);
+    }
+  } finally {
+    streamberryLookupMode = 'ok';
+  }
+});
+
+test('Vidara/Lulu: 429 é NAO_CONFIRMADO e não sonda o reserva no mesmo provedor', async () => {
+  streamberryLookupMode = 'rate_limited';
+  const reserveBefore = fetchLog.filter(u => u.includes('/api/streamberry-lookup') && u.includes('e=2')).length;
+  try {
+    const results = await getResults(true);
+    const byName = Object.fromEntries(results.map(r => [r.name, r]));
+    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+      assert.equal(byName[name].status, 'NAO_CONFIRMADO');
+      assert.match(byName[name].note, /429/);
+    }
+    assert.equal(
+      fetchLog.filter(u => u.includes('/api/streamberry-lookup') && u.includes('e=2')).length,
+      reserveBefore,
+      '429 não pode martelar o upstream com o título reserva'
+    );
+  } finally {
+    streamberryLookupMode = 'ok';
   }
 });

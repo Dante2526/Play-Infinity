@@ -465,7 +465,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       proof: { serverKey: "srv_byse", titles: [RAULS] } },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server", proof: { serverKey: "srv_vip", titles: [DUNA, BREAKING] } },
     { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server", proof: { serverKey: "srv_watchplay", titles: [DUNA, BREAKING] } },
-    { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_lulu", titles: [RAULS] } },
+    { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_lulu", titles: [RAULS, RAULS_E2] } },
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
 
@@ -518,8 +518,35 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // (8,9s frio / 3,3s). Vidara: extração era paralela e tomava 429 em
     // todos os candidatos no IP da VPS — serializada na mesma data;
     // verde exige available=true + mídia, sem atalho.
-    { name: "Vidara HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_vidara", proofLabel: "Rauls S1E1", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 } },
-    { name: "Lulu HD (lookup)", url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`, category: "playback", serverKey: "srv_lulu", proofLabel: "Rauls S1E1", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 } },
+    // 2026-12-16: card do Vidara amarelo SEM_FONTE num probe, mas o
+    // Rauls S1E1 NÃO saiu do catálogo — lookup seguinte available=true
+    // dublado + playback-health media_verified nos dois provedores.
+    // Era falha transitória de extração pintada como ausência. Reserva
+    // Rauls S1E2 (lookup available dublado + media_verified em
+    // Vidara E Lulu na mesma data) no mesmo desenho do Ani: só entra
+    // em available=false, nunca em erro/timeout/429.
+    {
+      name: "Vidara HD (lookup)",
+      url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=1`,
+      category: "playback",
+      serverKey: "srv_vidara",
+      proofLabel: "Rauls S1E1",
+      health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 },
+      fallbacks: [
+        { url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=2`, proofLabel: "Rauls S1E2", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 2 } },
+      ],
+    },
+    {
+      name: "Lulu HD (lookup)",
+      url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`,
+      category: "playback",
+      serverKey: "srv_lulu",
+      proofLabel: "Rauls S1E1",
+      health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 },
+      fallbacks: [
+        { url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=2`, proofLabel: "Rauls S1E2", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 2 } },
+      ],
+    },
   ];
 
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
@@ -566,6 +593,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         let proofLabel = target.proofLabel;
         let healthTitle = target.health;
         let usedFallback = false;
+        let primaryReason = "";
         for (let i = 0; i < attempts.length; i++) {
           response = await fetch(attempts[i].url, {
             redirect: "follow",
@@ -584,10 +612,13 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           proofLabel = attempts[i].proofLabel;
           healthTitle = attempts[i].health;
           usedFallback = i > 0;
-          // Só available=false (lookup saudável, título sem fonte) chama o
-          // reserva. Erro/timeout/corpo inválido encerra aqui: é o estado
-          // real do provedor e não pode virar verde pelo título reserva.
-          if (!(httpOk && lookup?.available === false && i < attempts.length - 1)) break;
+          if (i === 0) primaryReason = String(lookup?.reason || "");
+          // Só available=false (lookup saudável, título sem fonte ou
+          // resolução transitória) chama o reserva. Erro/timeout/corpo
+          // inválido encerra aqui: é o estado real do provedor e não
+          // pode virar verde pelo título reserva. 429 também encerra:
+          // reserva no mesmo provedor/IP só martelaria o upstream.
+          if (!(httpOk && lookup?.available === false && lookup?.reason !== "rate_limited" && i < attempts.length - 1)) break;
         }
         const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
         const mediaFieldPresent = lookup && ("streamUrl" in lookup || "dub" in lookup || "leg" in lookup);
@@ -618,10 +649,16 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         }
         const latency = Date.now() - start;
         const online = lookupCandidate && proofState === "available";
-        const unproven = httpOk && lookup?.available === true && !online;
+        // Transitório/429 no lookup (available=false com reason): prova
+        // inconclusiva, re-sonda — NAO_CONFIRMADO, nunca SEM_FONTE (o
+        // título pode existir; foi o amarelo errado do Vidara/Ani em
+        // 2026-12-16) nem verde sem mídia.
+        const transientLookup = httpOk && lookup?.available === false &&
+          (lookup?.reason === "transient" || lookup?.reason === "rate_limited");
+        const unproven = (httpOk && lookup?.available === true && !online) || transientLookup;
         // Lookup saudável (HTTP ok + JSON com available booleano) sem fonte
         // pro título de teste: SEM_FONTE, não OFFLINE.
-        const semFonte = httpOk && lookup?.available === false;
+        const semFonte = httpOk && lookup?.available === false && !transientLookup;
         const error = !httpOk
           ? `HTTP ${response!.status}`
           : lookup?.available === true
@@ -645,20 +682,21 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
                       ? " legendado"
                       : "";
                   return usedFallback
-                    ? `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (título reserva — ${target.proofLabel} sem fonte neste probe).`
+                    ? `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (título reserva — ${target.proofLabel} ${primaryReason === "transient" ? "não resolveu neste probe (transitório)" : "sem fonte neste probe"}).`
                     : `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (playback-health).`;
                 })(),
               }
             : {}),
-          ...(unproven ? { note: proofState
-            ? `Lookup available, mas mídia não provada no playback-health (${proofLabel}: ${proofState}${proofReason ? `/${proofReason}` : ""}) — reprodução não provada, re-sonda automática.`
-            : "available=true, mas sem mídia verificada neste probe (streamUrl/dub/leg ausentes) — reprodução não provada." } : {}),
+          ...(unproven ? { note: transientLookup
+            ? lookup?.reason === "rate_limited"
+              ? "Upstream limitou o IP da VPS (429) na extração — prova inconclusiva, re-sonda automática após a janela; não é título sem fonte."
+              : `Lookup não resolveu o título de teste neste probe (${[target.proofLabel, ...(target.fallbacks || []).map((f) => f.proofLabel)].join(" / ")}) por falha transitória — prova inconclusiva, re-sonda automática; não é título sem fonte.`
+            : proofState
+              ? `Lookup available, mas mídia não provada no playback-health (${proofLabel}: ${proofState}${proofReason ? `/${proofReason}` : ""}) — reprodução não provada, re-sonda automática.`
+              : "available=true, mas sem mídia verificada neste probe (streamUrl/dub/leg ausentes) — reprodução não provada." } : {}),
           ...(semFonte
             ? {
-                note:
-                  lookup?.reason === "rate_limited"
-                    ? "Upstream limitou o IP da VPS (429) na extração — re-sonda automática após a janela; não é título sem fonte."
-                    : `Lookup respondeu (HTTP 200), mas sem fonte pro título de teste (${[target.proofLabel, ...(target.fallbacks || []).map((f) => f.proofLabel)].join(" / ")}) — provedor no ar, título não confirmado.`,
+                note: `Lookup respondeu (HTTP 200), mas sem fonte pro título de teste (${[target.proofLabel, ...(target.fallbacks || []).map((f) => f.proofLabel)].join(" / ")}) — provedor no ar, título não confirmado.`,
               }
             : {}),
           ...(online || semFonte || unproven ? {} : { error }),

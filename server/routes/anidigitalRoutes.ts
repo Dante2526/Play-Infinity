@@ -134,6 +134,13 @@ anidigitalRouter.get("/api/anidigital-lookup", async (req: Request, res: Respons
     dub: resolution.dub,
     leg: resolution.leg,
     title: resolution.title,
+    // available=false transitório (resolução falhou, título existe —
+    // ex.: One Piece Ep. 324 em 2026-12-16, dub=true sem m3u8 num probe
+    // e media_verified no seguinte) não é título sem fonte: o monitor
+    // distingue pra não pintar SEM_FONTE permanente/transitório errado.
+    ...(!resolution.m3u8
+      ? { reason: resolution.failureKind === "transient" ? "transient" : "no_source" }
+      : {}),
   };
 
   if (resolution.m3u8) {

@@ -221,6 +221,9 @@ router.get('/api/playback-health' , async (req, res) => {
       try { lookup = await json(origin + '/api/anidigital-lookup?' + anidigitalParams, signal); }
       catch (error: any) { return lookupFailureHealth(error?.status); }
       if (!lookup?.available || !lookup.streamUrl) {
+        // Falha transitória de resolução não é ausência: unknown
+        // re-sondável, nunca unavailable escondendo o servidor.
+        if (lookup?.reason === 'transient') return { state: 'unknown', reason: 'transient_lookup' };
         return lookupAbsentHealth(key, 'not_in_anidigital_catalog');
       }
       const audio: PlaybackHealthAudio = lookup.dub ? 'dub' : lookup.leg ? 'leg' : 'unknown';
@@ -241,6 +244,11 @@ router.get('/api/playback-health' , async (req, res) => {
       try { lookup = await json(origin + '/api/streamberry-lookup?' + sbParams, signal); }
       catch (error: any) { return lookupFailureHealth(error?.status); }
       if (!lookup?.available || !lookup.streamUrl) {
+        // Extração transitória/429 não é ausência: unknown re-sondável,
+        // nunca unavailable escondendo Vidara/Lulu do seletor.
+        if (lookup?.reason === 'transient' || lookup?.reason === 'rate_limited') {
+          return { state: 'unknown', reason: lookup.reason === 'rate_limited' ? 'rate_limited' : 'transient_lookup' };
+        }
         return lookupAbsentHealth(key, 'not_in_streamberry');
       }
       const audio: PlaybackHealthAudio = lookup.audio === 'dub' ? 'dub' : lookup.audio === 'leg' && !lookup.audioUnknown ? 'leg' : 'unknown';
