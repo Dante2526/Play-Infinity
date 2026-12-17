@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2, Info } from "lucide-react";
 import { resizeTmdbImageUrl } from "../utils/tmdbImage";
 
@@ -313,6 +314,44 @@ export function continueWatchingDetailsItem(item: ContinueWatchingItem) {
   };
 }
 
+export const CONTINUE_WATCHING_MENU_WIDTH = 240;
+
+/**
+ * Posição do menu ⋮ do card em coordenadas FIXAS da viewport.
+ * O menu NÃO pode viver dentro do card: o card tem overflow-hidden
+ * (capa arredondada) e a fileira overflow-y-hidden — com 3-4 itens
+ * de 44px a partir de top-12, "Remover do Continue Assistindo"
+ * nascia abaixo da borda inferior do card (155px no celular) e era
+ * cortado/invisível (screenshot do dono, 2026-12-17). Via portal,
+ * abre abaixo do botão ou acima quando não cabe, sempre dentro da
+ * tela (clamp nas bordas + maxHeight com rolagem própria).
+ */
+export function continueWatchingMenuPosition(
+  anchor: { left: number; right: number; top: number; bottom: number },
+  viewport: { width: number; height: number },
+  menuHeight: number,
+  menuWidth: number = CONTINUE_WATCHING_MENU_WIDTH,
+): { left: number; top: number; maxHeight: number } {
+  const margin = 8;
+  const width = Math.min(menuWidth, Math.max(0, viewport.width - margin * 2));
+  const left = Math.min(
+    Math.max(margin, anchor.right - width),
+    Math.max(margin, viewport.width - width - margin),
+  );
+  const belowTop = anchor.bottom + 4;
+  const spaceBelow = viewport.height - margin - belowTop;
+  const spaceAbove = anchor.top - 4 - margin;
+  if (menuHeight <= spaceBelow || spaceBelow >= spaceAbove) {
+    return { left, top: belowTop, maxHeight: Math.max(0, spaceBelow) };
+  }
+  const maxHeight = Math.max(0, spaceAbove);
+  return {
+    left,
+    top: Math.max(margin, anchor.top - 4 - Math.min(menuHeight, maxHeight)),
+    maxHeight,
+  };
+}
+
 interface ContinueWatchingRowProps {
   items: ContinueWatchingItem[];
   /** Rótulo da fileira (padrão "Continue Assistindo"); a fileira pessoal
@@ -352,19 +391,92 @@ function ContinueWatchingRowInner({
   onMarkWatched,
   onPosterError,
 }: ContinueWatchingRowProps) {
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+  // Menu ⋮ em portal (fixed): dentro do card ele era cortado pelo
+  // overflow-hidden — ver continueWatchingMenuPosition.
+  const [openMenu, setOpenMenu] = useState<{
+    key: string;
+    item: ContinueWatchingItem;
+    left: number;
+    top: number;
+    maxHeight: number;
+  } | null>(null);
+  const openMenuKey = openMenu?.key ?? null;
+  const menuAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const closeMenu = useCallback((returnFocus = false) => {
+    setOpenMenu(null);
+    if (returnFocus) menuAnchorRef.current?.focus();
+    menuAnchorRef.current = null;
+  }, []);
+
+  const menuHeightFor = useCallback((item: ContinueWatchingItem) => {
+    // Estimativa p/ decidir abrir acima/abaixo: itens de 44px +
+    // "Remover do Continue Assistindo" pode quebrar em 2 linhas.
+    let height = 12 + 60;
+    if (onItemClick) height += 44;
+    if (!item.isNextEpisode) height += 44;
+    if (onMarkWatched && item.mediaType === "series" && item.season && item.episodeNumber && !item.isNextEpisode) height += 44;
+    return height;
+  }, [onItemClick, onMarkWatched]);
+
+  const positionMenu = useCallback((item: ContinueWatchingItem, anchor: HTMLElement) => {
+    const rect = anchor.getBoundingClientRect();
+    return continueWatchingMenuPosition(
+      rect,
+      { width: window.innerWidth, height: window.innerHeight },
+      menuHeightFor(item),
+    );
+  }, [menuHeightFor]);
 
   useEffect(() => {
-    if (!openMenuKey) return;
-    const close = () => setOpenMenuKey(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
-    window.addEventListener("pointerdown", close);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("pointerdown", close);
-      window.removeEventListener("keydown", onKey);
+    if (!openMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (menuRef.current?.contains(target) || menuAnchorRef.current?.contains(target))) return;
+      closeMenu();
     };
-  }, [openMenuKey]);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeMenu(true); };
+    // Rolar a fileira/página com o menu aberto: o menu acompanha o
+    // card (recalcula do botão) em vez de ficar flutuando no vazio;
+    // âncora fora da tela fecha.
+    let raf = 0;
+    const reposition = (e?: Event) => {
+      // Rolagem DENTRO do menu (maxHeight) não reposiciona.
+      if (e?.target instanceof Node && menuRef.current?.contains(e.target)) return;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const anchor = menuAnchorRef.current;
+        if (!anchor || !anchor.isConnected) { closeMenu(); return; }
+        const rect = anchor.getBoundingClientRect();
+        if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+          closeMenu();
+          return;
+        }
+        setOpenMenu((prev) => (prev ? { ...prev, ...positionMenu(prev.item, anchor) } : prev));
+      });
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", reposition, true);
+    window.addEventListener("resize", reposition);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("resize", reposition);
+    };
+  }, [openMenu?.key, closeMenu, positionMenu]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Card removido/sync trocou a lista com o menu aberto: fecha em
+  // vez de ressuscitar o menu sobre outro card.
+  useEffect(() => {
+    if (!openMenu) return;
+    const stillThere = items.some((item, idx) => `cw-${item.id}-${idx}` === openMenu.key);
+    if (!stillThere) closeMenu();
+  }, [items, openMenu, closeMenu]);
+
   const rowRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -521,7 +633,7 @@ function ContinueWatchingRowInner({
 
   const handleCardClick = (item: ContinueWatchingItem) => {
     if (hasDraggedRef.current) return;
-    setOpenMenuKey(null);
+    closeMenu();
     // Próximo episódio (concluído) abre do início dele; em andamento passa a
     // posição salva (openPlayer aplica o recuo de ~5s da retomada fria).
     playItem(item, item.isNextEpisode ? 0 : item.currentTime);
@@ -635,7 +747,17 @@ function ContinueWatchingRowInner({
               onClick={(e) => {
                 e.stopPropagation();
                 const key = `cw-${item.id}-${idx}`;
-                setOpenMenuKey((prev) => (prev === key ? null : key));
+                if (openMenuKey === key) { closeMenu(); return; }
+                const anchor = e.currentTarget;
+                menuAnchorRef.current = anchor;
+                setOpenMenu({ key, item, ...positionMenu(item, anchor) });
+                // Teclado/D-pad (click sem detalhe de ponteiro): foco
+                // entra no menu; toque/clique não rouba foco nem rola.
+                if (e.detail === 0) {
+                  requestAnimationFrame(() => {
+                    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+                  });
+                }
               }}
               title="Opções"
               aria-label={`Opções de ${item.title}`}
@@ -647,59 +769,6 @@ function ContinueWatchingRowInner({
                 <MoreVertical className="w-4 h-4 text-white" />
               </span>
             </button>
-            {openMenuKey === `cw-${item.id}-${idx}` && (
-              <div
-                role="menu"
-                aria-label={`Opções de ${item.title}`}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-                className="absolute top-12 right-2 z-40 w-52 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
-              >
-                {onItemClick && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setOpenMenuKey(null);
-                      const details = continueWatchingDetailsItem(item);
-                      onItemClick(details.id, details as any);
-                    }}
-                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
-                  >
-                    <Info className="w-4 h-4 shrink-0" /> Ver detalhes
-                  </button>
-                )}
-                {!item.isNextEpisode && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => { setOpenMenuKey(null); playItem(item, 0); }}
-                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
-                  >
-                    <RotateCcw className="w-4 h-4 shrink-0" /> Reassistir do início
-                  </button>
-                )}
-                {onMarkWatched && item.mediaType === "series" && item.season && item.episodeNumber && !item.isNextEpisode && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => { setOpenMenuKey(null); onMarkWatched(item); }}
-                    className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 cursor-pointer"
-                  >
-                    <Check className="w-4 h-4 shrink-0" /> Marcar como assistido
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={(e) => { setOpenMenuKey(null); onRemoveItem(e, item); }}
-                  className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-red-300 hover:bg-red-500/15 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4 shrink-0" /> Remover da lista
-                </button>
-              </div>
-            )}
-
             {/* Play Overlay */}
             <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none bg-black/25 pointer-events-none">
               <div className="w-7 h-7 sm:w-8 sm:h-8 bg-orange-600/95 rounded-full flex items-center justify-center backdrop-blur-sm transform scale-90 [@media(hover:hover)]:group-hover:scale-100 group-focus-within:scale-100 group-[.tv-focused]:scale-100 transition-transform motion-reduce:transition-none shadow-[0_0_12px_rgba(234,88,12,0.6)]">
@@ -757,6 +826,69 @@ function ContinueWatchingRowInner({
             />
           </div>
         </div>
+      )}
+      {openMenu && createPortal(
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label={`Opções de ${openMenu.item.title}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            left: openMenu.left,
+            top: openMenu.top,
+            width: CONTINUE_WATCHING_MENU_WIDTH,
+            maxWidth: "calc(100vw - 16px)",
+            maxHeight: openMenu.maxHeight,
+          }}
+          className="fixed z-[80] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
+        >
+          {onItemClick && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const item = openMenu.item;
+                closeMenu();
+                const details = continueWatchingDetailsItem(item);
+                onItemClick(details.id, details as any);
+              }}
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+            >
+              <Info className="w-4 h-4 shrink-0" /> Ver detalhes
+            </button>
+          )}
+          {!openMenu.item.isNextEpisode && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { const item = openMenu.item; closeMenu(); playItem(item, 0); }}
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4 shrink-0" /> Reassistir do início
+            </button>
+          )}
+          {onMarkWatched && openMenu.item.mediaType === "series" && openMenu.item.season && openMenu.item.episodeNumber && !openMenu.item.isNextEpisode && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { const item = openMenu.item; closeMenu(); onMarkWatched(item); }}
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+            >
+              <Check className="w-4 h-4 shrink-0" /> Marcar como assistido
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            aria-label={`Remover ${openMenu.item.title} do Continue Assistindo`}
+            onClick={(e) => { const item = openMenu.item; closeMenu(); onRemoveItem(e, item); }}
+            className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 py-1.5 text-left leading-tight text-red-300 hover:bg-red-500/15 focus-visible:bg-red-500/15 cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4 shrink-0" /> Remover do Continue Assistindo
+          </button>
+        </div>,
+        document.body,
       )}
     </section>
   );

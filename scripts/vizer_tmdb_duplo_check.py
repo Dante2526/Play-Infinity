@@ -2,7 +2,7 @@
 """
 Duplo-check TMDB IDs pra séries do vizer-catalog que não têm TMDB ID.
 
-Método 1 (PRINCIPAL): Scrapear 1 episódio da série no vizer.beauty
+Método 1 (PRINCIPAL): Scrapear 1 episódio da série no www.vizer.city
   → extrair data-tmdb-id do HTML
   → atualizar todos os episódios da série com esse TMDB ID
 
@@ -31,7 +31,7 @@ HEADERS = {
 
 def fetch_tmdb_id_from_episode_page(serie_id, episode_id, slug, season, episode, audio):
     """Scrapeia 1 episódio do vizer e extrai data-tmdb-id."""
-    url = f"https://www.vizer.beauty/episodios/online/{slug}-{season}x{episode}-{audio}-{episode_id}/"
+    url = f"https://www.vizer.city/episodios/online/{slug}-{season}x{episode}-{audio}-{episode_id}/"
     req = urllib.request.Request(url, headers=HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:

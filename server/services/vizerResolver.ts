@@ -74,11 +74,12 @@ export function loadVizerMovieIds() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// DOMÍNIOS DO VIZER (histórico de migração: vizer.beauty → vizer.website → vizer.reisen → vizer.host)
+// DOMÍNIOS DO VIZER (histórico: beauty → website → reisen → host →
+// center → dog → golf → city em 17/12/2026; lista em vizerDomains.ts)
 //
-// O vizer.website atualmente responde os endpoints AJAX com HTTP 200 + JSON
-// {"redirect": "https://www.vizer.reisen/..."} (redirect em nível de aplicação)
-// e a homepage com redirect HTTP. O vizerFetchJson persegue esse redirect,
+// Domínio antigo responde os endpoints AJAX com HTTP 200 + JSON
+// {"redirect": "https://www.vizer.city/..."} (redirect em nível de aplicação)
+// e a listagem com redirect HTTP. O vizerFetchJson persegue esse redirect,
 // memoriza o domínio que funcionou no serviço compartilhado e cai para o próximo
 // domínio da lista em caso de timeout/erro — blindando o resolver contra a
 // migração silenciosa de domínio.
@@ -517,6 +518,19 @@ function vizerKnownSetsLoad(): void {
   } catch { /* snapshot indisponível — segue com sets vazios */ }
 }
 
+/** Redirect de aplicação do Vizer (HTTP 200 + {"redirect": ...}) só é
+ *  seguido pra domínio já configurado em VIZER_DOMAINS — host novo fora da
+ *  lista nunca é contactado por aqui (anti-SSRF); ele entra pela lista. */
+function configuredVizerRedirect(raw: unknown, base: string): string | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const target = new URL(raw, base);
+    if (target.protocol !== "https:" || target.username || target.password) return null;
+    if (!VIZER_DOMAINS.includes(target.origin) || target.origin === base) return null;
+    return target.href;
+  } catch { return null; }
+}
+
 /** Busca textual direta no Vizer (do=buscarContent) para encontrar lançamentos além da página 1. */
 async function vizerSearchLive(
   kind: "series" | "movies",
@@ -547,10 +561,25 @@ async function vizerSearchLive(
           signal: AbortSignal.timeout(5000),
         });
         if (!res.ok) continue;
-        const json = await res.json().catch(() => null);
+        let json = await res.json().catch(() => null);
+        let finalUrl = res.url || base;
+        const appRedirect = configuredVizerRedirect(json?.redirect, base);
+        if (appRedirect) {
+          const r2 = await fetch(appRedirect, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+              "X-Requested-With": "XMLHttpRequest",
+              "Accept": "application/json, text/javascript, */*; q=0.01",
+            },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!r2.ok) continue;
+          json = await r2.json().catch(() => null);
+          finalUrl = r2.url || appRedirect;
+        }
         const html = String(json?.html || "");
         if (!html) continue;
-        rememberVizerDomain(res.url || base);
+        rememberVizerDomain(finalUrl);
         const links = parseVideoboxSearchLinks(html, kind).filter((it) => encSlugMatchesTitle(it.slug, title));
         if (links.length > 0) return links;
         break; // domínio respondeu JSON válido sem match para essa query -> tenta próxima variação de query
@@ -576,9 +605,28 @@ async function vizerFetchHtml(pagePath: string, timeoutMs: number = 8000): Promi
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) continue;
-      const html = await readUpstreamTextWithCap(res).catch(() => null);
+      let html = await readUpstreamTextWithCap(res).catch(() => null);
+      let finalUrl = res.url || base;
+      if (html && html.length < 500 && html.trimStart().startsWith("{")) {
+        let redirectRaw: unknown = null;
+        try { redirectRaw = JSON.parse(html)?.redirect; } catch { /* não é JSON */ }
+        const appRedirect = configuredVizerRedirect(redirectRaw, base);
+        if (appRedirect) {
+          const r2 = await fetch(appRedirect, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+              "Accept": "text/html",
+            },
+            redirect: "follow",
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!r2.ok) continue;
+          html = await readUpstreamTextWithCap(r2).catch(() => null);
+          finalUrl = r2.url || appRedirect;
+        }
+      }
       if (!html || html.length < 500) continue;
-      rememberVizerDomain(res.url || base);
+      rememberVizerDomain(finalUrl);
       return html;
     } catch {
       continue; // timeout/erro de rede → próximo domínio

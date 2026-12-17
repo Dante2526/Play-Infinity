@@ -7,7 +7,7 @@ import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../servi
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
-import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress } from "../services/playbackHistory";
+import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress, clearRemovedTitleSuppression } from "../services/playbackHistory";
 import {
   classifyPendingSeekTick,
   coldResumePosition,
@@ -2840,6 +2840,15 @@ export function VideoPlayerModal({
   // Ao abrir o modal ou mudar mídia: prioriza o Player 1 (WatchPlayer) com skin Netflix
   useEffect(() => {
     if (isOpen) {
+      // Abertura explícita do título: se ele tinha sido removido do
+      // Continue Assistindo (supressão anti-ressurreição da sessão
+      // anterior/mini-player), reassistir volta a gravar progresso.
+      clearRemovedTitleSuppression({
+        id: effectiveMovieId || tmdbId || resolvedId || "",
+        tmdbId: effectiveMovieId || tmdbId || undefined,
+        type: isSeries ? "series" : "movie",
+        profileId: sessionProfileIdRef.current,
+      });
       const parsed = parseMediaFromUrl(defaultUrl || "");
       const targetSeason = initialSeason || parsed.season || 1;
       const targetEpisode = initialEpisode || parsed.episode || 1;

@@ -1,7 +1,8 @@
 // One domain list for catalogue resolution and the admin health monitor.
-// vizer.dog passou a redirecionar (301) pra vizer.golf em dez/2026;
+// vizer.golf/dog/center passaram a redirecionar pra vizer.city em
+// 17/12/2026 (301 na listagem, redirect de aplicação no AJAX);
 // domínio novo primeiro, antigos como fallback.
-export const VIZER_DOMAINS = ['https://www.vizer.golf', 'https://vizer.golf', 'https://www.vizer.dog', 'https://vizer.dog', 'https://www.vizer.center', 'https://vizer.center'];
+export const VIZER_DOMAINS = ['https://www.vizer.city', 'https://vizer.city', 'https://www.vizer.golf', 'https://vizer.golf', 'https://www.vizer.dog', 'https://vizer.dog', 'https://www.vizer.center', 'https://vizer.center'];
 let workingDomain: string | null = null;
 export const getVizerWorkingDomain = () => workingDomain;
 export const getVizerDomainOrder = () => workingDomain ? [workingDomain, ...VIZER_DOMAINS.filter(base => base !== workingDomain)] : [...VIZER_DOMAINS];
@@ -62,6 +63,23 @@ export async function checkVizerHealth(options: { timeoutMs?: number; phaseTimeo
         // comprimida que chega instantaneamente, não throughput real.
         const speedKbps = size >= 16384 && bodyMs >= 25 ? Math.round((size / 1024) / (bodyMs / 1000)) : null;
         const html = Buffer.concat(chunks).toString('utf8');
+        // Migração do Vizer também vem como redirect de aplicação:
+        // HTTP 200 + {"redirect":"https://www.vizer.<novo>/..."}.
+        const appRedirect = html.trimStart().startsWith('{')
+          ? (() => { try { const parsed = JSON.parse(html); return typeof parsed?.redirect === 'string' ? parsed.redirect : ''; } catch { return ''; } })()
+          : '';
+        if (appRedirect) {
+          let target: URL | null = null;
+          try { target = new URL(appRedirect, url); } catch { /* segue pra validação abaixo */ }
+          if (target && target.protocol === 'https:' && !target.username && !target.password && VIZER_DOMAINS.includes(target.origin)) {
+            url = target.href; continue;
+          }
+          lastError = 'Vizer redirecionou para um domínio não configurado.';
+          if (target && target.protocol === 'https:' && !target.username && !target.password) {
+            detectedNewDomain = target.origin;
+          }
+          break;
+        }
         const catalogue = /\/series\/online\/[a-z0-9-]+-\d+\/|\/filmes\/online\/[a-z0-9-]+-\d+\//i.test(html);
         const blocked = /<title[^>]*>[^<]*(?:just a moment|access denied|attention required|sign in|log in)/i.test(html);
         if (!catalogue || blocked) {

@@ -1659,6 +1659,7 @@ export function clearLocalPlaybackHistoryState(): void {
   historyCaches.clear();
   deletedCaches.clear();
   regressionGuards.clear();
+  removedTitleSuppressions.clear();
   try {
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const key = localStorage.key(i);
@@ -1969,6 +1970,45 @@ function maybeRemoveFinishedSeries(item: { id: string | number; tmdbId?: number;
 // aplicar (posição volta perto do salvo), a guarda some.
 const regressionGuards = new Map<string, { startedAt: number; attempts: number; storedTime: number }>();
 
+// Remoção manual do título ("Remover do Continue Assistindo" / X do
+// histórico) com o título AINDA tocando no mini-player: o save
+// contínuo da sessão em andamento desfazia o tombstone
+// (unmarkAsDeletedLocally) e o card voltava em segundos. A remoção
+// registra supressão em memória por perfil+tipo+id; saves da sessão
+// já aberta são ignorados até o usuário abrir o título de novo de
+// propósito (clearRemovedTitleSuppression na abertura do player),
+// quando o progresso volta a gravar normalmente. Só memória: fechar
+// o app limpa, e o tombstone persistido segue valendo no merge.
+const removedTitleSuppressions = new Set<string>();
+
+function removedTitleKey(profileId: string, type: 'movie' | 'series', id: string | number): string {
+  return `${profileId}:${type}:${String(id)}`;
+}
+
+function suppressRemovedTitle(profileId: string, type: 'movie' | 'series', ids: Array<string | number | null | undefined>): void {
+  for (const id of ids) {
+    if (id === null || id === undefined || String(id) === "") continue;
+    removedTitleSuppressions.add(removedTitleKey(profileId, type, id));
+  }
+}
+
+/** Abertura explícita do player p/ o título: reassistir recria o
+ *  progresso (limpa a supressão da remoção manual anterior). */
+export function clearRemovedTitleSuppression(input: {
+  id: string | number;
+  tmdbId?: number;
+  type?: 'movie' | 'series';
+  mediaType?: 'movie' | 'series';
+  profileId?: string;
+}): void {
+  const type = normalizeHistoryMediaType(input.type || input.mediaType);
+  const profileId = sanitizeProfileId(input.profileId ?? readActiveProfileId());
+  for (const id of [input.id, input.tmdbId]) {
+    if (id === null || id === undefined || String(id) === "") continue;
+    removedTitleSuppressions.delete(removedTitleKey(profileId, type, id));
+  }
+}
+
 // Intenção explícita de "reassistir do início" (Continue/Detalhes via
 // initialTime=0 com ponto salvo): vale até o 1º save CONFIRMADO perto
 // do início — esse save é explicitSeek e a anti-regressão não segura
@@ -2062,6 +2102,13 @@ export function savePlaybackProgress(item: {
   // troca de perfil no meio do play (mini-player) gravava o título do
   // perfil anterior no histórico/onde-parei do novo (ex.: criança).
   const profileId = sanitizeProfileId(item.profileId ?? readActiveProfileId());
+  // Título removido manualmente com a sessão ainda tocando
+  // (mini-player): save contínuo não ressuscita o card. Abrir o
+  // título de novo limpa a supressão (clearRemovedTitleSuppression).
+  if (
+    removedTitleSuppressions.has(removedTitleKey(profileId, effectiveType, canonicalId)) ||
+    removedTitleSuppressions.has(removedTitleKey(profileId, effectiveType, item.id))
+  ) return;
   const store = { ...getStore(profileId) };
   const key = makeHistoryKey(canonicalId, effectiveType);
   const episodeKey = hasSeasonEpisode
@@ -2562,6 +2609,15 @@ export function removePlaybackItem(
   // id interno/imdb não podem ressuscitar pelo merge).
   for (const removed of removedEntryIds) {
     markAsDeletedLocally(removed.id, removed.type, null, null, profileId, removedUpdatedAt);
+  }
+  // Sessão ainda tocando (mini-player) não pode desfazer a remoção
+  // no próximo save contínuo — supressão até reabrir o título.
+  if (normalizedType) {
+    suppressRemovedTitle(profileId, normalizedType, [
+      targetIdStr,
+      extraTmdbStr,
+      ...removedEntryIds.filter((r) => r.type === normalizedType).map((r) => r.id),
+    ]);
   }
   saveStore(store, { immediate: true }, profileId);
 }

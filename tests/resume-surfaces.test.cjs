@@ -164,7 +164,7 @@ test('wiring: card sem mock T4E1/45min, com menu e tempo restante', () => {
   assert.doesNotMatch(row, /STRANGER/);
   assert.doesNotMatch(row, /45 \* 60/);
   assert.match(row, /Marcar como assistido/);
-  assert.match(row, /Remover da lista/);
+  assert.match(row, /Remover do Continue Assistindo/);
   assert.match(row, /remainingLabel/);
   const home = read('src/pages/HomePage.tsx');
   assert.match(home, /filter\(shouldShowInContinueWatching\)/);
