@@ -29,6 +29,15 @@ const shared = loadProduction("src/services/playTelemetryShared.ts", [
   "evaluatePlayDegradation",
   "PLAY_ATTEMPT_MIN_FAIL_MS",
   "createPlayTelemetrySession",
+  "TRANSITION_BUCKETS",
+  "TRANSITION_BUCKET_MIDPOINT_SEC",
+  "TRANSITION_OUTCOMES",
+  "TRANSITION_TELEMETRY_SERVERS",
+  "normalizeTransitionTelemetryEvent",
+  "emptyTransitionDayAggregate",
+  "sanitizeTransitionDayAggregate",
+  "transitionAvgSec",
+  "summarizeTransitions",
 ]);
 
 const read = (rel) => fs.readFileSync(path.join(__dirname, "..", rel), "utf-8");

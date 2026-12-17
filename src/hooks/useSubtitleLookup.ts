@@ -11,6 +11,144 @@ import {
 // Busca de legenda PT-BR do backend (alternativas, retry manual e status).
 // Extraído de VideoPlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
 
+export interface SubtitleLookupResult {
+  alternatives: SubtitleAlternative[];
+}
+
+/**
+ * Cache de pré-busca da legenda do PRÓXIMO episódio (janela de
+ * preparação): a troca consome o resultado já buscado — inclusive o
+ * arquivo VTT aquecido no cache HTTP — em vez de começar o lookup do
+ * zero depois do swap. TTL curto e teto de entradas; retry manual
+ * (refresh) ignora e substitui o cache. Falha não fica cacheada como
+ * sucesso: resultado null expira rápido p/ a troca tentar de novo.
+ */
+const SUBTITLE_PREFETCH_TTL_MS = 10 * 60 * 1000;
+const SUBTITLE_PREFETCH_FAIL_TTL_MS = 60 * 1000;
+const SUBTITLE_PREFETCH_MAX = 8;
+const subtitlePrefetchCache = new Map<
+  string,
+  { at: number; promise: Promise<SubtitleLookupResult | null> }
+>();
+
+export function subtitlePrefetchKey(tmdbId: number, season: number, episode: number): string {
+  return `${tmdbId}|s${season}e${episode}`;
+}
+
+function parseSubtitleLookupData(data: any, apiBase: string): SubtitleLookupResult | null {
+  if (!data?.url || typeof data.url !== "string") return null;
+  const resolveUrl = (u: string) => (u.startsWith("/") ? `${apiBase}${u}` : u);
+  const fullUrl = resolveUrl(data.url);
+  const alternatives: SubtitleAlternative[] =
+    Array.isArray(data.alternatives) && data.alternatives.length > 0
+      ? data.alternatives
+          .filter((a: any) => a && typeof a.url === "string")
+          .map((a: any, i: number) => {
+            const alt: SubtitleAlternative = {
+              url: resolveUrl(a.url),
+              label: String(a.label || ""),
+              ...(typeof a.source === "string" ? { source: a.source } : {}),
+              ...(typeof a.release === "string" ? { release: a.release } : {}),
+              ...(typeof a.fpsMilli === "number" ? { fpsMilli: a.fpsMilli } : {}),
+              ...(typeof a.lastCueEndSec === "number" ? { lastCueEndSec: a.lastCueEndSec } : {}),
+              ...(typeof a.cueCount === "number" ? { cueCount: a.cueCount } : {}),
+            };
+            alt.label = formatSubtitleAlternativeLabel(alt, i);
+            return alt;
+          })
+      : [{ url: fullUrl, label: "Legenda PT-BR" }];
+  return alternatives.length ? { alternatives } : null;
+}
+
+async function fetchSubtitleLookup(
+  tmdbId: number,
+  season: number,
+  episode: number,
+  signal?: AbortSignal,
+): Promise<SubtitleLookupResult | null> {
+  const apiBase = getApiBaseUrl();
+  const params = new URLSearchParams({
+    tmdb: String(tmdbId),
+    type: "tv",
+    lang: "pt-BR",
+    season: String(season),
+    episode: String(episode),
+  });
+  const res = await fetch(`${apiBase}/api/subtitles?${params}`, { signal });
+  if (!res.ok) return null;
+  return parseSubtitleLookupData(await res.json(), apiBase);
+}
+
+/**
+ * Pré-busca a legenda do episódio-alvo e aquece o VTT da alternativa
+ * principal no cache HTTP (Cache-Control de 1 dia do /api/subtitle-file):
+ * na troca, lookup e arquivo já estão prontos. Fire-and-forget, nunca
+ * lança; dedupe por episódio enquanto o TTL valer.
+ */
+export function prefetchSubtitleLookup(input: {
+  tmdbId: number;
+  season: number;
+  episode: number;
+}): boolean {
+  const { tmdbId, season, episode } = input;
+  if (!Number.isInteger(tmdbId) || tmdbId < 1) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  const key = subtitlePrefetchKey(tmdbId, season, episode);
+  const existing = subtitlePrefetchCache.get(key);
+  if (existing && Date.now() - existing.at < SUBTITLE_PREFETCH_TTL_MS) return false;
+  if (subtitlePrefetchCache.size >= SUBTITLE_PREFETCH_MAX) {
+    const oldest = subtitlePrefetchCache.keys().next().value;
+    if (oldest) subtitlePrefetchCache.delete(oldest);
+  }
+  const deadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.subtitles);
+  const promise = fetchSubtitleLookup(tmdbId, season, episode, deadline.signal)
+    .then((result) => {
+      deadline.clear();
+      const first = result?.alternatives[0]?.url;
+      if (first) {
+        // Aquece o VTT (baixa prioridade, sem travar nada).
+        fetch(first, { priority: "low" } as RequestInit).catch(() => undefined);
+      } else {
+        // Sem legenda agora: expira rápido p/ a troca poder retentar.
+        const entry = subtitlePrefetchCache.get(key);
+        if (entry) entry.at = Date.now() - (SUBTITLE_PREFETCH_TTL_MS - SUBTITLE_PREFETCH_FAIL_TTL_MS);
+      }
+      return result;
+    })
+    .catch(() => {
+      deadline.clear();
+      const entry = subtitlePrefetchCache.get(key);
+      if (entry) entry.at = Date.now() - (SUBTITLE_PREFETCH_TTL_MS - SUBTITLE_PREFETCH_FAIL_TTL_MS);
+      return null;
+    });
+  subtitlePrefetchCache.set(key, { at: Date.now(), promise });
+  return true;
+}
+
+/** Descarta a pré-busca (troca manual de servidor/seek p/ longe/fechar). */
+export function clearSubtitlePrefetch(tmdbId?: number, season?: number, episode?: number): void {
+  if (tmdbId && season && episode) {
+    subtitlePrefetchCache.delete(subtitlePrefetchKey(tmdbId, season, episode));
+  } else {
+    subtitlePrefetchCache.clear();
+  }
+}
+
+function cachedSubtitleLookup(
+  tmdbId: number,
+  season: number,
+  episode: number,
+): Promise<SubtitleLookupResult | null> | null {
+  const key = subtitlePrefetchKey(tmdbId, season, episode);
+  const entry = subtitlePrefetchCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= SUBTITLE_PREFETCH_TTL_MS) {
+    subtitlePrefetchCache.delete(key);
+    return null;
+  }
+  return entry.promise;
+}
+
 interface UseSubtitleLookupOptions {
   isOpen: boolean;
   tmdbId?: number;
@@ -146,33 +284,24 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
       };
     }
 
-    fetch(`${apiBase}/api/subtitles?${params}`, { signal: deadline.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+    // Pré-busca da janela de preparação (próximo episódio): consome o
+    // resultado já buscado em vez de refazer o lookup após o swap.
+    // Retry manual (refresh) ignora o cache e busca de novo.
+    const prefetched = !forceRefresh && isSeries
+      ? cachedSubtitleLookup(targetTmdbId, season, episode)
+      : null;
+    const lookupPromise: Promise<SubtitleLookupResult | null> = prefetched ??
+      fetch(`${apiBase}/api/subtitles?${params}`, { signal: deadline.signal })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => parseSubtitleLookupData(data, apiBase));
+    lookupPromise
+      .then((result) => {
         if (cancelled) return;
-        if (data?.url && typeof data.url === 'string') {
-          const resolveUrl = (u: string) => (u.startsWith('/') ? `${apiBase}${u}` : u);
-          const fullUrl = resolveUrl(data.url);
-          const alts: SubtitleAlternative[] = Array.isArray(data.alternatives) && data.alternatives.length > 0
-            ? data.alternatives
-                .filter((a: any) => a && typeof a.url === 'string')
-                .map((a: any, i: number) => {
-                  const alt: SubtitleAlternative = {
-                    url: resolveUrl(a.url),
-                    label: String(a.label || ""),
-                    ...(typeof a.source === 'string' ? { source: a.source } : {}),
-                    ...(typeof a.release === 'string' ? { release: a.release } : {}),
-                    ...(typeof a.fpsMilli === 'number' ? { fpsMilli: a.fpsMilli } : {}),
-                    ...(typeof a.lastCueEndSec === 'number' ? { lastCueEndSec: a.lastCueEndSec } : {}),
-                    ...(typeof a.cueCount === 'number' ? { cueCount: a.cueCount } : {}),
-                  };
-                  alt.label = formatSubtitleAlternativeLabel(alt, i);
-                  return alt;
-                })
-            : [{ url: fullUrl, label: 'Legenda PT-BR' }];
+        if (result?.alternatives.length) {
+          const alts = result.alternatives;
           setSubtitleAlternatives(alts);
           setActiveSubtitleIdx(0);
-          setSubtitleUrl(alts[0]?.url || fullUrl);
+          setSubtitleUrl(alts[0]?.url || null);
           setSubtitleStatus('ready');
         } else {
           void applyOfflineSubtitle().then((applied) => {

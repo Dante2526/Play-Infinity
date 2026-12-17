@@ -56,6 +56,51 @@ export interface PlayTelemetryEvent {
   terminal?: boolean;
 }
 
+/** Faixas de tempo da troca de episódio (mesmos rótulos do cliente). */
+export const TRANSITION_BUCKETS = ["<1s", "1-3s", "3-6s", "6-10s", "10-20s", ">20s"] as const;
+export type TransitionBucket = (typeof TRANSITION_BUCKETS)[number];
+export const TRANSITION_BUCKET_MIDPOINT_SEC: Record<string, number> = {
+  "<1s": 0.5, "1-3s": 2, "3-6s": 4.5, "6-10s": 8, "10-20s": 15, ">20s": 25,
+};
+export const TRANSITION_OUTCOMES = ["playing", "error", "timeout", "cancelled"] as const;
+export type TransitionTelemetryOutcome = (typeof TRANSITION_OUTCOMES)[number];
+
+/** Servidores aceitos na telemetria de transição (download incluso). */
+export const TRANSITION_TELEMETRY_SERVERS: Record<string, string> = {
+  ...PLAY_TELEMETRY_SERVERS,
+  srv_download: "Download",
+  srv_outro: "Outro",
+};
+
+/**
+ * Evento de troca de episódio: só faixa de tempo, servidor, se a fonte
+ * estava preparada e desfecho. Sem título/id/usuário/posição — campos
+ * extras são descartados na normalização, como no evento de play.
+ */
+export interface TransitionTelemetryEvent {
+  kind: "transition";
+  server: string;
+  bucket: TransitionBucket;
+  prepared: boolean;
+  outcome: TransitionTelemetryOutcome;
+}
+
+export type AnyTelemetryEvent = PlayTelemetryEvent | TransitionTelemetryEvent;
+
+export function normalizeTransitionTelemetryEvent(raw: any): TransitionTelemetryEvent | null {
+  if (!raw || typeof raw !== "object" || raw.kind !== "transition") return null;
+  if (!TRANSITION_BUCKETS.includes(raw.bucket)) return null;
+  if (!TRANSITION_OUTCOMES.includes(raw.outcome)) return null;
+  const rawServer = typeof raw.server === "string" ? raw.server : "";
+  // Servidor conhecido entra pelo nome; chave srv_* desconhecida vira
+  // "outro" (teto de chaves no agregado — flood não cria mil contadores).
+  const server = Object.prototype.hasOwnProperty.call(TRANSITION_TELEMETRY_SERVERS, rawServer)
+    ? rawServer
+    : /^srv_[a-z0-9_]{1,32}$/.test(rawServer) ? "srv_outro" : "";
+  if (!server) return null;
+  return { kind: "transition", server, bucket: raw.bucket, prepared: raw.prepared === true, outcome: raw.outcome };
+}
+
 /**
  * Valida/normaliza um evento vindo do cliente. Qualquer campo extra
  * (título, id, posição, usuário...) é DESCARTADO — nunca chega ao
@@ -88,10 +133,30 @@ export interface PlayDayAggregate {
   buckets: Record<string, number>;
   /** Último evento agregado (ms) — alerta só com atividade recente. */
   lastEventAt: number;
+  /** Trocas de episódio do dia (faixa/servidor/preparado/desfecho). */
+  transitions: TransitionDayAggregate;
+}
+
+export interface TransitionServerAggregate {
+  total: number;
+  prepared: number;
+  buckets: Record<string, number>;
+}
+
+export interface TransitionDayAggregate {
+  total: number;
+  prepared: number;
+  buckets: Record<string, number>;
+  outcomes: Record<string, number>;
+  servers: Record<string, TransitionServerAggregate>;
+}
+
+export function emptyTransitionDayAggregate(): TransitionDayAggregate {
+  return { total: 0, prepared: 0, buckets: {}, outcomes: {}, servers: {} };
 }
 
 export function emptyPlayDayAggregate(): PlayDayAggregate {
-  return { ok: 0, terminalFail: 0, servers: {}, buckets: {}, lastEventAt: 0 };
+  return { ok: 0, terminalFail: 0, servers: {}, buckets: {}, lastEventAt: 0, transitions: emptyTransitionDayAggregate() };
 }
 
 function nonNegInt(value: any): number {
@@ -121,14 +186,71 @@ export function sanitizePlayDayAggregate(raw: any): PlayDayAggregate {
       if (count > 0) agg.buckets[bucket] = count;
     }
   }
+  agg.transitions = sanitizeTransitionDayAggregate(raw.transitions);
   return agg;
+}
+
+export function sanitizeTransitionDayAggregate(raw: any): TransitionDayAggregate {
+  const out = emptyTransitionDayAggregate();
+  if (!raw || typeof raw !== "object") return out;
+  out.total = nonNegInt(raw.total);
+  out.prepared = Math.min(out.total, nonNegInt(raw.prepared));
+  if (raw.buckets && typeof raw.buckets === "object") {
+    for (const bucket of TRANSITION_BUCKETS) {
+      const count = nonNegInt(raw.buckets[bucket]);
+      if (count > 0) out.buckets[bucket] = count;
+    }
+  }
+  if (raw.outcomes && typeof raw.outcomes === "object") {
+    for (const outcome of TRANSITION_OUTCOMES) {
+      const count = nonNegInt(raw.outcomes[outcome]);
+      if (count > 0) out.outcomes[outcome] = count;
+    }
+  }
+  if (raw.servers && typeof raw.servers === "object") {
+    for (const key of Object.keys(TRANSITION_TELEMETRY_SERVERS)) {
+      const entry = raw.servers[key];
+      if (!entry || typeof entry !== "object") continue;
+      const total = nonNegInt(entry.total);
+      if (total <= 0) continue;
+      const server: TransitionServerAggregate = {
+        total,
+        prepared: Math.min(total, nonNegInt(entry.prepared)),
+        buckets: {},
+      };
+      if (entry.buckets && typeof entry.buckets === "object") {
+        for (const bucket of TRANSITION_BUCKETS) {
+          const count = nonNegInt(entry.buckets[bucket]);
+          if (count > 0) server.buckets[bucket] = count;
+        }
+      }
+      out.servers[key] = server;
+    }
+  }
+  return out;
 }
 
 export function applyPlayTelemetryEvent(
   agg: PlayDayAggregate,
-  event: PlayTelemetryEvent,
+  event: AnyTelemetryEvent,
   now: number
 ): PlayDayAggregate {
+  if (!agg.transitions) agg.transitions = emptyTransitionDayAggregate();
+  if ((event as TransitionTelemetryEvent).kind === "transition") {
+    const ev = event as TransitionTelemetryEvent;
+    const t = agg.transitions;
+    t.total++;
+    if (ev.prepared) t.prepared++;
+    t.buckets[ev.bucket] = (t.buckets[ev.bucket] || 0) + 1;
+    t.outcomes[ev.outcome] = (t.outcomes[ev.outcome] || 0) + 1;
+    const server = t.servers[ev.server] || (t.servers[ev.server] = { total: 0, prepared: 0, buckets: {} });
+    server.total++;
+    if (ev.prepared) server.prepared++;
+    server.buckets[ev.bucket] = (server.buckets[ev.bucket] || 0) + 1;
+    if (now > agg.lastEventAt) agg.lastEventAt = now;
+    return agg;
+  }
+  event = event as PlayTelemetryEvent;
   const server = agg.servers[event.server] || (agg.servers[event.server] = { ok: 0, fail: 0 });
   if (event.outcome === "ok") {
     agg.ok++;
@@ -157,6 +279,24 @@ export function mergePlayDayAggregates(
   }
   for (const [bucket, count] of Object.entries(extra.buckets)) {
     out.buckets[bucket] = (out.buckets[bucket] || 0) + count;
+  }
+  const extraT = sanitizeTransitionDayAggregate((extra as any).transitions);
+  out.transitions.total += extraT.total;
+  out.transitions.prepared += extraT.prepared;
+  for (const [bucket, count] of Object.entries(extraT.buckets)) {
+    out.transitions.buckets[bucket] = (out.transitions.buckets[bucket] || 0) + count;
+  }
+  for (const [outcome, count] of Object.entries(extraT.outcomes)) {
+    out.transitions.outcomes[outcome] = (out.transitions.outcomes[outcome] || 0) + count;
+  }
+  for (const [key, entry] of Object.entries(extraT.servers)) {
+    const target = out.transitions.servers[key] ||
+      (out.transitions.servers[key] = { total: 0, prepared: 0, buckets: {} });
+    target.total += entry.total;
+    target.prepared += entry.prepared;
+    for (const [bucket, count] of Object.entries(entry.buckets)) {
+      target.buckets[bucket] = (target.buckets[bucket] || 0) + count;
+    }
   }
   return out;
 }
@@ -193,6 +333,61 @@ export interface PlayHealthSummary {
   avgStartSec: number | null;
   buckets: Record<string, number>;
   lastEventAt: number;
+  /** Trocas de episódio hoje: total, % preparadas, média estimada e por servidor. */
+  transitions: TransitionHealthSummary;
+}
+
+export interface TransitionHealthSummary {
+  total: number;
+  prepared: number;
+  /** % de trocas com fonte preparada (0–100, 1 casa). */
+  preparedRate: number;
+  /** Tempo médio estimado da troca (s, ponto médio das faixas; só desfecho playing). */
+  avgSec: number | null;
+  buckets: Record<string, number>;
+  outcomes: Record<string, number>;
+  servers: Array<{
+    key: string;
+    label: string;
+    total: number;
+    prepared: number;
+    avgSec: number | null;
+  }>;
+}
+
+function transitionAvgSec(buckets: Record<string, number>): number | null {
+  let total = 0;
+  let weighted = 0;
+  for (const bucket of TRANSITION_BUCKETS) {
+    const count = buckets[bucket] || 0;
+    total += count;
+    weighted += count * TRANSITION_BUCKET_MIDPOINT_SEC[bucket];
+  }
+  return total > 0 ? Math.round((weighted / total) * 10) / 10 : null;
+}
+
+export function summarizeTransitions(t: TransitionDayAggregate): TransitionHealthSummary {
+  const clean = sanitizeTransitionDayAggregate(t);
+  return {
+    total: clean.total,
+    prepared: clean.prepared,
+    preparedRate: clean.total > 0 ? Math.round((clean.prepared / clean.total) * 1000) / 10 : 0,
+    // Média só faz sentido com desfecho; buckets incluem todos, então a
+    // média é aproximada quando há erro/cancelamento — o painel mostra
+    // junto do total p/ leitura honesta.
+    avgSec: transitionAvgSec(clean.buckets),
+    buckets: clean.buckets,
+    outcomes: clean.outcomes,
+    servers: Object.entries(clean.servers)
+      .map(([key, entry]) => ({
+        key,
+        label: TRANSITION_TELEMETRY_SERVERS[key] || key,
+        total: entry.total,
+        prepared: entry.prepared,
+        avgSec: transitionAvgSec(entry.buckets),
+      }))
+      .sort((a, b) => b.total - a.total),
+  };
 }
 
 /** Amostra mínima p/ eleger "servidor mais falho" sem ruído de 1 tentativa. */
@@ -236,6 +431,7 @@ export function summarizePlayDay(agg: PlayDayAggregate, day: string): PlayHealth
     avgStartSec: bucketTotal > 0 ? Math.round((bucketWeightedSec / bucketTotal) * 10) / 10 : null,
     buckets: { ...agg.buckets },
     lastEventAt: agg.lastEventAt,
+    transitions: summarizeTransitions(agg.transitions || emptyTransitionDayAggregate()),
   };
 }
 

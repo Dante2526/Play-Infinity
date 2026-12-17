@@ -4,12 +4,13 @@ import {
   emptyPlayDayAggregate,
   mergePlayDayAggregates,
   normalizePlayTelemetryEvent,
+  normalizeTransitionTelemetryEvent,
   playTelemetryDayKey,
   sanitizePlayDayAggregate,
   summarizePlayDay,
   type PlayDayAggregate,
   type PlayHealthSummary,
-  type PlayTelemetryEvent,
+  type AnyTelemetryEvent,
 } from "../../src/services/playTelemetryShared";
 
 /**
@@ -106,7 +107,8 @@ function ensureFlushTimer(): void {
  */
 export function recordPlayTelemetryEvent(raw: unknown, now = Date.now()): boolean {
   try {
-    const event: PlayTelemetryEvent | null = normalizePlayTelemetryEvent(raw);
+    const event: AnyTelemetryEvent | null =
+      normalizeTransitionTelemetryEvent(raw) || normalizePlayTelemetryEvent(raw);
     if (!event) return false;
     const day = playTelemetryDayKey(now);
     applyPlayTelemetryEvent(dayAggregate(pendingByDay, day), event, now);
@@ -137,11 +139,40 @@ function incrementPayload(agg: PlayDayAggregate, increment: (n: number) => any):
     if (count > 0) buckets[bucket] = increment(count);
   }
   if (Object.keys(buckets).length > 0) day.buckets = buckets;
+  const t = agg.transitions;
+  if (t && t.total > 0) {
+    const transitions: any = { total: increment(t.total) };
+    if (t.prepared > 0) transitions.prepared = increment(t.prepared);
+    const tBuckets: any = {};
+    for (const [bucket, count] of Object.entries(t.buckets)) {
+      if (count > 0) tBuckets[bucket] = increment(count);
+    }
+    if (Object.keys(tBuckets).length > 0) transitions.buckets = tBuckets;
+    const outcomes: any = {};
+    for (const [outcome, count] of Object.entries(t.outcomes)) {
+      if (count > 0) outcomes[outcome] = increment(count);
+    }
+    if (Object.keys(outcomes).length > 0) transitions.outcomes = outcomes;
+    const tServers: any = {};
+    for (const [key, entry] of Object.entries(t.servers)) {
+      const server: any = {};
+      if (entry.total > 0) server.total = increment(entry.total);
+      if (entry.prepared > 0) server.prepared = increment(entry.prepared);
+      const sBuckets: any = {};
+      for (const [bucket, count] of Object.entries(entry.buckets)) {
+        if (count > 0) sBuckets[bucket] = increment(count);
+      }
+      if (Object.keys(sBuckets).length > 0) server.buckets = sBuckets;
+      if (Object.keys(server).length > 0) tServers[key] = server;
+    }
+    if (Object.keys(tServers).length > 0) transitions.servers = tServers;
+    day.transitions = transitions;
+  }
   return day;
 }
 
 function hasCounts(agg: PlayDayAggregate): boolean {
-  return agg.ok > 0 || agg.terminalFail > 0 || Object.keys(agg.servers).length > 0;
+  return agg.ok > 0 || agg.terminalFail > 0 || Object.keys(agg.servers).length > 0 || (agg.transitions?.total || 0) > 0;
 }
 
 /**
@@ -189,6 +220,34 @@ export async function flushPlayTelemetry(): Promise<boolean> {
         const left = (current.buckets[bucket] || 0) - count;
         if (left > 0) current.buckets[bucket] = left;
         else delete current.buckets[bucket];
+      }
+      if (current.transitions && sent.transitions) {
+        const ct = current.transitions;
+        const st = sent.transitions;
+        ct.total = Math.max(0, ct.total - st.total);
+        ct.prepared = Math.max(0, ct.prepared - st.prepared);
+        for (const [bucket, count] of Object.entries(st.buckets)) {
+          const left = (ct.buckets[bucket] || 0) - count;
+          if (left > 0) ct.buckets[bucket] = left;
+          else delete ct.buckets[bucket];
+        }
+        for (const [outcome, count] of Object.entries(st.outcomes)) {
+          const left = (ct.outcomes[outcome] || 0) - count;
+          if (left > 0) ct.outcomes[outcome] = left;
+          else delete ct.outcomes[outcome];
+        }
+        for (const [key, entry] of Object.entries(st.servers)) {
+          const target = ct.servers[key];
+          if (!target) continue;
+          target.total = Math.max(0, target.total - entry.total);
+          target.prepared = Math.max(0, target.prepared - entry.prepared);
+          for (const [bucket, count] of Object.entries(entry.buckets)) {
+            const left = (target.buckets[bucket] || 0) - count;
+            if (left > 0) target.buckets[bucket] = left;
+            else delete target.buckets[bucket];
+          }
+          if (target.total === 0) delete ct.servers[key];
+        }
       }
     }
     // Cache de leitura acompanha o flush p/ o painel não "voltar" no tempo

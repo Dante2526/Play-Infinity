@@ -48,7 +48,8 @@ export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
 import { useNextMovieInfo } from "../hooks/useNextMovieInfo";
 import { useProviderFileIds } from "../hooks/useProviderFileIds";
-import { useSubtitleLookup } from "../hooks/useSubtitleLookup";
+import { useSubtitleLookup, prefetchSubtitleLookup, clearSubtitlePrefetch } from "../hooks/useSubtitleLookup";
+import { decideNextEpisodePrefetch, audioFromPriority, prefetchTransitionImage, clearTransitionImagePrefetch } from "../services/nextEpisodePrefetch";
 import { serverProvidesOwnSubtitle, subtitleRestoreKey } from "../utils/subtitleSync";
 import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
@@ -66,7 +67,7 @@ import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
 import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, isPlaybackHealthExpired, ServerHealthMap } from "../services/playbackHealth";
-import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
+import { createPlayTelemetrySession, sendPlayTelemetry, sendTransitionTelemetry } from "../services/playTelemetry";
 import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, isIntentionalPausedReady, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, PROFILES_UPDATED_EVENT, extractTmdbCertification, isAllowedForKids, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
@@ -228,6 +229,17 @@ export function VideoPlayerModal({
   const transitionRef = useRef<{ season: number; episode: number; startedAt: number; prepared: boolean; trigger: TransitionTrigger; markerUsed: boolean } | null>(null);
   const nextTransitionTriggerRef = useRef<TransitionTrigger>("manual");
   const preparedNextRef = useRef<PreparedNextStartup | null>(null);
+  // Pré-busca (legenda/foto) amarrada ao plano: identidade+servidor
+  // preferido+foto. Descartar o plano (troca manual de servidor, seek
+  // p/ longe, fechar) descarta a pré-busca junto.
+  const nextPrefetchRef = useRef<{ identity: string; tmdbId: number; season: number; episode: number; imageUrl: string } | null>(null);
+  const discardNextPrefetch = () => {
+    const pre = nextPrefetchRef.current;
+    if (!pre) return;
+    nextPrefetchRef.current = null;
+    clearSubtitlePrefetch(pre.tmdbId, pre.season, pre.episode);
+    clearTransitionImagePrefetch(pre.imageUrl);
+  };
   const prepareNextInFlightRef = useRef<{ key: string; controller: AbortController } | null>(null);
   const nearEndWarmKeyRef = useRef<string>("");
   // Última tentativa de prepare (alvo+servidor, quando): cooldown de
@@ -1555,6 +1567,10 @@ export function VideoPlayerModal({
     });
     console.info("[VideoPlayerModal] Transição de episódio", detail);
     try { window.dispatchEvent(new CustomEvent(TRANSITION_TELEMETRY_EVENT, { detail })); } catch {}
+    // Coleta agregada (faixa/servidor/preparado/desfecho, sem título/
+    // usuário) no mesmo canal com teto do play-telemetry; leitura no
+    // Byte do admin (playHealth.transitions).
+    sendTransitionTelemetry(detail);
   };
   finishTransitionRef.current = finishTransition;
 
@@ -1565,6 +1581,7 @@ export function VideoPlayerModal({
     // Troca manual p/ outro alvo: plano preparado do alvo antigo é lixo.
     if (preparedNextRef.current && preparedNextRef.current.identity !== `tv:${effectiveMovieId || tmdbId || resolvedId}:${targetSeason}:${targetEpisode}`) {
       preparedNextRef.current = null;
+      discardNextPrefetch();
     }
     transitionRef.current = {
       season: targetSeason,
@@ -1738,6 +1755,42 @@ export function VideoPlayerModal({
         preferredServerKey: selectedServerKey,
         preparedAt: Date.now(),
       };
+      // Fonte confirmada: pré-busca legenda externa (se o usuário usa
+      // e o servidor escolhido não tem legenda própria) + foto grande
+      // da cobertura, na mesma janela e com as mesmas travas da
+      // preparação (saveData/2G/aba oculta não pré-buscam; baixado nem
+      // chega aqui). Renovação do plano não repete: dedupe nos caches.
+      {
+        const connection = (typeof navigator !== 'undefined' && (navigator as any).connection) || null;
+        const prefs = playerPrefsRef.current;
+        const decision = decideNextEpisodePrefetch({
+          sourcePrepared: true,
+          online: typeof navigator === 'undefined' || navigator.onLine !== false,
+          visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+          saveData: connection?.saveData === true,
+          effectiveType: connection?.effectiveType,
+          subtitleWanted: prefs.subtitleLanguage ? prefs.subtitleEnabled : isAnimeMedia,
+          selectedServerKey: result.selected,
+          selectedAudio: capturedHealth?.[result.selected]?.audio ??
+            audioFromPriority(result.hints[result.selected]?.audioPriority),
+        });
+        const targetEp = seasonDataRef.current?.season_number === target.season
+          ? seasonDataRef.current.episodes?.find(ep => ep.episode_number === target.episode)
+          : undefined;
+        const coverImageUrl = targetEp?.still_path
+          ? `https://image.tmdb.org/t/p/w780${targetEp.still_path}`
+          : (backdropUrl || posterUrl || imageUrl || '');
+        if (decision.image && coverImageUrl) prefetchTransitionImage(coverImageUrl);
+        const numericId = Number(id);
+        if (decision.subtitle && Number.isInteger(numericId) && numericId > 0) {
+          prefetchSubtitleLookup({ tmdbId: numericId, season: target.season, episode: target.episode });
+        }
+        if ((decision.image && coverImageUrl) || decision.subtitle) {
+          nextPrefetchRef.current = {
+            identity, tmdbId: numericId, season: target.season, episode: target.episode, imageUrl: coverImageUrl,
+          };
+        }
+      }
     }).catch(() => {
       if (prepareNextInFlightRef.current?.key === key) prepareNextInFlightRef.current = null;
       // Falha: cooldown de tentativa agenda o retry, sem martelar.
@@ -1842,6 +1895,7 @@ export function VideoPlayerModal({
     }
     if (shouldDiscardPrepared({ currentTime, duration, hasPrepared: Boolean(preparedNextRef.current) })) {
       preparedNextRef.current = null;
+      discardNextPrefetch();
       nearEndPrepareAttemptRef.current = { key: "", at: 0 };
       nearEndWarmKeyRef.current = "";
     }
@@ -1850,7 +1904,10 @@ export function VideoPlayerModal({
     if (preparedNextRef.current &&
         (preparedNextRef.current.identity !== `tv:${effectiveMovieId || tmdbId || resolvedId}:${target.season}:${target.episode}` ||
          preparedNextRef.current.preferredServerKey !== selectedServerKey)) {
+      // Troca manual de servidor/alvo: plano e pré-busca caem juntos;
+      // a nova preparação pré-busca de novo p/ o servidor novo.
       preparedNextRef.current = null;
+      discardNextPrefetch();
     }
     const connection = (typeof navigator !== 'undefined' && (navigator as any).connection) || null;
     const decision = decideNextEpisodePreload({
@@ -1973,6 +2030,7 @@ export function VideoPlayerModal({
       prepareNextInFlightRef.current?.controller.abort();
       prepareNextInFlightRef.current = null;
       preparedNextRef.current = null;
+      discardNextPrefetch();
       if (transitionRef.current) finishTransitionRef.current("cancelled");
     }
   }, [isOpen]);
@@ -4129,6 +4187,7 @@ export function VideoPlayerModal({
     prevPlayerTitleKeyRef.current = playerTitleKey;
     if (transitionRef.current) finishTransitionRef.current("cancelled");
     preparedNextRef.current = null;
+    discardNextPrefetch();
     prepareNextInFlightRef.current?.controller.abort();
     prepareNextInFlightRef.current = null;
   }, [playerTitleKey]);
@@ -4163,6 +4222,7 @@ export function VideoPlayerModal({
         healthRef.current = { identity, servers: {} };
         setServerHealth({ identity, servers: {} });
         preparedNextRef.current = null;
+        discardNextPrefetch();
       },
     });
   // Troca de episódio/temporada com pausa intencional: o episódio

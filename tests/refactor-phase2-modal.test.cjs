@@ -21,7 +21,7 @@ test('modal chama os três hooks na ordem original dos blocos', () => {
   const iSeason = modal.indexOf('useSeasonEpisodes({');
   assert.ok(iProvider > 0 && iSubtitle > iProvider && iSeason > iSubtitle);
   assert.match(modal, /import \{ useProviderFileIds \} from "\.\.\/hooks\/useProviderFileIds";/);
-  assert.match(modal, /import \{ useSubtitleLookup \} from "\.\.\/hooks\/useSubtitleLookup";/);
+  assert.match(modal, /import \{ useSubtitleLookup[^}]*\} from "\.\.\/hooks\/useSubtitleLookup";/);
   assert.match(modal, /import \{ useSeasonEpisodes \} from "\.\.\/hooks\/useSeasonEpisodes";/);
 });
 

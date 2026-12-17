@@ -58,6 +58,12 @@ export interface SentinelStatusData {
     worstServer: { label: string; failureRate: number } | null;
     avgStartSec: number | null;
     lastSmoke: { ok: boolean; at: number } | null;
+    transitions?: {
+      total: number;
+      preparedRate: number;
+      avgSec: number | null;
+      servers: Array<{ label: string; total: number; avgSec: number | null }>;
+    };
   };
   /** Revalidação de fonte morta da home (backend, letra J). */
   deadSources?: {
@@ -590,6 +596,18 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                       : ""}
                     {status.playHealth.avgStartSec !== null
                       ? ` · início médio ~${status.playHealth.avgStartSec}s`
+                      : ""}
+                  </span>
+                ) : null}
+                {status?.playHealth?.transitions && status.playHealth.transitions.total > 0 ? (
+                  <span className="text-[10px] text-white/40 block mt-1">
+                    Trocas de episódio hoje: {status.playHealth.transitions.total}
+                    {" · "}preparadas {status.playHealth.transitions.preparedRate}%
+                    {status.playHealth.transitions.avgSec !== null
+                      ? ` · média ~${status.playHealth.transitions.avgSec}s`
+                      : ""}
+                    {status.playHealth.transitions.servers[0]
+                      ? ` · mais trocas: ${status.playHealth.transitions.servers[0].label} (${status.playHealth.transitions.servers[0].total}${status.playHealth.transitions.servers[0].avgSec !== null ? `, ~${status.playHealth.transitions.servers[0].avgSec}s` : ""})`
                       : ""}
                   </span>
                 ) : null}
