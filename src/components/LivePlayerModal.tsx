@@ -464,7 +464,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       try { hlsRef.current?.stopLoad(); } catch {}
       return;
     }
-    if (wasCastActive) setReloadNonce((n) => n + 1);
+    if (wasCastActive) {
+      // Desconexão externa (TV/botão fora daqui): a pausa era do cast,
+      // não do usuário. Limpar ANTES do reload — senão MANIFEST_PARSED/
+      // watchdog retornam por userPausedRef e o local nunca retoma.
+      userPausedRef.current = false;
+      setReloadNonce((n) => n + 1);
+    }
   }, [castActive]);
 
   // Zap/troca de servidor/resolução kids: TV acompanha a URL atual.
@@ -1141,20 +1147,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             } else if (mediaErrorCount > 3) {
               switchToNextServer('erro de decode repetido');
             }
-          } else {
-             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR || 
-                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL ||
-                 data.details === (Hls.ErrorDetails as any).BUFFER_SEEK_OVER_HOLE ||
-                 data.details === (Hls.ErrorDetails as any).BUFFER_HOLE_ERR) {
-               // Em micro-stalls, recarrega fragmentos suavemente sem interromper a timeline
-               try {
-                 if (hls && !video.paused) {
-                   hls.startLoad();
-                   video.play().catch(() => {});
-                 }
-               } catch(_){console.warn("Silenced error:", _);}
-             }
           }
+          // Não-fatal (BUFFER_STALLED/NUDGE_ON_STALL/SEEK_OVER_HOLE/
+          // HOLE): NÃO chamar startLoad() — ele aborta o segmento em
+          // download e transforma micro-stall em stall maior. O nudge
+          // interno do hls.js resolve; stall persistente segue nos
+          // healers com prazo (recoveryAttemptTimer/frozenFrame).
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         // Reprodução HLS nativa do Safari / WebKit iOS (decodifica AAC e Dolby AC-3/E-AC-3 em hardware)

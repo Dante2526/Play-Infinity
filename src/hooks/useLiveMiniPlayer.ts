@@ -297,16 +297,26 @@ export function useLiveMiniPlayer({
       ms.playbackState = isPlaying && !hasError ? 'playing' : 'paused';
       ms.setActionHandler('play', () => {
         onUserPausedChangeRef.current?.(false);
-        videoRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
-        // Embed não tem <video>: o modal ouve o pipControlAction
-        // etiquetado e remonta o iframe suspenso (fone/notificação).
-        window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'play', source: 'live' } }));
+        const video = videoRef.current;
+        if (video) {
+          // Com <video> o comando é direto e único: despachar também
+          // o pipControlAction fazia o listener do PiP repetir o play.
+          video.play().then(() => setIsPlaying(true)).catch(() => {});
+        } else {
+          // Embed não tem <video>: o modal ouve o pipControlAction
+          // etiquetado e remonta o iframe suspenso (fone/notificação).
+          window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'play', source: 'live' } }));
+        }
       });
       ms.setActionHandler('pause', () => {
         onUserPausedChangeRef.current?.(true);
-        videoRef.current?.pause();
-        setIsPlaying(false);
-        window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'pause', source: 'live' } }));
+        const video = videoRef.current;
+        if (video) {
+          video.pause();
+          setIsPlaying(false);
+        } else {
+          window.dispatchEvent(new CustomEvent('pipControlAction', { detail: { action: 'pause', source: 'live' } }));
+        }
       });
       // Controle de TV/fone: FF/next = próximo canal, RW/previous =
       // anterior (ao vivo não tem seek; setas ←/→ já trocam de canal).

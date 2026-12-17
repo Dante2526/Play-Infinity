@@ -65,8 +65,14 @@ test('modal: onLoadedMetadata usa resolveResumeTarget e não toca por cima de pe
   assert.match(handler, /cold: resumePlan\?\.cold \?\? false/);
   // Concluído: limpa pending sem seek de retomada.
   assert.match(handler, /resumeTarget <= 2 && lastKnownTimeRef\.current > 2/);
-  // Corrida duplo loadedmetadata: pending alheio segura o play do 0:00.
-  assert.match(handler, /if \(offlineResumeSeekPendingRef\.current\) \{\s*\n\s*offlinePlayAfterSeekRef\.current = true;\s*\n\s*return;\s*\n\s*\}/);
+  // Corrida duplo loadedmetadata: pending alheio segura o play do 0:00;
+  // após o seek só toca se não houver pausa intencional vigente
+  // (pausado-pronto libera a capa sem autoplay por cima da pausa).
+  assert.match(handler, /if \(offlineResumeSeekPendingRef\.current\) \{\s*\n\s*offlinePlayAfterSeekRef\.current = !hasIntentionalPause\(\);\s*\n\s*return;\s*\n\s*\}/);
+  // Idem ao armar o pending neste handler: play pós-seek condicionado.
+  assert.match(handler, /offlineResumeSeekPendingRef\.current = true;\s*\n\s*offlinePlayAfterSeekRef\.current = !hasIntentionalPause\(\);/);
+  // E o play direto (sem pending) também respeita a pausa intencional.
+  assert.match(handler, /if \(vid && vid\.paused && !hasIntentionalPause\(\)\)/);
   // Não seeka mais p/ a posição crua salva.
   assert.doesNotMatch(handler, /const resumeTarget = lastKnownTimeRef\.current;/);
 });

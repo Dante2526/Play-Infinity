@@ -50,6 +50,25 @@ export interface AutoplayBlockedInput {
   readyState: number | null | undefined;
   buffering?: boolean | null | undefined;
   playbackConfirmed: boolean;
+  /** Pausa pedida (troca manual pausada, host pausado, PAUSE da skin):
+   * nunca é autoplay bloqueado — sem capa de gesto sobre ela. */
+  intentionalPause?: boolean;
+}
+
+/**
+ * Pausa intencional confirmada com metadados válidos: a fonte está
+ * pronta e parada porque foi pedido, não porque falhou. Libera a
+ * visibilidade (skin/iframe) sem fingir playbackConfirmed — saúde,
+ * telemetria e "último servidor bom" continuam exigindo reprodução.
+ */
+export function isIntentionalPausedReady(input: {
+  paused: boolean | undefined;
+  durationSec: number | null | undefined;
+  intentionalPause: boolean;
+}): boolean {
+  if (!input.intentionalPause || input.paused !== true) return false;
+  const duration = Number(input.durationSec);
+  return Number.isFinite(duration) && duration > 0;
 }
 
 /**
@@ -61,7 +80,7 @@ export interface AutoplayBlockedInput {
  * dados, então pausado persistente com duração conhecida é bloqueio.
  */
 export function isAutoplayBlockedStatus(input: AutoplayBlockedInput): boolean {
-  if (input.playbackConfirmed) return false;
+  if (input.playbackConfirmed || input.intentionalPause) return false;
   if (input.paused !== true) return false;
   if (input.buffering === true) return false;
   const duration = Number(input.durationSec);
@@ -85,7 +104,12 @@ export function isAutoplayBlockedMessage(msgType: unknown): boolean {
 export function shouldHoldStartupWatchdog(input: {
   awaitingGesture: boolean;
   playbackConfirmed: boolean;
+  /** Pausa intencional já confirmada pronta (metadados + paused):
+   * fallback trocaria o servidor escolhido por cima da pausa. Antes
+   * da confirmação o watchdog segue valendo (fonte morta não prende). */
+  intentionalPausedReady?: boolean;
 }): boolean {
+  if (input.intentionalPausedReady) return true;
   return input.awaitingGesture && !input.playbackConfirmed;
 }
 

@@ -27,8 +27,16 @@ test('offline: aspect igual ao iframe e capa segura até seek de retomada pousar
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /objectFit: aspectRatio === "cover" \? "cover" : aspectRatio === "stretch" \? "fill" : "contain"/);
   assert.match(modal, /offlineResumeSeekPendingRef/);
-  assert.match(modal, /if \(offlineResumeSeekPendingRef\.current\) return;\s*\n\s*setPlayerSkinReady\(true\);/);
+  // onPlay não revela/confirma enquanto o seek de retomada não pousa
+  // nem sob pausa intencional (play espúrio não confirma).
+  assert.match(modal, /if \(offlineResumeSeekPendingRef\.current \|\| hasIntentionalPause\(\)\) return;\s*\n\s*setPlayerSkinReady\(true\);/);
+  // Capa (overlay) segura sem playbackConfirmed, mas pausa intencional
+  // confirmada pronta (pausedReady) libera sem fingir reprodução.
+  assert.match(modal, /\(\(!playbackConfirmedRef\.current && !pausedReady\) \|\| !iframeVisible\)/);
   assert.match(modal, /onSeeked=\{\(e\) => \{/);
+  // Seek pousou: limpa o pending e só toca se era pra tocar e não há
+  // pausa intencional vigente.
+  assert.match(modal, /onSeeked=\{\(e\) => \{\s*\n\s*if \(!offlineResumeSeekPendingRef\.current\) return;\s*\n\s*offlineResumeSeekPendingRef\.current = false;[\s\S]{0,200}if \(offlinePlayAfterSeekRef\.current && !hasIntentionalPause\(\)\)/);
 });
 
 test('native-player: ended, t= inicial, REQUEST_STATUS, buffering, buffered em segundos', () => {

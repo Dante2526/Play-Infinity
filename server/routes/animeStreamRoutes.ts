@@ -348,6 +348,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                         hls.loadSource(url);
                         hls.attachMedia(video);
                         artInstance.hls = hls;
+                        window.__lastHlsInstance = hls;
                         hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
                         hls.on(Hls.Events.ERROR, function(event, data) {
                           if (!data || !data.fatal || hls._fatalReported) return;
@@ -570,7 +571,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -578,7 +579,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -654,8 +655,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                     case "SET_VOLUME":
                       if (typeof e.data.volume === "number") {
                         var volNext = Math.max(0, Math.min(1, e.data.volume));
-                        if (art) { art.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) art.muted = false; }
-                        else if (v) { v.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) v.muted = false; }
+                        if (art) { art.volume = volNext; if (!e.data.preserveMuted) art.muted = (volNext === 0); }
+                        else if (v) { v.volume = volNext; if (!e.data.preserveMuted) v.muted = (volNext === 0); }
                         sendStatus();
                       }
                       break;
@@ -830,7 +831,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -838,7 +839,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -888,7 +889,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                       case "SET_VOLUME":
                         if (typeof e.data.volume === "number") {
                           volume = Math.max(0, Math.min(1, e.data.volume));
-                          if (volume > 0 && !e.data.preserveMuted) muted = false;
+                          if (!e.data.preserveMuted) muted = (volume === 0);
                         }
                         sendStatus();
                         break;
@@ -1012,6 +1013,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                           hls.loadSource(url);
                           hls.attachMedia(video);
                           artInstance.hls = hls;
+                        window.__lastHlsInstance = hls;
                           hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
                           hls.on(Hls.Events.ERROR, function(event, data) {
                             if (!data || !data.fatal || hls._fatalReported) return;
@@ -1235,7 +1237,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -1243,7 +1245,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -1319,8 +1321,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                       case "SET_VOLUME":
                         if (typeof e.data.volume === "number") {
                           var volNext = Math.max(0, Math.min(1, e.data.volume));
-                          if (art) { art.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) art.muted = false; }
-                          else if (v) { v.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) v.muted = false; }
+                          if (art) { art.volume = volNext; if (!e.data.preserveMuted) art.muted = (volNext === 0); }
+                          else if (v) { v.volume = volNext; if (!e.data.preserveMuted) v.muted = (volNext === 0); }
                           sendStatus();
                         }
                         break;

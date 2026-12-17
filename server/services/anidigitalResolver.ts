@@ -1530,7 +1530,9 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     }
     if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
       var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
-      var relTarget = clampSeekTarget(relBase + d.seconds);
+      var relTarget = typeof d.time === "number" && isFinite(d.time)
+          ? clampSeekTarget(d.time)
+          : clampSeekTarget(relBase + d.seconds);
       if (v.readyState >= 1) { v.currentTime = relTarget; }
       else { initialSeek = relTarget; appliedInitial = false; }
       sendStatus();
@@ -1550,7 +1552,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
     if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
       v.volume = Math.max(0, Math.min(1, d.volume));
-      if (d.volume > 0 && !d.preserveMuted) v.muted = false;
+      if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0);
       sendStatus();
     }
     if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }

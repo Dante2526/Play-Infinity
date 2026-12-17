@@ -67,7 +67,7 @@ import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, isPlaybackHealthExpired, ServerHealthMap } from "../services/playbackHealth";
 import { createPlayTelemetrySession, sendPlayTelemetry } from "../services/playTelemetry";
-import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
+import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, isIntentionalPausedReady, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, PROFILES_UPDATED_EVENT, extractTmdbCertification, isAllowedForKids, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import { Capacitor } from '@capacitor/core';
@@ -254,6 +254,9 @@ export function VideoPlayerModal({
   // (guest não avança sozinho) + última velocidade reportada pelo
   // player p/ publicar/seguir a do anfitrião.
   const watchPartyRoleRef = useRef<string | null>(null);
+  // Host pausado (guest): pausa intencional da sala — fonte nova do
+  // convidado não autoplaya, não vira capa de gesto nem fallback.
+  const watchPartyHostPausedRef = useRef<boolean>(false);
   const kidsSwitchNoticeForRef = useRef<string>("");
   // Sequência da verificação kids da sala: só a troca mais recente
   // pode aplicar — resposta tardia de título anterior não sobrescreve.
@@ -299,6 +302,17 @@ export function VideoPlayerModal({
   const setAwaitingGesture = useCallback((v: boolean) => {
     awaitingGestureRef.current = v;
     setAwaitingGestureState(v);
+  }, []);
+  // Pausa intencional confirmada pronta (metadados + paused, ex.:
+  // troca manual de servidor com vídeo pausado): libera skin/iframe/
+  // loading sem fingir playbackConfirmed. Persiste após o PLAY (só
+  // some na confirmação de reprodução/troca/erro) p/ a capa não
+  // voltar enquanto o play assenta.
+  const [pausedReady, setPausedReadyState] = useState<boolean>(false);
+  const pausedReadyRef = useRef<boolean>(false);
+  const setPausedReady = useCallback((v: boolean) => {
+    pausedReadyRef.current = v;
+    setPausedReadyState(v);
   }, []);
   const autoplayCandidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayCandidateLastMatchRef = useRef<number>(0);
@@ -376,6 +390,12 @@ export function VideoPlayerModal({
   // Pausa capturada antes da troca manual: reaplicada na fonte nova
   // até tick pausado confirmar (pendingPause da skin expirava na troca).
   const pendingManualPauseRef = useRef<{ identity: string; serverKey: string; requestedAtMs: number; lastSentAtMs: number } | null>(null);
+  // Outras pausas intencionais pré-confirmação: PAUSE da skin durante
+  // o loading, troca de episódio pausado (identity null = alvo ainda
+  // resolvendo, com expiração) e o registro que sustenta o
+  // pausedReady depois que o pendingManualPause é consumido.
+  const intentionalPauseRef = useRef<{ identity: string | null; serverKey: string | null; requestedAtMs: number; expiresAtMs: number | null } | null>(null);
+  const lastIntentionalPauseSentAtRef = useRef<number>(0);
   const errorRef = useRef<string | null>(null);
   errorRef.current = error;
   // Controle de visibilidade do iframe: oculta o iframe nativo (com botões feios/gigantes) até o vídeo começar a rodar
@@ -1501,6 +1521,24 @@ export function VideoPlayerModal({
   // fallback completo se a fonte preparada falhar (startupPlanRef).
   const selectedServerKeyRef = useRef(selectedServerKey);
   selectedServerKeyRef.current = selectedServerKey;
+  // Pausa intencional vigente p/ a fonte atual: host pausado (guest),
+  // troca manual pausada ainda não confirmada (pendingManualPause) ou
+  // registro da skin/troca de episódio/pausedReady. É o que separa
+  // "parado porque pediram" de autoplay bloqueado/fonte morta.
+  const hasIntentionalPause = useCallback((): boolean => {
+    if (watchPartyRoleRef.current === "guest" && watchPartyHostPausedRef.current) return true;
+    const now = Date.now();
+    const pending = pendingManualPauseRef.current;
+    if (pending && pending.identity === healthIdentityRef.current &&
+        pending.serverKey === selectedServerKeyRef.current &&
+        now - pending.requestedAtMs <= 90_000) return true;
+    const record = intentionalPauseRef.current;
+    if (!record) return false;
+    if (record.expiresAtMs !== null && now > record.expiresAtMs) return false;
+    if (record.identity !== null && record.identity !== healthIdentityRef.current) return false;
+    if (record.serverKey !== null && record.serverKey !== selectedServerKeyRef.current) return false;
+    return true;
+  }, []);
 
   const finishTransition = (outcome: TransitionOutcome) => {
     const active = transitionRef.current;
@@ -1946,12 +1984,12 @@ export function VideoPlayerModal({
       // Servidor sem skin é revelado pelo onLoad (player externo visível):
       // isso também encerra a cobertura, sem esperar confirmação que
       // esse caminho nunca emite.
-      if (transitionRef.current && (playbackConfirmedRef.current || !isSkinSupportedServerKey(selectedServerKey))) {
+      if (transitionRef.current && (playbackConfirmedRef.current || pausedReadyRef.current || !isSkinSupportedServerKey(selectedServerKey))) {
         finishTransitionRef.current("playing");
       }
     }, 1500);
     return () => clearTimeout(timer);
-  }, [transitionCover, iframeVisible, isLoading, selectedServerKey]);
+  }, [transitionCover, iframeVisible, isLoading, selectedServerKey, pausedReady]);
 
   // Quando o mixdropFileId chega do catálogo (via backend lookup ~50ms),
   // se o MixDrop já estiver selecionado, recarrega o iframe com o fileId correto.
@@ -1993,13 +2031,19 @@ export function VideoPlayerModal({
     // recarrega a mesma fonte; retry automático/erro explícito segue.
     if (!automatic && serverKey === selectedServerKeyRef.current && !errorRef.current &&
         playbackConfirmedRef.current) return;
-    // Intenção pausado/tocando capturada ANTES da troca manual: fonte
-    // nova não retoma tocando quem estava pausado. Fallback automático
-    // de fonte tocando segue inalterado.
-    const wasPausedManual = !automatic && (
-      pausedAtRef.current !== null ||
-      (hasPlayedRef.current && lastAdvanceRef.current.playing === false)
-    );
+    // Intenção pausado/tocando capturada ANTES da troca: fonte nova
+    // não retoma tocando quem estava pausado. Vale p/ manual, p/
+    // fallback automático com pausa intencional vigente (erro com o
+    // vídeo pausado não autoplaya a fonte seguinte) e p/ guest com
+    // host pausado. Fallback de fonte tocando segue inalterado;
+    // pausedReady sozinho não conta (PLAY já pedido limpa o registro
+    // intencional e a fonte seguinte deve tocar).
+    const wasPausedManual = hasIntentionalPause() ||
+      (pausedAtRef.current !== null && hasPlayedRef.current) ||
+      (!automatic && (
+        pausedAtRef.current !== null ||
+        (hasPlayedRef.current && lastAdvanceRef.current.playing === false)
+      ));
     // Troca manual a partir de fonte confirmada: se a nova falhar
     // antes de confirmar, o fallback volta p/ ela primeiro.
     if (!automatic) {
@@ -2065,6 +2109,10 @@ export function VideoPlayerModal({
     pendingManualPauseRef.current = wasPausedManual
       ? { identity: healthIdentityRef.current, serverKey, requestedAtMs: Date.now(), lastSentAtMs: 0 }
       : null;
+    // O pending acima é o registro da fonte nova; o anterior (skin/
+    // episódio/pausedReady) não vaza p/ ela nem p/ a próxima troca.
+    intentionalPauseRef.current = null;
+    setPausedReady(false);
     clearAutoplayCandidate();
     setAwaitingGesture(false);
     setIframeVisible(false);
@@ -2100,7 +2148,7 @@ export function VideoPlayerModal({
     // NÃO definimos setIsLoading(false) aqui. 
     // Para servidores com skin (VIP, Watchplay, Mixdrop), o spinner só some quando houver confirmação real (WATCHPLAY_STATUS).
     // Para outros servidores, o onLoad do iframe vai limpar o isLoading.
-  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity, clearAutoplayCandidate, setAwaitingGesture]);
+  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity, clearAutoplayCandidate, setAwaitingGesture, hasIntentionalPause, setPausedReady]);
 
   // Fallback silencioso automático: comuta para o próximo player sem intervenção ou botões na tela
   const fallbackAttemptsRef = useRef<Set<string>>(new Set());
@@ -2203,8 +2251,17 @@ export function VideoPlayerModal({
           playbackConfirmedRef.current = false;
           metadataStartedRef.current = false;
           healthPlaybackStartedRef.current = false;
-          hasPlayedRef.current = false;
-          pausedAtRef.current = null;
+          // Troca de arquivo com pausa intencional não autoplaya o
+          // arquivo novo: pending reaplica e o pausedReady relibera.
+          const mixdropWasPaused = hasIntentionalPause() ||
+            (pausedAtRef.current !== null && hasPlayedRef.current);
+          hasPlayedRef.current = mixdropWasPaused ? hasPlayedRef.current : false;
+          pausedAtRef.current = mixdropWasPaused ? (pausedAtRef.current ?? Date.now()) : null;
+          pendingManualPauseRef.current = mixdropWasPaused
+            ? { identity: healthIdentityRef.current, serverKey: selectedServerKey, requestedAtMs: Date.now(), lastSentAtMs: 0 }
+            : null;
+          intentionalPauseRef.current = null;
+          setPausedReady(false);
           setIframeVisible(false);
           setIsLoading(true); setError(null); setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
           return;
@@ -2281,7 +2338,7 @@ export function VideoPlayerModal({
     setPlayerSkinReady(false);
     setError("Este conteúdo ainda não está disponível nos servidores oficiais em versão Dublado PT-BR. Nossos servidores são atualizados constantemente.");
     setIsLoading(false);
-  }, [servers, selectedServerKey, handleServerSwitch, effectiveMovieId, tmdbId, isSeries, season, episode, title, buildBalancedMixdropUrl]);
+  }, [servers, selectedServerKey, handleServerSwitch, effectiveMovieId, tmdbId, isSeries, season, episode, title, buildBalancedMixdropUrl, hasIntentionalPause, setPausedReady]);
 
   const silentFallbackRef = useRef(handleSilentFallback);
   silentFallbackRef.current = handleSilentFallback;
@@ -2293,6 +2350,7 @@ export function VideoPlayerModal({
   // o botão reaparece e o fallback não pune).
   const handleGesturePlay = useCallback(() => {
     pendingManualPauseRef.current = null;
+    intentionalPauseRef.current = null;
     clearAutoplayCandidate();
     setAwaitingGesture(false);
     const epoch = transitionEpochRef.current;
@@ -2539,8 +2597,24 @@ export function VideoPlayerModal({
     const onIntent = (event: MessageEvent) => {
       if (event.source !== window) return;
       const type = event.data?.type;
-      // PLAY explícito da skin cancela a pausa preservada da troca manual.
-      if (type === "PLAY" || type === "TOGGLE_PLAY") pendingManualPauseRef.current = null;
+      // PLAY explícito da skin cancela a pausa preservada da troca
+      // manual e o registro intencional (pausedReady fica até a
+      // reprodução confirmar, p/ a capa não voltar no assentamento).
+      if (type === "PLAY" || type === "TOGGLE_PLAY") {
+        pendingManualPauseRef.current = null;
+        intentionalPauseRef.current = null;
+      }
+      // PAUSE da skin (botão/voz/PiP/background) durante o loading é
+      // pausa intencional pré-confirmação: sem registro, o tick
+      // pausado+pronto virava capa de gesto/autoplay bloqueado.
+      if (type === "PAUSE") {
+        intentionalPauseRef.current = {
+          identity: healthIdentityRef.current,
+          serverKey: selectedServerKeyRef.current,
+          requestedAtMs: Date.now(),
+          expiresAtMs: null,
+        };
+      }
       if (isOfflineMediaRef.current) return;
       if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
         armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
@@ -2692,14 +2766,14 @@ export function VideoPlayerModal({
     const timer = setTimeout(() => {
       // Aguardando gesto (autoplay bloqueado): fonte saudável, só falta o
       // toque — não pune com fallback. O gesto arma o prazo de graça.
-      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
+      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
       if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
         // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
         if (metadataStartedRef.current) {
           console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
           graceTimer = setTimeout(() => {
-            if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
+            if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
             if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
               silentFallbackRef.current();
@@ -2721,7 +2795,7 @@ export function VideoPlayerModal({
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
     const fastMetaTimer = (alternative || soleProven) && timeoutDuration > noMetaRemaining ? setTimeout(() => {
-      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current })) return;
+      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
         silentFallbackRef.current();
@@ -2732,7 +2806,7 @@ export function VideoPlayerModal({
       if (graceTimer) clearTimeout(graceTimer);
       if (fastMetaTimer) clearTimeout(fastMetaTimer);
     };
-  }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia]);
+  }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia, hasIntentionalPause]);
 
   // Um novo iframe commitado começa limpo: sincroniza a URL commitada (usada
   // para aceitar erros do frame NOVO mesmo dentro da janela de transição) e
@@ -2755,7 +2829,7 @@ export function VideoPlayerModal({
       setPlayerSkinReady(true);
       if (frameFatalRef.current) return;
       const skinSupported = isSkinSupportedServerKey(selectedServerKey);
-      if (!skinSupported || playbackConfirmedRef.current || healthPlaybackStartedRef.current) {
+      if (!skinSupported || playbackConfirmedRef.current || healthPlaybackStartedRef.current || pausedReadyRef.current) {
         setIsLoading(false);
         setIframeVisible(true);
       }
@@ -2778,6 +2852,9 @@ export function VideoPlayerModal({
       setPlayerSkinReady(false); // Reset overlay anti-flash ao abrir/mudar mídia
       healthPlaybackStartedRef.current = false;
       playbackConfirmedRef.current = false;
+      setPausedReady(false);
+      intentionalPauseRef.current = null;
+      pendingManualPauseRef.current = null;
     metadataStartedRef.current = false; // Reset de reprodução real
       setIframeVisible(false); // Oculta iframe até rodar
       // fallbackAttemptsRef não é mais limpo aqui cegamente. Limpamos quando volta a conexão ou toca com sucesso
@@ -3000,6 +3077,7 @@ export function VideoPlayerModal({
         setIsLoading(true);
         setIframeVisible(false);
         playbackConfirmedRef.current = false;
+        setPausedReady(false);
         healthPlaybackStartedRef.current = false;
 
         setUrlInput(targetUrl);
@@ -3094,7 +3172,11 @@ export function VideoPlayerModal({
       // Bloqueio de autoplay declarado pelo embed: aguardando gesto,
       // sem punir o servidor (botão de play sobre a capa).
       if (isAutoplayBlockedMessage(msgType)) {
-        if (!playbackConfirmedRef.current) setAwaitingGesture(true);
+        // Pausa intencional (troca manual pausada/host pausado/PAUSE da
+        // skin) não é bloqueio: sem capa de gesto sobre ela.
+        if (!playbackConfirmedRef.current && !pausedReadyRef.current && !hasIntentionalPause()) {
+          setAwaitingGesture(true);
+        }
         return;
       }
       const isStatusMessage = msgType === "WATCHPLAY_STATUS" ||
@@ -3182,14 +3264,18 @@ export function VideoPlayerModal({
           // Pausa quebra a continuidade p/ fins de orçamento de reload.
           playbackConfirmedAtRef.current = 0;
         }
+        // Pausa intencional vigente ANTES de consumir o pending: é ela
+        // que separa este tick de autoplay bloqueado mais abaixo.
+        const intentionalPause = hasIntentionalPause();
         // Pausa capturada na troca manual: reaplica na fonte nova até
-        // tick pausado confirmar (TTL 30s; PLAY explícito limpa).
+        // tick pausado confirmar (TTL 90s — fonte lenta/sole-proven
+        // pode passar de 30s; PLAY explícito limpa).
         {
           const pendingPause = pendingManualPauseRef.current;
           if (pendingPause) {
             if (pendingPause.identity !== healthIdentityRef.current ||
                 pendingPause.serverKey !== selectedServerKey ||
-                Date.now() - pendingPause.requestedAtMs > 30_000 ||
+                Date.now() - pendingPause.requestedAtMs > 90_000 ||
                 isPaused === true) {
               pendingManualPauseRef.current = null;
             } else if (isPaused === false && Date.now() - pendingPause.lastSentAtMs >= 400) {
@@ -3197,6 +3283,24 @@ export function VideoPlayerModal({
               const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
               target?.postMessage({ type: "PAUSE" }, "*");
             }
+          } else if (intentionalPause && isPaused === false && !playbackConfirmedRef.current) {
+            // Só pré-confirmação: depois de tocar confirmado, play
+            // direto no embed (controle nativo) não é combatido.
+            // Guest com host tocando: transporte é do host — registro
+            // local (background) não reaplica PAUSE contra a sala.
+            if (watchPartyRoleRef.current === "guest" && !watchPartyHostPausedRef.current) {
+              intentionalPauseRef.current = null;
+            } else if (Date.now() - lastIntentionalPauseSentAtRef.current >= 400) {
+              // Host pausado/troca de episódio pausado/PAUSE da skin:
+              // fonte nova que autoplayou volta a pausar até confirmar.
+              lastIntentionalPauseSentAtRef.current = Date.now();
+              const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
+              target?.postMessage({ type: "PAUSE" }, "*");
+            }
+          } else if (intentionalPause && isPaused === false && playbackConfirmedRef.current) {
+            // Tocando confirmado (ex.: play direto no embed após pausa
+            // da skin): registro intencional ficou obsoleto.
+            intentionalPauseRef.current = null;
           }
         }
         if (isFiniteSec(data.playbackRate) && data.playbackRate > 0) {
@@ -3212,9 +3316,13 @@ export function VideoPlayerModal({
           readyState: isFiniteSec(data.readyState) ? data.readyState : null,
           buffering: typeof data.buffering === "boolean" ? data.buffering : null,
           playbackConfirmed: playbackConfirmedRef.current,
+          // Pausado porque pediram (ou já liberado pausado-pronto, com
+          // skin clicável) nunca vira capa de gesto.
+          intentionalPause: intentionalPause || pausedReadyRef.current,
         });
         if (autoplayBlockedStatus) autoplayCandidateLastMatchRef.current = Date.now();
         if (!playbackConfirmedRef.current && !awaitingGestureRef.current &&
+            !intentionalPause && !pausedReadyRef.current &&
             (data.autoplayBlocked === true || autoplayBlockedStatus)) {
           if (data.autoplayBlocked === true) {
             setAwaitingGesture(true);
@@ -3229,7 +3337,11 @@ export function VideoPlayerModal({
               // Status parou de casar (embed morreu/mudou): não declara
               // gesto sobre sinal velho — watchdog volta a valer.
               if (Date.now() - autoplayCandidateLastMatchRef.current > confirmMs + 2500) return;
-              if (!playbackConfirmedRef.current) setAwaitingGesture(true);
+              // PAUSE intencional pode ter chegado durante a espera do
+              // candidato: ele vence o gesto.
+              if (!playbackConfirmedRef.current && !pausedReadyRef.current && !hasIntentionalPause()) {
+                setAwaitingGesture(true);
+              }
             }, confirmMs);
           }
         }
@@ -3380,10 +3492,9 @@ export function VideoPlayerModal({
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
             }
           }
-          // Troca manual pausada: metadata da fonte nova não autoplaya.
-          const manualPausePending = pendingManualPauseRef.current?.identity === healthIdentityRef.current &&
-            pendingManualPauseRef.current?.serverKey === selectedServerKey;
-          if (manualPausePending) {
+          // Pausa intencional (troca manual/episódio pausado, host
+          // pausado, PAUSE da skin): metadata da fonte nova não autoplaya.
+          if (intentionalPause) {
             const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
             target?.postMessage({ type: "PAUSE" }, "*");
           } else if (isOfflineMediaRef.current) {
@@ -3391,6 +3502,34 @@ export function VideoPlayerModal({
           } else if (isPaused !== false) {
             iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
           }
+        }
+
+        // Pausa intencional confirmada + metadados válidos: fonte
+        // pronta e parada porque pediram. Libera skin/iframe/loading
+        // (controles clicáveis, sem capa de gesto) sem fingir
+        // playbackConfirmed — watchdog segura, saúde/telemetria e
+        // retorno da troca manual seguem exigindo reprodução real.
+        if (!playbackConfirmedRef.current && hasValidIncoming && isIntentionalPausedReady({
+          paused: isPaused,
+          durationSec: incomingDuration,
+          intentionalPause,
+        })) {
+          if (!intentionalPauseRef.current ||
+              intentionalPauseRef.current.identity !== healthIdentityRef.current ||
+              intentionalPauseRef.current.serverKey !== selectedServerKey) {
+            intentionalPauseRef.current = {
+              identity: healthIdentityRef.current,
+              serverKey: selectedServerKey,
+              requestedAtMs: intentionalPauseRef.current?.requestedAtMs ?? Date.now(),
+              expiresAtMs: null,
+            };
+          }
+          clearAutoplayCandidate();
+          if (awaitingGestureRef.current) setAwaitingGesture(false);
+          setPlayerSkinReady(true);
+          setIsLoading(false);
+          setIframeVisible(true);
+          setPausedReady(true);
         }
 
         if (!playbackConfirmedRef.current) {
@@ -3464,6 +3603,8 @@ export function VideoPlayerModal({
             setPlayerSkinReady(true);
             setIsLoading(false);
             setIframeVisible(true);
+            // Reprodução real assume: pausado-pronto encerra.
+            setPausedReady(false);
             finishTransitionRef.current("playing");
             retrySameServerRef.current = false;
             const wasFallback = fallbackAttemptsRef.current.size > 0;
@@ -3500,7 +3641,7 @@ export function VideoPlayerModal({
           !iframeVisible &&
           ((hasValidIncoming && incomingTime > 0.1 && isPaused === false) ||
             (isFiniteSec(data.readyState) && data.readyState >= 3 && isPaused === false) ||
-            playbackConfirmedRef.current)
+            playbackConfirmedRef.current || pausedReadyRef.current)
         ) {
           setIframeVisible(true);
         }
@@ -3601,9 +3742,15 @@ export function VideoPlayerModal({
         introMarkerRef.current = m && typeof m.start === "number" && typeof m.end === "number" ? m : null;
         setProviderIntro(providerIntroSegment(introMarkerRef.current, lastKnownDurationRef.current));
       } else if (event.data.type === "WATCHPLAY_INTRO_SKIPPED") {
-        const sec = event.data.seconds || skipDurationSeconds;
-        setSkipNotice(`Abertura pulada (+${sec}s)`);
-        setIsIntroActive(false);
+        const sec = Number(event.data.seconds);
+        // Undo emite segundos negativos: o aviso é "Retornado", nunca
+        // "Abertura pulada (+-75s)" por cima do handleUndoSkip.
+        if (Number.isFinite(sec) && sec < 0) {
+          setSkipNotice(`Retornado (${Math.abs(sec)}s)`);
+        } else {
+          setSkipNotice(`Abertura pulada (+${Number.isFinite(sec) && sec > 0 ? sec : skipDurationSeconds}s)`);
+          setIsIntroActive(false);
+        }
       } else if (
         event.data.type === "WATCHPLAY_UNAVAILABLE" ||
         event.data.type === "WATCHPLAY_ERROR" ||
@@ -3705,7 +3852,7 @@ export function VideoPlayerModal({
 
     window.addEventListener("message", handlePlayerWindowMessages);
     return () => window.removeEventListener("message", handlePlayerWindowMessages);
-  }, [isSeries, episode, season, resolvedId, skipDurationSeconds, selectedServerKey, effectiveMovieId, tmdbId, imdbId, title, imageUrl, backdropUrl, posterUrl, quality, isAnimeMedia]);
+  }, [isSeries, episode, season, resolvedId, skipDurationSeconds, selectedServerKey, effectiveMovieId, tmdbId, imdbId, title, imageUrl, backdropUrl, posterUrl, quality, isAnimeMedia, hasIntentionalPause, setPausedReady]);
 
   // =====================================================================
   // PONTE LOCAL (Local Player Bridge) — playback offline com skin Netflix
@@ -3973,7 +4120,7 @@ export function VideoPlayerModal({
   }, [playerTitleKey]);
 
   // Navegação episódio/temporada + skip intro (hook extraído na Fase 4)
-  const { handleSkipIntro, handleUndoSkip, handleChangeSkipDuration, handleEpisodeChange, handleSeasonChange } =
+  const { handleSkipIntro, handleUndoSkip, handleChangeSkipDuration, handleEpisodeChange: handleEpisodeChangeRaw, handleSeasonChange: handleSeasonChangeRaw } =
     useEpisodeNavigation({
       isSeries, season, episode, tmdbId, resolvedId, selectedServerKey, isExternalPlayer,
       skipDurationSeconds, lastSkippedSeconds, seasonData, episodeAvailabilityInfo, seriesDetails,
@@ -4002,6 +4149,33 @@ export function VideoPlayerModal({
         preparedNextRef.current = null;
       },
     });
+  // Troca de episódio/temporada com pausa intencional: o episódio
+  // novo nasce pausado-pronto (sem autoplay, capa de gesto ou
+  // fallback), igual à troca manual de servidor pausada. Não vale
+  // p/ avanço automático (ended/countdown), tela de fim/"Assistir
+  // agora" (ordem de tocar) nem guest com host tocando (transporte
+  // da sala vence a pausa local).
+  const captureEpisodeSwitchPause = () => {
+    const guest = watchPartyRoleRef.current === "guest";
+    const carry = guest
+      ? watchPartyHostPausedRef.current
+      : nextTransitionTriggerRef.current !== "autoplay" && !showEndScreen && !autoplayCountdown &&
+        (hasIntentionalPause() || pausedAtRef.current !== null ||
+          (hasPlayedRef.current && lastAdvanceRef.current.playing === false));
+    intentionalPauseRef.current = carry
+      ? { identity: null, serverKey: null, requestedAtMs: Date.now(), expiresAtMs: Date.now() + 90_000 }
+      : null;
+    pendingManualPauseRef.current = null;
+    setPausedReady(false);
+  };
+  const handleEpisodeChange = async (newEpisode: number) => {
+    captureEpisodeSwitchPause();
+    await handleEpisodeChangeRaw(newEpisode);
+  };
+  const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
+    captureEpisodeSwitchPause();
+    await handleSeasonChangeRaw(newSeason, targetEpisode);
+  };
   episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
 
   // Watch party (assistir junto): sala por código/link com o anfitrião
@@ -4165,6 +4339,7 @@ export function VideoPlayerModal({
   // Estado visual da sala compartilhado: botão na fileira superior da
   // skin + painel/toast overlay abaixo da barra (sem sobrepor o X).
   watchPartyRoleRef.current = watchParty.role;
+  watchPartyHostPausedRef.current = watchParty.role === "guest" && watchParty.room?.state.paused === true;
   const watchPartyUi = useWatchPartyPanelUi(watchParty);
   // Virar convidado aposenta countdown/tela de fim locais (inclusive o
   // countdown CONGELADO na pausa e a tela de fim de antes de entrar):
@@ -4798,7 +4973,7 @@ export function VideoPlayerModal({
 
             {/* Overlay Anti-Flash e Carregamento Contínuo: cobre a transição inteira até a mídia estar realmente pronta */}
             <ModalLoadingOverlay
-              show={Boolean(!error && (isLoading || (isSkinSupportedServerKey(selectedServerKey) ? (!playbackConfirmedRef.current || !iframeVisible) : (activeIframeUrl && !playerSkinReady))))}
+              show={Boolean(!error && (isLoading || (isSkinSupportedServerKey(selectedServerKey) ? ((!playbackConfirmedRef.current && !pausedReady) || !iframeVisible) : (activeIframeUrl && !playerSkinReady))))}
               isSeries={isSeries}
               episode={episode}
               title={title}
@@ -4837,8 +5012,9 @@ export function VideoPlayerModal({
                   }}
                   onPlay={() => {
                     // Retomada ainda seekando: capa segura, sem revelar
-                    // frame do 0:00 antes do seek pousar.
-                    if (offlineResumeSeekPendingRef.current) return;
+                    // frame do 0:00 antes do seek pousar. Pausa
+                    // intencional idem: play espúrio não confirma.
+                    if (offlineResumeSeekPendingRef.current || hasIntentionalPause()) return;
                     setPlayerSkinReady(true);
                     setIsLoading(false);
                     setIframeVisible(true);
@@ -4848,7 +5024,7 @@ export function VideoPlayerModal({
                     if (!offlineResumeSeekPendingRef.current) return;
                     offlineResumeSeekPendingRef.current = false;
                     const vid = e.currentTarget;
-                    if (offlinePlayAfterSeekRef.current) {
+                    if (offlinePlayAfterSeekRef.current && !hasIntentionalPause()) {
                       offlinePlayAfterSeekRef.current = false;
                       vid.play().catch((err) => {
                         if (err?.name !== "NotAllowedError") return;
@@ -4899,7 +5075,7 @@ export function VideoPlayerModal({
                     } else if (vid && resumeTarget > 2 && !hasSeekedInitialTimeRef.current
                         && Math.abs((vid.currentTime || 0) - resumeTarget) > 2) {
                       offlineResumeSeekPendingRef.current = true;
-                      offlinePlayAfterSeekRef.current = true;
+                      offlinePlayAfterSeekRef.current = !hasIntentionalPause();
                       try { vid.pause(); } catch {}
                       try { vid.currentTime = Math.min(resumeTarget, vid.duration || resumeTarget); } catch {}
                       // Segurança: seeked que nunca vem não prende na capa.
@@ -4933,10 +5109,10 @@ export function VideoPlayerModal({
                     // ainda não pousou — não tocar do 0:00 por cima dele;
                     // o 'seeked' (ou o teto de 3s) libera o play.
                     if (offlineResumeSeekPendingRef.current) {
-                      offlinePlayAfterSeekRef.current = true;
+                      offlinePlayAfterSeekRef.current = !hasIntentionalPause();
                       return;
                     }
-                    if (vid && vid.paused) {
+                    if (vid && vid.paused && !hasIntentionalPause()) {
                       const p = vid.play();
                       if (p && typeof p.catch === "function") {
                         p.catch((err) => {
@@ -5075,7 +5251,7 @@ export function VideoPlayerModal({
             )}
 
             {/* Player Oficial Estilo Netflix Cinematográfico */}
-            <div className={`absolute inset-0 pointer-events-none ${isNativePiP ? 'opacity-100' : !iframeVisible || !playbackConfirmedRef.current ? 'opacity-0 pointer-events-none' : 'opacity-100 transition-opacity duration-300'}`}>
+            <div className={`absolute inset-0 pointer-events-none ${isNativePiP ? 'opacity-100' : !iframeVisible || (!playbackConfirmedRef.current && !pausedReady) ? 'opacity-0 pointer-events-none' : 'opacity-100 transition-opacity duration-300'}`}>
               <NetflixPlayerSkin
                 mediaId={resolvedId}
                 tmdbId={effectiveTmdbId}

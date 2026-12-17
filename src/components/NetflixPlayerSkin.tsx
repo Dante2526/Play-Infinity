@@ -2670,6 +2670,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
     const pauseMs = pausedSinceRef.current ? now - pausedSinceRef.current : 0;
     pausedSinceRef.current = 0;
+    if (pauseMs > 0) {
+      // Despausar reancora o relógio de stale: durante a pausa o
+      // REQUEST_STATUS periódico para e embeds podem não reportar —
+      // sem isto, pausa >10s virava isSyncStale falso no 1º tick do
+      // watchdog (probe/nudge/fallback sobre retomada saudável).
+      // O buffering-stall já nasce zerado aqui (inativo pausado).
+      lastRealStatusAtRef.current = now;
+      setIsSyncStale(false);
+      syncStaleRecoveryRef.current = { startedAt: 0, actionsTaken: 0 };
+    }
     if (hasEverSynced && isLongPause(pauseMs) && !resumeRef.current) {
       const resume = {
         startedAt: now,

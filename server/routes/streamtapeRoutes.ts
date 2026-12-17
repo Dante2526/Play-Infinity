@@ -427,7 +427,9 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
           var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
-          var relTarget = clampSeekTarget(relBase + d.seconds, v.duration);
+          var relTarget = typeof d.time === "number" && isFinite(d.time)
+          ? clampSeekTarget(d.time, v.duration)
+          : clampSeekTarget(relBase + d.seconds, v.duration);
           recovery.seek(relTarget);
           if (v.readyState >= 1) {
             v.currentTime = relTarget;
@@ -455,7 +457,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
         if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
         if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
-        if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (d.volume > 0 && !d.preserveMuted) v.muted = false; sendStatus(); }
+        if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); sendStatus(); }
         if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
         if (d.type === "REQUEST_STATUS") { sendStatus(); }
       });

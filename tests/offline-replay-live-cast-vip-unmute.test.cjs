@@ -71,7 +71,10 @@ test('7: cast não cria/mantém HLS local e encerrar remonta o player local', ()
   assert.ok(src.indexOf('if (castActiveRef.current) {\n      setIsLoading(false);') < src.indexOf('const startHls'));
   // entrar no cast para o load atual; sair remonta via nonce
   assert.match(src, /hlsRef\.current\?\.stopLoad\(\)/);
-  assert.match(src, /if \(wasCastActive\) setReloadNonce\(\(n\) => n \+ 1\);/);
+  // Encerrar o cast: a pausa era do cast, não do usuário — limpa
+  // userPausedRef ANTES do reloadNonce, senão o player local remonta
+  // pausado e nunca retoma (auditoria 10, item 5).
+  assert.match(src, /if \(wasCastActive\) \{[\s\S]{0,400}userPausedRef\.current = false;\s*\n\s*setReloadNonce\(\(n\) => n \+ 1\);/);
   // probe de embed morto reavalia ao encerrar o cast
   const probe = read('src/hooks/useEmbedProbe.ts');
   assert.match(probe, /if \(castActive\) return;/);

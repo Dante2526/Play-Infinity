@@ -92,12 +92,13 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
   let currentController: AbortController | undefined;
   const client = new AbortController();
   const disconnect = () => {
+    // Close após finish normal não é desconexão do cliente.
+    if (res.writableEnded) return;
     client.abort();
     currentController?.abort();
   };
   res.on("close", disconnect);
   res.on("error", disconnect);
-  req.on("aborted", disconnect);
   let renewed = false;
 
   try {
@@ -250,7 +251,6 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
   } finally {
     res.off("close", disconnect);
     res.off("error", disconnect);
-    req.off("aborted", disconnect);
     currentController?.abort();
   }
 }

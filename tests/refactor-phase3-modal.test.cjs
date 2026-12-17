@@ -83,7 +83,9 @@ test('ModalNotices: avanço automático e abertura pulada com desfazer preservad
 
 test('ModalLoadingOverlay: condição show calculada no modal com refs, cobertura de transição', () => {
   // A leitura de playbackConfirmedRef no render continua no modal.
-  assert.match(modal, /show=\{Boolean\(!error && \(isLoading \|\| \(isSkinSupportedServerKey\(selectedServerKey\) \? \(!playbackConfirmedRef\.current \|\| !iframeVisible\) : \(activeIframeUrl && !playerSkinReady\)\)\)\)\}/);
+  // Pausa intencional confirmada pronta (pausedReady, auditoria 10)
+  // também encerra a cobertura — sem fingir playbackConfirmed.
+  assert.match(modal, /show=\{Boolean\(!error && \(isLoading \|\| \(isSkinSupportedServerKey\(selectedServerKey\) \? \(\(!playbackConfirmedRef\.current && !pausedReady\) \|\| !iframeVisible\) : \(activeIframeUrl && !playerSkinReady\)\)\)\)\}/);
   assert.match(overlay, /if \(!show\) return null;/);
   assert.match(overlay, /`Carregando Episódio \$\{episode\}\.\.\.`/);
   assert.match(overlay, /`Carregando \$\{title \|\| "Vídeo"\}\.\.\.`/);

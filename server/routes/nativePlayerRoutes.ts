@@ -150,7 +150,7 @@ router.get("/api/native-player", async (req, res) => {
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -158,7 +158,7 @@ router.get("/api/native-player", async (req, res) => {
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }

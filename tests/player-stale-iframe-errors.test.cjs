@@ -82,7 +82,10 @@ test('VideoPlayerModal: esgotamento REAL continua honrado fora da janela (contra
 test('VideoPlayerModal: transitionEpochRef continua sendo bumped por handleServerSwitch (base do guard)', () => {
   const switchIdx = content.indexOf('const handleServerSwitch = useCallback');
   assert.ok(switchIdx !== -1, 'handleServerSwitch deve existir');
-  const switchBlock = content.slice(switchIdx, switchIdx + 4000);
+  // Janela maior: a captura de pausa intencional (auditoria 10) empurrou
+  // o bump pra ~4k chars do início do handler — ele continua DENTRO do
+  // handleServerSwitch, antes do dispose do iframe.
+  const switchBlock = content.slice(switchIdx, switchIdx + 6000);
   const bumpAt = switchBlock.indexOf('transitionEpochRef.current = Date.now();');
   const disposeAt = switchBlock.indexOf('setActiveIframeUrl(null);');
   assert.ok(bumpAt > 0, 'handleServerSwitch bumpa o epoch');

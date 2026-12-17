@@ -38,14 +38,24 @@ test('1: restauração automática manda SET_VOLUME com preserveMuted', () => {
   assert.match(modal, /cmd\.volume > 0 && !cmd\.preserveMuted\) video\.muted = false/);
 });
 
-test('1: todo wrapper só desmuta em SET_VOLUME sem preserveMuted', () => {
+test('1: todo wrapper só mexe no muted em SET_VOLUME sem preserveMuted (muted = vol===0)', () => {
   for (const [file, min] of Object.entries(wrappers)) {
     const src = read(file);
     const guards = (src.match(/preserveMuted/g) || []).length;
     assert.ok(guards >= min, `${file}: ${guards} guardas preserveMuted, esperado >= ${min}`);
     // Nenhum desmute incondicional por volume >0 sobrou.
     assert.doesNotMatch(src, /if \((?:d\.volume|vol|volVal|volNext|volume) > 0\) (?:\{|v\.muted|art\.muted|muted)/, file);
-    assert.doesNotMatch(src, /^\s*(?:v|video)\.muted = \(vol(?:ume)? === 0\);/m, file);
+    // Novo modelo (auditoria 10): gesto manual de volume define
+    // muted = (vol === 0) — volume 0 muta, >0 desmuta — mas SÓ atrás
+    // de !preserveMuted (mesma linha ou bloco aberto logo acima);
+    // restauração automática não mexe no muted.
+    const lines = src.split('\n');
+    lines.forEach((line, i) => {
+      if (!/\.muted = \(.*=== 0\)|^\s*muted = \(.*=== 0\)/.test(line)) return;
+      const guarded = /!.*preserveMuted/.test(line) ||
+        lines.slice(Math.max(0, i - 3), i).some((l) => /if \(!.*preserveMuted\) \{/.test(l));
+      assert.ok(guarded, `${file}:${i + 1}: muted=(vol===0) sem guarda !preserveMuted: ${line.trim()}`);
+    });
   }
 });
 

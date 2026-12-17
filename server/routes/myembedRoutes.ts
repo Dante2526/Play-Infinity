@@ -417,6 +417,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               hls.on(Hls.Events.FRAG_LOADED, function() { _fatalNetworkRetries = 0; });
               hls.on(Hls.Events.FRAG_BUFFERED, function() { hls._mediaFails = 0; });
               artInstance.hls = hls;
+              window.__lastHlsInstance = hls;
             } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
               video.src = url;
               video.addEventListener("error", function() {
@@ -721,7 +722,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -729,7 +730,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -848,12 +849,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               var vol = Math.max(0, Math.min(1, e.data.volume));
               if (art) art.volume = vol;
               if (v) v.volume = vol;
-              // Volume >0 é pedido de som: sem desmutar, o autoplay
-              // mudo ficava mudo p/ sempre (tryUnmute desligado pelo
-              // markUserVolumeControl) com a UI mostrando som.
-              if (vol > 0 && !e.data.preserveMuted) {
-                if (art) art.muted = false;
-                if (v) v.muted = false;
+              // Volume >0 manual desmuta (autoplay mudo não fica mudo
+              // com UI mostrando som); volume 0 manual muta;
+              // preserveMuted (restore) não mexe no muted.
+              if (!e.data.preserveMuted) {
+                if (art) art.muted = (vol === 0);
+                if (v) v.muted = (vol === 0);
               }
               sendStatus();
             }
@@ -1365,7 +1366,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                     stallTicks = 0;
 
                     try {
-                      var hls = (window.artInstance && window.artInstance.hls) || window.hls;
+                      var hls = (window.artInstance && window.artInstance.hls) || window.__lastHlsInstance;
                       if (hls && typeof hls.recoverMediaError === 'function') {
                         try { hls.recoverMediaError(); } catch(he) {}
                       }
@@ -1412,7 +1413,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -1420,7 +1421,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -1466,7 +1467,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               case 'SEEK_RELATIVE':
                 _initialSeekPending = false;
                 var delta = Number(e.data.seconds) || 0;
-                v.currentTime = Math.max(0, Math.min(v.currentTime + delta, (v.duration || 99999)));
+                var relTarget = typeof e.data.time === 'number' && isFinite(e.data.time)
+                  ? e.data.time : v.currentTime + delta;
+                v.currentTime = Math.max(0, Math.min(relTarget, (v.duration || 99999)));
                 sendStatus();
                 break;
               case 'SET_PLAYBACK_RATE': case 'setPlaybackRate':
@@ -1485,9 +1488,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   v.volume = vol;
                   // Volume >0 é pedido de som (autoplay mudo não pode
                   // ficar mudo com a UI mostrando volume).
-                  if (vol > 0 && !e.data.preserveMuted) {
-                    if (window.artInstance) { try { window.artInstance.muted = false; } catch(err) {} }
-                    v.muted = false;
+                  if (!e.data.preserveMuted) {
+                    if (window.artInstance) { try { window.artInstance.muted = (vol === 0); } catch(err) {} }
+                    v.muted = (vol === 0);
                   }
                   sendStatus();
                 }

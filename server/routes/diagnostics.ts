@@ -641,8 +641,10 @@ const speedtestLimiter = rateLimit({
         }
       };
 
-      req.on("close", () => {
-        bytesSent = bytesToDownload; // Aborta envio
+      // res 'close', não req: GET sem body emite req close ao ler o
+      // pedido e abortava o download do speedtest no backpressure.
+      res.once("close", () => {
+        if (!res.writableEnded) bytesSent = bytesToDownload; // Aborta envio
       });
 
       sendChunk();

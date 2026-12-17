@@ -37,12 +37,12 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
   let disconnected = false;
   const client = new AbortController();
   const stop = () => {
+    if (res.writableEnded) return; // close pós-finish não é desconexão
     disconnected = true;
     clearTimeout(timer);
     controller?.abort();
     if (!client.signal.aborted) client.abort();
   };
-  req.once('aborted', stop);
   res.once('close', stop);
   let url = options.url;
   try {
@@ -126,7 +126,6 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
     else res.status(502).end('Erro de comunicação com o StreamTape.');
   } finally {
     clearTimeout(timer);
-    req.off('aborted', stop);
     res.off('close', stop);
   }
 }

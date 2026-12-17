@@ -177,9 +177,13 @@ export function continuousTsSegmentChunks(
       const agente = typeof req.query.agente === "string" ? req.query.agente : "";
       const agenteParam = agente ? `&agente=${encodeURIComponent(agente)}` : "";
       const cacheKey = JSON.stringify([rawUrl, agente, req.query.referer || "", isExplicitSegment]);
-      const isM3U8Request = rawUrl.includes(".m3u8");
       
-      const cached = isM3U8Request ? liveChunkCache.get(cacheKey) : null;
+      // Leitura coerente com a escrita: o cache é gravado p/ todo
+      // manifesto provado (is_manifest=true ou farejado, mesmo sem
+      // .m3u8 na URL — variantes reescritas); ler só com .m3u8 fazia
+      // essas entradas nascerem mortas. Segmento explícito nunca lê
+      // (chave separa e escrita de manifesto não acontece p/ ele).
+      const cached = !isExplicitSegment ? liveChunkCache.get(cacheKey) : null;
       if (cached && cached.expires > Date.now()) {
         res.setHeader("Content-Type", cached.contentType);
         // Playlist live é mutável (novos segmentos a cada poucos segundos):
@@ -209,6 +213,17 @@ export function continuousTsSegmentChunks(
 
       let currentUrl = (req.query.url as string) || rawUrl; // Definido logo após a possível reescrita do cache
 
+      // Troca de canal/cliente fechou: aborta upstream (headers, corpo
+      // do manifesto e pipe de segmento) em vez de baixar à toa até o
+      // timeout. res 'close' + !writableEnded (req 'close' de GET sem
+      // body dispara ao ler o pedido). Combinado com o timeout de
+      // 12s de cada fetch no loop abaixo, sem quebrar redirects:
+      // cada hop tem controller próprio ligado a este sinal.
+      const clientController = new AbortController();
+      res.once("close", () => {
+        if (!res.writableEnded) clientController.abort();
+      });
+
       // 3. Headers seguros: sem forjar IP arbitrário de terceiros
       const headers: Record<string, string> = {
         "User-Agent": agente || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -230,7 +245,10 @@ export function continuousTsSegmentChunks(
       let upstreamText: string | null = null;
 
       while (redirects < MAX_REDIRECTS) {
+        if (clientController.signal.aborted) return;
         const fetchController = new AbortController();
+        if (clientController.signal.aborted) fetchController.abort();
+        else clientController.signal.addEventListener("abort", () => fetchController.abort(), { once: true });
         const fetchTimeout = setTimeout(() => fetchController.abort(), 12000);
         
         upstreamRes = await fetch(currentUrl, {
@@ -272,7 +290,7 @@ export function continuousTsSegmentChunks(
            variantRefreshAttempted = true;
            // Tenta buscar o mestre de novo e extrair a nova URL da variante respectiva
            try {
-             const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.timeout(8000) });
+             const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.any([clientController.signal, AbortSignal.timeout(8000)]) });
              if (mRes.ok) {
                const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
                if (!mExceeded && mTxt.includes("#EXTM3U")) {
@@ -632,6 +650,9 @@ export function continuousTsSegmentChunks(
         return res.end();
       }
     } catch (err: any) {
+      // Abort por troca de canal/cliente fechou não é falha upstream:
+      // sem 502 (resposta já fechada) e sem poluir o log.
+      if (res.writableEnded || res.destroyed) return;
       console.warn("[Live Stream Proxy Warning]:", err?.message || err, "URL:", req.query?.url);
       return res.status(502).send("Upstream stream unavailable");
     }

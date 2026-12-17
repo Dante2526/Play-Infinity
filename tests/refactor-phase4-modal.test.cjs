@@ -178,7 +178,15 @@ test('fiação: modal usa hook + função pura; núcleo permanece no modal', () 
   assert.match(modal, /import \{ useEpisodeNavigation \} from "\.\.\/hooks\/useEpisodeNavigation";/);
   assert.match(modal, /import \{ buildPlayerServers, type PlayerServerItem \} from "\.\.\/services\/playerServers";/);
   assert.match(modal, /useMemo\(\(\): PlayerServerItem\[\] => buildPlayerServers\(\{/);
-  assert.doesNotMatch(modal, /const handleEpisodeChange = async/);
+  // Wrapper fino no modal (auditoria 10): captura a pausa intencional
+  // da troca de episódio/temporada e delega o núcleo ao hook
+  // (handleEpisodeChangeRaw/handleSeasonChangeRaw) — a navegação em si
+  // continua fora do modal.
+  assert.match(modal, /handleEpisodeChange: handleEpisodeChangeRaw, handleSeasonChange: handleSeasonChangeRaw/);
+  assert.match(modal, /const handleEpisodeChange = async \(newEpisode: number\) => \{\s*\n\s*captureEpisodeSwitchPause\(\);\s*\n\s*await handleEpisodeChangeRaw\(newEpisode\);\s*\n\s*\};/);
+  assert.match(modal, /const handleSeasonChange = async \(newSeason: number, targetEpisode = 1\) => \{\s*\n\s*captureEpisodeSwitchPause\(\);\s*\n\s*await handleSeasonChangeRaw\(newSeason, targetEpisode\);\s*\n\s*\};/);
+  // Núcleo da navegação segue no hook, não no wrapper.
+  assert.match(nav, /const handleEpisodeChange = async \(newEpisode: number\) => \{/);
   assert.doesNotMatch(modal, /const handleSkipIntro =/);
 
   // Núcleo intocado no modal, ausente do hook

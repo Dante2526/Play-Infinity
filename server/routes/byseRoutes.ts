@@ -158,7 +158,8 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     let saw206Playlist = false;
     const arm = (ms: number) => {clearTimeout(timer);timer=setTimeout(()=>ctl.abort(),ms)};
     const stop = () => {clientDisconnected = true;clearTimeout(timer);ctl.abort()};
-    res.once('close',stop);req.once('aborted',stop);
+    const onResClose = () => { if (!res.writableEnded) stop(); };
+    res.once('close',onResClose);
     try {
       let upstream: globalThis.Response | undefined;
       const range = req.headers.range;
@@ -218,7 +219,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
         res.end();
       }
     }
-    finally {done();stop();res.off('close',stop);req.off('aborted',stop)}
+    finally {done();stop();res.off('close',onResClose)}
   });
   return router;
 }

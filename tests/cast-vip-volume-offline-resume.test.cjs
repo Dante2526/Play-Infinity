@@ -51,12 +51,17 @@ test('3: resolve sempre que nao-direto (sem gate WatchPlay), live fora', () => {
   assert.equal((cast.match(/nem o Chromecast nem o App Externo conseguem reproduzir/g) || []).length, 3);
 });
 
-test('5: SET_VOLUME >0 desmuta nos dois wrappers; volume clampado', () => {
-  assert.equal((vip.match(/if \(vol > 0 && !e\.data\.preserveMuted\) \{/g) || []).length, 2);
+test('5: SET_VOLUME manual define muted=(vol===0) nos dois wrappers; volume clampado', () => {
+  // Novo modelo (auditoria 10): sem preserveMuted, volume 0 muta e
+  // >0 desmuta via muted = (vol === 0); restore automático
+  // (preserveMuted) não mexe no muted. Bloco guardado nos 2 wrappers.
+  assert.equal((vip.match(/if \(!e\.data\.preserveMuted\) \{/g) || []).length, 2);
   assert.equal((vip.match(/var vol = Math\.max\(0, Math\.min\(1, e\.data\.volume\)\);/g) || []).length, 2);
   // Artplayer: art + video; fallback: artInstance + video.
-  assert.match(vip, /if \(vol > 0 && !e\.data\.preserveMuted\) \{\s*\n\s*if \(art\) art\.muted = false;\s*\n\s*if \(v\) v\.muted = false;/);
-  assert.match(vip, /if \(vol > 0 && !e\.data\.preserveMuted\) \{[\s\S]{0,200}v\.muted = false;/);
+  assert.match(vip, /if \(!e\.data\.preserveMuted\) \{\s*\n\s*if \(art\) art\.muted = \(vol === 0\);\s*\n\s*if \(v\) v\.muted = \(vol === 0\);/);
+  assert.match(vip, /if \(!e\.data\.preserveMuted\) \{[\s\S]{0,200}window\.artInstance\.muted = \(vol === 0\)[\s\S]{0,120}v\.muted = \(vol === 0\);/);
+  // Nenhum desmute incondicional por volume >0 sobrou.
+  assert.doesNotMatch(vip, /if \(vol > 0/);
   // NaN nao passa (setter de volume lancaria e mataria o sendStatus).
   assert.equal((vip.match(/isFinite\(e\.data\.volume\)/g) || []).length, 2);
 });

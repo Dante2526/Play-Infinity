@@ -760,7 +760,15 @@ const router = Router();
                 if (typeof url !== 'string') return url;
                 var parsed = new URL(url, window.location.href);
                 var ownPaths = ['/api/watch-hls', '/api/watchplay-proxy', '/api/watchplay-proxy-api', '/api/watchplayer-stream'];
-                if (ownPaths.indexOf(parsed.pathname) === -1) return url;
+                // Prefixo com fronteira '/': sub-rota sob a base
+                // (/api/watchplay-proxy-api/api) também é nossa e
+                // resolvia contra o <base>; igualdade exata a perdia.
+                // Fronteira evita casar irmã só parecida
+                // (/api/watchplay-proxy-iframe não entra).
+                var isOwnPath = ownPaths.some(function(p) {
+                  return parsed.pathname === p || parsed.pathname.indexOf(p + '/') === 0;
+                });
+                if (!isOwnPath) return url;
                 if (url.charAt(0) === '/' || parsed.origin === window.location.origin ||
                     parsed.hostname === 'watchplay.shop' || parsed.hostname.endsWith('.watchplay.shop')) {
                   return window.location.origin + parsed.pathname + parsed.search;
@@ -1004,12 +1012,79 @@ const router = Router();
                   parseFloat(savedRestore.pos) > 1);
               } catch(e) { return false; }
             }
+            var piUserPaused = false;
+            var piAvsyncRestorePendingSince = 0;
+            // Restore de posição pós-reload do AV Sync. Extraído do
+            // autoStartTimer: ele encerrava no play com readyState>=1
+            // antes do restore (que exige >=3) e a posição voltava a
+            // 0:00. Agora quem chama é o timer, o interval de status
+            // (250ms) e o canplay — restore pendente sobrevive ao fim
+            // do autoStart. Seek explícito da skin cancela o restore.
+            function applyAvsyncRestore(v) {
+              if (!v || window._piSeekRestored) return;
+              if (piExplicitSeekReceived) {
+                try { sessionStorage.removeItem('_pi_avsync_seek_pos'); } catch(e) {}
+                window._piSeekRestored = true;
+                return;
+              }
+              // Espera readyState >= 3 (HAVE_FUTURE_DATA): seek HLS com
+              // readyState baixo (só metadata) falha/tela preta.
+              if (v.readyState < 3) return;
+              try {
+                var seekPos = sessionStorage.getItem('_pi_avsync_seek_pos');
+                if (!seekPos) return;
+                var savedRestore = null;
+                try { savedRestore = JSON.parse(seekPos); } catch(e) {}
+                // Legado (número solto), outro título ou velho demais:
+                // descarta sem seek — nunca vaza entre títulos.
+                var restoreValid = savedRestore && typeof savedRestore === 'object' &&
+                  savedRestore.identity === piAvsyncIdentity() &&
+                  typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000;
+                var pos = restoreValid ? parseFloat(savedRestore.pos) : NaN;
+                if (!(pos > 1) || isNaN(pos)) {
+                  sessionStorage.removeItem('_pi_avsync_seek_pos');
+                  window._piSeekRestored = true;
+                  return;
+                }
+                if (window._piSeekRetries === undefined) window._piSeekRetries = 0;
+                window._piSeekRetries++;
+                try {
+                  if (window.artInstance && typeof window.artInstance.seek === 'number') {
+                    window.artInstance.seek = pos;
+                  } else if (window.artInstance && typeof window.artInstance.currentTime !== 'undefined') {
+                    window.artInstance.currentTime = pos;
+                  } else {
+                    v.currentTime = pos;
+                  }
+                  console.warn('[A/V Sync v2] Restaurando posição após reload:', pos, 's (readyState=' + v.readyState + ', retry #' + window._piSeekRetries + ')');
+                  // Play logo depois (HLS pode precisar pra requisitar
+                  // segmentos da posição) — nunca por cima de pausa
+                  // intencional; autoplay bloqueado cai p/ mudo avisado.
+                  if (!piUserPaused) { try { v.play().catch(function(err){ if (!err || err.name !== "NotAllowedError") return; v.muted = true; v.play().then(function(){ try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} }).catch(function(){}); }); } catch(e) {} }
+                  sessionStorage.removeItem('_pi_avsync_seek_pos');
+                  window._piSeekRestored = true;
+                  // Restore aplicado vence o ?t= inicial.
+                  window._piAvsyncRestoreApplied = true;
+                  piInitialSeekDone = true;
+                } catch(e) {
+                  console.warn('[A/V Sync v2] Erro no seek de restore:', e?.message || e);
+                  if (window._piSeekRetries >= 5) {
+                    sessionStorage.removeItem('_pi_avsync_seek_pos');
+                    window._piSeekRestored = true;
+                  }
+                }
+              } catch(e) {}
+            }
             function applyInitialResumeSeek(v) {
               if (piInitialSeekDone || piExplicitSeekReceived || !v) return;
-              if (window._piAvsyncRestoreApplied || piAvsyncRestorePending()) {
+              if (window._piAvsyncRestoreApplied) {
                 piInitialSeekDone = true;
                 return;
               }
+              // Restore pendente vence o ?t=, mas NÃO marca done: se o
+              // restore for descartado (inválido/expirado/falha), o ?t=
+              // ainda posiciona em vez de voltar a 0:00.
+              if (piAvsyncRestorePending()) return;
               var dur = v.duration;
               if (v.readyState < 1 || !dur || isNaN(dur) || dur === Infinity) return;
               if (initialResumeTime >= dur - 5 || (v.currentTime || 0) >= initialResumeTime - 2) {
@@ -1027,7 +1102,6 @@ const router = Router();
             // Pausa intencional (PAUSE/toggle da skin): autoStart nunca
             // dá play por cima dela — sem flag, o tick de 60ms forçava
             // play nos primeiros 6s mesmo após PAUSE explícito.
-            var piUserPaused = false;
             var tries = 0;
             var optionClicked = false;
             var autoStartTimer = setInterval(function() {
@@ -1039,71 +1113,23 @@ const router = Router();
               // ~3s pós-sucesso pra duração/play aparecerem; se a
               // re-assinatura falhar, o erro fatal decide, não este
               // timer. O resto do tick (play, getepi, opção) continua.
+              // Restore pendente segura o orçamento (teto 45s: depois
+              // o timer pode encerrar, mas interval/canplay seguem
+              // aplicando o restore quando readyState>=3 — posição
+              // nunca é descartada pelo fim do autoStart).
+              var piRestorePending = piAvsyncRestorePending() && !window._piSeekRestored;
+              if (piRestorePending && !piAvsyncRestorePendingSince) piAvsyncRestorePendingSince = Date.now();
+              var piRestoreHeld = piRestorePending &&
+                (Date.now() - piAvsyncRestorePendingSince < 45000);
               var piAutoStartHeld = !!window.__piWatchResignRetryPending || document.hidden;
+              if (piRestoreHeld) piAutoStartHeld = true;
               if (!piAutoStartHeld) tries++;
               else if (window.__piWatchResignRetryPending && tries > 50) tries = 50;
 
               // D) Detecção proativa do vídeo (Filmes via #tv-player e Séries)
               var v = getVideoElement();
               if (v) {
-                // NOVO v2.2: restaurar posição de playback após reload do AV Sync
-                // Espera readyState >= 3 (HAVE_FUTURE_DATA) antes de tentar seek
-                // porque em HLS, seek com readyState baixo (só metadata) falha
-                // e o player fica em tela preta.
-                if (!window._piSeekRestored && v.readyState >= 3) {
-                  try {
-                    var seekPos = sessionStorage.getItem('_pi_avsync_seek_pos');
-                    if (seekPos) {
-                      var savedRestore = null;
-                      try { savedRestore = JSON.parse(seekPos); } catch(e) {}
-                      // Legado (número solto), outro título ou velho
-                      // demais: descarta sem seek — nunca vaza entre títulos.
-                      var restoreValid = savedRestore && typeof savedRestore === 'object' &&
-                        savedRestore.identity === piAvsyncIdentity() &&
-                        typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000;
-                      var pos = restoreValid ? parseFloat(savedRestore.pos) : NaN;
-                      if (pos > 1 && !isNaN(pos)) {
-                        // Retry até 5x (a cada 60ms pelo setInterval): espera artInstance ficar pronto
-                        if (window._piSeekRetries === undefined) window._piSeekRetries = 0;
-                        window._piSeekRetries++;
-                        try {
-                          var seeked = false;
-                          if (window.artInstance && typeof window.artInstance.seek === 'number') {
-                            window.artInstance.seek = pos;
-                            seeked = true;
-                          } else if (window.artInstance && typeof window.artInstance.currentTime !== 'undefined') {
-                            window.artInstance.currentTime = pos;
-                            seeked = true;
-                          } else {
-                            v.currentTime = pos;
-                            seeked = true;
-                          }
-                          if (seeked) {
-                            console.warn('[A/V Sync v2] Restaurando posição após reload:', pos, 's (readyState=' + v.readyState + ', retry #' + window._piSeekRetries + ')');
-                            // Dispara play logo depois (HLS pode precisar do play pra requisitar segmentos da posição)
-                            if (!piUserPaused) { try { v.play().catch(function(err){ if (!err || err.name !== "NotAllowedError") return; v.muted = true; v.play().then(function(){ try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} }).catch(function(){}); }); } catch(e) {} }
-                            // Marca como restaurado e limpa sessionStorage
-                            sessionStorage.removeItem('_pi_avsync_seek_pos');
-                            window._piSeekRestored = true;
-                            // Restore aplicado vence o ?t= inicial.
-                            window._piAvsyncRestoreApplied = true;
-                          }
-                        } catch(e) {
-                          console.warn('[A/V Sync v2] Erro no seek de restore:', e?.message || e);
-                          // Se falhou 5x, desiste
-                          if (window._piSeekRetries >= 5) {
-                            sessionStorage.removeItem('_pi_avsync_seek_pos');
-                            window._piSeekRestored = true;
-                          }
-                        }
-                      } else {
-                        // Posição inválida, remove
-                        sessionStorage.removeItem('_pi_avsync_seek_pos');
-                        window._piSeekRestored = true;
-                      }
-                    }
-                  } catch(e) {}
-                }
+                applyAvsyncRestore(v);
 
                 // Posiciona no ?t= antes do play audível (uma vez;
                 // SEEK da skin/restore do AV Sync têm precedência).
@@ -1122,7 +1148,7 @@ const router = Router();
                 // Se já possui duração válida ou está reproduzindo, envia status e estabiliza
                 if ((v.duration > 0 && !isNaN(v.duration)) || v.currentTime > 0 || !v.paused) {
                   sendPlayerStatus(v);
-                  if (!v.paused) {
+                  if (!v.paused && !piRestoreHeld) {
                     clearInterval(autoStartTimer);
                     return;
                   }
@@ -1317,6 +1343,9 @@ const router = Router();
             }
 
             function doSkipIntro(seconds) {
+              // Skip/undo é seek explícito: vence ?t= e restore pendentes.
+              piExplicitSeekReceived = true;
+              piInitialSeekDone = true;
               var sec = Number(seconds) !== undefined && !isNaN(Number(seconds)) ? Number(seconds) : (skipDurationSeconds || 40);
               var video = getVideoElement();
               if (video) {
@@ -1338,13 +1367,17 @@ const router = Router();
                   introSkippedForCurrentVideo = true;
                 }
 
-                try {
-                  window.parent.postMessage({ 
-                    type: "WATCHPLAY_INTRO_SKIPPED", 
-                    seconds: sec, 
-                    newTime: targetTime 
-                  }, "*");
-                } catch(e) {}
+                // Undo (sec<=0) não é skip: emitir INTRO_SKIPPED fazia a
+                // skin tratar o desfazer como novo pulo de abertura.
+                if (sec > 0) {
+                  try {
+                    window.parent.postMessage({
+                      type: "WATCHPLAY_INTRO_SKIPPED",
+                      seconds: sec,
+                      newTime: targetTime
+                    }, "*");
+                  } catch(e) {}
+                }
               }
             }
 
@@ -1450,7 +1483,7 @@ const router = Router();
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -1458,7 +1491,7 @@ const router = Router();
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -1673,9 +1706,10 @@ const router = Router();
             setInterval(function() {
               var v = getVideoElement();
               if (v) {
-                // Rede de segurança do ?t=: o autoStart pode encerrar
-                // (play) antes dos metadados; aqui o seek inicial
-                // ainda pousa uma vez, sem rewind se já passou dele.
+                // Rede de segurança do ?t=/restore: o autoStart pode
+                // encerrar (play) antes de readyState>=3; aqui restore
+                // e seek inicial ainda pousam, sem rewind indevido.
+                applyAvsyncRestore(v);
                 applyInitialResumeSeek(v);
                 sendPlayerStatus(v);
                 if (!v.paused) {
@@ -1687,6 +1721,10 @@ const router = Router();
             ['play', 'pause', 'playing', 'timeupdate', 'waiting', 'stalled', 'seeking', 'seeked', 'volumechange', 'ratechange', 'loadedmetadata', 'canplay'].forEach(function(evtName) {
               document.addEventListener(evtName, function(e) {
                 if (e.target && (e.target.tagName === 'VIDEO' || e.target.nodeName === 'VIDEO')) {
+                  if (evtName === 'canplay') {
+                    applyAvsyncRestore(e.target);
+                    applyInitialResumeSeek(e.target);
+                  }
                   sendPlayerStatus(e.target);
                 }
               }, true);
@@ -1913,7 +1951,7 @@ const router = Router();
                       consecutiveFailedHeals++; // NOVO v2: incrementa contador antes do heal
 
                       try {
-                        var hls = (window.artInstance && window.artInstance.hls) || window.hls;
+                        var hls = (window.artInstance && window.artInstance.hls) || window.__lastHlsInstance;
                         if (hls && typeof hls.recoverMediaError === 'function') {
                           try { hls.recoverMediaError(); } catch(he) {}
                         }
@@ -2174,7 +2212,10 @@ const router = Router();
     res.once("finish", releaseSlot);
 
     const controller = new AbortController();
-    req.once("close", () => controller.abort());
+    // res 'close', NÃO req 'close': GET sem body emite req close assim
+    // que o pedido é lido (Node 16+), abortando o upstream saudável.
+    // Só aborta se a resposta ainda não terminou (cliente foi embora).
+    res.once("close", () => { if (!res.writableEnded) controller.abort(); });
     const referer = pageUrl && isWatchProxyEntryUrl(pageUrl) ? pageUrl : "https://v2.watchplay.shop/";
 
     // Deadline de HEADERS ~15s + idle de corpo ~15s: upstream que nunca

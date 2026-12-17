@@ -81,12 +81,13 @@ router.get("/api/iptv/:channelId", async (req, res) => {
     // Constrói a URL fresca
     const streamUrl = `${base}/${channelId}.m3u8`;
 
-    // Força o protocolo correto no redirect absoluto para evitar que o Express herde HTTPS via proxy local
-    const protocol = process.env.NODE_ENV === "production" ? "https" : "http";
-    const host = req.get("host") || "localhost:3000";
+    // Location RELATIVO (mesmo fix do externalRoutes): absoluto com
+    // https forçado em produção quebrava cliente interno em HTTP puro
+    // (Sentinela em 127.0.0.1:3000 recebia TLS numa porta HTTP) e
+    // dependia do Host. Relativo resolve contra a origem já usada.
     const params = new URLSearchParams({ url: streamUrl, sig: signProxyUrl(streamUrl) });
     res.setHeader("Cache-Control", "no-store");
-    res.redirect(`${protocol}://${host}/api/live-stream-proxy?${params.toString()}`);
+    res.redirect(302, `/api/live-stream-proxy?${params.toString()}`);
   } catch (e: any) {
     if (e instanceof XtreamNotConfiguredError) {
       return res.status(503).json({ success: false, error: "Canais Xtream indisponíveis: provedor não configurado no servidor." });

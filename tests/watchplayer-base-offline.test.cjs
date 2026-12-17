@@ -303,10 +303,28 @@ test('11: SEEK explícito e restore do AV Sync vencem o t', () => {
   explicit.applyInitialResumeSeek(v1);
   assert.equal(v1.currentTime, 0);
 
+  // Restore pendente vence o t MAS não marca done (auditoria 10,
+  // item 2): marcar done aqui era o bug — se o restore fosse
+  // descartado, ninguém posicionava e voltava a 0:00.
   const restoreRaw = JSON.stringify({ pos: 300, identity: 'url:alvo', at: Date.now() });
   const restore = loadInitialSeek({ t: 120, restoreRaw });
   const v2 = fakeVideo();
   restore.applyInitialResumeSeek(v2);
   assert.equal(v2.currentTime, 0, 'restore mais recente posiciona, não o t');
+  assert.equal(restore.done(), false, 'pending não encerra o seek inicial');
+
+  // Restore descartado (some do sessionStorage): o ?t= ainda posiciona.
+  restore.context.sessionStorage.getItem = () => null;
+  restore.applyInitialResumeSeek(v2);
+  assert.equal(v2.currentTime, 120, 'restore descartado: ?t= posiciona');
   assert.equal(restore.done(), true);
+
+  // Restore aplicado (_piAvsyncRestoreApplied): aí sim encerra sem
+  // seekar pro t por cima da posição restaurada.
+  const applied = loadInitialSeek({ t: 120, restoreRaw });
+  const v3 = fakeVideo({ currentTime: 300 });
+  applied.context.window._piAvsyncRestoreApplied = true;
+  applied.applyInitialResumeSeek(v3);
+  assert.equal(v3.currentTime, 300, 'restore aplicado vence o t');
+  assert.equal(applied.done(), true);
 });

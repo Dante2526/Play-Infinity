@@ -1504,7 +1504,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
         if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
       }
 
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
 
       if (d.type === "SKIP_INTRO" && v) {
 
@@ -1529,7 +1529,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "UNMUTE" && v) v.muted = false;
 
-      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (d.volume > 0 && !d.preserveMuted) v.muted = false; sendStatus(); }
+      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); sendStatus(); }
 
       if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
       if (d.type === "REQUEST_STATUS") sendStatus();

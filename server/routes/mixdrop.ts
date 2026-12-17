@@ -550,7 +550,10 @@ const router = Router();
                 }
               });
               try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {}
-              art.on("ready", function() { try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {} });
+              // ready NÃO força volume=1 por cima de SET_VOLUME já
+              // recebido (restore do volume salvo chegava antes do
+              // ready e era sobrescrito p/ 1).
+              art.on("ready", function() { if (!window.__piMixdropVolumeSet) { try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {} } });
               ${buildPlayerAudioNormalizerScript('art.video || document.querySelector("video")')}
 
               window.artInstance = art;
@@ -1058,7 +1061,7 @@ const router = Router();
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { this.mode = 'showing'; }); }
+                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
                           }
                       }
                       return;
@@ -1066,7 +1069,7 @@ const router = Router();
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
                       var tr = document.getElementById('playinfinity-subtitle');
                       if (tr) {
-                          tr.mode = e.data.show ? 'showing' : 'hidden';
+                          if (tr.track) tr.track.mode = e.data.show ? 'showing' : 'hidden';
                       }
                       return;
                   }
@@ -1148,7 +1151,13 @@ const router = Router();
                   case "SEEK":
                   case "SEEK_ABSOLUTE":
                   case "SEEK_RELATIVE":
-                    var t = e.data.type === "SEEK_RELATIVE" && typeof e.data.seconds === "number"
+                    // SEEK_RELATIVE encadeado (±10s repetido): skin manda
+                    // e.data.time com o alvo otimista acumulado; usar só
+                    // currentTime+seconds perdia os toques em sequência
+                    // (seek ainda não pousou). time vence quando presente.
+                    var t = e.data.type === "SEEK_RELATIVE" && typeof e.data.time === "number" && isFinite(e.data.time)
+                      ? e.data.time
+                      : e.data.type === "SEEK_RELATIVE" && typeof e.data.seconds === "number"
                       ? (v.currentTime || 0) + e.data.seconds
                       : (typeof e.data.time === "number" ? e.data.time : e.data.targetTime);
                     if (typeof t === "number" && isFinite(t)) {
@@ -1174,12 +1183,15 @@ const router = Router();
                   case "SET_VOLUME":
                     if (typeof e.data.volume === "number") {
                       var volVal = Math.max(0, Math.min(1, e.data.volume));
+                      window.__piMixdropVolumeSet = true;
                       if (art) {
                         art.volume = volVal;
-                        if (volVal > 0 && !e.data.preserveMuted) art.muted = false;
+                        // Volume 0 manual muta; preserveMuted (restore
+                        // automático) não desmuta nem muta.
+                        if (!e.data.preserveMuted) art.muted = (volVal === 0);
                       } else if (v) {
                         v.volume = volVal;
-                        if (volVal > 0 && !e.data.preserveMuted) v.muted = false;
+                        if (!e.data.preserveMuted) v.muted = (volVal === 0);
                       }
                       sendStatus();
                     }

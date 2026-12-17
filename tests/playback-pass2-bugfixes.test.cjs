@@ -61,12 +61,15 @@ test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef
   assert.match(skin, /if \(prev\.muted && next > 0\) \{\s*sendCommand\(\{ type: "SET_MUTED", muted: false \}\);/);
   assert.match(skin, /activeDrawerEpisodeRef\.current\?\.scrollIntoView\(\{ block: 'center' \}\)/);
 
+  // Novo modelo (auditoria 10): SET_VOLUME manual define
+  // muted = (vol === 0) atrás de !preserveMuted — volume 0 muta,
+  // >0 desmuta; restore automático não mexe no muted.
   const byse = read('server/services/byse/core.ts');
-  assert.match(byse, /if \(d\.type === "SET_VOLUME"[\s\S]{0,140}if \(d\.volume > 0 && !d\.preserveMuted\) v\.muted = false/);
+  assert.match(byse, /if \(d\.type === "SET_VOLUME"[\s\S]{0,200}if \(!d\.preserveMuted\) v\.muted = \(Math\.max\(0, Math\.min\(1, d\.volume\)\) === 0\)/);
 
   const mixdrop = read('server/routes/mixdrop.ts');
-  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,360}if \(volVal > 0 && !e\.data\.preserveMuted\) art\.muted = false/);
+  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,600}if \(!e\.data\.preserveMuted\) art\.muted = \(volVal === 0\)/);
 
   const scrapers = read('server/routes/animeStreamRoutes.ts');
-  assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(volNext > 0 && !e\.data\.preserveMuted\) art\.muted = false/);
+  assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(!e\.data\.preserveMuted\) art\.muted = \(volNext === 0\)/);
 });
