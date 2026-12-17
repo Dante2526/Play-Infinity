@@ -7,24 +7,63 @@ on:
       - main
       - master
 
-# Publicação serializada: nunca dois builds publicando ao mesmo tempo.
-# cancel-in-progress: false = o run em andamento termina (publica) e o
-# pendente roda depois; um pendente mais novo substitui o pendente antigo.
-# Assim um APK velho nunca sobrescreve um novo já publicado. O guard de
-# SHA no passo de publicação cobre ainda o caso de a main ter avançado
-# durante o build (run velho não publica; o run novo publica).
-concurrency:
-  group: android-release
-  cancel-in-progress: false
+# Trava inteligente: o app é Capacitor com server.url remoto
+# (capacitor.config.ts) — o WebView carrega o site, então mudança
+# web/servidor chega ao app instalado sem novo APK/AAB. O job
+# "decide" classifica o push (scripts/android-build-needed.cjs) e o
+# build só roda se a mudança for nativa/empacotada. Disparo manual
+# (workflow_dispatch) sempre builda. Na dúvida, builda (fail-safe).
 
 permissions:
   contents: read
 
 jobs:
+  decide:
+    name: Precisa de Android novo?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.trava.outputs.needed }}
+      reason: ${{ steps.trava.outputs.reason }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          # Histórico pra diff before..after do push.
+          fetch-depth: 0
+
+      - name: Classificar a mudança
+        id: trava
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ ! -f scripts/android-build-needed.cjs ]; then
+            # Script ainda não chegou na main: fail-safe, builda.
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "reason=trava ainda não está na main (fail-safe: builda)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/android-build-needed.cjs \
+            --event "$EVENT_NAME" \
+            --before "$BEFORE_SHA" \
+            --after "$GITHUB_SHA"
+
   build:
     name: Build Android Packages (AAB + APK)
+    needs: decide
+    if: needs.decide.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Publicação serializada: nunca dois builds publicando ao mesmo
+    # tempo. Fica no job (não no workflow) pra run pulado pela trava
+    # não segurar a fila. cancel-in-progress: false = o build em
+    # andamento termina (publica) e o pendente roda depois; um
+    # pendente mais novo substitui o pendente antigo. O guard de SHA
+    # no passo de publicação cobre a main avançar durante o build.
+    concurrency:
+      group: android-release
+      cancel-in-progress: false
 
     steps:
       - name: Checkout Code
@@ -44,7 +83,8 @@ jobs:
       - name: Gate — tipos e suíte completa de testes
         # Mesmo gate do deploy: Android não builda/publica código que
         # não passou em lint+testes (inclui tests/android-version.test.cjs,
-        # que confere versionCode/versionName vs package.json).
+        # que confere versionCode/versionName — versão web pode estar
+        # à frente da nativa; código nunca desce).
         timeout-minutes: 12
         run: |
           npm run lint
@@ -114,13 +154,14 @@ jobs:
           name: app-release-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
+          # Retenção curta: artefato acumulado estourou a cota da
+          # conta e derrubou o upload (v1.5.94/v1.5.95). 7 dias é
+          # tempo de sobra pra baixar e subir na Play Console.
+          retention-days: 7
 
-      - name: Upload APK (Instalação Direta)
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
+      # Sem artefato APK: ele já é publicado direto na VPS no passo
+      # seguinte (instalação direta). Artefato duplicado só comia
+      # cota — metade do volume por run.
 
       - name: 🚀 Publicar APK Direto na VPS Oracle
         env:
