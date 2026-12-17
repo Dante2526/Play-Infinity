@@ -69,7 +69,11 @@ test('README, .env.example e package.json alinhados', () => {
   const gradle = read('android/app/build.gradle');
   const versionName = gradle.match(/versionName\s+"([^"]+)"/)?.[1];
   assert.ok(versionName, 'versionName do Android deve existir');
-  assert.equal(pkg.version, versionName);
+  // Trava Android: versão web avança sem novo APK (Capacitor carrega
+  // site remoto); versionName nunca à frente da web, pode ficar atrás
+  // até o próximo build Android acompanhar a versão vigente.
+  const cmp = versionName.split('.').map(Number).reduce((acc, n, i) => acc || n - Number(pkg.version.split('.')[i]), 0);
+  assert.ok(cmp <= 0, `versionName ${versionName} à frente da versão web ${pkg.version}`);
 });
 
 test('Xtream sem env: rotas respondem 503 sem vazar detalhe', async (t) => {

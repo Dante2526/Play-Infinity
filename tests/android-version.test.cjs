@@ -1,8 +1,15 @@
-// Versão Android consistente, sem rede: versionName do Gradle tem que
-// ser a versão do package.json e o versionCode tem que acompanhar o bump
-// (Play Console rejeita versionCode repetido; APK publicado na VPS com
-// código velho não atualiza por cima). Antes nada verificava isso —
-// esquecer o versionCode só aparecia na hora de subir pra loja.
+// Versão Android consistente, sem rede — com a trava inteligente
+// do Build Android (scripts/android-build-needed.cjs), nem todo
+// envio gera APK/AAB: o app Capacitor carrega o site remoto, então
+// versão web (package.json) avança sem mexer no app instalado.
+// Regras que continuam valendo:
+//   - versionName (gradle) é semver e nunca fica À FRENTE da versão
+//     web; quando um build Android disparar, ele sobe para a versão
+//     web vigente.
+//   - versionCode só sobe quando Android builda, sempre maior que o
+//     último já gerado (Play Console rejeita código repetido; APK na
+//     VPS com código velho não atualiza por cima). Piso abaixo =
+//     último código gerado; ao bumpar, suba o piso junto.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,29 +19,36 @@ const root = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const gradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
 
+// Último versionCode gerado (v1.5.95). Nunca reutilizar nem descer.
+const VERSION_CODE_FLOOR = 227;
+
 function gradleValue(re, label) {
   const m = re.exec(gradle);
   assert.ok(m, `${label} não encontrado em android/app/build.gradle`);
   return m[1];
 }
 
-test('versionName (gradle) == version (package.json), semver válido', () => {
+function semver(v, label) {
+  assert.match(v, /^\d+\.\d+\.\d+$/, `${label} deve ser semver x.y.z (veio ${v})`);
+  return v.split('.').map(Number);
+}
+
+test('versionName (gradle) é semver e não passa da versão web', () => {
   const versionName = gradleValue(/versionName\s+"([^"]+)"/, 'versionName');
-  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'package.json version deve ser semver x.y.z');
-  assert.equal(versionName, pkg.version,
-    'bump de versão tem que mexer nos dois: package.json e android/app/build.gradle');
+  const native = semver(versionName, 'versionName');
+  const web = semver(pkg.version, 'package.json version');
+  const cmp = native[0] - web[0] || native[1] - web[1] || native[2] - web[2];
+  assert.ok(
+    cmp <= 0,
+    `versionName ${versionName} à frente da versão web ${pkg.version} — bump nativo tem que acompanhar a web vigente, nunca passar dela`,
+  );
 });
 
-test('versionCode é inteiro positivo e acompanha a convenção da série 1.5.x', () => {
+test('versionCode inteiro, nunca abaixo do último gerado', () => {
   const versionCode = Number(gradleValue(/versionCode\s+(\d+)/, 'versionCode'));
   assert.ok(Number.isInteger(versionCode) && versionCode > 0, 'versionCode inteiro > 0');
-  const [major, minor, patch] = pkg.version.split('.').map(Number);
-  // Convenção vigente (histórico: 1.5.47→179 ... 1.5.57→189): cada patch
-  // sobe o código em 1, com base 132 no 1.5.0. Se a série mudar
-  // (ex.: 1.6.0), este teste falha de propósito: defina a nova base aqui
-  // garantindo código MAIOR que o último publicado, nunca igual/menor.
-  assert.equal(`${major}.${minor}`, '1.5',
-    'série nova: atualize a base do versionCode neste teste (código sempre crescente)');
-  assert.equal(versionCode, 132 + patch,
-    `versionCode esperado ${132 + patch} para ${pkg.version} (veio ${versionCode}) — esqueceu de bumpar o gradle?`);
+  assert.ok(
+    versionCode >= VERSION_CODE_FLOOR,
+    `versionCode ${versionCode} abaixo do piso ${VERSION_CODE_FLOOR} (último gerado) — Play Console rejeita e APK não atualiza por cima`,
+  );
 });
