@@ -281,9 +281,9 @@ export function HomePage({
     return subscribeAvailabilitySnapshot(() => setAvailabilitySnapshotVersion(getAvailabilitySnapshotVersion()));
   }, []);
   const [heroIndex, setHeroIndex] = useState<number>(0);
-  // Perfil criança: catálogo filtrado por classificação indicativa
-  // (quando o TMDB informa) + heurísticas da Área Kids. Histórico/
-  // continuar assistindo já são do próprio perfil, sem filtro extra.
+  // Perfil criança: catálogo só com classificação indicativa conhecida
+  // até 12 (sem classificação não entra, decisão do dono 2026-12-16) +
+  // heurísticas da Área Kids.
   const [kidsProfile, setKidsProfile] = useState<boolean>(() => isKidsProfileActive());
   useEffect(() => {
     const syncKids = () => setKidsProfile(isKidsProfileActive());

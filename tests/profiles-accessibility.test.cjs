@@ -33,7 +33,7 @@ const scope = loadProduction(
     'DEFAULT_PROFILE_ID', 'PROFILES_STORAGE_KEY', 'KIDS_MAX_CERTIFICATION_AGE',
     'sanitizeProfileId', 'isDefaultProfile', 'scopedStorageKey',
     'defaultStorage', 'readActiveProfileId', 'certificationAge',
-    'extractTmdbCertification', 'KIDS_BLOCKED_GENRE_IDS', 'KIDS_BLOCKED_GENRE_NAMES', 'isAllowedForKids',
+    'extractTmdbCertification', 'knownKidsCertificationAge', 'isAllowedForKids',
   ],
   { localStorage: global.localStorage },
 );
@@ -141,14 +141,20 @@ test('classificação TMDB: BR primeiro, US fallback, idades BR/US', () => {
   assert.equal(scope.certificationAge('NR'), null);
 });
 
-test('perfil criança: teto 12 com classificação; sem ela, gênero adulto fora', () => {
+test('perfil criança: teto 12 com classificação; sem ela, fora (decisão 2026-12-16)', () => {
   assert.equal(scope.isAllowedForKids({ certification: 'L', genres: ['Animação'] }), true);
   assert.equal(scope.isAllowedForKids({ certification: '12', genres: ['Aventura'] }), true);
   assert.equal(scope.isAllowedForKids({ certification: '14', genres: ['Aventura'] }), false);
   assert.equal(scope.isAllowedForKids({ certification: '18' }), false);
   assert.equal(scope.isAllowedForKids({ adult: true, certification: 'L' }), false);
-  // Sem classificação no TMDB: não esvazia o catálogo, mas terror/crime sai.
-  assert.equal(scope.isAllowedForKids({ genres: ['Animação', 'Família'] }), true);
+  // Sem classificação no TMDB: NÃO entra, mesmo gênero infantil.
+  assert.equal(scope.isAllowedForKids({ genres: ['Animação', 'Família'] }), false);
+  assert.equal(scope.isAllowedForKids({ genre_ids: [16, 10751] }), false);
+  // Rating curado em formato de classificação conta; nota TMDB não.
+  assert.equal(scope.isAllowedForKids({ rating: 'L', genres: ['Animação'] }), true);
+  assert.equal(scope.isAllowedForKids({ rating: '16' }), false);
+  assert.equal(scope.isAllowedForKids({ rating: '7.9 ★', genres: ['Animação'] }), false);
+  assert.equal(scope.isAllowedForKids({ rating: '7.9', genres: ['Animação'] }), false);
   assert.equal(scope.isAllowedForKids({ genres: ['Terror'] }), false);
   assert.equal(scope.isAllowedForKids({ genre_ids: [80] }), false);
   assert.equal(scope.isAllowedForKids(null), false);

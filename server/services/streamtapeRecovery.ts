@@ -78,10 +78,26 @@ export function createStreamtapeRecovery(video: HTMLVideoElement, options: {
         fileId = data.fileId; tried.add(fileId);
       }
       if (!current()) return;
+      const savedRate = video.playbackRate || 1;
+      const savedVolume = typeof video.volume === 'number' ? video.volume : 1;
+      const savedMuted = !!video.muted;
       video.addEventListener('loadedmetadata', () => {
         if (!current()) return;
         video.currentTime = target;
-        if (wantsPlay) video.play().catch(() => {});
+        try {
+          video.playbackRate = savedRate;
+          video.volume = savedVolume;
+          if (savedMuted) video.muted = true;
+        } catch (e) {}
+        if (wantsPlay) {
+          video.play().catch((err) => {
+            if (!err || err.name !== 'NotAllowedError') return;
+            video.muted = true;
+            video.play().then(() => {
+              try { window.parent.postMessage({ type: 'WATCHPLAY_AUTOPLAY_MUTED' }, '*'); } catch (e) {}
+            }).catch(() => {});
+          });
+        }
         else { clearTimeout(timer); recovering = false; }
       }, { once: true });
       resolving = false;

@@ -194,9 +194,9 @@ test('12 sync-stale: guest nunca recebe probe/nudge/fallback', () => {
   }
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /guest: watchPartyGuestRef\.current/);
-  assert.match(skin, /if \(!isSyncStale \|\| watchPartyGuest\)/);
+  assert.match(skin, /if \(!isSyncStale \|\| watchPartyGuest \|\| activeServerKey === "srv_download"\)/);
   // Healers irmaos com guard guest.
-  assert.match(skin, /if \(watchPartyGuestRef\.current\) return;\n\s+if \(reasonStr\.includes\("frame_freeze"\)\)/);
+  assert.match(skin, /if \(watchPartyGuestRef\.current \|\| activeServerKeyRef\.current === "srv_download"\) return;\n\s+if \(reasonStr\.includes\("frame_freeze"\)\)/);
   assert.match(skin, /const performSeekRecovery = useCallback\(\(state: OptimisticSeekState\) => \{\n\s+if \(watchPartyGuestRef\.current\) return;/);
 });
 

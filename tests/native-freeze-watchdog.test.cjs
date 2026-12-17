@@ -27,7 +27,7 @@ test('native: PLAY/TOGGLE durante resumeSeekPending guardam intencao pro seeked'
   assert.match(src, /if \(resumeSeekPending\) \{ resumePlayIntent = true; sendStatus\(\); return; \}/);
   assert.match(src, /if \(resumeSeekPending\) \{ resumePlayIntent = !resumePlayIntent; \}/);
   assert.match(src, /resumePlayIntent = false;\s*\n\s*video\.pause\(\);/);
-  assert.equal((src.match(/if \(resumePlayIntent\) video\.play\(\)/g) || []).length, 2);
+  assert.equal((src.match(/if \(resumePlayIntent\) playOrMutedFallback\(\)/g) || []).length, 2);
 });
 
 test('skin: auto-healer por faixa+flag de estagio, sem igualdade exata', () => {

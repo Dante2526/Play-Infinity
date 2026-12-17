@@ -52,11 +52,11 @@ test('3: resolve sempre que nao-direto (sem gate WatchPlay), live fora', () => {
 });
 
 test('5: SET_VOLUME >0 desmuta nos dois wrappers; volume clampado', () => {
-  assert.equal((vip.match(/if \(vol > 0\) \{/g) || []).length, 2);
+  assert.equal((vip.match(/if \(vol > 0 && !e\.data\.preserveMuted\) \{/g) || []).length, 2);
   assert.equal((vip.match(/var vol = Math\.max\(0, Math\.min\(1, e\.data\.volume\)\);/g) || []).length, 2);
   // Artplayer: art + video; fallback: artInstance + video.
-  assert.match(vip, /if \(vol > 0\) \{\s*\n\s*if \(art\) art\.muted = false;\s*\n\s*if \(v\) v\.muted = false;/);
-  assert.match(vip, /if \(vol > 0\) \{[\s\S]{0,200}v\.muted = false;/);
+  assert.match(vip, /if \(vol > 0 && !e\.data\.preserveMuted\) \{\s*\n\s*if \(art\) art\.muted = false;\s*\n\s*if \(v\) v\.muted = false;/);
+  assert.match(vip, /if \(vol > 0 && !e\.data\.preserveMuted\) \{[\s\S]{0,200}v\.muted = false;/);
   // NaN nao passa (setter de volume lancaria e mataria o sendStatus).
   assert.equal((vip.match(/isFinite\(e\.data\.volume\)/g) || []).length, 2);
 });

@@ -344,7 +344,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getEpisodeResume, getPlaybackHistory, getSavedEpisodeResume, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { isKidsProfileActive } from "../services/profiles";
-import { certificationAge, extractTmdbCertification, isAllowedForKids, PROFILES_UPDATED_EVENT, readActiveProfileId, readActiveProfileKind, resolveKidsPlaybackGate } from "../services/profileScope";
+import { certificationAge, extractTmdbCertification, isAllowedForKids, knownKidsCertificationAge, PROFILES_UPDATED_EVENT, readActiveProfileId, readActiveProfileKind, resolveKidsPlaybackGate } from "../services/profileScope";
 import {
   findHistoryEntry,
   formatRemainingTime,
@@ -1053,7 +1053,7 @@ export function DetailsPage({
 
   // Perfil criança: classificação TMDB acima do teto bloqueia a
   // reprodução aqui (mesmo se chegou por link/busca). Sem classificação
-  // conhecida, não bloqueia só por ausência de dado.
+  // conhecida após o TMDB assentar, bloqueia (decisão do dono 2026-12-16).
   const [kidsProfile, setKidsProfile] = useState<boolean>(() => isKidsProfileActive());
   useEffect(() => {
     const syncKids = () => setKidsProfile(isKidsProfileActive());
@@ -1061,7 +1061,7 @@ export function DetailsPage({
     return () => window.removeEventListener(PROFILES_UPDATED_EVENT, syncKids);
   }, []);
   const certification = extractTmdbCertification(tmdbDetails) || item.certification || null;
-  const certificationYears = certificationAge(certification);
+  const certificationYears = certificationAge(certification) ?? knownKidsCertificationAge(item);
   // Mesmo critério das fileiras/busca (classificação >12, adult, gênero
   // adulto e heurística kids) + janela pending: sem classificação
   // conhecida e com o TMDB ainda a caminho, play/download/cast/trailer
@@ -1071,6 +1071,7 @@ export function DetailsPage({
     allowedByMetadata:
       isAllowedForKids({
         certification,
+        rating: item.rating,
         adult: tmdbDetails?.adult === true || item.adult === true,
         genres: (Array.isArray(item.genres) && item.genres.length > 0
           ? item.genres

@@ -65,6 +65,9 @@ function makePlayer() {
     setTimeout(fn, ms) { const id = ++timerSeq; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     startHls() {},
+    // Definido no wrapper real (core.ts); a renovação injetada chama
+    // ele em vez de v.play().catch cego (item 9-BYSE).
+    playOrMutedFallback() { v.play(); },
     fetch() {
       fetchCalls++;
       const n = fetchCalls;

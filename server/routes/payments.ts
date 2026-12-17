@@ -15,6 +15,36 @@ export const getAsaasHeaders = () => ({
 export const getAsaasBaseUrl = () => process.env.ASAAS_ENVIRONMENT === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3";
 
 export const CREDIT_CARD_DISCOUNT = 1.00;
+export const STANDARD_MONTHLY_PRICE = 13.00;
+export const PLUS_MONTHLY_PRICE = 17.00;
+export const LEGACY_MONTHLY_PRICE = 9.90;
+
+/** Valor mensal do Plus no método: R$ 17 Pix / R$ 16 cartão (desconto R$ 1). */
+export function plusMonthlyValue(billingType: string): number {
+  return billingType === "CREDIT_CARD"
+    ? PLUS_MONTHLY_PRICE - CREDIT_CARD_DISCOUNT
+    : PLUS_MONTHLY_PRICE;
+}
+
+export function parseFeeValue(raw: any): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string") {
+    const parsed = Number(raw.includes(",")
+      ? raw.replace(/\./g, "").replace(",", ".")
+      : raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+export function isVitalicioData(user: any): boolean {
+  const tipo = String(user?.tipoAcesso || user?.accessType || "").toLowerCase();
+  if (tipo === "vitalicio" || tipo === "vitalício") return true;
+  const expMs = new Date(user?.dataExpiracao || user?.expirationDate || 0).getTime();
+  return Number.isFinite(expMs) && new Date(expMs).getUTCFullYear() >= 2099;
+}
+
+const roundMoney = (value: number) => Number(value.toFixed(2));
 
 // ---------------------------------------------------------------------------
 // Helpers compartilhados: autenticação, doc do usuário e crédito de pagamento
@@ -170,6 +200,12 @@ export async function applyConfirmedAsaasPayment(
               : user.valorMensalidade === 9.9
                 ? "9,90"
                 : "13,00";
+      // Upgrade Plus pago cuja subida da recorrência ainda não sincronizou
+      // (PUT falhou): a renovação pode cair no valor base uma vez — o
+      // cliente já pagou a diferença e não perde o Plus por falha nossa;
+      // a reconciliação segue tentando subir a recorrência p/ o Plus.
+      const keepPlus = !isPlus && user.plano === "plus" && !!user.plusUpgradeSyncPending;
+      const effectivePlus = isPlus || keepPlus;
       const entryId = `asaas_${realPayment.id}`;
       if (!prevHistory.some((e: any) => e && e.id === entryId)) {
         prevHistory.push({
@@ -180,7 +216,7 @@ export async function applyConfirmedAsaasPayment(
           date: paidDate.toISOString(),
           monthKey: paidMonthKey,
           expirationDate: newExpIso,
-          plan: isPlus ? "plus" : "mensal",
+          plan: effectivePlus ? "plus" : "mensal",
           amount: amountStr,
           note:
             historyType === "first_subscription"
@@ -204,8 +240,8 @@ export async function applyConfirmedAsaasPayment(
         asaasPaymentDate: paidDate.toISOString(),
         dataPagamento: paidDate.toISOString(),
         dataExpiracao: newExpIso,
-        plano: isPlus ? "plus" : "standard",
-        ...(isPlus ? { valorMensalidade: 17.00, valor: "17,00" } : {}),
+        plano: effectivePlus ? "plus" : "standard",
+        ...(effectivePlus ? { valorMensalidade: 17.00, valor: "17,00" } : {}),
         ...(clearCancellation ? {
           subscriptionCancelledAt: null,
           subscriptionCancelAtPeriodEnd: false,
@@ -223,6 +259,603 @@ export async function applyConfirmedAsaasPayment(
     transaction.set(paymentRef, { paidApplied: true, status: currentStatus }, { merge: true });
   });
   return { credited };
+}
+
+// ---------------------------------------------------------------------------
+// Upgrade Plus no meio do ciclo (decisão do dono, 2026-12-16): quem já pagou
+// o ciclo base paga SÓ a diferença p/ o Plus — base R$ 13→Plus R$ 17 = R$ 4
+// no Pix; cartão R$ 12→R$ 16 = R$ 4; legado R$ 9,90→R$ 17 = R$ 7,10 (cartão
+// R$ 8,90→R$ 16 = R$ 7,10). Desenho:
+//  - cobrança AVULSA no Asaas (POST /payments, externalReference
+//    `${uid}|PLUS_UPGRADE`), no MESMO método da assinatura atual — trocar de
+//    método no meio do ciclo misturaria preços (Pix→cartão seria R$ 3) e o
+//    cartão novo não poderia ser gravado na recorrência via webhook;
+//  - Plus só ativa após pagamento CONFIRMADO (webhook/reconciliação/cartão
+//    síncrono, mesma regra idempotente asaasPayments/{id});
+//  - vencimento original intacto: não empilha mês, não reseta ciclo, não
+//    mexe em asaasPaymentId/asaasPaymentDate (âncoras da renovação);
+//  - a recorrência só sobe p/ o valor Plus DEPOIS do pagamento (PUT com
+//    updatePendingPayments): recusado/expirado não quebra o plano base nem
+//    faz o próximo ciclo cobrar Plus de quem não virou Plus. Se o PUT
+//    falhar, plusUpgradeSyncPending fica marcado e a reconciliação retenta;
+//  - vitalício já tem tudo (nada a cobrar); sem período vigente não é meio
+//    de ciclo — vale o fluxo normal de assinatura Plus cheia.
+// ---------------------------------------------------------------------------
+
+/** Busca ou cria o cliente Asaas pelo e-mail da conta autenticada. */
+export async function resolveAsaasCustomer(email: string, name: any, cpfCnpj: any): Promise<string> {
+  const baseUrl = getAsaasBaseUrl();
+  const headers = getAsaasHeaders();
+  const cusRes = await fetch(`${baseUrl}/customers?email=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(15000), headers });
+  if (cusRes.status === 401) throw new Error("Chave da API do Asaas inválida ou expirada. Verifique o arquivo .env");
+  const cusText = await cusRes.text();
+  const cusData = cusText ? JSON.parse(cusText) : {};
+  if (cusData.data && cusData.data.length > 0) return cusData.data[0].id;
+  const newCusRes = await fetch(`${baseUrl}/customers`, {
+    signal: AbortSignal.timeout(15000), method: "POST", headers,
+    body: JSON.stringify({ name: name || email, email, cpfCnpj }),
+  });
+  const newCusData = await newCusRes.json();
+  if (!newCusData.id) throw new Error("Falha ao resolver o cliente no Asaas.");
+  return newCusData.id;
+}
+
+/**
+ * Ativa o Plus de uma cobrança de diferença CONFIRMADA — fonte única da
+ * regra p/ webhook, reconciliação e cartão síncrono. Idempotente via
+ * asaasPayments/{id}; valida o valor contra a expectativa gravada na
+ * criação (fallback: diferença calculada do plano vigente); pagamento de
+ * ciclo já encerrado não concede Plus no ciclo seguinte — marca
+ * plusUpgradeRefundNeeded p/ estorno manual, sem tocar no plano base.
+ */
+export async function applyConfirmedPlusUpgradePayment(
+  db: any,
+  userRef: any,
+  realPayment: any,
+  currentStatus: string
+): Promise<{ credited: boolean }> {
+  const paidDate = new Date(realPayment.paymentDate || realPayment.confirmedDate || realPayment.clientPaymentDate || realPayment.dueDate);
+  if (!Number.isFinite(paidDate.getTime())) return { credited: false };
+  const paymentRef = userRef.collection("asaasPayments").doc(realPayment.id);
+  let credited = false;
+  await db.runTransaction(async (transaction: any) => {
+    const [userSnap, processedSnap] = await Promise.all([
+      transaction.get(userRef), transaction.get(paymentRef),
+    ]);
+    const user = userSnap.data() || {};
+    const processed = processedSnap.data() || {};
+    if (processed.paidApplied || processed.revoked) return;
+
+    const billingType = realPayment.billingType === "CREDIT_CARD" ? "CREDIT_CARD" : "PIX";
+    const targetValue = typeof processed.targetValue === "number"
+      ? processed.targetValue
+      : plusMonthlyValue(billingType);
+    const fromListValue = typeof processed.fromListValue === "number"
+      ? processed.fromListValue
+      : parseFeeValue(user.valorMensalidade ?? user.valor) ?? STANDARD_MONTHLY_PRICE;
+    const expectedAmount = typeof processed.expectedAmount === "number"
+      ? processed.expectedAmount
+      : roundMoney(targetValue - (fromListValue - (billingType === "CREDIT_CARD" ? CREDIT_CARD_DISCOUNT : 0)));
+    const paidAmount = typeof realPayment.value === "number" ? realPayment.value : NaN;
+    if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - expectedAmount) > 0.01) {
+      // Valor divergente nunca ativa Plus (nem quebra a base).
+      transaction.set(paymentRef, {
+        kind: "plus_upgrade", status: currentStatus, amountMismatch: true,
+        expectedAmount, paidAmount: Number.isFinite(paidAmount) ? paidAmount : null,
+      }, { merge: true });
+      return;
+    }
+
+    const expiryMs = new Date(user.dataExpiracao || user.expirationDate || 0).getTime();
+    const cycleExpiryMs = new Date(processed.cycleExpiry || user.dataExpiracao || 0).getTime();
+    const DAY_MS = 24 * 3600 * 1000;
+    const paidWithinCycle = !Number.isFinite(cycleExpiryMs) || cycleExpiryMs <= 0
+      || paidDate.getTime() <= cycleExpiryMs + DAY_MS;
+    if (user.plano === "plus" || !paidWithinCycle || !(expiryMs > Date.now())) {
+      // Já é Plus (pagou cheio no meio tempo) ou pagou a diferença de um
+      // ciclo que já acabou: não concede de novo nem estende vencimento;
+      // fica marcado p/ estorno manual da diferença.
+      transaction.set(paymentRef, {
+        kind: "plus_upgrade", paidApplied: true, status: currentStatus,
+        expiredCycle: !paidWithinCycle || !(expiryMs > Date.now()),
+        needsRefund: true,
+      }, { merge: true });
+      transaction.set(userRef, {
+        plusUpgradePending: null,
+        plusUpgradeRefundNeeded: {
+          paymentId: realPayment.id, amount: paidAmount, at: new Date().toISOString(),
+        },
+      }, { merge: true });
+      return;
+    }
+
+    const billingLabel = billingType === "PIX" ? "PIX pelo App (Asaas)" : "Cartão pelo App (Asaas)";
+    const prevHistory: any[] = Array.isArray(user.subscriptionHistory) ? [...user.subscriptionHistory] : [];
+    const entryId = `asaas_plus_upgrade_${realPayment.id}`;
+    if (!prevHistory.some((e: any) => e && e.id === entryId)) {
+      prevHistory.push({
+        id: entryId,
+        type: "plus_upgrade",
+        origin: "app",
+        paymentMethod: billingLabel,
+        date: paidDate.toISOString(),
+        monthKey: `${paidDate.getUTCFullYear()}-${String(paidDate.getUTCMonth() + 1).padStart(2, "0")}`,
+        expirationDate: user.dataExpiracao || user.expirationDate || undefined,
+        plan: "plus",
+        amount: paidAmount.toFixed(2).replace(".", ","),
+        note: `Upgrade p/ o Plano Plus pagando só a diferença (${billingLabel}); vencimento mantido`,
+      });
+    }
+    const subscriptionId = processed.subscriptionId || user.subscriptionId || "";
+    transaction.set(userRef, {
+      // Só o plano muda: assinatura, vencimento e âncoras de renovação
+      // (asaasPaymentId/asaasPaymentDate) ficam exatamente como estavam.
+      plano: "plus",
+      valorMensalidade: PLUS_MONTHLY_PRICE,
+      valor: "17,00",
+      plusUpgradePending: null,
+      plusUpgradePaymentId: realPayment.id,
+      plusUpgradePaidAt: paidDate.toISOString(),
+      plusUpgradeFromListValue: fromListValue,
+      plusUpgradeCycleExpiry: processed.cycleExpiry || user.dataExpiracao || null,
+      // Recorrência sobe p/ o Plus no sync (logo após, ou reconciliação).
+      // Renovação cancelada/manual não tem recorrência p/ subir.
+      plusUpgradeSyncPending: !!subscriptionId && !user.subscriptionCancelledAt,
+      subscriptionHistory: prevHistory,
+      ultimoAcesso: new Date().toISOString(),
+    }, { merge: true });
+    transaction.set(paymentRef, {
+      kind: "plus_upgrade", paidApplied: true, status: currentStatus,
+    }, { merge: true });
+    credited = true;
+  });
+  return { credited };
+}
+
+/**
+ * Sobe (ou, em estorno da diferença, desce) a recorrência Asaas p/ o valor
+ * do plano vigente após upgrade pago. Idempotente: GET confere antes do
+ * PUT; falha mantém a flag p/ a reconciliação retentar. Nunca cria
+ * assinatura nova nem cobra nada.
+ */
+export async function syncPlusUpgradeBillingState(
+  db: any,
+  userRef: any,
+  userId: string,
+  cardData?: { creditCard: any; creditCardHolderInfo: any }
+): Promise<void> {
+  const snap = await userRef.get();
+  const user = snap.exists ? snap.data() : null;
+  if (!user) return;
+  const revert = !!user.plusUpgradeRevertPending;
+  if (!revert && !user.plusUpgradeSyncPending) return;
+  const subscriptionId = typeof user.subscriptionId === "string" ? user.subscriptionId : "";
+  const clearFlags = async () => {
+    await userRef.set({
+      plusUpgradeSyncPending: false, plusUpgradeRevertPending: false,
+    }, { merge: true }).catch(() => {});
+  };
+  // Sem recorrência viva (cancelou/manual): nada a sincronizar.
+  if (!subscriptionId || user.subscriptionCancelledAt) return clearFlags();
+  const baseUrl = getAsaasBaseUrl();
+  const headers = getAsaasHeaders();
+  const subUrl = `${baseUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`;
+  let current: any;
+  try {
+    const currentRes = await fetch(subUrl, { signal: AbortSignal.timeout(15000), headers });
+    if (currentRes.status === 404) return clearFlags();
+    if (!currentRes.ok) return; // flag fica; reconciliação retenta
+    current = await currentRes.json();
+  } catch {
+    return;
+  }
+  if (![userId, `${userId}|PLUS`].includes(current.externalReference)) return clearFlags();
+  if (current.status !== "ACTIVE" || current.deleted) return clearFlags();
+
+  const isCard = current.billingType === "CREDIT_CARD";
+  const fromListValue = parseFeeValue(user.plusUpgradeFromListValue) ?? STANDARD_MONTHLY_PRICE;
+  const targetValue = revert
+    ? roundMoney(fromListValue - (isCard ? CREDIT_CARD_DISCOUNT : 0))
+    : plusMonthlyValue(current.billingType);
+  const targetReference = revert ? userId : `${userId}|PLUS`;
+  if (current.value === targetValue && current.externalReference === targetReference) {
+    return clearFlags();
+  }
+  try {
+    const putRes = await fetch(subUrl, {
+      signal: AbortSignal.timeout(15000), method: "PUT", headers,
+      body: JSON.stringify({
+        value: targetValue,
+        externalReference: targetReference,
+        billingType: current.billingType,
+        updatePendingPayments: true,
+        description: revert
+          ? `Play Infinity Premium (R$ ${targetValue.toFixed(2).replace(".", ",")})`
+          : `Play Infinity Plus${isCard ? " (Cartão - Desconto Fidelidade)" : ""} (R$ ${targetValue.toFixed(2).replace(".", ",")})`,
+        // Cartão informado no upgrade síncrono também atualiza o meio da
+        // recorrência; via webhook/reconciliação o cartão em arquivo fica.
+        ...(!revert && cardData && isCard
+          ? { creditCard: cardData.creditCard, creditCardHolderInfo: cardData.creditCardHolderInfo }
+          : {}),
+      }),
+    });
+    if (putRes.ok) await clearFlags();
+  } catch {
+    // Flag permanece; reconciliação retenta sem cobrar de novo.
+  }
+}
+
+/**
+ * Eventos não-pagos da cobrança de diferença: vencida/excluída limpa o
+ * pendente sem tocar na base; estorno/chargeback DEPOIS de ativado remove
+ * o Plus e agenda a descida da recorrência — base vigente e vencimento
+ * intactos. Se já houve renovação Plus cheia depois, o Plus fica.
+ */
+export async function handlePlusUpgradeNonPaidEvent(
+  db: any,
+  userRef: any,
+  paymentId: string,
+  event: string,
+  currentStatus: string
+): Promise<void> {
+  const paymentRef = userRef.collection("asaasPayments").doc(paymentId);
+  await db.runTransaction(async (transaction: any) => {
+    const [userSnap, processedSnap] = await Promise.all([
+      transaction.get(userRef), transaction.get(paymentRef),
+    ]);
+    const user = userSnap.data() || {};
+    const processed = processedSnap.data() || {};
+    const pendingMatches = user.plusUpgradePending?.paymentId === paymentId;
+    if (event === "PAYMENT_OVERDUE") {
+      // Pix vencido ainda pode ser pago tardiamente: não revoga a
+      // cobrança nem apaga o pendente — a próxima tentativa precisa
+      // saber qual cobrança excluir antes de criar outra (senão o
+      // cliente poderia pagar duas diferenças).
+      if (pendingMatches) {
+        transaction.set(userRef, {
+          plusUpgradePending: { ...user.plusUpgradePending, status: "OVERDUE" },
+        }, { merge: true });
+      }
+      transaction.set(paymentRef, { kind: "plus_upgrade", status: currentStatus }, { merge: true });
+      return;
+    }
+    // DELETED / REFUNDED / CHARGEBACK: confirmação atrasada nunca reativa.
+    transaction.set(paymentRef, {
+      kind: "plus_upgrade", revoked: true, status: currentStatus,
+    }, { merge: true });
+    const updates: any = {};
+    if (pendingMatches) updates.plusUpgradePending = null;
+    const isAppliedUpgrade = user.plusUpgradePaymentId === paymentId && user.plano === "plus";
+    const renewalAfterUpgrade = !!user.asaasPaymentDate && !!user.plusUpgradePaidAt
+      && new Date(user.asaasPaymentDate).getTime() > new Date(user.plusUpgradePaidAt).getTime();
+    if (isAppliedUpgrade && event !== "PAYMENT_DELETED" && !renewalAfterUpgrade) {
+      const fromListValue = parseFeeValue(user.plusUpgradeFromListValue) ?? STANDARD_MONTHLY_PRICE;
+      const prevHistory: any[] = Array.isArray(user.subscriptionHistory) ? [...user.subscriptionHistory] : [];
+      const entryId = `asaas_plus_upgrade_revoke_${paymentId}`;
+      if (!prevHistory.some((e: any) => e && e.id === entryId)) {
+        const nowIso = new Date().toISOString();
+        prevHistory.push({
+          id: entryId,
+          type: "revoked",
+          origin: "app",
+          paymentMethod: "Estorno/Cancelamento (Asaas)",
+          date: nowIso,
+          monthKey: `${new Date(nowIso).getUTCFullYear()}-${String(new Date(nowIso).getUTCMonth() + 1).padStart(2, "0")}`,
+          note: `Diferença do upgrade Plus estornada (${event}); Plus removido, plano base e vencimento mantidos`,
+        });
+      }
+      updates.plano = "standard";
+      updates.valorMensalidade = fromListValue;
+      updates.valor = fromListValue.toFixed(2).replace(".", ",");
+      updates.plusUpgradeSyncPending = false;
+      updates.plusUpgradeRevertPending = !!user.subscriptionId && !user.subscriptionCancelledAt;
+      updates.subscriptionHistory = prevHistory;
+    }
+    if (Object.keys(updates).length > 0) {
+      transaction.set(userRef, updates, { merge: true });
+    }
+    void processed;
+  });
+}
+
+async function fetchPixQrCode(paymentId: string): Promise<any> {
+  try {
+    const qrRes = await fetch(
+      `${getAsaasBaseUrl()}/payments/${encodeURIComponent(paymentId)}/pixQrCode`,
+      { signal: AbortSignal.timeout(15000), headers: getAsaasHeaders() }
+    );
+    const qrData = await qrRes.json().catch(() => null);
+    return qrData && qrData.success !== false && qrData.encodedImage ? qrData : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cria (ou reusa) a cobrança avulsa da diferença p/ quem tem período base
+ * vigente. Retorna {status, body} no mesmo formato do checkout existente
+ * (pixQrCode/pending/paymentConfirmed) p/ a UI reaproveitar o fluxo.
+ */
+export async function handlePlusUpgradeDifference(args: {
+  db: any; userRef: any; userId: string; email: string;
+  name: any; cpfCnpj: any; creditCard: any; creditCardHolderInfo: any;
+  requestedBillingType: string; remoteIp?: string;
+}): Promise<{ status: number; body: any }> {
+  const { db, userRef, userId } = args;
+  const baseUrl = getAsaasBaseUrl();
+  const headers = getAsaasHeaders();
+  const userSnap = await userRef.get();
+  const user = userSnap.exists ? userSnap.data() : {};
+  const expiryIso = user.dataExpiracao || user.expirationDate || null;
+  const expiryMs = new Date(expiryIso || 0).getTime();
+
+  // Assinatura recorrente viva define método e valor atual (autoritativo:
+  // cobre base/cartão/legado sem depender do doc). Cancelada/manual não
+  // tem recorrência: método é o escolhido e o valor vem do doc.
+  let activeSub: any = null;
+  const subscriptionId = typeof user.subscriptionId === "string" ? user.subscriptionId : "";
+  if (subscriptionId && !user.subscriptionCancelledAt) {
+    const currentRes = await fetch(`${baseUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      signal: AbortSignal.timeout(15000), headers,
+    });
+    if (currentRes.status !== 404) {
+      if (!currentRes.ok) {
+        return { status: 503, body: { success: false, error: "Não foi possível verificar a assinatura atual." } };
+      }
+      const current = await currentRes.json();
+      if (![userId, `${userId}|PLUS`].includes(current.externalReference)) {
+        return { status: 400, body: { success: false, error: "Assinatura incompatível com o usuário." } };
+      }
+      if (current.status === "ACTIVE" && !current.deleted) activeSub = current;
+    }
+  }
+
+  let method: string;
+  let fromPaidValue: number;
+  let fromListValue: number;
+  let targetValue: number;
+  if (activeSub) {
+    method = activeSub.billingType === "CREDIT_CARD" ? "CREDIT_CARD" : "PIX";
+    fromPaidValue = Number(activeSub.value);
+    fromListValue = roundMoney(fromPaidValue + (method === "CREDIT_CARD" ? CREDIT_CARD_DISCOUNT : 0));
+    targetValue = plusMonthlyValue(activeSub.billingType);
+  } else {
+    method = args.requestedBillingType === "CREDIT_CARD" ? "CREDIT_CARD" : "PIX";
+    fromListValue = parseFeeValue(user.valorMensalidade ?? user.valor) ?? STANDARD_MONTHLY_PRICE;
+    fromPaidValue = roundMoney(fromListValue - (method === "CREDIT_CARD" ? CREDIT_CARD_DISCOUNT : 0));
+    targetValue = plusMonthlyValue(method);
+  }
+  const difference = roundMoney(targetValue - fromPaidValue);
+  if (!Number.isFinite(difference) || difference <= 0.01 || difference >= PLUS_MONTHLY_PRICE) {
+    return {
+      status: 409,
+      body: {
+        success: false,
+        error: "Sua assinatura já está no valor do Plus para o próximo ciclo. Se o Plus não estiver ativo, fale com o suporte antes de pagar qualquer diferença.",
+      },
+    };
+  }
+  if (activeSub && args.requestedBillingType !== method) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        upgradeBillingType: method,
+        upgradeDifference: difference,
+        error: method === "PIX"
+          ? `Seu plano atual é no Pix: a diferença do upgrade é de R$ ${difference.toFixed(2).replace(".", ",")} no Pix, mantendo seu vencimento.`
+          : `Seu plano atual é no cartão: a diferença do upgrade é de R$ ${difference.toFixed(2).replace(".", ",")} no cartão, mantendo seu vencimento.`,
+      },
+    };
+  }
+  if (method === "CREDIT_CARD" && (!args.creditCard || !args.creditCardHolderInfo)) {
+    return { status: 400, body: { success: false, error: "Dados do cartão e do titular são obrigatórios para pagamento via cartão de crédito." } };
+  }
+
+  const pendingBody = async (payment: any) => ({
+    success: true,
+    pending: true,
+    paymentConfirmed: false,
+    paymentStatus: payment.status || "PENDING",
+    paymentId: payment.id,
+    invoiceUrl: payment.invoiceUrl || null,
+    pixQrCode: method === "PIX" ? await fetchPixQrCode(payment.id) : undefined,
+    upgradeDifference: difference,
+    upgradeBillingType: method,
+    accessUntil: expiryIso,
+  });
+  const confirmedBody = (payment: any) => ({
+    success: true,
+    upgraded: true,
+    accessActive: true,
+    paymentConfirmed: true,
+    paymentStatus: payment.status,
+    paymentId: payment.id,
+    upgradeDifference: difference,
+    upgradeBillingType: method,
+    accessUntil: expiryIso,
+  });
+
+  // Reuso anti-dupla-cobrança: diferença pendente do mesmo ciclo/método/
+  // valor é a MESMA cobrança (duplo clique, reabrir o Pix). Vencida ou de
+  // outro ciclo é excluída no Asaas antes de criar outra — Pix vencido
+  // pago tardiamente + cobrança nova seriam duas diferenças pagas.
+  const pending = user.plusUpgradePending;
+  if (pending?.paymentId) {
+    try {
+      const payRes = await fetch(`${baseUrl}/payments/${encodeURIComponent(pending.paymentId)}`, {
+        signal: AbortSignal.timeout(15000), headers,
+      });
+      if (payRes.ok) {
+        const existing = await payRes.json();
+        if (existing.externalReference === `${userId}|PLUS_UPGRADE` && !existing.deleted) {
+          if (PAID_ASAAS_STATUSES.includes(existing.status)) {
+            await applyConfirmedPlusUpgradePayment(db, userRef, existing, existing.status);
+            await syncPlusUpgradeBillingState(db, userRef, userId,
+              method === "CREDIT_CARD" ? { creditCard: args.creditCard, creditCardHolderInfo: args.creditCardHolderInfo } : undefined);
+            return { status: 200, body: confirmedBody(existing) };
+          }
+          const sameCharge = pending.amount === difference
+            && pending.billingType === method
+            && new Date(pending.cycleExpiry || 0).getTime() === expiryMs;
+          if (sameCharge && ["PENDING", "AWAITING_RISK_ANALYSIS"].includes(existing.status)) {
+            return { status: 200, body: await pendingBody(existing) };
+          }
+          const deleteRes = await fetch(`${baseUrl}/payments/${encodeURIComponent(pending.paymentId)}`, {
+            signal: AbortSignal.timeout(15000), method: "DELETE", headers,
+          });
+          if (!deleteRes.ok) {
+            // Não conseguiu excluir: nunca cria uma segunda por cima.
+            if (sameCharge) return { status: 200, body: await pendingBody(existing) };
+            return {
+              status: 409,
+              body: { success: false, error: "Já existe uma cobrança de diferença pendente que não pôde ser substituída. Aguarde ela vencer ou fale com o suporte." },
+            };
+          }
+          await userRef.set({ plusUpgradePending: null }, { merge: true }).catch(() => {});
+        }
+      }
+    } catch {
+      return { status: 503, body: { success: false, error: "Não foi possível verificar a cobrança de diferença pendente. Tente novamente." } };
+    }
+  }
+
+  // Claim transacional: dois cliques simultâneos (inclusive workers
+  // diferentes) geram UMA cobrança; o segundo recebe PROCESSING e, ao
+  // tentar de novo, reusa a pendente acima.
+  const claimId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const claimState: "claimed" | "busy" | "alreadyPlus" = await db.runTransaction(async (transaction: any) => {
+    const snap = await transaction.get(userRef);
+    const current = snap.data() || {};
+    if (current.plano === "plus") return "alreadyPlus";
+    const currentPending = current.plusUpgradePending;
+    const claimAgeMs = Date.now() - new Date(currentPending?.createdAt || 0).getTime();
+    if (currentPending && currentPending.claimId !== claimId
+      && (currentPending.paymentId || claimAgeMs < 90 * 1000)) {
+      return "busy";
+    }
+    transaction.set(userRef, {
+      plusUpgradePending: {
+        status: "CREATING", claimId, amount: difference, billingType: method,
+        cycleExpiry: expiryIso, createdAt: new Date().toISOString(),
+      },
+    }, { merge: true });
+    return "claimed";
+  });
+  if (claimState === "alreadyPlus") {
+    return { status: 200, body: { success: true, alreadyActive: true, accessActive: true, paymentConfirmed: false, paymentStatus: "NEXT_CYCLE", accessUntil: expiryIso } };
+  }
+  if (claimState === "busy") {
+    return {
+      status: 409,
+      body: { success: false, paymentConfirmed: false, paymentStatus: "PROCESSING", error: "A cobrança da diferença já está sendo gerada. Aguarde alguns segundos e tente novamente — você não será cobrado duas vezes." },
+    };
+  }
+  const clearClaim = async () => {
+    try {
+      await db.runTransaction(async (transaction: any) => {
+        const snap = await transaction.get(userRef);
+        if (snap.data()?.plusUpgradePending?.claimId === claimId) {
+          transaction.set(userRef, { plusUpgradePending: null }, { merge: true });
+        }
+      });
+    } catch { /* claim expira sozinho em 90s */ }
+  };
+
+  let customerId: string;
+  try {
+    customerId = await resolveAsaasCustomer(args.email, args.name, args.cpfCnpj);
+  } catch (err: any) {
+    await clearClaim();
+    return { status: 502, body: { success: false, error: err.message || "Falha ao resolver o cliente no Asaas." } };
+  }
+
+  // Vencimento da diferença: amanhã, sem passar do fim do ciclo vigente
+  // (pagar depois do vencimento não compraria Plus de ciclo encerrado).
+  const due = new Date(Math.min(Date.now() + 24 * 3600 * 1000, expiryMs));
+  if (due.getTime() < Date.now()) due.setTime(Date.now());
+  const paymentPayload: any = {
+    customer: customerId,
+    billingType: method,
+    value: difference,
+    dueDate: due.toISOString().split("T")[0],
+    description: `Play Infinity Plus — diferença do upgrade no meio do ciclo (R$ ${difference.toFixed(2).replace(".", ",")})`,
+    externalReference: `${userId}|PLUS_UPGRADE`,
+  };
+  if (method === "CREDIT_CARD") {
+    paymentPayload.creditCard = args.creditCard;
+    paymentPayload.creditCardHolderInfo = args.creditCardHolderInfo;
+    if (args.remoteIp) paymentPayload.remoteIp = args.remoteIp;
+  }
+
+  let payment: any;
+  try {
+    const payRes = await fetch(`${baseUrl}/payments`, {
+      signal: AbortSignal.timeout(60000), method: "POST", headers,
+      body: JSON.stringify(paymentPayload),
+    });
+    payment = await payRes.json().catch(() => null);
+    if (!payRes.ok || !payment?.id) {
+      await clearClaim();
+      if (method === "CREDIT_CARD") {
+        return {
+          status: 402,
+          body: { success: false, paymentConfirmed: false, paymentStatus: "REFUSED", error: "O cartão foi recusado e nenhuma cobrança foi confirmada. Seu plano atual continua ativo — confira os dados ou use outro cartão." },
+        };
+      }
+      return { status: 502, body: { success: false, error: payment?.errors?.[0]?.description || "Falha ao gerar a cobrança da diferença." } };
+    }
+  } catch {
+    // Timeout/rede: a cobrança PODE ter sido criada/capturada. O claim
+    // segura nova tentativa por 90s e webhook/reconciliação ativam se
+    // confirmou — nunca anuncia recusa nem cobra de novo às cegas.
+    return {
+      status: 503,
+      body: { success: false, paymentConfirmed: false, paymentStatus: "UNKNOWN", error: "Não foi possível confirmar a cobrança da diferença agora. Aguarde um instante e verifique — não é necessário pagar outra vez." },
+    };
+  }
+
+  // Expectativa p/ validação do webhook + pendente p/ reuso. Falha aqui
+  // não perde o pagamento: o webhook valida pela diferença calculada.
+  try {
+    await userRef.collection("asaasPayments").doc(payment.id).set({
+      kind: "plus_upgrade", status: payment.status || "PENDING",
+      expectedAmount: difference, fromListValue, targetValue,
+      billingType: method, cycleExpiry: expiryIso,
+      subscriptionId: activeSub?.id || null,
+    }, { merge: true });
+    await userRef.set({
+      plusUpgradePending: {
+        paymentId: payment.id, amount: difference, billingType: method,
+        cycleExpiry: expiryIso, createdAt: new Date().toISOString(),
+      },
+    }, { merge: true });
+  } catch (persistErr) {
+    console.warn("[Asaas] Falha ao persistir cobrança de diferença:", persistErr);
+  }
+
+  if (PAID_ASAAS_STATUSES.includes(payment.status)) {
+    await applyConfirmedPlusUpgradePayment(db, userRef, payment, payment.status);
+    await syncPlusUpgradeBillingState(db, userRef, userId,
+      method === "CREDIT_CARD" ? { creditCard: args.creditCard, creditCardHolderInfo: args.creditCardHolderInfo } : undefined);
+    return { status: 200, body: confirmedBody(payment) };
+  }
+  if (payment.status === "AWAITING_RISK_ANALYSIS") {
+    return { status: 200, body: await pendingBody(payment) };
+  }
+  if (method === "CREDIT_CARD") {
+    // Cartão não confirmado na criação = recusa: exclui a cobrança e
+    // limpa o pendente; base e recorrência ficam exatamente como estavam.
+    await fetch(`${baseUrl}/payments/${encodeURIComponent(payment.id)}`, {
+      signal: AbortSignal.timeout(15000), method: "DELETE", headers,
+    }).catch(() => null);
+    await userRef.set({ plusUpgradePending: null }, { merge: true }).catch(() => {});
+    return {
+      status: 402,
+      body: { success: false, paymentConfirmed: false, paymentStatus: payment.status || "REFUSED", error: "O cartão foi recusado e nenhuma cobrança foi confirmada. Seu plano atual continua ativo — confira os dados ou use outro cartão." },
+    };
+  }
+  return { status: 200, body: await pendingBody(payment) };
 }
 
 const paymentActionLimiter = rateLimit({
@@ -278,12 +911,14 @@ router.post("/api/create-subscription", async (req, res) => {
     let existingSubscriptionId = "";
     let currentExpiryMs = 0;
     let hadCancellation = false;
+    let currentUserData: any = null;
     try {
       const db = getAdminDb();
       if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
       let userSnap = await db.collection("usuarios").doc(userId).get();
       if (!userSnap.exists) userSnap = await db.collection("users").doc(userId).get();
       const userData = userSnap.exists ? userSnap.data() : null;
+      currentUserData = userData;
       existingSubscriptionId = typeof userData?.subscriptionId === "string" ? userData.subscriptionId : "";
       hadCancellation = !!userData?.subscriptionCancelledAt;
       const expMs = new Date(userData?.dataExpiracao || userData?.expirationDate || 0).getTime();
@@ -295,6 +930,36 @@ router.post("/api/create-subscription", async (req, res) => {
       return res.status(503).json({ success: false, error: "Não foi possível consultar a assinatura atual." });
     }
 
+    // Vitalício já tem tudo (inclusive download/perfis do Plus): nada a
+    // cobrar e nenhuma recorrência a criar/subir.
+    if (isPlusPlan && isVitalicioData(currentUserData)) {
+      return res.json({
+        success: true, alreadyActive: true, accessActive: true,
+        paymentConfirmed: false, paymentStatus: "NEXT_CYCLE",
+      });
+    }
+
+    // Upgrade Plus no meio do ciclo: período base vigente e ainda não é
+    // Plus → cobra SÓ a diferença (R$ 4 base / R$ 7,10 legado), Plus só
+    // após confirmar, vencimento intacto. Sem período vigente segue o
+    // fluxo normal abaixo (assinatura Plus cheia). Quem já é Plus com
+    // downgrade agendado também segue abaixo: o PUT de volta não cobra
+    // nada agora porque o ciclo Plus já foi pago.
+    const hasActivePeriod = currentExpiryMs > Date.now()
+      && (currentUserData?.assinatura === "ATIVA" || currentUserData?.subscription === "ACTIVE");
+    if (isPlusPlan && hasActivePeriod && currentUserData?.plano !== "plus") {
+      const db = getAdminDb();
+      if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
+      const userRef = await resolveUserRef(db, userId);
+      const result = await handlePlusUpgradeDifference({
+        db, userRef, userId, email, name, cpfCnpj,
+        creditCard, creditCardHolderInfo,
+        requestedBillingType: billingType,
+        remoteIp: req.ip || undefined,
+      });
+      return res.status(result.status).json(result.body);
+    }
+
     // Desconto fidelidade de R$ 1,00 exclusivo para assinatura recorrente no Cartão de Crédito
     const isCreditCard = billingType === "CREDIT_CARD";
     const appliedDiscount = isCreditCard ? CREDIT_CARD_DISCOUNT : 0;
@@ -302,25 +967,7 @@ router.post("/api/create-subscription", async (req, res) => {
     const description = `Play Infinity ${isPlusPlan ? "Plus" : "Premium"}${isCreditCard ? " (Cartão - Desconto Fidelidade)" : ""} (R$ ${finalPrice.toFixed(2).replace('.', ',')})`;
 
     // 2. Busca ou cria cliente no Asaas
-    let customerId = "";
-    const cusRes = await fetch(`${baseUrl}/customers?email=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(15000), headers });
-    if (cusRes.status === 401) throw new Error("Chave da API do Asaas inválida ou expirada. Verifique o arquivo .env");
-    const cusText = await cusRes.text();
-    const cusData = cusText ? JSON.parse(cusText) : {};
-    
-    if (cusData.data && cusData.data.length > 0) {
-      customerId = cusData.data[0].id;
-    } else {
-      const newCusRes = await fetch(`${baseUrl}/customers`, { signal: AbortSignal.timeout(15000),
-        method: "POST",
-        headers,
-        body: JSON.stringify({ name: name || email, email, cpfCnpj })
-      });
-      const newCusData = await newCusRes.json();
-      customerId = newCusData.id;
-    }
-
-    if (!customerId) throw new Error("Falha ao resolver o cliente no Asaas.");
+    const customerId = await resolveAsaasCustomer(email, name, cpfCnpj);
 
     // 4. Cria Assinatura no Asaas com os dados blindados
     const nextDueDate = new Date();
@@ -415,12 +1062,13 @@ router.post("/api/create-subscription", async (req, res) => {
       // Persiste o vínculo já na criação (sem ativar nada): sem isso, quem
       // gerava o PIX e fechava o modal criava uma assinatura órfã nova a
       // cada tentativa, pois subscriptionId só era gravado no webhook pago.
-      // Upgrade com período pago vigente concede o Plus já: o PUT só muda
-      // a próxima cobrança (R$ 17) e nenhum webhook chega até o próximo
-      // ciclo — sem conceder aqui, o cliente "assinava o Plus", via
-      // sucesso e continuava sem download por até um mês. Período vencido
-      // não concede: só o pagamento (webhook) libera.
-      const grantPlusNow = upgradedToPlus && currentExpiryMs > Date.now();
+      // Meio de ciclo NÃO concede Plus grátis aqui: quem tem período base
+      // vigente cai no branch da diferença acima (Plus só após pagar os
+      // R$ 4/R$ 7,10). Este PUT sem cobrança nova só resta p/ quem JÁ é
+      // Plus neste ciclo e tinha downgrade agendado — ciclo Plus já pago,
+      // só a recorrência volta ao valor Plus p/ o próximo vencimento.
+      const grantPlusNow = upgradedToPlus && currentExpiryMs > Date.now()
+        && currentUserData?.plano === "plus";
       try {
         const db = getAdminDb();
         await db?.collection("usuarios").doc(userId).set({
@@ -436,9 +1084,8 @@ router.post("/api/create-subscription", async (req, res) => {
         console.warn("[Asaas] Falha ao persistir subscriptionId:", persistErr);
       }
       if (grantPlusNow) {
-        // Plus concedido já sobre o período pago vigente; a cobrança
-        // no novo valor só ocorre no próximo vencimento — acesso
-        // concedido é fato, pagamento novo ainda não.
+        // Plus já pago neste ciclo (downgrade desfeito); a cobrança no
+        // valor Plus só ocorre no próximo vencimento.
         return res.json({
           success: true, subscriptionId: subData.id, upgraded: true,
           accessActive: true, paymentConfirmed: false, paymentStatus: "NEXT_CYCLE",
@@ -748,7 +1395,7 @@ router.post("/api/webhook/asaas", async (req, res) => {
     if (!handledStatuses[event].includes(currentStatus)) {
       return res.json({ received: true, ignored: "Evento desatualizado" });
     }
-    const reference = /^([a-zA-Z0-9_-]+)(\|PLUS)?$/.exec(realPayment.externalReference);
+    const reference = /^([a-zA-Z0-9_-]+)(\|PLUS_UPGRADE|\|PLUS)?$/.exec(realPayment.externalReference);
     if (!reference) {
       return res.status(400).json({ success: false, error: "Referência de usuário inválida." });
     }
@@ -762,7 +1409,18 @@ router.post("/api/webhook/asaas", async (req, res) => {
     if (isPaid && !Number.isFinite(paidDate.getTime())) {
       return res.status(400).json({ success: false, error: "Data de pagamento inválida." });
     }
-    if (isPaid) {
+    if (reference[2] === "|PLUS_UPGRADE") {
+      // Cobrança avulsa da diferença: ativa o Plus sem empilhar mês nem
+      // tocar nas âncoras da renovação; não-pago nunca revoga a base.
+      if (isPaid) {
+        await applyConfirmedPlusUpgradePayment(db, userRef, realPayment, currentStatus);
+      } else {
+        await handlePlusUpgradeNonPaidEvent(db, userRef, payment.id, event, currentStatus);
+      }
+      // Sobe/desce a recorrência conforme o resultado (best-effort: a
+      // flag fica p/ a reconciliação se o PUT falhar agora).
+      await syncPlusUpgradeBillingState(db, userRef, reference[1]);
+    } else if (isPaid) {
       // Mesma regra/idempotência da reconciliação (applyConfirmedAsaasPayment).
       await applyConfirmedAsaasPayment(db, userRef, realPayment, !!reference[2], currentStatus);
     } else {
@@ -868,7 +1526,32 @@ async function reconcileUserSubscription(userId: string): Promise<any> {
       // Busca é complementar; o subscriptionId do doc segue valendo.
     }
   }
-  if (subscriptionIds.size === 0) {
+  // Cobranças avulsas de diferença do upgrade Plus (webhook perdido delas
+  // também precisa reconciliar, inclusive p/ quem não tem recorrência —
+  // manual/cancelado com período vigente). Filtro exato pela referência.
+  const upgradePayments: any[] = [];
+  try {
+    const upgradeRes = await fetch(
+      `${baseUrl}/payments?externalReference=${encodeURIComponent(`${userId}|PLUS_UPGRADE`)}&limit=100`,
+      { signal: AbortSignal.timeout(15000), headers }
+    );
+    if (upgradeRes.ok) {
+      const upgradeData = await upgradeRes.json();
+      for (const payment of Array.isArray(upgradeData.data) ? upgradeData.data : []) {
+        if (!payment || typeof payment.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(payment.id)) continue;
+        if (payment.deleted) continue;
+        if (!PAID_ASAAS_STATUSES.includes(payment.status)) continue;
+        if (payment.externalReference !== `${userId}|PLUS_UPGRADE`) continue;
+        const paidDate = new Date(payment.paymentDate || payment.confirmedDate || payment.clientPaymentDate || payment.dueDate);
+        if (!Number.isFinite(paidDate.getTime())) continue;
+        upgradePayments.push(payment);
+      }
+    }
+  } catch {
+    // Busca complementar; webhook continua sendo o caminho principal.
+  }
+  if (subscriptionIds.size === 0 && upgradePayments.length === 0
+    && !userData?.plusUpgradeSyncPending && !userData?.plusUpgradeRevertPending) {
     return { status: 200, body: { success: true, credited: 0, checked: 0, reason: "no_subscription" } };
   }
 
@@ -905,6 +1588,18 @@ async function reconcileUserSubscription(userId: string): Promise<any> {
     );
     if (result.credited) credited++;
   }
+  // Diferenças do upgrade depois das renovações (ordem cronológica entre
+  // elas); mesma idempotência do webhook, sem ativar duas vezes.
+  upgradePayments.sort((a, b) =>
+    new Date(a.paymentDate || a.confirmedDate || a.clientPaymentDate || a.dueDate).getTime()
+    - new Date(b.paymentDate || b.confirmedDate || b.clientPaymentDate || b.dueDate).getTime());
+  for (const payment of upgradePayments.slice(-24)) {
+    const result = await applyConfirmedPlusUpgradePayment(db, userRef, payment, payment.status);
+    if (result.credited) credited++;
+  }
+  // Recorrência sobe/desce conforme upgrade pago/estornado (retry do PUT
+  // que pode ter falhado no webhook) — nunca cobra nada aqui.
+  await syncPlusUpgradeBillingState(db, userRef, userId);
   const afterSnap = await userRef.get();
   const after = afterSnap.exists ? afterSnap.data() : null;
   return {
@@ -912,7 +1607,7 @@ async function reconcileUserSubscription(userId: string): Promise<any> {
     body: {
       success: true,
       credited,
-      checked: candidates.length,
+      checked: candidates.length + upgradePayments.length,
       accessUntil: after?.dataExpiracao || null,
       assinatura: after?.assinatura || null,
     },

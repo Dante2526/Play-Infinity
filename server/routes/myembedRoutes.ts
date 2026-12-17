@@ -561,6 +561,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       }
 
       function tryAutoPlay() {
+        if (_userPauseIntent) return;
         var v = art.video || document.querySelector("video");
         if (!v || !v.paused) return;
         try {
@@ -840,7 +841,9 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             break;
           case "SET_VOLUME":
           case "setVolume":
-            markUserVolumeControl();
+            // preserveMuted = restauração automática do volume salvo:
+            // não é gesto, não desliga o tryUnmute/banner nem desmuta.
+            if (!e.data.preserveMuted) markUserVolumeControl();
             if (typeof e.data.volume === "number" && isFinite(e.data.volume)) {
               var vol = Math.max(0, Math.min(1, e.data.volume));
               if (art) art.volume = vol;
@@ -848,7 +851,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               // Volume >0 é pedido de som: sem desmutar, o autoplay
               // mudo ficava mudo p/ sempre (tryUnmute desligado pelo
               // markUserVolumeControl) com a UI mostrando som.
-              if (vol > 0) {
+              if (vol > 0 && !e.data.preserveMuted) {
                 if (art) art.muted = false;
                 if (v) v.muted = false;
               }
@@ -893,7 +896,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           try { art.hls.startLoad(); } catch(e) {}
         }
         if (_vipWasPlayingBeforeOffline && v && v.paused && !v.ended) {
-          v.play().catch(function() {});
+          v.play().catch(function(err) {
+            if (!err || err.name !== "NotAllowedError") return;
+            v.muted = true;
+            if (art) { try { art.muted = true; } catch(e) {} }
+            notifyAutoplayMuted();
+            v.play().catch(function() {});
+          });
         }
         _vipWasPlayingBeforeOffline = false;
         sendStatus();
@@ -1203,7 +1212,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           window.addEventListener('online', function() {
             var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
             if (_vipFallbackWasPlaying && v && v.paused && !v.ended) {
-              v.play().catch(function() {});
+              v.play().catch(function(err) {
+                if (!err || err.name !== "NotAllowedError") return;
+                v.muted = true;
+                v.play().then(function() {
+                  try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {}
+                }).catch(function() {});
+              });
             }
             _vipFallbackWasPlaying = false;
             sendStatus();
@@ -1470,7 +1485,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   v.volume = vol;
                   // Volume >0 é pedido de som (autoplay mudo não pode
                   // ficar mudo com a UI mostrando volume).
-                  if (vol > 0) {
+                  if (vol > 0 && !e.data.preserveMuted) {
                     if (window.artInstance) { try { window.artInstance.muted = false; } catch(err) {} }
                     v.muted = false;
                   }

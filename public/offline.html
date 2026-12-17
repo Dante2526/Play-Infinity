@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0a0a0a" />
+<title>Play Infinity — Downloads offline</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0a0a0a; color: #fff; font: 16px system-ui, sans-serif; padding: 24px 16px 48px; }
+  .logo { font-size: 26px; font-weight: 900; margin-bottom: 8px; }
+  .logo span { color: #f97316; }
+  p { color: #c4c4c4; line-height: 1.5; }
+  button { border: 0; border-radius: 12px; padding: 14px 20px; background: #ea580c; color: #fff; font: inherit; font-weight: 700; cursor: pointer; }
+  .item { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; background: #171717; border: 1px solid #292929; margin: 10px 0; }
+  .item small { display: block; color: #a3a3a3; font-weight: 400; margin-top: 2px; }
+  video { width: 100%; max-height: 70vh; background: #000; border-radius: 12px; margin: 16px 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="logo">Play<span>Infinity</span></div>
+  <p id="status">Você está sem internet. Estes são os downloads salvos neste aparelho:</p>
+  <video id="player" controls playsinline hidden></video>
+  <div id="list"></div>
+  <p><button id="retry" type="button">Tentar abrir o Play Infinity de novo</button></p>
+<script>
+(function () {
+  var statusEl = document.getElementById("status");
+  var listEl = document.getElementById("list");
+  var player = document.getElementById("player");
+  document.getElementById("retry").addEventListener("click", function () {
+    window.location.href = "https://play-infinity.stream/";
+  });
+
+  // Página local de emergência (Capacitor server.errorPath): o site
+  // remoto não carregou (modo avião e WebView sem shell em cache).
+  // Lista/toca os arquivos de Directory.Data/downloads direto pelo
+  // plugin Filesystem. Sem metadados da conta (eles vivem na origem
+  // remota): título vem do nome do arquivo e o escopo de perfil não
+  // se aplica aqui — o caminho principal offline (shell em cache)
+  // respeita perfil; este é o último recurso p/ não ficar sem nada.
+  function titleOf(name) {
+    var stem = name.replace(/\.[^.]+$/, "").replace(/\.g[0-9a-z]+-[0-9a-z]+$/i, "");
+    var cut = stem.indexOf("_");
+    // Remove o prefixo do id (movie_123_ / tv_123_1_1_) quando dá.
+    var m = stem.match(/^(?:movie|tv)_\d+(?:_\d+_\d+)?_(.+)$/);
+    if (m) stem = m[1];
+    else if (cut > 0) stem = stem.slice(cut + 1);
+    return stem.replace(/[._]+/g, " ").trim() || name;
+  }
+  function generationKey(name) {
+    return name.replace(/\.g[0-9a-z]+-[0-9a-z]+(\.[^.]+)$/i, "$1");
+  }
+  function idPrefix(name) {
+    var m = name.match(/^(movie|tv)_(\d+)_/);
+    return m ? m[1] + "_" + m[2] + "_" : "";
+  }
+  function episodeTag(name) {
+    var m = name.match(/S(\d+)E(\d+)/i);
+    return m ? "S" + m[1] + "E" + m[2] : "";
+  }
+
+  function fail(message) {
+    statusEl.textContent = message;
+  }
+
+  var cap = window.Capacitor;
+  var fs = cap && cap.Plugins && cap.Plugins.Filesystem;
+  if (!fs || !cap.convertFileSrc) {
+    fail("Você está sem internet. Conecte-se para abrir o Play Infinity.");
+    return;
+  }
+
+  fs.readdir({ path: "downloads", directory: "DATA" }).then(function (result) {
+    var files = (result && result.files) || [];
+    var videos = {};
+    var subtitles = [];
+    files.forEach(function (f) {
+      var name = typeof f === "string" ? f : f.name;
+      if (!name) return;
+      var entry = {
+        name: name,
+        size: typeof f === "object" ? Number(f.size) || 0 : 0,
+        mtime: typeof f === "object" ? Number(f.mtime) || 0 : 0,
+        uri: typeof f === "object" ? f.uri : null,
+      };
+      if (/\.vtt$/i.test(name)) { subtitles.push(entry); return; }
+      if (!/\.(mp4|mkv|webm|mov)$/i.test(name)) return;
+      if (entry.size > 0 && entry.size <= 1024) return; // truncado/placeholder
+      var key = generationKey(name);
+      var previous = videos[key];
+      // Gerações do mesmo título: vale a mais nova (re-download).
+      if (!previous || entry.mtime >= previous.mtime) videos[key] = entry;
+    });
+
+    var items = Object.keys(videos).map(function (k) { return videos[k]; });
+    items.sort(function (a, b) { return b.mtime - a.mtime; });
+    if (!items.length) {
+      fail("Você está sem internet e não há downloads salvos neste aparelho.");
+      return;
+    }
+
+    items.forEach(function (item) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "item";
+      var label = document.createElement("span");
+      label.textContent = "▶ " + titleOf(item.name);
+      var small = document.createElement("small");
+      small.textContent = item.size > 0
+        ? (item.size / 1024 / 1024).toFixed(0) + " MB • salvo neste aparelho"
+        : "salvo neste aparelho";
+      label.appendChild(small);
+      button.appendChild(label);
+      button.addEventListener("click", function () {
+        var uri = item.uri;
+        var play = function (fileUri) {
+          player.innerHTML = "";
+          player.src = cap.convertFileSrc(fileUri);
+          var sub = subtitles.filter(function (s) {
+            return idPrefix(s.name) === idPrefix(item.name) &&
+              episodeTag(s.name) === episodeTag(item.name) && s.uri;
+          })[0];
+          if (sub) {
+            var track = document.createElement("track");
+            track.kind = "subtitles";
+            track.label = "Português";
+            track.srclang = "pt-BR";
+            track.src = cap.convertFileSrc(sub.uri);
+            track.default = true;
+            player.appendChild(track);
+          }
+          player.hidden = false;
+          player.play().catch(function () {});
+          player.scrollIntoView({ behavior: "smooth", block: "start" });
+        };
+        if (uri) play(uri);
+        else {
+          fs.getUri({ path: "downloads/" + item.name, directory: "DATA" })
+            .then(function (r) { play(r.uri); })
+            .catch(function () { fail("Não foi possível abrir este arquivo."); });
+        }
+      });
+      listEl.appendChild(button);
+    });
+  }).catch(function () {
+    fail("Você está sem internet e não há downloads salvos neste aparelho.");
+  });
+})();
+</script>
+</body>
+</html>

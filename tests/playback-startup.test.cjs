@@ -406,3 +406,20 @@ test('preferido inconclusivo sem alternativa provada continua selecionado (manua
   new AbortController().signal,()=>{},f.fetch);
  assert.equal(p.selected,'srv_vidara','sem prova de nenhum lado, a preferência manda');
 });
+
+test('legendado listado é último recurso: só seleciona com dublado indisponível confirmado',async()=>{
+ // Decisão do dono 2026-12-16: dublado morto pode cair pra legendado;
+ // dublado inconclusivo/vivo nunca desce.
+ const legInput={...input,keys:['srv_mixdrop','srv_lulu']};
+ const hints={srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_lulu:{listed:true,warm:true,audioPriority:2}};
+ const dubDead=fixture(hints,{srv_mixdrop:{state:'unavailable'},srv_lulu:{state:'available'}});
+ const pDead=await api.preparePlaybackStartup(legInput,new AbortController().signal,()=>{},dubDead.fetch);
+ assert.equal(pDead.selected,'srv_lulu');
+ // Dublado confirmado indisponível sai da cascata (mesma evidência do
+ // seletor: morto confirmado não é re-tentado); quem fica é o legendado.
+ assert.deepEqual(pDead.candidates,['srv_lulu']);
+ const dubUnknown=fixture(hints,{srv_mixdrop:{state:'unknown'},srv_lulu:{state:'available'}});
+ const pUnknown=await api.preparePlaybackStartup(legInput,new AbortController().signal,()=>{},dubUnknown.fetch);
+ assert.equal(pUnknown.selected,'srv_mixdrop','dublado inconclusivo não desce pra legendado');
+ assert.deepEqual(pUnknown.candidates,['srv_mixdrop','srv_lulu'],'dublado inconclusivo na frente, legendado no fim da cascata');
+});

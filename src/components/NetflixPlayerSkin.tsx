@@ -2097,8 +2097,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           const reasonStr = String(e.data.reason || "");
 
           // Guest: nudge (seek+play) e fatal (troca de servidor) sao
-          // transporte do anfitriao — telemetria vira so log.
-          if (watchPartyGuestRef.current) return;
+          // transporte do anfitriao — telemetria vira so log. Download
+          // idem: fatal encerraria arquivo íntegro como corrompido.
+          if (watchPartyGuestRef.current || activeServerKeyRef.current === "srv_download") return;
           if (reasonStr.includes("frame_freeze")) {
             // Mesmo guard do waiting abaixo: o MixDrop tem healer interno
             // limitado (nudge +0.01/-0.2 e fatal próprio no iframe).
@@ -2503,11 +2504,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         setIsSyncStale(false);
         return;
       }
-      const stale = !playerStatus.paused && now - lastRealStatusAtRef.current > 10000;
+      // Download local não tem servidor p/ comutar: engasgo de
+      // decodificação não é stale punível (fatal virava "corrompido").
+      const stale = activeServerKey !== "srv_download" &&
+        !playerStatus.paused && now - lastRealStatusAtRef.current > 10000;
       setIsSyncStale(stale);
     }, 1500);
     return () => clearInterval(watchdog);
-  }, [hasEverSynced, playerStatus.paused]);
+  }, [hasEverSynced, playerStatus.paused, activeServerKey]);
 
   // Consumo do isSyncStale (antes calculado e ignorado): stall no meio
   // sem status vira recuperação com orçamento em etapas — probe de
@@ -2519,7 +2523,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     // Guest nao controla transporte: probe/nudge/fallback daqui
     // trocaria o servidor do convidado fora de sincronia com a sala.
-    if (!isSyncStale || watchPartyGuest) {
+    // Download idem: sem servidor p/ comutar, fatal só mata o arquivo.
+    if (!isSyncStale || watchPartyGuest || activeServerKey === "srv_download") {
       syncStaleRecoveryRef.current = { startedAt: 0, actionsTaken: 0 };
       return;
     }
@@ -2527,7 +2532,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       syncStaleRecoveryRef.current = { startedAt: Date.now(), actionsTaken: 0 };
     }
     const tick = () => {
-      if (resumeCover || seekCover || watchPartyGuestRef.current) return;
+      if (resumeCover || seekCover || watchPartyGuestRef.current ||
+          activeServerKeyRef.current === "srv_download") return;
       const recovery = syncStaleRecoveryRef.current;
       // Reset por volta de aba oculta zera o relógio com stale ainda
       // ligado: rearma a contagem em vez de cair direto no fallback.
@@ -2560,7 +2566,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [isSyncStale, playerStatus.paused, isEffectiveExternal, resumeCover, seekCover, watchPartyGuest, sendCommand, iframeRef]);
+  }, [isSyncStale, playerStatus.paused, isEffectiveExternal, resumeCover, seekCover, watchPartyGuest, activeServerKey, sendCommand, iframeRef]);
 
   // Volta de aba oculta: status estrangulado em background não é stall —
   // relógio de stale ganha graça e pede status fresco já.
@@ -2586,7 +2592,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     const active = Boolean(playerStatus.buffering) && !playerStatus.paused &&
       hasEverSynced && playerStatus.duration > 0 && !isEffectiveExternal &&
-      !watchPartyGuest && !resumeCover && !seekCover;
+      !watchPartyGuest && !resumeCover && !seekCover &&
+      activeServerKey !== "srv_download";
     if (!active) {
       bufferingStallRef.current = { key: "", startedAt: 0, startPosition: 0, actionsTaken: 0 };
       return;

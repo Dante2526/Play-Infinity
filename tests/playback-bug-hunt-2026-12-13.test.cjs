@@ -36,11 +36,15 @@ test('voz: negação não executa o oposto; próxima cena não é episódio', ()
 
 test('countdown: seek p/ trás p/ faltando 25s confirma e cancela', () => {
   let streak = 0;
-  streak = transition.nextSeekBackStreak(streak, 25);
-  streak = transition.nextSeekBackStreak(streak, 24);
-  streak = transition.nextSeekBackStreak(streak, 23);
+  streak = transition.nextSeekBackStreak(streak, 25, { previousRemaining: 8 });
+  streak = transition.nextSeekBackStreak(streak, 24, { previousRemaining: 25 });
+  streak = transition.nextSeekBackStreak(streak, 23, { previousRemaining: 24 });
   assert.equal(transition.isSeekBackConfirmed(streak), true);
   assert.equal(transition.nextSeekBackStreak(0, 5), 0, 'perto do fim não cancela');
+  assert.equal(
+    transition.nextSeekBackStreak(0, 25, { previousRemaining: 26 }), 0,
+    'remaining caindo (playback normal) não é seek',
+  );
 });
 
 test('consenso: ends divergentes não inventam mediana', () => {

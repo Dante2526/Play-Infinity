@@ -143,6 +143,10 @@ export function extractTmdbCertification(details: any): string | null {
 
 export interface KidsFilterableItem {
   certification?: string | null;
+  /** Catálogo estático curado grava a classificação em `rating`
+   *  ("L"/"12"/"16"...); nota TMDB é decimal ("7.9"/"7.9 ★") e não
+   *  casa com o padrão de classificação — mesmo critério dos Detalhes. */
+  rating?: string | number | null;
   adult?: boolean;
   genres?: Array<string | { name?: string }> | number[];
   genre_ids?: number[];
@@ -155,36 +159,35 @@ export interface KidsFilterableItem {
   tmdbId?: number;
 }
 
-// Gêneros que, sem classificação conhecida, já indicam conteúdo fora do
-// perfil criança (ids TMDB + nomes pt-BR/en usados no catálogo).
-const KIDS_BLOCKED_GENRE_IDS = new Set([27, 53, 80, 10752, 9648]); // terror, thriller, crime, guerra, mistério
-const KIDS_BLOCKED_GENRE_NAMES = [
-  "terror", "horror", "thriller", "crime", "guerra", "war", "mistério", "misterio", "mystery",
-];
+/** Classificação conhecida do item: campo próprio ou `rating` curado
+ *  em formato de classificação ("L"/"10"/"12"/"16"/"18"). Nota TMDB
+ *  decimal/com estrela NÃO é classificação. null = desconhecida. */
+export function knownKidsCertificationAge(
+  item: KidsFilterableItem | null | undefined,
+): number | null {
+  if (!item || typeof item !== "object") return null;
+  const age = certificationAge(item.certification);
+  if (age !== null) return age;
+  const rating = typeof item.rating === "string" ? item.rating.trim().toUpperCase() : "";
+  if (/^(L|LIVRE|\d{1,2})$/.test(rating)) return certificationAge(rating);
+  return null;
+}
 
 /**
- * Um título pode aparecer no perfil criança?
+ * Um título pode aparecer no perfil criança? (decisão do dono,
+ * 2026-12-16: título sem classificação TMDB NÃO entra no kids)
  * - Classificação conhecida manda: acima do teto (12) sai, até 12 fica.
- * - Sem classificação no TMDB: cai nas heurísticas já usadas na Área
- *   Kids (gênero adulto/terror/crime fora); o restante fica — esconder
- *   tudo sem classificação esvaziaria o catálogo infantil.
+ * - Sem classificação conhecida: FORA, em qualquer superfície (home,
+ *   busca, provider, sagas, similares, favoritos, detalhes/play). A
+ *   heurística de gênero não libera mais título sem classificação.
  * - `adult: true` do TMDB nunca entra.
  */
 export function isAllowedForKids(item: KidsFilterableItem | null | undefined): boolean {
   if (!item || typeof item !== "object") return false;
   if (item.adult === true) return false;
-  const age = certificationAge(item.certification);
-  if (age !== null) return age <= KIDS_MAX_CERTIFICATION_AGE;
-  const genreIds = Array.isArray(item.genre_ids) ? item.genre_ids : [];
-  if (genreIds.some((id) => KIDS_BLOCKED_GENRE_IDS.has(Number(id)))) return false;
-  const genres = Array.isArray(item.genres) ? item.genres : [];
-  for (const genre of genres) {
-    const name = (typeof genre === "string" ? genre : typeof genre === "object" && genre ? genre.name || "" : "").toLowerCase();
-    if (KIDS_BLOCKED_GENRE_NAMES.some((blocked) => name === blocked || name.includes(blocked))) {
-      return false;
-    }
-  }
-  return true;
+  const age = knownKidsCertificationAge(item);
+  if (age === null) return false;
+  return age <= KIDS_MAX_CERTIFICATION_AGE;
 }
 
 // ---------------------------------------------------------------------------
@@ -323,15 +326,14 @@ export function offlineEpisodeIndexForSeries(
 export type KidsPlaybackGate = "allowed" | "blocked" | "pending";
 
 /**
- * Gate de reprodução dos detalhes no perfil criança:
- * - metadado já reprova (classificação >12, adult, gênero/heurística
- *   kids) = blocked, mesmo antes do TMDB voltar;
- * - metadado ainda não reprova mas a classificação é desconhecida e
- *   os detalhes TMDB ainda estão a caminho = pending (não reproduz
- *   no escuro: era a janela p/ tocar título 18+ antes do fetch);
- * - detalhes resolvidos sem classificação = vale a heurística de
- *   gênero já aplicada (decisão existente: ausência não esvazia o
- *   catálogo infantil).
+ * Gate de reprodução dos detalhes no perfil criança (decisão do dono,
+ * 2026-12-16: sem classificação TMDB não entra):
+ * - classificação desconhecida e detalhes TMDB ainda a caminho =
+ *   pending (não reproduz no escuro, mas também não declara bloqueado
+ *   antes da prova chegar — isAllowedForKids já reprova o incógnito);
+ * - detalhes assentados sem classificação = blocked (allowedByMetadata
+ *   falso pela regra estrita), igual a classificação >12/adult/
+ *   heurística kids reprovando.
  */
 export function resolveKidsPlaybackGate(input: {
   kidsProfile: boolean;
@@ -340,7 +342,7 @@ export function resolveKidsPlaybackGate(input: {
   detailsPending: boolean;
 }): KidsPlaybackGate {
   if (!input.kidsProfile) return "allowed";
-  if (!input.allowedByMetadata) return "blocked";
   if (!input.certificationKnown && input.detailsPending) return "pending";
+  if (!input.allowedByMetadata) return "blocked";
   return "allowed";
 }

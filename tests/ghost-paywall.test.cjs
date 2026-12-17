@@ -222,7 +222,10 @@ test('guarda de fonte: App.tsx openPlayer só abre paywall com !subscriptionLoad
   // O código usa destructuring com aliases: subLoading, prem, trialActive, devEnv
   // Gate aninhado: sem premium abre paywall só logado (deslogado quem
   // manda é a tela de login); !subLoading continua exigido antes.
-  const gate = /if\s*\(\s*!subLoading\s*&&\s*!prem\s*&&\s*!trialActive\s*&&\s*!devEnv\s*\)\s*\{[\s\S]{0,120}?if \(auth\.currentUser \|\| devEnv\) setIsPaywallOpen\(true\);/;
+  // Offline de verdade (2026-12-16): reprodução de arquivo local
+  // (!isOfflinePlaybackUrl) nunca abre paywall — já baixado toca sem
+  // rede/plano; online segue exigindo !subLoading (sem flash no boot).
+  const gate = /if\s*\(\s*!isOfflinePlaybackUrl\(url\)\s*&&\s*!subLoading\s*&&\s*!prem\s*&&\s*!trialActive\s*&&\s*!devEnv\s*\)\s*\{[\s\S]{0,120}?if \(auth\.currentUser \|\| devEnv\) setIsPaywallOpen\(true\);/;
   assert.ok(gate.test(src),
     'openPlayer deve exigir !subLoading antes de setIsPaywallOpen(true) — sem isso o paywall pisca durante o boot da sessão');
 });

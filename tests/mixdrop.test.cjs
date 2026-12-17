@@ -51,9 +51,24 @@ before(async () => {
       build.onLoad({ filter: /.*/, namespace: 'catalogue-fixture' }, () => ({ contents: 'export const getMixdropSources=async()=>[];' }));
       build.onResolve({ filter: /utils\/helpers/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ loader: 'js', contents: `
+        import crypto from 'node:crypto';
         export const validateSafeUrl = value => ({valid:true,parsedUrl:new URL(value)});
         export const isPrivateOrLocalIp = () => false;
         export const isPrivateOrLocalHost = () => false;
+        // Trava do /api/download no servidor (2026-12-16): downloadAccess
+        // importa sign/verify de helpers p/ o ticket. Fixture com o MESMO
+        // contrato real (HMAC-SHA256 hex, verify timing-safe) — sem isto o
+        // bundle nem monta; download sem ticket/Bearer continua 401/403
+        // (coberto em download-server-gate/mixdrop-download).
+        const SECRET = 'segredo-de-teste-mixdrop';
+        export const signProxyUrl = value =>
+          crypto.createHmac('sha256', SECRET).update(String(value)).digest('hex');
+        export const verifyProxySignature = (value, sig) => {
+          try {
+            return crypto.timingSafeEqual(
+              Buffer.from(signProxyUrl(value)), Buffer.from(String(sig || '')));
+          } catch { return false; }
+        };
       ` }));
     } }],
   });

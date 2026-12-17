@@ -1504,15 +1504,20 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
         if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
       }
 
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else initialSeek = relTarget; pausedPosition = relTarget; }
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
 
       if (d.type === "SKIP_INTRO" && v) {
 
         var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
 
         pausedAt = null;
-        v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
-        pausedPosition = v.currentTime;
+        /* readyState<1: deferir como SEEK_RELATIVE (base initialSeek
+           + appliedInitial=false); currentTime direto era
+           sobrescrito pelo applySeek da retomada. */
+        var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+        var introTarget = Math.max(0, Math.min(introBase + secIntro, isFinite(v.duration) && v.duration > 0 ? v.duration - 5 : Infinity));
+        if (v.readyState >= 1) v.currentTime = introTarget; else { initialSeek = introTarget; appliedInitial = false; }
+        pausedPosition = introTarget;
 
       }
 
@@ -1524,7 +1529,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "UNMUTE" && v) v.muted = false;
 
-      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (d.volume > 0) v.muted = false; sendStatus(); }
+      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (d.volume > 0 && !d.preserveMuted) v.muted = false; sendStatus(); }
 
       if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
       if (d.type === "REQUEST_STATUS") sendStatus();

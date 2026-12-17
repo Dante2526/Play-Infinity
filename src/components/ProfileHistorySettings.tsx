@@ -5,7 +5,9 @@ import { loadPlayerPrefs, updatePlayerPrefs, PLAYBACK_RATES, type PlayerPrefs } 
 import { getOfflinePrefs, setOfflinePrefs, type OfflinePrefs } from "../services/smartDownloads";
 import { isContinuousVoiceEnabledByDefault, setContinuousVoiceEnabled } from "../services/voicePermissionService";
 import { loadLiveQualityPreference, saveLiveQualityPreference } from "../services/liveQuality";
-import type { CatalogItem } from "../utils/mediaUtils";
+import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
+import { getAllCatalogItems } from "../services/favorites";
+import { isAllowedForKids } from "../services/profileScope";
 import type { OnPlayHandler } from "../types";
 
 /**
@@ -207,7 +209,22 @@ export function ViewingHistoryPanel({ kidsProfile, onItemClick, onPlay }: {
     setItems(getPlaybackHistory());
   };
 
-  if (items.length === 0) {
+  // Perfil criança: histórico só mostra título com classificação
+  // conhecida até 12 (decisão do dono 2026-12-16); o registro não é
+  // apagado — volta a aparecer no perfil adulto.
+  const kidsCatalogItems = kidsProfile ? getAllCatalogItems() : [];
+  const visibleItems = kidsProfile
+    ? items.filter((item) => {
+        const type = item.type === "series" || item.mediaType === "series" ? "series" : "movie";
+        const catalog = kidsCatalogItems.find(
+          (entry) => entry.type === type &&
+            (entry.tmdbId === item.tmdbId || entry.id === Number(item.tmdbId || item.id)),
+        );
+        return Boolean(catalog) && isAllowedForKids(catalog as any) && isKidsSafe(catalog as any);
+      })
+    : items;
+
+  if (visibleItems.length === 0) {
     return (
       <div className="bg-black/30 border border-white/5 rounded-2xl p-6 text-center text-neutral-500">
         <p className="text-sm">Nada por aqui ainda — os títulos que você assistir aparecem nesta lista.</p>
@@ -217,7 +234,7 @@ export function ViewingHistoryPanel({ kidsProfile, onItemClick, onPlay }: {
 
   return (
     <div className="space-y-2" aria-label="Histórico de Visualização">
-      {items.map((item) => {
+      {visibleItems.map((item) => {
         const catalog = historyToCatalogItem(item);
         const when = new Date(item.updatedAt).toLocaleDateString("pt-BR", { day: "2-digit", month: "short" });
         const epLabel = catalog.type === "series" && item.season && item.episode

@@ -16,6 +16,11 @@ import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker
 import { unpackDeanEdwards } from "../utils/packer";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import {
+  authorizeDownloadRequest,
+  authorizeDownloadTicketIssue,
+  issueDownloadTicket,
+} from "../services/downloadAccess";
 
 type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
 const isMixdropCached = (value: unknown): value is MixdropCached => {
@@ -551,6 +556,7 @@ const router = Router();
               window.artInstance = art;
               var bufferRecovery = (${createMixdropRecovery.toString()})(art.video, {
                 sourceUrl: videoUrl,
+                startPaused: startPaused,
                 reloadAfterMs: ${context ? 4000 : 6000}, stallTimeoutMs: ${context ? 10000 : 20000}, retryWindowMs: ${context ? 6000 : 20000},
                 onFatal: function(reason) {
                   window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, mixdropFileId: ${scriptJson(fileId)}, playerFrameUrl: window.location.href }, "*");
@@ -1170,10 +1176,10 @@ const router = Router();
                       var volVal = Math.max(0, Math.min(1, e.data.volume));
                       if (art) {
                         art.volume = volVal;
-                        if (volVal > 0) art.muted = false;
+                        if (volVal > 0 && !e.data.preserveMuted) art.muted = false;
                       } else if (v) {
                         v.volume = volVal;
-                        if (volVal > 0) v.muted = false;
+                        if (volVal > 0 && !e.data.preserveMuted) v.muted = false;
                       }
                       sendStatus();
                     }
@@ -1251,44 +1257,82 @@ const router = Router();
 
   // TMDB Proxy (Oculta a chave de API do cliente e evita vazamento no DevTools)
 
-  // NOVO: /api/download?url=<mixdrop_fileId>&filename=<filename>
+  // Alvo do download: fileId direto ou URL completa do MixDrop.
+  // Compartilhado entre emissão de ticket e o GET — mesma validação.
+  const parseDownloadTarget = (
+    rawUrl: string,
+  ): { fileId: string; host: string } | { error: string } => {
+    if (!rawUrl) return { error: "Parâmetro 'url' é obrigatório." };
+    if (/^[a-zA-Z0-9_-]{5,40}$/.test(rawUrl) && !rawUrl.includes("/") && !rawUrl.includes(":")) {
+      return { fileId: rawUrl, host: "mxdrop.top" };
+    }
+    const safeCheck = validateSafeUrl(rawUrl);
+    if (!safeCheck.valid || !safeCheck.parsedUrl) {
+      return { error: "URL inválida ou não autorizada." };
+    }
+    const parsedHost = safeCheck.parsedUrl.hostname.toLowerCase();
+    if (!parsedHost.includes("mixdrop.") && !parsedHost.includes("mxdrop.")) {
+      return { error: "Domínio fornecido não pertence à rede MixDrop." };
+    }
+    const fileMatch = safeCheck.parsedUrl.pathname.match(/\/(?:f|e)\/([a-zA-Z0-9_-]+)/);
+    if (!fileMatch) {
+      return { error: "ID de arquivo do MixDrop não encontrado na URL." };
+    }
+    return { fileId: fileMatch[1], host: parsedHost };
+  };
+
+  // POST /api/download-ticket — trava do download NO SERVIDOR.
+  // Bearer Firebase + Plus ativo/vitalício (doc do usuário) emite
+  // ticket assinado amarrado ao fileId; o cliente então baixa pela
+  // URL com ticket (navegador/TV via <a>, nativo via fetch). Sem
+  // login 401 AUTH_REQUIRED; sem plano 403 PLUS_REQUIRED (o cliente
+  // traduz no card do Plus); plano não confirmável 503 próprio.
+  router.post("/api/download-ticket", async (req, res) => {
+    try {
+      const auth = await authorizeDownloadTicketIssue(req);
+      if (auth.ok === false) {
+        return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
+      }
+      const rawUrl = String(req.body?.url || "").trim();
+      const filename = String(req.body?.filename || "video.mp4").trim() || "video.mp4";
+      const target = parseDownloadTarget(rawUrl);
+      if ("error" in target) {
+        return res.status(400).json({ success: false, code: "DOWNLOAD_TARGET_INVALID", error: target.error });
+      }
+      const { ticket, expiresAt } = issueDownloadTicket(auth.uid, target.fileId);
+      const downloadUrl =
+        `/api/download?url=${encodeURIComponent(rawUrl)}` +
+        `&filename=${encodeURIComponent(filename)}` +
+        `&ticket=${encodeURIComponent(ticket)}`;
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ success: true, downloadUrl, expiresAt });
+    } catch (err: any) {
+      console.error("[Download Ticket Error]:", err);
+      return res.status(500).json({ success: false, code: "DOWNLOAD_TICKET_ERROR", error: "Erro interno ao autorizar o download." });
+    }
+  });
+
+  // /api/download?url=<mixdrop_fileId>&filename=<filename>&ticket=<ticket>
   // Resolve fileId → MP4 URL real (reusando cache do /api/mixdrop-stream) e faz proxy
   // do stream com Content-Disposition: attachment pra forçar download.
   // Mesmo IP que gerou o token da CDN mxcontent.net, evita 403 no navegador.
+  // FECHADO: exige ticket válido p/ este arquivo ou Bearer de Plus
+  // ativo/vitalício (downloadAccess) — fileId sozinho não baixa mais.
   router.get("/api/download", async (req, res) => {
     try {
       const rawUrl = String(req.query.url || "").trim();
       const filename = String(req.query.filename || "video.mp4").trim();
 
-      if (!rawUrl) {
-        return res.status(400).send("Parâmetro 'url' é obrigatório.");
+      const target = parseDownloadTarget(rawUrl);
+      if ("error" in target) {
+        return res.status(400).send(target.error);
       }
+      const { fileId, host } = target;
 
-      // rawUrl pode ser:
-      // - fileId direto (ex: "q161g1vgcwkzd7")
-      // - URL completa (ex: "https://mxdrop.top/e/q161g1vgcwkzd7")
-      let fileId: string | null = null;
-      let host: string = "mxdrop.top";
-
-      if (/^[a-zA-Z0-9_-]{5,40}$/.test(rawUrl) && !rawUrl.includes("/") && !rawUrl.includes(":")) {
-        // É só o fileId
-        fileId = rawUrl;
-      } else {
-        const safeCheck = validateSafeUrl(rawUrl);
-        if (!safeCheck.valid || !safeCheck.parsedUrl) {
-          return res.status(400).send("URL inválida ou não autorizada.");
-        }
-        const parsedHost = safeCheck.parsedUrl.hostname.toLowerCase();
-        if (!parsedHost.includes("mixdrop.") && !parsedHost.includes("mxdrop.")) {
-          return res.status(400).send("Domínio fornecido não pertence à rede MixDrop.");
-        }
-        host = parsedHost;
-        const fileMatch = safeCheck.parsedUrl.pathname.match(/\/(?:f|e)\/([a-zA-Z0-9_-]+)/);
-        fileId = fileMatch ? fileMatch[1] : null;
-      }
-
-      if (!fileId) {
-        return res.status(400).send("ID de arquivo do MixDrop não encontrado na URL.");
+      const auth = await authorizeDownloadRequest(req, fileId);
+      if (auth.ok === false) {
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
       }
 
       // Reusa cache do mixdrop-stream (mesmo Map em memória) e, quando vencido,

@@ -202,7 +202,22 @@ router.get('/api/playback-health' , async (req, res) => {
       if (saimoPrefer) saimoParams.set('prefer', saimoPrefer);
       const result = await probeHealthMedia(origin + '/api/saimo-stream?' + saimoParams, signal);
       if (result.mediaKind) saimoParams.set('prefer', result.mediaKind);
-      return { ...result, audio: saimoAudio, ...(result.state === 'available' ? { iframeUrl: `/api/saimo-proxy-iframe?${saimoParams}` } : {}) };
+      // Dublado comprovadamente morto (unavailable confirmado, nunca
+      // transitório/unknown) com cópia legendada no catálogo: sonda a
+      // leg e devolve available SINALIZADO como legendado — a cascata
+      // ordena por áudio, então dublado vivo em outro servidor vence.
+      if (result.state === 'unavailable' && dubUrls.length && legUrls.length) {
+        const legParams = new URLSearchParams(saimoParams);
+        legParams.set('audio', 'leg');
+        const legResult = await probeHealthMedia(origin + '/api/saimo-stream?' + legParams, signal);
+        if (legResult.state === 'available') {
+          if (legResult.mediaKind) legParams.set('prefer', legResult.mediaKind);
+          return { ...legResult, audio: 'leg' as PlaybackHealthAudio, iframeUrl: `/api/saimo-proxy-iframe?${legParams}` };
+        }
+      }
+      const effectiveAudio: PlaybackHealthAudio = result.audio === 'leg' ? 'leg' : saimoAudio;
+      if (effectiveAudio === 'leg' && dubUrls.length) saimoParams.set('audio', 'leg');
+      return { ...result, audio: effectiveAudio, ...(result.state === 'available' ? { iframeUrl: `/api/saimo-proxy-iframe?${saimoParams}` } : {}) };
     }
     if (key === 'srv_anidigital') {
       // AnimesDigital: anime FHD via SQLite-first (tmdb_id) com fallback de busca textual.

@@ -20,7 +20,12 @@ beforeEach(async () => {
       build.onResolve({ filter: /catalogueSources$|utils\/helpers$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('catalogueSources') ?
         'export const getMixdropSources=async(id,s,e,name,refresh)=>{globalThis.__mixSourceCalls.push({id,s,e,name,refresh});return refresh&&globalThis.__mixFreshSources||globalThis.__mixSources||[]};' :
-        'export const validateSafeUrl=value=>({valid:true,parsedUrl:new URL(value)}); export const isPrivateOrLocalIp=()=>false; export const isPrivateOrLocalHost=()=>false;' }));
+        // sign/verify: downloadAccess (trava /api/download no servidor,
+        // 2026-12-16) importa de helpers; mesmo contrato real HMAC hex.
+        "import crypto from 'node:crypto';" +
+        'export const validateSafeUrl=value=>({valid:true,parsedUrl:new URL(value)}); export const isPrivateOrLocalIp=()=>false; export const isPrivateOrLocalHost=()=>false;' +
+        "export const signProxyUrl=v=>crypto.createHmac('sha256','segredo-de-teste-mixdrop').update(String(v)).digest('hex');" +
+        'export const verifyProxySignature=(v,s)=>{try{return crypto.timingSafeEqual(Buffer.from(signProxyUrl(v)),Buffer.from(String(s||"")))}catch{return false}};' }));
     } }],
   });
   const filename = path.join(root, 'tests/virtual-mixdrop-routing.cjs');

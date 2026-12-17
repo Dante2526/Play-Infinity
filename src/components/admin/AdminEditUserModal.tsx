@@ -151,6 +151,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         not_renewed: "Mês em que o cliente não renovou a assinatura",
         revoked: "Assinatura cancelada/revogada",
         cancellation: "Renovação cancelada pelo cliente (acesso até o fim do período)",
+        plus_upgrade: "Upgrade p/ o Plano Plus pagando só a diferença do ciclo",
         trial: "Período de teste liberado",
       };
 

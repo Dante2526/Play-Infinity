@@ -22,7 +22,7 @@ const read = f => fs.readFileSync(path.join(root, f), 'utf8');
 async function loadAccessHelpers() {
   const output = await esbuild.build({
     stdin: {
-      contents: "export {canStartPlayback, hasConfirmedPlaybackAccess, deriveStatus} from './src/utils/subscriptionStatus';",
+      contents: "export {canStartPlayback, hasConfirmedPlaybackAccess, deriveStatus, playbackCutDecision} from './src/utils/subscriptionStatus';",
       resolveDir: root, loader: 'ts'
     },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
@@ -71,9 +71,9 @@ test('live gate wiring: abertura, zapping e fullscreen passam pela trava', () =>
   assert.match(app, /if \(!liveAccessAllowed\(\)\) \{\s*openPaywallRef\.current\(\);\s*return false;/);
   // Zapping/gaveta/voz dentro do player (onSelectChannel)
   assert.match(app, /onSelectChannel=\{\(newChan\) => \{[\s\S]*?if \(!liveAccessAllowed\(\)\)/);
-  // Sessão concedida preservada; fechar encerra a concessão
-  assert.match(app, /liveSessionGrantedRef\.current = \{ uid: auth\.currentUser\?\.uid \?\? null \}/);
-  assert.match(app, /const closeLiveChannel = useCallback\(\(\) => \{[\s\S]*?liveSessionGrantedRef\.current = null;/);
+  // Sem concessão de sessão: nenhum liveSessionGranted no App
+  assert.doesNotMatch(app, /liveSessionGranted/);
+  assert.match(app, /playbackCutDecision\(\{/);
   // Kids continua filtrado antes da trava: abertura resolve p/ versão
   // só-oficiais (null = não abre) e zapping barra fora do Infantil.
   assert.match(app, /const effectiveChannel = kidsLiveRef\.current \? resolveKidsLiveChannel\(channel\) : channel;\s*\n\s*if \(!effectiveChannel\) return false;/);
@@ -82,4 +82,14 @@ test('live gate wiring: abertura, zapping e fullscreen passam pela trava', () =>
   // navegação na página em si não é travada.
   assert.match(livePage, /if \(!onPlayChannel\(channel, visibleChannelsRef\.current\)\) return;/);
   assert.match(livePage, /onPlayChannel: \(channel: LiveChannel, allChannels: LiveChannel\[\]\) => boolean;/);
+});
+
+test('sem graça pós-vencimento: confirmado sem acesso corta na hora (VOD e Live)', async () => {
+  const { playbackCutDecision } = await loadAccessHelpers();
+  assert.equal(playbackCutDecision({ ...base, accessState: 'confirmed' }), 'cut-now');
+  assert.equal(playbackCutDecision({ ...base, isPremium: true, accessState: 'confirmed' }), 'keep');
+  assert.equal(playbackCutDecision({ ...base, isTrialActive: true, accessState: 'confirmed' }), 'keep');
+  assert.equal(playbackCutDecision({ ...base, subscriptionLoading: true, accessState: 'pending' }), 'keep');
+  // Snapshot nunca chegou: espera verificação, não é graça de vencimento
+  assert.equal(playbackCutDecision({ ...base, accessState: 'unverified' }), 'wait-unverified');
 });

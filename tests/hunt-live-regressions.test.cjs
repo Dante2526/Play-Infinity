@@ -27,7 +27,7 @@ const tv = loadProduction('src/utils/smartTvKeys.ts', [
 
 test('auth: onAuth null e troca de uid derrubam playback e limpam concessão', () => {
   const app = read('src/App.tsx');
-  assert.match(app, /const teardownPlaybackForAccountChange = useCallback\(\(\) => \{\s*\n\s*liveSessionGrantedRef\.current = null;\s*\n\s*setActiveLiveChannel\(null\);/);
+  assert.match(app, /const teardownPlaybackForAccountChange = useCallback\(\(\) => \{\s*\n\s*setActiveLiveChannel\(null\);/);
   assert.match(app, /setPlayerModal\(\(prev\) => \(\{ \.\.\.prev, isOpen: false, partyCode: undefined \}\)\);\s*\n\s*setIsPaywallOpen\(false\);/);
   assert.match(app, /const accountChanged = previousUid !== null && previousUid !== \(user\?\.uid \?\? null\);/);
   assert.match(app, /if \(!user \|\| accountChanged\) \{\s*\n\s*teardownPlaybackForAccountChange\(\);/);
@@ -44,9 +44,10 @@ test('auth: revogada fecha Live antes do signOut (mesmo se ele falhar)', () => {
   assert.match(revoked, /teardownPlaybackForAccountChange\(\);\s*\n\s*setCurrentUser\(null\);/);
 });
 
-test('auth: grace 8s só mesmo uid e sem paywall deslogado', () => {
+test('auth: sem graça pós-vencimento; paywall só mesmo uid e nunca deslogado', () => {
   const app = read('src/App.tsx');
-  assert.equal((app.match(/auth\.currentUser\?\.uid === graceUid/g) || []).length, 2);
+  assert.doesNotMatch(app, /graceUid|liveSessionGranted/);
+  assert.equal((app.match(/auth\.currentUser\?\.uid === (?:currentUser|waitUid)\.uid|auth\.currentUser\?\.uid === waitUid/g) || []).length >= 2, true);
   assert.match(app, /openPaywallRef\.current = \(\) => \{\s*\n\s*if \(auth\.currentUser \|\| isDevEnvironment\) setIsPaywallOpen\(true\);/);
   assert.match(app, /if \(!auth\.currentUser && !access\.isDevEnvironment\) return false;/);
 });
@@ -255,8 +256,13 @@ test('kids party: gate central em openPlayer cobre link e switchTitle', () => {
   assert.equal(scope.resolveKidsPlaybackGate({
     kidsProfile: true, allowedByMetadata: true, certificationKnown: false, detailsPending: true,
   }), 'pending');
+  // Incógnito com TMDB a caminho = pending; assentado sem
+  // classificação = blocked (decisão do dono 2026-12-16).
   assert.equal(scope.resolveKidsPlaybackGate({
     kidsProfile: true, allowedByMetadata: false, certificationKnown: false, detailsPending: true,
+  }), 'pending');
+  assert.equal(scope.resolveKidsPlaybackGate({
+    kidsProfile: true, allowedByMetadata: false, certificationKnown: false, detailsPending: false,
   }), 'blocked');
 
   const app = read('src/App.tsx');

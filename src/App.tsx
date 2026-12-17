@@ -1,6 +1,6 @@
 import { PageLoading, PlayerLoading, DialogLoading, lazyWithRetry } from "./components/LoadingStates";
 import { CatalogItem, checkIsCam, isKidsSafe, WATCHPLAY_DORAMA_IDS } from "./utils/mediaUtils";
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { AnimatePresence } from "motion/react";
 import {
   Play,
@@ -70,7 +70,7 @@ import { GlobalErrorModal } from "./components/GlobalErrorModal";
 const AuthModal = lazyWithRetry(() => import("./components/AuthModal").then(m => ({ default: m.AuthModal })));
 const PaywallModal = lazyWithRetry(() => import("./components/PaywallModal").then(m => ({ default: m.PaywallModal })));
 import { useSubscription } from "./hooks/useSubscription";
-import { canStartPlayback, hasConfirmedPlaybackAccess, type PlaybackAccessState } from "./utils/subscriptionStatus";
+import { canStartPlayback, playbackCutDecision, type PlaybackAccessState } from "./utils/subscriptionStatus";
 import { reconcileSubscription } from "./services/subscriptionReconcile";
 import { onAuthStateChanged, User, signOut } from "firebase/auth";
 import { doc, onSnapshot, updateDoc } from "firebase/firestore";
@@ -129,13 +129,14 @@ import {
 } from "./services/watchedEpisodes";
 import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybackItem, fetchHistoryFromCloud, applyRemoteHistory, clearLocalPlaybackHistoryState, flushPlaybackHistoryCloud } from "./services/playbackHistory";
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
-import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
+import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, knownKidsCertificationAge, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
 const ProfileSwitcherModal = lazyWithRetry(() => import("./components/ProfileSettings").then(m => ({ default: m.ProfileSwitcherModal })));
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
 import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
-import { downloadIdForPlayback, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
+import { downloadIdForPlayback, getDownloadHistory, hasPlayableOfflineDownloads, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
+import { canEnterOfflineLocalMode, shouldLandOnDownloadsOffline } from "./services/offlineShell";
 import { registerDeviceSession, buildDeviceSessionPayload } from "./services/deviceSessionService";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -262,6 +263,16 @@ export default function App() {
     ) {
       return { type: 'privacy' };
     }
+    // Modo avião com download salvo: pousa em Downloads (home é API
+    // e só mostraria erro/loading sem rede).
+    try {
+      if (shouldLandOnDownloadsOffline({
+        online: navigator.onLine !== false,
+        hasOfflineDownloads: hasPlayableOfflineDownloads(getDownloadHistory()),
+      })) {
+        return { type: 'downloads' };
+      }
+    } catch { /* storage indisponível: segue o fluxo normal */ }
     if (window.history.state && window.history.state.type) {
       return window.history.state;
     }
@@ -298,17 +309,14 @@ export default function App() {
   const [activeLiveChannel, setActiveLiveChannel] = useState<LiveChannel | null>(null);
   // Trava do Live (mesmo critério do VOD): openLiveChannel é definido antes
   // do useSubscription, então o estado de acesso vive num ref espelhado
-  // logo após o hook. liveSessionGrantedRef marca a sessão que COMEÇOU com
-  // acesso confirmado (uid dono): ela continua no mini-player/zapping mesmo
-  // se o período vencer no meio — fechar o player encerra a concessão e a
-  // próxima abertura passa pela trava de novo.
+  // logo após o hook. Sem concessão de sessão: venceu no meio, cortou
+  // (decisão do dono 2026-12-16, sem graça pós-vencimento).
   const liveAccessStateRef = useRef<PlaybackAccessState>({
     subscriptionLoading: true,
     isPremium: false,
     isTrialActive: false,
     isDevEnvironment: isAiStudioOrDevEnvironment(),
   });
-  const liveSessionGrantedRef = useRef<{ uid: string | null } | null>(null);
   const openPaywallRef = useRef<() => void>(() => {});
   // Encerrar cast ao fechar player/logout/revogação: import dinâmico
   // (chunk do CastModal já carregou se houve cast; não pesa o boot).
@@ -322,14 +330,7 @@ export default function App() {
     // Deslogado nunca inicia/continua Live (loading otimista é p/
     // sessão resolvendo, não p/ ausência de conta). Dev segue livre.
     if (!auth.currentUser && !access.isDevEnvironment) return false;
-    if (canStartPlayback(access)) {
-      if (hasConfirmedPlaybackAccess(access)) {
-        liveSessionGrantedRef.current = { uid: auth.currentUser?.uid ?? null };
-      }
-      return true;
-    }
-    const granted = liveSessionGrantedRef.current;
-    return !!granted && !!auth.currentUser && granted.uid === auth.currentUser.uid;
+    return canStartPlayback(access);
   }, []);
   const [liveChannelsList, setLiveChannelsList] = useState<LiveChannel[]>([]);
   const [pendingLiveEditChannelId, setPendingLiveEditChannelId] = useState<string | null>(null);
@@ -425,7 +426,6 @@ export default function App() {
     if (activeProfile.kind !== "kids" || !activeLiveChannel) return;
     const resolved = resolveKidsLiveChannel(activeLiveChannel);
     if (!resolved) {
-      liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
       liveChannelsBaseRef.current = [];
       setLiveChannelsList([]);
@@ -443,7 +443,6 @@ export default function App() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
-    liveSessionGrantedRef.current = null;
     setActiveLiveChannel(null);
     // Fechar o player encerra o cast dele (TV não segue tocando).
     endCastSessionBestEffort();
@@ -458,6 +457,26 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userDisplayName, setUserDisplayName] = useState<string>("");
   const [isAuthInitialized, setIsAuthInitialized] = useState(false);
+  // Boot offline: rede + sessão anterior + downloads locais decidem
+  // o modo local (login sem rede é impossível). wasLoggedIn é lido
+  // uma vez, antes de qualquer limpeza do listener de auth.
+  const [isOnline, setIsOnline] = useState<boolean>(() => typeof navigator === "undefined" || navigator.onLine !== false);
+  const wasLoggedInRef = useRef<boolean>(false);
+  try {
+    if (!wasLoggedInRef.current) {
+      wasLoggedInRef.current = localStorage.getItem("playinfinity_logged_in") === "true";
+    }
+  } catch { /* TV/storage bloqueado */ }
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isPaywallOpen, setIsPaywallOpen] = useState(false);
   // Paywall monta na 1ª abertura (lazy preservado) e fica montado:
@@ -491,36 +510,55 @@ export default function App() {
     if (auth.currentUser || isDevEnvironment) setIsPaywallOpen(true);
   };
 
-  // Trava com tolerância anti-cobrança-repentina (grace period):
-  // Se o usuário está com o player aberto e o status reportar temporariamente
-  // !isPremium (ex: renovação de token do Firebase Auth, micro-queda de Wi-Fi),
-  // aguarda 8s antes de cortar a reprodução. Se o status normalizar dentro
-  // da janela de tolerância, o timer é cancelado e o vídeo continua sem interrupção.
+  // Modo local offline: sem rede e sem sessão restaurada, mas com
+  // download salvo de sessão anterior — app abre restrito aos
+  // arquivos locais em vez de travar no login. Voltou a rede sem
+  // sessão, o login volta a mandar (isOnline entra na decisão).
+  const offlineLocalMode = useMemo(() => canEnterOfflineLocalMode({
+    online: isOnline,
+    wasLoggedIn: wasLoggedInRef.current,
+    hasOfflineDownloads: hasPlayableOfflineDownloads(getDownloadHistory()),
+    authInitialized: isAuthInitialized,
+    hasUser: !!currentUser,
+  }), [isOnline, isAuthInitialized, currentUser]);
+  const offlineLocalModeRef = useRef(false);
+  offlineLocalModeRef.current = offlineLocalMode;
+
+  // Sem graça pós-vencimento (decisão do dono 2026-12-16): verificação
+  // confirmada sem acesso (inclui vencer no meio da sessão) fecha o
+  // player na hora e abre o paywall. Só 'unverified' (snapshot nunca
+  // chegou) espera a janela de verificação — ausência de prova não é
+  // vencimento, e cortar aí era cobrança fantasma em rede lenta.
   useEffect(() => {
-    if (subscriptionLoading || !playerModal.isOpen || isPremium || isTrialActive || isDevEnvironment) {
-      return;
-    }
-    // Deslogado: fecha já, sem paywall (grace é p/ oscilação da
-    // assinatura da MESMA conta, não p/ ausência de conta).
+    if (!playerModal.isOpen) return;
+    // Arquivo já baixado tocando local: nada é confiscado por plano
+    // vencido/não confirmado offline (download feito continua
+    // tocando — regra do download, distinta do corte do streaming).
+    if (isOfflinePlaybackUrl(playerModal.url)) return;
+    const decision = playbackCutDecision({
+      subscriptionLoading, isPremium, isTrialActive, isDevEnvironment, accessState,
+    });
+    if (decision === "keep") return;
     if (!currentUser) {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
       return;
     }
-    const graceUid = currentUser.uid;
-    // Snapshot nunca chegou (unverified) não é "sem acesso confirmado":
-    // janela maior p/ não derrubar premium em rede lenta no boot; se o
-    // snapshot confirmar sem acesso, o efeito roda de novo com 8s.
-    const graceTimer = window.setTimeout(() => {
+    if (decision === "cut-now") {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
-      // Só cobra se ainda é a mesma conta que entrou na grace.
-      if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
-    }, accessState === "unverified" ? 60000 : 8000);
-    return () => window.clearTimeout(graceTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, isDevEnvironment, currentUser, accessState]);
+      if (auth.currentUser?.uid === currentUser.uid) setIsPaywallOpen(true);
+      return;
+    }
+    const waitUid = currentUser.uid;
+    const waitTimer = window.setTimeout(() => {
+      setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      if (auth.currentUser?.uid === waitUid) setIsPaywallOpen(true);
+    }, 60000);
+    return () => window.clearTimeout(waitTimer);
+  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, playerModal.url, isDevEnvironment, currentUser, accessState]);
 
   // Aviso discreto do fim do teste de 30 min no VOD: faltando 5 e
   // 1 min, um por marco, sem pausar nem cobrir controles. Assinante
-  // não vê; Live concedido segue como está (decisão aberta do dono).
+  // não vê.
   const [trialWarning, setTrialWarning] = useState<string>("");
   const trialWarningShownRef = useRef<Set<string>>(new Set());
   const trialWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -554,37 +592,37 @@ export default function App() {
     return () => timers.forEach((timer) => clearTimeout(timer));
   }, [playerModal.isOpen, isPremium, isTrialActive, trial.trialUntil, isDevEnvironment]);
 
-  // Mesma tolerância p/ o Live aberto otimista durante o loading: se a
-  // assinatura resolver SEM acesso e a sessão não tiver começado com
-  // acesso confirmado da mesma conta, fecha e abre o paywall. Sessão
-  // concedida (mini-player de quem tinha acesso) não é cortada no meio
-  // pelo vencimento — só logout/troca de conta derruba a concessão.
+  // Mesmo corte p/ o Live, sem concessão de sessão: venceu no meio
+  // (mini-player/zapping inclusive), fecha e abre o paywall na hora
+  // com verificação confirmada; 'unverified' espera a verificação.
   useEffect(() => {
-    if (subscriptionLoading || !activeLiveChannel || isPremium || isTrialActive || isDevEnvironment) {
-      return;
-    }
+    if (!activeLiveChannel) return;
+    const decision = playbackCutDecision({
+      subscriptionLoading, isPremium, isTrialActive, isDevEnvironment, accessState,
+    });
+    if (decision === "keep") return;
     if (!currentUser) {
-      liveSessionGrantedRef.current = null;
       setActiveLiveChannel(null);
       return;
     }
-    const granted = liveSessionGrantedRef.current;
-    if (granted && granted.uid === currentUser.uid) return;
-    const graceUid = currentUser.uid;
-    const graceTimer = window.setTimeout(() => {
-      liveSessionGrantedRef.current = null;
+    if (decision === "cut-now") {
       setActiveLiveChannel(null);
-      if (auth.currentUser?.uid === graceUid) setIsPaywallOpen(true);
-    }, accessState === "unverified" ? 60000 : 8000);
-    return () => window.clearTimeout(graceTimer);
+      if (auth.currentUser?.uid === currentUser.uid) setIsPaywallOpen(true);
+      return;
+    }
+    const waitUid = currentUser.uid;
+    const waitTimer = window.setTimeout(() => {
+      setActiveLiveChannel(null);
+      if (auth.currentUser?.uid === waitUid) setIsPaywallOpen(true);
+    }, 60000);
+    return () => window.clearTimeout(waitTimer);
   }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser, accessState]);
 
   // Logout/troca de conta/revogação derrubam Live E VOD na hora:
-  // concessão do Live morre, listas/base somem, paywall não abre
+  // listas/base somem, paywall não abre
   // deslogado e o cast da conta anterior encerra. Sem isto o Live
   // seguia tocando (mini) atrás da tela de login / p/ conta nova.
   const teardownPlaybackForAccountChange = useCallback(() => {
-    liveSessionGrantedRef.current = null;
     setActiveLiveChannel(null);
     liveChannelsBaseRef.current = [];
     setLiveChannelsList([]);
@@ -791,6 +829,17 @@ export default function App() {
           fetchWatchedFromCloud(); // Baixa episódios assistidos
         });
         fetchReadNotificationsFromCloud(); // Baixa notificações lidas
+      } else if (
+        previousUid === null &&
+        typeof navigator !== "undefined" && !navigator.onLine &&
+        wasLoggedInRef.current &&
+        hasPlayableOfflineDownloads(getDownloadHistory())
+      ) {
+        // Boot sem rede e sessão não restaurada: NÃO limpar o local
+        // agora — apagaria a lista de downloads que o modo local
+        // offline vai tocar. Se a rede voltar e seguir sem sessão,
+        // o próximo evento de auth (ou login) limpa normalmente.
+        setUserDisplayName("");
       } else {
         setUserDisplayName("");
         clearLocalUserData();
@@ -1270,7 +1319,7 @@ export default function App() {
   // onPlayMovie, que é este openPlayer). Mesmo critério dos Detalhes:
   // metadado que reprova bloqueia já; classificação desconhecida
   // espera os detalhes TMDB (pending, não toca no escuro); detalhes
-  // resolvidos sem classificação valem pela heurística existente.
+  // assentados sem classificação bloqueiam (decisão do dono 2026-12-16).
   // Sem tmdbId não há como verificar: perfil criança não abre.
   const ensureKidsCanPlay = useCallback(async (input: {
     title: string;
@@ -1287,6 +1336,7 @@ export default function App() {
     const allowedBy = (certification: string | null, details: any) =>
       isAllowedForKids({
         certification,
+        rating: (catalogItem as any)?.rating,
         adult: details?.adult === true || (catalogItem as any)?.adult === true,
         genres: (Array.isArray(catalogItem?.genres) && catalogItem.genres.length > 0
           ? catalogItem.genres
@@ -1304,7 +1354,7 @@ export default function App() {
     const initialGate = resolveKidsPlaybackGate({
       kidsProfile: true,
       allowedByMetadata: allowedBy(catalogCertification, null),
-      certificationKnown: certificationAge(catalogCertification) !== null,
+      certificationKnown: certificationAge(catalogCertification) !== null || knownKidsCertificationAge(catalogItem as any) !== null,
       detailsPending: true,
     });
     if (initialGate === "blocked") {
@@ -1322,7 +1372,7 @@ export default function App() {
     try {
       details = await getDetails(input.tmdbId, detailsType);
     } catch {
-      details = null; // settled com falha: vale a heurística (Detalhes idem)
+      details = null; // settled com falha: sem classificação provada, kids não abre
     }
     // Perfil pode ter trocado durante o fetch: adulto não é barrado;
     // criança continua barrada pelo veredito final.
@@ -1331,7 +1381,7 @@ export default function App() {
     const finalGate = resolveKidsPlaybackGate({
       kidsProfile: true,
       allowedByMetadata: allowedBy(certification, details),
-      certificationKnown: certificationAge(certification) !== null,
+      certificationKnown: certificationAge(certification) !== null || knownKidsCertificationAge(catalogItem as any) !== null,
       detailsPending: false,
     });
     if (finalGate !== "allowed") {
@@ -1370,7 +1420,14 @@ export default function App() {
       isTrialActive: trialActive,
       isDevEnvironment: devEnv,
     } = subscriptionStateRef.current;
-    if (!subLoading && !prem && !trialActive && !devEnv) {
+    // Arquivo já baixado (blob/arquivo local) toca sem plano
+    // confirmado — inclusive modo avião/modo local offline: nada é
+    // confiscado. No modo local, SÓ arquivo local abre (streaming
+    // sem sessão não).
+    if (offlineLocalModeRef.current && !isOfflinePlaybackUrl(url)) {
+      return false;
+    }
+    if (!isOfflinePlaybackUrl(url) && !subLoading && !prem && !trialActive && !devEnv) {
       // Sem paywall deslogado (login é a tela que manda).
       if (auth.currentUser || devEnv) setIsPaywallOpen(true);
       return false;
@@ -1639,7 +1696,7 @@ export default function App() {
   // No Google AI Studio (desenvolvimento/testes), desabilita para permitir testes diretos de funções
   // Na versão de deploy (produção), a tela de login permanece 100% ativa e obrigatória,
   // EXCETO para telas públicas como a Política de Privacidade (obrigatória para o Google Play) e Admin
-  if (!currentUser && viewState.type !== 'admin' && viewState.type !== 'privacy' && !isDevEnvironment) {
+  if (!currentUser && !offlineLocalMode && viewState.type !== 'admin' && viewState.type !== 'privacy' && !isDevEnvironment) {
     return (
       <div className="bg-[#0a0a0a] min-h-screen relative overflow-hidden flex flex-col">
         <AppUpdateBanner />

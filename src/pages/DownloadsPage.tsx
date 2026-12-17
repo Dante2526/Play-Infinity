@@ -255,6 +255,7 @@ export function DownloadsPage({
   // PRIMEIRO tenta tocar do blob offline (IndexedDB) — se existir, é playback 100% offline.
   // Se não tem blob salvo, faz fallback pra streaming do mixdrop do backend.
   const [isPreparingPlay, setIsPreparingPlay] = useState<string | null>(null);
+  const [offlineNotice, setOfflineNotice] = useState<string>("");
 
   // Sem revoke no unmount: o modal/mini-player (irmão no App) pode
   // seguir tocando este blob depois que a página desmonta — revogar
@@ -321,6 +322,14 @@ export function DownloadsPage({
       console.warn(`[DownloadsPage] Erro ao ler blob offline:`, err);
     }
 
+    // Sem rede e sem cópia local: streaming só giraria/falharia.
+    // Aviso honesto, sem abrir player condenado.
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setOfflineNotice(`"${item.title}" não tem cópia offline neste aparelho. Conecte-se para assistir ou baixar de novo.`);
+      setIsPreparingPlay(null);
+      return;
+    }
+
     // Fallback: streaming do mixdrop do backend (re-busca o fileId)
     onPlay(
       item.title,        // title
@@ -376,6 +385,12 @@ export function DownloadsPage({
               {isNativeApp ? "Gerencie seus filmes e episódios salvos para assistir offline dentro do aplicativo." : "Gerencie seus filmes e episódios baixados no seu dispositivo ou reproduza diretamente pelo site."}
             </p>
           </div>
+
+          {offlineNotice && (
+            <div role="status" className="w-full rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+              {offlineNotice}
+            </div>
+          )}
 
           {/* Informação de Total e Ação Limpar */}
           {visibleHistory.length > 0 && (

@@ -27,7 +27,12 @@
 //   min(120s, max(10% da duração, piso de 45s)) ou no marcador de
 //   créditos. Só convida; nunca pula cena sozinho sem marcador.
 // - countdown automático: só nos últimos 10s REAIS (zero ≈ ended) ou no
-//   início real dos créditos com marcador validado (TheIntroDB).
+//   início real dos créditos com marcador validado (TheIntroDB) — em
+//   créditos longos ele aparece nesse tempo padrão e avança ~10s
+//   depois, sem esperar o crédito inteiro acabar (decisão do dono
+//   2026-12-16). Sem marcador, o card de ~2min convida e a voz/N
+//   avança na hora; o countdown automático não presume créditos p/
+//   não cortar cena final não assistida.
 //
 // Este módulo é puro (sem React/DOM/rede) p/ ser testável em
 // tests/next-episode-transition.test.cjs. O wiring (fetch, estado, timers)
@@ -287,14 +292,48 @@ export function shouldStartCountdown(input: CountdownStartInput & { buffering?: 
  *   (um tick espúrio de tempo/duração não derruba o card).
  */
 export const COUNTDOWN_SEEK_BACK_CONFIRM_TICKS = 3;
+/** Salto de remaining (s) que prova seek p/ trás (jitter/rate não saltam). */
+export const SEEK_BACK_JUMP_SECONDS = 3;
 
-/** Streak de ticks consecutivos longe do fim (remaining > rearme). */
-export function nextSeekBackStreak(previousStreak: number, remaining: number | null): number {
-  // Acima da janela do countdown (+margem) já é seek p/ trás real:
-  // voltar p/ faltando 25s não pode manter a conta correndo.
-  if (remaining === null || remaining <= COUNTDOWN_LEAD_SECONDS + 2) return 0;
+/** Dentro dos créditos pelo marcador validado (start real conhecido). */
+export function isInCredits(currentTime: number, creditsStartSec?: number | null): boolean {
+  return (
+    typeof creditsStartSec === "number" &&
+    Number.isFinite(creditsStartSec) &&
+    creditsStartSec > 0 &&
+    currentTime >= creditsStartSec
+  );
+}
+
+/**
+ * Streak de seek p/ trás CONFIRMADO: só nasce de um salto real de
+ * remaining (posição voltou) e confirma com ticks sustentados longe
+ * do fim. Remaining grande sozinho NÃO é seek: em créditos longos com
+ * marcador o countdown legítimo roda com remaining de minutos, e a
+ * regra antiga ("remaining > lead+2 conta streak") confirmava um
+ * "seek" fantasma a cada ~3 ticks — congelava/cancelava/reiniciava o
+ * countdown até faltarem ~12s (esperava o crédito inteiro), desfazia
+ * o Cancelar/dispensar card sem rewind nenhum e fazia os dois cards
+ * alternarem. Dentro dos créditos nunca há streak: seek que continua
+ * nos créditos não cancela nem rearma; seek p/ ANTES do marcador
+ * (inCredits=false + salto) confirma e cancela/rearma normalmente.
+ * Playback normal p/ frente (remaining caindo) nunca inicia streak.
+ */
+export function nextSeekBackStreak(
+  previousStreak: number,
+  remaining: number | null,
+  opts?: { previousRemaining?: number | null; inCredits?: boolean },
+): number {
+  if (remaining === null || !Number.isFinite(remaining) || remaining <= COUNTDOWN_LEAD_SECONDS + 2) return 0;
+  if (opts?.inCredits) return 0;
   const prev = Number.isFinite(previousStreak) && previousStreak > 0 ? Math.floor(previousStreak) : 0;
-  return Math.min(prev + 1, COUNTDOWN_SEEK_BACK_CONFIRM_TICKS);
+  if (prev > 0) return Math.min(prev + 1, COUNTDOWN_SEEK_BACK_CONFIRM_TICKS);
+  const previousRemaining = opts?.previousRemaining;
+  const jumpedBack =
+    typeof previousRemaining === "number" &&
+    Number.isFinite(previousRemaining) &&
+    remaining > previousRemaining + SEEK_BACK_JUMP_SECONDS;
+  return jumpedBack ? 1 : 0;
 }
 
 export function isSeekBackConfirmed(streak: number): boolean {
@@ -333,10 +372,14 @@ export function countdownSecondsForRemaining(input: {
  * Cancelar o countdown vale até sair de verdade da janela final:
  * rewind curto (faltando 13-30s) cancela a conta ativa, mas NÃO
  * rearma o dismissed — senão o countdown renascia segundos depois
- * contra o "Cancelar" do usuário. Rearme só faltando >30s.
+ * contra o "Cancelar" do usuário. Rearme só faltando >30s E fora dos
+ * créditos: em créditos longos remaining é >30s o tempo todo, e
+ * rearmar ali ressuscitava o countdown contra o Cancelar sem o
+ * usuário sair dos créditos (mesma regra do card da skin). O wiring
+ * só consulta isto num seek p/ trás confirmado (salto real).
  */
-export function shouldRearmDismissedCountdown(remainingSec: number | null): boolean {
-  return remainingSec !== null && Number.isFinite(remainingSec) && remainingSec > REARM_REMAINING_SECONDS;
+export function shouldRearmDismissedCountdown(remainingSec: number | null, inCredits = false): boolean {
+  return !inCredits && remainingSec !== null && Number.isFinite(remainingSec) && remainingSec > REARM_REMAINING_SECONDS;
 }
 
 /**

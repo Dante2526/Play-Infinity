@@ -13,7 +13,7 @@ const originalToken = process.env.ASAAS_WEBHOOK_TOKEN;
 let server, base, documents, writes, subscriptionCalls, providerPayment;
 let providerUnavailable, dbUnavailable, subscriptionOwner, transactionQueue, subscriptionValue, subscriptionBillingType;
 let subscriptionStatus, subscriptionDeleted, deleteCalls, providerPaymentsList, subscriptionSearchResults;
-let cardChargeStatus, cardChargeHttpStatus, payWithCardCalls;
+let cardChargeStatus, cardChargeHttpStatus, payWithCardCalls, createdDifferencePayments;
 const userPath = 'usuarios/test-user';
 
 function ref(documentPath) {
@@ -110,6 +110,17 @@ before(async () => {
       if (payload.externalReference) subscriptionOwner = payload.externalReference;
       return Response.json({ id: 'sub_test' });
     }
+    if (url.pathname.endsWith('/payments') && options.method === 'POST') {
+      // Cobrança avulsa da diferença do upgrade Plus no meio do ciclo.
+      const payload = JSON.parse(options.body);
+      createdDifferencePayments.push(payload);
+      providerPayment = {
+        id: 'pay_diff', status: 'PENDING', value: payload.value,
+        billingType: payload.billingType, externalReference: payload.externalReference,
+        dueDate: payload.dueDate, invoiceUrl: 'https://example.invalid/diff',
+      };
+      return Response.json({ ...providerPayment });
+    }
     if (url.pathname.endsWith('/payments')) {
       if (providerPaymentsList) return Response.json({ data: providerPaymentsList });
       return Response.json({ data: [
@@ -129,7 +140,7 @@ before(async () => {
         dueDate: new Date().toISOString().split('T')[0],
       });
     }
-    if (url.pathname.endsWith('/payments/pay_test/pixQrCode')) {
+    if (/\/payments\/[a-zA-Z0-9_-]+\/pixQrCode$/.test(url.pathname)) {
       return Response.json({ success: true, encodedImage: 'iVBORw0KGgo=', payload: '000201PIX' });
     }
     if (/\/payments\/[a-zA-Z0-9_-]+$/.test(url.pathname)) {
@@ -156,6 +167,7 @@ beforeEach(() => {
   cardChargeStatus = 'CONFIRMED';
   cardChargeHttpStatus = 200;
   payWithCardCalls = [];
+  createdDifferencePayments = [];
   transactionQueue = Promise.resolve();
   providerPayment = {
     id: 'pay_test', externalReference: 'test-user', subscription: 'sub_test',
@@ -429,17 +441,24 @@ test('round7b: downgrade Plus to base updates the same subscription via PUT', as
   assert.equal(subscriptionCalls[0].payload.externalReference, 'test-user');
 });
 
-test('round7b: Plus upgrade with paid period grants Plus immediately', async () => {
+test('round7b: Plus upgrade with paid period charges only the R$4 difference', async () => {
+  // Decisão do dono (2026-12-16): meio de ciclo não concede Plus grátis —
+  // cobra só a diferença e o Plus só ativa após o pagamento confirmar.
+  const expiry = new Date(Date.now() + 20 * 86400000).toISOString();
   documents.set(userPath, {
     subscriptionId: 'sub_test', valorMensalidade: 13, assinatura: 'ATIVA',
-    dataExpiracao: new Date(Date.now() + 20 * 86400000).toISOString(),
+    dataExpiracao: expiry,
   });
   const result = await subscribe({ plan: 'plus', billingType: 'PIX' });
   assert.equal(result.status, 200);
-  assert.equal(result.body.upgraded, true);
-  assert.equal(subscriptionCalls[0].method, 'PUT');
-  assert.equal(documents.get(userPath).plano, 'plus');
-  assert.equal(documents.get(userPath).valorMensalidade, 17);
+  assert.equal(result.body.pending, true);
+  assert.equal(result.body.upgradeDifference, 4);
+  assert.equal(createdDifferencePayments.length, 1);
+  assert.equal(createdDifferencePayments[0].value, 4);
+  assert.equal(createdDifferencePayments[0].externalReference, 'test-user|PLUS_UPGRADE');
+  assert.equal(subscriptionCalls.length, 0);
+  assert.notEqual(documents.get(userPath).plano, 'plus');
+  assert.equal(documents.get(userPath).dataExpiracao, expiry);
 });
 
 test('round7b: new subscription persists subscriptionId before any payment', async () => {

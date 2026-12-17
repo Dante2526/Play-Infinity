@@ -235,6 +235,21 @@ export function capSaimoCandidates(ordered: string[], max: number = SAIMO_MAX_CA
   return capped;
 }
 
+/**
+ * Fallback dublado→legendado do Saimo (decisão do dono 2026-12-16):
+ * só quando o dublado está COMPROVADAMENTE morto (toda fonte dub
+ * tentada respondeu definitivo 404/410, nenhuma falha transitória) e
+ * fora de range do meio (trocar de encode no meio corrompe o MP4).
+ * Transitório (timeout/5xx/breaker) nunca desce pra legendado.
+ */
+export function saimoLegFallbackAllowed(input: {
+  sawDefinitiveFailure: boolean;
+  sawTransientFailure: boolean;
+  midRange?: boolean;
+}): boolean {
+  return input.sawDefinitiveFailure && !input.sawTransientFailure && !input.midRange;
+}
+
 const SAIMO_PT_AUDIO_LANGS = ["pt-br", "pt", "por", "pob"];
 const SAIMO_EN_AUDIO_LANGS = ["en", "eng"];
 
@@ -648,6 +663,30 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var hls = null;
       var pausedAtMs = null;
       var netRenewedOnce = false;
+      // Pausa intencional: autoPlay (MANIFEST_PARSED/swap de erro/init)
+      // nunca dá play por cima de PAUSE explícito da skin.
+      var userPaused = false;
+      /* Troca de família (HLS<->MP4) e recriação do HLS resetam o
+         elemento (load()/destroy+attach): playbackRate volta p/ 1 e a
+         posição zera. Captura antes e restaura no MANIFEST_PARSED/
+         applySeek. muted só é reaplicado se estava mudo — forçar
+         unmute aqui atropelaria o fallback mudo do autoplay. */
+      var pendingRate = null, pendingVolume = null, pendingMuted = null;
+      function capturePlaybackState() {
+        pendingRate = v.playbackRate || 1;
+        pendingVolume = typeof v.volume === "number" ? v.volume : 1;
+        pendingMuted = !!v.muted;
+        return v.currentTime || initialSeek || 0;
+      }
+      function restorePlaybackPrefs() {
+        if (pendingRate === null) return;
+        try {
+          v.playbackRate = pendingRate;
+          v.volume = pendingVolume;
+          if (pendingMuted) v.muted = true;
+        } catch(e) {}
+        pendingRate = null; pendingVolume = null; pendingMuted = null;
+      }
       var clampSeekTarget = ${clampSaimoSeekTarget.toString()};
       /* Renovação HLS de verdade: manifesto VOD (ENDLIST) já parseado não
          é rebuscado por startLoad — ele só retoma o carregamento de
@@ -658,7 +697,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
          ponto: startPosition/applySeek usam initialSeek. Faixas de
          áudio/legenda são reaplicadas no MANIFEST_PARSED (pickTracks). */
       function recreateHlsAtPosition() {
-        var pos = v.currentTime || 0;
+        capturePlaybackState();
+        var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
         var dur = Number(v.duration) || 0;
         if (dur > 10 && pos >= dur - 5) pos = 0;
         initialSeek = pos > 0 ? pos : 0;
@@ -670,13 +710,19 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       /* Retomada após pausa longa (>2min): URLs assinadas envelhecem
          pausadas — renova o HLS inteiro na posição em vez de só
          startLoad, e devolve o orçamento de recuperação de rede. */
+      /* Retorna true se recriou o HLS: quem chamou NÃO pode dar play
+         síncrono na linha seguinte (vídeo desanexado pelo destroy —
+         AbortError e disputa com o autoPlay do MANIFEST_PARSED, que
+         é quem dá play e restaura rate/volume). */
       function resumeAfterLongPause() {
         var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
         pausedAtMs = null;
         if (longPause && hls) {
           netRenewedOnce = false;
           recreateHlsAtPosition();
+          return true;
         }
+        return false;
       }
       ${buildPlayerAudioNormalizerScript("v")}
 
@@ -699,6 +745,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       }
 
       function autoPlay() {
+        /* Pausa do usuário segura qualquer play automático (recovery
+           de NETWORK_ERROR recriando HLS, fallback de família):
+           sem esta guarda o vídeo tocava sozinho pausado. */
+        if (userPaused) return;
         var p = v.play();
         if (p !== undefined) {
           p.catch(function(err) {
@@ -741,7 +791,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               }
             }
           }
-          if (audioParam === "leg") {
+          var hasPtAudio = at.some(function(track) {
+            return ["pt-br", "pt", "por", "pob"].some(function(code) { return matchLang(track.lang, code); });
+          });
+          if (audioParam === "leg" || (at.length > 0 && !hasPtAudio)) {
             var st = hls.subtitleTracks || [];
             var ptCodes = ["pt-br", "pt", "por", "pob"];
             for (var q = 0; q < ptCodes.length; q++) {
@@ -780,6 +833,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         hls.attachMedia(v);
         hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
           pickTracks();
+          restorePlaybackPrefs();
           autoPlay();
         });
         hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, function() { pickTracks(); });
@@ -791,8 +845,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && v.readyState < 2 && /manifest|fragLoadError|levelLoadError|levelParsingError|audioTrackLoadError/i.test(details)) {
             if (!triedNative) {
               triedNative = true;
-              var savedPos = v.currentTime || initialSeek || 0;
-              if (savedPos > 0) { initialSeek = savedPos; appliedInitial = false; }
+              var savedPos = capturePlaybackState();
+              initialSeek = savedPos; appliedInitial = false;
               try { hls.destroy(); } catch(e) {} hls = null;
               streamUrl = swapPrefer(streamUrl, "mp4"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
               v.src = streamUrl;
@@ -842,6 +896,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
 
       var appliedInitial = false;
       var applySeek = function() {
+        if (v && v.readyState >= 1) restorePlaybackPrefs();
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
           var dur = Number(v.duration) || 0;
@@ -895,6 +950,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
       });
       v.addEventListener("ended", function() {
+        userPaused = true;
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
       });
       v.addEventListener("error", function() {
@@ -908,6 +964,12 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
            Tenta hls.js com prefer=hls UMA vez antes de reportar fatal. */
         if (!triedHls && window.Hls && window.Hls.isSupported()) {
           triedHls = true;
+          /* MP4 (Turbo) -> HLS: capturar posição/rate/volume/muted
+             ANTES do removeAttribute+load, senão volta p/ 0:00 (o
+             caminho inverso HLS->MP4 já salvava). */
+          var savedPos = capturePlaybackState();
+          initialSeek = savedPos;
+          appliedInitial = false;
           try { v.removeAttribute("src"); v.load(); } catch(e) {}
           streamUrl = swapPrefer(streamUrl, "hls"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
           startHls();
@@ -934,9 +996,10 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       window.addEventListener("message", function(event) {
         if (event.source !== window.parent || !event.data) return;
         var d = event.data;
-        if (d.type === "PAUSE" && v) { pausedAtMs = Date.now(); v.pause(); sendStatus(); }
+        if (d.type === "PAUSE" && v) { userPaused = true; pausedAtMs = Date.now(); v.pause(); sendStatus(); }
         if (d.type === "PLAY" && v) {
-          resumeAfterLongPause();
+          userPaused = false;
+          if (resumeAfterLongPause()) { sendStatus(); return; }
           v.play().then(sendStatus).catch(function(err) {
             if (err && err.name === "NotAllowedError") {
               v.muted = true;
@@ -949,7 +1012,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         }
         if (d.type === "TOGGLE_PLAY" && v) {
           if (v.paused) {
-            resumeAfterLongPause();
+            userPaused = false;
+            if (resumeAfterLongPause()) { sendStatus(); return; }
             v.play().then(sendStatus).catch(function(err) {
               if (err && err.name === "NotAllowedError") {
                 v.muted = true;
@@ -960,6 +1024,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               }
             });
           } else {
+            userPaused = true;
             pausedAtMs = Date.now();
             v.pause();
             sendStatus();
@@ -1014,7 +1079,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
         if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
           v.volume = Math.max(0, Math.min(1, d.volume));
-          if (d.volume > 0) v.muted = false;
+          if (d.volume > 0 && !d.preserveMuted) v.muted = false;
           sendStatus();
         }
         if (d.type === "SET_MUTED" && v) {
@@ -1072,24 +1137,25 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     return res.status(503).send("Saimo catalog unavailable");
   }
 
-  let candidates: string[] = [];
-  if (params.isTv) {
-    const ep = store.findEpisode(id, season as number, episode as number);
-    if (!ep) return res.status(404).send("Episode not found");
-    candidates = audio === "leg" ? (ep.servers?.saimo_leg || []) : (ep.servers?.saimo_dub || []);
-    if (!candidates.length) {
-      candidates = [...(ep.servers?.saimo_dub || []), ...(ep.servers?.saimo_leg || [])];
-    }
-  } else {
-    const movie = store.findMovie(id);
-    if (!movie) return res.status(404).send("Movie not found");
-    candidates = audio === "leg" ? (movie.servers?.saimo_leg || []) : (movie.servers?.saimo_dub || []);
-    if (!candidates.length) {
-      candidates = [...(movie.servers?.saimo_dub || []), ...(movie.servers?.saimo_leg || [])];
-    }
-  }
+  const item = params.isTv
+    ? store.findEpisode(id, season as number, episode as number)
+    : store.findMovie(id);
+  if (!item) return res.status(404).send(params.isTv ? "Episode not found" : "Movie not found");
+  const dubCandidates: string[] = item.servers?.saimo_dub || [];
+  const legCandidates: string[] = item.servers?.saimo_leg || [];
+  // Pedido leg: só leg (com dub de reserva se não há leg, histórico).
+  // Pedido dub: dub primeiro; leg entra no fim da fila como último
+  // recurso, gated por saimoLegFallbackAllowed no loop (só dub
+  // comprovadamente morto, nunca transitório).
+  let candidates: string[] = audio === "leg"
+    ? (legCandidates.length ? legCandidates : dubCandidates)
+    : (dubCandidates.length ? dubCandidates : legCandidates);
+  const legFallbackCandidates: string[] = audio !== "leg" && dubCandidates.length
+    ? legCandidates.filter((url) => !candidates.includes(url))
+    : [];
 
   const allowedCandidates = candidates.filter(isSaimoUrlAllowed);
+  const allowedLegFallback = legFallbackCandidates.filter(isSaimoUrlAllowed);
   if (!allowedCandidates.length) {
     return res.status(404).send("No stream sources available");
   }
@@ -1109,7 +1175,8 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     clientKey: String(clientKey),
   });
   const pin = clientKey && !isScrub ? saimoMp4Pins.get(pinKey) : undefined;
-  const pinnedUrl = pin && pin.expiresAt > Date.now() && allowedCandidates.includes(pin.url)
+  const pinnedUrl = pin && pin.expiresAt > Date.now() &&
+    (allowedCandidates.includes(pin.url) || allowedLegFallback.includes(pin.url))
     ? pin.url : null;
   if (pin && !pinnedUrl) saimoMp4Pins.delete(pinKey);
   const rangeStart = saimoRangeStart(req.headers.range);
@@ -1121,7 +1188,17 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   const orderedCandidates = midRangePinned
     ? [pinnedUrl as string]
     : orderSaimoCandidates(allowedCandidates, { prefer, pinnedUrl, failedUntil: saimoFailedUrls });
-  const finalCandidates = capSaimoCandidates(orderedCandidates);
+  const legFallbackSet = new Set<string>(
+    midRangePinned ? [] : allowedLegFallback,
+  );
+  const finalCandidates = midRangePinned
+    ? capSaimoCandidates(orderedCandidates)
+    : [
+        ...capSaimoCandidates(orderedCandidates),
+        ...capSaimoCandidates(
+          orderSaimoCandidates(allowedLegFallback, { prefer, pinnedUrl, failedUntil: saimoFailedUrls }),
+        ),
+      ];
   if (pinnedUrl && !finalCandidates.includes(pinnedUrl)) {
     finalCandidates[finalCandidates.length - 1] = pinnedUrl;
   }
@@ -1164,6 +1241,16 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   for (let candidateIndex = 0; candidateIndex < finalCandidates.length; candidateIndex++) {
     const streamUrl = finalCandidates[candidateIndex];
     if (clientAborted.signal.aborted) break;
+    // Último recurso legendado: só com dublado comprovadamente morto.
+    // Pin leg de sessão anterior (já caiu pra leg) segue direto.
+    if (legFallbackSet.has(streamUrl) && streamUrl !== pinnedUrl &&
+        !saimoLegFallbackAllowed({
+          sawDefinitiveFailure,
+          sawTransientFailure,
+          midRange: rangeStart !== null && rangeStart > 0,
+        })) {
+      break;
+    }
     const selectionRemaining = selectionDeadlineAt - Date.now();
     if (selectionRemaining <= 0) break;
     // Orçamento deste candidato com reserva pra outra família: sem isso,
@@ -1317,6 +1404,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
             const cr = upstreamRes.headers.get("content-range");
             if (cr) res.setHeader("Content-Range", cr);
             res.setHeader("Access-Control-Allow-Origin", "*");
+            if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
             res.setHeader("Cache-Control", "no-store");
             res.setHeader("X-Accel-Buffering", "no");
             return res.send(peekBuf);
@@ -1364,6 +1452,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         res.status(200);
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Access-Control-Allow-Origin", "*");
+        if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
         res.setHeader("Cache-Control", "no-cache");
         return res.send(rewritten);
       }
@@ -1389,6 +1478,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       if (cr) res.setHeader("Content-Range", cr);
 
       res.setHeader("Access-Control-Allow-Origin", "*");
+      if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Accel-Buffering", "no");
 

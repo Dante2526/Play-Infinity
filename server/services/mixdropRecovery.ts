@@ -2,12 +2,16 @@
 // imported helpers/constants); the browser regression tests execute that HTML.
 export function createMixdropRecovery(video: HTMLVideoElement, options: {
   sourceUrl: string;
+  /** Abertura pausada pedida (?paused=1): sem isto, video.paused na
+   *  criação (antes do art.on("ready") dar play) nascia wantsPlay=false
+   *  e erro fatal inicial era engolido até o watchdog do modal. */
+  startPaused?: boolean;
   reloadAfterMs?: number; stallTimeoutMs?: number; retryWindowMs?: number;
   onFatal: (reason: string) => void;
 }) {
   let holding = false;
   let hasPlayed = false;
-  let wantsPlay = !video.paused;
+  let wantsPlay = !options.startPaused;
   let internalPause = false;
   let stalledAt = 0;
   let reloads = 0;
@@ -62,18 +66,38 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
     if (!stalledAt) stalledAt = Date.now();
     pauseInternally();
   }
+  function playWithMutedFallback(onBlocked?: () => void) {
+    video.play().catch((err) => {
+      if (!err || err.name !== "NotAllowedError") { if (onBlocked) onBlocked(); return; }
+      // Gesto expirado na recovery: toca mudo e avisa, em vez de
+      // ficar parado (catch cego) ou virar fatal de servidor.
+      video.muted = true;
+      video.play().then(() => {
+        try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
+      }).catch(() => { if (onBlocked) onBlocked(); });
+    });
+  }
   function reloadSource() {
     if (isMseActive()) return;
     if (reloads >= 1 || fatalSent || !wantsPlay) return;
     reloads++;
     reloadedAt = Date.now();
     const position = video.currentTime;
+    const savedRate = video.playbackRate || 1;
+    const savedVolume = typeof video.volume === "number" ? video.volume : 1;
+    const savedMuted = !!video.muted;
     cancelRestore();
     restore = () => {
       restore = null;
       // The user can pause while metadata is loading; restore position without
       // forcing playback. Explicit seeks cancel this pending restoration.
-      try { video.currentTime = Math.max(0, Math.min(position, video.duration || position)); }
+      // load() reseta playbackRate p/ 1: restaura rate/volume/muted.
+      try {
+        video.currentTime = Math.max(0, Math.min(position, video.duration || position));
+        video.playbackRate = savedRate;
+        video.volume = savedVolume;
+        if (savedMuted) video.muted = true;
+      }
       catch { fail("mixdrop_restore_failed"); }
     };
     video.addEventListener("loadedmetadata", restore, { once: true });
@@ -116,6 +140,10 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
   listen("stalled", waiting);
   listen("pause", paused);
   listen("error", () => {
+    // Sob MSE quem trata é o engine/fallback nativo (hold/reload/waiting/
+    // timer já guardam): sem isto, holding/stalledAt herdados brigavam
+    // com o arranque nativo após o fallback.
+    if (isMseActive()) return;
     if (!wantsPlay || fatalSent) return;
     if (reloads >= 1) { fail("mixdrop_media_error"); return; }
     holding = true;
@@ -151,7 +179,7 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
     if (!restore && enoughBuffer && (video.readyState >= 3 || duration >= 3000 && bufferedAhead() >= 2 && video.readyState >= 2)) {
       holding = false;
       stalledAt = 0;
-      video.play().catch(() => fail("mixdrop_resume_blocked"));
+      playWithMutedFallback(() => fail("mixdrop_resume_blocked"));
       return;
     }
     if (duration >= (options.reloadAfterMs ?? 6000) && bufferedAhead() < 2) reloadSource();
@@ -171,7 +199,7 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
         const wasHolding = holding;
         holding = false;
         stalledAt = 0;
-        if (wasHolding && wantsPlay) video.play().catch(() => {});
+        if (wasHolding && wantsPlay) playWithMutedFallback();
       } else if (type === "PLAY" || type === "TOGGLE_PLAY") {
         wantsPlay = true;
         holding = false;

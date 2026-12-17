@@ -93,7 +93,7 @@ test('VIP: sem watchdog de volume e sem forçar volume=1 no unmute', () => {
 test('VIP: comando de volume/mute da skin marca controle do usuário', () => {
   const vip = read('server/routes/myembedRoutes.ts');
   assert.equal((vip.match(/markUserVolumeControl\(\);/g) || []).length, 2);
-  assert.match(vip, /case "SET_VOLUME":\s*\n\s*case "setVolume":\s*\n\s*markUserVolumeControl\(\);/);
+  assert.match(vip, /case "SET_VOLUME":\s*\n\s*case "setVolume":[\s\S]{0,220}if \(!e\.data\.preserveMuted\) markUserVolumeControl\(\);/);
   assert.match(vip, /case "SET_MUTED":\s*\n\s*case "setMuted":\s*\n\s*markUserVolumeControl\(\);/);
 });
 

@@ -50,6 +50,15 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   const [pixData, setPixData] = useState<{ encodedImage: string, payload: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [trialLoading, setTrialLoading] = useState(false);
+  // Upgrade Plus no meio do ciclo: período base vigente → paga só a
+  // diferença (R$ 4,00 base / R$ 7,10 legado, igual no Pix e no cartão),
+  // vencimento mantido; Plus só ativa após o pagamento confirmar.
+  const [midCycleUpgrade, setMidCycleUpgrade] = useState<{
+    difference: number;
+    accessUntil: string | null;
+    renewalCancelled: boolean;
+    currentMethod: 'PIX' | 'CREDIT_CARD' | null;
+  } | null>(null);
   // Vencimento ao abrir (modo reassinar): novo pagamento empilha +1 mês.
   const initialExpiryRef = useRef<number | null>(null);
   const reconciledOnOpenRef = useRef(false);
@@ -77,6 +86,10 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   const monthlyFeeText = formatBrl(baseFee);
   const cardFee = Number(Math.max(1, baseFee - CREDIT_CARD_DISCOUNT).toFixed(2));
   const cardFeeText = formatBrl(cardFee);
+  const upgradeDifferenceText = midCycleUpgrade ? formatBrl(midCycleUpgrade.difference) : null;
+  const upgradeAccessUntilText = midCycleUpgrade?.accessUntil
+    ? new Date(midCycleUpgrade.accessUntil).toLocaleDateString('pt-BR')
+    : null;
 
   // Anti "cobrança fantasma": só confirma/re-carrega quando o status saiu do
   // loading (Firestore já respondeu). Se o modal estava apenas na tela inicial
@@ -127,8 +140,30 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
           setLegacyFeeUid(isLegacyFee ? user.uid : null);
           const expMs = new Date(data.dataExpiracao || data.expirationDate || 0).getTime();
           initialExpiryRef.current = Number.isFinite(expMs) && expMs > 0 ? expMs : null;
+          const tipoAcesso = String(data.tipoAcesso || data.accessType || "").toLowerCase();
+          const isVitalicioDoc = tipoAcesso === "vitalicio" || tipoAcesso === "vitalício"
+            || (Number.isFinite(expMs) && new Date(expMs).getFullYear() >= 2099);
+          if (isPlusPlan && !isVitalicioDoc && data.plano !== "plus"
+            && (data.assinatura === "ATIVA" || data.subscription === "ACTIVE")
+            && Number.isFinite(expMs) && expMs > Date.now()) {
+            const lastMethod = String(data.lastPaymentMethod || "");
+            const currentMethod = lastMethod.includes("PIX")
+              ? 'PIX' as const
+              : lastMethod.includes("Cartão") ? 'CREDIT_CARD' as const : null;
+            setMidCycleUpgrade({
+              difference: Number((17.00 - (isLegacyFee ? 9.90 : 13.00)).toFixed(2)),
+              accessUntil: data.dataExpiracao || data.expirationDate || null,
+              renewalCancelled: !!data.subscriptionCancelledAt,
+              currentMethod,
+            });
+            // A diferença é cobrada no método atual da assinatura.
+            if (currentMethod) setActiveTab(currentMethod);
+          } else {
+            setMidCycleUpgrade(null);
+          }
         } else {
           setLegacyFeeUid(null);
+          setMidCycleUpgrade(null);
         }
       }).catch((err) => {
         if (!cancelled) setLegacyFeeUid(null);
@@ -136,12 +171,13 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
       });
     } else if (!currentUid) {
       setLegacyFeeUid(null);
+      setMidCycleUpgrade(null);
     }
 
     return () => {
       cancelled = true;
     };
-  }, [isOpen, currentUid]);
+  }, [isOpen, currentUid, isPlusPlan]);
 
   // Paywall aberto = hora de conferir webhook perdido: se o cliente pagou
   // e o aviso do Asaas se perdeu, o servidor credita e o snapshot fecha
@@ -285,6 +321,13 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
       }
 
       if (!data.success) {
+        // Diferença do upgrade é no método atual da assinatura: o
+        // servidor diz qual é e a aba troca p/ o cliente só confirmar.
+        if (data.upgradeBillingType === 'PIX' || data.upgradeBillingType === 'CREDIT_CARD') {
+          setActiveTab(data.upgradeBillingType);
+          setError(data.error || 'A diferença do upgrade é cobrada no método atual da sua assinatura.');
+          return;
+        }
         throw new Error(data.error || 'Erro ao processar assinatura.');
       }
 
@@ -292,9 +335,11 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
         // Só com a cobrança CONFIRMED/RECEIVED no Asaas (creditada
         // pelo servidor) o sucesso é anunciado — criar a assinatura
         // ou validar o cartão não é pagamento.
-        alert(isPlusPlan
-          ? "Pagamento confirmado! Plano Plus ativado — downloads liberados."
-          : "Assinatura confirmada com sucesso! Bem-vindo(a) ao Premium.");
+        alert(typeof data.upgradeDifference === 'number'
+          ? `Pagamento confirmado! Plano Plus ativado — você pagou só a diferença de R$ ${formatBrl(data.upgradeDifference)} e seu vencimento não mudou. Downloads liberados.`
+          : isPlusPlan
+            ? "Pagamento confirmado! Plano Plus ativado — downloads liberados."
+            : "Assinatura confirmada com sucesso! Bem-vindo(a) ao Premium.");
         window.location.reload();
       } else if (data.cardUpdated) {
         // Troca de cartão com período pago vigente: nada foi cobrado
@@ -483,9 +528,11 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                 <p className="text-xs sm:text-sm text-zinc-400 mb-5 sm:mb-7 max-w-sm">
                   {allowResubscribe
                     ? "Sua renovação está cancelada. Assine de novo para voltar a renovar automaticamente — o novo mês soma ao tempo que você já tem."
-                    : isPlusPlan
-                      ? "Baixe seus filmes e episódios favoritos e assista offline, onde e quando quiser — sem depender de internet."
-                      : "Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções."}
+                    : midCycleUpgrade
+                      ? `Você já pagou este ciclo: pague só a diferença de R$ ${upgradeDifferenceText} e o Plus libera na hora que o pagamento confirmar${upgradeAccessUntilText ? `, com o mesmo vencimento (${upgradeAccessUntilText})` : ""}.`
+                      : isPlusPlan
+                        ? "Baixe seus filmes e episódios favoritos e assista offline, onde e quando quiser — sem depender de internet."
+                        : "Este conteúdo é exclusivo para assinantes. Libere seu acesso e assista sem interrupções."}
                 </p>
 
                 <div className="w-full bg-black/40 border border-white/5 rounded-xl sm:rounded-2xl p-4 sm:p-6 mb-5 sm:mb-7 text-left space-y-3 sm:space-y-4">
@@ -505,15 +552,22 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                 >
                   <div className="absolute inset-0 bg-gradient-to-r from-purple-600 to-blue-600 transition-all group-hover:scale-[1.02]" />
                   <span className="relative flex items-center justify-center gap-2 text-white">
-                    {allowResubscribe ? `Assinar de novo por R$ ${monthlyFeeText}/mês` : isPlusPlan ? `Assinar o Plus por R$ ${monthlyFeeText}/mês` : `Assinar agora por R$ ${monthlyFeeText}`} <Crown size={18} className="sm:w-5 sm:h-5" />
+                    {allowResubscribe ? `Assinar de novo por R$ ${monthlyFeeText}/mês` : midCycleUpgrade ? `Pagar só a diferença de R$ ${upgradeDifferenceText}` : isPlusPlan ? `Assinar o Plus por R$ ${monthlyFeeText}/mês` : `Assinar agora por R$ ${monthlyFeeText}`} <Crown size={18} className="sm:w-5 sm:h-5" />
                   </span>
                 </button>
 
                 <div className="mt-2.5 w-full rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 flex items-center justify-center gap-2 text-[11px] sm:text-xs text-emerald-300 font-medium">
                   <Sparkles size={14} className="text-emerald-400 shrink-0" />
-                  <span>
-                    No <strong>Cartão de Crédito</strong> sai por <strong className="text-emerald-200">R$ {cardFeeText}/mês</strong> (R$ 1,00 de desconto todo mês)
-                  </span>
+                  {midCycleUpgrade ? (
+                    <span>
+                      Depois do upgrade: <strong className="text-emerald-200">R$ 17,00/mês</strong> no Pix ou <strong className="text-emerald-200">R$ 16,00/mês</strong> no cartão, a partir do seu vencimento atual
+                      {midCycleUpgrade.renewalCancelled ? " — sua renovação está cancelada, então o Plus vale até o vencimento e nada renova sozinho" : ""}
+                    </span>
+                  ) : (
+                    <span>
+                      No <strong>Cartão de Crédito</strong> sai por <strong className="text-emerald-200">R$ {cardFeeText}/mês</strong> (R$ 1,00 de desconto todo mês)
+                    </span>
+                  )}
                 </div>
 
                 {canUseTrial && (
@@ -592,7 +646,9 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                     </button>
                     
                     <p className="text-zinc-400 text-[11px] sm:text-xs mt-3 sm:mt-4 text-center leading-relaxed">
-                      Assim que pagar no app do seu banco, clique no botão acima para liberar seu acesso.
+                      {midCycleUpgrade
+                        ? `Este Pix é só a diferença de R$ ${upgradeDifferenceText} do upgrade Plus. Assim que confirmar, o Plus libera e seu vencimento continua o mesmo${upgradeAccessUntilText ? ` (${upgradeAccessUntilText})` : ""}.`
+                        : "Assim que pagar no app do seu banco, clique no botão acima para liberar seu acesso."}
                     </p>
                   </div>
                 ) : (
@@ -606,23 +662,44 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                         <div className="min-w-0 flex-1 text-left">
                           <div className="flex items-center gap-2 flex-wrap mb-1">
                             <span className="px-2 py-0.5 rounded-full bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[10px] font-black uppercase tracking-wider">
-                              Desconto Fidelidade • -R$ 1,00/mês
+                              {midCycleUpgrade ? "Upgrade no meio do ciclo • só a diferença" : "Desconto Fidelidade • -R$ 1,00/mês"}
                             </span>
                           </div>
-                          <p className="text-white font-bold text-xs sm:text-sm leading-snug">
-                            Pague{' '}
-                            <span className="text-zinc-400 line-through font-medium mr-1">
-                              R$ {monthlyFeeText}
-                            </span>
-                            <span className="text-emerald-300 font-black">
-                              R$ {cardFeeText}/mês
-                            </span>{' '}
-                            no Cartão de Crédito
-                          </p>
-                          <p className="text-zinc-300 text-[11px] sm:text-xs mt-1 leading-relaxed">
-                            Assinando no cartão de crédito, você ganha <strong>R$ 1,00 de desconto todo mês</strong> e sua assinatura renova automaticamente sem precisar gerar código nem correr risco de perder o acesso. Cancele quando quiser.
-                          </p>
-                          {activeTab === 'CREDIT_CARD' ? (
+                          {midCycleUpgrade ? (
+                            <>
+                              <p className="text-white font-bold text-xs sm:text-sm leading-snug">
+                                Pague só a diferença de{' '}
+                                <span className="text-emerald-300 font-black">R$ {upgradeDifferenceText}</span>{' '}
+                                agora
+                              </p>
+                              <p className="text-zinc-300 text-[11px] sm:text-xs mt-1 leading-relaxed">
+                                Seu ciclo atual já está pago{upgradeAccessUntilText ? <> até <strong>{upgradeAccessUntilText}</strong></> : ""} e o vencimento <strong>não muda</strong>. O Plus libera assim que o pagamento confirmar
+                                {midCycleUpgrade.renewalCancelled
+                                  ? " e vale até o vencimento — sua renovação está cancelada e nada renova sozinho."
+                                  : "; a partir do vencimento, o Plus custa R$ 17,00/mês no Pix ou R$ 16,00/mês no cartão."}
+                                {midCycleUpgrade.currentMethod
+                                  ? ` A diferença é cobrada no método atual da sua assinatura (${midCycleUpgrade.currentMethod === 'PIX' ? 'Pix' : 'cartão'}).`
+                                  : ""}
+                              </p>
+                            </>
+                          ) : (
+                            <>
+                              <p className="text-white font-bold text-xs sm:text-sm leading-snug">
+                                Pague{' '}
+                                <span className="text-zinc-400 line-through font-medium mr-1">
+                                  R$ {monthlyFeeText}
+                                </span>
+                                <span className="text-emerald-300 font-black">
+                                  R$ {cardFeeText}/mês
+                                </span>{' '}
+                                no Cartão de Crédito
+                              </p>
+                              <p className="text-zinc-300 text-[11px] sm:text-xs mt-1 leading-relaxed">
+                                Assinando no cartão de crédito, você ganha <strong>R$ 1,00 de desconto todo mês</strong> e sua assinatura renova automaticamente sem precisar gerar código nem correr risco de perder o acesso. Cancele quando quiser.
+                              </p>
+                            </>
+                          )}
+                          {midCycleUpgrade ? null : activeTab === 'CREDIT_CARD' ? (
                             <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
                               <Check size={13} className="text-emerald-400 shrink-0" />
                               <span>Desconto de R$ 1,00 aplicado automaticamente no cartão</span>
@@ -645,7 +722,8 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                     <div className="flex bg-black/40 rounded-xl p-1 mb-4 sm:mb-6 border border-white/10">
                       <button
                         onClick={() => setActiveTab('CREDIT_CARD')}
-                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors ${activeTab === 'CREDIT_CARD' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
+                        disabled={!!midCycleUpgrade?.currentMethod && midCycleUpgrade.currentMethod !== 'CREDIT_CARD'}
+                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'CREDIT_CARD' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
                       >
                         <CreditCard size={16} className="sm:w-4 sm:h-4" />
                         <span>Cartão</span>
@@ -655,7 +733,8 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       </button>
                       <button
                         onClick={() => setActiveTab('PIX')}
-                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors ${activeTab === 'PIX' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
+                        disabled={!!midCycleUpgrade?.currentMethod && midCycleUpgrade.currentMethod !== 'PIX'}
+                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'PIX' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
                       >
                         <QrCode size={16} className="sm:w-4 sm:h-4" />
                         <span>Pix Nativo</span>
@@ -810,6 +889,13 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       <span className="relative flex items-center justify-center gap-2 text-white">
                         {loading ? (
                           <div className="w-5 h-5 sm:w-6 sm:h-6 border-2 border-white/30 border-t-white rounded-full motion-safe:animate-spin" />
+                        ) : midCycleUpgrade ? (
+                          <>
+                            {activeTab === 'PIX'
+                              ? `Gerar PIX de R$ ${upgradeDifferenceText} (só a diferença)`
+                              : `Pagar só a diferença de R$ ${upgradeDifferenceText}`}
+                            <Check size={18} className="sm:w-5 sm:h-5" />
+                          </>
                         ) : activeTab === 'PIX' ? (
                           <>
                             Gerar PIX de R$ {monthlyFeeText} <Check size={18} className="sm:w-5 sm:h-5" />

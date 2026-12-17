@@ -4,6 +4,7 @@ import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
 import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate } from "./offlineStorage";
 import { canPlayDownloadOffline, offlineEpisodeIndexForSeries, readActiveProfileId, readActiveProfileKind } from "./profileScope";
+import { auth } from "./firebase";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
 const ORACLE_PROXY_BASE = getApiBaseUrl();
@@ -59,8 +60,25 @@ export interface DownloadHistoryItem {
 const DOWNLOAD_HISTORY_STORAGE_KEY = "playinfinity_download_history";
 const DOWNLOAD_EXCLUSIONS_STORAGE_KEY = "playinfinity_download_exclusions";
 export const MAX_CONCURRENT_DOWNLOADS = 2;
+/** Sem NENHUM byte por este prazo = rede morta (não velocidade baixa:
+ *  chunk chegando, por lento que seja, nunca cancela — decisão do
+ *  dono 2026-12-16: sem piso de velocidade, aguarda e retoma). */
 export const DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
 export const DOWNLOAD_HISTORY_LIMIT = 100;
+/** Retomadas automáticas após stall/rede morta, com backoff. */
+export const DOWNLOAD_STALL_MAX_RETRIES = 20;
+
+export function downloadRetryDelayMs(attempt: number): number {
+  const safeAttempt = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
+  return Math.min(60_000, 5_000 * 2 ** safeAttempt);
+}
+
+/** Erro de rede/stall que merece aguardar e retomar (≠ HTTP definitivo,
+ *  arquivo inválido, sem espaço: esses encerram com estado honesto). */
+export function isRetryableDownloadError(err: unknown): boolean {
+  const name = (err as any)?.name;
+  return name === "DownloadStallError" || name === "AbortError" || name === "TypeError";
+}
 
 /** Id canônico do download de um título/episódio (mesmo formato do histórico). */
 export function downloadIdForPlayback(input: {
@@ -430,6 +448,19 @@ export function getDownloadHistory(): DownloadHistoryItem[] {
     console.warn("[DownloadService] Erro ao obter histórico:", err);
     return [];
   }
+}
+
+/**
+ * Existe download com arquivo local tocável neste aparelho? É o
+ * critério do boot offline (pousar em Downloads / modo local):
+ * registro external/interrompido/incompatível não toca sem rede.
+ */
+export function hasPlayableOfflineDownloads(
+  history: Array<Pick<DownloadHistoryItem, "hasOfflineBlob" | "downloadState">>,
+): boolean {
+  return history.some(
+    (item) => item.hasOfflineBlob === true && item.downloadState !== "incompatible",
+  );
 }
 
 /**
@@ -920,6 +951,107 @@ export async function probeDownloadPlayable(
 }
 
 /**
+ * Trava do download NO SERVIDOR: /api/download exige ticket assinado
+ * (Plus ativo/vitalício confirmado no doc do usuário) ou Bearer.
+ * Antes de baixar — web (<a>, sem header) e nativo (fetch) — o
+ * cliente pede o ticket com o ID token Firebase. 403 PLUS_REQUIRED
+ * vira o evento que o PlusDownloadGate escuta p/ mostrar o card do
+ * Plus existente (ex.: plano revogado/vencido depois do clique, ou
+ * cache local desatualizado). O histórico guarda a URL SEM ticket
+ * (ticket vence; re-download pede outro).
+ */
+export const DOWNLOAD_PLUS_REQUIRED_EVENT = "playinfinity:download_plus_required";
+
+export type DownloadAuthorization =
+  | { ok: true; url: string }
+  | { ok: false; code: string; error: string };
+
+/** Endpoint de ticket + parâmetros a partir da URL de download. */
+export function downloadTicketRequestFor(url: string): {
+  endpoint: string;
+  origin: string;
+  rawUrl: string;
+  filename: string;
+} | null {
+  try {
+    const base = typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "https://play-infinity.stream";
+    const parsed = new URL(url, base);
+    if (!parsed.pathname.endsWith("/api/download")) return null;
+    const rawUrl = parsed.searchParams.get("url") || "";
+    if (!rawUrl) return null;
+    return {
+      endpoint: `${parsed.origin}${parsed.pathname.replace(/\/download$/, "/download-ticket")}`,
+      origin: parsed.origin,
+      rawUrl,
+      filename: parsed.searchParams.get("filename") || "video.mp4",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function authorizeDownloadUrl(url: string): Promise<DownloadAuthorization> {
+  const request = downloadTicketRequestFor(url);
+  if (!request) {
+    return { ok: false, code: "DOWNLOAD_TARGET_INVALID", error: "Link de download inválido." };
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, code: "AUTH_REQUIRED", error: "Faça login para baixar." };
+  }
+  try {
+    const idToken = await user.getIdToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let response: Response;
+    try {
+      response = await fetch(request.endpoint, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${idToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ url: request.rawUrl, filename: request.filename }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    const data = await response.json().catch(() => null);
+    if (response.ok && data?.success && typeof data.downloadUrl === "string") {
+      return {
+        ok: true,
+        url: data.downloadUrl.startsWith("/") ? `${request.origin}${data.downloadUrl}` : data.downloadUrl,
+      };
+    }
+    const code = typeof data?.code === "string" ? data.code : `HTTP_${response.status}`;
+    const error = typeof data?.error === "string" ? data.error : "Não foi possível autorizar o download.";
+    if (code === "PLUS_REQUIRED" && typeof window !== "undefined") {
+      try {
+        window.dispatchEvent(new CustomEvent(DOWNLOAD_PLUS_REQUIRED_EVENT));
+      } catch {}
+    }
+    return { ok: false, code, error };
+  } catch {
+    return {
+      ok: false,
+      code: "NETWORK",
+      error: "Sem conexão para confirmar seu plano. Tente de novo quando voltar a internet.",
+    };
+  }
+}
+
+/** Rótulo honesto do erro de autorização p/ widget/página. */
+export function downloadAuthorizationErrorLabel(code: string): string {
+  if (code === "PLUS_REQUIRED") return "Download exclusivo do Plano Plus";
+  if (code === "AUTH_REQUIRED") return "Faça login para baixar";
+  if (code === "NETWORK") return "Sem conexão para confirmar o plano";
+  return "Não foi possível confirmar seu plano";
+}
+
+/**
  * Dispara o download 100% DENTRO da plataforma (sem salvar arquivo no SO).
  * O vídeo é baixado via fetch com progresso real e salvo no IndexedDB (web)
  * ou no Filesystem do app (mobile). Depois fica disponível pro "Reproduzir"
@@ -945,6 +1077,8 @@ export function triggerDirectDownload(
      *  de gravar cancela a intenção (dono nunca é o perfil errado). */
     intentProfileId?: string;
     intentProfileKind?: "adult" | "kids";
+    /** Interno: tentativa de retomada após stall (backoff/teto). */
+    stallRetryAttempt?: number;
   }
 ): boolean {
   const intentValidNow = () => downloadIntentStillValid(
@@ -971,67 +1105,81 @@ export function triggerDirectDownload(
     : undefined;
 
   if (!isNative) {
-    // 🌐 AMBIENTE WEB / NAVEGADOR: Download real do .mp4 para a máquina do usuário
-    if (meta) {
-      const id = meta.type === "movie"
-        ? `movie:${meta.tmdbId}`
-        : `tv:${meta.tmdbId}:${meta.season || 1}:${meta.episode || 1}`;
+    // 🌐 AMBIENTE WEB / NAVEGADOR (inclui TV): download real do .mp4
+    // p/ o SO. O <a> não manda header, então primeiro pede o ticket
+    // assinado ao servidor (Plus/vitalício confirmado lá); só com
+    // ticket registra "external" e clica — sem direito, nada de
+    // registro fingindo download e o card do Plus abre pelo evento.
+    void (async () => {
+      const authorized = await authorizeDownloadUrl(url);
+      if (authorized.ok === false) {
+        console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
+        return;
+      }
+      if (meta && (meta.intentProfileId || meta.intentProfileKind) && !intentValidNow()) {
+        return;
+      }
+      if (meta) {
+        const id = meta.type === "movie"
+          ? `movie:${meta.tmdbId}`
+          : `tv:${meta.tmdbId}:${meta.season || 1}:${meta.episode || 1}`;
 
-      recordDownload({
-        id,
-        tmdbId: meta.tmdbId,
-        title: meta.title,
-        type: meta.type,
-        season: meta.season,
-        episode: meta.episode,
-        directDownloadUrl: url,
-        fileName: resolvedFileName,
-        posterUrl: meta.posterUrl,
-        backdropUrl: meta.backdropUrl,
-        quality: meta.quality,
-        profileId: ownerProfileId,
-        isAnime: meta.isAnime,
-        audio: meta.audio,
-        hasOfflineBlob: false, // web: download p/ o SO, sem blob offline provado
-        downloadState: "external" // estado próprio: não promete offline no site
-      });
+        recordDownload({
+          id,
+          tmdbId: meta.tmdbId,
+          title: meta.title,
+          type: meta.type,
+          season: meta.season,
+          episode: meta.episode,
+          directDownloadUrl: url, // sem ticket: re-download pede outro
+          fileName: resolvedFileName,
+          posterUrl: meta.posterUrl,
+          backdropUrl: meta.backdropUrl,
+          quality: meta.quality,
+          profileId: ownerProfileId,
+          isAnime: meta.isAnime,
+          audio: meta.audio,
+          hasOfflineBlob: false, // web: download p/ o SO, sem blob offline provado
+          downloadState: "external" // estado próprio: não promete offline no site
+        });
 
-      startActiveDownloadProgress({
-        id,
-        tmdbId: meta.tmdbId,
-        title: meta.title,
-        type: meta.type,
-        season: meta.season,
-        episode: meta.episode,
-        fileName: resolvedFileName,
-        posterUrl: meta.posterUrl,
-        backdropUrl: meta.backdropUrl,
-        quality: meta.quality,
-        profileId: ownerProfileId,
-        isAnime: meta.isAnime,
-        audio: meta.audio
-      }, "external");
-    }
+        startActiveDownloadProgress({
+          id,
+          tmdbId: meta.tmdbId,
+          title: meta.title,
+          type: meta.type,
+          season: meta.season,
+          episode: meta.episode,
+          fileName: resolvedFileName,
+          posterUrl: meta.posterUrl,
+          backdropUrl: meta.backdropUrl,
+          quality: meta.quality,
+          profileId: ownerProfileId,
+          isAnime: meta.isAnime,
+          audio: meta.audio
+        }, "external");
+      }
 
-    try {
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = resolvedFileName;
-      a.rel = "noopener noreferrer";
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        try {
-          if (document.body.contains(a)) {
-            document.body.removeChild(a);
-          }
-        } catch {}
-      }, 1500);
-    } catch (linkErr) {
-      console.warn("[downloadService] Falha ao disparar download no navegador:", linkErr);
-      window.open(url, "_blank");
-    }
+      try {
+        const a = document.createElement("a");
+        a.href = authorized.url;
+        a.download = resolvedFileName;
+        a.rel = "noopener noreferrer";
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          try {
+            if (document.body.contains(a)) {
+              document.body.removeChild(a);
+            }
+          } catch {}
+        }, 1500);
+      } catch (linkErr) {
+        console.warn("[downloadService] Falha ao disparar download no navegador:", linkErr);
+        window.open(authorized.url, "_blank");
+      }
+    })();
     return true;
   }
 
@@ -1129,10 +1277,19 @@ export function triggerDirectDownload(
         if (!isCurrent()) return;
         updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
 
+        // Ticket do servidor só agora (depois da fila): Plus/vitalício
+        // confirmado no doc; sem direito, falha honesta + card do Plus
+        // pelo evento — nunca fetch sem autorização.
+        const authorized = await authorizeDownloadUrl(url);
+        if (!isCurrent()) return;
+        if (authorized.ok === false) {
+          console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
+          markDownloadFailed(downloadAuthorizationErrorLabel(authorized.code));
+          return;
+        }
+
         console.log(`[downloadService] Baixando blob offline pra "${meta.title}" (id=${id})`);
-        const resolvedUrl = (isNative && url.startsWith('/'))
-          ? `${getApiBaseUrl() || 'https://play-infinity.stream'}${url}`
-          : url;
+        const resolvedUrl = authorized.url;
         // Headers também têm prazo: servidor que aceita e nunca responde
         // não pode segurar o slot para sempre.
         const headerTimer = setTimeout(() => abortController.abort(), DOWNLOAD_STALL_TIMEOUT_MS);
@@ -1249,23 +1406,11 @@ export function triggerDirectDownload(
 
         const reader = response.body?.getReader();
         if (!reader) {
-          // Fallback: usa response.blob() direto (sem progress), com o
-          // mesmo prazo de stall aplicado ao corpo inteiro.
-          let blobTimer: ReturnType<typeof setTimeout> | null = null;
-          const blob = await Promise.race([
-            response.blob(),
-            new Promise<never>((_resolve, reject) => {
-              blobTimer = setTimeout(() => {
-                abortController.abort();
-                reject(Object.assign(new Error("download stall"), { name: "DownloadStallError" }));
-              }, DOWNLOAD_STALL_TIMEOUT_MS * 4);
-            }),
-          ]).finally(() => {
-            // Sem limpar, o timer abortava o controller durante o
-            // saveBlob de um download já concluído e o commit era
-            // descartado como supersedido.
-            if (blobTimer) clearTimeout(blobTimer);
-          });
+          // Fallback sem reader: response.blob() direto (sem progress).
+          // Sem prazo total: corpo lento mas fluindo não cancela por
+          // velocidade (decisão do dono 2026-12-16); sem reader não há
+          // como distinguir stall de lentidão, então aguarda.
+          const blob = await response.blob();
           if (!isCurrent()) return;
           const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
           await commitBlob(blob, head);
@@ -1354,14 +1499,28 @@ export function triggerDirectDownload(
         await commitBlob(blob, head);
       } catch (err: any) {
         if (downloadGenerations.get(id) !== generation) return;
-        if (err?.name === "AbortError") {
-          // Abort com a geração ainda vigente = timeout de headers
-          // (cancelamento do usuário bumpa a geração antes de abortar).
-          markDownloadFailed("Conexão travou");
+        // Stall/rede morta NÃO cancela de vez (decisão do dono
+        // 2026-12-16, sem piso de velocidade): aguarda a rede melhorar
+        // e retoma sozinho com backoff, sem apagar o registro. Abort
+        // com a geração vigente = timeout de headers (cancelamento do
+        // usuário bumpa a geração antes e cai no return acima; cancelar
+        // durante a espera também bumpa e o timer não ressuscita).
+        const attempt = meta.stallRetryAttempt || 0;
+        if (isRetryableDownloadError(err) && attempt < DOWNLOAD_STALL_MAX_RETRIES) {
+          updateActiveDownload(id, {
+            status: "queued",
+            speed: "Rede lenta — aguardando para retomar…",
+          });
+          setTimeout(() => {
+            if (downloadGenerations.get(id) !== generation) return;
+            const active = activeDownloads.get(id);
+            if (!active || active.status === "completed" || active.status === "error") return;
+            triggerDirectDownload(url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
+          }, downloadRetryDelayMs(attempt));
           return;
         }
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
-        markDownloadFailed(err?.name === "DownloadStallError" ? "Conexão travou" : "Erro no download");
+        markDownloadFailed(isRetryableDownloadError(err) ? "Conexão travou" : "Erro no download");
       } finally {
         activeDownloadBytes.delete(id);
         if (releaseHeavySlot) releaseHeavySlot();

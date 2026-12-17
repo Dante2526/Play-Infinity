@@ -191,7 +191,9 @@ export function UserProfilePage({
     cancelled: boolean;
     accessUntil: string | null;
     periodActive: boolean;
-  }>({ subscriptionId: null, cancelled: false, accessUntil: null, periodActive: false });
+    isPlus: boolean;
+    isLegacyFee: boolean;
+  }>({ subscriptionId: null, cancelled: false, accessUntil: null, periodActive: false, isPlus: false, isLegacyFee: false });
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState("");
@@ -199,6 +201,10 @@ export function UserProfilePage({
   // Monta na 1ª abertura e fica: desmontar no fechamento cortava o exit.
   const [resubscribeEverOpened, setResubscribeEverOpened] = useState(false);
   useEffect(() => { if (resubscribeOpen) setResubscribeEverOpened(true); }, [resubscribeOpen]);
+  // Upgrade Plus no meio do ciclo (só a diferença, vencimento mantido).
+  const [plusUpgradeOpen, setPlusUpgradeOpen] = useState(false);
+  const [plusUpgradeEverOpened, setPlusUpgradeEverOpened] = useState(false);
+  useEffect(() => { if (plusUpgradeOpen) setPlusUpgradeEverOpened(true); }, [plusUpgradeOpen]);
 
   // Estados do Modal de Troca de Senha
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
@@ -475,11 +481,14 @@ export function UserProfilePage({
 
           const rawExpInfo = data.dataExpiracao || data.expirationDate || null;
           const expMsInfo = rawExpInfo ? new Date(rawExpInfo).getTime() : NaN;
+          const rawFeeInfo = data.valorMensalidade ?? data.valor ?? data.monthlyFee;
           setSubscriptionInfo({
             subscriptionId: typeof data.subscriptionId === "string" && data.subscriptionId ? data.subscriptionId : null,
             cancelled: !!data.subscriptionCancelledAt,
             accessUntil: rawExpInfo,
             periodActive: Number.isFinite(expMsInfo) && expMsInfo > Date.now(),
+            isPlus: data.plano === "plus",
+            isLegacyFee: rawFeeInfo === 9.90 || rawFeeInfo === "9,90" || rawFeeInfo === "9.90",
           });
 
           if (vitalicio) {
@@ -680,6 +689,32 @@ export function UserProfilePage({
               <p className="mb-6 text-[11px] text-neutral-500 max-w-md text-left">
                 Seu acesso não tem renovação automática no app — nada a cancelar por aqui.
               </p>
+            )}
+
+            {/* Upgrade Plus no meio do ciclo: período base vigente paga só
+                a diferença (R$ 4,00 / legado R$ 7,10), vencimento mantido,
+                Plus só após o pagamento confirmar. */}
+            {!kidsProfile && !isVitalicio && !subscriptionInfo.isPlus
+              && !subscriptionInfo.cancelled && subscriptionInfo.periodActive && (
+              <div className="mb-6 w-full max-w-md text-left rounded-2xl border border-purple-500/25 bg-purple-500/10 p-4">
+                <p className="text-sm text-purple-200 font-semibold">Plano Plus: pague só a diferença</p>
+                <p className="text-xs text-neutral-300 mt-1 leading-relaxed">
+                  Seu ciclo atual já está pago
+                  {subscriptionInfo.accessUntil
+                    ? <> até <strong>{new Date(subscriptionInfo.accessUntil).toLocaleDateString("pt-BR")}</strong></>
+                    : ""}.
+                  Pague só a diferença de <strong>R$ {subscriptionInfo.isLegacyFee ? "7,10" : "4,00"}</strong> agora
+                  e libere downloads offline e perfis extras sem mudar seu vencimento.
+                  Depois, o Plus custa R$ 17,00/mês no Pix ou R$ 16,00/mês no cartão.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPlusUpgradeOpen(true)}
+                  className="mt-3 px-4 py-2.5 min-h-[44px] bg-purple-600 hover:bg-purple-500 active:scale-95 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  Quero o Plus pagando só a diferença
+                </button>
+              </div>
             )}
             
             {/* Badges de estatísticas */}
@@ -1177,6 +1212,12 @@ export function UserProfilePage({
       {(resubscribeOpen || resubscribeEverOpened) && (
         <React.Suspense fallback={null}>
           <PaywallModal isOpen={resubscribeOpen} onClose={() => setResubscribeOpen(false)} allowResubscribe />
+        </React.Suspense>
+      )}
+
+      {(plusUpgradeOpen || plusUpgradeEverOpened) && (
+        <React.Suspense fallback={null}>
+          <PaywallModal isOpen={plusUpgradeOpen} onClose={() => setPlusUpgradeOpen(false)} plan="plus" />
         </React.Suspense>
       )}
 

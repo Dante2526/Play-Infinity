@@ -88,6 +88,9 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       // looping on a dead source. A guard timer covers the renewed manifest
       // never producing loadedmetadata: without it, the fatal swallowed
       // while renewing would leave an endless spinner.
+      // Play pós-renovação usa playOrMutedFallback do wrapper: o fetch
+      // estoura a janela do gesto (>5s) e catch cego engolia o
+      // NotAllowedError, deixando pausado sem fallback mudo/aviso.
       // Renewal FAILURE (fetch catch / guard expiry) must go straight to
       // the modal fallback, never re-enter the renewal gate: the fetch
       // deadline is 45s and the cooldown is 30s from attempt start, so a
@@ -115,7 +118,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               if(renewalGuardTimer){clearTimeout(renewalGuardTimer);renewalGuardTimer=null;}
               lastRenewalAt=Date.now();
               v.currentTime=position;renewing=false;pausedAt=null;
-              if(!desiredPaused)v.play().catch(function(){});else v.pause();
+              if(!desiredPaused)playOrMutedFallback();else v.pause();
             };
             guardCleanup=function(){
               if(settled)return; settled=true;
@@ -128,7 +131,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               renewalFailedFatal=true; reportFatal(reason, resume);
             },15000);
             v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
-          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; v.play().catch(function(){}); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; playOrMutedFallback(); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);

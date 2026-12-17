@@ -64,6 +64,18 @@ before(async () => {
       build.onResolve({ filter: /catalogueSources$/ }, args => ({ path: args.path, namespace: 'catalogue-fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'catalogue-fixture' }, () => ({ contents: 'export const getMixdropSources=async()=>[];' }));
       build.onResolve({ filter: /utils\/helpers/ }, args => ({ path: args.path, namespace: 'fixture' }));
+      // Trava do download no servidor: fixture autoriza só ticket de teste
+      // (a decisão Plus/vitalício em si é coberta em download-server-gate).
+      build.onResolve({ filter: /downloadAccess/ }, args => ({ path: args.path, namespace: 'download-access-fixture' }));
+      build.onLoad({ filter: /.*/, namespace: 'download-access-fixture' }, () => ({ loader: 'js', contents: `
+        const deny = { ok:false, status:401, code:'AUTH_REQUIRED', error:'login' };
+        export const authorizeDownloadTicketIssue = async () => deny;
+        export const issueDownloadTicket = () => ({ ticket:'test', expiresAt: Date.now()+1000 });
+        export const authorizeDownloadRequest = async (req) =>
+          req.query.ticket === 'test-ticket'
+            ? { ok:true, uid:'fixture', via:'ticket', reason:'ticket' }
+            : deny;
+      ` }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ loader: 'js', contents: `
         export const validateSafeUrl = value => ({valid:true,parsedUrl:new URL(value)});
         export const isPrivateOrLocalIp = () => false;
@@ -102,7 +114,7 @@ beforeEach(() => {
   };
 });
 
-const downloadUrl = (fileId, extra = '') => `${baseUrl}/api/download?url=${fileId}&filename=filme.mp4${extra}`;
+const downloadUrl = (fileId, extra = '') => `${baseUrl}/api/download?url=${fileId}&filename=filme.mp4&ticket=test-ticket${extra}`;
 
 test('download 200 repassa Content-Length do corpo completo — progresso real do cliente habilitado', async () => {
   const response = await nativeFetch(downloadUrl('dlContentLen1'));

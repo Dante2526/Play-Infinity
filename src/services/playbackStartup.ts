@@ -102,9 +102,21 @@ function computeStartupOrder(
     const score = (k: string) => effectiveAudioPriority(k) * 100 + providerWeight(k);
     return score(a) - score(b);
   });
+  // Legendado listado com dublado no catálogo: fora da abertura/probe
+  // (dublado manda), mas NÃO some da cascata — entra como último
+  // recurso, só alcançado quando todo dublado/desconhecido falhou ou
+  // foi confirmado indisponível (decisão do dono 2026-12-16: dublado
+  // comprovadamente morto pode cair pra legendado sinalizado; nunca
+  // descer com dublado vivo/inconclusivo em outro servidor). Reserva
+  // legendada sem listagem não entra: sem prova de conteúdo.
+  const legFallback = hasDubbed
+    ? primary.filter(k =>
+        effectiveAudioPriority(k) === 2 && !keepExplicitPreferred(k) && hints[k]?.listed)
+    : [];
   return {
     primary: orderedPrimary,
     reserve: usableReserve,
+    legFallback,
     ordered: [...orderedPrimary, ...usableReserve],
   };
 }
@@ -300,7 +312,7 @@ export async function preparePlaybackStartup(
   // continua ordenando dentro do grupo de áudio, mas não vira alvo
   // explícito nem vence dublado confirmado (M5).
   const explicitPreferred = !!input.userPreferred && input.preferenceStrength !== 'continuity';
-  const { primary, reserve, ordered: candidates } =
+  const { primary, reserve, legFallback, ordered: candidates } =
     computeStartupOrder(input.keys, hints, input.preferred, explicitPreferred);
 
   // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros
@@ -311,9 +323,10 @@ export async function preparePlaybackStartup(
     // Candidates da cascata = só elegíveis (confirmado/inconclusivo);
     // reserva não-sondada fica pra expansão sondada do modal.
     const eligible = fallbackEligibleServerKeys(candidates, hints, {});
+    const withLegTail = [...eligible, ...legFallback.filter(k => !eligible.includes(k))];
     return {
       selected: 'srv_byse',
-      candidates: eligible.includes('srv_byse') ? eligible : ['srv_byse', ...eligible],
+      candidates: withLegTail.includes('srv_byse') ? withLegTail : ['srv_byse', ...withLegTail],
       hints,
       urls: {},
     };
@@ -411,7 +424,15 @@ export async function preparePlaybackStartup(
     ) {
       eligibleSet.add(input.preferred);
     }
-    const eligible = ordered.filter(k => eligibleSet.has(k));
+    const eligible = [
+      ...ordered.filter(k => eligibleSet.has(k)),
+      // Último recurso legendado (ver legFallback): a seleção abaixo
+      // pega o primeiro não-indisponível da ordem por áudio — dublado
+      // vivo/inconclusivo sempre antes; legendado só vence quando todo
+      // dublado/desconhecido está confirmado indisponível ou já falhou
+      // na cascata (nextStartupKey usa a mesma ordem).
+      ...legFallback.filter(k => !eligibleSet.has(k) && health[k]?.state !== 'unavailable'),
+    ];
     // Troca manual respeitada: preferência explícita vence a ordem da
     // cascata (inclusive rebaixamento do WatchPlay e grupo de áudio —
     // manual legendado é escolha do usuário), salvo ausência confirmada

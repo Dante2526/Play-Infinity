@@ -1242,13 +1242,32 @@ export function buildStreamberryWrapperHtml(
   var hls = null;
   var pausedAtMs = null;
   var netRenewedOnce = false;
+  /* Recriar o HLS (destroy+attach) reseta rate/posição: captura
+     antes, restaura no MANIFEST_PARSED. muted só reaplica se estava
+     mudo (não atropelar fallback mudo do autoplay). */
+  var pendingRate = null, pendingVolume = null, pendingMuted = null;
+  function capturePlaybackPrefs() {
+    pendingRate = v.playbackRate || 1;
+    pendingVolume = typeof v.volume === "number" ? v.volume : 1;
+    pendingMuted = !!v.muted;
+  }
+  function restorePlaybackPrefs() {
+    if (pendingRate === null) return;
+    try {
+      v.playbackRate = pendingRate;
+      v.volume = pendingVolume;
+      if (pendingMuted) v.muted = true;
+    } catch(e) {}
+    pendingRate = null; pendingVolume = null; pendingMuted = null;
+  }
   /* Renovação HLS de verdade (mesmo padrão do Saimo): manifesto VOD
      (ENDLIST) já parseado não é rebuscado por startLoad — ele só retoma
      fragmentos com as URLs de segmento velhas/expiradas. Recriar a
      instância na posição força manifesto/URLs frescos do proxy. */
   function recreateHlsAtPosition() {
     if (fatalReported || !window.Hls || !window.Hls.isSupported()) return;
-    var pos = v.currentTime || 0;
+    capturePlaybackPrefs();
+    var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
     var dur = Number(v.duration) || 0;
     if (dur > 10 && pos >= dur - 5) pos = 0;
     initialSeek = pos > 0 ? pos : 0;
@@ -1260,13 +1279,17 @@ export function buildStreamberryWrapperHtml(
   /* Retomada após pausa longa (>2min): URLs assinadas envelhecem
      pausadas — renova o HLS inteiro na posição em vez de só startLoad,
      e devolve o orçamento de recuperação de rede. */
+  /* true = recriou HLS: chamador não dá play síncrono (vídeo
+     desanexado pelo destroy; MANIFEST_PARSED dá play + restaura). */
   function resumeAfterLongPause() {
     var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
     pausedAtMs = null;
     if (longPause && hls) {
       netRenewedOnce = false;
       recreateHlsAtPosition();
+      return true;
     }
+    return false;
   }
   function clampSeekTarget(target) {
     var t = Number(target);
@@ -1374,6 +1397,7 @@ export function buildStreamberryWrapperHtml(
     try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch(e) {}
   });
   v.addEventListener("ended", function() {
+    userPaused = true;
     try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
   });
   v.addEventListener("error", function() {
@@ -1387,7 +1411,7 @@ export function buildStreamberryWrapperHtml(
     if (d.type === "PAUSE" && v) { userPaused = true; pausedAtMs = Date.now(); v.pause(); sendStatus(); }
     if (d.type === "PLAY" && v) {
       userPaused = false;
-      resumeAfterLongPause();
+      if (resumeAfterLongPause()) { sendStatus(); return; }
       v.play().then(sendStatus).catch(function(err) {
         if (err && err.name === "NotAllowedError") {
           v.muted = true;
@@ -1401,7 +1425,7 @@ export function buildStreamberryWrapperHtml(
     if (d.type === "TOGGLE_PLAY" && v) {
       if (v.paused) {
         userPaused = false;
-        resumeAfterLongPause();
+        if (resumeAfterLongPause()) { sendStatus(); return; }
         v.play().then(sendStatus).catch(function(err) {
           if (err && err.name === "NotAllowedError") {
             v.muted = true;
@@ -1427,7 +1451,7 @@ export function buildStreamberryWrapperHtml(
       var absTarget = clampSeekTarget(d.time);
       if (v.readyState >= 1) {
         v.currentTime = absTarget;
-        if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+        if (d.resumePlay && v.paused && !userPaused) { autoPlay(); }
         sendStatus();
       } else {
         initialSeek = absTarget;
@@ -1439,19 +1463,25 @@ export function buildStreamberryWrapperHtml(
       var relTarget = clampSeekTarget(relBase + d.seconds);
       if (v.readyState >= 1) { v.currentTime = relTarget; }
       else { initialSeek = relTarget; appliedInitial = false; }
-      if (d.resumePlay && v.paused && !userPaused) { v.play().catch(function() {}); }
+      if (d.resumePlay && v.paused && !userPaused) { autoPlay(); }
       sendStatus();
     }
     if (d.type === "SKIP_INTRO" && v) {
       var secIntro = typeof d.seconds === "number" ? d.seconds : 40;
-      v.currentTime = Math.max(0, Math.min(v.currentTime + secIntro, (v.duration || 99999) - 5));
+      /* readyState<1: deferir como SEEK_RELATIVE — setar currentTime
+         direto era sobrescrito pelo applySeek do initialSeek. */
+      var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+      var introTarget = clampSeekTarget(introBase + secIntro);
+      if (isFinite(v.duration) && v.duration > 0) introTarget = Math.min(introTarget, Math.max(0, v.duration - 5));
+      if (v.readyState >= 1) { v.currentTime = introTarget; }
+      else { initialSeek = introTarget; appliedInitial = false; }
       sendStatus();
     }
     if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
     if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
     if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
       v.volume = Math.max(0, Math.min(1, d.volume));
-      if (d.volume > 0) v.muted = false;
+      if (d.volume > 0 && !d.preserveMuted) v.muted = false;
       sendStatus();
     }
     if (d.type === "SET_MUTED" && v) { v.muted = !!d.muted; sendStatus(); }
@@ -1474,6 +1504,7 @@ export function buildStreamberryWrapperHtml(
     hls.loadSource(streamUrl);
     hls.attachMedia(v);
     hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
+      restorePlaybackPrefs();
       if (!userPaused) { autoPlay(); }
     });
     hls.on(window.Hls.Events.ERROR, function(event, data) {

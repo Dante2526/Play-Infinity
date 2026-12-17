@@ -106,6 +106,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const singleServerReloadsRef = useRef(0);
   const lastSingleServerReloadAtRef = useRef(0);
   const singleServerReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Zerar o contador sem cancelar o backoff pendente deixava timer órfão:
+  // disparava depois e derrubava canal já tocando (online/manual/estável).
+  const clearSingleServerReloadTimer = () => {
+    if (singleServerReloadTimerRef.current) {
+      clearTimeout(singleServerReloadTimerRef.current);
+      singleServerReloadTimerRef.current = null;
+    }
+  };
   // Embed 'dead' escolhido manualmente: auto-troca não desfaz na hora.
   const manualEmbedOverrideRef = useRef<number | null>(null);
   // Pausa intencional do usuário: recovery/online/watchdog nunca dão
@@ -376,6 +384,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       freezeReloadsRef.current = 0;
       singleServerReloadsRef.current = 0;
       lastSingleServerReloadAtRef.current = 0;
+      clearSingleServerReloadTimer();
       setHasError(false);
       setIsLoading(true);
       // Servidor manual continua sendo o escolhido; só sem escolha
@@ -688,6 +697,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         failedServersRef.current.clear();
         singleServerReloadsRef.current = 0;
         lastSingleServerReloadAtRef.current = 0;
+        clearSingleServerReloadTimer();
       }
     };
 
@@ -2114,6 +2124,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           onSelectServer: (idx, isDead) => {
             freezeReloadsRef.current = 0;
             singleServerReloadsRef.current = 0;
+            clearSingleServerReloadTimer();
             // Escolha manual de embed morto é respeitada (override);
             // qualquer outra escolha limpa o override anterior.
             manualEmbedOverrideRef.current = isDead ? idx : null;

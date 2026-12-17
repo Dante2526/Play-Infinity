@@ -6,7 +6,13 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   server: {
     url: 'https://play-infinity.stream',
-    cleartext: true
+    cleartext: true,
+    // Offline de verdade no Android: o app carrega o site remoto e,
+    // sem rede (e sem shell em cache no WebView), a tela seria o erro
+    // do WebView. errorPath serve a página LOCAL empacotada
+    // (public/offline.html -> dist/offline.html) que lista/toca os
+    // downloads do aparelho. Só vale após cap sync + novo AAB.
+    errorPath: 'offline.html'
   },
   plugins: {
     FirebaseMessaging: {

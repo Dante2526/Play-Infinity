@@ -3,7 +3,7 @@ import { CatalogItem, isMediaAvailable } from "../utils/mediaUtils";
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
-import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
+import { DEFAULT_PROFILE_ID, extractTmdbCertification, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 
 export interface SeriesScheduleEpisode {
   id: string;
@@ -419,6 +419,9 @@ const buildCatalogItemFromTmdb = (details: TMDBDetails, type: 'movie' | 'series'
     : `https://v1.watchplay.shop/movie/${details.id}`,
   imdbId: details.imdb_id,
   adult: details.adult === true,
+  // Classificação TMDB dos detalhes: sem ela o favorito some do perfil
+  // criança (regra estrita 2026-12-16), mesmo sendo título infantil.
+  certification: extractTmdbCertification(details) || undefined,
   original_language: details.original_language,
   genre_ids: (details.genres || []).map(g => g.id).filter(Boolean),
   isAnime: (details.genres || []).some(g => g.id === 16) && details.original_language === 'ja',

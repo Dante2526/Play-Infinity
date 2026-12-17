@@ -68,6 +68,18 @@ router.get("/api/native-player", async (req, res) => {
 
     var initialTime = ${initialTime};
     var resumeSeekPending = initialTime > 2;
+    /* Play de retomada (seeked/timeout, sem gesto fresco): catch cego
+       engolia NotAllowedError e ficava pausado sem fallback/aviso. */
+    function playOrMutedFallback() {
+      video.play().then(sendStatus).catch(function(err){
+        if (!err || err.name !== "NotAllowedError") { sendStatus(); return; }
+        video.muted = true;
+        video.play().then(function(){
+          try { window.parent.postMessage({ type: 'WATCHPLAY_AUTOPLAY_MUTED' }, '*'); } catch(e){}
+          sendStatus();
+        }).catch(function(){ sendStatus(); });
+      });
+    }
     var resumePlayIntent = true; // PLAY durante o seek de retomada fica guardado pro seeked
     function initVideo(src) {
       video.src = src;
@@ -82,7 +94,7 @@ router.get("/api/native-player", async (req, res) => {
         if (resumeSeekPending) {
           resumeSeekPending = false;
           loader.style.display = 'none';
-          if (resumePlayIntent) video.play().catch(function(){});
+          if (resumePlayIntent) playOrMutedFallback();
         }
         sendStatus();
       });
@@ -103,7 +115,7 @@ router.get("/api/native-player", async (req, res) => {
             if (!resumeSeekPending) return;
             resumeSeekPending = false;
             loader.style.display = 'none';
-            if (resumePlayIntent) video.play().catch(function(){});
+            if (resumePlayIntent) playOrMutedFallback();
           }, 3000);
         } else {
           loader.style.display = 'none';
@@ -172,27 +184,35 @@ router.get("/api/native-player", async (req, res) => {
         }
         else if (cmd.type === 'TOGGLE_PLAY' || cmd.type === 'togglePlay') {
           if (resumeSeekPending) { resumePlayIntent = !resumePlayIntent; }
-          else if (video.paused) { video.play().catch(function(){}); } else { video.pause(); }
+          else if (video.paused) { playOrMutedFallback(); } else { video.pause(); }
         }
         else if (cmd.type === 'SEEK' || cmd.type === 'seek' || cmd.type === 'SEEK_ABSOLUTE' || cmd.type === 'SEEK_RELATIVE') {
           var target = typeof cmd.time === 'number' ? cmd.time : cmd.targetTime;
           if (typeof target !== 'number' && typeof cmd.seconds === 'number') {
-            target = (video.currentTime || 0) + cmd.seconds;
+            var seekBase = video.readyState >= 1 ? (video.currentTime || 0) : (resumeSeekPending ? initialTime : (video.currentTime || 0));
+            target = seekBase + cmd.seconds;
           }
           if (typeof target === 'number' && !isNaN(target)) {
-            video.currentTime = Math.max(0, Math.min(target, (video.duration || 99999)));
+            target = Math.max(0, Math.min(target, (video.duration || 99999)));
+            /* Deferido: o loadedmetadata aplica initialTime — sem
+               atualizar, o seek do usuário era sobrescrito. */
+            if (resumeSeekPending && video.readyState < 1) initialTime = target;
+            else video.currentTime = target;
           }
         }
         else if (cmd.type === 'SKIP_INTRO') {
           var sec = Number(cmd.seconds) || 85;
-          video.currentTime = Math.max(0, Math.min((video.currentTime || 0) + sec, (video.duration || 99999) - 5));
+          var introBase = video.readyState >= 1 ? (video.currentTime || 0) : (resumeSeekPending ? initialTime : (video.currentTime || 0));
+          var introTarget = Math.max(0, Math.min(introBase + sec, (video.duration || 99999) - 5));
+          if (resumeSeekPending && video.readyState < 1) initialTime = introTarget;
+          else video.currentTime = introTarget;
         }
         else if (cmd.type === 'SET_PLAYBACK_RATE' || cmd.type === 'setPlaybackRate') {
           video.playbackRate = Number(cmd.rate) || 1;
         }
         else if (cmd.type === 'SET_VOLUME' && typeof cmd.volume === 'number') {
           video.volume = Math.max(0, Math.min(1, cmd.volume));
-          video.muted = (cmd.volume === 0);
+          if (!cmd.preserveMuted) video.muted = (cmd.volume === 0);
         }
         else if (cmd.type === 'setMuted' || cmd.type === 'SET_MUTED') {
           video.muted = !!cmd.muted;

@@ -4,7 +4,7 @@ import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPaus
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
 import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress } from "../services/playbackHistory";
@@ -242,6 +242,10 @@ export function VideoPlayerModal({
   const [countdownFrozen, setCountdownFrozen] = useState(false);
   const countdownFrozenRef = useRef(false);
   const seekBackStreakRef = useRef(0);
+  // Remaining do tick anterior (por identidade): seek p/ trás só se
+  // prova por SALTO de remaining — remaining grande em créditos
+  // longos é o countdown legítimo, não seek (ver nextSeekBackStreak).
+  const prevRemainingRef = useRef<{ key: string; remaining: number } | null>(null);
   // Dedupe de `ended` por episódio+epoch: duplicado não pula o
   // countdown nem avança de novo; seek p/ trás recente invalida o
   // ended tardio do ponto antigo (não avança nem marca assistido).
@@ -354,6 +358,7 @@ export function VideoPlayerModal({
   // Espelho em ref: a cascata de fallback lê os hints verificados mesmo
   // depois de a troca manual zerar o startupPlanRef (Bug #13).
   const startupHintsRef = useRef(startupHints);
+  startupHintsRef.current = startupHints;
   // Identity cuja verificação de conteúdo (prepareStartup) já concluiu.
   // Enquanto a identity atual não está verificada, o seletor de servidores
   // mostra skeleton — nunca a lista completa nem por instantes (pedido do
@@ -1546,7 +1551,8 @@ export function VideoPlayerModal({
     if (plan.preferredServerKey !== selectedServerKeyRef.current) return null;
     // Publica hints/health do alvo: seletor só-com-conteúdo e fallback
     // enxergam a mesma evidência de um startup normal, sem re-probe.
-    setStartupHints({ identity: plan.identity, hints: plan.hints });
+    startupHintsRef.current = { identity: plan.identity, hints: plan.hints };
+    setStartupHints(startupHintsRef.current);
     setStartupVerifiedIdentity(plan.identity);
     if (plan.health) {
       healthRef.current = { identity: plan.identity, servers: plan.health };
@@ -1762,21 +1768,35 @@ export function VideoPlayerModal({
     if (remaining === null) return;
     // Seek p/ longe do fim: rearma countdown cancelado e descarta plano
     // preparado (ticket venceria antes do novo fim). Histerese: só com
-    // ticks consecutivos longe do fim — um tick espúrio (tempo 0,
-    // duração oscilando, buffering) não derruba o countdown nem faz o
-    // card da skin piscar no vão. Enquanto não confirma, congela.
-    seekBackStreakRef.current = nextSeekBackStreak(seekBackStreakRef.current, remaining);
+    // salto real de remaining + ticks sustentados longe do fim — um
+    // tick espúrio (tempo 0, duração oscilando, buffering) não derruba
+    // o countdown nem faz o card da skin piscar no vão, e playback
+    // normal em créditos longos (remaining de minutos) não é seek:
+    // sem o salto, o countdown dos créditos era cancelado/reiniciado
+    // a cada ~3 ticks e só avançava faltando ~12s. Enquanto não
+    // confirma, congela.
+    const inCredits = isInCredits(currentTime, creditsMarkerRef.current.startSec);
+    const previousRemaining = prevRemainingRef.current?.key === nextEpisodeIdentityKey
+      ? prevRemainingRef.current.remaining
+      : null;
+    seekBackStreakRef.current = nextSeekBackStreak(seekBackStreakRef.current, remaining, {
+      previousRemaining,
+      inCredits,
+    });
+    prevRemainingRef.current = { key: nextEpisodeIdentityKey, remaining };
     if (isSeekBackConfirmed(seekBackStreakRef.current)) {
       seekBackStreakRef.current = 0;
       lastSeekBackRef.current = { at: nowMs, remainingSec: remaining };
       handledEndedKeyRef.current = "";
       // Rewind curto cancela a conta, mas o "Cancelar" só rearma
-      // faltando >30s (senão o countdown renascia contra o usuário).
+      // faltando >30s e fora dos créditos (senão o countdown renascia
+      // contra o usuário dentro dos créditos longos).
       const dismissedHere = countdownDismissedForRef.current === nextEpisodeIdentityKey;
-      if (dismissedHere && shouldRearmDismissedCountdown(remaining)) {
+      const rearmDismissed = shouldRearmDismissedCountdown(remaining, inCredits);
+      if (dismissedHere && rearmDismissed) {
         countdownDismissedForRef.current = "";
       }
-      if (!dismissedHere || shouldRearmDismissedCountdown(remaining)) {
+      if (!dismissedHere || rearmDismissed) {
         setNextCardLatchKey((prev) => (prev === nextEpisodeIdentityKey ? "" : prev));
       }
       if (autoplayCountdownRef.current) setAutoplayCountdown(null);
@@ -2943,6 +2963,13 @@ export function VideoPlayerModal({
 
         if (startupPlanRef.current?.urls[targetServerKey]) {
           targetUrl = withResumeTimeParam(startupPlanRef.current.urls[targetServerKey], lastKnownTimeRef.current);
+        } else if (lastKnownTimeRef.current > 2) {
+          // Sem urls[key] (fast-path/falha do probe): buildUrl com closure
+          // velha de season/episode omite o t= (só põe no mesmo episódio)
+          // e VIP/WatchPlay nunca põem — reaplica aqui, igual ao
+          // handleServerSwitch/useEpisodeNavigation. MixDrop reaplica de
+          // novo abaixo (idempotente, substitui o t=).
+          targetUrl = withResumeTimeParam(targetUrl, lastKnownTimeRef.current);
         }
         if (targetServerKey === 'srv_mixdrop' && (effectiveMovieId || tmdbId)) {
           // Bug #9: nunca sobrescrever com fid undefined (descartava o
@@ -3428,7 +3455,11 @@ export function VideoPlayerModal({
               const prefs = playerPrefsRef.current;
               const target = isOfflineMediaRef.current ? window : iframeRef.current?.contentWindow;
               if (prefs.playbackRate !== 1) target?.postMessage({ type: "SET_PLAYBACK_RATE", rate: prefs.playbackRate }, "*");
-              if (prefs.volume < 1) target?.postMessage({ type: "SET_VOLUME", volume: prefs.volume }, "*");
+              // preserveMuted: restauração automática NÃO é gesto — desmutar
+              // autoplay mudo faz o navegador pausar (banner some, sem
+              // awaitingGesture, pois playback já confirmou). Volume
+              // salvo entra mudo; som só no gesto (banner/slider/tecla).
+              if (prefs.volume < 1) target?.postMessage({ type: "SET_VOLUME", volume: prefs.volume, preserveMuted: true }, "*");
             }
             setPlayerSkinReady(true);
             setIsLoading(false);
@@ -3793,7 +3824,7 @@ export function VideoPlayerModal({
           case "SET_VOLUME":
             if (typeof cmd.volume === "number") {
               video.volume = Math.min(1, Math.max(0, cmd.volume));
-              if (cmd.volume > 0) video.muted = false;
+              if (cmd.volume > 0 && !cmd.preserveMuted) video.muted = false;
             }
             break;
           case "SET_MUTED":
@@ -3916,6 +3947,7 @@ export function VideoPlayerModal({
     setNextCardLatchKey("");
     setCountdownFrozenStable(false);
     seekBackStreakRef.current = 0;
+    prevRemainingRef.current = null;
     handledEndedKeyRef.current = "";
     lastSeekBackRef.current = null;
     setShowEndScreen(false);

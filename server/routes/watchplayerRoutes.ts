@@ -1024,6 +1024,10 @@ const router = Router();
             }
 
             // 2. Auto-Start rápido e resiliente para filmes e séries
+            // Pausa intencional (PAUSE/toggle da skin): autoStart nunca
+            // dá play por cima dela — sem flag, o tick de 60ms forçava
+            // play nos primeiros 6s mesmo após PAUSE explícito.
+            var piUserPaused = false;
             var tries = 0;
             var optionClicked = false;
             var autoStartTimer = setInterval(function() {
@@ -1077,7 +1081,7 @@ const router = Router();
                           if (seeked) {
                             console.warn('[A/V Sync v2] Restaurando posição após reload:', pos, 's (readyState=' + v.readyState + ', retry #' + window._piSeekRetries + ')');
                             // Dispara play logo depois (HLS pode precisar do play pra requisitar segmentos da posição)
-                            try { v.play().catch(function(){}); } catch(e) {}
+                            if (!piUserPaused) { try { v.play().catch(function(err){ if (!err || err.name !== "NotAllowedError") return; v.muted = true; v.play().then(function(){ try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} }).catch(function(){}); }); } catch(e) {} }
                             // Marca como restaurado e limpa sessionStorage
                             sessionStorage.removeItem('_pi_avsync_seek_pos');
                             window._piSeekRestored = true;
@@ -1106,7 +1110,7 @@ const router = Router();
                 applyInitialResumeSeek(v);
 
                 // Se o vídeo estiver pausado mas já com metadados ou pronto, tenta dar play
-                if (v.paused && (v.readyState >= 1 || v.currentTime > 0)) {
+                if (!piUserPaused && v.paused && (v.readyState >= 1 || v.currentTime > 0)) {
                   v.play().catch(function(err) {
                     if (!err || err.name !== "NotAllowedError") return;
                     v.muted = true;
@@ -1226,7 +1230,7 @@ const router = Router();
                 } else if (!document.querySelector('#tv-player') && !document.querySelector('video') && !window.artInstance) {
                   // Só aciona indisponibilidade se NÃO for um player direto de filme (#tv-player) e não houver vídeo após tempo razoável
                   // (nunca durante re-assinatura pendente/aba oculta)
-                  if (!piAutoStartHeld && tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
+                  if (!piUserPaused && !piAutoStartHeld && tries > 40 && document.querySelectorAll(".player_select_item").length === 0) {
                     clearInterval(autoStartTimer);
                     try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "no_sources", playerFrameUrl: window.location.href }, "*"); } catch(e){}
                     return;
@@ -1238,7 +1242,7 @@ const router = Router();
               // fora da janela de re-assinatura e com a aba visível)
               if (!piAutoStartHeld && tries > 100) {
                 clearInterval(autoStartTimer);
-                if (!v || (!v.duration && v.currentTime === 0 && v.paused)) {
+                if (!piUserPaused && (!v || (!v.duration && v.currentTime === 0 && v.paused))) {
                   try {
                     window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "timeout_no_stream", playerFrameUrl: window.location.href }, "*");
                   } catch(e) {}
@@ -1262,6 +1266,7 @@ const router = Router();
             }
 
             function triggerPlay() {
+              piUserPaused = false;
               if (window.artInstance && typeof window.artInstance.play === "function") {
                 try { window.artInstance.play(); } catch(e) {}
               }
@@ -1279,6 +1284,7 @@ const router = Router();
             }
 
             function triggerPause() {
+              piUserPaused = true;
               if (window.artInstance && typeof window.artInstance.pause === "function") {
                 try { window.artInstance.pause(); } catch(e) {}
               }
@@ -1292,6 +1298,8 @@ const router = Router();
             function triggerTogglePlay() {
               if (window.artInstance && typeof window.artInstance.toggle === "function") {
                 try {
+                  var vBeforeToggle = getVideoElement();
+                  piUserPaused = !(vBeforeToggle && vBeforeToggle.paused);
                   window.artInstance.toggle();
                   var v = getVideoElement();
                   if (v) sendPlayerStatus(v);
@@ -1495,6 +1503,7 @@ const router = Router();
                     if (v) {
                       try { v.currentTime = targetTime; } catch(err) {}
                       sendPlayerStatus(v);
+                      if (e.data.resumePlay) piUserPaused = false;
                       if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
                         v.play().catch(function() {});
                       }
@@ -1523,6 +1532,7 @@ const router = Router();
                     if (v) {
                       try { v.currentTime = newTime; } catch(err) {}
                       sendPlayerStatus(v);
+                      if (e.data.resumePlay) piUserPaused = false;
                       if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
                         v.play().catch(function() {});
                       }
@@ -1535,7 +1545,7 @@ const router = Router();
                   if (v && typeof e.data.volume === "number") {
                     var vol = Math.max(0, Math.min(1, e.data.volume));
                     v.volume = vol;
-                    v.muted = (vol === 0);
+                    if (!e.data.preserveMuted) v.muted = (vol === 0);
                     sendPlayerStatus(v);
                   }
                   break;
@@ -1653,7 +1663,7 @@ const router = Router();
               if (hasNotifiedEnded && dur > 30 && cur < (dur - 5)) {
                 hasNotifiedEnded = false;
               }
-              if (dur > 30 && cur >= (dur - 1.5)) {
+              if (!v.paused && dur > 30 && cur >= (dur - 1.5)) {
                 notifyEpisodeEnded();
               }
 

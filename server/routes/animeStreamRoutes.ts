@@ -654,8 +654,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                     case "SET_VOLUME":
                       if (typeof e.data.volume === "number") {
                         var volNext = Math.max(0, Math.min(1, e.data.volume));
-                        if (art) { art.volume = volNext; if (volNext > 0) art.muted = false; }
-                        else if (v) { v.volume = volNext; if (volNext > 0) v.muted = false; }
+                        if (art) { art.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) art.muted = false; }
+                        else if (v) { v.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) v.muted = false; }
                         sendStatus();
                       }
                       break;
@@ -888,7 +888,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                       case "SET_VOLUME":
                         if (typeof e.data.volume === "number") {
                           volume = Math.max(0, Math.min(1, e.data.volume));
-                          if (volume > 0) muted = false;
+                          if (volume > 0 && !e.data.preserveMuted) muted = false;
                         }
                         sendStatus();
                         break;
@@ -1319,8 +1319,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                       case "SET_VOLUME":
                         if (typeof e.data.volume === "number") {
                           var volNext = Math.max(0, Math.min(1, e.data.volume));
-                          if (art) { art.volume = volNext; if (volNext > 0) art.muted = false; }
-                          else if (v) { v.volume = volNext; if (volNext > 0) v.muted = false; }
+                          if (art) { art.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) art.muted = false; }
+                          else if (v) { v.volume = volNext; if (volNext > 0 && !e.data.preserveMuted) v.muted = false; }
                           sendStatus();
                         }
                         break;

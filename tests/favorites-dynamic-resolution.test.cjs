@@ -27,7 +27,7 @@ let getDetailsImpl = async () => { throw new Error('Offline ou timeout de rede')
 // Escopo de perfil real (módulo puro) injetado nas funções extraídas.
 const scope = loadProduction(
   'src/services/profileScope.ts',
-  ['DEFAULT_PROFILE_ID', 'PROFILES_STORAGE_KEY', 'sanitizeProfileId', 'scopedStorageKey', 'readActiveProfileId', 'defaultStorage'],
+  ['DEFAULT_PROFILE_ID', 'PROFILES_STORAGE_KEY', 'sanitizeProfileId', 'scopedStorageKey', 'readActiveProfileId', 'defaultStorage', 'extractTmdbCertification'],
   { localStorage: global.localStorage },
 );
 
@@ -53,6 +53,10 @@ const fav = loadProduction(
     FALLBACK_BACKDROP_IMAGE: 'fallback-backdrop.jpg',
     readActiveProfileId: scope.readActiveProfileId,
     scopedStorageKey: scope.scopedStorageKey,
+    // Kids estrito (2026-12-16): buildCatalogItemFromTmdb extrai a
+    // classificação dos detalhes; sem injetar a função real a resolução
+    // remota quebrava e caía no placeholder 'Conteúdo #id'.
+    extractTmdbCertification: scope.extractTmdbCertification,
   },
 );
 
@@ -101,11 +105,13 @@ test('sucesso remoto (TMDB) resolve e persiste no cache local', async () => {
       id, name: 'Série do TMDB', poster_path: '/poster.jpg', backdrop_path: '/bg.jpg',
       genres: [{ name: 'Drama' }], overview: 'Sinopse', first_air_date: '2023-01-01',
       vote_average: 8.4, imdb_id: 'tt0000001',
+      content_ratings: { results: [{ iso_3166_1: 'BR', rating: 'L' }] },
     };
   };
   const resolved = await fav.resolveFavoriteItems([99999]);
   assert.equal(resolved.length, 1);
   assert.equal(resolved[0].title, 'SÉRIE DO TMDB');
   assert.equal(resolved[0].type, 'series');
+  assert.equal(resolved[0].certification, 'L', 'classificação TMDB acompanha o favorito (kids estrito)');
   assert.equal(fav.getStoredDynamicFavoritesMeta()[99999]?.title, 'SÉRIE DO TMDB');
 });

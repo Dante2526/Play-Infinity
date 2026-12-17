@@ -62,11 +62,11 @@ test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef
   assert.match(skin, /activeDrawerEpisodeRef\.current\?\.scrollIntoView\(\{ block: 'center' \}\)/);
 
   const byse = read('server/services/byse/core.ts');
-  assert.match(byse, /if \(d\.type === "SET_VOLUME"[\s\S]{0,120}if \(d\.volume > 0\) v\.muted = false/);
+  assert.match(byse, /if \(d\.type === "SET_VOLUME"[\s\S]{0,140}if \(d\.volume > 0 && !d\.preserveMuted\) v\.muted = false/);
 
   const mixdrop = read('server/routes/mixdrop.ts');
-  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,360}if \(volVal > 0\) art\.muted = false/);
+  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,360}if \(volVal > 0 && !e\.data\.preserveMuted\) art\.muted = false/);
 
   const scrapers = read('server/routes/animeStreamRoutes.ts');
-  assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(volNext > 0\) art\.muted = false/);
+  assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(volNext > 0 && !e\.data\.preserveMuted\) art\.muted = false/);
 });

@@ -19,8 +19,9 @@ export function useKidsProfile(): boolean {
 }
 
 /**
- * Filtro de catálogo do perfil criança: classificação indicativa TMDB
- * quando conhecida (teto 12) + heurísticas da Área Kids. Fora do
+ * Filtro de catálogo do perfil criança: só classificação indicativa
+ * conhecida até o teto 12 (sem classificação não entra, decisão do
+ * dono 2026-12-16) + heurísticas da Área Kids. Fora do
  * perfil criança, devolve a lista intacta.
  */
 export function filterForKidsProfile<T extends KidsFilterableItem>(

@@ -90,7 +90,8 @@ export function readCachedSubscription(): CachedSubscription | null {
     const expired = !isVitalicio && expiresAt !== null && expiresAt <= Date.now();
     return {
       isPremium: parsed.isPremium && !expired,
-      isPlus: parsed.isPlus === true,
+      // Plus vencido não segue Plus pelo cache (sem graça pós-vencimento).
+      isPlus: parsed.isPlus === true && !expired,
       isVitalicio,
       savedAt: parsed.savedAt,
       uid: typeof parsed.uid === "string" && parsed.uid ? parsed.uid : null,
@@ -246,10 +247,31 @@ export function hasConfirmedPlaybackAccess(state: PlaybackAccessState): boolean 
  * Pode INICIAR a reprodução: acesso confirmado OU assinatura ainda
  * resolvendo (loading) — abertura otimista idêntica à do VOD, p/ quem é
  * premium nunca ver cobrança fantasma no boot. Se o loading resolver sem
- * acesso, o App fecha o player com a tolerância de 8s e abre o paywall.
+ * acesso confirmado, o App fecha o player na hora e abre o paywall
+ * (sem graça pós-vencimento, decisão do dono 2026-12-16).
  * Usado pela trava do Live (openLiveChannel/zapping) com o MESMO critério
- * do VOD: sem premium/trial e fora do loading, não reproduz.
+ * do VOD: sem premium/trial e fora do loading, não reproduz — sessão
+ * que começou com acesso NÃO continua após o vencimento.
  */
 export function canStartPlayback(state: PlaybackAccessState): boolean {
   return hasConfirmedPlaybackAccess(state) || state.subscriptionLoading;
+}
+
+export type PlaybackCutDecision = "keep" | "cut-now" | "wait-unverified";
+
+/**
+ * Reprodução já aberta (VOD ou Live) quando o acesso some:
+ * - acesso confirmado ou assinatura ainda resolvendo: mantém;
+ * - sem acesso com verificação CONFIRMADA (snapshot decidiu — inclui
+ *   vencimento no meio da sessão): corta na hora, sem graça;
+ * - sem acesso mas verificação inconclusiva ('unverified': snapshot
+ *   nunca chegou): espera a janela de verificação — ausência de prova
+ *   não é prova de vencimento, e cortar aqui era cobrança fantasma
+ *   em rede lenta. Se o snapshot confirmar sem acesso, vira cut-now.
+ */
+export function playbackCutDecision(
+  state: PlaybackAccessState & { accessState?: string },
+): PlaybackCutDecision {
+  if (hasConfirmedPlaybackAccess(state) || state.subscriptionLoading) return "keep";
+  return state.accessState === "unverified" ? "wait-unverified" : "cut-now";
 }

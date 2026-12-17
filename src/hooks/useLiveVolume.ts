@@ -6,10 +6,26 @@ import type React from 'react';
 // Extraído de LivePlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
 
 export function useLiveVolume(videoRef: MutableRefObject<HTMLVideoElement | null>) {
-  const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [volume, setVolume] = useState<number>(1);
+  const [isMuted, setIsMutedState] = useState<boolean>(false);
+  const [volume, setVolumeState] = useState<number>(1);
   const volumeRef = useRef(1);
   const isMutedRef = useRef(false);
+  // Setters SÍNCRONOS: ref atualiza no mesmo tick, antes de qualquer
+  // play(). O espelho via useEffect só rodava pós-commit — fallback de
+  // autoplay bloqueado fazia setIsMuted(true) + play() imediato e o
+  // onPlay lia isMutedRef velho (false), desmutando via applyUserVolume
+  // (navegador pausa de novo / som sem gesto). Vale p/ todos os
+  // fallbacks (MANIFEST_PARSED, loadedmetadata nativo, watchdog 2,5s,
+  // DASH) porque todos passam por este setIsMuted exportado.
+  const setIsMuted = useCallback((value: boolean) => {
+    isMutedRef.current = value;
+    setIsMutedState(value);
+  }, []);
+  const setVolume = useCallback((value: number) => {
+    volumeRef.current = value;
+    setVolumeState(value);
+  }, []);
+  // Rede de segurança p/ qualquer caminho que mude o estado sem setter.
   useEffect(() => { volumeRef.current = volume; }, [volume]);
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
   /** Aplica volume/mudo DO USUÁRIO — troca de servidor/canal/play nunca reseta. */

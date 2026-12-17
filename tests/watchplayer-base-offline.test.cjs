@@ -190,7 +190,7 @@ test('6: autoStart não conta nem dispara durante resign pendente/hidden', () =>
   assert.match(src, /var piAutoStartHeld = !!window\.__piWatchResignRetryPending \|\| document\.hidden;/);
   assert.match(src, /if \(!piAutoStartHeld\) tries\+\+;/);
   assert.match(src, /else if \(window\.__piWatchResignRetryPending && tries > 50\) tries = 50;/);
-  assert.match(src, /if \(!piAutoStartHeld && tries > 40 &&/);
+  assert.match(src, /if \(!piUserPaused && !piAutoStartHeld && tries > 40 &&/);
   assert.match(src, /if \(!piAutoStartHeld && tries > 100\) \{/);
   // AV Sync healer (outro emissor de UNAVAILABLE) também espera.
   assert.match(src, /if \(document\.hidden \|\| window\.__piWatchResignRetryPending\) \{/);

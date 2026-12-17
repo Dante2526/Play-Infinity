@@ -335,14 +335,20 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
 
 test('card único anti-piscada: latch suprime skin, pausa congela, seek-back exige confirmação', () => {
   const { nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, shouldSuppressSkinNextPrompt } = transition;
-  // Um tick espúrio longe do fim não confirma seek p/ trás; 3 seguidos sim.
+  // Remaining grande sozinho NÃO é seek (créditos longos/playback
+  // normal): streak só nasce de salto real de remaining.
   let streak = 0;
-  streak = nextSeekBackStreak(streak, 600);
+  streak = nextSeekBackStreak(streak, 600, { previousRemaining: 601 });
+  assert.equal(streak, 0, 'playback normal longe do fim não inicia streak');
+  // Um tick espúrio com salto não confirma; voltar p/ perto do fim zera.
+  streak = nextSeekBackStreak(streak, 600, { previousRemaining: 8 });
   assert.equal(isSeekBackConfirmed(streak), false, 'tick isolado não cancela countdown');
-  streak = nextSeekBackStreak(streak, 5);
+  streak = nextSeekBackStreak(streak, 5, { previousRemaining: 600 });
   assert.equal(streak, 0, 'voltou p/ perto do fim: streak zera');
-  streak = nextSeekBackStreak(nextSeekBackStreak(nextSeekBackStreak(0, 600), 590), 580);
+  streak = nextSeekBackStreak(nextSeekBackStreak(nextSeekBackStreak(0, 600, { previousRemaining: 8 }), 590, { previousRemaining: 600 }), 580, { previousRemaining: 590 });
   assert.equal(isSeekBackConfirmed(streak), true, 'seek p/ trás sustentado confirma');
+  // Dentro dos créditos nunca há streak (countdown legítimo roda).
+  assert.equal(nextSeekBackStreak(0, 240, { previousRemaining: 100, inCredits: true }), 0);
   assert.equal(nextSeekBackStreak(2, null), 0, 'remaining inválido não confirma');
   // Pausa/buffering congela a conta em vez de derrubar o card.
   assert.equal(shouldFreezeCountdown({ paused: true }), true);

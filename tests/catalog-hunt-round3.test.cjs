@@ -30,7 +30,10 @@ before(async () => {
 test('kids: genre_ids crus bloqueiam terror/crime mesmo sem nome traduzido', () => {
   assert.equal(profileScope.isAllowedForKids({ genre_ids: [27] }), false);
   assert.equal(profileScope.isAllowedForKids({ genre_ids: [80, 18] }), false);
-  assert.equal(profileScope.isAllowedForKids({ genre_ids: [16, 10751] }), true);
+  // Sem classificação conhecida não entra (decisão do dono 2026-12-16),
+  // mesmo gênero infantil; com classificação até 12 entra.
+  assert.equal(profileScope.isAllowedForKids({ genre_ids: [16, 10751] }), false);
+  assert.equal(profileScope.isAllowedForKids({ genre_ids: [16, 10751], certification: 'L' }), true);
   assert.equal(profileScope.isAllowedForKids({ adult: true, genre_ids: [16] }), false);
 });
 

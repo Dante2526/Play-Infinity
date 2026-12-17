@@ -43,9 +43,11 @@ test('download kids: só do próprio perfil; legado sem dono só adulto', () => 
 test('gate detalhes kids: pending sem classificação, blocked com metadado ruim', () => {
   const gate = scope.resolveKidsPlaybackGate;
   assert.equal(gate({ kidsProfile: false, allowedByMetadata: false, certificationKnown: false, detailsPending: true }), 'allowed');
-  assert.equal(gate({ kidsProfile: true, allowedByMetadata: false, certificationKnown: false, detailsPending: true }), 'blocked');
-  assert.equal(gate({ kidsProfile: true, allowedByMetadata: true, certificationKnown: false, detailsPending: true }), 'pending');
-  assert.equal(gate({ kidsProfile: true, allowedByMetadata: true, certificationKnown: false, detailsPending: false }), 'allowed');
+  // Incógnito com TMDB a caminho: pending (não bloqueia antes da prova,
+  // não reproduz no escuro). Assentado sem classificação: blocked.
+  assert.equal(gate({ kidsProfile: true, allowedByMetadata: false, certificationKnown: false, detailsPending: true }), 'pending');
+  assert.equal(gate({ kidsProfile: true, allowedByMetadata: false, certificationKnown: false, detailsPending: false }), 'blocked');
+  assert.equal(gate({ kidsProfile: true, allowedByMetadata: false, certificationKnown: true, detailsPending: true }), 'blocked');
   assert.equal(gate({ kidsProfile: true, allowedByMetadata: true, certificationKnown: true, detailsPending: true }), 'allowed');
 });
 

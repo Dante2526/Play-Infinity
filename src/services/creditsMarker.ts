@@ -293,10 +293,13 @@ export function parseCreditsMarker(data: unknown): { marker: CreditsMarker; resp
  * Sanidade do marcador contra a duração REAL desta versão/encode:
  * - start dentro da duração e não antes de 70% dela (créditos no meio do
  *   episódio = outra versão/marcador errado);
- * - faltando no máximo min(300s, max(60s, 25% da duração)) a partir do
- *   start (créditos de 10min não existem; se "começam" aí, é divergência);
+ * - faltando no máximo min(600s, max(60s, 25% da duração)) a partir do
+ *   start: créditos longos reais (5-10min em episódio longo) valem —
+ *   descartá-los pelo teto antigo de 300s fazia o countdown esperar o
+ *   crédito quase inteiro (decisão do dono 2026-12-16); a fração de
+ *   25% + start ≥70% continuam barrando divergência (23min: teto 345s);
  * - end coerente (depois do start, até duração + 30s de tolerância,
- *   segmento de no máximo 360s);
+ *   segmento de no máximo 600s);
  * - duration_ms da resposta, se presente, a até 10% ou 120s da real.
  * Inválido => null (fallback por tempo restante).
  */
@@ -314,12 +317,12 @@ export function validateCreditsMarker(
   if (startSec < durationSec * (relaxed ? 0.5 : 0.7)) return null;
   const maxCreditsSec = relaxed
     ? Math.min(600, Math.max(120, durationSec * 0.4))
-    : Math.min(300, Math.max(60, durationSec * 0.25));
+    : Math.min(600, Math.max(60, durationSec * 0.25));
   if (durationSec - startSec > maxCreditsSec) return null;
   if (endSec !== null) {
     if (!Number.isFinite(endSec) || endSec <= startSec) return null;
     if (endSec > durationSec + 30) return null;
-    if (endSec - startSec > (relaxed ? 600 : 360)) return null;
+    if (endSec - startSec > 600) return null;
   }
   if (responseDurationMs) {
     const diffSec = Math.abs(responseDurationMs / 1000 - durationSec);

@@ -227,6 +227,11 @@ export async function probeHealthMedia(url: string, signal: AbortSignal, fetchIm
   // legítima; página de login não começa com #EXTM3U.
   const hls = text.startsWith('#EXTM3U') && /#EXT(?:INF|-X-[A-Z-]+):/.test(text);
   const transportStream = prefix.length >= 189 && prefix[0] === 0x47 && prefix[188] === 0x47;
-  if (mp4 || hls || (type.includes('video/mp2t') && transportStream)) return { state: 'available', reason: 'media_verified', ...(mp4 ? { mediaKind: 'mp4' as const } : hls ? { mediaKind: 'hls' as const } : {}) };
+  if (mp4 || hls || (type.includes('video/mp2t') && transportStream)) {
+    // Stream que caiu pra legendado sinaliza no header (Saimo dub morto):
+    // o probe não rotula cópia leg como dub.
+    const audioSignal = response.headers.get('x-playinfinity-saimo-audio');
+    return { state: 'available', reason: 'media_verified', ...(mp4 ? { mediaKind: 'mp4' as const } : hls ? { mediaKind: 'hls' as const } : {}), ...(audioSignal === 'leg' ? { audio: 'leg' as const } : {}) };
+  }
   return { state: 'unknown', reason: 'unverified_body' };
 }

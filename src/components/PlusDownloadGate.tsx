@@ -3,6 +3,7 @@ import { Crown, Download, Users, WifiOff, X } from "lucide-react";
 import { useSubscription } from "../hooks/useSubscription";
 import { auth } from "../services/firebase";
 import { readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
+import { DOWNLOAD_PLUS_REQUIRED_EVENT } from "../services/downloadService";
 import {
   PLUS_MONTHLY_FEE_TEXT,
   decideDownloadGate,
@@ -75,7 +76,10 @@ export const PROFILES_COPY: PlusFeatureGateCopy = {
  * Plus ativo/vitalício, mostra o card se não, e espera o plano
  * confirmar se ainda estiver carregando.
  */
-export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
+export function usePlusFeatureGate(
+  copy: PlusFeatureGateCopy = DOWNLOAD_COPY,
+  opts?: { downloadOfferEvent?: boolean },
+): {
   guard: (action: () => void | Promise<void>) => void;
   decision: DownloadGateDecision;
   gateModal: React.ReactNode;
@@ -114,6 +118,16 @@ export function usePlusFeatureGate(copy: PlusFeatureGateCopy = DOWNLOAD_COPY): {
       };
     }
   }, []);
+
+  // Servidor negou o download (403 PLUS_REQUIRED: plano vencido/
+  // revogado ou cache local desatualizado): mesmo card da trava
+  // local. Só o gate de download escuta — perfis não abrem por isto.
+  useEffect(() => {
+    if (!opts?.downloadOfferEvent) return;
+    const onPlusRequired = () => setShowOffer(true);
+    window.addEventListener(DOWNLOAD_PLUS_REQUIRED_EVENT, onPlusRequired);
+    return () => window.removeEventListener(DOWNLOAD_PLUS_REQUIRED_EVENT, onPlusRequired);
+  }, [opts?.downloadOfferEvent]);
 
   useEffect(() => {
     if (decision === "pending" || !pendingActionRef.current) return;
@@ -220,6 +234,6 @@ export function useDownloadPlanGate(): {
   decision: DownloadGateDecision;
   downloadGateModal: React.ReactNode;
 } {
-  const { guard, decision, gateModal } = usePlusFeatureGate(DOWNLOAD_COPY);
+  const { guard, decision, gateModal } = usePlusFeatureGate(DOWNLOAD_COPY, { downloadOfferEvent: true });
   return { guardDownload: guard, decision, downloadGateModal: gateModal };
 }

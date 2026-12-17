@@ -6,6 +6,7 @@ export type SubscriptionEventType =
   | "not_renewed"
   | "revoked"
   | "cancellation"
+  | "plus_upgrade"
   | "trial";
 
 export type PaymentOrigin = "app" | "manual_admin" | "system";
@@ -270,6 +271,8 @@ export function buildClientSubscriptionHistory(
         item.type === "reactivation" ||
         item.type === "not_renewed" ||
         item.type === "revoked" ||
+        item.type === "cancellation" ||
+        item.type === "plus_upgrade" ||
         item.type === "trial"
           ? item.type
           : "renewal";

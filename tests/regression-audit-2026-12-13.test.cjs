@@ -44,7 +44,16 @@ test('cache: Plus vencido não segue premium só pelo TTL de 7 dias', () => {
   });
   const cached = api.readCachedSubscription();
   assert.equal(cached.isPremium, false, 'vencido: premium cai na leitura');
-  assert.equal(cached.isPlus, true, 'plano continua plus (p/ renovar)');
+  // Venceu, cortou (2026-12-16): cache vencido não segue Plus nem p/
+  // download/smart no boot offline. O plano no DOC continua plus
+  // (deriveStatus abaixo) — renovação lê o snapshot, não o cache.
+  assert.equal(cached.isPlus, false, 'vencido: Plus cai no cache (sem graça)');
+  const docStatus = api.deriveStatus({
+    assinatura: 'ATIVA', plano: 'plus',
+    dataExpiracao: new Date(Date.now() - 1000).toISOString(),
+  });
+  assert.equal(docStatus.isPlus, true, 'plano no doc continua plus (p/ renovar)');
+  assert.equal(docStatus.isPremium, false, 'doc vencido não é premium');
   assert.equal(cached.uid, 'u1');
 });
 
@@ -120,8 +129,14 @@ test('offline: nome único entre reinícios, commit IDB e despejo rastreado', ()
   // trackPendingBlobDelete e adiado se o despejado está tocando agora.
   assert.match(service, /deleteBlobUnlessInUse\(old\.id\);/);
   assert.match(service, /function deleteBlobUnlessInUse\(id: string\): void \{[\s\S]{0,200}trackPendingBlobDelete\(id, deleteBlob\(id\)\);/);
-  // Timer do fallback blob limpo (não aborta durante o save).
-  assert.match(service, /if \(blobTimer\) clearTimeout\(blobTimer\);/);
+  // Sem piso de velocidade (2026-12-16): fallback sem reader não tem
+  // prazo TOTAL (o antigo 4x stall cancelava download lento mas vivo);
+  // stall de verdade é detectado no caminho com reader e retoma com
+  // backoff (isRetryableDownloadError), sem cancelar de vez.
+  assert.doesNotMatch(service, /blobTimer/);
+  assert.match(service, /const blob = await response\.blob\(\);/);
+  assert.match(service, /readChunkWithStallTimeout\(\s*reader,\s*DOWNLOAD_STALL_TIMEOUT_MS,/);
+  assert.match(service, /isRetryableDownloadError\(err\) && attempt < DOWNLOAD_STALL_MAX_RETRIES/);
   // Head acumulado entre chunks minúsculos.
   assert.match(service, /head\.length < 16/);
 });

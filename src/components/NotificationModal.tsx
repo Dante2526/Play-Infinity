@@ -15,7 +15,8 @@ import {
   markNotificationAsRead, 
   markAllNotificationsAsRead 
 } from '../services/notifications';
-import { getFavoriteIds } from '../services/favorites';
+import { getAllCatalogItems, getFavoriteIds } from '../services/favorites';
+import { isAllowedForKids } from '../services/profileScope';
 import { toggleEpisodeWatched, isEpisodeWatched } from '../services/watchedEpisodes';
 import { CatalogItem, isKidsSafe } from '../utils/mediaUtils';
 import { useKidsProfile } from '../hooks/useKidsProfile';
@@ -99,10 +100,18 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
     };
   }, []);
 
-  // Perfil criança: heurística de título aqui; a reprodução passa
-  // pelos detalhes (gate de classificação), nunca direto ao player.
+  // Perfil criança: só série com classificação conhecida até 12
+  // (decisão do dono 2026-12-16: sem classificação não entra); a
+  // reprodução ainda passa pelos detalhes, nunca direto ao player.
+  const kidsCatalogItems = kidsProfile ? getAllCatalogItems() : [];
   const displayedNotifications = kidsProfile
-    ? notifications.filter((n) => isKidsSafe({ title: n.seriesTitle, tmdbId: n.tmdbId || n.seriesId }))
+    ? notifications.filter((n) => {
+        const catalog = kidsCatalogItems.find(
+          (item) => item.type === 'series' && (item.tmdbId === (n.tmdbId || n.seriesId) || item.id === n.seriesId),
+        );
+        return Boolean(catalog) && isAllowedForKids(catalog as any) &&
+          isKidsSafe({ title: n.seriesTitle, tmdbId: n.tmdbId || n.seriesId });
+      })
     : notifications;
 
   const handleItemClick = (notif: EpisodeNotification) => {
