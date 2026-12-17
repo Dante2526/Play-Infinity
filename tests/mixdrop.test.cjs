@@ -335,7 +335,9 @@ function browser(source) {
     get controller() { return context.window.recovery; },
     setBuffer(value) { buffer = value; },
     tick(seconds = 1) { for (let i = 0; i < seconds; i++) { clock += 1000; for (const fn of [...intervals.values()]) fn(); } },
-    command(type, extra = {}) { for (const fn of windowEvents.get('message') || []) fn({ data: { type, ...extra } }); },
+    // Comando legítimo vem da skin (window.parent); o iframe recusa
+    // postMessage de outra origem/janela (e.source !== window.parent).
+    command(type, extra = {}) { for (const fn of windowEvents.get('message') || []) fn({ source: window.parent, data: { type, ...extra } }); },
   };
 }
 

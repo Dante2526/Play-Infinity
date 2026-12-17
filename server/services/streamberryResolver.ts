@@ -22,6 +22,7 @@ import { isPrivateOrLocalHost } from "../utils/helpers";
 import {
   classifyHttpFailureStatus,
   negativeCacheTtlMs,
+  readTextWithCap,
   wrapResponseBodyWithTimeout,
   type HttpFailureKind,
 } from "../utils/httpSecurity";
@@ -29,6 +30,15 @@ import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
+
+// Corpo upstream com teto: excedeu lança (transitório p/ os catch dos
+// chamadores) em vez de baixar HTML gigante sem limite na VPS de 1GB.
+async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024): Promise<string> {
+  const { text, exceeded } = await readTextWithCap(res, maxBytes);
+  if (exceeded) throw new Error("upstream_body_too_large");
+  return text;
+}
+
 
 export const STREAMBERRY_BASE = "https://streamberry.com.br";
 
@@ -856,7 +866,7 @@ async function visitVidaraPage(
   });
   const setCookies = (page.headers as any).getSetCookie?.() as string[] | undefined;
   const cookie = setCookies?.length ? setCookies.map((c) => c.split(";")[0]).join("; ") : "";
-  const html = await page.text().catch(() => "");
+  const html = await readUpstreamTextWithCap(page, 2 * 1024 * 1024).catch(() => "");
   return { cookie, html: html.slice(0, 512 * 1024) };
 }
 
@@ -982,7 +992,7 @@ export async function extractLuluM3u8(
         try { await res.body?.cancel?.(); } catch {}
         return null;
       }
-      html = await res.text();
+      html = await readUpstreamTextWithCap(res, 2 * 1024 * 1024);
       break;
     }
 
@@ -1402,7 +1412,14 @@ export function buildStreamberryWrapperHtml(
   });
   v.addEventListener("error", function() {
     if (hls) return;
+    if (navigator.onLine === false) { v._piErrorWhileOffline = true; return; }
     reportFatal("${safeLabel}: erro de mídia no elemento de vídeo");
+  });
+  window.addEventListener("online", function() {
+    if (v._piErrorWhileOffline && v.error && !hls) {
+      v._piErrorWhileOffline = false;
+      try { v.dispatchEvent(new Event("error")); } catch(e) {}
+    }
   });
 
   window.addEventListener("message", function(event) {

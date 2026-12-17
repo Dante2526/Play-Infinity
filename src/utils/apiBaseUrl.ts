@@ -1,6 +1,7 @@
 /** Native API requests must never inherit a developer's Vite proxy address. */
 export function getApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
-  const native = (window as any).Capacitor?.isNativePlatform?.() || window.location.protocol === 'capacitor:';
+  const protocol = window.location?.protocol;
+  const native = (window as any).Capacitor?.isNativePlatform?.() || protocol === 'capacitor:' || protocol === 'file:';
   return native ? 'https://play-infinity.stream' : '';
 }

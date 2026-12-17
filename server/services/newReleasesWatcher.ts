@@ -246,14 +246,29 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
 
   // Filtro direto: só usuários que ACEITARAM notificações persistiram
   // notifPermission === 'granted' (gravado pelo NotificationPermissionGate
-  // ou pelo toggle do perfil).
-  const snapshot = await db.collection("usuarios").where("notifPermission", "==", "granted").get();
-  const seenDocs = new Map<string, string[]>(); // docId -> tokens do doc
+  // ou pelo toggle do perfil). Conta legada que só vive em `users`
+  // também entra (antes ficava fora do push p/ sempre) — mas se existe
+  // doc em `usuarios`, ele é o autoritativo: legado do mesmo uid só
+  // vale quando não há doc principal (senão opt-out no principal seria
+  // furado pelo granted velho do legado). Token repetido = 1 push só.
+  const [primarySnap, legacySnap] = await Promise.all([
+    db.collection("usuarios").where("notifPermission", "==", "granted").get(),
+    db.collection("users").where("notifPermission", "==", "granted").get(),
+  ]);
+  const audience: any[] = [...primarySnap.docs];
+  const primaryIds = new Set(primarySnap.docs.map((d: any) => d.id));
+  for (const legacyDoc of legacySnap.docs) {
+    if (primaryIds.has(legacyDoc.id)) continue;
+    const primaryDoc = await db.collection("usuarios").doc(legacyDoc.id).get();
+    if (primaryDoc.exists) continue; // principal manda (inclusive opt-out)
+    audience.push(legacyDoc);
+  }
+  const seenDocs = new Map<string, { ref: any; tokens: string[] }>();
   const tokenOwners = new Map<string, any[]>(); // token -> refs dos donos
-  for (const docSnap of snapshot.docs) {
+  for (const docSnap of audience) {
     const tokens = extractTokens(docSnap.data());
     if (tokens.length === 0) continue;
-    seenDocs.set(docSnap.id, tokens);
+    seenDocs.set(docSnap.ref.path, { ref: docSnap.ref, tokens });
     for (const token of tokens) {
       const owners = tokenOwners.get(token) || [];
       owners.push(docSnap.ref);
@@ -295,7 +310,7 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
   // Limpeza best-effort de tokens mortos (mesmo padrão do /api/admin/push).
   let cleanedInvalid = 0;
   if (invalidTokens.size > 0) {
-    for (const [docId, tokens] of seenDocs.entries()) {
+    for (const { ref, tokens } of seenDocs.values()) {
       const remaining = tokens.filter((t) => !invalidTokens.has(t));
       if (remaining.length === tokens.length) continue;
       try {
@@ -306,13 +321,13 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
         } else {
           update.fcmToken = remaining[remaining.length - 1];
         }
-        await db.collection("usuarios").doc(docId).update(update);
+        await ref.update(update);
         cleanedInvalid++;
       } catch { /* best effort */ }
     }
   }
 
-  console.log(`[NewReleases] Push de lançamentos enviado: ${sent}/${allTokens.length} dispositivos (${snapshot.size} usuários com notif ON${cleanedInvalid ? `, ${cleanedInvalid} docs limpos` : ""}).`);
+  console.log(`[NewReleases] Push de lançamentos enviado: ${sent}/${allTokens.length} dispositivos (${audience.length} usuários com notif ON${cleanedInvalid ? `, ${cleanedInvalid} docs limpos` : ""}).`);
   return sent > 0 || chunkFailures === 0;
 }
 

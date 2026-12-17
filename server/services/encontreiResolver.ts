@@ -16,6 +16,16 @@ import {
 } from "./catalogueStore";
 import { parseEpisodesListSeason, parseVideoboxSearchLinks, pickMixdrop, isEncontreiHtmlChallenge, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
 import { ensureVizerFreshContent } from "./vizerResolver";
+import { readTextWithCap } from "../utils/httpSecurity";
+
+// Corpo upstream com teto: excedeu lança (transitório p/ os catch dos
+// chamadores) em vez de baixar HTML gigante sem limite na VPS de 1GB.
+async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024): Promise<string> {
+  const { text, exceeded } = await readTextWithCap(res, maxBytes);
+  if (exceeded) throw new Error("upstream_body_too_large");
+  return text;
+}
+
 
 // ──────────────────────────────────────────────────────────────────────────
 // Resolver AJAX live do encontrei.me (cookie de sessão obrigatório)
@@ -362,7 +372,7 @@ async function encontreiGetHtml(path: string): Promise<string | null> {
       return null;
     }
     if (!res.ok) return null;
-    const html = await res.text();
+    const html = await readUpstreamTextWithCap(res);
     if (isEncontreiHtmlChallenge(html)) {
       console.warn("[encontrei-fresh] listagem HTML bloqueada por wcchallenge/Discord — usando fallback Vizer (AJAX preservado)");
       _encHtmlChallengeUntil = Date.now() + ENC_BREAKER_MS;

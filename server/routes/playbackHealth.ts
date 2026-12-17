@@ -164,7 +164,10 @@ router.get('/api/playback-health' , async (req, res) => {
   const entries = await Promise.all(selected.map(async key => {
     const value = await check(identity + ':' + key, async signal => {
     if(key==='srv_byse') {
-      const hints=getPlaybackCataloguePresence(Number(id),type==='tv'?season:undefined,type==='tv'?episode:undefined,name);
+      // id tt (IMDb): catálogo Byse é chaveado por TMDB — Number(tt)=NaN
+      // não prova ausência, é inconclusivo.
+      if(!Number.isInteger(numId)||numId<1)return {state:'unknown',reason:'imdb_id_unsupported'};
+      const hints=getPlaybackCataloguePresence(numId,type==='tv'?season:undefined,type==='tv'?episode:undefined,name);
       if(!hints.srv_byse.fileIds.some(hasWarmByseStream)) {
         return {state:'unknown',reason:'cold_resolution'};
       }
@@ -182,6 +185,7 @@ router.get('/api/playback-health' , async (req, res) => {
       // com a mesma ordenação do /api/saimo-stream. A chave legada
       // srv_saimo (APKs antigos) fica sem prefer → default HLS do servidor.
       const saimoPrefer = key === 'srv_saimo_hls' ? 'hls' : key === 'srv_saimo_mp4' ? 'mp4' : undefined;
+      if (!Number.isInteger(numId) || numId < 1) return { state: 'unknown', reason: 'imdb_id_unsupported' };
       const saimoStore = getSaimoStore();
       const isTv = type === 'tv';
       // Store local indisponível é transitório de infra, não ausência.

@@ -126,7 +126,8 @@ test('calendário: data local, sem horário inventado, cache com validade/assina
   const cal = read('src/components/ReleaseCalendarPage.tsx');
   assert.match(cal, /localDateString/);
   assert.match(cal, /playinfinity_schedule_cache_v3/);
-  assert.match(cal, /CACHE_TTL_MS/);
+  assert.match(cal, /scheduleCacheMatches/);
+  assert.match(read('src/services/favorites.ts'), /SCHEDULE_CACHE_TTL_MS/);
   assert.doesNotMatch(cal, /'8\.5 ★'/);
   const fav = read('src/services/favorites.ts');
   assert.doesNotMatch(fav, /airTime: "22:00"|"8\.0 ★"|match: 85|year: 2024/);

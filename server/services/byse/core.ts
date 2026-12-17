@@ -1,7 +1,8 @@
 import { solveBysePowAsync } from "./pow";
 import { buildSilentPlayerErrorPage } from "../playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
-import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
+import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
+import { readTextWithCap } from "../../utils/httpSecurity";
 
 /**
 
@@ -355,7 +356,11 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
   if (!res.ok) { let loc = ''; try { const u = new URL(url); loc = ` (${u.hostname}${u.pathname})`; } catch {} throw new Error('BYSE upstream HTTP ' + res.status + loc); }
 
-  const text = await res.text();
+  const cappedBody = await readTextWithCap(res, 4 * 1024 * 1024);
+
+  if (cappedBody.exceeded) throw new Error("BYSE upstream body too large");
+
+  const text = cappedBody.text;
 
   let json: unknown = null;
 

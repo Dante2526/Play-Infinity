@@ -228,15 +228,19 @@ test('#6: Blogger NÃO emite ended sintético (duração desconhecida, bateria D
   const ended = () => posted.filter((m) => m.type === 'WATCHPLAY_VIDEO_ENDED').length;
   const status = () => posted.filter((m) => m.type === 'WATCHPLAY_STATUS').at(-1);
 
-  onMessage({ data: { type: 'SEEK', time: 1439 } });
-  onMessage({ data: { type: 'PLAY' } });
+  // Comando de outra janela é recusado (e.source !== window.parent);
+  // o legítimo vem da skin (window.parent).
+  onMessage({ source: {}, data: { type: 'PLAY' } });
+  assert.equal(posted.length, 0, 'postMessage estranho não comanda o Blogger');
+  onMessage({ source: window.parent, data: { type: 'SEEK', time: 1439 } });
+  onMessage({ source: window.parent, data: { type: 'PLAY' } });
   tick(); tick(); tick(); // passa dos antigos 1440s inventados
   assert.equal(ended(), 0, 'sem ended sintético: episódio longo/pausado não é cortado');
   assert.equal(status().duration, 0, 'duração desconhecida, não inventada');
   assert.equal(status().paused, false);
 
   // Rate entra no relógio fake e no status.
-  onMessage({ data: { type: 'SET_PLAYBACK_RATE', rate: 2 } });
+  onMessage({ source: window.parent, data: { type: 'SET_PLAYBACK_RATE', rate: 2 } });
   assert.equal(status().playbackRate, 2);
 
   const before = status().currentTime;

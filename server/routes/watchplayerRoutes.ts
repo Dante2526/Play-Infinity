@@ -714,6 +714,7 @@ const router = Router();
           (function() {
             // Recebe estado da skin do iframe pai para mostrar/ocultar controles nativos
             window.addEventListener("message", function(e) {
+              if (e.source !== window.parent) return;
               if (e.data && e.data.type === "NETFLIX_SKIN_ACTIVE") {
                 document.body.classList.add("hide-native-controls");
               } else if (e.data && e.data.type === "NETFLIX_SKIN_INACTIVE") {
@@ -1462,6 +1463,7 @@ const router = Router();
 
             // Mensagens enviadas pela Skin Netflix VIP
             window.addEventListener("message", function(e) {
+              if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -1474,12 +1476,12 @@ const router = Router();
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              // Legenda same-origin relativa à raiz
-                              // resolveria contra o <base> do Watch.
-                              track.src = (typeof e.data.url === 'string' &&
-                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
-                                ? window.location.origin + e.data.url
-                                : e.data.url;
+                              // Legenda só same-origin http(s): javascript:/data:/
+                              // origem externa vindos de postMessage são recusados.
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -1737,11 +1739,23 @@ const router = Router();
                 // Re-assinatura única em andamento (401/403): não derruba
                 // pro fallback ainda; se ela falhar, o próximo erro cai aqui.
                 if (window.__piWatchResignRetryPending) return;
+                // Offline não é fonte morta (buffer atravessa o flap);
+                // erro persistente ao voltar a rede re-dispara no online.
+                if (navigator.onLine === false) { window.__piWatchErrorWhileOffline = true; return; }
                 try {
                   window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "video_playback_error", playerFrameUrl: window.location.href }, "*");
                 } catch(err) {}
               }
             }, true);
+
+            window.addEventListener('online', function() {
+              if (!window.__piWatchErrorWhileOffline) return;
+              window.__piWatchErrorWhileOffline = false;
+              try {
+                var vOnline = getVideoElement();
+                if (vOnline && vOnline.error) vOnline.dispatchEvent(new Event('error', { bubbles: true }));
+              } catch(err) {}
+            });
 
             window.addEventListener('offline', function() {
               // 'offline' isolado NÃO derruba o stream: é sinal
@@ -2026,6 +2040,7 @@ const router = Router();
                   window.artInstance.on('video:ended', notifyEpisodeEnded);
                   window.artInstance.on('error', function() {
                     if (window.__piWatchResignRetryPending) return;
+                    if (navigator.onLine === false) { window.__piWatchErrorWhileOffline = true; return; }
                     try { window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "art_error", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                   });
                   window.artInstance.on('video:timeupdate', function() {

@@ -352,6 +352,9 @@ const resumeTimeQuery = (raw: unknown): string => {
                         hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
                         hls.on(Hls.Events.ERROR, function(event, data) {
                           if (!data || !data.fatal || hls._fatalReported) return;
+                          // Offline: erro de rede não conta nem mata a fonte
+                          // (buffer segue; online o hls retoma/re-erra de verdade).
+                          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && navigator.onLine === false) return;
                           var reportFatal = function(reason) { hls._fatalReported = true; try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch(e) {} };
                           switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
@@ -373,7 +376,14 @@ const resumeTimeQuery = (raw: unknown): string => {
                         video.src = url;
                         if (!video._piNativeErrorBound) {
                           video._piNativeErrorBound = true;
+                            window.addEventListener("online", function() {
+                              if (video._piErrorWhileOffline && video.error) {
+                                video._piErrorWhileOffline = false;
+                                try { video.dispatchEvent(new Event("error")); } catch(e) {}
+                              }
+                            });
                           video.addEventListener("error", function() {
+                            if (navigator.onLine === false) { video._piErrorWhileOffline = true; return; }
                             try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                           });
                         }
@@ -557,6 +567,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                 })();
 
                 window.addEventListener("message", function(e) {
+                  if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -569,7 +580,10 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -818,6 +832,7 @@ const resumeTimeQuery = (raw: unknown): string => {
 
                   // Escuta comandos vindos da Skin Netflix
                   window.addEventListener("message", function(e) {
+                    if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -830,7 +845,10 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -1020,6 +1038,9 @@ const resumeTimeQuery = (raw: unknown): string => {
                           hls.on(Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
                           hls.on(Hls.Events.ERROR, function(event, data) {
                             if (!data || !data.fatal || hls._fatalReported) return;
+                          // Offline: erro de rede não conta nem mata a fonte
+                          // (buffer segue; online o hls retoma/re-erra de verdade).
+                          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && navigator.onLine === false) return;
                             var reportFatal = function(reason) { hls._fatalReported = true; try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch(e) {} };
                             switch (data.type) {
                               case Hls.ErrorTypes.NETWORK_ERROR:
@@ -1041,8 +1062,15 @@ const resumeTimeQuery = (raw: unknown): string => {
                           video.src = url;
                           if (!video._piNativeErrorBound) {
                             video._piNativeErrorBound = true;
+                            window.addEventListener("online", function() {
+                              if (video._piErrorWhileOffline && video.error) {
+                                video._piErrorWhileOffline = false;
+                                try { video.dispatchEvent(new Event("error")); } catch(e) {}
+                              }
+                            });
                             video.addEventListener("error", function() {
-                              try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
+                              if (navigator.onLine === false) { video._piErrorWhileOffline = true; return; }
+                            try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                             });
                           }
                         } else {
@@ -1226,6 +1254,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   })();
 
                   window.addEventListener("message", function(e) {
+                    if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -1238,7 +1267,10 @@ const resumeTimeQuery = (raw: unknown): string => {
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing

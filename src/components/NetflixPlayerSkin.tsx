@@ -1441,8 +1441,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const lastPlayRetryAtRef = useRef(0);
   const manualPauseAtRef = useRef(0);
   // Pausa por voz durante loading/transição: reaplicada na fonte nova
-  // até confirmar (ver decidePendingPause).
-  const pendingPauseRef = useRef<PendingPause | null>(null);
+  // até confirmar (ver decidePendingPause). screenLimit marca a pausa
+  // LOCAL do limite de telas: ela vale também p/ guest da sala (cala
+  // esta tela), ao contrário da pausa de transporte por voz.
+  const pendingPauseRef = useRef<(PendingPause & { screenLimit?: boolean }) | null>(null);
   const activeServerKeyRef = useRef(activeServerKey);
   activeServerKeyRef.current = activeServerKey;
 
@@ -1544,10 +1546,31 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       cancelOptimisticSeek();
       manualPauseAtRef.current = Date.now();
       playLockUntilRef.current = 0;
+      // Revogação no meio do loading/buffering: o PAUSE cai no iframe
+      // ainda carregando e a fonte autoplayava atrás do aviso. Mesma
+      // pausa pendente da voz, reaplicada nos ticks "tocando" até
+      // confirmar (inclusive p/ guest: é pausa local, não transporte).
+      if (durationRef.current <= 0 || isBufferingRef.current) {
+        const now = Date.now();
+        pendingPauseRef.current = {
+          identity: currentIdentityRef.current,
+          serverKey: activeServerKeyRef.current,
+          requestedAtMs: now,
+          lastSentAtMs: now,
+          screenLimit: true,
+        };
+        window.dispatchEvent(new CustomEvent("playinfinity:voice_pause_pending"));
+      }
       sendCommand({ type: "PAUSE" });
       setPlayerStatus((p) => ({ ...p, paused: true }));
     };
     const resumeFromScreenLimit = () => {
+      // Retomada cancela a pausa pendente, senão o próximo tick
+      // "tocando" pausava de novo atrás do "Continuar aqui".
+      pendingPauseRef.current = null;
+      // Guest não controla o transporte: PLAY local dessincronizava
+      // da sala. A vaga voltou; quem retoma/sincroniza é o anfitrião.
+      if (watchPartyGuestRef.current) return;
       pausedByWakeRef.current = false;
       playLockUntilRef.current = Date.now() + 1800;
       lastPlayRetryAtRef.current = Date.now();
@@ -1866,12 +1889,20 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         // explícita de ir p/ um episódio (só convidado é bloqueado).
         if (nextExplicitNavBlocked ?? nextEpisodePromptSuppressed) return;
         const targetEpisode = command?.episode;
+        // Buraco no catálogo ([1,2,3,5]): <= total deixava ir p/ um
+        // episódio que não existe. Com a lista conhecida, só episódio
+        // que está nela; sem lista, vale o teto como antes.
+        const knownEpisodes = (episodesList || [])
+          .map((ep) => Number(ep.episode_number))
+          .filter((n) => Number.isFinite(n));
         if (
           isSeries &&
           typeof targetEpisode === 'number' &&
           targetEpisode >= 1 &&
           targetEpisode !== episode &&
-          (!totalEpisodes || targetEpisode <= totalEpisodes)
+          (knownEpisodes.length > 0
+            ? knownEpisodes.includes(targetEpisode)
+            : !totalEpisodes || targetEpisode <= totalEpisodes)
         ) {
           flushProgressRef.current();
           onEpisodeChange?.(targetEpisode);
@@ -2020,7 +2051,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
 
     resumeIfPausedByWake();
-  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed, nextExplicitNavBlocked]);
+  }, [sendCommand, isSeries, onEpisodeChange, episode, totalEpisodes, episodesList, onClose, chooseSubtitle, displayAudioServers, activeServerKey, onServerChange, handleSkipIntroAction, onToggleFullscreen, onSetFullscreen, isFullscreen, applyMiniPlayerState, onToggleAspectRatio, resumeIfPausedByWake, beginOptimisticSeek, cancelOptimisticSeek, nextEpisodePromptSuppressed, nextExplicitNavBlocked]);
 
   const handleWakeWord = useCallback(() => {
     if (watchPartyGuestRef.current) return; // wake não pausa o guest
@@ -2232,7 +2263,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
         // Pausa por voz pedida durante loading/transição: reaplica na
         // fonte nova a cada tick "tocando" até ela confirmar pausada.
-        if (pendingPauseRef.current && watchPartyGuestRef.current) {
+        // Guest descarta pausa pendente de transporte (voz), mas a do
+        // limite de telas é local e precisa calar esta tela mesmo
+        // atrás do aviso, sem tocar no transporte do anfitrião.
+        if (pendingPauseRef.current && watchPartyGuestRef.current &&
+            !pendingPauseRef.current.screenLimit) {
           pendingPauseRef.current = null;
         }
         if (pendingPauseRef.current) {

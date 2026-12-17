@@ -29,14 +29,50 @@ export function ReportBugModal({
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Geração do formulário: reset/troca de título invalida um submit em
+  // andamento (o sucesso dele não pode pousar no formulário novo).
+  const formGenRef = useRef(0);
+  const lastIdentityRef = useRef<string | null>(null);
+  const resetForm = () => {
+    formGenRef.current += 1;
+    if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    successTimerRef.current = null;
+    setSuccess(false);
+    setDescription('');
+    setImageFile(null);
+    setError(null);
+    setIsSubmitting(false);
+  };
   // Fechar no X durante os 3s de sucesso (e reabrir) nao pode deixar o
-  // timer antigo fechar o modal novo nem apagar o texto recem-digitado.
+  // timer antigo fechar o modal novo nem apagar o texto recem-digitado —
+  // e cancelar o timer sem zerar o sucesso prendia a tela de sucesso na
+  // reabertura (inclusive em outro título). Rascunho NÃO enviado do
+  // mesmo título continua preservado ao fechar/reabrir.
   useEffect(() => () => {
     if (successTimerRef.current) clearTimeout(successTimerRef.current);
   }, []);
+  // Abrir em outro título/episódio = formulário novo, mesmo se o pai
+  // fechou programaticamente sem passar pelo handleClose.
+  useEffect(() => {
+    if (!isOpen) return;
+    const identity = `${mediaId}|${episodeInfo || ''}`;
+    if (lastIdentityRef.current !== identity) {
+      lastIdentityRef.current = identity;
+      resetForm();
+    }
+    // resetForm só usa setters/refs estáveis.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, mediaId, episodeInfo]);
   const handleClose = () => {
-    if (successTimerRef.current) clearTimeout(successTimerRef.current);
-    successTimerRef.current = null;
+    // Voltar durante o envio não fecha (X/Cancelar já são disabled):
+    // fechar aqui deixava o sucesso/timer pousarem na reabertura.
+    if (isSubmitting) return;
+    if (success) {
+      resetForm();
+    } else {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = null;
+    }
     onClose();
   };
   // Voltar fecha só o report, não a tela/player atrás.
@@ -68,6 +104,7 @@ export function ReportBugModal({
       return;
     }
 
+    const submitGen = formGenRef.current;
     setIsSubmitting(true);
     setError(null);
 
@@ -123,19 +160,22 @@ export function ReportBugModal({
         createdAt: serverTimestamp()
       });
 
+      // Formulário trocou/resetou durante o envio: o relatório foi
+      // enviado, mas sucesso/timer não pertencem ao formulário novo.
+      if (formGenRef.current !== submitGen) return;
       setSuccess(true);
       if (successTimerRef.current) clearTimeout(successTimerRef.current);
       successTimerRef.current = setTimeout(() => {
-        setSuccess(false);
-        setDescription('');
-        setImageFile(null);
+        resetForm();
         onClose();
       }, 3000);
     } catch (err: any) {
       console.error('Erro ao relatar bug:', err);
-      setError('Ocorreu um erro ao enviar o relatório. Tente novamente mais tarde.');
+      if (formGenRef.current === submitGen) {
+        setError('Ocorreu um erro ao enviar o relatório. Tente novamente mais tarde.');
+      }
     } finally {
-      setIsSubmitting(false);
+      if (formGenRef.current === submitGen) setIsSubmitting(false);
     }
   };
 

@@ -32,6 +32,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import {
   classifyHttpFailureStatus,
   negativeCacheTtlMs,
+  readTextWithCap,
   wrapResponseBodyWithTimeout,
   type HttpFailureKind,
 } from "../utils/httpSecurity";
@@ -39,6 +40,15 @@ import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
+
+// Corpo upstream com teto: excedeu lança (transitório p/ os catch dos
+// chamadores) em vez de baixar HTML gigante sem limite na VPS de 1GB.
+async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024): Promise<string> {
+  const { text, exceeded } = await readTextWithCap(res, maxBytes);
+  if (exceeded) throw new Error("upstream_body_too_large");
+  return text;
+}
+
 
 /** Contexto de deadline/abort propagado por todas as fases da resolução. */
 interface ResolveCtx {
@@ -453,7 +463,7 @@ export async function getAnidigitalSearchToken(force = false, deadlineAt?: numbe
       try { await res.body?.cancel?.(); } catch {}
       throw new Error(`Anidigital: listagem HTTP ${res.status}`);
     }
-    const html = await res.text();
+    const html = await readUpstreamTextWithCap(res);
     const m = html.match(/data-secury="([a-f0-9]{6,32})"/);
     if (!m) throw new Error("Anidigital: token data-secury não encontrado");
     tokenCache = { token: m[1], at: Date.now() };
@@ -580,7 +590,7 @@ async function fetchEpisodeStreamUrl(
   }
   let html: string;
   try {
-    html = await res.text();
+    html = await readUpstreamTextWithCap(res);
   } catch {
     return { m3u8: null, failureKind: "transient" };
   }
@@ -601,7 +611,7 @@ async function fetchEpisodeStreamUrl(
         },
       }).catch(() => null);
       if (v1Res && v1Res.ok) {
-        const v1Html = await v1Res.text().catch(() => "");
+        const v1Html = await readUpstreamTextWithCap(v1Res).catch(() => "");
         m3u8 = extractM3u8FromEpisodeHtml(v1Html);
       } else if (v1Res) {
         try { await v1Res.body?.cancel?.(); } catch {}
@@ -646,7 +656,7 @@ async function resolveViaSeriesPage(
               try { await res.body?.cancel?.(); } catch {}
               return "";
             }
-            return await res.text();
+            return await readUpstreamTextWithCap(res);
           } catch {
             sawTransient = true;
             return "";
@@ -715,7 +725,7 @@ async function resolveViaSeriesPage(
           try { await r.body?.cancel?.(); } catch {}
           return "";
         }
-        return await r.text();
+        return await readUpstreamTextWithCap(r);
       } catch {
         sawTransient = true;
         return "";
@@ -820,7 +830,7 @@ async function resolveViaSlugProbe(
           try { await res.body?.cancel?.(); } catch {}
           return { page: null, failureKind: classifyHttpFailureStatus(res.status) };
         }
-        const html = await res.text();
+        const html = await readUpstreamTextWithCap(res);
         return {
           page: html ? { path: res.url || entry.url, html, audio: entry.audio } : null,
           failureKind: "definitive" as AnidigitalFailureKind,
@@ -1183,7 +1193,7 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
             if (classifyHttpFailureStatus(res.status) === "transient") sawTransient = true;
             try { await res.body?.cancel?.(); } catch {}
           } else {
-            const epHtml = await res.text();
+            const epHtml = await readUpstreamTextWithCap(res);
             const seriesLink = extractSeriesLinkFromEpisodeHtml(epHtml);
             if (seriesLink) {
               const viaSeries = await resolveViaSeriesPage(
@@ -1478,7 +1488,14 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   v.addEventListener("error", function() {
     /* hls.js acoplado ao MSE trata os proprios erros de midia */
     if (hls) return;
+    if (navigator.onLine === false) { v._piErrorWhileOffline = true; return; }
     reportFatal("AnimesDigital: erro de mídia no elemento de vídeo");
+  });
+  window.addEventListener("online", function() {
+    if (v._piErrorWhileOffline && v.error && !hls) {
+      v._piErrorWhileOffline = false;
+      try { v.dispatchEvent(new Event("error")); } catch(e) {}
+    }
   });
 
   window.addEventListener("message", function(event) {

@@ -32,6 +32,7 @@ const leases = loadProduction(
     'activeLeaseDevices',
     'decideLeaseAcquire',
     'decideLeaseRelease',
+    'leaseMapUnchanged',
     'cleanText',
     'parseLeaseRequestBody',
   ],
@@ -97,8 +98,25 @@ test('limites por plano: base/legado/trial=1, Plus=2 perfis distintos, vitalíci
     { limit: null, plan: 'vitalicio', distinctProfiles: false },
   );
   assert.deepEqual(
-    leases.screenLimitForUser(null, sub.ADMIN_EMAILS[0]),
+    leases.screenLimitForUser(null, sub.ADMIN_EMAILS[0], true),
     { limit: null, plan: 'admin', distinctProfiles: false },
+  );
+  // E-mail de admin SEM verificação não ganha tela infinita nem
+  // vitalício via deriveStatus: vale o plano do doc (base aqui).
+  assert.deepEqual(
+    leases.screenLimitForUser(null, sub.ADMIN_EMAILS[0]),
+    { limit: 1, plan: 'base', distinctProfiles: false },
+  );
+  assert.deepEqual(
+    leases.screenLimitForUser(null, sub.ADMIN_EMAILS[0], false),
+    { limit: 1, plan: 'base', distinctProfiles: false },
+  );
+  assert.deepEqual(
+    leases.screenLimitForUser(
+      { plano: 'plus', assinatura: 'ATIVA', dataExpiracao: future },
+      sub.ADMIN_EMAILS[0], false,
+    ),
+    { limit: 2, plan: 'plus', distinctProfiles: true },
   );
 });
 
@@ -211,6 +229,48 @@ test('Plus: mesmo perfil em dois aparelhos bloqueia nomeando perfil/aparelho', (
   assert.deepEqual(takeover.revokedDeviceIds, ['celular']);
 });
 
+test('Plus: lease vivo escondido atrás de outro perfil do mesmo aparelho não libera same-profile', () => {
+  // Aparelho A com 2 leases vivos (abas): p1 antigo + p2 recente.
+  // Deduplicar 1 lease/aparelho escondia o p1 e liberava B no p1.
+  const aP1 = lease('celular', { profileId: 'p1', profileName: 'Um', startedAt: NOW, lastSeenAt: NOW });
+  const aP2 = lease('celular', { profileId: 'p2', profileName: 'Dois', startedAt: NOW + 2000, lastSeenAt: NOW + 2000 });
+  const map = { [aP1.leaseId]: aP1, [aP2.leaseId]: aP2 };
+  const blocked = acquire(map, lease('notebook', { profileId: 'p1', profileName: 'Um' }), plus);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.reason, 'same-profile');
+  // Overlay nomeia o perfil em conflito, não o da aba mais recente.
+  assert.equal(blocked.activeDevices.length, 1);
+  assert.equal(blocked.activeDevices[0].profileId, 'p1');
+  assert.equal(blocked.activeDevices[0].profileName, 'Um');
+  // Perfil diferente de TODOS os leases de A segue liberando (2ª tela).
+  assert.equal(acquire(map, lease('notebook', { profileId: 'p3' }), plus).allowed, true);
+  // Troca de perfil no próprio aparelho p/ perfil escondido em outro
+  // aparelho também barra (não é autobloqueio, é same-profile).
+  const own = lease('notebook', { profileId: 'p3', startedAt: NOW, lastSeenAt: NOW });
+  const withOwn = { ...map, [own.leaseId]: own };
+  const switched = acquire(withOwn, { ...own, profileId: 'p1', lastSeenAt: NOW + 3000 }, plus);
+  assert.equal(switched.allowed, false);
+  assert.equal(switched.reason, 'same-profile');
+  // Renovação do lease que já estava no perfil nunca revoga.
+  const renewal = acquire(withOwn, { ...aP1, lastSeenAt: NOW + 3000 }, plus);
+  assert.equal(renewal.allowed, true);
+});
+
+test('Plus: takeover revoga o aparelho do lease escondido, não o mais antigo deduplicado', () => {
+  // A: p1 (antigo) + p2 (recente); C: p3. B entra no p1 com takeover:
+  // quem tem que sair é A (conflito), mesmo C sendo "mais antigo" na
+  // visão deduplicada por aparelho.
+  const aP1 = lease('celular', { profileId: 'p1', startedAt: NOW, lastSeenAt: NOW });
+  const aP2 = lease('celular', { profileId: 'p2', startedAt: NOW + 2000, lastSeenAt: NOW + 2000 });
+  const cP3 = lease('tv', { profileId: 'p3', startedAt: NOW + 1000, lastSeenAt: NOW + 1000 });
+  const map = { [aP1.leaseId]: aP1, [aP2.leaseId]: aP2, [cP3.leaseId]: cP3 };
+  const takeover = acquire(map, lease('notebook', { profileId: 'p1' }), { ...plus, takeover: true });
+  assert.equal(takeover.allowed, true);
+  assert.deepEqual(takeover.revokedDeviceIds, ['celular']);
+  const profiles = Object.values(takeover.leases).map((l) => l.profileId).sort();
+  assert.deepEqual(profiles, ['p1', 'p3']);
+});
+
 test('Plus: terceiro aparelho bloqueia; takeover tira o mesmo perfil antes do mais antigo', () => {
   let map = acquire({}, lease('celular', { startedAt: NOW, profileId: 'p1' }), plus).leases;
   map = acquire(map, lease('tv', { startedAt: NOW + 1000, profileId: 'p2' }), plus).leases;
@@ -311,6 +371,43 @@ test('parse do corpo: deviceId obrigatório, kind/tipo saneados', () => {
   const weird = leases.parseLeaseRequestBody({ deviceId: 'dev_1', kind: 'x', deviceType: 'y' });
   assert.equal(weird.kind, 'vod');
   assert.equal(weird.deviceType, 'mobile');
+  // Cliente antigo sem profileId: vazio segue vazio até a transação
+  // (normalizar p/ principal sobrescrevia lease Kids/2º perfil).
+  assert.equal(weird.profileId, '');
+  assert.equal(
+    leases.parseLeaseRequestBody({ deviceId: 'dev_1', profileId: 'default' }).profileId,
+    'default',
+  );
+  const server = read('server/services/playbackLeases.ts');
+  assert.match(server, /requestedProfileId/);
+  assert.match(server, /ownExisting\?\.profileId/);
+});
+
+test('mapa inalterado não escreve: release/409 sem mudança são no-op', () => {
+  const first = acquire({}, lease('celular'));
+  const map = first.leases;
+  const leaseId = Object.keys(map)[0];
+  // Release de lease inexistente/alheio: mesmo mapa, sem escrita.
+  assert.equal(leases.leaseMapUnchanged(map, leases.decideLeaseRelease(map, 'nada', 'celular', NOW)), true);
+  assert.equal(leases.leaseMapUnchanged(map, leases.decideLeaseRelease(map, leaseId, 'tv', NOW)), true);
+  // Release do dono muda o mapa: escreve.
+  assert.equal(leases.leaseMapUnchanged(map, leases.decideLeaseRelease(map, leaseId, 'celular', NOW)), false);
+  // 409 sem poda: mapa idêntico, sem escrita.
+  const blocked = acquire(map, lease('tv'));
+  assert.equal(blocked.allowed, false);
+  assert.equal(leases.leaseMapUnchanged(map, blocked.leases), true);
+  // 409 com lease expirado p/ podar: muda, escreve uma vez.
+  const expired = lease('tablet', { expiresAt: NOW - 1 });
+  const withExpired = { ...map, [expired.leaseId]: expired };
+  const blockedPruning = acquire(withExpired, lease('tv'));
+  assert.equal(blockedPruning.allowed, false);
+  assert.equal(leases.leaseMapUnchanged(withExpired, blockedPruning.leases), false);
+  const server = read('server/services/playbackLeases.ts');
+  assert.match(server, /if \(!leaseMapUnchanged\(stored, next\)\)/);
+  assert.match(server, /if \(!leaseMapUnchanged\(stored, decision\.leases\)\)/);
+  // Admin só com e-mail verificado, do token até a decisão.
+  assert.match(server, /user\.emailVerified/);
+  assert.match(server, /emailVerified === true && isAdminEmail\(email\)/);
 });
 
 test('servidor: transação usuário+leases, Admin SDK, fail-open, sem regra nova', () => {
@@ -345,6 +442,15 @@ test('cliente: sessão por abertura, heartbeat, release keepalive/pagehide, só 
   assert.match(svc, /readActiveProfileId/);
   assert.match(svc, /readActiveProfileName/);
   assert.match(svc, /same-profile/);
+  // Heartbeat que readquire vaga recebe UUID novo do servidor e o
+  // cliente ATUALIZA o leaseId da resposta (acquire e heartbeat):
+  // sem isso criaria um lease novo a cada 25s.
+  const leaseIdUpdates = svc.match(/session\.leaseId = result\.data\.leaseId/g) || [];
+  assert.ok(leaseIdUpdates.length >= 2, 'acquire e heartbeat atualizam leaseId');
+  const heartbeatAt = svc.indexOf('async function heartbeat');
+  const heartbeatBody = svc.slice(heartbeatAt, svc.indexOf('function bindLifecycle'));
+  assert.match(heartbeatBody, /session\.leaseId = result\.data\.leaseId/);
+  assert.match(heartbeatBody, /storeSession\(session\)/);
   // Login/dispositivos intocados: deviceSessionService não conhece lease.
   assert.doesNotMatch(read('src/services/deviceSessionService.ts'), /playbackLease|lease/i);
 });
@@ -380,6 +486,24 @@ test('revogado pausa sem fechar; overlay com os dois botões e foco preso', () =
   const skin = read('src/components/NetflixPlayerSkin.tsx');
   assert.match(skin, /screen-limit-pause/);
   assert.match(skin, /screen-limit-resume/);
+  // Revogação durante loading/buffering arma a pausa pendente (não
+  // toca atrás do aviso) e a retomada a cancela; guest não recebe
+  // PLAY local (transporte é do anfitrião) mas a pausa local vale.
+  const pauseAt = skin.indexOf('const pauseForScreenLimit');
+  const resumeAt = skin.indexOf('const resumeFromScreenLimit');
+  const pauseBody = skin.slice(pauseAt, resumeAt);
+  assert.match(pauseBody, /durationRef\.current <= 0 \|\| isBufferingRef\.current/);
+  assert.match(pauseBody, /pendingPauseRef\.current = \{/);
+  assert.match(pauseBody, /screenLimit: true/);
+  const resumeBody = skin.slice(resumeAt, skin.indexOf('window.addEventListener("playinfinity:screen-limit-pause"'));
+  assert.match(resumeBody, /pendingPauseRef\.current = null/);
+  assert.ok(
+    resumeBody.indexOf('watchPartyGuestRef.current') < resumeBody.indexOf('sendCommand({ type: "PLAY" })'),
+    'guest barrado antes do PLAY',
+  );
+  assert.match(skin, /!pendingPauseRef\.current\.screenLimit/);
+  // Voz GO_TO_EPISODE respeita buracos da lista conhecida.
+  assert.match(skin, /knownEpisodes\.includes\(targetEpisode\)/);
   const overlay = read('src/components/ScreenLimitOverlay.tsx');
   assert.match(overlay, /Sua conta já está assistindo em outro aparelho/);
   assert.match(overlay, /Este perfil já está assistindo em outro aparelho/);
@@ -390,6 +514,8 @@ test('revogado pausa sem fechar; overlay com os dois botões e foco preso', () =
   assert.match(overlay, /Continuar aqui/);
   assert.match(overlay, /useFocusTrap/);
   assert.doesNotMatch(overlay, /PaywallModal|setIsPaywallOpen/);
+  // Sem botão de trocar de perfil, o texto não sugere essa ação.
+  assert.doesNotMatch(overlay, /trocar de perfil/);
 });
 
 test('release ao fechar/logout e pausa do outro player local', () => {

@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import { getAdminDb } from "../firebaseAdmin";
 import { verifyFirebaseUserToken } from "../middlewares/requireAdminAuth";
 import { timingSafeCompare } from "../utils/helpers";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
 
@@ -98,8 +99,15 @@ export async function applyConfirmedAsaasPayment(
   isPlus: boolean,
   currentStatus: string
 ): Promise<{ credited: boolean }> {
-  const paidDate = new Date(realPayment.paymentDate || realPayment.confirmedDate || realPayment.clientPaymentDate || realPayment.dueDate);
+  const rawPaidDate = realPayment.paymentDate || realPayment.confirmedDate || realPayment.clientPaymentDate || realPayment.dueDate;
+  const paidDate = new Date(rawPaidDate);
   if (!Number.isFinite(paidDate.getTime())) return { credited: false };
+  // Asaas manda paymentDate como YYYY-MM-DD (meia-noite UTC) enquanto
+  // asaasPaymentDate gravado é ISO com hora: cobrança NOVA paga no mesmo
+  // dia, depois da anterior, parecia "antiga" (00:00 < 15:00) e nunca
+  // creditava — nem no reprocesso, pois a data não muda. Date-only
+  // compara por DIA (UTC); timestamp completo segue comparando exato.
+  const paidDateOnly = typeof rawPaidDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawPaidDate.trim());
   const paymentRef = userRef.collection("asaasPayments").doc(realPayment.id);
   let credited = false;
   // Transação garante aplicação única mesmo com entregas simultâneas ou após restart.
@@ -111,8 +119,13 @@ export async function applyConfirmedAsaasPayment(
     const processed = processedSnap.data() || {};
     // CONFIRMED e RECEIVED da mesma cobrança concedem um único período.
     if (processed.paidApplied || processed.revoked) return;
-    const previousDate = new Date(user.asaasPaymentDate || 0).getTime();
-    if (paidDate.getTime() >= previousDate) {
+    const previousRaw = new Date(user.asaasPaymentDate || 0).getTime();
+    const previousDate = Number.isFinite(previousRaw) ? previousRaw : 0;
+    const previousDayStart = Math.floor(previousDate / (24 * 3600 * 1000)) * 24 * 3600 * 1000;
+    const notOlderThanPrevious = paidDateOnly
+      ? paidDate.getTime() >= previousDayStart
+      : paidDate.getTime() >= previousDate;
+    if (notOlderThanPrevious) {
       const existingExpiry = new Date(user.dataExpiracao || 0).getTime();
       // Alinhamento fatura × acesso (janela de ~1 dia no PIX): a 1ª
       // fatura vence amanhã (nextDueDate), mas o acesso vencia 1 mês
@@ -237,7 +250,7 @@ export async function applyConfirmedAsaasPayment(
         assinatura: "ATIVA",
         subscriptionId: realPayment.subscription || user.subscriptionId || "",
         asaasPaymentId: realPayment.id,
-        asaasPaymentDate: paidDate.toISOString(),
+        asaasPaymentDate: new Date(Math.max(paidDate.getTime(), previousDate)).toISOString(),
         dataPagamento: paidDate.toISOString(),
         dataExpiracao: newExpIso,
         plano: effectivePlus ? "plus" : "standard",
@@ -294,7 +307,8 @@ export async function resolveAsaasCustomer(email: string, name: any, cpfCnpj: an
   const headers = getAsaasHeaders();
   const cusRes = await fetch(`${baseUrl}/customers?email=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(15000), headers });
   if (cusRes.status === 401) throw new Error("Chave da API do Asaas inválida ou expirada. Verifique o arquivo .env");
-  const cusText = await cusRes.text();
+  const { text: cusText, exceeded: cusExceeded } = await readTextWithCap(cusRes, 1024 * 1024);
+  if (cusExceeded) throw new Error("Resposta do Asaas excedeu o limite.");
   const cusData = cusText ? JSON.parse(cusText) : {};
   if (cusData.data && cusData.data.length > 0) return cusData.data[0].id;
   const newCusRes = await fetch(`${baseUrl}/customers`, {
@@ -688,13 +702,41 @@ export async function handlePlusUpgradeDifference(args: {
   // pago tardiamente + cobrança nova seriam duas diferenças pagas.
   const pending = user.plusUpgradePending;
   if (pending?.paymentId) {
+    // Limpeza transacional só se o pendente ainda é ESTA cobrança (outra
+    // requisição pode ter criado uma nova no meio tempo — nunca apaga a dela).
+    const clearStalePending = async () => {
+      try {
+        await db.runTransaction(async (transaction: any) => {
+          const snap = await transaction.get(userRef);
+          if (snap.data()?.plusUpgradePending?.paymentId === pending.paymentId) {
+            transaction.set(userRef, { plusUpgradePending: null }, { merge: true });
+          }
+        });
+      } catch { /* próxima tentativa revalida e limpa */ }
+    };
     try {
       const payRes = await fetch(`${baseUrl}/payments/${encodeURIComponent(pending.paymentId)}`, {
         signal: AbortSignal.timeout(15000), headers,
       });
-      if (payRes.ok) {
+      if (payRes.status === 404) {
+        // Cobrança não existe mais no Asaas: definitivo. Sem limpar, o
+        // claim abaixo via paymentId eterno e devolvia 409 PROCESSING
+        // pra sempre (upgrade impossível sem mexer no doc na mão).
+        await clearStalePending();
+      } else if (!payRes.ok) {
+        // 5xx/429 transitório: pendente FICA (a cobrança pode estar viva
+        // e pagável — criar outra por cima = dupla diferença).
+        return { status: 503, body: { success: false, error: "Não foi possível verificar a cobrança de diferença pendente. Tente novamente." } };
+      } else {
         const existing = await payRes.json();
-        if (existing.externalReference === `${userId}|PLUS_UPGRADE` && !existing.deleted) {
+        const definitiveDead = existing.deleted || existing.status === "DELETED"
+          || ["REFUNDED", "REFUND_IN_PROGRESS", "CHARGEBACK_REQUESTED", "CHARGEBACK_DISPUTE", "AWAITING_CHARGEBACK_REVERSAL"].includes(existing.status)
+          || existing.externalReference !== `${userId}|PLUS_UPGRADE`;
+        if (definitiveDead) {
+          // Excluída/estornada/referência de outro dono: nunca mais é
+          // pagável por este usuário — limpa e segue p/ cobrança nova.
+          await clearStalePending();
+        } else {
           if (PAID_ASAAS_STATUSES.includes(existing.status)) {
             await applyConfirmedPlusUpgradePayment(db, userRef, existing, existing.status);
             await syncPlusUpgradeBillingState(db, userRef, userId,
@@ -895,13 +937,15 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
       });
     }
 
-    // E-mail da cobrança é o da conta autenticada (token). O e-mail do body
-    // é editável no checkout: aceitá-lo permitia criar/pendurar a assinatura
-    // no cliente Asaas de outra pessoa (busca de cliente é por e-mail) e
-    // mandar a fatura p/ endereço alheio. Body só é fallback sem e-mail no token.
-    const email = userEmail || (typeof req.body.email === "string" ? req.body.email.trim() : "");
+    // E-mail da cobrança é SÓ o da conta autenticada (claim do token
+    // verificado). O e-mail do body é editável no checkout: aceitá-lo —
+    // inclusive como fallback sem claim — permitia criar/pendurar a
+    // assinatura no cliente Asaas de outra pessoa (a busca de cliente é
+    // por e-mail) e mandar a fatura p/ endereço alheio. Conta sem e-mail
+    // no token (anônima/telefone) não emite cobrança até ter e-mail.
+    const email = userEmail;
     const { name, cpfCnpj, creditCard, creditCardHolderInfo, billingType = "UNDEFINED" } = req.body;
-    if (!email) return res.status(400).json({ error: "E-mail obrigatório para emissão da cobrança." });
+    if (!email) return res.status(400).json({ success: false, error: "Sua conta não tem um e-mail verificado para emissão da cobrança. Entre novamente com sua conta de e-mail e tente de novo." });
     if (!["PIX", "CREDIT_CARD", "UNDEFINED"].includes(billingType)) {
       return res.status(400).json({ success: false, error: "Forma de pagamento inválida." });
     }

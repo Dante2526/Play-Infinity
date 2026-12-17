@@ -836,6 +836,8 @@ export function DetailsPage({
   useEffect(() => {
     userManuallySelectedSeasonRef.current = false;
     autoSeasonResolvedForIdRef.current = null;
+    // Contagem conhecida é do título: não vaza pra série nova (Math.max).
+    setKnownSeasonCounts({});
   }, [effectiveTmdbId]);
 
   // Ao abrir uma série com mais de 1 temporada, abre direto na primeira temporada ainda não concluída
@@ -873,15 +875,18 @@ export function DetailsPage({
 
   // Consulta proativa no catálogo para temporadas onde o TMDB possui contagem suspeita (<= 1)
   useEffect(() => {
-    if (!isSeries || !effectiveTmdbId || !availableSeasons.length) return;
-    let isMounted = true;
+    const numericTmdbId = Number(effectiveTmdbId);
+    if (!isSeries || !Number.isInteger(numericTmdbId) || numericTmdbId <= 0 || !availableSeasons.length) return;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     availableSeasons.forEach(s => {
       const tmdbCount = tmdbDetails?.seasons?.find(season => season.season_number === s)?.episode_count || 0;
       if (tmdbCount <= 1) {
-        fetch(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${effectiveTmdbId}&season=${s}`)
+        fetch(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${numericTmdbId}&season=${s}`, {
+          signal: controller?.signal,
+        })
           .then(r => r.ok ? r.json() : null)
           .then(data => {
-            if (isMounted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+            if (!controller?.signal.aborted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
               setKnownSeasonCounts(prev => ({
                 ...prev,
                 [s]: Math.max(prev[s] || 0, data.episodes.length)
@@ -891,7 +896,7 @@ export function DetailsPage({
           .catch(() => {});
       }
     });
-    return () => { isMounted = false; };
+    return () => { controller?.abort(); };
   }, [isSeries, effectiveTmdbId, availableSeasons, tmdbDetails]);
 
   // Buscar episódios reais da temporada selecionada no TMDB sempre que mudar série ou temporada

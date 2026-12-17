@@ -88,5 +88,9 @@ test('live: Escape fecha só o overlay; atalhos não agem atrás de menu/gaveta 
 
 test('próximo filme: troca limpa a continuação anterior e não oferece não-lançado', () => {
   assert.match(nextMovie, /setNextMovieInfo\(null\);\n    if \(!currentMovieId\) return;/);
-  assert.match(nextMovie, /releaseDate > new Date\(\)\.toISOString\(\)\.slice\(0, 10\)/);
+  // Não-lançado fora nos dois níveis (coleção oficial e saga local),
+  // via helper único isFutureReleaseDate (semântica provada na
+  // auditoria front: futuro=true, hoje/passado/ausente=false).
+  assert.match(nextMovie, /if \(isFutureReleaseDate\(nextPart\.release_date\)\)/);
+  assert.match(nextMovie, /details && isFutureReleaseDate\(details\.release_date\)/);
 });

@@ -193,6 +193,8 @@ let mostWatchedBaselineViews = new Map<string, number>(
 );
 let mostWatchedDiskMtimeMs = 0;
 let mostWatchedDiskSize = -1;
+let mostWatchedDiskIno = -1;
+let mostWatchedDiskCtimeMs = 0;
 let saveDebounceTimer: NodeJS.Timeout | null = null;
 let isSavingMostWatched = false;
 let hasPendingMostWatchedSave = false;
@@ -298,11 +300,18 @@ function readMostWatchedDisk(): WatchedItem[] | null {
 export function syncMostWatchedFromDisk(force = false): void {
   try {
     const stat = fs.statSync(getMostWatchedFilePath());
-    if (!force && stat.mtimeMs <= mostWatchedDiskMtimeMs && stat.size === mostWatchedDiskSize) return;
+    // Fingerprint completo: mtime+size sozinhos perdiam update do outro
+    // worker no mesmo ms com mesmo tamanho (views 100->101 não muda o
+    // tamanho) e restore com mtime antigo. Rename atômico troca o ino;
+    // escrita in-place troca o ctime. Só pula se TUDO é idêntico.
+    if (!force && stat.mtimeMs === mostWatchedDiskMtimeMs && stat.size === mostWatchedDiskSize
+      && stat.ino === mostWatchedDiskIno && stat.ctimeMs === mostWatchedDiskCtimeMs) return;
     const disk = readMostWatchedDisk();
     if (!disk) return;
     mostWatchedDiskMtimeMs = stat.mtimeMs;
     mostWatchedDiskSize = stat.size;
+    mostWatchedDiskIno = stat.ino;
+    mostWatchedDiskCtimeMs = stat.ctimeMs;
     const merged = mergeMostWatchedItems(disk, mostWatchedMemoryCache, mostWatchedBaselineViews);
     replaceMostWatchedCache(merged.items);
     mostWatchedBaselineViews = merged.baselineViews;
@@ -358,6 +367,8 @@ async function executeAtomicSaveMostWatched(): Promise<void> {
       const stat = fs.statSync(filePath);
       mostWatchedDiskMtimeMs = stat.mtimeMs;
       mostWatchedDiskSize = stat.size;
+      mostWatchedDiskIno = stat.ino;
+      mostWatchedDiskCtimeMs = stat.ctimeMs;
     } catch { /* próximo sync relê */ }
   } catch (err) {
     console.error("[MostWatched] Falha na persistência atômica da audiência:", err);

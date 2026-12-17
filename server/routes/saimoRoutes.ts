@@ -7,7 +7,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
-import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { pipeUpstreamToResponse } from "../utils/proxyStream";
@@ -497,8 +497,17 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     ) && (!Number.isFinite(contentLen) || contentLen <= 4 * 1024 * 1024);
     if (maybePlaylist) {
       armTimer(12000);
-      const buf = Buffer.from(await upstream.arrayBuffer());
+      // Sem Content-Length, Number(""||"0")=0 passava no teto e o
+      // arrayBuffer() baixava o corpo INTEIRO sem limite (OOM na VPS
+      // de 1GB com upstream hostil/quebrado). Leitura com teto real:
+      // excedeu = 502 transitório, nunca playlist truncada servida.
+      const { bytes: cappedBytes, exceeded: cappedExceeded } =
+        await readBytesWithCap(upstream, 4 * 1024 * 1024);
       clearTimeout(timer);
+      if (cappedExceeded) {
+        return res.status(502).send("Upstream playlist excedeu limite");
+      }
+      const buf = Buffer.from(cappedBytes);
       const head = buf.subarray(0, 512).toString("utf-8").trimStart();
       if (head.startsWith("#EXTM3U")) {
         const text = buf.toString("utf-8");
@@ -971,6 +980,9 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       v.addEventListener("error", function() {
         /* Reset programático (removeAttribute+load) não é erro real de rede */
         if (!v.currentSrc) return;
+        /* Offline: não troca de família nem reporta fatal por flap de
+           rede; erro persistente ao voltar re-dispara no online. */
+        if (navigator.onLine === false) { v._piErrorWhileOffline = true; return; }
         /* Erros de mídia com hls.js/MSE acoplado são tratados pelo
            recoverMediaError do hls.js — não derruba o playback aqui. */
         if (hls) return;
@@ -1007,6 +1019,13 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         v.load();
         autoPlay();
       }
+
+      window.addEventListener("online", function() {
+        if (v._piErrorWhileOffline && v.error) {
+          v._piErrorWhileOffline = false;
+          try { v.dispatchEvent(new Event("error")); } catch(e) {}
+        }
+      });
 
       window.addEventListener("message", function(event) {
         if (event.source !== window.parent || !event.data) return;
@@ -1387,7 +1406,14 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         const peekCt = contentType.toLowerCase();
         if (peekLen > 0 && peekLen <= 8192 &&
             (!peekCt || peekCt.includes("octet-stream"))) {
-          const peekBuf = Buffer.from(await upstreamRes.arrayBuffer());
+          // CL declarado <=8KB não garante corpo <=8KB: teto na leitura.
+          const { bytes: peekBytes, exceeded: peekExceeded } =
+            await readBytesWithCap(upstreamRes, 8192);
+          if (peekExceeded) {
+            clientAborted.signal.removeEventListener("abort", onAbort);
+            continue; // inconclusivo, não marca fonte morta
+          }
+          const peekBuf = Buffer.from(peekBytes);
           if (isSaimoManifestPeek(peekBuf.toString("utf-8"))) {
             const retryTimer = setTimeout(
               () => timeoutCtrl.abort(),

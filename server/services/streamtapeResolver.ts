@@ -1,5 +1,6 @@
 import { createSharedFileCache } from './sharedFileCache';
 import { createProviderCircuitBreaker } from './providerCircuitBreaker';
+import { readTextWithCap } from '../utils/httpSecurity';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const pageHosts = ['streamtape.com', 'streamtape.net', 'streamtape.cc', 'streamtape.site'];
@@ -215,7 +216,12 @@ export function createStreamtapeResolver(options: {
             cookies.get(host)!.set(pair.slice(0, separator), pair.slice(separator + 1));
           }
         }
-        const body = text ? await response.text() : '';
+        let body = '';
+        if (text) {
+          const capped = await readTextWithCap(response, 2 * 1024 * 1024);
+          if (capped.exceeded) throw new Error('upstream_body_too_large');
+          body = capped.text;
+        }
         if (!text) await response.body?.cancel().catch(() => {});
         return { response, body };
       } finally { clearTimeout(timer); controller.signal.removeEventListener('abort', abort); }

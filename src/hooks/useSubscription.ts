@@ -139,7 +139,7 @@ export function useSubscription() {
 
     // Agenda uma nova verificação para o próximo vencimento (assinatura ou teste).
     // Sem isso, o isPremium só mudaria quando o doc do Firestore fosse alterado.
-    const scheduleExpiryCheck = (data: any) => {
+    const scheduleExpiryCheck = (data: any, gen: number) => {
       clearExpiryTimer();
       const now = Date.now();
       const candidates: number[] = [];
@@ -163,13 +163,16 @@ export function useSubscription() {
       const remaining = Math.max(0, next - now);
       expiryTimerRef.current = window.setTimeout(() => {
         expiryTimerRef.current = null;
-        if (disposed || !dataRef.current) return;
-        applyStatus(dataRef.current);
+        if (disposed || gen !== authGeneration || !dataRef.current) return;
+        applyStatus(dataRef.current, gen);
       }, Math.min(remaining + 250, 24 * 60 * 60 * 1000));
     };
 
-    const applyStatus = (data: any) => {
-      if (disposed) return;
+    // gen = geração da conta que gerou o dado. Sem ele, um await da conta
+    // anterior (legado/retry) aplicava status dela sobre a nova e ainda
+    // gravava o cache com o uid novo (uidRef já trocado).
+    const applyStatus = (data: any, gen: number) => {
+      if (disposed || gen !== authGeneration) return;
       markSnapshotReceived();
       dataRef.current = data;
       // Passa o e-mail: administradores recebem isPremium/isVitalicio direto,
@@ -188,7 +191,7 @@ export function useSubscription() {
         uid: uidRef.current,
         expiresAt: status.expiresAt,
       });
-      scheduleExpiryCheck(data);
+      scheduleExpiryCheck(data, gen);
     };
 
     // Escuta a autenticação para atrelar o snapshot ao usuário logado
@@ -254,7 +257,7 @@ export function useSubscription() {
               }
               if (snapshot.exists()) {
                 const data = snapshot.data();
-                applyStatus(data);
+                applyStatus(data, gen);
 
                 // Se o documento estava como ATIVA mas já expirou, atualiza no Firestore
                 const isExplicitlyActive = data.subscription === "ACTIVE" || data.assinatura === "ATIVA";
@@ -269,6 +272,7 @@ export function useSubscription() {
                 if (isExplicitlyActive && isExpired) {
                   try {
                     const { updateDoc } = await import("firebase/firestore");
+                    if (disposed || gen !== authGeneration) return;
                     await updateDoc(userRef, {
                       assinatura: "EXPIRADA",
                       subscription: "INACTIVE",
@@ -283,14 +287,19 @@ export function useSubscription() {
                 try {
                   const { getDoc } = await import("firebase/firestore");
                   const legacySnap = await getDoc(doc(db, "users", targetUser.uid));
+                  // Troca de conta durante o await: dado da anterior não
+                  // aplica (nem cai no bloco "sem doc" abaixo, que zeraria
+                  // o status da conta nova).
+                  if (disposed || gen !== authGeneration) return;
                   if (legacySnap.exists()) {
-                    applyStatus(legacySnap.data());
+                    applyStatus(legacySnap.data(), gen);
                     setLoading(false);
                     return;
                   }
                 } catch (e) {
                   console.warn("Silenced error:", e);
                 }
+                if (disposed || gen !== authGeneration) return;
                 clearExpiryTimer();
                 markSnapshotReceived();
                 if (isAdminEmail(emailRef.current)) {
@@ -345,8 +354,9 @@ export function useSubscription() {
                 try {
                   const { getDoc, doc: docFn } = await import("firebase/firestore");
                   const retrySnap = await getDoc(docFn(db, "usuarios", targetUser.uid));
+                  if (disposed || gen !== authGeneration) return;
                   if (retrySnap.exists()) {
-                    applyStatus(retrySnap.data());
+                    applyStatus(retrySnap.data(), gen);
                     setLoading(false);
                     return;
                   }

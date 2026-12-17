@@ -22,6 +22,7 @@
  */
 import { syncMicrophonePermission } from '../services/voicePermissionService';
 import { getVoiceIdToken } from '../services/voiceAuthToken';
+import { getApiBaseUrl } from './apiBaseUrl';
 
 export type VoiceCaptureErrorCode =
   | 'not-allowed'
@@ -96,7 +97,9 @@ export function downsampleTo16kPcm(input: Float32Array, inputRate: number): Int1
 
 /** Base da API de STT: no app Capacitor (capacitor:/file:) não há same-origin. */
 export function voiceSttApiBase(protocol: string): string {
-  return protocol === 'capacitor:' || protocol === 'file:' ? 'https://play-infinity.stream' : '';
+  // Fonte única getApiBaseUrl (nativo/capacitor:/file: → produção);
+  // o parâmetro cobre ambientes sem window (testes) com o mesmo mapa.
+  return getApiBaseUrl() || (protocol === 'capacitor:' || protocol === 'file:' ? 'https://play-infinity.stream' : '');
 }
 
 export const VOICE_STT_TIMEOUT_MS = 15_000;

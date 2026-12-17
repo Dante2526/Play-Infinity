@@ -46,7 +46,12 @@ test('Bug 4 (Pass 2): Saimo possui idle timeout por chunk e X-Accel-Buffering: n
   // arm-on-data: backpressure do cliente não derruba segmento saudável.
   assert.match(saimo, /pipeUpstreamToResponse\(nodeStream, res, \{\s*idleMs: 15000,/);
   assert.doesNotMatch(saimo, /nodeStream\.on\("data",\s*armIdle\)/);
-  assert.match(saimo, /armTimer\(12000\);\s*const buf = Buffer\.from\(await upstream\.arrayBuffer\(\)\);\s*clearTimeout\(timer\);/);
+  // Playlist lida com teto real (sem Content-Length o arrayBuffer cru
+  // baixava sem limite): timer armado na leitura, limpo depois, e
+  // excedeu vira 502 — nunca playlist truncada servida.
+  assert.match(saimo, /armTimer\(12000\);[\s\S]{0,600}?await readBytesWithCap\(upstream, 4 \* 1024 \* 1024\);\s*clearTimeout\(timer\);/);
+  assert.match(saimo, /if \(cappedExceeded\) \{\s*return res\.status\(502\)/);
+  assert.doesNotMatch(saimo, /await upstream\.arrayBuffer\(\)/);
 
 });
 

@@ -75,6 +75,8 @@ test('round7b: paywall handles reused/upgraded subscription without PIX QR', () 
   const payments = read('server/routes/payments.ts');
   assert.match(payments, /status=PENDING/);
   assert.match(payments, /PAYMENT_CHARGEBACK_REQUESTED/);
-  // E-mail da cobrança vem do token, não do body editável.
-  assert.match(payments, /const email = userEmail \|\|/);
+  // E-mail da cobrança é SÓ o claim do token verificado: nem fallback
+  // pro body editável (pendurava a assinatura no cliente de outra pessoa).
+  assert.match(payments, /const email = userEmail;/);
+  assert.doesNotMatch(payments, /req\.body\.email/);
 });

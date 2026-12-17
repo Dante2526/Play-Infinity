@@ -10,7 +10,8 @@ import fs from "fs";
 import path from "path";
 import * as cheerio from "cheerio";
 import { normalizeSupportedSubtitleLang, validateSubtitleParams } from "../utils/subtitleValidation";
-import { readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost } from "../utils/helpers";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import {
   buildSubtitleAlternativeLabel,
@@ -228,9 +229,20 @@ async function tryFetchTracksFromOpenSubtitlesV3(
       const subTimeout = subtitleStageTimeoutMs(deadlineAt, 8000);
       if (!subTimeout) { if (state) state.transientFailure = true; break; }
       try {
-        const subRes = await fetch(subUrl, {
-          signal: AbortSignal.timeout(subTimeout),
+        // subUrl vem da resposta upstream: https sem credencial/porta
+        // fora do padrão, host não-privado e redirect validado salto a
+        // salto (fetch comum seguia 302 p/ rede interna — SSRF).
+        const parsedSubUrl = new URL(subUrl);
+        if (parsedSubUrl.protocol !== "https:" || parsedSubUrl.username || parsedSubUrl.password ||
+            (parsedSubUrl.port && parsedSubUrl.port !== "443") ||
+            await isPrivateOrLocalHost(parsedSubUrl.hostname)) {
+          continue;
+        }
+        const subRes = await fetchWithValidatedRedirects(subUrl, {
+          timeoutMs: subTimeout,
           headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
+          validateUrl: (u) => u.protocol === "https:" && !u.username && !u.password &&
+            (!u.port || u.port === "443"),
         });
         if (!subRes.ok) {
           if (state) state.transientFailure = true;
@@ -283,7 +295,10 @@ async function tryFetchSubtitleFromResult(
     const detailUrl = `https://www.subtitlecat.com/${cleanHref}`;
     const detailTimeout = subtitleStageTimeoutMs(deadlineAt, 8000);
     if (!detailTimeout) { if (state) state.transientFailure = true; return null; }
-    const detailRes = await fetch(detailUrl, { signal: AbortSignal.timeout(detailTimeout) });
+    const detailRes = await fetchWithValidatedRedirects(detailUrl, {
+      timeoutMs: detailTimeout,
+      validateUrl: (u) => u.protocol === "https:" && /(^|\.)subtitlecat\.com$/i.test(u.hostname),
+    });
     if (!detailRes.ok) {
       if (state) state.transientFailure = true;
       return null;
@@ -303,7 +318,12 @@ async function tryFetchSubtitleFromResult(
       const downloadUrl = `https://www.subtitlecat.com/${link.href}`;
       const downloadTimeout = subtitleStageTimeoutMs(deadlineAt, 10000);
       if (!downloadTimeout) { if (state) state.transientFailure = true; break; }
-      const srtRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(downloadTimeout) });
+      // Download pode redirecionar p/ CDN: https público vale, host
+      // privado é barrado pelo fetchWithValidatedRedirects (anti-SSRF).
+      const srtRes = await fetchWithValidatedRedirects(downloadUrl, {
+        timeoutMs: downloadTimeout,
+        validateUrl: (u) => u.protocol === "https:" && !u.username && !u.password,
+      });
       if (!srtRes.ok) {
         if (state) state.transientFailure = true;
         continue;
@@ -483,7 +503,10 @@ subtitlesRouter.get("/api/subtitles", subtitleLookupLimiter, async (req, res) =>
           if (!searchTimeout) { upstreamState.transientFailure = true; break; }
           console.log(`[Subtitles] Buscando: "${searchTitle}" (TMDB ${tmdbId})`);
           const searchUrl = `https://www.subtitlecat.com/index.php?search=${encodeURIComponent(searchTitle)}`;
-          const searchRes = await fetch(searchUrl, { signal: AbortSignal.timeout(searchTimeout) }).catch(() => null);
+          const searchRes = await fetchWithValidatedRedirects(searchUrl, {
+            timeoutMs: searchTimeout,
+            validateUrl: (u) => u.protocol === "https:" && /(^|\.)subtitlecat\.com$/i.test(u.hostname),
+          }).catch(() => null);
           if (!searchRes || !searchRes.ok) {
             upstreamState.transientFailure = true;
             continue;
@@ -605,23 +628,31 @@ subtitlesRouter.get("/api/subtitle-file", subtitleFileLimiter, (req, res) => {
     const resolvedPath = path.resolve(targetPath);
     const resolvedCacheDir = path.resolve(CACHE_DIR);
 
-    // Proteção rigorosa contra Path Traversal / LFI (CWE-22)
-    // Garante que o arquivo solicitado resida estritamente dentro de CACHE_DIR
-    const isWithinCache = resolvedPath.startsWith(resolvedCacheDir + path.sep);
-    if (!isWithinCache) {
-      console.warn(`[Subtitles] Tentativa de Path Traversal bloqueada: ${targetPath}`);
+    // Proteção rigorosa contra Path Traversal / LFI (CWE-22): só .vtt
+    // DIRETO no CACHE_DIR. O ?path= legado aceitava qualquer arquivo
+    // dentro do cache — inclusive o sidecar .meta.json (metadados da
+    // coleta) e subpastas. realpath fecha symlink apontando p/ fora.
+    const isDirectVtt = path.dirname(resolvedPath) === resolvedCacheDir &&
+      /^[a-zA-Z0-9_-]{1,120}\.vtt$/.test(path.basename(resolvedPath));
+    if (!isDirectVtt) {
+      console.warn("[Subtitles] Tentativa de leitura fora do padrão .vtt bloqueada.");
       return res.status(403).send("Acesso negado.");
     }
 
     if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
       return res.status(404).send("File not found");
     }
+    const realPath = fs.realpathSync(resolvedPath);
+    if (path.dirname(realPath) !== fs.realpathSync(resolvedCacheDir)) {
+      console.warn("[Subtitles] Symlink de legenda p/ fora do cache bloqueado.");
+      return res.status(403).send("Acesso negado.");
+    }
 
     res.setHeader("Content-Type", "text/vtt; charset=utf-8");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=86400");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    const fileStream = fs.createReadStream(resolvedPath);
+    const fileStream = fs.createReadStream(realPath);
     fileStream.on("error", () => { if (!res.headersSent) res.status(500).send("Error reading file"); else res.destroy(); });
     res.once("close", () => fileStream.destroy());
     fileStream.pipe(res);

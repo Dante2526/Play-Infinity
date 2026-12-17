@@ -378,6 +378,9 @@ test('erro fatal de mídia (sem hls.js acoplado) reporta WATCHPLAY_ERROR uma ún
   const window = { parent, addEventListener: (k, f) => winListeners[k] = f, Hls: undefined };
   vm.runInNewContext([...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1], {
     window,
+    // Wrapper roda no navegador: navigator existe e online o erro
+    // fatal reporta (offline ele é retido até o evento online).
+    navigator: { onLine: true },
     document: { getElementById: () => v },
     setInterval: () => 1,
     clearInterval: () => {},

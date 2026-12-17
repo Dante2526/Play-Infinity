@@ -14,6 +14,7 @@ import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, s
 import { isDelinquentUser } from "../services/dunningWatcher";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 export const adminOpsRouter = Router();
 
@@ -226,8 +227,8 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     try {
       const reader = (response as any).body?.getReader?.();
       if (!reader) {
-        const text = await response.text();
-        return { text, speedKbps: null };
+        const { text, exceeded } = await readTextWithCap(response as any, maxBytes);
+        return { text: exceeded ? "" : text, speedKbps: null };
       }
       const start = Date.now();
       const chunks: Buffer[] = [];
@@ -1206,7 +1207,7 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
     const response = await fetch(apiUrl, { signal: AbortSignal.timeout(15000), headers });
 
     if (!response.ok) {
-      const errText = await response.text();
+      const { text: errText } = await readTextWithCap(response, 256 * 1024);
       let errorMsg = `GitHub API retornou status ${response.status}`;
       try {
         const parsed = JSON.parse(errText);
@@ -1401,7 +1402,7 @@ adminOpsRouter.post("/github-trigger", async (req: Request, res: Response) => {
         });
       }
 
-      const txt = await response.text();
+      const { text: txt } = await readTextWithCap(response, 256 * 1024);
       lastError = `Status ${response.status}: ${txt}`;
     } catch (e: any) {
       lastError = e?.message || "Erro ao conectar com GitHub";

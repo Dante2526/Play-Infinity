@@ -225,7 +225,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                   hash,
                   Math.max(300, Math.min(8000, remainingMs(extractionDeadlineAt))),
                   async (h, hh, timeoutMs) => {
-                    const getVidRes = await fetch(`https://${h}/player/index.php?data=${hh}&do=getVideo`, { signal: AbortSignal.timeout(timeoutMs),
+                    // Hash vem do pathname (pode trazer & = # % escapados):
+                    // sem encode, quebrava a query/body do getVideo e
+                    // injetava parâmetro. Decode antes p/ não double-encodar.
+                    let decodedHash = hh;
+                    try { decodedHash = decodeURIComponent(hh); } catch {}
+                    const encHash = encodeURIComponent(decodedHash);
+                    const getVidRes = await fetch(`https://${h}/player/index.php?data=${encHash}&do=getVideo`, { signal: AbortSignal.timeout(timeoutMs),
                       method: "POST",
                       headers: {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -234,7 +240,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                         "X-Requested-With": "XMLHttpRequest",
                       },
-                      body: `hash=${hh}&r=${encodeURIComponent("https://playerflix.ink/")}`,
+                      body: `hash=${encHash}&r=${encodeURIComponent("https://playerflix.ink/")}`,
                     });
                     if (!getVidRes.ok) return null;
                     const { text: vidText, exceeded: vidExceeded } = await readTextWithCap(getVidRes, 256 * 1024);
@@ -298,6 +304,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
     (function() {
       // Recebe estado da skin do iframe pai para mostrar/ocultar controles nativos
       window.addEventListener("message", function(e) {
+        if (e.source !== window.parent) return;
         if (e.data && e.data.type === "NETFLIX_SKIN_ACTIVE") {
           document.body.classList.add("hide-native-controls");
         } else if (e.data && e.data.type === "NETFLIX_SKIN_INACTIVE") {
@@ -705,6 +712,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
       // Ponte de comandos completos para a Skin Netflix
       window.addEventListener("message", function(e) {
+        if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -717,12 +725,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              // Legenda nossa relativa à raiz resolveria
-                              // contra o <base> do upstream: absolutiza.
-                              track.src = (typeof e.data.url === 'string' &&
-                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
-                                ? window.location.origin + e.data.url
-                                : e.data.url;
+                              // Legenda só same-origin http(s): javascript:/data:/
+                              // origem externa vindos de postMessage são recusados.
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -1237,10 +1245,22 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             sendStatus();
           });
 
-          // Auto-elimina overlay de "Carregando" e seleciona a opção automaticamente continuamente
+          // Auto-elimina overlay de "Carregando" e seleciona a opção
+          // automaticamente. A varredura completa do DOM (querySelectorAll
+          // em tudo) só faz sentido ANTES de tocar: tocando, ela para —
+          // antes rodava a cada 500ms o filme inteiro até o pagehide,
+          // queimando CPU de TV/celular fraco. Teto de 60s também para
+          // se nunca tocar (watchdog já decidiu indisponível aos 20s).
           var optionClicked = false;
+          var vipDomScanStartedAt = Date.now();
           var vipDomScanInterval = setInterval(function() {
             try {
+              var scanVideo = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+              var scanPlaying = scanVideo && !scanVideo.paused && scanVideo.currentTime > 0 && scanVideo.readyState >= 2;
+              if (scanPlaying || Date.now() - vipDomScanStartedAt > 60000) {
+                clearInterval(vipDomScanInterval);
+                return;
+              }
               var loader = document.getElementById('playerLoader') || document.querySelector('.pro-loader');
               if (loader) {
                 loader.style.opacity = '0';
@@ -1271,7 +1291,16 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             } catch(e) {}
           }, 500);
 
+          // Anti-ad: antes de tocar varre a cada tick; tocando, espaça
+          // p/ ~4s (skip/close de anúncio tardio ainda é pego, sem
+          // querySelectorAll 4x/s o filme inteiro). sendStatus segue
+          // em todo tick (heartbeat que o modal espera).
+          var vipAdScanTicks = 0;
           var vipAdScanInterval = setInterval(function() {
+            vipAdScanTicks++;
+            var adVideo = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
+            var adPlaying = adVideo && !adVideo.paused && adVideo.currentTime > 0 && adVideo.readyState >= 2;
+            if (adPlaying && vipAdScanTicks % 16 !== 0) { sendStatus(); return; }
             try {
               const skipButtons = document.querySelectorAll('.skip-button, .vast-skip-button, [class*="skip"], [id*="skip"], [class*="close-ad"]');
               skipButtons.forEach(function(btn) { if (typeof btn.click === 'function') btn.click(); });
@@ -1405,6 +1434,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           })();
 
           window.addEventListener('message', function(e) {
+            if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -1417,12 +1447,12 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              // Legenda nossa relativa à raiz resolveria
-                              // contra o <base> do upstream: absolutiza.
-                              track.src = (typeof e.data.url === 'string' &&
-                                e.data.url.charAt(0) === '/' && e.data.url.charAt(1) !== '/')
-                                ? window.location.origin + e.data.url
-                                : e.data.url;
+                              // Legenda só same-origin http(s): javascript:/data:/
+                              // origem externa vindos de postMessage são recusados.
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing

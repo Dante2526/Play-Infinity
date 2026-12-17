@@ -103,6 +103,11 @@ test('8: fallback HTML serve <base> da origem e legenda nossa absolutizada', () 
   assert.match(src, /const baseTag = `<base href="\$\{htmlSourceOrigin\}\/">`;/);
   assert.match(src, /playerHtml\.replace\(\/<base\[\^>\]\*>\/gi, ''\)/);
   assert.match(src, /tag \+ baseTag \+ shieldScript/);
-  // legenda /api/... não resolve contra o base do upstream
-  assert.ok((src.match(/window\.location\.origin \+ e\.data\.url/g) || []).length >= 2);
+  // legenda /api/... não resolve contra o base do upstream: absolutiza
+  // contra a NOSSA origem e só aceita http(s) same-origin (javascript:/
+  // data:/origem externa de postMessage recusados) nos dois wrappers.
+  assert.ok((src.match(/new URL\(e\.data\.url, window\.location\.origin\)/g) || []).length >= 2);
+  assert.ok((src.match(/_subUrl\.origin !== window\.location\.origin/g) || []).length >= 2);
+  assert.ok((src.match(/track\.src = _subUrl\.href/g) || []).length >= 2);
+  assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });

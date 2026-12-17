@@ -26,7 +26,9 @@
  */
 import fs from "fs";
 import path from "path";
-import { isPrivateOrLocalHost } from "../utils/helpers";
+import { isPrivateOrLocalHost, isPrivateOrLocalIpAddress } from "../utils/helpers";
+import { readTextWithCap } from "../utils/httpSecurity";
+import net from "net";
 import { clearExternalCatalogCache, externalCatalogDir } from "./externalCatalog";
 
 const SAIMO_ALLOWED_HOSTS = new Set(["filmes-saimo.pages.dev", "canais-saimo.pages.dev"]);
@@ -83,7 +85,9 @@ async function fetchSaimoText(url: string): Promise<string> {
   if (!res.ok) {
     throw new Error(`Saimo retornou HTTP ${res.status} para ${new URL(url).pathname}`);
   }
-  return res.text();
+  const { text, exceeded } = await readTextWithCap(res, 16 * 1024 * 1024);
+  if (exceeded) throw new Error(`Catálogo Saimo excedeu o limite de tamanho (${new URL(url).pathname})`);
+  return text;
 }
 
 /** Valida conteúdo do catálogo de canais: precisa ter canais e fontes. */
@@ -126,8 +130,11 @@ export function filterBasesText(text: string): { lines: string[]; kept: number; 
     // Checagem estática de IPs privados literais (DNS completo seria caro
     // demais no loop de sync; a defesa completa anti-SSRF acontece na
     // resolução, no externalCatalog.ts, para cada fonte usada).
+    // IP literal (v4 E v6: ::1, fc00::/7, fe80::/10, ::ffff:127.0.0.1,
+    // CGNAT...) pela validação completa — o regex antigo só via IPv4 e
+    // base http://[::1]/... passava pro arquivo de bases.
     if (
-      /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ||
+      (net.isIP(host.replace(/^\[|\]$/g, "")) !== 0 && isPrivateOrLocalIpAddress(host)) ||
       host === "localhost" ||
       host === "metadata.google.internal"
     ) {

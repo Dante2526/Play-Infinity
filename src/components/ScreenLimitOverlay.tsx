@@ -54,7 +54,7 @@ export const ScreenLimitOverlay: React.FC<ScreenLimitOverlayProps> = ({
       : otherLabel
     : null;
   const description = sameProfile
-    ? `No plano Plus são 2 telas em perfis diferentes — neste mesmo perfil, só uma por vez.${where ? ` Agora está tocando: ${where}.` : ""} Você pode continuar aqui — o outro aparelho pausa — trocar de perfil ou deixar como está.`
+    ? `No plano Plus são 2 telas em perfis diferentes — neste mesmo perfil, só uma por vez.${where ? ` Agora está tocando: ${where}.` : ""} Você pode continuar aqui — o outro aparelho pausa — ou deixar como está.`
     : variant === "blocked"
       ? where
         ? `Agora está tocando: ${where}. Você pode continuar aqui — o outro aparelho pausa — ou deixar como está.`

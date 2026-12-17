@@ -281,10 +281,15 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     timer = setTimeout(() => controller.abort(), ms);
   };
   arm(15000);
+  // Um único handler de close p/ a requisição inteira: aborta o fetch e,
+  // quando o stream de segmento já existe, também o derruba (antes eram
+  // dois res.once("close") redundantes registrados em fases diferentes).
+  let stallUpstream: (() => void) | null = null;
   res.once("close", () => {
     if (!res.writableEnded) {
       if (timer) clearTimeout(timer);
       controller.abort();
+      if (stallUpstream) stallUpstream();
     }
   });
 
@@ -390,9 +395,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       controller.abort();
       nodeStream.destroy();
     };
-    res.once("close", () => {
-      if (!res.writableEnded) stall();
-    });
+    stallUpstream = stall;
 
     // Primeiro chunk decide: playlist extensionless (sem .m3u8 e sem CT de
     // manifesto) com conteúdo #EXTM3U é manifesto, não segmento mp2t.

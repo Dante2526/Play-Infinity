@@ -4,6 +4,10 @@ import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, F
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { DEFAULT_PROFILE_ID, extractTmdbCertification, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
+import {
+  scheduleCacheSignature as buildScheduleCacheSignature,
+  scheduleCacheMatches as matchesScheduleCache,
+} from "../utils/scheduleCache";
 
 export interface SeriesScheduleEpisode {
   id: string;
@@ -29,6 +33,18 @@ export interface SeriesScheduleEpisode {
 }
 
 const FAVORITES_STORAGE_KEY = "playinfinity_user_favorites";
+
+export { SCHEDULE_CACHE_TTL_MS } from "../utils/scheduleCache";
+
+/** Assinatura conta+perfil+favoritos do cache da agenda (ver utils/scheduleCache). */
+export function scheduleCacheSignature(favoriteIds: number[]): string {
+  return buildScheduleCacheSignature(favoriteIds, auth.currentUser?.uid, readActiveProfileId());
+}
+
+/** Cache da agenda válido p/ conta/perfil/favoritos atuais? */
+export function scheduleCacheMatches(parsed: any, favoriteIds: number[]): boolean {
+  return matchesScheduleCache(parsed, favoriteIds, auth.currentUser?.uid, readActiveProfileId());
+}
 
 /** Data local YYYY-MM-DD (UTC virava o dia às 21h no Brasil). */
 export function localDateString(date = new Date()): string {
@@ -753,7 +769,12 @@ export const getScheduleForFavorites = (favoriteIds: number[]): SeriesScheduleEp
     const cached = localStorage.getItem("playinfinity_schedule_cache_v3");
     if (cached) {
       const parsedCache = JSON.parse(cached);
-      const dynamicList: SeriesScheduleEpisode[] = Array.isArray(parsedCache) ? parsedCache : parsedCache?.episodes;
+      // Mesmo contrato do calendário/sino: escopo (conta/perfil/ids) e
+      // validade. Antes lia qualquer cache e só filtrava por id — a
+      // agenda de outro perfil/conta entrava se os ids coincidissem.
+      const dynamicList: SeriesScheduleEpisode[] = scheduleCacheMatches(parsedCache, favoriteIds)
+        ? parsedCache.episodes
+        : [];
       if (Array.isArray(dynamicList)) {
         dynamicList.forEach(ep => {
           const isFav = favoriteIds.includes(ep.seriesId) || (ep.tmdbId ? favoriteIds.includes(ep.tmdbId) : false);

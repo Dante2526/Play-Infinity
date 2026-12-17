@@ -83,9 +83,15 @@ export type LeaseMap = Record<string, PlaybackLease>;
 export function screenLimitForUser(
   data: Record<string, unknown> | null | undefined,
   email?: string | null,
+  emailVerified?: boolean,
 ): { limit: number | null; plan: ScreenPlan; distinctProfiles: boolean } {
-  if (isAdminEmail(email)) return { limit: null, plan: "admin", distinctProfiles: false };
-  const status = deriveStatus(data || {}, email);
+  // Admin sem limite só com e-mail VERIFICADO: conta criada com o
+  // e-mail de um admin (sem provar posse) não ganha tela infinita.
+  // O e-mail não verificado também não vai p/ deriveStatus, que
+  // trataria admin como vitalício pelo mesmo caminho.
+  const verifiedAdmin = emailVerified === true && isAdminEmail(email);
+  if (verifiedAdmin) return { limit: null, plan: "admin", distinctProfiles: false };
+  const status = deriveStatus(data || {}, verifiedAdmin ? email : undefined);
   if (status.isVitalicio) {
     return { limit: SCREEN_LIMIT_VITALICIO, plan: "vitalicio", distinctProfiles: false };
   }
@@ -195,18 +201,50 @@ export function decideLeaseAcquire(input: {
     ...input.candidate,
     profileId: normalizeLeaseProfileId(input.candidate.profileId),
   };
-  const devices = activeLeaseDevices(pruned);
-  const ownDeviceActive = devices.some((d) => d.deviceId === candidate.deviceId);
-  const otherDevices = devices.filter((d) => d.deviceId !== candidate.deviceId);
-  const sameProfileOthers = input.distinctProfiles
-    ? otherDevices.filter((d) => d.profileId === candidate.profileId)
+  // Conflito e takeover percorrem TODOS os leases vivos de outros
+  // aparelhos, nunca 1 lease deduplicado por aparelho: um aparelho
+  // com 2 leases (abas em perfis diferentes) escondia o lease mais
+  // antigo atrás do mais recente e liberava a 2ª tela no mesmo
+  // perfil (e o takeover revogava o aparelho errado, deixando o
+  // conflito vivo). O teto segue contando APARELHOS distintos.
+  const allLeases = Object.values(pruned);
+  const ownDeviceActive = allLeases.some((l) => l.deviceId === candidate.deviceId);
+  const otherLeases = allLeases.filter((l) => l.deviceId !== candidate.deviceId);
+  const otherDeviceIds = [...new Set(otherLeases.map((l) => l.deviceId))];
+  const deviceCount = otherDeviceIds.length + (ownDeviceActive ? 1 : 0);
+  const sameProfileOtherLeases = input.distinctProfiles
+    ? otherLeases.filter(
+        (l) => normalizeLeaseProfileId(l.profileId) === candidate.profileId,
+      )
     : [];
+  const sameProfileDeviceIds = new Set(sameProfileOtherLeases.map((l) => l.deviceId));
+  // Rótulo p/ o overlay: 1 entrada por aparelho, mas o lease
+  // representativo prefere o do perfil em conflito (senão o aviso
+  // nomeava o perfil da aba mais recente, não o que barra).
+  const otherDevices: ReturnType<typeof activeLeaseDevices> = otherDeviceIds
+    .map((deviceId) => {
+      const leasesOfDevice = otherLeases.filter((l) => l.deviceId === deviceId);
+      const conflicting = leasesOfDevice.filter((l) => sameProfileOtherLeases.includes(l));
+      const pool = conflicting.length > 0 ? conflicting : leasesOfDevice;
+      const representative = [...pool].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0];
+      return {
+        deviceId,
+        label: representative.label || "Outro aparelho",
+        deviceType: representative.deviceType || "mobile",
+        profileId: normalizeLeaseProfileId(representative.profileId),
+        profileName: representative.profileName || "",
+        kind: representative.kind,
+        startedAt: Math.min(...leasesOfDevice.map((l) => l.startedAt)),
+        lastSeenAt: representative.lastSeenAt,
+      };
+    })
+    .sort((a, b) => a.startedAt - b.startedAt);
   // Renovação do lease que já tocava neste perfil: nunca revoga.
   const existing = pruned[candidate.leaseId];
   const isRenewalSameProfile = !!existing &&
     existing.deviceId === candidate.deviceId &&
     normalizeLeaseProfileId(existing.profileId) === candidate.profileId;
-  const profileConflict = sameProfileOthers.length > 0 && !isRenewalSameProfile;
+  const profileConflict = sameProfileOtherLeases.length > 0 && !isRenewalSameProfile;
 
   const grant = (base: LeaseMap, revokedDeviceIds: string[]): LeaseAcquireDecision => {
     const leases: LeaseMap = { ...base, [candidate.leaseId]: candidate };
@@ -234,22 +272,24 @@ export function decideLeaseAcquire(input: {
 
   if (input.limit === null) return grant(pruned, []);
   if (ownDeviceActive && !profileConflict) return grant(pruned, []);
-  if (!ownDeviceActive && !profileConflict && devices.length < input.limit) {
+  if (!ownDeviceActive && !profileConflict && deviceCount < input.limit) {
     return grant(pruned, []);
   }
 
   if (input.takeover) {
-    // Encerra primeiro o mesmo perfil (é ele que barra no Plus),
-    // depois os mais antigos, até abrir vaga p/ este aparelho.
+    // Encerra primeiro todo aparelho com lease vivo no mesmo perfil
+    // (é ele que barra no Plus), depois os mais antigos, até abrir
+    // vaga p/ este aparelho. otherDevices já vem do mais antigo
+    // (startedAt do lease mais velho de cada aparelho).
     const ordered = [
-      ...sameProfileOthers,
-      ...otherDevices.filter((d) => !sameProfileOthers.includes(d)),
+      ...otherDevices.filter((d) => sameProfileDeviceIds.has(d.deviceId)),
+      ...otherDevices.filter((d) => !sameProfileDeviceIds.has(d.deviceId)),
     ];
     const revokedIds = new Set<string>();
-    let keptDevices = devices.filter((d) => d.deviceId !== candidate.deviceId).length;
+    let keptDevices = otherDeviceIds.length;
     for (const device of ordered) {
-      const stillConflict = sameProfileOthers.some(
-        (d) => !revokedIds.has(d.deviceId),
+      const stillConflict = [...sameProfileDeviceIds].some(
+        (deviceId) => !revokedIds.has(deviceId),
       );
       if (!stillConflict && (ownDeviceActive || keptDevices < input.limit)) break;
       revokedIds.add(device.deviceId);
@@ -263,6 +303,18 @@ export function decideLeaseAcquire(input: {
   }
 
   return blocked(profileConflict ? "same-profile" : "limit");
+}
+
+/**
+ * Mapa resultante idêntico ao gravado (mesmas chaves, mesmos objetos
+ * de lease): poda/release/409 que não muda nada não escreve no
+ * Firestore à toa. Objetos vêm por referência de pruneExpiredLeases,
+ * então identidade basta — lease renovado é objeto novo.
+ */
+export function leaseMapUnchanged(before: LeaseMap, after: LeaseMap): boolean {
+  const beforeKeys = Object.keys(before || {});
+  if (beforeKeys.length !== Object.keys(after || {}).length) return false;
+  return beforeKeys.every((id) => after[id] === before[id]);
 }
 
 /** Release puro: remove o lease se ele é deste aparelho. */
@@ -309,7 +361,11 @@ export function parseLeaseRequestBody(body: any): LeaseRequestBody | null {
     leaseId: cleanText(body?.leaseId, 128),
     label: cleanText(body?.label, 80) || "Aparelho",
     deviceType: ["mobile", "desktop", "tv", "tablet"].includes(typeRaw) ? typeRaw : "mobile",
-    profileId: normalizeLeaseProfileId(cleanText(body?.profileId, 64)),
+    // Vazio/legado segue vazio até a transação: normalizar aqui p/
+    // "principal" fazia cliente antigo (sem profileId) sobrescrever
+    // o lease de Kids/2º perfil no heartbeat e levar 409 à toa.
+    // Quem resolve é o candidato, com o ownExisting em mãos.
+    profileId: cleanText(body?.profileId, 64),
     profileName: cleanText(body?.profileName, 40),
     kind,
     takeover: body?.takeover === true,
@@ -349,6 +405,7 @@ export async function runPlaybackLeaseOperation(
   email: string | null | undefined,
   input: LeaseRequestBody,
   now: number = Date.now(),
+  emailVerified?: boolean,
 ): Promise<LeaseHttpResult> {
   try {
     const db = getAdminDb();
@@ -370,18 +427,31 @@ export async function runPlaybackLeaseOperation(
 
       if (operation === "release") {
         const next = decideLeaseRelease(stored, input.leaseId, input.deviceId, now);
-        transaction.set(leaseRef, { leases: next, updatedAt: now });
+        // Release que não remove nada (lease já fora/expirado/alheio)
+        // não escreve: doc pequeno, mas é escrita à toa a cada fechar.
+        if (!leaseMapUnchanged(stored, next)) {
+          transaction.set(leaseRef, { leases: next, updatedAt: now });
+        }
         return { kind: "released" as const };
       }
 
       const { limit, plan, distinctProfiles } = screenLimitForUser(
         userSnap.exists ? userSnap.data() : null,
         email,
+        emailVerified,
       );
       const pruned = pruneExpiredLeases(stored, now);
       const existing = input.leaseId ? pruned[input.leaseId] : undefined;
       const ownExisting =
         existing && existing.deviceId === input.deviceId ? existing : undefined;
+      // Perfil não informado (vazio/legado "default", cliente antigo)
+      // preserva o do lease que está renovando; sem lease conhecido,
+      // normaliza p/ Principal. Informado de verdade ("principal",
+      // Kids, 2º perfil) sempre vence — troca de perfil é explícita.
+      const requestedProfileId =
+        input.profileId && input.profileId !== "default"
+          ? input.profileId
+          : ownExisting?.profileId;
       const candidate: PlaybackLease = {
         // leaseId é sempre do servidor: renova o conhecido desta
         // sessão/aparelho ou gera UUID novo (cliente nunca cunha).
@@ -390,7 +460,7 @@ export async function runPlaybackLeaseOperation(
         sessionId: input.sessionId || ownExisting?.sessionId || "",
         label: input.label,
         deviceType: input.deviceType,
-        profileId: normalizeLeaseProfileId(input.profileId || ownExisting?.profileId),
+        profileId: normalizeLeaseProfileId(requestedProfileId),
         profileName: input.profileName || ownExisting?.profileName || "",
         kind: input.kind,
         startedAt: ownExisting?.startedAt || now,
@@ -405,9 +475,11 @@ export async function runPlaybackLeaseOperation(
         takeover: operation === "takeover" || input.takeover,
         now,
       });
-      // Grava sempre que o mapa muda (poda inclusive): doc pequeno,
-      // transação já aberta, e o próximo acquire lê podado.
-      transaction.set(leaseRef, { leases: decision.leases, updatedAt: now });
+      // Grava só quando o mapa muda (poda inclusive): 409 repetido do
+      // 2º aparelho não vira escrita a cada tentativa/heartbeat.
+      if (!leaseMapUnchanged(stored, decision.leases)) {
+        transaction.set(leaseRef, { leases: decision.leases, updatedAt: now });
+      }
       return { kind: "decision" as const, decision, limit, plan, distinctProfiles };
     });
 
@@ -483,6 +555,8 @@ export async function handlePlaybackLeaseRequest(
     res.status(400).json({ success: false, code: "DEVICE_REQUIRED", error: "Aparelho não identificado." });
     return;
   }
-  const result = await runPlaybackLeaseOperation(operation, user.uid, user.email, input);
+  const result = await runPlaybackLeaseOperation(
+    operation, user.uid, user.email, input, Date.now(), user.emailVerified,
+  );
   res.status(result.status).json(result.body);
 }

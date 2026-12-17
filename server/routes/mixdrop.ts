@@ -14,6 +14,7 @@ import { getMixdropSources } from "../services/catalogueSources";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { unpackDeanEdwards } from "../utils/packer";
+import { readTextWithCap } from "../utils/httpSecurity";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { pipeUpstreamToResponse } from "../utils/proxyStream";
 import {
@@ -139,7 +140,8 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
     if (!upstream) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
     if (!upstream.ok) return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) };
 
-    const html = await upstream.text();
+    const { text: html, exceeded: htmlExceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+    if (htmlExceeded) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
     // Parser puro do packer — nunca executar JS do upstream no processo.
     // Sem packer/wurl o upstream RESPONDEU: registra definitivo pra não
     // vazar a sonda half-open (provedor morto no worker até restart).
@@ -877,6 +879,7 @@ const router = Router();
 
                 // Marca comandos do usuario para distinguir pausa solicitada de pausa inesperada
                 window.addEventListener("message", function(e) {
+                  if (e.source !== window.parent) return;
                   var d = e.data;
                   if (!d || typeof d !== "object") return;
                   if (d.type === "REQUEST_PLAYER_STATS") { stats(); return; }
@@ -1048,6 +1051,7 @@ const router = Router();
               }
 
               window.addEventListener("message", function(e) {
+                if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -1060,7 +1064,10 @@ const router = Router();
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing

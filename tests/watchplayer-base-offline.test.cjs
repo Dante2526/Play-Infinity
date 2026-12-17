@@ -180,8 +180,12 @@ test('1: irmãos — guarda fetch/XHR, opção de player e legenda', () => {
   // Clique na opção reabre pela rota same-origin preservando ?t=.
   assert.match(src, /'\/api\/watchplayer-stream\?url=' \+ encodeURIComponent\(resolvedChoice\.toString\(\)\)/);
   assert.match(src, /if \(resumeT > 2\) choiceTarget \+= '&t=' \+ resumeT;/);
-  // Legenda same-origin relativa à raiz ganha a nossa origem.
-  assert.match(src, /track\.src = \(typeof e\.data\.url === 'string' &&[\s\S]*?window\.location\.origin \+ e\.data\.url/);
+  // Legenda relativa à raiz absolutiza contra a NOSSA origem e só
+  // aceita http(s) same-origin (javascript:/data:/externa recusadas).
+  assert.match(src, /new URL\(e\.data\.url, window\.location\.origin\)/);
+  assert.match(src, /_subUrl\.protocol !== 'https:' && _subUrl\.protocol !== 'http:'\) \|\| _subUrl\.origin !== window\.location\.origin\) return;/);
+  assert.match(src, /track\.src = _subUrl\.href;/);
+  assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });
 
 // --- Item 6: timer respeita resign/hidden; offline não mata ---------

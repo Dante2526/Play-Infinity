@@ -99,8 +99,20 @@ export function useSeasonEpisodes({
   useEffect(() => {
     // Só busca depois que loadSeries confirmou a identidade: evita /tv/<id>/season
     // → 404 quando o item está catalogado como série mas o id é de um filme.
-    if (!isOpen || !isSeries || resolvedAsMovie || (!tmdbId && !seriesDetails)) return;
-    if (!numericId) return;
+    if (!isOpen) return;
+    if (!isSeries || resolvedAsMovie) {
+      // Virou filme: encerra o estado de busca de episódios em vez de
+      // deixar loading/checking presos da tentativa como série.
+      setLoadingSeason(false);
+      setIsCheckingEpisodes(false);
+      return;
+    }
+    if (!tmdbId && !seriesDetails) return;
+    if (!numericId) {
+      setLoadingSeason(false);
+      setIsCheckingEpisodes(false);
+      return;
+    }
 
     let isMounted = true;
     setLoadingSeason(true);
@@ -148,7 +160,7 @@ export function useSeasonEpisodes({
     return () => {
       isMounted = false;
     };
-  }, [isOpen, isSeries, seriesDetails, tmdbId, resolvedId, season]);
+  }, [isOpen, isSeries, resolvedAsMovie, seriesDetails, tmdbId, resolvedId, season]);
 
   // Lista filtrada de episódios do TMDB contendo apenas os que realmente estão no servidor.
   // Só filtra quando a resposta é DEFINITIVA (catálogo local). Sondagens de rede
@@ -223,6 +235,13 @@ export function useSeasonEpisodes({
   // Memoriza contagens reais de episódios por temporada descobertas no catálogo/detalhes
   const [knownSeasonCounts, setKnownSeasonCounts] = useState<Record<number, number>>({});
 
+  // Contagem conhecida é do título: sem reset, a T1 de 24 eps da série
+  // anterior vazava (via Math.max) pra série nova de 8. Os efeitos
+  // abaixo (offline/total/catálogo) repovoam com o título atual.
+  useEffect(() => {
+    setKnownSeasonCounts({});
+  }, [numericId]);
+
   useEffect(() => {
     const offlineCounts = (Object.entries(offlineIndex) as Array<[string, number[]]>)
       .filter(([, eps]) => eps.length > 0)
@@ -247,15 +266,20 @@ export function useSeasonEpisodes({
   }, [season, totalSeasonEpisodes]);
 
   useEffect(() => {
-    if (!resolvedId || !availableSeasons.length) return;
-    let isMounted = true;
+    // numericId (não resolvedId): resolvedId pode ser tt… (IMDb) e o
+    // endpoint espera tmdb_id numérico — tt só gerava requisição inútil.
+    // Filme/resolvedAsMovie não tem temporada pra contar.
+    if (!isSeries || resolvedAsMovie || !numericId || !availableSeasons.length) return;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     availableSeasons.forEach(s => {
       const tmdbCount = seriesDetails?.seasons?.find(sn => sn.season_number === s)?.episode_count || 0;
       if (tmdbCount <= 1) {
-        fetch(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${resolvedId}&season=${s}`)
+        fetch(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${numericId}&season=${s}`, {
+          signal: controller?.signal,
+        })
           .then(r => r.ok ? r.json() : null)
           .then(data => {
-            if (isMounted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
+            if (!controller?.signal.aborted && data && Array.isArray(data.episodes) && data.episodes.length > 0) {
               setKnownSeasonCounts(prev => ({
                 ...prev,
                 [s]: Math.max(prev[s] || 0, maxEpisodeNumber(data.episodes))
@@ -265,8 +289,8 @@ export function useSeasonEpisodes({
           .catch(() => {});
       }
     });
-    return () => { isMounted = false; };
-  }, [resolvedId, availableSeasons, seriesDetails]);
+    return () => { controller?.abort(); };
+  }, [isSeries, resolvedAsMovie, numericId, availableSeasons, seriesDetails]);
 
   // Array numérico de episódios para o seletor (apenas episódios disponíveis no servidor)
   const episodeNumbers = useMemo(() => {

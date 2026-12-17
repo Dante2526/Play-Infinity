@@ -40,11 +40,32 @@ export function createProviderCircuitBreaker(options: ProviderCircuitBreakerOpti
 
   function state(provider: string): BreakerState {
     let value = states.get(provider);
-    if (!value) {
-      if (states.size >= 64) states.delete(states.keys().next().value!);
-      value = { failures: 0, openUntil: 0, halfOpenInFlight: false, halfOpenSince: 0 };
+    if (value) {
+      // LRU: uso recente vai p/ o fim da fila de despejo.
+      states.delete(provider);
       states.set(provider, value);
+      return value;
     }
+    if (states.size >= 64) {
+      // Despeja o ocioso/fechado mais antigo — nunca um host ATIVO
+      // aberto (despejar resetava o freio e o upstream caído voltava a
+      // ser martelado). Se todos estão abertos/em sonda, sai o que
+      // expira primeiro (menor openUntil).
+      const nowMs = now();
+      let victim: string | null = null;
+      let victimOpenUntil = Number.POSITIVE_INFINITY;
+      for (const [key, candidate] of states) {
+        const active = candidate.openUntil > nowMs || candidate.halfOpenInFlight;
+        if (!active) { victim = key; break; }
+        if (candidate.openUntil < victimOpenUntil) {
+          victimOpenUntil = candidate.openUntil;
+          victim = key;
+        }
+      }
+      if (victim !== null) states.delete(victim);
+    }
+    value = { failures: 0, openUntil: 0, halfOpenInFlight: false, halfOpenSince: 0 };
+    states.set(provider, value);
     return value;
   }
 

@@ -26,6 +26,8 @@ import {
   getStaticFavoriteItems,
   resolveFavoriteItems,
   fetchDynamicScheduleForFavorites,
+  scheduleCacheSignature,
+  scheduleCacheMatches,
   getAllCatalogItems,
   localDateString,
   SERIES_EPISODE_SCHEDULE
@@ -59,7 +61,6 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
 }) => {
   const kidsProfile = useKidsProfile();
   const CACHE_KEY = "playinfinity_schedule_cache_v3";
-  const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
@@ -70,14 +71,9 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
       const cached = localStorage.getItem(CACHE_KEY);
       if (cached) {
         const parsed = JSON.parse(cached);
-        // Cache com validade e assinatura dos favoritos: o v2 não tinha
-        // nenhum dos dois — "Estreia Hoje" de ontem e agenda de outro
-        // perfil/conta sobreviviam indefinidamente.
-        const signature = [...getFavoriteIds()].sort((a, b) => a - b).join(',');
-        if (parsed && Array.isArray(parsed.episodes)
-          && parsed.signature === signature
-          && typeof parsed.savedAt === 'number'
-          && Date.now() - parsed.savedAt < CACHE_TTL_MS) {
+        // Cache com validade e assinatura conta+perfil+favoritos: só
+        // favoriteIds vazava entre contas/perfis com os mesmos ids.
+        if (scheduleCacheMatches(parsed, getFavoriteIds())) {
           return parsed.episodes;
         }
       }
@@ -125,18 +121,27 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
     }
 
     setLoadingSchedule(true);
+    const scopeAtStart = scheduleCacheSignature(favoriteIds);
     fetchDynamicScheduleForFavorites(favoriteIds).then(episodes => {
-      if (isMounted) {
+      // Conta/perfil trocou durante a busca: não grava nem exibe a
+      // agenda do escopo anterior (guest→login do mesmo escopo vale).
+      const scopeStillCurrent = scheduleCacheMatches(
+        { signature: scopeAtStart, savedAt: Date.now(), episodes: [] },
+        favoriteIds,
+      );
+      if (isMounted && scopeStillCurrent) {
         // Agenda vazia também é resposta: limpa a antiga em vez de
         // manter episódio fantasma pra sempre.
         setDynamicEpisodes(Array.isArray(episodes) ? episodes : []);
         try {
           localStorage.setItem(CACHE_KEY, JSON.stringify({
             savedAt: Date.now(),
-            signature: [...favoriteIds].sort((a, b) => a - b).join(','),
+            signature: scheduleCacheSignature(favoriteIds),
             episodes: Array.isArray(episodes) ? episodes : [],
           }));
         } catch(e){console.warn("Silenced error:", e);}
+        setLoadingSchedule(false);
+      } else if (isMounted) {
         setLoadingSchedule(false);
       }
     }).catch(err => {

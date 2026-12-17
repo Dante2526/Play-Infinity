@@ -18,6 +18,16 @@ import {
 } from "./catalogueStore";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { parseEpisodesListSeason, parseVideoboxSearchLinks, pickMixdrop, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
+import { readTextWithCap } from "../utils/httpSecurity";
+
+// Corpo upstream com teto: excedeu lança (transitório p/ os catch dos
+// chamadores) em vez de baixar HTML gigante sem limite na VPS de 1GB.
+async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024): Promise<string> {
+  const { text, exceeded } = await readTextWithCap(res, maxBytes);
+  if (exceeded) throw new Error("upstream_body_too_large");
+  return text;
+}
+
 
 // Mesmo TTL do negative cache do encontrei (ENC_NEG_TTL_MS): o fresh do
 // Vizer reutilizava essa constante para o negative cache de títulos.
@@ -566,7 +576,7 @@ async function vizerFetchHtml(pagePath: string, timeoutMs: number = 8000): Promi
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) continue;
-      const html = await res.text().catch(() => null);
+      const html = await readUpstreamTextWithCap(res).catch(() => null);
       if (!html || html.length < 500) continue;
       rememberVizerDomain(res.url || base);
       return html;

@@ -157,7 +157,10 @@ test('offline: posição vem da entrada exata do episódio baixado', () => {
 
 test('countdown: pausa pendente (buffering) congela a conta', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
-  assert.equal((skin.match(/playinfinity:voice_pause_pending/g) || []).length, 2);
+  // 3 emissores: voz, botão e limite de telas (screenLimit) — todos
+  // pausa pendente durante buffering congelam o countdown igual.
+  assert.equal((skin.match(/playinfinity:voice_pause_pending/g) || []).length, 3);
+  assert.match(skin, /screenLimit: true,\s*\};\s*window\.dispatchEvent\(new CustomEvent\("playinfinity:voice_pause_pending"\)\);/);
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /addEventListener\("playinfinity:voice_pause_pending", onPausePending\)/);
   assert.match(modal, /const onPausePending = \(\) => setCountdownFrozenStable\(true\);/);

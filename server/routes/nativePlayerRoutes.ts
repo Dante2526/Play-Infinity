@@ -128,7 +128,17 @@ router.get("/api/native-player", async (req, res) => {
         sendStatus();
       });
       video.addEventListener('error', function() {
+        // Offline não é fonte morta: buffer pode seguir e o flap de rede
+        // não pode derrubar pro fallback. Se o erro persistir ao voltar
+        // a rede, o handler online re-dispara e aí sim reporta.
+        if (navigator.onLine === false) { window.__piNativeErrorWhileOffline = true; return; }
         window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'native_src_error', playerFrameUrl: window.location.href }, '*');
+      });
+      window.addEventListener('online', function() {
+        if (window.__piNativeErrorWhileOffline && video && video.error) {
+          window.__piNativeErrorWhileOffline = false;
+          try { video.dispatchEvent(new Event('error')); } catch(e) {}
+        }
       });
       _nativeStatusInterval = setInterval(sendStatus, 1000);
       sendStatus();
@@ -139,6 +149,7 @@ router.get("/api/native-player", async (req, res) => {
     ${SCRUB_CAPTURE_SCRIPT}
     initVideo(rawUrl);
     window.addEventListener('message', function(e) {
+      if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
                       var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
                       if (!vid) vid = document.querySelector('video');
@@ -151,7 +162,10 @@ router.get("/api/native-player", async (req, res) => {
                               track.kind = 'captions';
                               track.label = e.data.label || 'Português (Brasil)';
                               track.srclang = 'pt-BR';
-                              track.src = e.data.url;
+                              var _subUrl = null;
+                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
                               // Espera carregar para forçar o modo showing
@@ -357,7 +371,7 @@ router.get("/api/native-player", async (req, res) => {
             video.currentTime = Math.max(0, (video.currentTime || 0) - 0.2);
             video.play().catch(function(){});
           } catch(e){}
-        } else if (frozenTicks >= 10 && !freezeFatalSent) {
+        } else if (frozenTicks >= 10 && !freezeFatalSent && navigator.onLine !== false) {
           freezeFatalSent = true;
           try {
             window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'frame_freeze_unrecoverable', playerFrameUrl: window.location.href }, '*');

@@ -1,4 +1,4 @@
-import { getFavoriteIds, getFavoriteTimestamps, getScheduleForFavorites, fetchDynamicScheduleForFavorites, SeriesScheduleEpisode } from "./favorites";
+import { getFavoriteIds, getFavoriteTimestamps, getScheduleForFavorites, fetchDynamicScheduleForFavorites, scheduleCacheSignature, scheduleCacheMatches, SeriesScheduleEpisode } from "./favorites";
 import { isEpisodeWatched } from "./watchedEpisodes";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
@@ -42,14 +42,19 @@ export const syncNotificationsInBackground = (favoriteIds: number[]) => {
   isSyncingDynamicSchedule = true;
   lastDynamicSyncTime = now;
 
+  const scopeAtStart = scheduleCacheSignature(favoriteIds);
   fetchDynamicScheduleForFavorites(favoriteIds)
     .then(episodes => {
+      // Conta/perfil trocou durante a busca: não grava a agenda do
+      // escopo anterior por cima do cache da conta/perfil novo.
+      if (!scheduleCacheMatches({ signature: scopeAtStart, savedAt: Date.now(), episodes: [] }, favoriteIds)) return;
       try {
-        // Mesmo formato do calendário (v3: validade + assinatura) e
-        // agenda vazia limpa a antiga, sem episódio fantasma no sino.
+        // Mesmo formato do calendário (v3: validade + assinatura
+        // conta+perfil+favoritos) e agenda vazia limpa a antiga, sem
+        // episódio fantasma no sino.
         localStorage.setItem(SCHEDULE_CACHE_KEY, JSON.stringify({
           savedAt: Date.now(),
-          signature: [...favoriteIds].sort((a, b) => a - b).join(','),
+          signature: scheduleCacheSignature(favoriteIds),
           episodes: Array.isArray(episodes) ? episodes : [],
         }));
         window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));

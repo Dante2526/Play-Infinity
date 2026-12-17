@@ -11,6 +11,7 @@
 import fs from "fs";
 import path from "path";
 import { isPrivateOrLocalHost } from "../utils/helpers";
+import { readTextWithCap } from "../utils/httpSecurity";
 
 const SAIMO_CATALOG_URL = "https://canais-saimo.pages.dev/catalogo.txt";
 const REFRESH_INTERVAL_MS = 20 * 60 * 1000; // 20 minutos
@@ -229,7 +230,11 @@ async function fetchAndRefreshCatalog(): Promise<boolean> {
       return false;
     }
 
-    const text = await res.text();
+    const { text, exceeded } = await readTextWithCap(res, 16 * 1024 * 1024);
+    if (exceeded) {
+      console.warn("[saimo-live-watcher] Catálogo excedeu o limite de tamanho; ignorando.");
+      return false;
+    }
     const newMap = parseSaimoCatalog(text);
     if (newMap.size < 5) {
       console.warn("[saimo-live-watcher] Catálogo retornado parece corrompido ou incompleto; ignorando.");

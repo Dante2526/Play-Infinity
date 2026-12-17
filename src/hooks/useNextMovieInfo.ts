@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from "react";
 import { getDetails, getCollection } from "../services/tmdb";
 import { sagas } from "../data/sagas";
+import { isFutureReleaseDate } from "../utils/releaseDate";
+export { isFutureReleaseDate } from "../utils/releaseDate";
 import type { NextMovieInfo } from "../components/NetflixPlayerSkin";
 
 // Detecção de continuação de filmes (coleção oficial TMDB + catálogo local
@@ -70,9 +72,7 @@ export function useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayM
               const nextPart = parts[cIdx + 1];
               // Sequência anunciada e ainda não lançada não tem fonte:
               // oferecer o card só terminava em erro de reprodução.
-              const releaseDate = String(nextPart.release_date || '');
-              if (/^\d{4}-\d{2}-\d{2}$/.test(releaseDate) &&
-                  releaseDate > new Date().toISOString().slice(0, 10)) {
+              if (isFutureReleaseDate(nextPart.release_date)) {
                 if (isMounted) setNextMovieInfo(null);
                 return;
               }
@@ -103,6 +103,12 @@ export function useNextMovieInfo({ isOpen, isSeries, tmdbId, resolvedId, onPlayM
           if (idx !== -1 && idx < sagaMatch.movies.length - 1) {
             const nextId = sagaMatch.movies[idx + 1];
             const details = await getDetails(nextId, 'movie');
+            // Mesmo filtro da coleção oficial: saga local também pode
+            // apontar pra sequência ainda não lançada (sem fonte).
+            if (isMounted && details && isFutureReleaseDate(details.release_date)) {
+              setNextMovieInfo(null);
+              return;
+            }
             if (isMounted && details) {
               setNextMovieInfo({
                 id: nextId,

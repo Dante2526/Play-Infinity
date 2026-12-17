@@ -18,6 +18,7 @@ import {
 } from '../services/voicePermissionService';
 import { getVoiceIdToken, setVoiceIdTokenProvider } from '../services/voiceAuthToken';
 import { runVoiceSttRequest } from '../utils/voiceCapture';
+import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export { setVoiceIdTokenProvider };
 
@@ -780,8 +781,8 @@ export function usePlayerVoiceAssistant({
       let inFlightRequests = 0;
       let stopped = false;
 
-      const protocol = (window as any)?.location?.protocol || '';
-      const apiBase = protocol === 'capacitor:' || protocol === 'file:' ? 'https://play-infinity.stream' : '';
+      // Fonte única (nativo/capacitor:/file: → produção; web → same-origin).
+      const apiBase = getApiBaseUrl();
 
       const sendUtterance = (chunks: Int16Array[]) => {
         if (stopped || chunks.length === 0 || inFlightRequests >= 2) return;

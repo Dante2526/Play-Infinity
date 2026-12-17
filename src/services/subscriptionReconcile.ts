@@ -25,20 +25,25 @@ export interface ReconcileResult {
 
 const COOLDOWN_MS = 60_000;
 let inflight: Promise<ReconcileResult> | null = null;
+let inflightUid: string | null = null;
 let lastRunAt = 0;
 let lastUid: string | null = null;
 
 export async function reconcileSubscription(options?: { force?: boolean }): Promise<ReconcileResult> {
   const user = auth.currentUser;
   if (!user) return { success: false, credited: 0 };
-  if (inflight) return inflight;
+  // Inflight é por conta: troca de conta durante a chamada não pode
+  // receber o resultado (credited) da anterior como se fosse dela.
+  if (inflight && inflightUid === user.uid) return inflight;
   const now = Date.now();
   if (!options?.force && lastUid === user.uid && now - lastRunAt < COOLDOWN_MS) {
     return { success: true, credited: 0 };
   }
   lastUid = user.uid;
   lastRunAt = now;
-  inflight = (async (): Promise<ReconcileResult> => {
+  inflightUid = user.uid;
+  let request: Promise<ReconcileResult>;
+  request = (async (): Promise<ReconcileResult> => {
     try {
       const token = await user.getIdToken();
       const res = await fetch("/api/reconcile-subscription", {
@@ -59,8 +64,14 @@ export async function reconcileSubscription(options?: { force?: boolean }): Prom
     } catch {
       return { success: false, credited: 0 };
     } finally {
-      inflight = null;
+      // Só limpa se ainda é a requisição vigente (outra conta pode ter
+      // iniciado a dela enquanto esta resolvia).
+      if (inflight === request) {
+        inflight = null;
+        inflightUid = null;
+      }
     }
   })();
+  inflight = request;
   return inflight;
 }
