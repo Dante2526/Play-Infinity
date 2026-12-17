@@ -195,7 +195,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         valorMensalidade: accessType === "mensal" ? valorNum : null,
         valor: accessType === "mensal" ? valorTxt : null,
         // isPlus lê plano === "plus": sem isto, cliente criado no
-        // Plus manual pagava 17 mas não liberava download/perfis.
+        // Plus manual pagava 17 mas não liberava download/telas Plus.
         ...(accessType === "mensal" ? { plano: monthlyPrice === "17.00" ? "plus" : "standard" } : {}),
         // Senha fora do documento: cofre criptografado no servidor.
         criadoEm: createdNowIso,

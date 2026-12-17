@@ -560,6 +560,7 @@ import { adminOpsRouter } from "./server/routes/adminOps";
 import { requireAdminAuth } from './server/middlewares/requireAdminAuth';
 import { userOpsRouter } from './server/routes/userOps.js';
 import { passwordVaultRouter, runPasswordVaultBootMigration } from './server/routes/passwordVaultRoutes';
+import { playbackLeaseRouter } from './server/routes/playbackLeaseRoutes';
 
 // Middleware de Proteção Estrita: exige autenticação Firebase e privilégios de
 // Admin para QUALQUER rota /api/admin/* — montado ANTES dos routers abaixo
@@ -582,6 +583,9 @@ app.use(serverBlocksRouter);
 app.use("/api/admin", adminOpsRouter);
 app.use(userOpsRouter);
 app.use(passwordVaultRouter);
+// Limite de telas simultâneas: acquire/heartbeat/release/takeover
+// autenticados (fail-open em erro nosso; só 409 bloqueia).
+app.use(playbackLeaseRouter);
 
 // Routers extraídos do server.ts: montados APÓS helmet, express.json e rate limiters
 app.use(paymentsRouter);

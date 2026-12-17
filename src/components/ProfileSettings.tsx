@@ -2,8 +2,12 @@ import React, { useEffect, useState } from "react";
 import { Baby, Check, Pencil, Plus, Trash2, User, Volume2, Contrast, X } from "lucide-react";
 import {
   PROFILE_AVATARS,
-  MAX_VIEWER_PROFILES,
+  canChangeProfileKind,
+  canCreateProfileKind,
+  countProfilesByKind,
   createViewerProfile,
+  profileLimitLabel,
+  profileLimitsForPlan,
   deleteViewerProfile,
   getActiveProfile,
   listViewerProfiles,
@@ -11,8 +15,10 @@ import {
   switchViewerProfile,
   updateViewerProfile,
   type ProfileKind,
+  type ProfilePlanStatus,
   type ViewerProfile,
 } from "../services/profiles";
+import { useSubscription } from "../hooks/useSubscription";
 import { PROFILES_UPDATED_EVENT } from "../services/profileScope";
 import {
   isNarrationSupported,
@@ -22,7 +28,6 @@ import {
   type AccessibilityPrefs,
 } from "../utils/accessibility";
 import { SubtitleAppearanceControls } from "./player/SubtitleAppearanceControls";
-import { PROFILES_COPY, usePlusFeatureGate } from "./PlusDownloadGate";
 
 /** Avatar simples do perfil: inicial sobre gradiente do preset. */
 export function ProfileAvatar({
@@ -71,18 +76,35 @@ const EMPTY_FORM: ProfileFormState = { id: null, name: "", kind: "adult", avatar
 
 function ProfileForm({
   initial,
+  profiles,
+  planStatus,
   onDone,
   onCancel,
 }: {
   initial: ProfileFormState;
+  profiles: ViewerProfile[];
+  planStatus: ProfilePlanStatus;
   onDone: () => void;
   onCancel: () => void;
 }) {
   const [form, setForm] = useState<ProfileFormState>(initial);
+  const [error, setError] = useState<string | null>(null);
   const isDefault = form.id === "principal";
+  const kindAllowed = (kind: ProfileKind) =>
+    form.id
+      ? canChangeProfileKind(profiles, form.id, kind, planStatus)
+      : canCreateProfileKind(profiles, kind, planStatus);
   const save = () => {
-    if (form.id) updateViewerProfile(form.id, { name: form.name, kind: form.kind, avatar: form.avatar });
-    else createViewerProfile({ name: form.name, kind: form.kind, avatar: form.avatar });
+    const saved = form.id
+      ? updateViewerProfile(form.id, { name: form.name, kind: form.kind, avatar: form.avatar }, planStatus)
+      : createViewerProfile({ name: form.name, kind: form.kind, avatar: form.avatar }, planStatus);
+    if (!saved) {
+      setError(
+        `Não deu para salvar: seu plano inclui ${profileLimitLabel(planStatus)}. ` +
+        "Apague um perfil deste tipo para criar outro — os que já existem continuam valendo.",
+      );
+      return;
+    }
     onDone();
   };
   return (
@@ -105,7 +127,7 @@ function ProfileForm({
           <button
             key={opt.kind}
             type="button"
-            disabled={isDefault}
+            disabled={isDefault || !kindAllowed(opt.kind)}
             aria-pressed={form.kind === opt.kind}
             onClick={() => setForm({ ...form, kind: opt.kind })}
             className={`min-h-[48px] rounded-xl border font-bold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 ${
@@ -121,6 +143,16 @@ function ProfileForm({
       {isDefault && (
         <p className="text-xs text-neutral-400">
           O perfil Principal guarda seu histórico e favoritos atuais, por isso ele é sempre adulto.
+        </p>
+      )}
+      {!isDefault && (!kindAllowed("adult") || !kindAllowed("kids")) && (
+        <p className="text-xs text-neutral-400">
+          Seu plano inclui {profileLimitLabel(planStatus)} — o tipo que já bateu o limite fica bloqueado aqui.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="text-sm text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl px-3 py-2">
+          {error}
         </p>
       )}
       {form.kind === "kids" && !isDefault && (
@@ -166,17 +198,59 @@ function ProfileForm({
 
 function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
   const { profiles, active } = useViewerProfiles();
-  // Criar perfil extra é do Plus (R$ 17)/vitalício (decisão do dono):
-  // botão aparece pra todos; quem não é clica e vê o card do Plus.
-  // Perfis já criados continuam usáveis/trocáveis/editáveis — nada é
-  // confiscado de quem criou antes ou deixou de ser Plus.
-  const { guard: guardCreateProfile, gateModal: profilesGateModal } =
-    usePlusFeatureGate(PROFILES_COPY);
+  // Limite de perfis (decisão do dono 2026-12-17): base/legado/
+  // teste (R$ 13) = 1 perfil normal + 1 Kids; Plus (R$ 17) =
+  // 2 perfis normais + 1 Kids (3 no total);
+  // vitalício/admin = quantos quiser. Botão aparece pra todos; no
+  // teto, o clique mostra a mensagem honesta do limite. Perfis já
+  // criados continuam usáveis/trocáveis/editáveis — nada é
+  // confiscado de quem tem mais que o teto. Download segue
+  // Plus/vitalício (trava separada, não é esta).
+  const { isPremium, isPlus, isVitalicio, loading } = useSubscription();
+  const planStatus: ProfilePlanStatus = { isPremium, isPlus, isVitalicio };
+  const limits = profileLimitsForPlan(planStatus);
+  const counts = countProfilesByKind(profiles);
+  const canCreateAdult = canCreateProfileKind(profiles, "adult", planStatus);
+  const canCreateKids = canCreateProfileKind(profiles, "kids", planStatus);
+  const aboveCap = !limits.unlimited &&
+    (counts.adult > (limits.adult ?? 0) || counts.kids > (limits.kids ?? 0));
   const [form, setForm] = useState<ProfileFormState | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const onNewProfile = () => {
+    if (loading) {
+      setNotice("Confirmando seu plano… tenta de novo em instantes.");
+      return;
+    }
+    if (!isPremium && !isVitalicio) {
+      setNotice("Criar perfis faz parte dos planos pagos. Seus perfis atuais continuam valendo.");
+      return;
+    }
+    if (!canCreateAdult && !canCreateKids) {
+      setNotice(
+        `Você já usa os perfis do seu plano: ${profileLimitLabel(planStatus)}. ` +
+        "Para criar outro, apague um dos atuais — nada do que já existe é apagado sozinho." +
+        (!isPlus && !isVitalicio
+          ? " No Plus (R$ 17) são 2 perfis + 1 Kids, com 2 telas ao mesmo tempo em perfis diferentes e downloads offline."
+          : ""),
+      );
+      return;
+    }
+    setNotice(null);
+    setForm({ ...EMPTY_FORM, kind: canCreateAdult ? "adult" : "kids" });
+  };
+
   if (form) {
-    return <ProfileForm initial={form} onDone={() => setForm(null)} onCancel={() => setForm(null)} />;
+    return (
+      <ProfileForm
+        initial={form}
+        profiles={profiles}
+        planStatus={planStatus}
+        onDone={() => setForm(null)}
+        onCancel={() => setForm(null)}
+      />
+    );
   }
 
   return (
@@ -245,22 +319,26 @@ function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
           </div>
         );
       })}
-      {profiles.length < MAX_VIEWER_PROFILES ? (
-        <button
-          type="button"
-          onClick={() => guardCreateProfile(() => setForm(EMPTY_FORM))}
-          className="w-full min-h-[52px] rounded-2xl border border-dashed border-white/20 hover:border-orange-500/60 hover:bg-orange-600/10 text-neutral-200 font-bold flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
-        >
-          <Plus className="w-5 h-5" /> Novo perfil
-        </button>
-      ) : (
-        <p className="text-xs text-neutral-400 text-center">Limite de {MAX_VIEWER_PROFILES} perfis por conta.</p>
+      <button
+        type="button"
+        onClick={onNewProfile}
+        className="w-full min-h-[52px] rounded-2xl border border-dashed border-white/20 hover:border-orange-500/60 hover:bg-orange-600/10 text-neutral-200 font-bold flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
+      >
+        <Plus className="w-5 h-5" /> Novo perfil
+      </button>
+      {notice && (
+        <p role="alert" className="text-sm text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
+          {notice}
+        </p>
       )}
       <p className="text-xs text-neutral-500">
-        Cada perfil tem seu próprio histórico, favoritos e onde-parei. A troca vale neste aparelho.
-        Criar perfis extras é do Plano Plus; perfis já criados continuam valendo.
+        Cada perfil tem seu próprio histórico, favoritos e onde-parei. A troca vale neste aparelho.{" "}
+        {limits.unlimited
+          ? "No vitalício você cria quantos perfis quiser."
+          : aboveCap
+            ? `Você tem ${profiles.length} perfis e eles continuam valendo; novos só quando ficar abaixo do limite do plano (${profileLimitLabel(planStatus)}).`
+            : `Seu plano inclui ${profileLimitLabel(planStatus)} — você usa ${counts.adult} ${counts.adult === 1 ? "perfil" : "perfis"} e ${counts.kids} Kids.`}
       </p>
-      {profilesGateModal}
     </div>
   );
 }

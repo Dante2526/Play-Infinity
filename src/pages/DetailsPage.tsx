@@ -101,6 +101,14 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 }
 
 const CastModal = lazyWithRetry(() => import("../components/CastModal").then(m => ({ default: m.CastModal })));
+import {
+  acquirePlaybackLease,
+  releasePlaybackLease,
+  setPlaybackLeaseStillActive,
+  type ActiveScreenInfo,
+  type PlaybackLeaseBlockReason,
+} from "../services/playbackLease";
+import { ScreenLimitOverlay } from "../components/ScreenLimitOverlay";
 const ReportBugModal = lazyWithRetry(() => import("../components/ReportBugModal").then(m => ({ default: m.ReportBugModal })));
 
 const EPISODE_PAGE_SIZE = 30;
@@ -421,6 +429,20 @@ export function DetailsPage({
   const [loadingSeason, setLoadingSeason] = useState<boolean>(false);
   const [castUrl, setCastUrl] = useState<string | null>(null);
   const [castMediaDetails, setCastMediaDetails] = useState<{ mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number } | undefined>(undefined);
+  // Limite de telas no cast dos Detalhes (antes era o furo: cast sem
+  // passar por openPlayer). Acquire antes de abrir o seletor; lease
+  // segura enquanto a TV toca, libera se o seletor fechar sem cast.
+  const [castScreenPrompt, setCastScreenPrompt] = useState<{
+    variant: "blocked" | "revoked";
+    active: ActiveScreenInfo[];
+    reason?: PlaybackLeaseBlockReason | null;
+  } | null>(null);
+  const [castScreenBusy, setCastScreenBusy] = useState(false);
+  const castStartedRef = useRef(false);
+  const lastCastRef = useRef<{
+    url: string;
+    details?: { mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number };
+  } | null>(null);
 
   // Sincronizar item e dados quando itemId ou initialItem mudarem
   useEffect(() => {
@@ -1313,18 +1335,57 @@ export function DetailsPage({
     });
   }, [effectiveTmdbId, selectedSeason, item, itemId, guardDownload, kidsGate]);
 
+  // Gate de telas do cast: acquire antes do seletor de TV. Bloqueado
+  // mostra overlay sobre a capa; revogado depois (outro aparelho
+  // assumiu) encerra o cast e oferece continuar aqui.
+  const openCastWithLease = React.useCallback(async (
+    url: string,
+    details?: { mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number },
+    takeover = false,
+  ): Promise<boolean> => {
+    lastCastRef.current = { url, details };
+    const lease = await acquirePlaybackLease("cast", "cast", {
+      takeover,
+      onRevoked: (active, reason) => {
+        castStartedRef.current = false;
+        void import("../components/CastModal")
+          .then((m) => m.endCastSession())
+          .catch(() => {});
+        setCastScreenPrompt({ variant: "revoked", active, reason });
+      },
+    });
+    if (lease.status === "blocked") {
+      setCastScreenPrompt({ variant: "blocked", active: lease.active, reason: lease.reason });
+      return false;
+    }
+    // Seletor aberto ainda não é cast tocando: o checker de "cast
+    // acabou" só entra no onCastStarted (senão o heartbeat liberaria
+    // a vaga com o seletor aberto após uma revogação).
+    setPlaybackLeaseStillActive("cast", null);
+    // TV vai tocar: pausa VOD/Live locais deste aparelho (mini).
+    try {
+      window.dispatchEvent(new CustomEvent("playinfinity:screen-limit-pause"));
+      window.dispatchEvent(new CustomEvent("pipControlAction", {
+        detail: { action: "pause", source: "live" },
+      }));
+    } catch { /* sem player local aberto */ }
+    setCastScreenPrompt(null);
+    setCastUrl(url);
+    setCastMediaDetails(details);
+    return true;
+  }, []);
+
   const handleEpisodeCast = React.useCallback((epNum: number) => {
     if (kidsGate !== "allowed") return;
     const epUrl = `https://v1.watchplay.shop/tvshow/${effectiveTmdbId}/${selectedSeason}/${epNum}`;
-    setCastUrl(epUrl);
-    setCastMediaDetails({
+    void openCastWithLease(epUrl, {
       mediaType: 'series',
       tmdbId: Number(effectiveTmdbId),
       imdbId: item.imdbId,
       season: selectedSeason,
       episode: epNum
     });
-  }, [effectiveTmdbId, selectedSeason, item.imdbId, kidsGate]);
+  }, [effectiveTmdbId, selectedSeason, item.imdbId, kidsGate, openCastWithLease]);
 
   const handleEpisodeReport = React.useCallback((epNum: number) => {
     setReportEpisodeInfo(`Temporada ${selectedSeason} - Episódio ${epNum}`);
@@ -1534,8 +1595,7 @@ export function DetailsPage({
                     type="button"
                     onClick={() => {
                       const targetPlayerUrl = `https://v1.watchplay.shop/movie/${item.imdbId || effectiveTmdbId}`;
-                      setCastUrl(targetPlayerUrl);
-                      setCastMediaDetails({
+                      void openCastWithLease(targetPlayerUrl, {
                         mediaType: 'movie',
                         tmdbId: Number(effectiveTmdbId),
                         imdbId: item.imdbId
@@ -2045,12 +2105,44 @@ export function DetailsPage({
       {castUrl && (
         <React.Suspense fallback={null}>
           <CastModal
-            onClose={() => { setCastUrl(null); setCastMediaDetails(undefined); }}
+            onClose={() => {
+              setCastUrl(null);
+              setCastMediaDetails(undefined);
+              // Fechou o seletor sem transmitir: libera a tela. Com
+              // cast tocando na TV, o lease segue no heartbeat.
+              if (!castStartedRef.current) releasePlaybackLease("cast");
+            }}
+            onCastStarted={() => {
+              castStartedRef.current = true;
+              setPlaybackLeaseStillActive("cast", () => castStartedRef.current);
+            }}
             streamUrl={castUrl}
             title={item.title}
             mediaDetails={castMediaDetails}
           />
         </React.Suspense>
+      )}
+
+      {castScreenPrompt && (
+        <ScreenLimitOverlay
+          variant={castScreenPrompt.variant}
+          title={item.title}
+          backdropUrl={displayBackdrop}
+          active={castScreenPrompt.active}
+          reason={castScreenPrompt.reason}
+          busy={castScreenBusy}
+          onTakeover={() => {
+            const last = lastCastRef.current;
+            if (!last || castScreenBusy) return;
+            setCastScreenBusy(true);
+            void openCastWithLease(last.url, last.details, true)
+              .finally(() => setCastScreenBusy(false));
+          }}
+          onDismiss={() => {
+            setCastScreenPrompt(null);
+            releasePlaybackLease("cast");
+          }}
+        />
       )}
 
       {downloadGateModal}

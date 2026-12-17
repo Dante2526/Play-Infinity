@@ -27,7 +27,9 @@ const tv = loadProduction('src/utils/smartTvKeys.ts', [
 
 test('auth: onAuth null e troca de uid derrubam playback e limpam concessão', () => {
   const app = read('src/App.tsx');
-  assert.match(app, /const teardownPlaybackForAccountChange = useCallback\(\(\) => \{\s*\n\s*setActiveLiveChannel\(null\);/);
+  // Teardown também libera as telas do limite simultâneo antes de
+  // derrubar os players (contrato novo intencional).
+  assert.match(app, /const teardownPlaybackForAccountChange = useCallback\(\(\) => \{[\s\S]*?releaseAllPlaybackLeases\(\);[\s\S]*?setActiveLiveChannel\(null\);/);
   assert.match(app, /setPlayerModal\(\(prev\) => \(\{ \.\.\.prev, isOpen: false, partyCode: undefined \}\)\);\s*\n\s*setIsPaywallOpen\(false\);/);
   assert.match(app, /const accountChanged = previousUid !== null && previousUid !== \(user\?\.uid \?\? null\);/);
   assert.match(app, /if \(!user \|\| accountChanged\) \{\s*\n\s*teardownPlaybackForAccountChange\(\);/);

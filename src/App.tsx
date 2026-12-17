@@ -138,6 +138,16 @@ import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, res
 import { downloadIdForPlayback, getDownloadHistory, hasPlayableOfflineDownloads, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
 import { canEnterOfflineLocalMode, shouldLandOnDownloadsOffline } from "./services/offlineShell";
 import { registerDeviceSession, buildDeviceSessionPayload } from "./services/deviceSessionService";
+import {
+  acquirePlaybackLease,
+  hasPlaybackLeaseSession,
+  releaseAllPlaybackLeases,
+  releasePlaybackLease,
+  type ActiveScreenInfo,
+  type PlaybackLeaseBlockReason,
+  type PlaybackLeaseSlot,
+} from "./services/playbackLease";
+import { ScreenLimitOverlay } from "./components/ScreenLimitOverlay";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
 const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
@@ -349,7 +359,77 @@ export default function App() {
   const scopeLiveList = useCallback((list: LiveChannel[]): LiveChannel[] =>
     kidsLiveRef.current ? filterLiveChannelsForKids(list) : list, []);
 
-  const openLiveChannel = useCallback((channel: LiveChannel, allChannels: LiveChannel[]): boolean => {
+  // ── Limite de telas simultâneas ──────────────────────────────────
+  // Login/dispositivos livres; só reprodução simultânea na mesma
+  // conta conta (servidor decide, cliente fino em playbackLease.ts).
+  // blocked = este aparelho é o 2º a tocar; revoked = outro aparelho
+  // assumiu (takeover) e este pausou sem fechar/perder posição.
+  const [screenLimitPrompt, setScreenLimitPrompt] = useState<{
+    variant: "blocked" | "revoked";
+    slot: PlaybackLeaseSlot;
+    title?: string;
+    backdropUrl?: string;
+    active: ActiveScreenInfo[];
+    reason?: PlaybackLeaseBlockReason | null;
+  } | null>(null);
+  const [screenLimitBusy, setScreenLimitBusy] = useState(false);
+  const screenLimitPendingRef = useRef<(() => Promise<boolean>) | null>(null);
+  const playerModalRef = useRef(playerModal);
+  playerModalRef.current = playerModal;
+  const activeLiveChannelRef = useRef(activeLiveChannel);
+  activeLiveChannelRef.current = activeLiveChannel;
+  const liveOpenTokenRef = useRef(0);
+  const openPlayerRef = useRef<((...args: any[]) => Promise<boolean>) | null>(null);
+  const openLiveChannelRef = useRef<((...args: any[]) => boolean) | null>(null);
+
+  // Pausa LOCAL de um slot (revogação ou abertura do outro player no
+  // mesmo aparelho: VOD+Live não tocam juntos nem se autobloqueiam).
+  const pauseLocalPlayback = useCallback((slot: PlaybackLeaseSlot) => {
+    try {
+      if (slot === "vod") {
+        window.dispatchEvent(new CustomEvent("playinfinity:screen-limit-pause"));
+      } else if (slot === "live") {
+        window.dispatchEvent(new CustomEvent("pipControlAction", {
+          detail: { action: "pause", source: "live" },
+        }));
+      }
+    } catch { /* player trocando de estado */ }
+  }, []);
+  const resumeLocalPlayback = useCallback((slot: PlaybackLeaseSlot) => {
+    try {
+      if (slot === "vod") {
+        window.dispatchEvent(new CustomEvent("playinfinity:screen-limit-resume"));
+      } else if (slot === "live") {
+        window.dispatchEvent(new CustomEvent("pipControlAction", {
+          detail: { action: "play", source: "live" },
+        }));
+      }
+    } catch { /* player trocando de estado */ }
+  }, []);
+
+  // Heartbeat descobriu takeover alheio: pausa na hora e mostra o
+  // aviso retomável sobre o player (posição preservada).
+  const handleLeaseRevoked = useCallback((slot: PlaybackLeaseSlot, active: ActiveScreenInfo[], reason?: PlaybackLeaseBlockReason | null) => {
+    pauseLocalPlayback(slot);
+    setScreenLimitPrompt({
+      variant: "revoked",
+      slot,
+      title: slot === "vod"
+        ? playerModalRef.current.title
+        : activeLiveChannelRef.current?.name,
+      backdropUrl: slot === "vod"
+        ? (playerModalRef.current.backdropUrl || playerModalRef.current.posterUrl || playerModalRef.current.imageUrl)
+        : undefined,
+      active,
+      reason: reason ?? null,
+    });
+  }, [pauseLocalPlayback]);
+
+  const openLiveChannel = useCallback((
+    channel: LiveChannel,
+    allChannels: LiveChannel[],
+    leaseOpts?: { takeover?: boolean },
+  ): boolean => {
     // Kids: canal ativo nasce na versão filtrada (só servidores
     // oficiais); sem como provar os oficiais, não abre.
     const effectiveChannel = kidsLiveRef.current ? resolveKidsLiveChannel(channel) : channel;
@@ -361,14 +441,54 @@ export default function App() {
       openPaywallRef.current();
       return false;
     }
-    const scoped = scopeLiveList(allChannels);
-    liveChannelsBaseRef.current = scoped;
-    setLiveChannelsList(scopeLiveList(
-      liveSettingsRef.current ? mergeChannelsWithSettings(scoped, liveSettingsRef.current) : scoped
-    ));
-    setActiveLiveChannel(effectiveChannel);
+    const openNow = () => {
+      const scoped = scopeLiveList(allChannels);
+      liveChannelsBaseRef.current = scoped;
+      setLiveChannelsList(scopeLiveList(
+        liveSettingsRef.current ? mergeChannelsWithSettings(scoped, liveSettingsRef.current) : scoped
+      ));
+      // Mesmo aparelho: abrir o Live pausa o VOD local (sem
+      // autobloqueio; o lease do VOD segue segurado pelo player).
+      if (playerModalRef.current.isOpen) pauseLocalPlayback("vod");
+      // Cast dos Detalhes tocando na TV + Live local = 2 telas: encerra.
+      if (hasPlaybackLeaseSession("cast")) {
+        releasePlaybackLease("cast");
+        endCastSessionBestEffort();
+      }
+      setActiveLiveChannel(effectiveChannel);
+    };
+    // Sessão já concedida (zap/reabrir/mini): só heartbeat, abre já.
+    if (hasPlaybackLeaseSession("live") && !leaseOpts?.takeover) {
+      openNow();
+      return true;
+    }
+    // Acquire ANTES de tocar. A assinatura síncrona é do contrato da
+    // LiveTvPage (fullscreen no clique): true = intenção aceita; o
+    // canal só monta após granted/fail-open, e o 409 vira overlay
+    // sobre a página (sem montar player, sem tela preta).
+    const token = ++liveOpenTokenRef.current;
+    void acquirePlaybackLease("live", "live", {
+      takeover: leaseOpts?.takeover,
+      onRevoked: (active, reason) => handleLeaseRevoked("live", active, reason),
+    }).then((lease) => {
+      if (liveOpenTokenRef.current !== token) return;
+      if (lease.status === "blocked") {
+        screenLimitPendingRef.current = async () =>
+          openLiveChannelRef.current?.(channel, allChannels, { takeover: true }) === true;
+        setScreenLimitPrompt({
+          variant: "blocked",
+          slot: "live",
+          title: effectiveChannel.name,
+          active: lease.active,
+          reason: lease.reason,
+        });
+        return;
+      }
+      openNow();
+    });
     return true;
-  }, [scopeLiveList, liveAccessAllowed]);
+  }, [scopeLiveList, liveAccessAllowed, pauseLocalPlayback, handleLeaseRevoked, endCastSessionBestEffort]);
+  openLiveChannelRef.current = openLiveChannel;
 
   // Snapshot vivo enquanto o player está aberto: settings em tempo real
   // (blockedChannelIds do Byte/admin) + catálogo a cada 60s (sync de
@@ -443,6 +563,10 @@ export default function App() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
+    // Cancela abertura em voo e libera a tela do Live na hora.
+    liveOpenTokenRef.current++;
+    releasePlaybackLease("live");
+    setScreenLimitPrompt((prev) => (prev?.slot === "live" ? null : prev));
     setActiveLiveChannel(null);
     // Fechar o player encerra o cast dele (TV não segue tocando).
     endCastSessionBestEffort();
@@ -623,6 +747,12 @@ export default function App() {
   // deslogado e o cast da conta anterior encerra. Sem isto o Live
   // seguia tocando (mini) atrás da tela de login / p/ conta nova.
   const teardownPlaybackForAccountChange = useCallback(() => {
+    // Logout/troca/revogação libera as telas deste aparelho (token em
+    // memória do serviço cobre o release mesmo após o signOut).
+    liveOpenTokenRef.current++;
+    releaseAllPlaybackLeases();
+    setScreenLimitPrompt(null);
+    screenLimitPendingRef.current = null;
     setActiveLiveChannel(null);
     liveChannelsBaseRef.current = [];
     setLiveChannelsList([]);
@@ -631,8 +761,11 @@ export default function App() {
     endCastSessionBestEffort();
   }, [endCastSessionBestEffort]);
 
-  // Fechar o VOD (X/loading) encerra o cast dele e limpa a sala.
+  // Fechar o VOD (X/loading) encerra o cast dele, limpa a sala e
+  // libera a tela (outro aparelho pode tocar em seguida).
   const closePlayerModal = useCallback(() => {
+    releasePlaybackLease("vod");
+    setScreenLimitPrompt((prev) => (prev?.slot === "vod" ? null : prev));
     setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
     endCastSessionBestEffort();
   }, [endCastSessionBestEffort]);
@@ -654,6 +787,24 @@ export default function App() {
   useEffect(() => {
     if (!playerModal.isOpen) setOfflinePlaybackInUse(null);
   }, [playerModal.isOpen]);
+
+  // Fechar VOD/Live por qualquer caminho (paywall, kids, revogação de
+  // conta) libera a tela. Só na transição aberto→fechado: no boot o
+  // sessionStorage guarda a sessão p/ reload renovar o mesmo lease.
+  const prevPlayerOpenRef = useRef(false);
+  useEffect(() => {
+    if (prevPlayerOpenRef.current && !playerModal.isOpen) {
+      releasePlaybackLease("vod");
+    }
+    prevPlayerOpenRef.current = playerModal.isOpen;
+  }, [playerModal.isOpen]);
+  const prevLiveOpenRef = useRef(false);
+  useEffect(() => {
+    if (prevLiveOpenRef.current && !activeLiveChannel) {
+      releasePlaybackLease("live");
+    }
+    prevLiveOpenRef.current = !!activeLiveChannel;
+  }, [activeLiveChannel]);
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -1407,7 +1558,8 @@ export default function App() {
     backdropUrl?: string,
     posterUrl?: string,
     isAnime?: boolean,
-    serverKey?: string
+    serverKey?: string,
+    leaseOpts?: { takeover?: boolean }
   ): Promise<boolean> => {
     // Gate kids antes de tudo (nem paywall p/ título barrado).
     const kidsCheckedAtStart = kidsLiveRef.current;
@@ -1585,6 +1737,46 @@ export default function App() {
       }
     }
 
+    // Limite de telas simultâneas: acquire ANTES de montar o player,
+    // depois de resolver download local. Arquivo baixado/offline é
+    // isento (e libera a vaga se a sessão era streaming); trailer nem
+    // passa por openPlayer. Sessão já concedida (troca de título da
+    // sala, episódio, servidor) só renova — sem autobloqueio. Erro
+    // nosso é fail-open; só o 409 mostra o overlay sobre a capa.
+    if (isOfflinePlaybackUrl(resolvedUrl)) {
+      releasePlaybackLease("vod");
+    } else {
+      const lease = await acquirePlaybackLease("vod", "vod", {
+        takeover: leaseOpts?.takeover,
+        onRevoked: (active, reason) => handleLeaseRevoked("vod", active, reason),
+      });
+      if (lease.status === "blocked") {
+        setOfflinePlaybackInUse(null);
+        screenLimitPendingRef.current = () =>
+          openPlayerRef.current?.(
+            title, url, mediaType, tmdbId, imdbId, season, episode,
+            quality, isCam, initialTime, autoFullscreen, imageUrl,
+            backdropUrl, posterUrl, isAnime, serverKey, { takeover: true },
+          ) ?? Promise.resolve(false);
+        setScreenLimitPrompt({
+          variant: "blocked",
+          slot: "vod",
+          title,
+          backdropUrl: backdropUrl || posterUrl || imageUrl,
+          active: lease.active,
+          reason: lease.reason,
+        });
+        return false;
+      }
+    }
+    // Mesmo aparelho: abrir o VOD pausa o Live local; cast dos
+    // Detalhes na TV + VOD local seriam 2 telas, então encerra.
+    if (activeLiveChannelRef.current) pauseLocalPlayback("live");
+    if (hasPlaybackLeaseSession("cast")) {
+      releasePlaybackLease("cast");
+      endCastSessionBestEffort();
+    }
+
     setPlayerModal({
       isOpen: true,
       title,
@@ -1629,7 +1821,53 @@ export default function App() {
       console.warn("[TrackPlay] Erro ao disparar registro:", err);
     }
     return true;
-  }, [ensureKidsCanPlay]);
+  }, [ensureKidsCanPlay, handleLeaseRevoked, pauseLocalPlayback, endCastSessionBestEffort]);
+  openPlayerRef.current = openPlayer;
+
+  // Overlay do limite de telas: "Assistir aqui" (blocked) reabre com
+  // takeover explícito; "Continuar aqui" (revoked) readquire a vaga
+  // encerrando o outro aparelho e retoma de onde pausou.
+  const handleScreenLimitTakeover = useCallback(async () => {
+    const prompt = screenLimitPrompt;
+    if (!prompt || screenLimitBusy) return;
+    setScreenLimitBusy(true);
+    try {
+      if (prompt.variant === "blocked") {
+        const pending = screenLimitPendingRef.current;
+        screenLimitPendingRef.current = null;
+        const opened = pending ? await pending() : false;
+        if (opened) setScreenLimitPrompt(null);
+        return;
+      }
+      const lease = await acquirePlaybackLease(prompt.slot, prompt.slot, {
+        takeover: true,
+        onRevoked: (active) => handleLeaseRevoked(prompt.slot, active),
+      });
+      if (lease.status === "blocked") {
+        setScreenLimitPrompt({ ...prompt, active: lease.active, reason: lease.reason });
+        return;
+      }
+      setScreenLimitPrompt(null);
+      resumeLocalPlayback(prompt.slot);
+    } finally {
+      setScreenLimitBusy(false);
+    }
+  }, [screenLimitPrompt, screenLimitBusy, handleLeaseRevoked, resumeLocalPlayback]);
+
+  const handleScreenLimitDismiss = useCallback(() => {
+    const prompt = screenLimitPrompt;
+    if (!prompt) return;
+    screenLimitPendingRef.current = null;
+    setScreenLimitPrompt(null);
+    if (prompt.variant === "blocked") {
+      // Não tocou: limpa a sessão barrada p/ próxima tentativa nascer nova.
+      releasePlaybackLease(prompt.slot);
+      return;
+    }
+    // Revogado e escolheu fechar: encerra o player pausado.
+    if (prompt.slot === "vod") closePlayerModal();
+    else if (prompt.slot === "live") closeLiveChannel();
+  }, [screenLimitPrompt, closePlayerModal, closeLiveChannel]);
 
   // Watch party por link (?party=CODIGO): depois do login, busca a
   // sala e abre direto no título/episódio/servidor do anfitrião; o
@@ -2157,6 +2395,18 @@ export default function App() {
         >
           {trialWarning}
         </div>
+      )}
+      {screenLimitPrompt && (
+        <ScreenLimitOverlay
+          variant={screenLimitPrompt.variant}
+          title={screenLimitPrompt.title}
+          backdropUrl={screenLimitPrompt.backdropUrl}
+          active={screenLimitPrompt.active}
+          reason={screenLimitPrompt.reason}
+          busy={screenLimitBusy}
+          onTakeover={() => void handleScreenLimitTakeover()}
+          onDismiss={handleScreenLimitDismiss}
+        />
       )}
       {kidsBlockedNotice && (
         <div

@@ -947,7 +947,7 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
       return res.status(503).json({ success: false, error: "Não foi possível consultar a assinatura atual." });
     }
 
-    // Vitalício já tem tudo (inclusive download/perfis do Plus): nada a
+    // Vitalício já tem tudo (inclusive download/telas do Plus): nada a
     // cobrar e nenhuma recorrência a criar/subir.
     if (isPlusPlan && isVitalicioData(currentUserData)) {
       return res.json({

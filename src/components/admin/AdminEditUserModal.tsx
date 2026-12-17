@@ -313,7 +313,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         updates.valorMensalidade = editMonthlyPrice === "17.00" ? 17.00 : editMonthlyPrice === "13.00" ? 13.00 : 9.90;
         updates.valor = editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90";
         // plano acompanha o valor nos dois sentidos: transferir pro
-        // 17 grava "plus" (libera download/perfis) e voltar pro
+        // 17 grava "plus" (libera download/telas Plus) e voltar pro
         // 13/9,90 grava "standard" (não fica Plus de graça).
         updates.plano = editMonthlyPrice === "17.00" ? "plus" : "standard";
       } else {

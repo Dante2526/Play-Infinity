@@ -1535,6 +1535,28 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     window.addEventListener("playinfinity:app_stopped", pauseForBackground);
     window.addEventListener("playinfinity:audio_noisy", pauseForBackground);
 
+    // Limite de telas: outro aparelho assumiu (takeover) — pausa LOCAL
+    // sem fechar nem perder posição, inclusive p/ guest da sala (o
+    // transporte do anfitrião segue; aqui só cala esta tela até o
+    // "Continuar aqui" readquirir a vaga e retomar).
+    const pauseForScreenLimit = () => {
+      flushProgressRef.current();
+      cancelOptimisticSeek();
+      manualPauseAtRef.current = Date.now();
+      playLockUntilRef.current = 0;
+      sendCommand({ type: "PAUSE" });
+      setPlayerStatus((p) => ({ ...p, paused: true }));
+    };
+    const resumeFromScreenLimit = () => {
+      pausedByWakeRef.current = false;
+      playLockUntilRef.current = Date.now() + 1800;
+      lastPlayRetryAtRef.current = Date.now();
+      sendCommand({ type: "PLAY" });
+      setPlayerStatus((p) => ({ ...p, paused: false }));
+    };
+    window.addEventListener("playinfinity:screen-limit-pause", pauseForScreenLimit);
+    window.addEventListener("playinfinity:screen-limit-resume", resumeFromScreenLimit);
+
     try {
       if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
         const ms = navigator.mediaSession;
@@ -1573,6 +1595,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       window.removeEventListener("pipControlAction", handlePiPControlAction);
       window.removeEventListener("playinfinity:app_stopped", pauseForBackground);
       window.removeEventListener("playinfinity:audio_noisy", pauseForBackground);
+      window.removeEventListener("playinfinity:screen-limit-pause", pauseForScreenLimit);
+      window.removeEventListener("playinfinity:screen-limit-resume", resumeFromScreenLimit);
       try {
         // Só limpa se ainda for o dono: desmontar o VOD não apaga os
         // handlers do Live que segue tocando (MediaSession é global).

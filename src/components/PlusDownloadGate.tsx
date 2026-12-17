@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Crown, Download, Users, WifiOff, X } from "lucide-react";
+import { Crown, Download, WifiOff, X } from "lucide-react";
 import { useSubscription } from "../hooks/useSubscription";
 import { auth } from "../services/firebase";
 import { readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
@@ -37,7 +37,7 @@ export interface PlusFeatureGateCopy {
   titlePrefix: string;
   description: React.ReactNode;
   perk: string;
-  icon: "download" | "users";
+  icon: "download";
 }
 
 const DOWNLOAD_COPY: PlusFeatureGateCopy = {
@@ -51,27 +51,12 @@ const DOWNLOAD_COPY: PlusFeatureGateCopy = {
       para assistir online.
     </>
   ),
-  perk: "Downloads inteligentes e modo viagem inclusos",
+  perk: "Plus também libera um 2º perfil e 2 telas em perfis diferentes",
   icon: "download",
 };
 
-export const PROFILES_COPY: PlusFeatureGateCopy = {
-  ariaLabel: "Perfis extras exclusivos do Plano Plus",
-  titlePrefix: "Perfis extras são do",
-  description: (
-    <>
-      Com o Plus cada pessoa da casa tem seu perfil —{" "}
-      <strong className="text-zinc-200">histórico, favoritos e onde-parei
-      separados</strong>, incluindo perfil criança. Seu perfil Principal
-      continua valendo no plano atual.
-    </>
-  ),
-  perk: "Até 5 perfis, incluindo perfil criança",
-  icon: "users",
-};
-
 /**
- * Gate genérico de feature Plus (download, perfis extras): mesma
+ * Gate genérico de feature Plus (hoje só download): mesma
  * decisão/pending/card, só muda a copy. guard executa a ação se
  * Plus ativo/vitalício, mostra o card se não, e espera o plano
  * confirmar se ainda estiver carregando.
@@ -178,7 +163,7 @@ export function usePlusFeatureGate(
             </button>
             <div className="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-500 to-blue-600 p-[2px] mb-4 shadow-lg shadow-purple-500/20">
               <div className="w-full h-full rounded-2xl bg-zinc-900 flex items-center justify-center">
-                {copy.icon === "users" ? <Users className="text-purple-400 w-7 h-7" /> : <Download className="text-purple-400 w-7 h-7" />}
+                <Download className="text-purple-400 w-7 h-7" />
               </div>
             </div>
             <h2 className="text-xl font-black text-white mb-2">

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Check, X, Crown, ShieldCheck, Zap, Lock, CreditCard, ArrowLeft, QrCode, Copy, Sparkles, Download } from 'lucide-react';
+import { Check, X, Crown, ShieldCheck, Zap, Lock, CreditCard, ArrowLeft, QrCode, Copy, Sparkles, Download, Users } from 'lucide-react';
 import { auth, db } from '../services/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { useSubscription, startTrial, TRIAL_DURATION_MS } from '../hooks/useSubscription';
@@ -473,7 +473,10 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
 
   const benefits = [
     ...(isPlusPlan
-      ? [{ icon: <Download size={20} className="text-purple-400" />, text: "Baixe filmes e episódios para assistir offline, sem internet" }]
+      ? [
+          { icon: <Download size={20} className="text-purple-400" />, text: "Baixe filmes e episódios para assistir offline, sem internet" },
+          { icon: <Users size={20} className="text-purple-400" />, text: "2 perfis + 1 Kids e 2 telas ao mesmo tempo em perfis diferentes" },
+        ]
       : []),
     { icon: <Zap size={20} className="text-yellow-400" />, text: "Sem popups, sem redirecionamentos chatos" },
     { icon: <ShieldCheck size={20} className="text-green-400" />, text: "Servidores ultrarrápidos e seguros" },

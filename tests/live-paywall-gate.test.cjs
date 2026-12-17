@@ -67,7 +67,9 @@ test('live gate wiring: abertura, zapping e fullscreen passam pela trava', () =>
   const app = read('src/App.tsx');
   const livePage = read('src/components/LiveTvPage.tsx');
   // Abertura (hero/favoritos/busca/voz da página convergem p/ openLiveChannel)
-  assert.match(app, /const openLiveChannel = useCallback\(\(channel: LiveChannel, allChannels: LiveChannel\[\]\): boolean => \{/);
+  // leaseOpts opcional = takeover do limite de telas; contrato
+  // síncrono boolean p/ a página segue o mesmo.
+  assert.match(app, /const openLiveChannel = useCallback\(\(\s*channel: LiveChannel,\s*allChannels: LiveChannel\[\],\s*leaseOpts\?: \{ takeover\?: boolean \},\s*\): boolean => \{/);
   assert.match(app, /if \(!liveAccessAllowed\(\)\) \{\s*openPaywallRef\.current\(\);\s*return false;/);
   // Zapping/gaveta/voz dentro do player (onSelectChannel)
   assert.match(app, /onSelectChannel=\{\(newChan\) => \{[\s\S]*?if \(!liveAccessAllowed\(\)\)/);

@@ -704,7 +704,7 @@ export function UserProfilePage({
                     ? <> até <strong>{new Date(subscriptionInfo.accessUntil).toLocaleDateString("pt-BR")}</strong></>
                     : ""}.
                   Pague só a diferença de <strong>R$ {subscriptionInfo.isLegacyFee ? "7,10" : "4,00"}</strong> agora
-                  e libere downloads offline e perfis extras sem mudar seu vencimento.
+                  e libere um 2º perfil, downloads offline e 2 telas ao mesmo tempo em perfis diferentes, sem mudar seu vencimento.
                   Depois, o Plus custa R$ 17,00/mês no Pix ou R$ 16,00/mês no cartão.
                 </p>
                 <button

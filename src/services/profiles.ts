@@ -50,7 +50,100 @@ export interface ProfilesStore {
   updatedAt: number;
 }
 
-export const MAX_VIEWER_PROFILES = 5;
+/**
+ * Limite de perfis por plano (decisão do dono 2026-12-17):
+ * base/legado/teste (R$ 13) = 1 perfil normal + 1 Kids
+ * (2 no total, contando o Principal); Plus (R$ 17) = 2 perfis
+ * normais + 1 Kids (3 no total). Vitalício/admin = quantos
+ * quiser, sem teto. Conta que já tem mais que o teto não perde
+ * nada: perfis existentes seguem usáveis/editáveis, só não cria
+ * novo até ficar abaixo do teto daquele tipo.
+ */
+export const PROFILE_LIMIT_ADULT_BASE = 1;
+export const PROFILE_LIMIT_ADULT_PLUS = 2;
+export const PROFILE_LIMIT_KIDS = 1;
+
+export interface ProfilePlanStatus {
+  isPremium?: boolean;
+  isPlus?: boolean;
+  isVitalicio?: boolean;
+  isAdmin?: boolean;
+}
+
+export interface ProfileLimits {
+  /** null = sem limite daquele tipo. */
+  adult: number | null;
+  kids: number | null;
+  unlimited: boolean;
+}
+
+export function profileLimitsForPlan(status?: ProfilePlanStatus | null): ProfileLimits {
+  if (status?.isVitalicio || status?.isAdmin) {
+    return { adult: null, kids: null, unlimited: true };
+  }
+  // Plus só com plano ativo (isPremium): Plus vencido volta ao
+  // teto do base, igual download/telas. Sem prova de plano, vale
+  // o teto do base (1 + Kids) como padrão.
+  const adult = status?.isPlus && status?.isPremium
+    ? PROFILE_LIMIT_ADULT_PLUS
+    : PROFILE_LIMIT_ADULT_BASE;
+  return { adult, kids: PROFILE_LIMIT_KIDS, unlimited: false };
+}
+
+/** Rótulo honesto do teto p/ mensagens, por plano. */
+export function profileLimitLabel(status?: ProfilePlanStatus | null): string {
+  const limits = profileLimitsForPlan(status);
+  if (limits.unlimited) return "quantos perfis quiser";
+  return limits.adult === PROFILE_LIMIT_ADULT_PLUS
+    ? "2 perfis + 1 Kids (3 no total)"
+    : "1 perfil + 1 Kids (2 no total)";
+}
+
+export function countProfilesByKind(
+  profiles: Array<Pick<ViewerProfile, "kind">>,
+): { adult: number; kids: number } {
+  let adult = 0;
+  let kids = 0;
+  for (const profile of profiles || []) {
+    if (profile?.kind === "kids") kids += 1;
+    else adult += 1;
+  }
+  return { adult, kids };
+}
+
+/** Pode criar um perfil novo deste tipo sem passar do teto do plano? */
+export function canCreateProfileKind(
+  profiles: Array<Pick<ViewerProfile, "kind">>,
+  kind: ProfileKind,
+  status?: ProfilePlanStatus | null,
+): boolean {
+  const limits = profileLimitsForPlan(status);
+  const cap = kind === "kids" ? limits.kids : limits.adult;
+  if (cap === null) return true;
+  return countProfilesByKind(profiles)[kind] < cap;
+}
+
+/**
+ * Pode trocar o tipo deste perfil? Editar nome/avatar nunca é
+ * barrado; trocar adulto<->kids só se o resultado couber no teto
+ * (conta acima do teto que troca p/ caber é liberada).
+ */
+export function canChangeProfileKind(
+  profiles: ViewerProfile[],
+  id: string,
+  nextKind: ProfileKind,
+  status?: ProfilePlanStatus | null,
+): boolean {
+  const limits = profileLimitsForPlan(status);
+  if (limits.unlimited) return true;
+  const target = (profiles || []).find((profile) => profile.id === id);
+  if (!target || target.kind === nextKind) return true;
+  const counts = countProfilesByKind(profiles);
+  counts[target.kind] -= 1;
+  counts[nextKind] += 1;
+  return counts.adult <= (limits.adult ?? Infinity) &&
+    counts.kids <= (limits.kids ?? Infinity);
+}
 
 export const PROFILE_AVATARS: Array<{ id: string; label: string; gradient: string }> = [
   { id: "laranja", label: "Laranja", gradient: "from-orange-600 to-amber-400" },
@@ -114,8 +207,8 @@ export function sanitizeProfilesStore(raw: unknown): ProfilesStore {
   const profiles = [...byId.values()]
     .sort((a, b) =>
       a.id === DEFAULT_PROFILE_ID ? -1 : b.id === DEFAULT_PROFILE_ID ? 1 : a.createdAt - b.createdAt,
-    )
-    .slice(0, MAX_VIEWER_PROFILES);
+    );
+  // Sem corte: conta acima do teto mantém todos os perfis.
   const activeId = profiles.some((p) => p.id === obj.activeId)
     ? sanitizeProfileId(obj.activeId)
     : DEFAULT_PROFILE_ID;
@@ -220,36 +313,47 @@ function newProfileId(): string {
   return `p${Date.now().toString(36)}${rand}`.slice(0, 40);
 }
 
-export function createViewerProfile(input: {
-  name: string;
-  kind: ProfileKind;
-  avatar?: string;
-}): ViewerProfile | null {
-  // Trava por plano (Plus R$ 17 ativo ou vitalício): a UI decide pelo
-  // status vivo e mostra o card; aqui, se o cache da assinatura DESTE
-  // dono já confirma que não é Plus/vitalício, não cria nem por fora
-  // da UI. Sem cache ou cache de outra conta, não barra (a UI é quem
-  // decide com o status confirmado). Admin = vitalício.
+export function createViewerProfile(
+  input: {
+    name: string;
+    kind: ProfileKind;
+    avatar?: string;
+  },
+  liveStatus?: ProfilePlanStatus | null,
+): ViewerProfile | null {
+  const kind: ProfileKind = input.kind === "kids" ? "kids" : "adult";
+  // Trava por plano (decisão do dono 2026-12-17): base/legado/
+  // teste têm 1 perfil normal + 1 Kids, Plus tem 2 + 1 Kids;
+  // vitalício/admin sem teto. Criar
+  // exige plano pago ativo (isPremium cobre base/Plus/legado) ou
+  // vitalício — download segue Plus/vitalício, isto é só perfil.
+  // A UI decide com o status vivo e mostra a mensagem do teto;
+  // aqui, status vivo ou cache DESTE dono confirmando, barra
+  // criação direta fora da UI. Sem prova de plano, não barra por
+  // plano (a UI decide), mas o teto do base (1+Kids) é o padrão.
+  let status: ProfilePlanStatus | null = liveStatus ?? null;
   try {
-    if (!isAdminEmail(auth?.currentUser?.email)) {
+    if (isAdminEmail(auth?.currentUser?.email)) {
+      status = { ...status, isAdmin: true, isVitalicio: true };
+    } else if (!status) {
       const cached = readCachedSubscription();
       const uid = auth?.currentUser?.uid;
-      if (cached && uid && cached.uid === uid &&
-          !(cached.isVitalicio || (cached.isPlus && cached.isPremium))) {
-        return null;
-      }
+      if (cached && uid && cached.uid === uid) status = cached;
+    }
+    if (status && !(status.isVitalicio || status.isAdmin || status.isPremium)) {
+      return null;
     }
   } catch { /* cache ilegível: UI decide */ }
   const store = getProfilesStore();
-  if (store.profiles.length >= MAX_VIEWER_PROFILES) return null;
+  if (!canCreateProfileKind(store.profiles, kind, status)) return null;
   const now = Date.now();
   const profile: ViewerProfile = {
     id: newProfileId(),
-    name: (input.name || "").trim().slice(0, 24) || (input.kind === "kids" ? "Criança" : "Perfil"),
-    kind: input.kind === "kids" ? "kids" : "adult",
+    name: (input.name || "").trim().slice(0, 24) || (kind === "kids" ? "Criança" : "Perfil"),
+    kind,
     avatar: PROFILE_AVATARS.some((a) => a.id === input.avatar)
       ? (input.avatar as string)
-      : input.kind === "kids"
+      : kind === "kids"
         ? "verde"
         : "azul",
     createdAt: now,
@@ -266,11 +370,29 @@ export function createViewerProfile(input: {
 export function updateViewerProfile(
   id: string,
   patch: Partial<Pick<ViewerProfile, "name" | "kind" | "avatar">>,
+  liveStatus?: ProfilePlanStatus | null,
 ): ViewerProfile | null {
   const store = getProfilesStore();
   const targetId = sanitizeProfileId(id);
   const existing = store.profiles.find((p) => p.id === targetId);
   if (!existing) return null;
+  // Troca de tipo respeita o mesmo teto do plano (base 1+Kids,
+  // Plus 2+Kids; vitalício
+  // livre). Nome/avatar editam sempre, mesmo acima do teto.
+  let status: ProfilePlanStatus | null = liveStatus ?? null;
+  try {
+    if (isAdminEmail(auth?.currentUser?.email)) {
+      status = { ...status, isAdmin: true, isVitalicio: true };
+    } else if (!status) {
+      const cached = readCachedSubscription();
+      const uid = auth?.currentUser?.uid;
+      if (cached && uid && cached.uid === uid) status = cached;
+    }
+  } catch { /* sem prova: teto padrão do base, 1+Kids */ }
+  const nextKind: ProfileKind = targetId === DEFAULT_PROFILE_ID
+    ? "adult"
+    : patch.kind === "kids" ? "kids" : patch.kind === "adult" ? "adult" : existing.kind;
+  if (!canChangeProfileKind(store.profiles, targetId, nextKind, status)) return null;
   const now = Date.now();
   const updated: ViewerProfile = {
     ...existing,
@@ -279,7 +401,7 @@ export function updateViewerProfile(
       : existing.name,
     // O perfil padrão herda os dados legados: virar criança filtraria o
     // catálogo dele, então o tipo dele é fixo adulto.
-    kind: targetId === DEFAULT_PROFILE_ID ? "adult" : patch.kind === "kids" ? "kids" : patch.kind === "adult" ? "adult" : existing.kind,
+    kind: nextKind,
     avatar: PROFILE_AVATARS.some((a) => a.id === patch.avatar) ? (patch.avatar as string) : existing.avatar,
     updatedAt: now,
   };

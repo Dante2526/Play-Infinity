@@ -57,6 +57,29 @@ export function readActiveProfileId(storage: StorageLike | null = defaultStorage
 }
 
 /**
+ * Nome do perfil ativo neste aparelho (p/ nomear quem está tocando
+ * no limite de telas do Plus). Sem lista gravada = "Principal".
+ */
+export function readActiveProfileName(
+  storage: StorageLike | null = defaultStorage(),
+): string {
+  try {
+    const raw = storage?.getItem(PROFILES_STORAGE_KEY) ?? null;
+    if (!raw) return "Principal";
+    const parsed = JSON.parse(raw);
+    const activeId = sanitizeProfileId(parsed?.activeId);
+    const profiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+    const active = profiles.find(
+      (p: any) => p && sanitizeProfileId(p.id) === activeId,
+    );
+    const name = typeof active?.name === "string" ? active.name.trim().slice(0, 40) : "";
+    return name || "Principal";
+  } catch {
+    return "Principal";
+  }
+}
+
+/**
  * Tipo do perfil ativo ("adult" | "kids"), espelhando o fallback de
  * getActiveProfile: ativo ausente da lista = perfil padrão adulto.
  * Serve p/ detectar o aperto de restrição (adulto -> criança) sem

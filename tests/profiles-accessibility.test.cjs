@@ -41,7 +41,7 @@ const scope = loadProduction(
 const profiles = loadProduction(
   'src/services/profiles.ts',
   [
-    'MAX_VIEWER_PROFILES', 'PROFILE_AVATARS', 'defaultViewerProfile',
+    'PROFILE_LIMIT_ADULT_BASE', 'PROFILE_LIMIT_ADULT_PLUS', 'PROFILE_LIMIT_KIDS', 'PROFILE_AVATARS', 'defaultViewerProfile',
     'sanitizeProfile', 'sanitizeProfilesStore', 'mergeProfilesStores',
   ],
   {
@@ -119,7 +119,7 @@ test('merge de perfis: updatedAt vence, tombstone não ressuscita, ativo local f
   assert.equal(byId.pold, undefined);
   assert.equal(byId.pnew.name, 'João');
   assert.equal(merged.activeId, 'pkid');
-  assert.ok(merged.profiles.length <= profiles.MAX_VIEWER_PROFILES);
+  assert.equal(merged.profiles.length, 3); // sem corte confiscador
 });
 
 test('classificação TMDB: BR primeiro, US fallback, idades BR/US', () => {
