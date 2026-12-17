@@ -50,7 +50,7 @@ import {
   DownloadAvailability 
 } from "../services/downloadService";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, isKidsSafe, isMediaAvailable, normalizeGenres } from "../utils/mediaUtils";
+import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, isKidsSafe, isMediaAvailable, normalizeCatalogItem, normalizeCatalogRating, normalizeGenres } from "../utils/mediaUtils";
 import { 
   resolveCardIdentity,
   getSeasonDetails, 
@@ -393,9 +393,9 @@ export function DetailsPage({
   // resto vê o card do Plus (R$ 17) ao clicar.
   const { guardDownload, downloadGateModal } = useDownloadPlanGate();
   const [item, setItem] = useState<CatalogItem>(() => {
-    if (initialItem) return initialItem;
+    if (initialItem) return normalizeCatalogItem(initialItem);
     const found = allCatalogs.find(i => i.id === itemId || i.tmdbId === itemId);
-    if (found) return found;
+    if (found) return normalizeCatalogItem(found);
     return {
       id: itemId,
       tmdbId: itemId,
@@ -425,11 +425,11 @@ export function DetailsPage({
   // Sincronizar item e dados quando itemId ou initialItem mudarem
   useEffect(() => {
     if (initialItem) {
-      setItem(initialItem);
+      setItem(normalizeCatalogItem(initialItem));
     } else {
       const found = allCatalogs.find(i => i.id === itemId || i.tmdbId === itemId);
       if (found) {
-        setItem(found);
+        setItem(normalizeCatalogItem(found));
       } else if (itemId) {
         setItem(prev => (prev.id === itemId || prev.tmdbId === itemId ? prev : {
           id: itemId,
@@ -1166,9 +1166,10 @@ export function DetailsPage({
   const year = item.year || undefined;
   // rating mistura nota ("7,9 ★") e classificação ("16") conforme a origem:
   // cada um só aparece com o rótulo certo, e ausência não inventa "14".
-  const voteRating = item.rating && item.rating.includes('★') ? item.rating : undefined;
-  const certRating = !voteRating && item.rating && /^(L|\d{1,2})$/.test(item.rating.trim())
-    ? item.rating.trim() : undefined;
+  const normalizedRating = normalizeCatalogRating(item.rating);
+  const voteRating = normalizedRating?.includes('★') ? normalizedRating : undefined;
+  const certRating = !voteRating && normalizedRating && /^(L|\d{1,2})$/.test(normalizedRating)
+    ? normalizedRating : undefined;
   const tmdbRuntime = !isSeries && tmdbDetails?.runtime
     ? `${Math.floor(tmdbDetails.runtime / 60)}h ${String(tmdbDetails.runtime % 60).padStart(2, '0')}m`
     : isSeries && tmdbDetails?.number_of_seasons

@@ -143,7 +143,10 @@ test('calendário: data local, sem horário inventado, cache com validade/assina
 test('home: hero sem estrelas fixas/nota inventada e lançamentos esvaziam no fim do ciclo', () => {
   const home = read('src/pages/HomePage.tsx');
   assert.doesNotMatch(home, /vote_average\.toFixed\(1\)\) : 4\.8|\["Em Alta", "Destaque"\]/);
-  assert.match(home, /heroItem\.rating\.toFixed\(1\)/);
+  // Rating do hero segue o contrato CatalogItem ("6.9 ★"); number cru
+  // derrubava DetailsPage ao clicar em Mais Detalhes.
+  assert.match(home, /heroRatingValue\.toFixed\(1\)/);
+  assert.doesNotMatch(home, /rating: item\.vote_average \? Number\(item\.vote_average\.toFixed\(1\)\)/);
   assert.match(read('src/services/homeReleaseFeed.ts'), /publish\(true\)/);
   assert.doesNotMatch(read('src/pages/GlobalSearchPage.tsx'), /Mais Buscados/);
 });

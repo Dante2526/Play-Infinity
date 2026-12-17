@@ -46,6 +46,8 @@ export type CatalogItem = {
   genre_ids?: number[];
   /** Selo de áudio confirmado pelo backend; ausente/null = desconhecido, sem selo. */
   audioHint?: AudioHint | null;
+  /** Título estilizado do hero (fallback visual, sem logo oficial). */
+  logoText?: string;
 };
 
 // Set O(1) de todos os tmdb_ids disponíveis no catálogo encontrei (movies + episodes).
@@ -283,6 +285,61 @@ export function checkIsCam(title?: string, quality?: string): boolean {
   if (/(^|[^A-Z0-9])(CAM|HDCAM|HDTS|TS|TELESYNC)(?=$|[^A-Z0-9])/.test(upper)) return true;
   if (upper.includes('HOMEM-ARANHA: UM NOVO DIA') || upper.includes('HOMEM-ARANHA 4')) return true;
   return false;
+}
+
+/**
+ * Rating tem dois significados históricos no catálogo: nota TMDB
+ * (number, "6.9" ou "6.9 ★") e classificação curada ("L"/"12"/"16").
+ * O hero gravava number e DetailsPage chamava .includes() como string,
+ * derrubando a página inteira no ErrorBoundary. Normaliza na fronteira:
+ * nota vira "6.9 ★"; classificação continua sem estrela.
+ */
+export function normalizeCatalogRating(rating: unknown): string | undefined {
+  if (typeof rating === 'number' && Number.isFinite(rating) && rating > 0) {
+    return rating <= 10 ? `${rating.toFixed(1)} ★` : String(Math.round(rating));
+  }
+  if (typeof rating !== 'string') return undefined;
+  const trimmed = rating.trim();
+  if (!trimmed) return undefined;
+  if (/^(L|LIVRE|\d{1,2})$/i.test(trimmed)) return trimmed.toUpperCase();
+  const vote = trimmed.match(/^(\d+(?:[.,]\d+)?)\s*★?$/);
+  if (vote) {
+    const value = Number(vote[1].replace(',', '.'));
+    return value > 0 && value <= 10 ? `${value.toFixed(1)} ★` : undefined;
+  }
+  return trimmed.includes('★') ? trimmed : undefined;
+}
+
+/**
+ * Contrato único do item que abre detalhes. Superfícies antigas/cache
+ * podem trazer rating number, year string e description/overview em vez
+ * de synopsis; nenhum formato exibido pode derrubar DetailsPage.
+ */
+export function normalizeCatalogItem(item: any): CatalogItem {
+  const source = item && typeof item === 'object' ? item : {};
+  const rawType = String(source.type ?? source.media_type ?? source.mediaType ?? '').toLowerCase();
+  const type = rawType === 'movie'
+    ? 'movie' as const
+    : rawType === 'tv' || rawType === 'series' || source.first_air_date
+      ? 'series' as const
+      : 'movie' as const;
+  const parsedYear = Number.parseInt(String(source.year ?? source.release_date ?? source.first_air_date ?? '').slice(0, 4), 10);
+  const synopsis = [source.synopsis, source.description, source.overview]
+    .find((value) => typeof value === 'string' && value.trim()) || '';
+  return {
+    ...source,
+    id: Number(source.id ?? source.tmdbId ?? 0),
+    tmdbId: Number(source.tmdbId ?? source.id ?? 0) || undefined,
+    title: String(source.title ?? source.name ?? ''),
+    imageUrl: String(source.imageUrl ?? source.posterUrl ?? source.backdropUrl ?? ''),
+    posterUrl: source.posterUrl ?? source.imageUrl,
+    backdropUrl: source.backdropUrl,
+    type,
+    genres: normalizeGenres(source.genres),
+    synopsis,
+    year: Number.isInteger(parsedYear) && parsedYear > 1900 ? parsedYear : undefined,
+    rating: normalizeCatalogRating(source.rating),
+  } as CatalogItem;
 }
 
 export const WATCHPLAY_ANIME_IDS = [

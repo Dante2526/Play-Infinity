@@ -50,7 +50,7 @@ import {
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 import { featured, featuredCarousel, providers, releases, newest, animes, doramas, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
 import { rankMostWatched } from "../services/mostWatchedLogic";
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isMediaConfirmedDead, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isMediaConfirmedDead, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, normalizeCatalogItem } from "../utils/mediaUtils";;
 import {
   buildDisplayedLgbtItems,
   getLgbtItemKey,
@@ -265,7 +265,9 @@ export function HomePage({
           typeof parsed.timestamp === "number" &&
           Date.now() - parsed.timestamp < HERO_CACHE_TTL
         ) {
-          return parsed.items;
+          // Cache antigo tinha rating number/year string/description:
+          // normaliza na leitura p/ o clique em detalhes não quebrar.
+          return parsed.items.map((item: any) => normalizeCatalogItem(item));
         }
       }
     } catch {}
@@ -297,9 +299,9 @@ export function HomePage({
   // não passam pelo filtro de disponibilidade do fetch.
   const catalogFilter = <T,>(list: T[]): T[] =>
     kidsFilter(list).filter((item: any) => item && !isMediaConfirmedDead(item));
-  const visibleHeroItems = kidsProfile
+  const visibleHeroItems = (kidsProfile
     ? (catalogFilter(heroItems).length > 0 ? catalogFilter(heroItems) : catalogFilter(kidsContent as any[]))
-    : catalogFilter(heroItems);
+    : catalogFilter(heroItems)).map((item: any) => normalizeCatalogItem(item));
   // Se heroItems está vazio (primeira visita / cache expirou), heroItem é null
   // e o render abaixo mostra o skeleton em vez de itens hardcoded.
   const heroItem = visibleHeroItems.length > 0
@@ -1101,7 +1103,7 @@ export function HomePage({
           const validTrending = finalItems.map((item: TMDBItem) => {
             const rawTitle = (item.title || item.name || "").trim();
             const isSeries = item.media_type === 'tv' || !!item.first_air_date || !!item.name;
-            const year = (item.release_date || item.first_air_date || "").substring(0, 4) || undefined;
+            const year = Number.parseInt((item.release_date || item.first_air_date || "").substring(0, 4), 10) || undefined;
             const genres = getGenreNames(item.genre_ids || []);
 
             return {
@@ -1111,15 +1113,17 @@ export function HomePage({
               type: isSeries ? ('series' as const) : ('movie' as const),
               year,
               duration: isSeries ? "Série" : "Filme",
-              rating: item.vote_average ? Number(item.vote_average.toFixed(1)) : undefined,
+              rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : undefined,
               quality: checkIsCam(rawTitle) ? "CAM" : "HD",
               audioHint: getAudioHint(item.id, isSeries ? 'tv' : 'movie') ?? undefined,
               genres: genres.slice(0, 3),
               genre_ids: item.genre_ids || [],
               adult: item.adult === true,
               original_language: item.original_language,
+              synopsis: item.overview,
               description: item.overview,
               imageUrl: formatResponsiveBackdropUrl(item.backdrop_path),
+              backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path),
               posterUrl: formatImageUrl(item.poster_path, 'w500'),
               logoText: rawTitle.toUpperCase(),
               playerUrl: isSeries
@@ -1512,6 +1516,9 @@ export function HomePage({
   const heroRemaining = heroHistoryEntry && heroResumeTarget?.kind === 'resume'
     ? formatRemainingTime(resumeRemainingSeconds(heroHistoryEntry))
     : null;
+  const heroRatingValue = typeof heroItem?.rating === 'string' && heroItem.rating.includes('★')
+    ? Number.parseFloat(heroItem.rating)
+    : Number.NaN;
   const heroCtaLabel = heroHasResume
     ? heroItem?.type === 'series' && heroResumeTarget?.season && heroResumeTarget?.episode
       ? `${heroResumeTarget.kind === 'next-episode' ? 'Próximo' : 'Continuar'} T${heroResumeTarget.season}:E${heroResumeTarget.episode}${heroRemaining ? ` • restam ${heroRemaining}` : ''}`
@@ -1661,10 +1668,10 @@ export function HomePage({
                   <span>{heroItem.duration}</span>
                 </div>
               )}
-              {typeof heroItem?.rating === 'number' && heroItem.rating > 0 && (
+              {Number.isFinite(heroRatingValue) && heroRatingValue > 0 && (
                 <span className="flex items-center gap-1 text-orange-500 font-bold">
                   <Star className="w-4 h-4 fill-orange-500" />
-                  {heroItem.rating.toFixed(1).replace('.', ',')}
+                  {heroRatingValue.toFixed(1).replace('.', ',')}
                 </span>
               )}
             </div>
@@ -1680,7 +1687,7 @@ export function HomePage({
 
             {/* Description */}
             <p className="text-sm md:text-base lg:text-lg text-neutral-300 max-w-[90%] md:max-w-2xl leading-relaxed mb-6 md:mb-8 line-clamp-4 md:line-clamp-none">
-              {heroItem?.description}
+              {heroItem?.synopsis || (heroItem as any)?.description}
             </p>
 
             {/* Actions & Carousel Indicators */}
