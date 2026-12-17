@@ -3143,9 +3143,14 @@ export function VideoPlayerModal({
     }
     // 2. Valida origem da mensagem - estrita: apenas origem do iframe atual ou app
     if (!event.origin) return false;
-    const currentIframeOrigin = iframeRef.current?.src
-      ? new URL(iframeRef.current.src, window.location.origin).origin
-      : null;
+    // src do iframe pode ser inválido (fonte custom/legada): origem
+    // ilegível = não confiável, nunca exceção no handler de mensagens.
+    let currentIframeOrigin: string | null = null;
+    try {
+      currentIframeOrigin = iframeRef.current?.src
+        ? new URL(iframeRef.current.src, window.location.origin).origin
+        : null;
+    } catch { currentIframeOrigin = null; }
     const allowedOrigins = [
       window.location.origin,
       currentIframeOrigin,
@@ -4137,6 +4142,8 @@ export function VideoPlayerModal({
       beginEpisodeTransition, consumePreparedStartup, resolveEpisodeResumeTime,
       applyResumeTimeParam: withResumeTimeParam,
       suppressWatchedMarking: watchPartyRoleRef.current === "guest",
+      sessionProfileIdRef,
+      creditsStartSecRef: creditsMarkerRef,
       onOfflineEpisode: (targetSeason, targetEpisode) => {
         // Download local é fonte verificada: sem skeleton eterno no
         // Áudio/Servidor e sem evidência do episódio anterior.

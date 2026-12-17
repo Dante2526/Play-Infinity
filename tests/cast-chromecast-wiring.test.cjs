@@ -122,7 +122,8 @@ test('strings.xml do app sobrescreve app_id do plugin com o Default Media Receiv
 test('LivePlayerModal: abre CastModal com URL absoluta HTTPS + isLive + vídeo ativo', () => {
   const content = fs.readFileSync(liveModalPath, 'utf8');
   assert.ok(
-    /streamUrl=\{new URL\(streamUrl,\s*['"]https:\/\/play-infinity\.stream['"]\)\.href\}/.test(content),
+    /streamUrl=\{safeAbsoluteStreamUrl\(streamUrl\)\}/.test(content) &&
+    /new URL\(raw, 'https:\/\/play-infinity\.stream'\)\.href/.test(content),
     'CastModal deve receber URL absoluta (a TV busca o stream direto, sem origem do app)'
   );
   assert.ok(

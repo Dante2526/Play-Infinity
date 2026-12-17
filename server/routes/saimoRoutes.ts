@@ -306,6 +306,21 @@ export function validateSaimoPlaybackParams(
 }
 
 /**
+ * Whitelist do ?audio=: só "dub"|"leg" atravessam. Antes o valor cru da
+ * query era interpolado em <script> do wrapper (XSS refletido same-origin:
+ * audio=";payload;// quebrava a string) e poluía a chave de pin do stream.
+ * Qualquer outro valor cai no default histórico "dub".
+ */
+export function normalizeSaimoAudio(raw: unknown): "dub" | "leg" {
+  return String(raw || "").trim().toLowerCase() === "leg" ? "leg" : "dub";
+}
+
+/** Serialização segura p/ <script>: JSON + escape de "<" (anti </script>). */
+function scriptJson(value: string): string {
+  return JSON.stringify(value).replace(/</g, "\\u003c");
+}
+
+/**
  * GET /api/saimo-lookup
  * Consulta disponibilidade de título no Saimo TV VOD SQLite.
  */
@@ -561,7 +576,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
   const type = params.isTv ? "tv" : "movie";
   const season = params.season;
   const episode = params.episode;
-  const audio = String(req.query.audio || "dub").toLowerCase();
+  const audio = normalizeSaimoAudio(req.query.audio);
   const rawT = Number(req.query.t);
   const initialTime = Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
 
@@ -641,8 +656,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
   <script>
     (function() {
       var v = document.getElementById("video");
-      var streamUrl = "${streamUrl}";
-      var audioParam = "${audio}";
+      var streamUrl = ${scriptJson(streamUrl)};
+      var audioParam = ${scriptJson(audio)};
       var initialSeek = ${initialTime};
       var isHls = ${isHlsCandidate ? "true" : "false"};
       window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: isHls ? "hls" : "mp4" };
@@ -1127,7 +1142,7 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
   }
   const season = params.season;
   const episode = params.episode;
-  const audio = String(req.query.audio || "dub").toLowerCase();
+  const audio = normalizeSaimoAudio(req.query.audio);
 
   const id = Number(rawId);
   if (!Number.isInteger(id) || id < 1) {

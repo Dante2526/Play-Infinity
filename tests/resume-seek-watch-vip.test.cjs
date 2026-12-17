@@ -75,7 +75,7 @@ test('wrappers Watch/VIP tratam SEEK/SEEK_ABSOLUTE (destino do SEEK liberado)', 
 test('redirects legados preservam t em vez de descartar', () => {
   const redirects = read('server/routes/playerRedirects.ts');
   assert.match(redirects, /watchplayer-stream\?url=\$\{encodeURIComponent\(target\)\}\$\{resumeTimeParam\(t\)\}/);
-  assert.match(redirects, /myembed-stream\?id=\$\{id\}&type=tv&s=\$\{season\}&e=\$\{episode\}\$\{nameParam\}\$\{resumeTimeParam\(t\)\}/);
+  assert.match(redirects, /myembed-stream\?id=\$\{encodeURIComponent\(id\)\}&type=tv&s=\$\{season\}&e=\$\{episode\}\$\{nameParam\}\$\{resumeTimeParam\(t\)\}/);
   assert.match(read('server.ts'), /resumeT > 0 \? `&t=\$\{resumeT\}` : ""/);
 });
 

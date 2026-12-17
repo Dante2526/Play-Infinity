@@ -585,7 +585,10 @@ export function sanitizeEmbedHtml(html: string, baseUrl: string): string {
   // Hostnames já filtrados por HOSTNAME_RE; o replace de "<" é defesa extra
   // contra quebra do bloco <script>.
   const allowedHostsJson = JSON.stringify(getEmbedPlayerAllowedHosts(baseUrl)).replace(/</g, "\\u003c");
-  const searchInitJs = `window.__EMBED_SEARCH__ = ${JSON.stringify(origSearch)}; window.__EMBED_HREF__ = ${JSON.stringify(origHref)}; window.__EMBED_ALLOWED_HOSTS__ = ${allowedHostsJson};`;
+  // JSON.stringify NÃO escapa "</script>": search/href vêm da URL do embed
+  // (query do cliente) e quebravam o bloco injetado (XSS refletido).
+  const scriptJson = (v: string) => JSON.stringify(v).replace(/</g, "\\u003c");
+  const searchInitJs = `window.__EMBED_SEARCH__ = ${scriptJson(origSearch)}; window.__EMBED_HREF__ = ${scriptJson(origHref)}; window.__EMBED_ALLOWED_HOSTS__ = ${allowedHostsJson};`;
   const inject = `${baseTag}<script>${searchInitJs}\n${SANITIZER_JS}</script>`;
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => m + inject);
@@ -712,7 +715,7 @@ async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult
 
 /** Stub de fallback: o iframe navega para a URL original (sandbox ativo). */
 export function buildEmbedFallbackHtml(url: string): string {
-  const safe = JSON.stringify(url);
+  const safe = JSON.stringify(url).replace(/</g, "\\u003c");
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#000;overflow:hidden}</style></head><body><script>location.replace(${safe});</script></body></html>`;
 }
 

@@ -1,6 +1,19 @@
 import express from "express";
 import { Readable } from "stream";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
 import helmet from "helmet";
+
+// NOTA DE OPERAÇÃO (auditoria 2026-12-17): este arquivo NÃO entra no
+// payload de deploy (.github/workflows/main.yml), NÃO está no
+// ecosystem.config.cjs (só o app principal) e setup-vps.sh/watchdog.sh
+// apontam para um proxy.mjs fora do repo. As rotas equivalentes vivem no
+// servidor principal (liveStreamProxy + download com ticket). Ele só roda
+// se alguém subir manualmente (remote-package.json) — por isso as
+// correções abaixo são de contenção: sem RCE, sem SSRF, caches com teto.
+// Para fechar o proxy aberto ao subir manualmente, defina
+// REMOTE_PROXY_SECRET: aí toda URL precisa de ?sig=HMAC-SHA256(url).
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -17,18 +30,151 @@ app.use(express.json({ limit: '10kb' }));
 app.use(express.urlencoded({ extended: true, limit: '10kb' }));
 
 const liveChunkCache = new Map();
+const LIVE_CACHE_MAX = 500;
+const MIXDROP_CACHE_MAX = 500;
 
-function isPrivateOrLocalIp(hostname) {
-  return (
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname === "::1" ||
-    hostname.startsWith("10.") ||
-    hostname.startsWith("192.168.") ||
-    hostname.match(/^172\.(1[6-9]|2[0-9]|3[0-1])\./) ||
-    hostname.includes("169.254") ||
-    hostname.includes("metadata.google.internal")
+/** set com teto: purga expirados e despeja os mais antigos (ordem do Map). */
+function setBoundedCache(cache, key, value, maxEntries, expiresAtOf) {
+  const now = Date.now();
+  for (const [k, v] of cache) {
+    if (expiresAtOf(v) <= now) cache.delete(k);
+  }
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+
+function isPrivateIpAddress(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0) || (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) || a >= 240;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === "::" || lower === "::1") return true;
+    if (lower.startsWith("::ffff:")) return isPrivateIpAddress(lower.slice(7));
+    return /^(fc|fd|fe[89ab])/.test(lower) || lower.startsWith("ff");
+  }
+  return true;
+}
+
+/**
+ * Host privado/local de verdade: nome interno, IP literal em qualquer
+ * faixa reservada e hostname que RESOLVE para IP privado (DNS rebinding).
+ * A versão anterior era só prefixo textual e nem era aplicada em redirect.
+ */
+async function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "").trim();
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (!host.includes(".") && !net.isIP(host)) return true;
+  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/.test(host)) return true;
+  if (host.includes("metadata.google") || host.includes("metadata.aws") || host.includes("metadata.azure")) return true;
+  if (/^0x[0-9a-f]+(\.[0-9a-f]+)*$/i.test(host) || /^[0-9]+$/.test(host)) return true;
+  if (net.isIP(host)) return isPrivateIpAddress(host);
+  try {
+    const records = await dns.promises.lookup(host, { all: true, verbatim: true });
+    if (!records.length) return true;
+    return records.some((r) => isPrivateIpAddress(r.address));
+  } catch {
+    return true;
+  }
+}
+
+/** Valida protocolo + host público de uma URL (inicial ou de redirect). */
+async function assertPublicHttpUrl(url) {
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return !(await isPrivateOrLocalHost(url.hostname));
+}
+
+/**
+ * fetch com redirects manuais validados hop a hop: nenhum redirect pode
+ * apontar para IP privado/metadata (SSRF). Retorna null se bloqueado.
+ */
+async function fetchWithValidatedRedirects(initialUrl, options = {}, maxRedirects = 5) {
+  let current;
+  try { current = new URL(initialUrl); } catch { return null; }
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!(await assertPublicHttpUrl(current))) return null;
+    const res = await fetch(current.toString(), { ...options, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    const location = res.headers.get("location");
+    try { await res.body?.cancel(); } catch {}
+    if (!location || hop === maxRedirects) return null;
+    try { current = new URL(location, current); } catch { return null; }
+  }
+  return null;
+}
+
+/** HMAC opcional (REMOTE_PROXY_SECRET): sem segredo configurado, sem sig. */
+function proxySignature(url) {
+  const secret = process.env.REMOTE_PROXY_SECRET || "";
+  if (!secret) return "";
+  return createHmac("sha256", secret).update(String(url)).digest("hex");
+}
+function hasValidProxySignature(req, url) {
+  const expected = proxySignature(url);
+  if (!expected) return true;
+  const given = String(req.query.sig || "");
+  if (given.length !== expected.length) return false;
+  try { return timingSafeEqual(Buffer.from(given), Buffer.from(expected)); } catch { return false; }
+}
+function signedProxyParams(url) {
+  const sig = proxySignature(url);
+  return sig ? `&sig=${sig}` : "";
+}
+
+/** Leitura de texto com teto (manifesto/página de erro, nunca mídia). */
+async function readTextWithCap(res, maxBytes = 8 * 1024 * 1024) {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      throw new Error("upstream body too large");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+/**
+ * Unpacker Dean Edwards SEM executar código do upstream (mesmo contrato de
+ * server/utils/packer.ts). Antes: new Function sobre o HTML de qualquer
+ * host que contivesse "mixdrop." no nome = RCE no processo do proxy.
+ */
+function unpackDeanEdwards(html) {
+  const pm = String(html || "").match(
+    /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/
   );
+  if (!pm) return "";
+  if (pm[1].length > 512 * 1024 || pm[4].length > 256 * 1024) return "";
+  let p = pm[1].replace(/\\'/g, "'");
+  const a = Number(pm[2]);
+  let c = Number(pm[3]);
+  const k = pm[4].split("|");
+  if (!Number.isFinite(a) || a < 2 || a > 36 || !Number.isFinite(c) || c > 2000) return "";
+  while (c--) {
+    if (k[c]) p = p.replace(new RegExp(`\\b${c.toString(a)}\\b`, "g"), k[c]);
+  }
+  return p;
+}
+
+/** Host MixDrop de verdade: rótulo registrável exato (não substring). */
+function isMixdropHost(hostname) {
+  return /^(?:[a-z0-9-]+\.)*(?:mixdrop|mxdrop)\.[a-z]{2,}$/.test(String(hostname || "").toLowerCase());
 }
 
 app.get("/api/health", (req, res) => {
@@ -59,8 +205,11 @@ app.get("/api/live-stream-proxy", async (req, res) => {
       return res.status(403).send("Protocolo invalido.");
     }
 
-    if (isPrivateOrLocalIp(parsed.hostname)) {
+    if (await isPrivateOrLocalHost(parsed.hostname)) {
       return res.status(403).send("Acesso a IP privado bloqueado.");
+    }
+    if (!hasValidProxySignature(req, rawUrl.trim())) {
+      return res.status(403).send("Assinatura invalida.");
     }
 
     const isSegment = req.query.is_segment === "true" || rawUrl.includes(".ts") || rawUrl.includes(".m4s") || rawUrl.includes(".mp4");
@@ -84,43 +233,14 @@ app.get("/api/live-stream-proxy", async (req, res) => {
       headers["Referer"] = req.query.referer;
     }
 
-    let currentUrl = rawUrl;
-    let upstreamRes;
-    let redirects = 0;
-    const MAX_REDIRECTS = 5;
-
-    while (redirects < MAX_REDIRECTS) {
-      upstreamRes = await fetch(currentUrl, {
-        headers,
-        redirect: "manual",
-        signal: AbortSignal.timeout(12000)
-      });
-
-      if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
-        const location = upstreamRes.headers.get("location");
-        if (!location) break;
-
-        let nextUrl;
-        try {
-          nextUrl = new URL(location, currentUrl);
-        } catch {
-          return res.status(502).send("Location de redirecionamento invalido");
-        }
-
-        if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
-          return res.status(403).send("Protocolo invalido no redirect.");
-        }
-
-        currentUrl = nextUrl.toString();
-        redirects++;
-      } else {
-        break;
-      }
+    const upstreamRes = await fetchWithValidatedRedirects(rawUrl, {
+      headers,
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!upstreamRes) {
+      return res.status(403).send("Redirecionamento bloqueado ou falha de proxy");
     }
-
-    if (redirects >= MAX_REDIRECTS || !upstreamRes) {
-      return res.status(502).send("Muitos redirecionamentos ou falha de proxy");
-    }
+    const currentUrl = upstreamRes.url || rawUrl;
 
     if (!upstreamRes.ok) {
       return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
@@ -138,7 +258,7 @@ app.get("/api/live-stream-proxy", async (req, res) => {
     let upstreamText = null;
     if (!isSegment) {
       if (isM3U8 || rawUrl.includes("up.kiwi") || !contentType.includes("mp2t")) {
-        upstreamText = await upstreamRes.text();
+        upstreamText = await readTextWithCap(upstreamRes);
         if (upstreamText.includes("#EXTM3U")) {
           isM3U8 = true;
         }
@@ -146,7 +266,7 @@ app.get("/api/live-stream-proxy", async (req, res) => {
     }
 
     if (isM3U8) {
-      const text = upstreamText !== null ? upstreamText : await upstreamRes.text();
+      const text = upstreamText !== null ? upstreamText : await readTextWithCap(upstreamRes);
 
       // Validação estrita de M3U8: impede que erros 404 em HTML ou corpos vazios sejam repassados como 200 m3u8
       if (!text.trimStart().startsWith("#EXTM3U") && !text.includes("#EXTM3U")) {
@@ -229,7 +349,7 @@ app.get("/api/live-stream-proxy", async (req, res) => {
             try {
               const fullUri = uri.startsWith("http") ? uri : new URL(uri, finalUrl).toString();
               if (fullUri.startsWith("https://") && fullUri.includes("plutotv.net")) return `URI="${fullUri}"`;
-              return `URI="${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}&is_segment=true&kiwi=${isKiwi}"`;
+              return `URI="${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}&is_segment=true&kiwi=${isKiwi}${signedProxyParams(fullUri)}"`;
             } catch {
               return `URI="${uri}"`;
             }
@@ -241,7 +361,7 @@ app.get("/api/live-stream-proxy", async (req, res) => {
           if (fullSegUrl.startsWith("https://") && fullSegUrl.includes("plutotv.net")) return fullSegUrl;
           const isStreamManifest = lastTag === "#EXT-X-STREAM-INF";
           const segParam = isStreamManifest ? "&is_manifest=true" : "&is_segment=true";
-          return `${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(fullSegUrl)}${refererParam}${segParam}&kiwi=${isKiwi}`;
+          return `${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(fullSegUrl)}${refererParam}${segParam}&kiwi=${isKiwi}${signedProxyParams(fullSegUrl)}`;
         } catch {
           return trimmed;
         }
@@ -250,11 +370,11 @@ app.get("/api/live-stream-proxy", async (req, res) => {
       
       const rewrittenBuffer = Buffer.from(rewritten, "utf-8");
       if (rewrittenBuffer.length > 0 && rewritten.includes("#EXTM3U")) {
-        liveChunkCache.set(rawUrl, {
+        setBoundedCache(liveChunkCache, rawUrl, {
           buffer: rewrittenBuffer,
           contentType: "application/vnd.apple.mpegurl; charset=utf-8",
           expires: Date.now() + 2500
-        });
+        }, LIVE_CACHE_MAX, (v) => v.expires);
       }
 
       return res.send(rewrittenBuffer);
@@ -292,7 +412,7 @@ app.get("/api/live-stream-proxy", async (req, res) => {
         `#EXT-X-TARGETDURATION:${EXTINF_SECONDS}`,
         `#EXT-X-MEDIA-SEQUENCE:${seq}`,
         `#EXTINF:${EXTINF_SECONDS.toFixed(1)},`,
-        `${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}&is_segment=true`
+        `${baseUrl}/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}&is_segment=true${signedProxyParams(finalUrl)}`
       ].join("\n");
       return res.send(manifest);
     }
@@ -340,16 +460,9 @@ app.get("/api/live-stream-proxy", async (req, res) => {
         } catch (_) {}
       });
 
-      stream.on("data", (chunk) => {
-        if (!res.writableEnded) {
-          res.write(chunk);
-        }
-      });
-      stream.on("end", () => {
-        if (!res.writableEnded) {
-          res.end();
-        }
-      });
+      // pipe() respeita backpressure (pausa o upstream quando o cliente
+      // não drena); write() manual acumulava chunk em memória sem teto.
+      stream.pipe(res);
       return;
     } else {
       const buffer = Buffer.from(await upstreamRes.arrayBuffer());
@@ -393,11 +506,13 @@ app.get("/api/download", async (req, res) => {
     }
 
     const host = parsed.hostname.toLowerCase();
-    const isMixdrop = host.includes("mixdrop.") || host.includes("mxdrop.");
-    if (!isMixdrop) {
+    if (!isMixdropHost(host)) {
       return res.status(400).send("Apenas fontes MixDrop são suportadas para download.");
     }
 
+    if (!hasValidProxySignature(req, rawUrl)) {
+      return res.status(403).send("Assinatura invalida.");
+    }
     const fileMatch = parsed.pathname.match(/\/(?:f|e)\/([a-zA-Z0-9_-]+)/);
     const fileId = fileMatch ? fileMatch[1] : "";
     if (!fileId) {
@@ -417,7 +532,7 @@ app.get("/api/download", async (req, res) => {
       const timeoutId = setTimeout(() => controller.abort(), 15000);
 
       try {
-        const upstream = await fetch(embedUrl, {
+        const upstream = await fetchWithValidatedRedirects(embedUrl, {
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -427,17 +542,18 @@ app.get("/api/download", async (req, res) => {
         });
         clearTimeout(timeoutId);
 
+        if (!upstream) {
+          return res.status(403).send("Redirecionamento do MixDrop bloqueado.");
+        }
         if (!upstream.ok) {
           return res.status(502).send(`MixDrop retornou status ${upstream.status}`);
         }
 
-        const html = await upstream.text();
-        const packerMatch = html.match(/eval\(function\(p,a,c,k,e,d\)[\s\S]+?\}\)\)/);
-        if (!packerMatch) {
+        const html = await readTextWithCap(upstream, 2 * 1024 * 1024);
+        const unpacked = unpackDeanEdwards(html);
+        if (!unpacked) {
           return res.status(502).send("Não foi possível desembalar os dados do MixDrop.");
         }
-
-        const unpacked = new Function("return " + packerMatch[0].slice(4))();
         const wurlMatch = unpacked.match(/MDCore\.wurl\s*=\s*['"]([^'"]+)['"]/);
         const titleMatch = html.match(/<title>MixDrop - Watch ([^<]+)<\/title>/i);
 
@@ -452,11 +568,11 @@ app.get("/api/download", async (req, res) => {
           pageTitle = titleMatch[1].trim();
         }
 
-        mixdropDownloadCache.set(fileId, {
+        setBoundedCache(mixdropDownloadCache, fileId, {
           videoUrl: videoDirectUrl,
           title: pageTitle,
           expiresAt: Date.now() + 3 * 60 * 60 * 1000,
-        });
+        }, MIXDROP_CACHE_MAX, (v) => v.expiresAt);
       } catch (scrapErr) {
         clearTimeout(timeoutId);
         console.error("[MixDrop Scraper Error]:", scrapErr?.message || scrapErr);
@@ -465,7 +581,7 @@ app.get("/api/download", async (req, res) => {
     }
 
     // Nome final do arquivo
-    const finalFilename = customFilename || `${pageTitle.replace(/[^\w\s.-]/gi, "_")}.mp4`;
+    const finalFilename = customFilename.slice(0, 180) || `${pageTitle.replace(/[^\w\s.-]/gi, "_")}.mp4`;
 
     const headers = {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -487,14 +603,17 @@ app.get("/api/download", async (req, res) => {
 
     let mediaRes;
     try {
-      mediaRes = await fetch(videoDirectUrl, { headers, signal: downloadController.signal });
+      mediaRes = await fetchWithValidatedRedirects(videoDirectUrl, { headers, signal: downloadController.signal });
     } finally {
       clearTimeout(connectTimeout);
     }
 
     if (requestClosed) {
-      try { await mediaRes.body?.cancel(); } catch (_) {}
+      try { await mediaRes?.body?.cancel(); } catch (_) {}
       return;
+    }
+    if (!mediaRes) {
+      return res.status(403).send("Redirecionamento da mídia bloqueado.");
     }
 
     res.status(mediaRes.status);

@@ -445,6 +445,10 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
       window.artInstance = art;
       window.addEventListener("pagehide", function() {
+        // Intervals nomeados param no pagehide (bfcache/iframe oculto
+        // não segue varrendo/postando status do título anterior).
+        try { clearInterval(_vipStatusInterval); } catch(e) {}
+        try { clearInterval(myembedSeekStallWatchdog); } catch(e) {}
         try { if (art && art.hls) art.hls.destroy(); } catch(e) {}
       });
       try { art.volume = 1; if (art.video) art.video.volume = 1; } catch(e) {}
@@ -597,7 +601,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       setTimeout(function() { tryUnmute(); }, 1500);
       setTimeout(function() { tryUnmute(); }, 3000);
 
-      setInterval(sendStatus, 250);
+      var _vipStatusInterval = setInterval(sendStatus, 250);
 
       // Posição inicial do ?t=: aplica no metadata/canplay. SEEK do modal
       // (alvo proporcional pode diferir) cancela — quem manda é o modal,
@@ -909,7 +913,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         sendStatus();
       });
 
-      art.on("video:ended", notifyEnded);
+      // video:ended já registrado junto dos demais listeners acima —
+      // duplicar aqui emitia WATCHPLAY_VIDEO_ENDED duas vezes.
     })();
   </script>
 </body>
@@ -1176,6 +1181,13 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           }
 
           window.addEventListener("pagehide", function() {
+            // Nenhum interval do shield segue varrendo o DOM/postando
+            // status depois do pagehide (bfcache restauraria zumbi).
+            try { clearInterval(vipStreamWatchdog); } catch(e) {}
+            try { clearInterval(fastFailInterval); } catch(e) {}
+            try { clearInterval(_initialSeekPoll); } catch(e) {}
+            try { clearInterval(vipDomScanInterval); } catch(e) {}
+            try { clearInterval(vipAdScanInterval); } catch(e) {}
             try { if (window.artInstance && window.artInstance.hls) window.artInstance.hls.destroy(); } catch(e) {}
             try { if (window.__lastHlsInstance) window.__lastHlsInstance.destroy(); } catch(e) {}
           });
@@ -1227,7 +1239,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
           // Auto-elimina overlay de "Carregando" e seleciona a opção automaticamente continuamente
           var optionClicked = false;
-          setInterval(function() {
+          var vipDomScanInterval = setInterval(function() {
             try {
               var loader = document.getElementById('playerLoader') || document.querySelector('.pro-loader');
               if (loader) {
@@ -1259,7 +1271,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             } catch(e) {}
           }, 500);
 
-          setInterval(function() {
+          var vipAdScanInterval = setInterval(function() {
             try {
               const skipButtons = document.querySelectorAll('.skip-button, .vast-skip-button, [class*="skip"], [id*="skip"], [class*="close-ad"]');
               skipButtons.forEach(function(btn) { if (typeof btn.click === 'function') btn.click(); });
@@ -1388,7 +1400,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               }
             }
 
-            setInterval(checkAVHealth, 800);
+            var vipAvHealerInterval = setInterval(checkAVHealth, 800);
+            window.addEventListener('pagehide', function() { clearInterval(vipAvHealerInterval); });
           })();
 
           window.addEventListener('message', function(e) {

@@ -455,7 +455,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                   } catch(e) {}
                 }
 
-                setInterval(sendStatus, 300);
+                window.addEventListener("pagehide", function() { clearInterval(_animeStatusInterval); });
+                var _animeStatusInterval = setInterval(sendStatus, 300);
 
                 // Auto-Healer A/V Sync para Artplayer HLS
                 (function initAVSyncArtHls() {
@@ -482,7 +483,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                     }
                   }
 
-                  setInterval(function() {
+                  window.addEventListener("pagehide", function() { clearInterval(_animeAvInterval); });
+                  var _animeAvInterval = setInterval(function() {
                     var v = art.video || document.querySelector("video");
                     // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
                     // congela mesmo com o audio andando. Sem esta guarda o healer via
@@ -805,7 +807,8 @@ const resumeTimeQuery = (raw: unknown): string => {
 
                   // Incrementa o tempo segundo a segundo quando não
                   // pausado — sem teto e sem ended sintetico (acima).
-                  setInterval(function() {
+                  window.addEventListener("pagehide", function() { clearInterval(_bloggerStatusInterval); });
+                  var _bloggerStatusInterval = setInterval(function() {
                     if (!isPaused) curTime += playbackRate;
                     sendStatus();
                   }, 1000);
@@ -1121,7 +1124,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                     } catch(e) {}
                   }
 
-                  setInterval(sendStatus, 300);
+                  window.addEventListener("pagehide", function() { clearInterval(_animeStatusInterval2); });
+                  var _animeStatusInterval2 = setInterval(sendStatus, 300);
 
                   // Auto-Healer A/V Sync
                   (function initAVSyncArt2() {
@@ -1148,7 +1152,8 @@ const resumeTimeQuery = (raw: unknown): string => {
                       }
                     }
 
-                    setInterval(function() {
+                    window.addEventListener("pagehide", function() { clearInterval(_animeAvInterval2); });
+                    var _animeAvInterval2 = setInterval(function() {
                       var v = art.video || document.querySelector("video");
                       // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
                       // congela mesmo com o audio andando. Sem esta guarda o healer via

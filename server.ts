@@ -62,7 +62,11 @@ export const app = express();
 // Gzip textual (assets/JSON/HTML) antes de qualquer rota; stream e
 // manifesto nunca entram (allowlist de content-type no middleware).
 app.use(compressionMiddleware);
-app.use(subtitlesRouter);
+// subtitlesRouter NÃO monta aqui: antes ele rodava antes de helmet,
+// trust proxy e globalLimiter (/api/subtitles, /api/subtitle-file e
+// /api/voice-stt sem headers de segurança, sem teto global e com os
+// limiters próprios chaveados pelo IP do proxy, não do cliente).
+// Ele monta logo após o globalLimiter, abaixo.
 const PORT = Number(process.env.PORT || 3000);
 
 // Configuração Firebase (Backend JS SDK bypass para Firestore)
@@ -83,12 +87,33 @@ try {
   console.warn("[Firebase] Aviso: Falha ao inicializar no backend.", e);
 }
 
+// Rejeição de background (watcher/upstream) é recuperável: só loga e
+// o worker segue — derrubar por isso criaria loop de restart no PM2
+// a cada ciclo de um upstream fora do ar. Escolha nomeada.
 process.on("unhandledRejection", (reason) => {
   console.log("[Process Warning] Background promise rejection:", reason?.toString().substring(0, 50));
 });
 
+// uncaughtException = estado do processo desconhecido: manter o
+// worker vivo servindo tráfego (comportamento anterior) é o risco.
+// Encerra gracioso — para de aceitar, drena o que der em até 15s —
+// e sai com código 1 p/ o PM2 (cluster, 2 workers) recriar este
+// worker enquanto o outro segue atendendo.
+let httpServerRef: any = null;
+let fatalShutdownStarted = false;
 process.on("uncaughtException", (err) => {
-  console.log("[Process Guard] Suppressed background assertion:", err?.message);
+  console.error("[Process Guard] uncaughtException — encerrando worker p/ o PM2 recriar:", err);
+  if (fatalShutdownStarted) process.exit(1);
+  fatalShutdownStarted = true;
+  if (!httpServerRef) process.exit(1);
+  const forceExit = setTimeout(() => process.exit(1), 15000);
+  forceExit.unref();
+  try {
+    httpServerRef.close(() => process.exit(1));
+    httpServerRef.closeIdleConnections?.();
+  } catch {
+    process.exit(1);
+  }
 });
 
   // Immediate healthcheck endpoint
@@ -383,7 +408,14 @@ process.on("uncaughtException", (err) => {
 
   // Aplica limitação global a todo o servidor
   app.use(globalLimiter);
-  
+
+  // Legendas + voice-STT depois de helmet/trust proxy/globalLimiter e
+  // ANTES do dispatch /api (apiLimiter de 150/min estrangularia o
+  // subtitle-file/STT, que têm limiters próprios calibrados). O
+  // express.json de 10kb acima não toca o áudio (audio/l16 não é
+  // JSON): o express.raw do guard do STT segue recebendo o corpo cru.
+  app.use(subtitlesRouter);
+
   // Serve arquivos estáticos do frontend (precisa vir ANTES dos proxies para evitar interceptação do /assets)
   if (process.env.NODE_ENV === "production") {
     const distPath = path.join(process.cwd(), "dist");
@@ -603,14 +635,20 @@ app.use(saimoLiveRouter);
   }
   app.get(["/serie/:id/:season/:episode", "/filme/:id"], async (req, res) => {
     const { id, season, episode } = req.params;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(id || ""))) return res.status(400).send("Invalid id");
     const type = req.path.startsWith("/serie") ? "tv" : "movie";
+    const clampEp = (v: any) => Math.min(10000, Math.max(1, Math.floor(Number(v) || 1)));
     const resumeT = Math.floor(Number(req.query.t) || 0);
-    return res.redirect(`/api/myembed-stream?id=${id}&type=${type}&s=${season || 1}&e=${episode || 1}${resumeT > 0 ? `&t=${resumeT}` : ""}`);
+    return res.redirect(`/api/myembed-stream?id=${encodeURIComponent(id)}&type=${type}&s=${clampEp(season)}&e=${clampEp(episode)}${resumeT > 0 ? `&t=${resumeT}` : ""}`);
   });
 
   // Cache em memória para verificação de episódios disponíveis
   // API: Verificador em tempo real de episódios disponíveis nos servidores homologados
-  app.get(["/inc/Ajax.php", "/api/playerflix-ajax"], async (req, res) => {
+  // scraperLimiter na própria rota (fetch externo por chamada):
+  // /inc/Ajax.php está fora do dispatch /api (só tinha o global de
+  // 600/min) e /api/playerflix-ajax caía no apiLimiter de 150/min.
+  // Não entra em scrapingPrefixes p/ não contar 2x no mesmo balde.
+  app.get(["/inc/Ajax.php", "/api/playerflix-ajax"], scraperLimiter, async (req, res) => {
     try {
       // Só os parâmetros conhecidos atravessam (query crua permitia
       // injetar parâmetro arbitrário no Ajax upstream) e a chamada
@@ -706,6 +744,7 @@ app.use(saimoLiveRouter);
       } catch (e) { /* ignore */ }
       console.log("");
     });
+    httpServerRef = server;
     configureServerLifecycle(server);
     server.setTimeout(30000);
     if (process.env.APP_PROBE !== "1") {

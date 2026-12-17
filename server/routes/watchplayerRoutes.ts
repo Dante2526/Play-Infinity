@@ -1703,7 +1703,8 @@ const router = Router();
               sendPlayerStatus(v);
             }
 
-            setInterval(function() {
+            window.addEventListener("pagehide", function() { clearInterval(_watchStatusInterval); });
+            var _watchStatusInterval = setInterval(function() {
               var v = getVideoElement();
               if (v) {
                 // Rede de segurança do ?t=/restore: o autoStart pode
@@ -2034,6 +2035,7 @@ const router = Router();
                 }
               }
             }, 300);
+            window.addEventListener('pagehide', function() { clearInterval(artCheckInterval); clearInterval(autoStartTimer); clearInterval(seekStallWatchdog); });
           })();
         </script>
       `;

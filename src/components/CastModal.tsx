@@ -417,8 +417,11 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
 
     setStatusMsg("Buscando o melhor link do vídeo...");
     const directUrl = await resolveCastStreamUrl();
-    const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
-    if (!isLive && !isDirectCastUrl(absoluteDirectUrl)) {
+    // directUrl vem da resolução externa: inválido não pode estourar
+    // fora de try (modal morto sem mensagem) — cai no erro honesto abaixo.
+    let absoluteDirectUrl = "";
+    try { absoluteDirectUrl = new URL(directUrl, window.location.origin).href; } catch { absoluteDirectUrl = ""; }
+    if (!absoluteDirectUrl || (!isLive && !isDirectCastUrl(absoluteDirectUrl))) {
       setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
       return true;
     }

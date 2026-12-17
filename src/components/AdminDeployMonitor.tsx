@@ -71,6 +71,8 @@ interface VpsTelemetryData {
       memoryMb: number;
       cpuPercent: number;
       restarts: number;
+      pmId?: number | null;
+      pid?: number | null;
     }>;
   };
 }
@@ -1364,7 +1366,7 @@ export function AdminDeployMonitor() {
                   
                   return (
                     <div
-                      key={proc.name}
+                      key={`${proc.name}:${proc.pmId ?? proc.pid ?? proc.name}`}
                       className={`p-4 border rounded-2xl flex flex-col justify-between text-xs ${
                         isGhost 
                           ? "bg-red-500/10 border-red-500/30"

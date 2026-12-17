@@ -14,7 +14,8 @@
  *   POST /api/admin/server-blocks         — adiciona um block
  *   DELETE /api/admin/server-blocks/:id   — remove um block
  *
- * Auth admin: header x-admin-token (Firebase UID do Firestore "administradores")
+ * Auth admin: Firebase ID Token JWT (Authorization: Bearer ou x-admin-token)
+ * de admin com e-mail verificado — UID cru nunca é aceito.
  */
 import { Router, Request, Response } from "express";
 import fs from "fs";
@@ -181,8 +182,17 @@ function persistBlocks(): void {
 }
 
 /**
- * Verifica token de admin exigindo validação criptográfica (Firebase ID Token JWT).
- * NUNCA aceita e-mail em texto puro como token.
+ * Verifica token de admin exigindo validação criptográfica (Firebase ID
+ * Token JWT) + e-mail verificado + privilégio comprovado (claim admin,
+ * allowlist de e-mails ou doc em "administradores" do UID VERIFICADO).
+ *
+ * NUNCA aceita UID cru, e-mail em texto puro ou qualquer string como
+ * token: antes, se a verificação JWT não autorizava, o helper consultava
+ * a coleção administradores com o valor cru do header — quem soubesse/
+ * vazasse o UID de um admin (identificador, não segredo) lia a lista
+ * completa em GET /api/server-blocks sem JWT nenhum. As mutações
+ * /api/admin/* já passam pelo requireAdminAuth global do server.ts;
+ * este helper é a única barreira da listagem fora de /api/admin.
  */
 async function isAdminToken(req: Request): Promise<boolean> {
   const authHeader = req.header("authorization") || req.header("Authorization");
@@ -195,49 +205,50 @@ async function isAdminToken(req: Request): Promise<boolean> {
     token = xAdminToken.trim();
   }
 
-  if (!token) {
-    console.warn("[server-blocks] Auth falhou: token ausente");
-    return false;
-  }
+  if (!token) return false;
 
-  // Bypass apenas para scripts de deploy automatizados em ambiente não-produção
+  // Bypass apenas para a suíte de testes local (nunca em produção, onde o
+  // ecosystem fixa NODE_ENV=production). As mutações reais também exigem
+  // o requireAdminAuth global, que não tem bypass.
   if (token === "system-seed" && process.env.NODE_ENV !== "production") {
     return true;
   }
 
-  // REJEIÇÃO IMEDIATA: E-mail em texto puro NUNCA é aceito como token
-  if (token.includes("@")) {
-    console.warn("[server-blocks] Auth bloqueada: tentativa de usar e-mail como token de admin.");
-    return false;
-  }
+  // Só JWT (3 segmentos) segue: UID cru/e-mail/string qualquer morre aqui,
+  // antes de qualquer consulta ao Firestore.
+  if (token.split(".").length !== 3) return false;
 
   try {
     const { verifyFirebaseUserToken } = await import("../middlewares/requireAdminAuth");
     const verifiedUser = await verifyFirebaseUserToken(token);
-    
-    if (verifiedUser && verifiedUser.uid) {
-      const adminEmails = [
-        "naylanmoreira350@gmail.com",
-        "cbeth761@gmail.com",
-        ...(process.env.ADMIN_EMAILS || "").split(",").map(e => e.trim().toLowerCase()).filter(Boolean)
-      ];
-      const userEmail = (verifiedUser.email || "").toLowerCase().trim();
-      if (adminEmails.includes(userEmail)) {
-        return true;
-      }
+    if (!verifiedUser?.uid || !verifiedUser.emailVerified) return false;
+
+    if (verifiedUser.isAdmin) {
+      (req as any).adminUser = verifiedUser;
+      return true;
+    }
+    const adminEmails = [
+      "naylanmoreira350@gmail.com",
+      "cbeth761@gmail.com",
+      ...(process.env.ADMIN_EMAILS || "").split(",").map(e => e.trim().toLowerCase()).filter(Boolean)
+    ];
+    const userEmail = (verifiedUser.email || "").toLowerCase().trim();
+    if (userEmail && adminEmails.includes(userEmail)) {
+      (req as any).adminUser = verifiedUser;
+      return true;
     }
 
-    // Se o token for um UID válido no Firestore "administradores" via Admin SDK
+    // Doc de administradores só pelo UID extraído do JWT verificado —
+    // nunca pelo valor cru do header.
     const { getAdminDb } = await import("../firebaseAdmin");
     const adminDb = getAdminDb();
-    if (adminDb && token.length > 10 && !token.includes("@")) {
-      const docSnap = await adminDb.collection("administradores").doc(token).get();
+    if (adminDb) {
+      const docSnap = await adminDb.collection("administradores").doc(verifiedUser.uid).get();
       if (docSnap.exists) {
+        (req as any).adminUser = verifiedUser;
         return true;
       }
     }
-
-    console.warn("[server-blocks] Auth falhou: token não autorizado.");
     return false;
   } catch (err) {
     console.warn("[server-blocks] Auth check falhou com erro:", err);
@@ -299,7 +310,7 @@ router.get("/api/server-blocks", async (req: Request, res: Response) => {
 /**
  * POST /api/admin/server-blocks
  * Body: { tmdbId, serverKey, contentType, title, reason }
- * Header: x-admin-token (Firebase admin UID)
+ * Header: Authorization: Bearer <ID token> (ou x-admin-token com o mesmo JWT)
  */
 router.post("/api/admin/server-blocks", async (req: Request, res: Response) => {
   try {

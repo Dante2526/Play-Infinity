@@ -742,7 +742,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       activeDrawerEpisodeRef.current?.scrollIntoView({ block: 'center' });
     });
     return () => cancelAnimationFrame(rafId);
-  }, [showEpisodeDrawer, episode, season]);
+  }, [showEpisodeDrawer, episode, season, mediaId]);
 
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";
@@ -2162,7 +2162,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           pendingSeekProgressRef.current = null;
           userSeekSavePendingRef.current = null;
           cancelOptimisticSeek();
-          if (snap.mediaId && isValidSavePosition(snap.duration, snap.duration) && snap.duration >= 2) {
+          // Guest não grava completed: ended é do anfitrião e sujaria
+          // o Continue Assistindo do convidado (mesmo guard do save contínuo).
+          if (!watchPartyGuestRef.current && snap.mediaId && isValidSavePosition(snap.duration, snap.duration) && snap.duration >= 2) {
             confirmedPositionRef.current = { identity: snap.identity, timeSec: snap.duration, atMs: Date.now() };
             lastSavedIdentityRef.current = snap.identity;
             lastSavedTimeRef.current = snap.duration;
@@ -2466,11 +2468,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     };
   }, [sendCommand, isTrustedMessageOrigin, performSeekRecovery, syncSeekCover, setIsSeekingTransition]);
 
-  // Ao trocar de episódio/temporada, reinicia o aviso de som bloqueado E reseta muted
+  // Ao trocar de episódio/temporada/título, reinicia o aviso de som
+  // bloqueado E reseta muted. mediaId nas deps: outra série no mesmo
+  // S:E herdava o banner (e o muted) do título anterior.
   useEffect(() => {
     setAutoplayMutedBanner(false);
     setPlayerStatus((p) => ({ ...p, muted: false }));
-  }, [episode, season]);
+  }, [episode, season, mediaId]);
 
   // Gesto do usuário (clique) habilita o som que o navegador bloqueou no autoplay
   const handleEnableSound = useCallback(() => {

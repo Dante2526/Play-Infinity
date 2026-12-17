@@ -31,10 +31,24 @@ const resumeTimeParam = (raw: unknown): string => {
   return t > 0 ? `&t=${t}` : "";
 };
 
+// id entra em path/query do redirect: sem validação, "../" atravessava
+// o path upstream e "&" injetava parâmetro (type/s/e forjados) no
+// destino. Só id opaco simples (numérico ou tt...) atravessa.
+const validRedirectId = (raw: unknown): string | null => {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+};
+const clampSeasonEpisode = (raw: unknown): number => {
+  const n = Math.floor(Number(raw) || 1);
+  return Math.min(10000, Math.max(1, n));
+};
+
 router.get("/api/watchplay-proxy-iframe", async (req, res) => {
-  let { id, s, e, t } = req.query;
-  let season = parseInt(s as string) || 1;
-  let episode = parseInt(e as string) || 1;
+  let { s, e, t } = req.query;
+  const id = validRedirectId(req.query.id);
+  if (!id) return res.status(400).json({ error: "id inválido." });
+  let season = clampSeasonEpisode(s);
+  let episode = clampSeasonEpisode(e);
 
   // Episódio absoluto (>50) só vira T1 quando nenhuma temporada >1 foi
   // pedida: S3E60 é episódio real da T3, forçar T1 toca conteúdo errado.
@@ -45,14 +59,16 @@ router.get("/api/watchplay-proxy-iframe", async (req, res) => {
   // Rota legada (clientes antigos/deep links): redireciona para a abertura
   // sanitizada same-origin, a mesma que o player atual usa e o probe sonda
   // — nunca mais para o iframe externo cru.
-  const target = `https://v2.watchplay.shop/tvshow/${id}/${season}/${episode}`;
+  const target = `https://v2.watchplay.shop/tvshow/${encodeURIComponent(id)}/${season}/${episode}`;
   res.redirect(`/api/watchplayer-stream?url=${encodeURIComponent(target)}${resumeTimeParam(t)}`);
   });
 
 router.get("/api/vip-proxy-iframe", async (req, res) => {
-  let { id, s, e, name, t } = req.query;
-  let season = parseInt(s as string) || 1;
-  let episode = parseInt(e as string) || 1;
+  let { s, e, name, t } = req.query;
+  const id = validRedirectId(req.query.id);
+  if (!id) return res.status(400).json({ error: "id inválido." });
+  let season = clampSeasonEpisode(s);
+  let episode = clampSeasonEpisode(e);
 
   // Episódio absoluto (>50) só vira T1 quando nenhuma temporada >1 foi
   // pedida: S3E60 é episódio real da T3, forçar T1 toca conteúdo errado.
@@ -60,8 +76,8 @@ router.get("/api/vip-proxy-iframe", async (req, res) => {
     season = 1;
   }
 
-  const nameParam = name ? `&name=${encodeURIComponent(name as string)}` : "";
-  res.redirect(`/api/myembed-stream?id=${id}&type=tv&s=${season}&e=${episode}${nameParam}${resumeTimeParam(t)}&cb=${Date.now()}`);
+  const nameParam = typeof name === "string" && name ? `&name=${encodeURIComponent(name)}` : "";
+  res.redirect(`/api/myembed-stream?id=${encodeURIComponent(id)}&type=tv&s=${season}&e=${episode}${nameParam}${resumeTimeParam(t)}&cb=${Date.now()}`);
   });
 
   export default router;

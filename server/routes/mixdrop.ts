@@ -609,7 +609,8 @@ const router = Router();
                 } catch(e) {}
               }
 
-              setInterval(sendStatus, 300);
+              var _mixdropStatusInterval = setInterval(sendStatus, 300);
+              window.addEventListener("pagehide", function() { clearInterval(_mixdropStatusInterval); });
 
               // Auto-Healer A/V Sync para MixDrop
               (function initAVSyncMixdrop() {
@@ -636,7 +637,8 @@ const router = Router();
                   }
                 }
 
-                setInterval(function() {
+                window.addEventListener("pagehide", function() { clearInterval(_mixdropAvInterval); });
+                var _mixdropAvInterval = setInterval(function() {
                   var v = art.video || document.querySelector("video");
                   // Aba oculta/minimizada: rVFC para de disparar e totalVideoFrames
                   // congela mesmo com o audio andando. Sem esta guarda o healer via
@@ -928,7 +930,8 @@ const router = Router();
                 var noFrameTicks = 0;
                 var noFrameReported = false;
                 var freezeFatalSent = false;
-                setInterval(function() {
+                window.addEventListener("pagehide", function() { clearInterval(_mixdropFreezeInterval); });
+                var _mixdropFreezeInterval = setInterval(function() {
                   var v = vid();
                   // Aba oculta: navegador suspende a apresentacao (e pode
                   // congelar currentTime sem pausar) — nao e freeze real.

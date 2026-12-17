@@ -473,6 +473,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
   }, [castActive]);
 
+  // URL absoluta p/ o CastModal sem new URL no JSX: streamUrl vem do
+  // catálogo/custom e inválido derrubava o render inteiro (tela preta).
+  // Inválido => string vazia; o CastModal trata como sem link direto.
+  const safeAbsoluteStreamUrl = (raw: string): string => {
+    try { return new URL(raw, 'https://play-infinity.stream').href; } catch { return ''; }
+  };
+
   // Zap/troca de servidor/resolução kids: TV acompanha a URL atual.
   // Servidor embed/DASH não é transmissível: encerra o cast em vez de
   // deixar a TV no canal/servidor anterior (inclusive custom adulto).
@@ -2228,7 +2235,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       )}
       {showCastModal && !isEmbedStream && !isDashStream && (
         <CastModal onClose={() => setShowCastModal(false)} title={channel.name}
-          streamUrl={new URL(streamUrl, 'https://play-infinity.stream').href}
+          streamUrl={safeAbsoluteStreamUrl(streamUrl)}
           isLive videoElement={videoRef.current}
           onCastStarted={() => {
             setCastActive(true);

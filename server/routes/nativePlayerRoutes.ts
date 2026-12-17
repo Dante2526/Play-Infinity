@@ -81,7 +81,12 @@ router.get("/api/native-player", async (req, res) => {
       });
     }
     var resumePlayIntent = true; // PLAY durante o seek de retomada fica guardado pro seeked
+    var _nativeInitDone = false;
+    var _nativeStatusInterval = null;
     function initVideo(src) {
+      // Re-init duplicaria todos os listeners (ended/status em dobro).
+      if (_nativeInitDone) { video.src = src; return; }
+      _nativeInitDone = true;
       video.src = src;
       video.addEventListener('play', sendStatus);
       video.addEventListener('pause', sendStatus);
@@ -125,7 +130,7 @@ router.get("/api/native-player", async (req, res) => {
       video.addEventListener('error', function() {
         window.parent.postMessage({ type: 'WATCHPLAY_ERROR', reason: 'native_src_error', playerFrameUrl: window.location.href }, '*');
       });
-      setInterval(sendStatus, 1000);
+      _nativeStatusInterval = setInterval(sendStatus, 1000);
       sendStatus();
     }
 
@@ -312,7 +317,7 @@ router.get("/api/native-player", async (req, res) => {
     var lastCheckWallTime = Date.now();
     var frozenTicks = 0;
     var freezeFatalSent = false;
-    setInterval(function() {
+    var _nativeFreezeInterval = setInterval(function() {
       // Aba oculta: currentTime pode congelar sem ser freeze — reancora
       // as baselines e não conta tick (mesmo contrato dos healers A/V).
       if (typeof document !== 'undefined' && document.hidden) {
@@ -364,6 +369,11 @@ router.get("/api/native-player", async (req, res) => {
         freezeFatalSent = false;
       }
     }, 1000);
+
+    window.addEventListener('pagehide', function() {
+      clearInterval(_nativeStatusInterval);
+      clearInterval(_nativeFreezeInterval);
+    });
 
     // Comando sob demanda no console: window.playerStats()
     window.playerStats = function() {

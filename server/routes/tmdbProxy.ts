@@ -82,7 +82,12 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
         }
         return res.status(result.status).json(result.data);
       } finally {
-        _tmdbProxyInflight.delete(cacheKey);
+        // Só apaga se ainda é ESTA promise: waiter antigo apagando sem
+        // identidade removia a entrada de uma busca nova já registrada
+        // (dedupe perdido / fetch duplicado sob concorrência).
+        if (_tmdbProxyInflight.get(cacheKey) === inflight) {
+          _tmdbProxyInflight.delete(cacheKey);
+        }
       }
     } catch (err) {
       console.error("[TMDB Proxy Error]:", err);

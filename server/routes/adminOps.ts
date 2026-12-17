@@ -30,7 +30,7 @@ const PLAYBACK_PROBE_FAIL_TTL_MS = 60 * 1000;
 /** Tipo da resposta global do fetch (o `Response` deste arquivo é o do Express). */
 type FetchResponse = Awaited<ReturnType<typeof fetch>>;
 
-const ORACLE_VPS_HOST = process.env.ORACLE_VPS_HOST || "147.15.57.146";
+const ORACLE_VPS_HOST = process.env.ORACLE_VPS_HOST || ""; // sem fallback embutido: host só via env
 const ORACLE_VPS_PORT = parseInt(process.env.ORACLE_VPS_PORT || "22", 10);
 const ORACLE_VPS_USER = process.env.ORACLE_VPS_USER || "ubuntu";
 const ORACLE_HEALTH_URL = process.env.ORACLE_HEALTH_URL || "https://play-infinity.stream/api/health";
@@ -102,6 +102,9 @@ async function executeSystemOrSshCommand(command: string, timeoutMs = 25000): Pr
  */
 function executeSshCommand(command: string, timeoutMs = 25000): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
+    if (!ORACLE_VPS_HOST) {
+      return reject(new Error("ORACLE_VPS_HOST não configurado no ambiente do servidor."));
+    }
     const privateKey = getSshPrivateKey();
     if (!privateKey) {
       return reject(new Error("Chave SSH (oracle-vps.key) não encontrada no servidor."));
@@ -964,6 +967,8 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
     loadAverage: [0, 0, 0] as [number, number, number],
     pm2Processes: [] as Array<{
       name: string;
+      pmId: number | null;
+      pid: number | null;
       status: string;
       memoryMb: number;
       cpuPercent: number;
@@ -1036,16 +1041,27 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
         } catch (e) { /* ignore */ }
 
         if (pm2List.length > 0) {
-          // Remove duplicatas se existirem (pelo nome)
-          const seen = new Set();
+          // Dedup por PROCESSO (nome+pid/pm_id), nunca só pelo nome:
+          // em cluster (instances:2) os 2 workers têm o mesmo nome e
+          // dedupar por nome escondia o 2º worker da telemetria.
+          // Mesmo pid nas listas ubuntu/root = mesmo processo visto
+          // 2x; pids distintos = workers distintos, ambos exibidos.
+          const seen = new Set<string>();
           pm2List = pm2List.filter(app => {
-            const isDuplicate = seen.has(app.name);
-            seen.add(app.name);
+            const identity = app.pid
+              ? `${app.name}:pid:${app.pid}`
+              : app.pm_id !== undefined && app.pm_id !== null
+                ? `${app.name}:pm:${app.pm_id}`
+                : `${app.name}:sem-id`;
+            const isDuplicate = seen.has(identity);
+            seen.add(identity);
             return !isDuplicate;
           });
 
           vpsHardware.pm2Processes = pm2List.map((app: any) => ({
             name: app.name || "desconhecido",
+            pmId: typeof app.pm_id === "number" ? app.pm_id : null,
+            pid: typeof app.pid === "number" ? app.pid : null,
             status: app.pm2_env?.status || "offline",
             memoryMb: Math.round((app.monit?.memory || 0) / 1024 / 1024),
             cpuPercent: parseFloat((app.monit?.cpu || 0).toFixed(1)),
@@ -1638,19 +1654,25 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
           .filter(Boolean))]
       : [];
     if (normalizedTargets.length > 0) {
-      // Divide emails em chunks de 10 (limite do 'in' no firestore).
-      // E-mail gravado pode ter caixa diferente: busca normalizado e
-      // também a forma original p/ não perder quem cadastrou com maiúscula.
+      // Firestore é case-sensitive e o e-mail gravado pode ter
+      // maiúsculas (cadastro/Google): consultar por igualdade com o
+      // alvo lowercasado nunca casava esses docs e o push não chegava.
+      // Varredura com select enxuto + match normalizado dos DOIS
+      // lados cobre qualquer caixa gravada/digitada (base pequena;
+      // o push global já varre a coleção inteira do mesmo jeito).
+      const targetSet = new Set(normalizedTargets);
       const foundEmails = new Set<string>();
-      for (let i = 0; i < normalizedTargets.length; i += 10) {
-        const chunk = normalizedTargets.slice(i, i + 10);
-        const snapshot = await db.collection("usuarios").where("email", "in", chunk).get();
-        snapshot.forEach((d: any) => {
-          const em = String(d.data()?.email || "").trim().toLowerCase();
-          if (em) foundEmails.add(em);
-        });
-        collectTokensFromSnapshot(snapshot);
-      }
+      const snapshot = await db.collection("usuarios")
+        .select("email", "fcmToken", "fcmTokens", "notifPermission").get();
+      const matchedDocs: any[] = [];
+      snapshot.forEach((d: any) => {
+        const em = String(d.data()?.email || "").trim().toLowerCase();
+        if (em && targetSet.has(em)) {
+          foundEmails.add(em);
+          matchedDocs.push(d);
+        }
+      });
+      collectTokensFromSnapshot({ forEach: (fn: any) => matchedDocs.forEach(fn) });
       notFoundUsers = normalizedTargets.filter((e) => !foundEmails.has(e)).length;
     } else {
       const snapshot = await db.collection("usuarios").select("fcmToken", "fcmTokens", "notifPermission").get();

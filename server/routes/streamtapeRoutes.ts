@@ -350,7 +350,8 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         } catch(e) {}
       }
 
-      setInterval(sendStatus, 300);
+      var _streamtapeStatusInterval = setInterval(sendStatus, 300);
+      window.addEventListener("pagehide", function() { clearInterval(_streamtapeStatusInterval); });
 
       v.addEventListener("loadedmetadata", function() {
         if (!readySent) {

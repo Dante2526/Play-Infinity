@@ -114,3 +114,19 @@ export const tmdbCache = new LRUCache<string, { status: number; data: any }>({
 // (Fase 3 da refatoração; antes vivia em videoScrapers.ts).
 export const watchPlayerWorkingPrefixCache = new Map<string, { prefix: string; timestamp: number }>();
 export const WATCH_PLAYER_WORKING_PREFIX_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas em milissegundos
+export const WATCH_PLAYER_WORKING_PREFIX_MAX_ENTRIES = 1000;
+// Teto no próprio Map, não só no escritor atual (setBoundedMapEntry):
+// um .set() futuro sem bound não pode crescer sem limite num processo
+// longevo. Evicção FIFO da entrada mais antiga ao atingir o teto.
+{
+  const rawSet = watchPlayerWorkingPrefixCache.set.bind(watchPlayerWorkingPrefixCache);
+  watchPlayerWorkingPrefixCache.set = (key, value) => {
+    if (!watchPlayerWorkingPrefixCache.has(key)) {
+      while (watchPlayerWorkingPrefixCache.size >= WATCH_PLAYER_WORKING_PREFIX_MAX_ENTRIES) {
+        const oldest = watchPlayerWorkingPrefixCache.keys().next().value as string;
+        watchPlayerWorkingPrefixCache.delete(oldest);
+      }
+    }
+    return rawSet(key, value);
+  };
+}

@@ -7,6 +7,7 @@ const esbuild = require('esbuild');
 
 // Exercise the real HTTP router. Only authentication, Firestore and Asaas are
 // replaced; no real accounts, credentials or payments are used.
+process.env.NODE_ENV = 'test'; // paymentActionLimiter pula em teste (ver payments.ts)
 const nativeFetch = global.fetch;
 const originalKey = process.env.ASAAS_API_KEY;
 const originalToken = process.env.ASAAS_WEBHOOK_TOKEN;

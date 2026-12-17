@@ -256,7 +256,13 @@ export async function applyConfirmedAsaasPayment(
       }, { merge: true });
       credited = true;
     }
-    transaction.set(paymentRef, { paidApplied: true, status: currentStatus }, { merge: true });
+    // Idempotência SÓ quando o efeito foi aplicado: cobrança antiga
+    // (paidDate < asaasPaymentDate vigente) não credita agora, mas
+    // gravar paidApplied:true aqui bloqueava qualquer reprocesso
+    // futuro (ex.: âncora corrigida/reconciliação) p/ sempre.
+    if (credited) {
+      transaction.set(paymentRef, { paidApplied: true, status: currentStatus }, { merge: true });
+    }
   });
   return { credited };
 }
@@ -861,6 +867,9 @@ export async function handlePlusUpgradeDifference(args: {
 const paymentActionLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 30,
+  // Suíte local martela os 3 endpoints do mesmo IP em <1min; produção
+  // fixa NODE_ENV=production, então o teto vale onde importa.
+  skip: () => process.env.NODE_ENV === "test",
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: "Muitas tentativas. Aguarde um instante." },
@@ -868,7 +877,10 @@ const paymentActionLimiter = rateLimit({
 
 
 // Criar Assinatura e retornar link de pagamento (Seguro: Preço e userId definidos exclusivamente pelo servidor)
-router.post("/api/create-subscription", async (req, res) => {
+// paymentActionLimiter como nos irmãos reconcile/cancel: sem ele, o
+// endpoint que cria cliente/assinatura/cobrança no Asaas era o único
+// de pagamento sem teto por IP (spam de assinaturas/cobranças).
+router.post("/api/create-subscription", paymentActionLimiter, async (req, res) => {
   try {
     // 1. Autenticação mandatória: extrai e valida o token do usuário
     const authenticated = await authenticatePaymentUser(req);
@@ -912,11 +924,16 @@ router.post("/api/create-subscription", async (req, res) => {
     let currentExpiryMs = 0;
     let hadCancellation = false;
     let currentUserData: any = null;
+    // Ref ÚNICA da requisição (usuarios, ou users legado): leitura e
+    // TODAS as escritas abaixo usam ela. Escrever direto em
+    // usuarios/{uid} p/ conta legada criava doc parcial que sombreava
+    // o doc users/{uid} (perfil/histórico somem p/ o cliente).
+    let resolvedUserRef: any = null;
     try {
       const db = getAdminDb();
       if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
-      let userSnap = await db.collection("usuarios").doc(userId).get();
-      if (!userSnap.exists) userSnap = await db.collection("users").doc(userId).get();
+      resolvedUserRef = await resolveUserRef(db, userId);
+      const userSnap = await resolvedUserRef.get();
       const userData = userSnap.exists ? userSnap.data() : null;
       currentUserData = userData;
       existingSubscriptionId = typeof userData?.subscriptionId === "string" ? userData.subscriptionId : "";
@@ -1071,7 +1088,8 @@ router.post("/api/create-subscription", async (req, res) => {
         && currentUserData?.plano === "plus";
       try {
         const db = getAdminDb();
-        await db?.collection("usuarios").doc(userId).set({
+        const userRef = resolvedUserRef || (db ? await resolveUserRef(db, userId) : null);
+        await userRef?.set({
           subscriptionId: subData.id,
           // Assinatura nova/atualizada = renovação ativa de novo: a marca
           // de cancelamento anterior não pode seguir dizendo o contrário.
@@ -1094,7 +1112,8 @@ router.post("/api/create-subscription", async (req, res) => {
     } else if (hadCancellation) {
       try {
         const db = getAdminDb();
-        await db?.collection("usuarios").doc(userId).set({
+        const userRef = resolvedUserRef || (db ? await resolveUserRef(db, userId) : null);
+        await userRef?.set({
           subscriptionCancelledAt: null,
           subscriptionCancelAtPeriodEnd: false,
           cancelledSubscriptionId: null,

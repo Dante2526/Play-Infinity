@@ -128,6 +128,8 @@ export default {
     const cached = _cache.get(cacheKey);
     if (cached && cached.expires > Date.now()) {
       return new Response(cached.body, {
+        // Status original preservado: hit nunca promove erro a 200.
+        status: cached.status || 200,
         headers: {
           'Content-Type': cached.contentType,
           'X-Cache': 'HIT',
@@ -162,22 +164,30 @@ export default {
 
       const body = await upstream.text();
 
-      // Cache hit (5min, LRU 50)
-      if (_cache.size >= CACHE_MAX) {
-        const oldest = _cache.keys().next().value;
-        if (oldest) _cache.delete(oldest);
-      }
-      _cache.set(cacheKey, {
-        body,
-        contentType,
-        expires: Date.now() + CACHE_TTL,
-      });
-
       // Detecta Cloudflare challenge
       const isCFBlocked = body.includes('Attention Required') || body.includes('Just a moment');
 
+      // Só sucesso real entra no cache: erro/bloqueio cacheado voltava
+      // como 200 no hit e congelava a falha por 5min pra todo mundo.
+      if (upstream.ok && !isCFBlocked) {
+        if (_cache.size >= CACHE_MAX) {
+          const oldest = _cache.keys().next().value;
+          if (oldest) _cache.delete(oldest);
+        }
+        _cache.set(cacheKey, {
+          body,
+          contentType,
+          status: upstream.status,
+          expires: Date.now() + CACHE_TTL,
+        });
+      } else {
+        _cache.delete(cacheKey);
+        responseHeaders.set('Cache-Control', 'no-store');
+      }
+
       return new Response(body, {
-        status: upstream.status,
+        // Challenge com status 200 do upstream é bloqueio, não conteúdo.
+        status: isCFBlocked && upstream.ok ? 502 : upstream.status,
         headers: responseHeaders,
       });
     } catch (err) {

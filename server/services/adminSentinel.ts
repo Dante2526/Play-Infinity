@@ -780,7 +780,16 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
     // 2. Desvincula este token do Painel Admin caso código legado o tenha copiado
     // para `usuarios.fcmTokens` (mantendo a conta de assistir 100% separada do Painel Admin).
     if (userEmail && FieldValue?.arrayRemove) {
-      const snap = await db.collection("usuarios").where("email", "==", userEmail.toLowerCase().trim()).limit(1).get();
+      // Firestore é case-sensitive: e-mail gravado pode ter maiúscula.
+      // Busca enxuta e match normalizado dos dois lados (mesmo padrão
+      // do push segmentado em adminOps).
+      const wantedEmail = userEmail.toLowerCase().trim();
+      const allUsers = await db.collection("usuarios").select("email", "fcmToken", "fcmTokens").get();
+      const snap = { empty: true, docs: [] as any[] };
+      for (const doc of allUsers.docs) {
+        const em = doc.data()?.email;
+        if (typeof em === "string" && em.toLowerCase().trim() === wantedEmail) { snap.empty = false; snap.docs = [doc]; break; }
+      }
       if (!snap.empty) {
         const userDoc = snap.docs[0];
         const userData = userDoc.data() || {};

@@ -88,6 +88,12 @@ interface UseEpisodeNavigationOptions {
   /** Guest de watch party: navegar não marca assistido no perfil
    *  dele (título/posição são do host). */
   suppressWatchedMarking?: boolean;
+  /** Perfil dono da sessão do player: troca de perfil no meio não
+   *  marca assistido no histórico do novo perfil. */
+  sessionProfileIdRef?: { current: string };
+  /** Marcador de créditos do episódio atual: avançar já nos créditos
+   *  (antes de 95%/<60s) também é concluído — mesmo limiar da skin. */
+  creditsStartSecRef?: { current: { startSec: number | null } };
 }
 
 export function useEpisodeNavigation({
@@ -149,6 +155,8 @@ export function useEpisodeNavigation({
   applyResumeTimeParam,
   onOfflineEpisode,
   suppressWatchedMarking,
+  sessionProfileIdRef,
+  creditsStartSecRef,
 }: UseEpisodeNavigationOptions) {
 // Função para Pular Abertura (+75 segundos ou customizado)
 const handleSkipIntro = (customSeconds?: number) => {
@@ -282,8 +290,9 @@ const handleEpisodeChange = async (newEpisode: number) => {
   if (!suppressWatchedMarking && isSeries && resolvedId && newEpisode > episode && isCompletedPosition(
     lastKnownTimeRef.current,
     lastKnownDurationRef.current,
+    { creditsStartSeconds: creditsStartSecRef?.current.startSec },
   )) {
-    markEpisodeWatched(resolvedId, season, episode, true);
+    markEpisodeWatched(resolvedId, season, episode, true, sessionProfileIdRef?.current);
   }
   // Pausa imediatamente o áudio do player anterior para evitar ruído residual
   try {
@@ -360,8 +369,9 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   if (!suppressWatchedMarking && isSeries && resolvedId && newSeason > season && isCompletedPosition(
     lastKnownTimeRef.current,
     lastKnownDurationRef.current,
+    { creditsStartSeconds: creditsStartSecRef?.current.startSec },
   )) {
-    markEpisodeWatched(resolvedId, season, episode, true);
+    markEpisodeWatched(resolvedId, season, episode, true, sessionProfileIdRef?.current);
   }
   try {
     iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
