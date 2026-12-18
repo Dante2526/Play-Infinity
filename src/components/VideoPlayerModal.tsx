@@ -1358,6 +1358,21 @@ export function VideoPlayerModal({
     }
   }, [episode]);
 
+  // Sessão Saimo por título/episódio: declarada ANTES do useMemo de
+  // servidores, que lê saimoSessionRef.current.session na hora
+  // (factory do useMemo executa no render) — depois dele era TDZ e
+  // derrubava o modal inteiro (ReferenceError em produção).
+  const saimoSessionRef = useRef<{ key: string; session: string }>({ key: "", session: "" });
+  const saimoSessionKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
+  if (saimoSessionRef.current.key !== saimoSessionKey) {
+    saimoSessionRef.current = {
+      key: saimoSessionKey,
+      session: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `saimo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`,
+    };
+  }
+
   // Servidores oficiais homologados (construção pura em services/playerServers.ts, Fase 4):
   // MixDrop/WatchPlayer/VIP como fallbacks, BYSE primeiro.
   const servers: PlayerServerItem[] = useMemo((): PlayerServerItem[] => buildPlayerServers({
@@ -2466,16 +2481,6 @@ export function VideoPlayerModal({
     renewingUntil: number;
     timer: ReturnType<typeof setInterval> | null;
   }>({ lastRenewAt: null, lastRenewAttemptAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", identityAtIntent: "", renewingUntil: 0, timer: null });
-  const saimoSessionRef = useRef<{ key: string; session: string }>({ key: "", session: "" });
-  const saimoSessionKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
-  if (saimoSessionRef.current.key !== saimoSessionKey) {
-    saimoSessionRef.current = {
-      key: saimoSessionKey,
-      session: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `saimo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`,
-    };
-  }
   const resumeIdentityRef = useRef({ isOpen, error, selectedServerKey, id: 0, type: "movie" as "movie" | "tv", season, episode, name: "", audio: "dub" as "dub" | "leg", session: "", fileId: "" });
   resumeIdentityRef.current = {
     isOpen,
