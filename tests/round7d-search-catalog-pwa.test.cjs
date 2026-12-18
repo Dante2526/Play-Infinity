@@ -57,7 +57,11 @@ test('home sem fileira Kids duplicada e morto confirmado fora do catálogo', () 
   const home = read('src/pages/HomePage.tsx');
   assert.equal((home.match(/title="Animações & Família"/g) || []).length, 1);
   assert.match(home, /catalogFilter\(heroItems\)/);
-  assert.match(home, /observerCleanups/);
+  // Observer das seções em efeito próprio: cleanups coletados e todos
+  // executados no teardown (sem empilhar observer a cada snapshot).
+  assert.match(home, /const cleanups: Array<\(\) => void> = \[\];/);
+  assert.match(home, /if \(cleanup\) cleanups\.push\(cleanup\);/);
+  assert.match(home, /return \(\) => \{ for \(const cleanup of cleanups\) cleanup\(\); \};/);
 });
 
 test('update banner não recarrega com iframe do player nem após dispensar', () => {

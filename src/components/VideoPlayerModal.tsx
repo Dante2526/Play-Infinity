@@ -1,6 +1,6 @@
 import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
-import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, type ResumeOutcome } from "../services/resumeAfterPause";
+import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, renewalResponseProvesSource, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
@@ -65,7 +65,7 @@ import { isServerBlacklisted } from "../data/serverBlacklist";
 import { getDetails, resolveCardIdentity, searchMulti, TMDBDetails, Season } from "../services/tmdb";
 import { createMixdropSourceRouting } from "../services/mixdropSourceRouting";
 import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
-import { getAvailableSeasonsForSeries } from "../services/episodeAvailability";
+import { getAvailableSeasonsState } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, isPlaybackHealthExpired, ServerHealthMap } from "../services/playbackHealth";
 import { createPlayTelemetrySession, sendPlayTelemetry, sendTransitionTelemetry } from "../services/playTelemetry";
 import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, isIntentionalPausedReady, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
@@ -274,6 +274,7 @@ export function VideoPlayerModal({
   // pode aplicar — resposta tardia de título anterior não sobrescreve.
   const kidsSwitchSeqRef = useRef(0);
   const lastPlaybackRateRef = useRef(1);
+  const lastBufferingRef = useRef(false);
   const lastSeekBackRef = useRef<{ at: number; remainingSec: number } | null>(null);
   const setCountdownFrozenStable = (v: boolean) => {
     if (countdownFrozenRef.current !== v) { countdownFrozenRef.current = v; setCountdownFrozen(v); }
@@ -1135,9 +1136,12 @@ export function VideoPlayerModal({
       ...(season && season > 0 ? [season] : [])
     ]));
 
-    getAvailableSeasonsForSeries(numericId, candidates.length > 0 ? candidates : undefined).then((seasons) => {
-      if (isMounted && seasons && seasons.length > 0) {
-        setCatalogSeasons(seasons);
+    // Só temporada VERIFICADA popula a gaveta: o fallback TMDB do
+    // inconclusivo virava temporada fantasma clicável. Inconclusivo
+    // mantém null (skeleton/só a atual) e nunca apaga já provada.
+    getAvailableSeasonsState(numericId, candidates.length > 0 ? candidates : undefined).then((state) => {
+      if (isMounted && state.verified && state.seasons.length > 0) {
+        setCatalogSeasons(state.seasons);
       }
     });
     return () => {
@@ -1361,6 +1365,7 @@ export function VideoPlayerModal({
     mixdropFileIdsRef, streamtapeFileIdsRef, lastKnownTimeRef,
     connection: (typeof navigator !== 'undefined' && (navigator as any).connection) || null,
     buildBalancedMixdropUrl, buildMixdropFallbackUrl,
+    saimoSessionId: saimoSessionRef.current.session,
   }), [isSeries, isAnimeMedia, imdbId, defaultUrl, mixdropFileId, streamtapeFileId, tmdbId, resolvedId, season, episode, blockedServerKeys, effectiveMovieId, title, buildMixdropFallbackUrl, buildBalancedMixdropUrl]);
   const healthContentId = String(effectiveMovieId || tmdbId || resolvedId || '');
   const healthIdentity = `${isSeries ? 'tv' : 'movie'}:${healthContentId}:${isSeries ? `${season}:${episode}` : ''}`;
@@ -2448,6 +2453,7 @@ export function VideoPlayerModal({
   const [isResuming, setIsResuming] = useState(false);
   const resumeRef = useRef<{
     lastRenewAt: number | null;
+    lastRenewAttemptAt: number | null;
     renewedOk: boolean;
     renewInFlight: boolean;
     episodeRetried: boolean;
@@ -2456,9 +2462,20 @@ export function VideoPlayerModal({
     positionAtIntent: number;
     serverKeyAtIntent: string;
     identityAtIntent: string;
+    renewingUntil: number;
     timer: ReturnType<typeof setInterval> | null;
-  }>({ lastRenewAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", identityAtIntent: "", timer: null });
-  const resumeIdentityRef = useRef({ isOpen, error, selectedServerKey, id: 0, type: "movie" as "movie" | "tv", season, episode, name: "" });
+  }>({ lastRenewAt: null, lastRenewAttemptAt: null, renewedOk: false, renewInFlight: false, episodeRetried: false, intentAt: null, pausedMsAtIntent: 0, positionAtIntent: 0, serverKeyAtIntent: "", identityAtIntent: "", renewingUntil: 0, timer: null });
+  const saimoSessionRef = useRef<{ key: string; session: string }>({ key: "", session: "" });
+  const saimoSessionKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
+  if (saimoSessionRef.current.key !== saimoSessionKey) {
+    saimoSessionRef.current = {
+      key: saimoSessionKey,
+      session: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `saimo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`,
+    };
+  }
+  const resumeIdentityRef = useRef({ isOpen, error, selectedServerKey, id: 0, type: "movie" as "movie" | "tv", season, episode, name: "", audio: "dub" as "dub" | "leg", session: "", fileId: "" });
   resumeIdentityRef.current = {
     isOpen,
     error,
@@ -2468,6 +2485,13 @@ export function VideoPlayerModal({
     season,
     episode,
     name: title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "",
+    audio: knownServerAudio(selectedServerKey) === "leg" ? "leg" as const : "dub" as const,
+    session: saimoSessionRef.current.session,
+    fileId: (selectedServerKey === "srv_mixdrop"
+      ? mixdropFileIdsRef.current[`tv:${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`] || mixdropFileId
+      : selectedServerKey === "srv_streamtape"
+        ? streamtapeFileIdsRef.current[`tv:${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`] || streamtapeFileId
+        : "") || "",
   };
 
   const publishResumeState = useCallback((resuming: boolean, serverKey: string) => {
@@ -2507,16 +2531,19 @@ export function VideoPlayerModal({
     const r = resumeRef.current;
     const identity = resumeIdentityRef.current;
     if (!identity.isOpen || identity.error || r.renewInFlight || isOfflineMediaRef.current) return;
-    if (!pausedAtRef.current || !hasPlayedRef.current) return;
+    // Pausa antes do primeiro play (intencional, fonte pronta) também
+    // envelhece token: entra na renovação/watchdog igual à pós-play.
+    if (!pausedAtRef.current || (!hasPlayedRef.current && !hasIntentionalPause())) return;
     const now = Date.now();
     // force = intenção de retomar (hover/toque/foco no play, via evento da
     // skin): pré-aquece mesmo antes do limiar de pausa longa, respeitando
     // um cooldown curto p/ não martelar o endpoint a cada hover.
-    const forceCooldownOk = !r.lastRenewAt || now - r.lastRenewAt >= 60_000;
+    const coldSource = isLongPause(identity.selectedServerKey, now - pausedAtRef.current) && !r.renewedOk;
+    const forceCooldownOk = coldSource || !r.lastRenewAttemptAt || now - r.lastRenewAttemptAt >= 60_000;
     if (force ? !forceCooldownOk : !shouldRenewWhilePaused({
       serverKey: identity.selectedServerKey,
       pausedMs: now - pausedAtRef.current,
-      lastRenewAt: r.lastRenewAt,
+      lastRenewAt: r.lastRenewAttemptAt,
       now,
       visible: typeof document === "undefined" || document.visibilityState === "visible",
     })) return;
@@ -2524,7 +2551,9 @@ export function VideoPlayerModal({
     if (!url) return;
     const renewIdentityKey = `${identity.id}:${identity.type}:${identity.season}:${identity.episode}:${identity.selectedServerKey}`;
     r.renewInFlight = true;
-    r.lastRenewAt = now;
+    r.lastRenewAttemptAt = now;
+    // Tentativa nova invalida a prova anterior até provar de novo.
+    r.renewedOk = false;
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), 12_000);
     try {
@@ -2535,13 +2564,25 @@ export function VideoPlayerModal({
           ? { Range: "bytes=0-0" }
           : { Accept: "application/json" },
       });
-      // Manifesto/Range: só os headers importam; abortar o corpo evita
-      // baixar mídia em background.
-      try { await res.body?.cancel(); } catch { /* corpo já encerrado */ }
+      const strategy = resumeProfileFor(identity.selectedServerKey).strategy;
+      let json: unknown = null;
+      if (strategy === "resolve") {
+        json = await res.json().catch(() => null);
+      } else {
+        // Manifesto/Range: só os headers importam; abortar o corpo
+        // evita baixar mídia em background.
+        try { await res.body?.cancel(); } catch { /* corpo já encerrado */ }
+      }
       const cur = resumeIdentityRef.current;
-      if ((res.ok || res.status === 206) &&
+      // renewedOk/lastRenewAt só com PROVA da fonte (available/manifesto
+      // real) — 200 ilusório de cache morto não encurta o watchdog.
+      if (renewalResponseProvesSource({
+            strategy, status: res.status,
+            contentType: res.headers.get("content-type"), json,
+          }) &&
           `${cur.id}:${cur.type}:${cur.season}:${cur.episode}:${cur.selectedServerKey}` === renewIdentityKey) {
         r.renewedOk = true;
+        r.lastRenewAt = Date.now();
       }
     } catch {
       // Falha de aquecimento não é erro do player: o watchdog de retomada
@@ -2580,9 +2621,14 @@ export function VideoPlayerModal({
         stopResumeWatchdog();
         return;
       }
+      // Wrapper renovando (Byse até 45s): deadline estende enquanto o
+      // sinal viver — watchdog de 7-9s não preempta a renovação.
+      const effectiveDeadlineMs = r.renewingUntil > Date.now()
+        ? Math.max(deadlineMs, r.renewingUntil - (r.intentAt || Date.now()))
+        : deadlineMs;
       const decision = decideResumeWatchdog({
         elapsedMs: Date.now() - r.intentAt,
-        deadlineMs,
+        deadlineMs: effectiveDeadlineMs,
         advancedSec: lastKnownTimeRef.current - r.positionAtIntent,
         // Pausou de novo = intenção do usuário, nunca stall/fallback.
         userPausedAgain: !!pausedAtRef.current && pausedAtRef.current > (r.intentAt || 0),
@@ -2616,6 +2662,8 @@ export function VideoPlayerModal({
       void silentFallbackRef.current();
     }, 500);
   }, [publishResumeState, reportResumeTelemetry, stopResumeWatchdog]);
+  const renewWhilePausedRef = useRef(renewWhilePaused);
+  renewWhilePausedRef.current = renewWhilePaused;
   const armResumeWatchdogRef = useRef(armResumeWatchdog);
   armResumeWatchdogRef.current = armResumeWatchdog;
 
@@ -2675,7 +2723,14 @@ export function VideoPlayerModal({
       }
       if (isOfflineMediaRef.current) return;
       if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
-        armResumeWatchdogRef.current(Date.now() - pausedAtRef.current);
+        const pausedMs = Date.now() - pausedAtRef.current;
+        armResumeWatchdogRef.current(pausedMs);
+        // PLAY de qualquer superfície (PiP/MediaSession/teclado/voz)
+        // com fonte fria força renovação já — não espera o tick.
+        if (isLongPause(resumeIdentityRef.current.selectedServerKey, pausedMs) &&
+            !resumeRef.current.renewedOk) {
+          void renewWhilePausedRef.current(true);
+        }
       }
       // Seek pela skin: pending com origem = última confirmada (encadeado
       // mantém a origem); destino otimista não vira lastKnown. Seek p/
@@ -3378,6 +3433,13 @@ export function VideoPlayerModal({
         if (isFiniteSec(data.playbackRate) && data.playbackRate > 0) {
           lastPlaybackRateRef.current = data.playbackRate;
         }
+        if (typeof data.buffering === "boolean") lastBufferingRef.current = data.buffering;
+        if (data.renewing === true && resumeRef.current.intentAt) {
+          resumeRef.current.renewingUntil = Math.min(
+            resumeRef.current.intentAt + 50_000,
+            Date.now() + 10_000,
+          );
+        }
         if (data.buffering === true) clearAutoplayCandidate();
         // Autoplay bloqueado: pronto (duration/readyState) e pausado antes
         // de confirmar. Persiste AUTOPLAY_GESTURE_CONFIRM_MS p/ não piscar
@@ -3522,7 +3584,10 @@ export function VideoPlayerModal({
           // corretivo ainda sob a cobertura. WatchPlayer/VIP ignoram t:
           // pra eles o SEEK abaixo é quem garante a posição.
           const urlAlreadyCarriesTime = urlAlreadyCarriesResumeTime(
-            selectedServerKey, activeIframeUrlRef.current, target);
+            selectedServerKey, activeIframeUrlRef.current, target) &&
+            // Perto do fim o wrapper pode ignorar/zerar o ?t=: seek
+            // corretivo explícito p/ min(alvo, dur-1), nunca suprimido.
+            !(incomingDuration > 10 && target >= incomingDuration - 5);
           if (target > 2 && !pendingSeekRef.current &&
               (!hasSeekedInitialTimeRef.current || Math.abs(target - resumeTargetBeforeUpdate) > 2)) {
             hasSeekedInitialTimeRef.current = true;
@@ -4288,6 +4353,7 @@ export function VideoPlayerModal({
       hasPlayed: hasPlayedRef.current,
       durationSec: lastKnownDurationRef.current,
       playbackRate: lastPlaybackRateRef.current,
+      buffering: lastBufferingRef.current,
     }),
     // Comando da sala vai SÓ p/ o destino real: online, o iframe do
     // servidor; offline, a ponte local na window. Publicar também na

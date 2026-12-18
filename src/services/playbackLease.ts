@@ -133,7 +133,13 @@ async function currentToken(): Promise<string | null> {
   const user = auth.currentUser;
   if (!user) return lastToken;
   try {
-    const token = await user.getIdToken();
+    // getIdToken pendurado (rede/token refresh) não pode prender
+    // acquire/heartbeat/release: teto de 3s, cai p/ último token.
+    const token = await Promise.race([
+      user.getIdToken(),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("getIdToken timeout")), 3_000)),
+    ]);
     lastToken = token;
     lastTokenUid = user.uid;
     return token;
@@ -279,13 +285,21 @@ function bindLifecycle(): void {
   lifecycleBound = true;
   window.addEventListener("pagehide", () => {
     for (const session of sessions.values()) {
+      // Timer para no pagehide: heartbeat em página morta/bfcache só
+      // gastava bateria e podia readquirir lease já liberado.
+      stopHeartbeat(session);
       if (session.state === "blocked" || session.state === "revoked") continue;
       void postLease("release", session, { keepalive: true, timeoutMs: 3_000 });
       session.leaseId = null;
     }
   });
   const revive = () => {
-    for (const session of sessions.values()) void heartbeat(session);
+    for (const session of sessions.values()) {
+      if (session.state !== "blocked" && session.state !== "revoked") {
+        startHeartbeat(session);
+        void heartbeat(session);
+      }
+    }
   };
   window.addEventListener("pageshow", revive);
   document.addEventListener("visibilitychange", () => {

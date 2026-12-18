@@ -135,7 +135,7 @@ test('calendário: data local, sem horário inventado, cache com validade/assina
   // Novos episódios da home também pela data local.
   assert.doesNotMatch(read('src/services/personalRows.ts'), /options\?\.today \|\| new Date\(\)\.toISOString/);
   const picked = personal.selectNewEpisodeCandidates(
-    [{ seriesId: 1, tmdbId: 1, seasonNumber: 1, episodeNumber: 2, airDate: '2026-12-15', status: 'today' }],
+    [{ seriesId: 1, tmdbId: 1, seasonNumber: 1, episodeNumber: 2, airDate: '2026-12-15', status: 'today', sourceConfirmed: true }],
     { today: '2026-12-15', history: [], excludeKeys: new Set() },
   );
   assert.equal(picked.length, 1);

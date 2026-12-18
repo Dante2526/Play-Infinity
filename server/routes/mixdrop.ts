@@ -258,7 +258,13 @@ const router = Router();
       const season = req.query.s ? Number(req.query.s) : undefined, episode = req.query.e ? Number(req.query.e) : undefined;
       const context = id ? { id, season, episode, name: String(req.query.name || '').slice(0, 160) } : null;
       let selected: Awaited<ReturnType<typeof mixdropPool.select>> = null;
-      if (req.query.id) {
+      // Heartbeat somente-leitura: valida o fileId ATUAL (token/cache)
+      // sem preparar ticket nem selecionar outra cópia.
+      const readonlyFileId = String(req.query.fileId || '').trim();
+      if (req.query.readonly === '1' && readonlyFileId) {
+        if (!/^[a-zA-Z0-9_-]{1,100}$/.test(readonlyFileId)) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
+        rawUrl = 'https://mxdrop.top/e/' + readonlyFileId;
+      } else if (req.query.id) {
         if (!id || !Number.isInteger(id) || id < 1 || id > 9999999999 ||
             (season === undefined) !== (episode === undefined) ||
             (season !== undefined && (!Number.isInteger(season) || season < 1 || season > 999)) ||
@@ -611,7 +617,7 @@ const router = Router();
                 } catch(e) {}
               }
 
-              var _mixdropStatusInterval = setInterval(sendStatus, 300);
+              var _mixdropStatusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
               window.addEventListener("pagehide", function() { clearInterval(_mixdropStatusInterval); });
 
               // Auto-Healer A/V Sync para MixDrop

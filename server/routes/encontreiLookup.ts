@@ -70,6 +70,61 @@ export { getVizerCatalogStatus, getEncontreiCatalogStatus, getStreamtapeSources,
 
 const router = Router();
 
+// Check VIP de EPISÓDIO EXATO (tri-state): o check de temporada sonda o
+// E1 e não prova outro episódio — modo estrito (notificação) e o probe
+// E2 de temporada precisam da sonda no episódio alvo. Mesmo caminho
+// leve do check de temporada (HTML com hlsUrl, sem baixar mídia),
+// cache próprio por S:E (positivo 30min / negativo 5min; inconclusivo
+// 401/403/429/5xx/timeout não cacheia ausência).
+const vipEpisodeCache = new Map<string, { ok: boolean; timestamp: number }>();
+const vipEpisodeInFlight = new Map<string, Promise<boolean | null>>();
+export function checkVipEpisodeState(
+  tmdbId: number,
+  season: number,
+  episode: number,
+): Promise<boolean | null> {
+  const key = `${tmdbId}:${season}:${episode}`;
+  const cached = vipEpisodeCache.get(key);
+  if (cached && Date.now() - cached.timestamp < (cached.ok ? 30 * 60 * 1000 : 5 * 60 * 1000)) {
+    return Promise.resolve(cached.ok);
+  }
+  const existing = vipEpisodeInFlight.get(key);
+  if (existing) return existing;
+  const job = (async (): Promise<boolean | null> => {
+    try {
+      const port = process.env.PORT || 3000;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      try {
+        const res = await fetch(
+          `http://localhost:${port}/api/myembed-stream?id=${tmdbId}&type=tv&s=${season}&e=${episode}`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+            return null;
+          }
+          setBoundedMapEntry(vipEpisodeCache, key, { ok: false, timestamp: Date.now() }, 1000);
+          return false;
+        }
+        const { text: html, exceeded } = await readTextWithCap(res, 1024 * 1024);
+        if (exceeded) return null;
+        const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
+        setBoundedMapEntry(vipEpisodeCache, key, { ok, timestamp: Date.now() }, 1000);
+        return ok;
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    if (vipEpisodeInFlight.get(key) === job) vipEpisodeInFlight.delete(key);
+  });
+  vipEpisodeInFlight.set(key, job);
+  return job;
+}
+
 // Cache de temporadas verificadas em memória
 // Apenas para PROBES (seasons não presentes no catálogo). Seasons do catálogo
 // são sempre derivadas live do índice em memória — nunca cached.
@@ -161,10 +216,10 @@ router.get("/api/series-seasons-available", async (req, res) => {
     if (req.query.candidate_seasons) {
       // Teto na lista: string gigante virava split/parse sem limite e
       // seasons absurdas iam crus para as URLs de probe.
-      candidateSeasons = [...new Set(String(req.query.candidate_seasons).slice(0, 512)
+      candidateSeasons = [...new Set(String(req.query.candidate_seasons).slice(0, 1024)
         .split(",")
         .map(n => Number(n.trim()))
-        .filter(n => Number.isInteger(n) && n >= 1 && n <= 999))].slice(0, 50);
+        .filter(n => Number.isInteger(n) && n >= 1 && n <= 999))].slice(0, 100);
     }
     if (candidateSeasons.length === 0) {
       candidateSeasons = [1];
@@ -193,10 +248,14 @@ router.get("/api/series-seasons-available", async (req, res) => {
       new Set([...vizerSeasons, ...encontreiSeasons])
     ).sort((a, b) => a - b);
 
-    // Seasons que precisam de probe network (estão em candidates mas NÃO em catálogo)
+    // Seasons que precisam de probe network (estão em candidates mas NÃO
+    // em catálogo): TODAS as candidatas — o slice(0,4) escondia a
+    // temporada nova de série longa (candidatas fora do catálogo além
+    // da 4ª nunca eram sondadas). Concorrência/deadline abaixo seguram
+    // o custo; a lista de candidatas já vem com teto na entrada.
     const seasonsToProbe = candidateSeasons.filter(
       s => !catalogSeasons.includes(s)
-    ).slice(0, 4);
+    );
 
     // Cache só pra probes (TTL 20min)
     const probeCacheKey = `${tmdbId}:probe:${seasonsToProbe.join(",")}`;
@@ -211,25 +270,25 @@ router.get("/api/series-seasons-available", async (req, res) => {
 
     // Sonda network só pras seasons que não estão no catálogo e não estão em cache
     if (!probeCached && seasonsToProbe.length > 0) {
-      const probeSeason = async (season: number): Promise<boolean> => {
-        // 0. Sonda Encontrei.me Live (Prioritário: links MixDrop/StreamTape com Cookie autenticado na VPS)
+      // Sonda UM episódio nos provedores homologados (Encontrei live,
+      // VIP exato, WatchPlayer com stream real).
+      const probeEpisode = async (season: number, episode: number): Promise<boolean> => {
         try {
           if (process.env.ENCONTREI_COOKIE) {
-            const encLive = await resolveEncontreiEpisode(tmdbId, season, 1);
+            const encLive = await resolveEncontreiEpisode(tmdbId, season, episode);
             if (encLive && (encLive.mixdrop || encLive.streamtape || encLive.doodstream)) {
               return true;
             }
           }
         } catch {}
-
-        // 1. Sonda VIP Player (Dublado PT-BR homologado, mais rápido)
         try {
-          const vipOk = await checkVipSeason(tmdbId, season);
+          const vipOk = episode === 1
+            ? await checkVipSeason(tmdbId, season)
+            : (await checkVipEpisodeState(tmdbId, season, episode)) === true;
           if (vipOk) return true;
         } catch {}
-        // 2. Sonda WatchPlayer (Oficial homologado — valida o .m3u8 real para evitar falso positivo em casca HTML 200)
         try {
-          const wpUrl = `https://v2.watchplay.shop/tvshow/${tmdbId}/${season}/1`;
+          const wpUrl = `https://v2.watchplay.shop/tvshow/${tmdbId}/${season}/${episode}`;
           const controller = new AbortController();
           const t = setTimeout(() => controller.abort(), 2500);
           const wpRes = await fetch(wpUrl, {
@@ -248,36 +307,41 @@ router.get("/api/series-seasons-available", async (req, res) => {
             try { await wpRes.body?.cancel(); } catch {}
           }
         } catch {}
-        // 3. Sonda Vizer Live (MixDrop Dublado)
-        try {
-          const vizerOk = await checkVizerSeason(tmdbId, season);
-          if (vizerOk) return true;
-        } catch {}
-        // Só provedores homologados são sondados.
         return false;
       };
 
-      // Timeout da corrida NÃO é prova de ausência: antes o [] do
-      // timeout entrava no cache por 5min e escondia a temporada mesmo
-      // com os probes terminando OK logo depois (resultado descartado).
+      const probeSeason = async (season: number): Promise<boolean> => {
+        // E1 primeiro (caso comum); Vizer lista a temporada inteira.
+        if (await probeEpisode(season, 1)) return true;
+        try {
+          if (await checkVizerSeason(tmdbId, season)) return true;
+        } catch {}
+        // Antes de reprovar a temporada, sonda o episódio SEGUINTE:
+        // temporada cuja fonte começa no E2 (E1 ausente/dublado
+        // atrasado) era escondida pela sonda só-E1.
+        return probeEpisode(season, 2);
+      };
+
+      // Todas as candidatas com concorrência limitada e deadline:
+      // timeout NÃO é prova de ausência — usa os positivos já
+      // concluídos e não cacheia o resultado parcial.
+      const completed = new Map<number, boolean>();
+      const deadlineMs = Math.min(15000, 5500 + seasonsToProbe.length * 750);
       let probeTimedOut = false;
       let probeTimer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<{ season: number; available: boolean }[]>((resolve) => {
-        probeTimer = setTimeout(() => { probeTimedOut = true; resolve([]); }, 5500);
+      const timeoutPromise = new Promise<void>((resolve) => {
+        probeTimer = setTimeout(() => { probeTimedOut = true; resolve(); }, deadlineMs);
       });
-      const probes = await Promise.race([
-        Promise.all(
-          seasonsToProbe.map(async (s) => ({
-            season: s,
-            available: await probeSeason(s),
-          }))
-        ),
-        timeoutPromise
+      await Promise.race([
+        mapWithConcurrency(seasonsToProbe, 4, async (season) => {
+          completed.set(season, await probeSeason(season).catch(() => false));
+        }),
+        timeoutPromise,
       ]);
       clearTimeout(probeTimer);
-      probedSeasons = probes.filter(p => p.available).map(p => p.season);
+      probedSeasons = seasonsToProbe.filter((s) => completed.get(s) === true);
 
-      if (!probeTimedOut) {
+      if (!probeTimedOut && completed.size === seasonsToProbe.length) {
         setBoundedMapEntry(_verifiedSeasonsCache, probeCacheKey, {
           timestamp: Date.now(),
           seasons: probedSeasons,
@@ -333,6 +397,10 @@ router.all("/api/check-playable-batch", async (req, res) => {
     applyCatalogOverlay();
     const queryIds = typeof req.query.ids === "string" ? req.query.ids.split(",") : undefined;
     const items = normalizeBatchItems(req.body?.items, req.body?.ids ?? queryIds);
+    // Modo estrito (notificação de episódio novo): só o episódio EXATO
+    // confirma e dá áudio. Sem ele, o catálogo mantém o comportamento
+    // atual (temporada listada confirma a série p/ fileiras/busca).
+    const exactEpisode = req.body?.exactEpisode === true || req.query.exact_episode === "1";
     const saimoStore = getSaimoStore();
 
     const confirmed = new Map<string, BatchConfirmedItem>();
@@ -369,7 +437,11 @@ router.all("/api/check-playable-batch", async (req, res) => {
         // se o episódio exato ainda não chegou (dublagem atrasada); sem alvo
         // (1x1) mantém o legado: qualquer temporada indexada confirma.
         // Com alvo, temporada antiga indexada NÃO confirma a nova.
+        // MODO ESTRITO: temporada listada (Vizer/Encontrei/Saimo/
+        // AniDigital) NUNCA confirma — só entrada/presença do episódio
+        // exato acima (índice S:E, Saimo findEpisode, presença exata).
         const seasonListed = (index: { get(id: number): number[] | undefined; has(id: number): boolean }) => {
+          if (exactEpisode) return false;
           const seasons = index.get(item.id);
           if (Array.isArray(seasons) && seasons.includes(season)) return true;
           return season === 1 && episode === 1 && index.has(item.id);
@@ -388,10 +460,21 @@ router.all("/api/check-playable-batch", async (req, res) => {
 
     // Mesma série pode vir com alvos S/E distintos: a resposta mantém um
     // item por tipo:id, fundindo servidores/áudio das confirmações.
-    const confirm = (type: BatchType, id: number, evidence: PresenceEvidence) => {
-      const previous = confirmed.get(`${type}:${id}`);
+    // No modo estrito a chave inclui S:E e o item devolve season/episode:
+    // confirmação do E3 nunca pode ser lida como confirmação do E4.
+    const confirm = (type: BatchType, item: BatchItemInput, evidence: PresenceEvidence) => {
+      const season = item.season ?? 1;
+      const episode = item.episode ?? 1;
+      const key = exactEpisode && type === "tv" ? `${type}:${item.id}:${season}:${episode}` : `${type}:${item.id}`;
+      const previous = confirmed.get(key);
       const merged = previous ? mergeEvidence(previous, evidence) : evidence;
-      confirmed.set(`${type}:${id}`, { id, type, audio: merged.audio, servers: merged.servers });
+      confirmed.set(key, {
+        id: item.id,
+        type,
+        audio: merged.audio,
+        servers: merged.servers,
+        ...(exactEpisode && type === "tv" ? { season, episode } : {}),
+      } as BatchConfirmedItem);
     };
 
     for (const item of items) {
@@ -400,7 +483,7 @@ router.all("/api/check-playable-batch", async (req, res) => {
       for (const type of types) {
         const evidence = localEvidence(item, type);
         if (evidence.inIndex) {
-          confirm(type, item.id, evidence);
+          confirm(type, item, evidence);
           found = true;
         }
       }
@@ -415,7 +498,11 @@ router.all("/api/check-playable-batch", async (req, res) => {
       // VIP/Watch são dublados PT-BR (mesma evidência dos hints).
       // Tri-state: null = inconclusivo (403/timeout) — não confirma e
       // não cacheia ausência (PlayableProbeCache ignora inconclusive).
-      const vipSeason = () => checkVipSeasonState(item.id, item.season ?? 1).catch(() => null);
+      // Estrito: VIP sonda o episódio EXATO (a sonda de temporada é o
+      // E1 e devolvia "dublado" p/ episódio que o VIP nem tem).
+      const vipSeason = () => (exactEpisode
+        ? checkVipEpisodeState(item.id, item.season ?? 1, item.episode ?? 1)
+        : checkVipSeasonState(item.id, item.season ?? 1)).catch(() => null);
       const vipMovie = () => checkVipMovieState(item.id).catch(() => null);
       const watchMovie = () => checkWatchPlayerMovieState(item.id).catch(() => null);
       if (item.type === "tv") {
@@ -438,9 +525,12 @@ router.all("/api/check-playable-batch", async (req, res) => {
 
     await mapWithConcurrency(unverified.slice(0, BATCH_PROBE_MAX), BATCH_PROBE_CONCURRENCY, async (item) => {
       const outcome = await _playableProbeCache.run(
-        getProbeCacheKey(item.id, item.type, item.season, item.episode), () => probeOne(item),
+        // Cache estrito separado: positivo de temporada (catálogo) não
+        // confirma episódio exato, nem o contrário envenena o catálogo.
+        getProbeCacheKey(item.id, item.type, item.season, item.episode) + (exactEpisode ? ":exact" : ""),
+        () => probeOne(item),
       );
-      if (outcome.playable) confirm(outcome.type, item.id, outcome);
+      if (outcome.playable) confirm(outcome.type, item, outcome);
     });
 
     const confirmedItems = [...confirmed.values()];
@@ -469,7 +559,11 @@ router.get("/api/available-tmdb-ids", (req, res) => {
     const dead = readDeadSourceIds();
     // Hash do conteúdo, não só tamanhos: trocar um morto por outro com o
     // mesmo total servia 304 com a lista velha (morto de volta / vivo fora).
-    const etag = `"${snapshot.version}-${buildSnapshotVersion(dead.deadMovieIds, dead.deadSeriesIds)}"`;
+    const audioVersion = buildSnapshotVersion(
+      Object.keys(snapshot.audioHints || {}).map((k) => Number(k.split(":")[1]) || 0),
+      Object.values(snapshot.audioHints || {}).map((v) => (v === "dub" ? 1 : 2)),
+    );
+    const etag = `"${snapshot.version}-${buildSnapshotVersion(dead.deadMovieIds, dead.deadSeriesIds)}-${audioVersion}"`;
     res.setHeader("ETag", etag);
     res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
     if (req.headers["if-none-match"] === etag) return res.status(304).end();
@@ -478,6 +572,7 @@ router.get("/api/available-tmdb-ids", (req, res) => {
       seriesIds: snapshot.seriesIds,
       deadMovieIds: dead.deadMovieIds,
       deadSeriesIds: dead.deadSeriesIds,
+      audioHints: snapshot.audioHints || {},
       updatedAt: snapshot.updatedAt,
       version: snapshot.version,
     });

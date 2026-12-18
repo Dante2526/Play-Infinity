@@ -283,6 +283,15 @@ export interface AnidigitalSearchResult {
 
 export type AnidigitalFailureKind = HttpFailureKind;
 
+export interface AnidigitalIdentity {
+  name: string;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  audio: "dub" | "leg";
+  tmdbId?: number;
+}
+
 export interface AnidigitalResolution {
   m3u8?: string;
   title?: string;
@@ -340,6 +349,15 @@ export function isAnidigitalUrlDead(url: string): boolean {
   const until = deadUrlShared.get(url);
   return typeof until === "number" && until > Date.now();
 }
+// Identidade por m3u8 (p/ proxy re-resolver manifesto morto): o hit do
+// catálogo SQLite não passa pelo cache de resolução, então o mapa é a
+// única ponte URL -> título/episódio/áudio.
+const identityByUrlShared = createSharedFileCache<AnidigitalIdentity>({
+  name: "anidigital-identity-by-url.json",
+  maxEntries: 1000,
+  validate: (value): value is AnidigitalIdentity =>
+    !!value && typeof value === "object" && typeof (value as AnidigitalIdentity).name === "string",
+});
 const anidigitalBreaker = createProviderCircuitBreaker();
 const inFlight = new Map<string, Promise<AnidigitalResolution>>();
 
@@ -362,11 +380,20 @@ export function clearAnidigitalCache(): void {
  * Retorna quantas resoluções caíram.
  */
 export function invalidateAnidigitalByMediaUrl(mediaUrl: string, status?: number): number {
-  if (status !== undefined && ![401, 403, 404, 410].includes(status)) return 0;
+  return invalidateAnidigitalIdentitiesByMediaUrl(mediaUrl, status).removed;
+}
+
+/** Como acima + identidade p/ o proxy re-resolver e servir o novo. */
+export function invalidateAnidigitalIdentitiesByMediaUrl(
+  mediaUrl: string,
+  status?: number,
+): { removed: number; identity: AnidigitalIdentity | null } {
+  if (status !== undefined && ![401, 403, 404, 410].includes(status)) return { removed: 0, identity: null };
   const target = String(mediaUrl || "").trim();
-  if (!target) return 0;
+  if (!target) return { removed: 0, identity: null };
   let targetUrl: URL | null = null;
-  try { targetUrl = new URL(target); } catch { return 0; }
+  try { targetUrl = new URL(target); } catch { return { removed: 0, identity: null }; }
+  const identity = identityByUrlShared.get(target) || null;
   deadUrlShared.set(target, Date.now() + ANIDIGITAL_DEAD_TTL_MS, Date.now() + ANIDIGITAL_DEAD_TTL_MS);
   let removed = 0;
   for (const key of [...resolutionCache.keys()]) {
@@ -388,7 +415,7 @@ export function invalidateAnidigitalByMediaUrl(mediaUrl: string, status?: number
       removed++;
     }
   }
-  return removed;
+  return { removed, identity };
 }
 
 /** Invalida o token de busca cacheado (ex.: 401/403 = token morto). */
@@ -994,6 +1021,20 @@ function resolveByTmdbId(
   }
 }
 
+function recordAnidigitalIdentity(m3u8: string | undefined, opts: AnidigitalResolveOptions): void {
+  if (!m3u8 || !opts.name) return;
+  try {
+    identityByUrlShared.set(m3u8, {
+      name: opts.name,
+      type: opts.type,
+      season: opts.season,
+      episode: opts.episode,
+      audio: opts.audio === "leg" ? "leg" : "dub",
+      tmdbId: opts.tmdbId,
+    }, Date.now() + RESOLVE_TTL_OK);
+  } catch { /* mapa é best-effort */ }
+}
+
 export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): Promise<AnidigitalResolution> {
   // ---- SQLite-first: se tmdb_id disponível, consulta o catálogo antes do live search ----
   // force/refresh fura o hit do catálogo e re-resolve no site; catálogo
@@ -1010,13 +1051,17 @@ export async function resolveAnidigitalStream(opts: AnidigitalResolveOptions): P
       sqliteWantAudio,
       (opts.name || "").trim() || undefined
     );
-    if (catalog && !opts.force && !catalog.catalogStale) return catalog.hit;
+    if (catalog && !opts.force && !catalog.catalogStale) {
+      recordAnidigitalIdentity(catalog.hit.m3u8, opts);
+      return catalog.hit;
+    }
     if (catalog && !opts.force && catalog.catalogStale) staleCatalogHit = catalog.hit;
     // senão: cai pro live search abaixo (fallback)
   }
 
   const live = await resolveAnidigitalLive(opts);
   if (live.m3u8) {
+    recordAnidigitalIdentity(live.m3u8, opts);
     // Live acabou de entregar esta URL: limpa marca de morta anterior.
     if (isAnidigitalUrlDead(live.m3u8)) deadUrlShared.delete(live.m3u8);
     return live;
@@ -1362,7 +1407,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     capturePlaybackPrefs();
     var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
     var dur = Number(v.duration) || 0;
-    if (dur > 10 && pos >= dur - 5) pos = 0;
+    if (dur > 10 && pos >= dur - 5) pos = Math.min(pos, dur - 1);
     initialSeek = pos > 0 ? pos : 0;
     appliedInitial = false;
     try { if (hls) hls.destroy(); } catch(e) {}
@@ -1434,7 +1479,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
       appliedInitial = true;
       var dur = Number(v.duration) || 0;
-      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? Math.min(initialSeek, dur - 1) : initialSeek;
       if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
       try { v.currentTime = safeTarget; } catch(e) {}
     }
@@ -1466,7 +1511,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     } catch(e) {}
   }
 
-  statusInterval = setInterval(sendStatus, 300);
+  statusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
 
   v.addEventListener("loadedmetadata", applySeek);
   v.addEventListener("canplay", function() {

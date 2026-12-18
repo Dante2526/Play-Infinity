@@ -103,7 +103,7 @@ test('1: cast Live observável, pausa local, zap recarrega, embed encerra', () =
   assert.match(modal, /videoElement\?\.pause\(\)/);
   assert.match(modal, /onCastStarted\?\./);
   const live = read('src/components/LivePlayerModal.tsx');
-  assert.match(live, /reloadCastMedia\(\{ url: absoluteUrl, title: channel\.name, isLive: true \}\)/);
+  assert.match(live, /reloadCastMedia\(\{ url: absoluteUrl, title: channel\.name, isLive: true, autoplay:/);
   assert.match(live, /castActive && !isMiniPlayer/);
   assert.match(live, /Transmitindo para a TV/);
   assert.match(live, /isEmbedStream \|\| isDashStream \|\| !streamUrl/);

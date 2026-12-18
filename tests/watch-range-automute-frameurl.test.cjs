@@ -41,7 +41,11 @@ test("byse: replay pós-fim não renova pro fim; seek deferido rearma", () => {
   const s = read("server/services/byse/core.ts");
   assert.match(s, /pausedPosition >= v\.duration - 5/);
   assert.match(s, /addEventListener\("ended"[\s\S]{0,300}pausedAt = null; pausedPosition = 0/);
-  assert.match(s, /d\.type === "SEEK_ABSOLUTE"[\s\S]{0,200}pausedAt = null; pausedPosition = d\.time/);
+  // Pausa longa: seek com desiredPaused NÃO limpa pausedAt (senão o
+  // resume renovava pro fim); só atualiza a posição pausada. Sem
+  // pausa desejada, limpa. Mesmo contrato no SEEK.
+  assert.match(s, /d\.type === "SEEK_ABSOLUTE"[\s\S]{0,300}if \(!desiredPaused\) pausedAt = null; pausedPosition = d\.time/);
+  assert.match(s, /d\.type === "SEEK" &&[\s\S]{0,300}if \(!desiredPaused\) pausedAt = null; pausedPosition = d\.targetTime/);
   assert.ok((s.match(/appliedInitial = false/g) || []).length >= 3); // declaração + SEEK + SEEK_ABSOLUTE
   assert.match(s, /initialSeek >= 0/);
 });

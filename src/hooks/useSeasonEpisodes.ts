@@ -57,10 +57,6 @@ export function useSeasonEpisodes({
   const offlineEpisodesThisSeason = offlineIndex[season] || [];
 
   const availableSeasons = useMemo(() => {
-    const tmdbList = (seriesDetails?.seasons || [])
-      .filter(s => s.season_number > 0 && s.episode_count > 0)
-      .map(s => s.season_number);
-
     // Se o usuário abriu uma temporada específica (ex: T4 do Continue Assistindo ou da DetailsPage),
     // ela deve ser mantida como candidata legítima para evitar reset prematuro para T1
     const requestedSeasons = [
@@ -69,16 +65,20 @@ export function useSeasonEpisodes({
     ];
 
     if (catalogSeasons && catalogSeasons.length > 0) {
-      // Mostra APENAS temporadas verificadas no catálogo (não combina com TMDB)
-      // Mas mantém as solicitadas pelo usuário (initialSeason/season) caso o catálogo ainda não tenha carregado
-      const verifiedOnly = catalogSeasons.length > 0 ? catalogSeasons : [1];
-      const combined = Array.from(new Set([...verifiedOnly, ...requestedSeasons, ...offlineSeasons])).sort((a, b) => a - b);
+      // Verificado manda: só temporadas provadas + baixadas. A união com
+      // a solicitada valia só enquanto o catálogo não respondia — depois
+      // ela mantinha temporada fantasma (aberta por link/continuar sem
+      // fonte) na gaveta para sempre.
+      const combined = Array.from(new Set([...catalogSeasons, ...offlineSeasons])).sort((a, b) => a - b);
       return combined.length > 0 ? combined : [1];
     }
 
-    const baseList = Array.from(new Set([...tmdbList, ...requestedSeasons, ...offlineSeasons])).sort((a, b) => a - b);
+    // Catálogo ainda sincronizando: só a temporada aberta/baixadas —
+    // nunca a lista do TMDB, que mostrava temporada sem fonte e ela
+    // sumia segundos depois (bug Sweetpea T2).
+    const baseList = Array.from(new Set([...requestedSeasons, ...offlineSeasons])).sort((a, b) => a - b);
     return baseList.length > 0 ? baseList : [1];
-  }, [catalogSeasons, seriesDetails, initialSeason, season, offlineSeasons]);
+  }, [catalogSeasons, initialSeason, season, offlineSeasons]);
 
   // Ajusta a temporada selecionada caso não exista na lista de temporadas reais
   useEffect(() => {
@@ -167,7 +167,9 @@ export function useSeasonEpisodes({
   // (verifiedFromCatalog === false) não devem esconder episódios declarados pelo TMDB.
   const currentSeasonData = seasonData?.season_number === season ? seasonData : null;
   const currentAvailability =
-    episodeAvailabilityInfo?.season === season ? episodeAvailabilityInfo : null;
+    episodeAvailabilityInfo?.season === season &&
+    (episodeAvailabilityInfo.tmdbId === undefined || episodeAvailabilityInfo.tmdbId === numericId)
+      ? episodeAvailabilityInfo : null;
 
   const filteredSeasonEpisodes = useMemo(() => {
     // Baixado tocável entra na lista mesmo sem TMDB/catálogo (modo
@@ -185,7 +187,7 @@ export function useSeasonEpisodes({
         air_date: "",
       }));
     if (!currentSeasonData?.episodes) return offlineOnly(new Set());
-    const seasonData = currentSeasonData;
+    const seasonData = { ...currentSeasonData, episodes: currentSeasonData.episodes };
     const eav = currentAvailability;
     const base = (eav && eav.verifiedFromCatalog && Array.isArray(eav.episodes))
       ? seasonData.episodes.filter(
@@ -196,7 +198,12 @@ export function useSeasonEpisodes({
             offlineEpisodesThisSeason.includes(e.episode_number)
         )
       : seasonData.episodes.filter(e =>
-          isSeasonEpisodeReleased(e?.air_date, e.episode_number, seasonData.catalogVerifiedEpisodes, episode) ||
+          // Sem air_date e sem verificado NÃO é lançado: episódio
+          // futuro sem data no TMDB nascia clicável na gaveta.
+          (Boolean(e?.air_date) &&
+            isSeasonEpisodeReleased(e?.air_date, e.episode_number, seasonData.catalogVerifiedEpisodes, episode)) ||
+          Boolean(seasonData.catalogVerifiedEpisodes?.includes(e.episode_number)) ||
+          e.episode_number === episode ||
           offlineEpisodesThisSeason.includes(e.episode_number)
         );
     const merged = [...base, ...offlineOnly(new Set(base.map(e => e.episode_number)))];
@@ -299,12 +306,12 @@ export function useSeasonEpisodes({
     else if (filteredSeasonEpisodes.length > 0) base = filteredSeasonEpisodes.map(e => e.episode_number);
     else if (currentAvailability?.episodes && currentAvailability.episodes.length > 0) base = currentAvailability.episodes;
     else if (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) base = currentSeasonData.episodes.map(e => e.episode_number);
-    else base = totalSeasonEpisodes > 0
-      ? Array.from({ length: totalSeasonEpisodes }, (_, i) => i + 1)
-      : [];
+    // Sem lista real, contagem não inventa grade de episódios (incluía
+    // futuro/sem fonte): só o episódio atual, que está tocando.
+    else base = episode > 0 ? [episode] : [];
     // União com baixados: nextEpisodeTarget enxerga o Ep.2 local mesmo
     // sem rede (era [] -> null -> tela final no modo avião).
     return Array.from(new Set([...base, ...offlineEpisodesThisSeason])).sort((a, b) => a - b);
-  }, [filteredSeasonEpisodes, currentAvailability, currentSeasonData, totalSeasonEpisodes, offlineEpisodesThisSeason]);
+  }, [filteredSeasonEpisodes, currentAvailability, currentSeasonData, episode, offlineEpisodesThisSeason]);
   return { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers };
 }

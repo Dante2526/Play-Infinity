@@ -13,6 +13,8 @@ import {
   type ExpirationFilterType,
 } from "../../utils/adminUsers";
 import type { ClientUser } from "../../types/admin";
+import { useAdminExitGhosts } from "./useAdminExitGhosts";
+import { adminStaggerDelayMs } from "../../utils/adminAnimations";
 
 interface AdminUsersListProps {
   usersList: ClientUser[];
@@ -55,6 +57,7 @@ interface AdminUsersListProps {
   quickExtendLoadingId: string | null;
   expandedNotesId: string | null;
   onExpandedNotesIdChange: (id: string | null) => void;
+  recentlyExtended?: { id: string; label: string; at: number } | null;
 }
 
 // Lista de clientes cadastrados + drawers de histórico/dispositivos
@@ -98,7 +101,22 @@ export function AdminUsersList({
   quickExtendLoadingId,
   expandedNotesId,
   onExpandedNotesIdChange,
+  recentlyExtended,
 }: AdminUsersListProps) {
+  // Fantasma de saída: revogar já apagou nos dados; o card só encena a
+  // despedida (deslize vermelho + colapso) na posição em que estava.
+  const { ghosts, ghostIds } = useAdminExitGhosts(filteredUsers);
+  const displayedUsers = React.useMemo(() => {
+    if (ghosts.length === 0) return filteredUsers;
+    const merged = [...filteredUsers];
+    [...ghosts].sort((a, b) => a.index - b.index).forEach(({ item, index }) => {
+      if (!merged.some((u) => u.id === item.id)) {
+        merged.splice(Math.min(index, merged.length), 0, item);
+      }
+    });
+    return merged;
+  }, [filteredUsers, ghosts]);
+  const [deletingHistoryIds, setDeletingHistoryIds] = React.useState<Set<string>>(new Set());
   return (
     <>
         {/* Lista de Clientes Cadastrados */}
@@ -141,7 +159,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("all")}
-              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold ${expirationFilter === "all" ? "pi-admin-chip-pop" : ""} w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "all"
                   ? "bg-white text-black shadow-lg shadow-white/10"
                   : "bg-white/5 hover:bg-white/10 text-white/70 border border-white/5"
@@ -159,7 +177,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("active")}
-              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold ${expirationFilter === "active" ? "pi-admin-chip-pop" : ""} w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "active"
                   ? "bg-emerald-500 text-white shadow-lg shadow-emerald-500/30"
                   : "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20"
@@ -177,7 +195,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("expiring_soon")}
-              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold ${expirationFilter === "expiring_soon" ? "pi-admin-chip-pop" : ""} w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "expiring_soon"
                   ? "bg-amber-500 text-white shadow-lg shadow-amber-500/30"
                   : "bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/20"
@@ -195,7 +213,7 @@ export function AdminUsersList({
             <button
               type="button"
               onClick={() => onExpirationFilterChange("expired")}
-              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-2.5 sm:py-2 rounded-xl text-xs font-bold ${expirationFilter === "expired" ? "pi-admin-chip-pop" : ""} w-full sm:w-auto sm:shrink-0 transition-all flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer ${
                 expirationFilter === "expired"
                   ? "bg-red-500 text-white shadow-lg shadow-red-500/30"
                   : "bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20"
@@ -267,7 +285,7 @@ export function AdminUsersList({
               {[1, 2, 3, 4].map((i) => (
                 <div
                   key={i}
-                  className="bg-black/50 border border-white/10 rounded-[22px] p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4 animate-pulse"
+                  className="bg-black/50 border border-white/10 rounded-[22px] p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4 pi-admin-skeleton"
                 >
                   <div className="flex items-center gap-3 sm:gap-4 min-w-0">
                     <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-white/10 shrink-0" />
@@ -300,7 +318,7 @@ export function AdminUsersList({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3">
-              {filteredUsers.map((client) => {
+              {displayedUsers.map((client, clientIndex) => {
                   const initial = (client.name || client.email || 'U').charAt(0).toUpperCase();
                   let expireLabel = "Não definida";
                   if (client.expirationDate) {
@@ -327,8 +345,18 @@ export function AdminUsersList({
                   );
 
                   return (
-                    <div key={client.id} className="flex flex-col gap-2">
-                      <div className="bg-black/50 hover:bg-black/70 border border-white/10 hover:border-white/20 rounded-[22px] p-4 sm:p-5 transition-all flex flex-col xl:flex-row xl:items-center xl:justify-start gap-4 xl:gap-6 max-w-full overflow-hidden shadow-lg relative">
+                    <div
+                      key={client.id}
+                      className={`flex flex-col gap-2 ${ghostIds.has(client.id) ? "pi-admin-revoke-exit" : "pi-admin-row-in"}`}
+                      style={ghostIds.has(client.id) ? undefined : { animationDelay: `${adminStaggerDelayMs(clientIndex)}ms` }}
+                      aria-hidden={ghostIds.has(client.id) || undefined}
+                    >
+                      <div className={`bg-black/50 hover:bg-black/70 border border-white/10 hover:border-white/20 rounded-[22px] p-4 sm:p-5 transition-all flex flex-col xl:flex-row xl:items-center xl:justify-start gap-4 xl:gap-6 max-w-full overflow-hidden shadow-lg relative ${recentlyExtended?.id === client.id ? "pi-admin-time-added" : ""}`}>
+                      {recentlyExtended?.id === client.id && (
+                        <span key={recentlyExtended.at} className="pi-admin-time-float absolute top-3 right-4 z-10 px-2.5 py-1 rounded-full bg-amber-500 text-black text-[11px] font-black shadow-lg shadow-amber-500/40 pointer-events-none">
+                          +{recentlyExtended.label}
+                        </span>
+                      )}
                       {/* Coluna 1: Perfil & Identificação (Largura fixa uniforme em desktop para alinhamento vertical estrito) */}
                       <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0 w-full xl:w-auto xl:flex-1 xl:min-w-[300px] 2xl:max-w-[460px]">
                         <div className="relative shrink-0 mt-0.5 sm:mt-0">
@@ -367,7 +395,7 @@ export function AdminUsersList({
                             )}
                             
                             {/* Badge Tipo de Acesso */}
-                            <span className={`px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold uppercase tracking-wider shrink-0 ${
+                            <span key={`${client.accessType}-${client.monthlyFee || ''}`} className={`pi-admin-plan-flip px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold uppercase tracking-wider shrink-0 ${
                               client.accessType === 'vitalicio'
                                 ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                                 : client.accessType === '30min'
@@ -475,7 +503,7 @@ export function AdminUsersList({
                               className="text-white/40 hover:text-white p-1 hover:bg-white/10 rounded-lg transition-colors shrink-0 cursor-pointer"
                             >
                               {copiedKey === `email-${client.id}` ? (
-                                <Check className="w-3.5 h-3.5 text-green-400" />
+                                <Check className="w-3.5 h-3.5 text-green-400 pi-admin-copy-check" />
                               ) : (
                                 <Copy className="w-3.5 h-3.5" />
                               )}
@@ -582,7 +610,7 @@ export function AdminUsersList({
                                   className="text-white/40 hover:text-white p-1 hover:bg-white/10 rounded-lg transition-colors shrink-0 cursor-pointer"
                                 >
                                   {copiedKey === `pass-${client.id}` ? (
-                                    <Check className="w-3.5 h-3.5 text-green-400" />
+                                    <Check className="w-3.5 h-3.5 text-green-400 pi-admin-copy-check" />
                                   ) : (
                                     <Copy className="w-3.5 h-3.5" />
                                   )}
@@ -643,7 +671,7 @@ export function AdminUsersList({
                           >
                             {copiedKey === `ref-${client.id}` ? (
                               <>
-                                <Check className="w-3.5 h-3.5 text-green-400" />
+                                <Check className="w-3.5 h-3.5 text-green-400 pi-admin-copy-check" />
                                 <span className="text-green-400">Copiado!</span>
                               </>
                             ) : (
@@ -699,7 +727,7 @@ export function AdminUsersList({
                       <div className="w-full xl:w-auto shrink-0 flex items-center">
                         <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 sm:px-2.5 sm:py-1.5 flex flex-col sm:flex-row xl:flex-col 2xl:flex-row sm:items-center xl:items-stretch 2xl:items-center gap-2 sm:gap-1.5 w-full sm:w-auto">
                           <span className="text-white/40 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider flex items-center gap-1 mr-0.5 shrink-0">
-                            <Timer className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                            <Timer className={`w-3.5 h-3.5 text-orange-400 shrink-0 ${recentlyExtended?.id === client.id ? "pi-admin-clock-spin" : ""}`} />
                             Tempo:
                           </span>
                           <div className="grid grid-cols-4 sm:flex sm:flex-wrap xl:grid xl:grid-cols-4 2xl:flex items-center gap-1.5 sm:gap-1 w-full sm:w-auto">
@@ -773,7 +801,7 @@ export function AdminUsersList({
                     
                     {/* Expandable Notes */}
                     {expandedNotesId === client.id && client.notes && (
-                       <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-xl p-4 sm:p-5 text-white/80 text-sm whitespace-pre-wrap shadow-inner animate-fade-in mx-2 sm:mx-4 -mt-1 mb-2">
+                       <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-xl p-4 sm:p-5 text-white/80 text-sm whitespace-pre-wrap shadow-inner pi-admin-expand-in mx-2 sm:mx-4 -mt-1 mb-2">
                           <strong className="text-white/40 text-[10px] uppercase tracking-wider mb-2 flex items-center gap-1.5">
                             <Eye className="w-3.5 h-3.5" />
                             Anotações do Cliente
@@ -784,7 +812,7 @@ export function AdminUsersList({
 
                     {/* Drawer de Controle de Histórico do Cliente */}
                     {selectedHistoryUserId === client.id && client.historySummary && (
-                      <div className="bg-gradient-to-b from-violet-950/35 via-[#15151a]/95 to-[#101014]/95 border border-violet-500/35 backdrop-blur-xl rounded-2xl p-4 sm:p-5 -mt-0.5 space-y-4 text-xs mx-1 sm:mx-2 shadow-[0_10px_32px_rgba(139,92,246,0.15)] animate-fade-in">
+                      <div className="bg-gradient-to-b from-violet-950/35 via-[#15151a]/95 to-[#101014]/95 border border-violet-500/35 backdrop-blur-xl rounded-2xl p-4 sm:p-5 -mt-0.5 space-y-4 text-xs mx-1 sm:mx-2 shadow-[0_10px_32px_rgba(139,92,246,0.15)] pi-admin-expand-in">
                         <div className="flex items-center justify-between border-b border-white/10 pb-3 gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             <div className="p-2 bg-violet-500/20 border border-violet-500/30 rounded-xl text-violet-300 shrink-0">
@@ -987,7 +1015,7 @@ export function AdminUsersList({
                               return (
                                 <div
                                   key={ev.id}
-                                  className="bg-black/40 border border-white/10 rounded-xl px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                                  className={`bg-black/40 border border-white/10 rounded-xl px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${deletingHistoryIds.has(ev.id) ? "pi-admin-delete-exit" : "pi-admin-row-in"}`}
                                 >
                                   <div className="flex items-start sm:items-center gap-2 flex-wrap min-w-0">
                                     <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold shrink-0 ${typeBadge.cls}`}>
@@ -1019,7 +1047,7 @@ export function AdminUsersList({
                                     <button
                                       type="button"
                                       disabled={manualHistSavingId === client.id}
-                                      onClick={() => onDeleteHistoryEntry(client, ev.id)}
+                                      onClick={() => { setDeletingHistoryIds((prev) => new Set(prev).add(ev.id)); void onDeleteHistoryEntry(client, ev.id); }}
                                       title="Remover este registro do histórico"
                                       className="text-white/30 hover:text-red-400 p-1 rounded-lg hover:bg-red-500/10 transition-colors self-end sm:self-auto shrink-0 cursor-pointer"
                                     >

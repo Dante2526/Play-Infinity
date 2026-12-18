@@ -30,8 +30,8 @@ test('logo Globoplay no mesmo modelo dos vizinhos, sem corte', () => {
 test('filtro séries Globoplay cobre novela (TV Globo 60 + Globoplay 3290)', () => {
   const tmdb = read('src/services/tmdb.ts');
   // Avenida Brasil/Vale Tudo são network 60 no TMDB; só 3290 = sem novela.
-  assert.ok(tmdb.includes("networkId = '60|3290'"), 'networks TV Globo + Globoplay');
-  assert.ok(tmdb.includes('providerId = 307'), 'filmes via watch provider 307');
+  assert.ok(tmdb.includes("networkId: '60|3290'"), 'networks TV Globo + Globoplay');
+  assert.ok(tmdb.includes('providerId: 307'), 'filmes via watch provider 307');
 });
 
 test('ProviderPage: fonte confirmada runtime, kids e selo de áudio', () => {

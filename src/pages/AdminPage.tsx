@@ -220,6 +220,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
   const [confirmRevokeUser, setConfirmRevokeUser] = useState<ClientUser | null>(null);
 
   const [quickExtendLoadingId, setQuickExtendLoadingId] = useState<string | null>(null);
+  const [recentlyExtended, setRecentlyExtended] = useState<{ id: string; label: string; at: number } | null>(null);
   const [actionSuccessToast, setActionSuccessToast] = useState<string | null>(null);
   const [actionErrorToast, setActionErrorToast] = useState<string | null>(null);
 
@@ -428,6 +429,8 @@ export function AdminPage({ onBack }: AdminPageProps) {
         await updateDoc(doc(db, "users", client.id), updates);
       } catch(e){console.warn("Silenced error:", e);}
 
+      setRecentlyExtended({ id: client.id, label: durationLabel, at: Date.now() });
+      setTimeout(() => setRecentlyExtended((prev) => (prev?.id === client.id ? null : prev)), 1500);
       setActionSuccessToast(`Acesso de "${client.name || client.email}" renovado manualmente por mais ${durationLabel}!`);
       setTimeout(() => setActionSuccessToast(null), 4000);
 
@@ -457,13 +460,13 @@ export function AdminPage({ onBack }: AdminPageProps) {
     <div className="min-h-screen bg-[#0a0a0a] pb-10 sm:pb-16 pt-[calc(var(--pi-safe-top)+5rem)] px-4 sm:px-8 relative">
       {/* Toast de Notificação de Renovação / Ação */}
       {actionSuccessToast && (
-        <div className="fixed top-6 right-6 z-50 p-4 bg-emerald-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-emerald-500/40 flex items-center gap-3 animate-fade-in border border-emerald-400/30">
+        <div className="fixed top-6 right-6 z-50 p-4 bg-emerald-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-emerald-500/40 flex items-center gap-3 pi-admin-toast-in border border-emerald-400/30">
           <CheckCircle2 className="w-5 h-5 text-white shrink-0" />
           <span>{actionSuccessToast}</span>
         </div>
       )}
       {actionErrorToast && (
-        <div className="fixed top-6 right-6 z-50 p-4 bg-red-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-red-500/40 flex items-center gap-3 animate-fade-in border border-red-400/30">
+        <div className="fixed top-6 right-6 z-50 p-4 bg-red-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-red-500/40 flex items-center gap-3 pi-admin-toast-error border border-red-400/30">
           <AlertTriangle className="w-5 h-5 text-white shrink-0" />
           <span>{actionErrorToast}</span>
         </div>
@@ -616,6 +619,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
           </button>
         </div>
 
+        <div key={adminSection} className="pi-admin-section-in">
         {adminSection === "channels" ? (
           <AdminLiveChannels />
         ) : adminSection === "health" ? (
@@ -667,6 +671,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
           onRevokeDirect={handleRevokeDirect}
           onQuickExtend={handleQuickExtend}
           quickExtendLoadingId={quickExtendLoadingId}
+          recentlyExtended={recentlyExtended}
           expandedNotesId={expandedNotesId}
           onExpandedNotesIdChange={setExpandedNotesId}
         />
@@ -695,6 +700,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
           </>
         )}
+        </div>
 
       </div>
 
@@ -703,7 +709,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
       {/* Modal de Usuários Assistindo Agora (Apenas Nome e Bolinha Verde) */}
       {showActiveViewersModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative">
+          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative pi-admin-modal-in">
             <button
               type="button"
               onClick={() => setShowActiveViewersModal(false)}
@@ -791,7 +797,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
       {confirmRevokeUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative">
+          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative pi-admin-modal-in">
             <button
               type="button"
               onClick={() => setConfirmRevokeUser(null)}

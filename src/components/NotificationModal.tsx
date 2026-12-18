@@ -9,16 +9,17 @@ import {
   ExternalLink,
   Calendar
 } from 'lucide-react';
-import { 
-  EpisodeNotification, 
-  getFavoriteEpisodeNotifications, 
-  markNotificationAsRead, 
-  markAllNotificationsAsRead 
+import {
+  EpisodeNotification,
+  getFavoriteEpisodeNotifications,
+  markNotificationAsRead,
+  markAllNotificationsAsRead,
+  filterKidsVisibleNotifications
 } from '../services/notifications';
 import { getAllCatalogItems, getFavoriteIds } from '../services/favorites';
-import { isAllowedForKids } from '../services/profileScope';
+import { notificationAudioLabel } from '../utils/episodeSourceGate';
 import { toggleEpisodeWatched, isEpisodeWatched } from '../services/watchedEpisodes';
-import { CatalogItem, isKidsSafe } from '../utils/mediaUtils';
+import { CatalogItem } from '../utils/mediaUtils';
 import { useKidsProfile } from '../hooks/useKidsProfile';
 
 interface NotificationModalProps {
@@ -70,14 +71,19 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
       const timer = setTimeout(() => {
         const favIds = getFavoriteIds();
         const list = getFavoriteEpisodeNotifications(favIds);
-        if (list.some(n => n.isNew)) {
-          markAllNotificationsAsRead(list.map(n => n.id));
+        // Só marca o que está EXIBIDO: no kids, episódio escondido
+        // pelo filtro não vira "lido" sem ter sido visto.
+        const displayed = kidsProfile
+          ? filterKidsVisibleNotifications(list, getAllCatalogItems())
+          : list;
+        if (displayed.some(n => n.isNew)) {
+          markAllNotificationsAsRead(displayed.map(n => n.id));
           loadNotifications(); // Reload after marking as read to remove 'isNew' status locally if needed
         }
       }, 500); // Slight delay so the user still perceives them before they are formally cleared from badge
       return () => clearTimeout(timer);
     }
-  }, [isOpen]);
+  }, [isOpen, kidsProfile]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -103,15 +109,8 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   // Perfil criança: só série com classificação conhecida até 12
   // (decisão do dono 2026-12-16: sem classificação não entra); a
   // reprodução ainda passa pelos detalhes, nunca direto ao player.
-  const kidsCatalogItems = kidsProfile ? getAllCatalogItems() : [];
   const displayedNotifications = kidsProfile
-    ? notifications.filter((n) => {
-        const catalog = kidsCatalogItems.find(
-          (item) => item.type === 'series' && (item.tmdbId === (n.tmdbId || n.seriesId) || item.id === n.seriesId),
-        );
-        return Boolean(catalog) && isAllowedForKids(catalog as any) &&
-          isKidsSafe({ title: n.seriesTitle, tmdbId: n.tmdbId || n.seriesId });
-      })
+    ? filterKidsVisibleNotifications(notifications, getAllCatalogItems())
     : notifications;
 
   const handleItemClick = (notif: EpisodeNotification) => {
@@ -280,7 +279,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                   </h3>
 
                   <p className="text-neutral-400 text-xs line-clamp-1 mt-0.5">
-                    Novo episódio disponível com dublagem PT-BR
+                    {notificationAudioLabel(notif.audio)}
                   </p>
 
                   <div className="flex items-center gap-3 mt-2">

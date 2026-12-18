@@ -509,7 +509,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
       {/* Modal de Edição de Credenciais */}
       {editingUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-2xl p-3.5 sm:p-5 max-w-md w-full shadow-2xl relative flex flex-col max-h-[85dvh] sm:max-h-[90vh]">
+          <div className="bg-[#1c1c1e] border border-white/10 rounded-2xl p-3.5 sm:p-5 max-w-md w-full shadow-2xl relative flex flex-col pi-admin-modal-in max-h-[85dvh] sm:max-h-[90vh]">
             {/* Cabeçalho do Modal */}
             <div className="flex items-center justify-between gap-2 mb-2.5 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -533,13 +533,13 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
             <form onSubmit={handleSaveEdit} className="flex flex-col flex-1 min-h-0">
               <div className="overflow-y-auto custom-scrollbar p-1 flex-1 space-y-3">
               {editSuccess && (
-                <div className="mb-2.5 py-1.5 px-3 bg-green-500/10 border border-green-500/20 rounded-xl text-green-400 text-xs font-medium shrink-0">
+                <div className="mb-2.5 py-1.5 px-3 bg-green-500/10 border border-green-500/20 rounded-xl text-green-400 text-xs font-medium shrink-0 pi-admin-success-pop">
                   ✅ {editSuccess}
                 </div>
               )}
 
               {editError && (
-                <div className="mb-2.5 py-1.5 px-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-xs font-medium shrink-0">
+                <div className="mb-2.5 py-1.5 px-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-xs font-medium shrink-0 pi-admin-error-shake">
                   ❌ {editError}
                 </div>
               )}
@@ -793,7 +793,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                           onClick={() => setEditMonthlyPrice("13.00")}
                           className={`py-1 px-2.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                             editMonthlyPrice === "13.00"
-                              ? "bg-orange-500 text-white shadow-sm"
+                              ? "pi-admin-plan-flip bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                               : "bg-white/5 text-white/60 hover:text-white"
                           }`}
                         >
@@ -804,7 +804,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                           onClick={() => setEditMonthlyPrice("17.00")}
                           className={`py-1 px-2.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                             editMonthlyPrice === "17.00"
-                              ? "bg-orange-500 text-white shadow-sm"
+                              ? "pi-admin-plan-flip bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                               : "bg-white/5 text-white/60 hover:text-white"
                           }`}
                         >
@@ -815,7 +815,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                           onClick={() => setEditMonthlyPrice("9.90")}
                           className={`py-1 px-2.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                             editMonthlyPrice === "9.90"
-                              ? "bg-orange-500 text-white shadow-sm"
+                              ? "pi-admin-plan-flip bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                               : "bg-white/5 text-white/60 hover:text-white"
                           }`}
                         >

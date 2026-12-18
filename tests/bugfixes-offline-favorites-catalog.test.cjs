@@ -21,7 +21,7 @@ test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e 
   assert.match(dl, /status:\s*"error"/);
 
   const page = read('src/pages/DownloadsPage.tsx');
-  assert.match(page, /URL\.revokeObjectURL\(activeOfflineBlobUrl\)/); // rodada 3: revoga a anterior ao criar a próxima, nunca no unmount (mini-player pode seguir tocando)
+  assert.match(page, /retainOfflineBlobUrl\(playUrl\)/); // retenção por geração: revogar a anterior matava o <video> em usounca no unmount (mini-player pode seguir tocando)
 
   const widget = read('src/components/FloatingDownloadWidget.tsx');
   assert.match(widget, /activeDownload\.status === "error"/);
@@ -61,13 +61,20 @@ test('Bug 4: GlobalCatalogPage e ProviderPage resetam paginação sincronamente 
   const globalCat = read('src/pages/GlobalCatalogPage.tsx');
   assert.match(globalCat, /const prevTypeRef = useRef\(type\)/);
   assert.match(globalCat, /const effectivePage = typeChanged \? 1 : currentPage/);
-  assert.match(globalCat, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => discoverMovies\(pg/);
-  assert.match(globalCat, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => discoverSeries\(pg/);
+  // Pager por cursor: a página efetiva (reset síncrono) é a pedida ao
+  // pager, e o fetch por página TMDB usa o tipo já trocado — sem
+  // fetch fantasma da página/recorte anterior.
+  assert.match(globalCat, /pager\.getPage\(effectivePage\)/);
+  assert.match(globalCat, /discoverMovies\(pg, genreId/);
+  assert.match(globalCat, /discoverSeries\(pg, genreId/);
+  assert.doesNotMatch(globalCat, /getPage\(currentPage\)/);
 
   const provider = read('src/pages/ProviderPage.tsx');
   assert.match(provider, /const prevProviderRef = useRef\(provider\)/);
   assert.match(provider, /const effectivePage = providerChanged \? 1 : currentPage/);
   assert.match(provider, /if \(filterGenre !== 'all'\) setFilterGenre\('all'\)/);
-  assert.match(provider, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => getProviderMovies\(provider, pg/);
-  assert.match(provider, /tmdbPagesForCatalogPage\(effectivePage\)\.map\(pg => getProviderSeries\(provider, pg/);
+  assert.match(provider, /pager\.getPage\(effectivePage\)/);
+  assert.match(provider, /getProviderMovies\(provider, pg,/);
+  assert.match(provider, /getProviderSeries\(provider, pg,/);
+  assert.doesNotMatch(provider, /getPage\(currentPage\)/);
 });

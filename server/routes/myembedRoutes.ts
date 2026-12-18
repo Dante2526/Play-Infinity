@@ -527,6 +527,27 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       // (SET_MUTED false, gesto real) continua desmutando.
       var _unmuteBlocked = false;
       var _userPauseIntent = false;
+      var _vipPausedAt = 0;
+      // Pausa longa + erro de rede: re-extrai a fonte (reload do wrapper
+      // com t=posição) em vez de declarar VIP morto — token/manifesto
+      // envelhecido pausado não é fonte inexistente. Guarda anti-loop:
+      // no máximo 1 re-extração a cada 5min por título.
+      function vipReextractAfterLongPause() {
+        var v = art.video || document.querySelector("video");
+        var pos = v ? (v.currentTime || 0) : 0;
+        try {
+          var key = "pi_vip_renew_" + location.pathname + location.search.replace(/([?&])t=[^&]*/g, "");
+          var last = Number(sessionStorage.getItem(key) || 0);
+          if (Date.now() - last < 300000) return false;
+          sessionStorage.setItem(key, String(Date.now()));
+          var url = new URL(location.href);
+          url.searchParams.set("t", String(Math.floor(pos)));
+          url.searchParams.set("vipRenew", "1");
+          location.replace(url.toString());
+          return true;
+        } catch(e) { return false; }
+      }
+      function vipLongPause() { return _vipPausedAt > 0 && Date.now() - _vipPausedAt > 120000; }
       function markUserVolumeControl() { _userVolumeControl = true; }
       window.addEventListener("pointerdown", markUserVolumeControl, true);
       window.addEventListener("keydown", markUserVolumeControl, true);
@@ -608,7 +629,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       setTimeout(function() { tryUnmute(); }, 1500);
       setTimeout(function() { tryUnmute(); }, 3000);
 
-      var _vipStatusInterval = setInterval(sendStatus, 250);
+      var _vipStatusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 8 !== 0) return; sendStatus(); }, 250);
 
       // Posição inicial do ?t=: aplica no metadata/canplay. SEEK do modal
       // (alvo proporcional pode diferir) cancela — quem manda é o modal,
@@ -626,7 +647,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
         // cancelado via SEEK se fosse ele o dono da retomada).
         if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
         _initialSeekPending = false;
-        if (dur > 0 && initialSeek >= dur - 2) return;
+        if (dur > 0 && initialSeek >= dur - 2) initialSeek = Math.max(0, dur - 1);
         try { art.seek = initialSeek; } catch(e) {}
         try { v.currentTime = initialSeek; } catch(e) {}
         if (art.hls && typeof art.hls.startLoad === "function") startLoadOnceForSeek(art.hls, initialSeek);
@@ -755,6 +776,10 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           case "PLAY":
           case "play":
             _userPauseIntent = false;
+            if (vipLongPause() && v && (v.error || v.networkState === 3)) {
+              if (vipReextractAfterLongPause()) break;
+            }
+            _vipPausedAt = 0;
             if (v) {
               var playRes = (art && typeof art.play === "function") ? art.play() : v.play();
               if (playRes && typeof playRes.then === "function") {
@@ -777,6 +802,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           case "PAUSE":
           case "pause":
             _userPauseIntent = true;
+            if (!_vipPausedAt) _vipPausedAt = Date.now();
             if (art) art.pause();
             else if (v) v.pause();
             sendStatus();
@@ -1216,7 +1242,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
               _initialSeekPending = false;
               clearInterval(_initialSeekPoll);
-              if (dur > 0 && initialSeek >= dur - 2) return;
+              if (dur > 0 && initialSeek >= dur - 2) initialSeek = Math.max(0, dur - 1);
               try { v.currentTime = initialSeek; } catch(e) {}
               sendStatus();
             }, 400);

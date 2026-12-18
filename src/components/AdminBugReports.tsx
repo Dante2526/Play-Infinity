@@ -121,13 +121,13 @@ export function AdminBugReports() {
     return (
       <div className="space-y-6">
         {actionSuccess && (
-        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-lg">
+        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 pi-admin-toast-in shadow-lg">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{actionSuccess}</span>
         </div>
       )}
       {actionError && (
-        <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-lg">
+        <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 pi-admin-toast-error shadow-lg">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{actionError}</span>
         </div>
@@ -178,8 +178,8 @@ export function AdminBugReports() {
           <p className="text-gray-400">Nenhum bug pendente no momento.</p>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-            {pending.map(report => (
-              <div key={report.id} className={`bg-[#141414] border border-red-900/30 rounded-2xl p-5 flex flex-col justify-between relative transition-colors ${openDropdownId === report.id ? 'z-50 ring-1 ring-red-500/50' : 'z-10'}`}>
+            {pending.map((report, reportIndex) => (
+              <div key={report.id} style={{ animationDelay: `${Math.min(reportIndex, 10) * 45}ms` }} className={`bg-[#141414] border border-red-900/30 rounded-2xl p-5 flex flex-col justify-between relative transition-colors pi-admin-row-in ${resolvingId === report.id ? 'pi-admin-resolve-sweep' : ''} ${deletingId === report.id ? 'pi-admin-delete-exit' : ''} ${openDropdownId === report.id ? 'z-50 ring-1 ring-red-500/50' : 'z-10'}`}>
                 <div>
                   <div className="flex justify-between items-start mb-3">
                     <h3 className="text-lg font-bold text-white leading-tight">

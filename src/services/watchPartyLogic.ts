@@ -70,6 +70,9 @@ export interface WatchPartyPlaybackState {
    * antigos = 1x. Campo opcional nas regras (publicar firestore.rules
    * junto; sem isso o cliente degrada p/ estado sem rate). */
   playbackRate?: number;
+  /** Anfitrião em buffering (posição congelada): convidado suspende
+   *  drift/extrapolação em vez de seek p/ trás. Opcional nas regras. */
+  buffering?: boolean;
   /** Relógio do anfitrião (informativo; a extrapolação do convidado usa
    *  o instante local de recebimento do snapshot, imune a skew). */
   updatedAtMs: number;
@@ -105,6 +108,8 @@ export interface LocalPlaybackSnapshot {
   durationSec: number;
   /** Velocidade atual reportada pelo player; ausente = 1x. */
   playbackRate?: number;
+  /** Buffering local (host publica; guest suspende correção de drift). */
+  buffering?: boolean;
 }
 
 /** Rate válido p/ sala (mesma faixa das prefs do player): 0.5–2, padrão 1. */
@@ -232,6 +237,7 @@ export function sanitizeWatchPartyState(raw: unknown): WatchPartyPlaybackState |
     episode: Math.floor(clamp(s.episode, 1, 5_000, 1)),
     serverKey: SERVER_KEY_RE.test(serverKey) ? serverKey : "",
     playbackRate: normalizePartyPlaybackRate(s.playbackRate),
+    ...(s.buffering === true ? { buffering: true } : {}),
     updatedAtMs: clamp(s.updatedAtMs, 0, 4_102_444_800_000, 0),
   };
 }
@@ -408,6 +414,7 @@ export function hostStateFromLocal(
     episode: Math.floor(clamp(local.episode, 1, 5_000, 1)),
     serverKey: SERVER_KEY_RE.test(local.serverKey || "") ? local.serverKey : "",
     playbackRate: normalizePartyPlaybackRate(local.playbackRate),
+    ...(local.buffering ? { buffering: true } : {}),
     updatedAtMs: nowMs,
   };
 }
@@ -416,6 +423,7 @@ export type HostPublishReason =
   | "initial"
   | "play-pause"
   | "rate"
+  | "buffering"
   | "seek"
   | "episode"
   | "server"
@@ -443,6 +451,7 @@ export function shouldPublishHostState(input: {
   }
   if ((local.serverKey || "") !== previous.serverKey) return { publish: true, reason: "server" };
   if (local.paused !== previous.paused) return { publish: true, reason: "play-pause" };
+  if (!!local.buffering !== !!previous.buffering) return { publish: true, reason: "buffering" };
   if (Math.abs(normalizePartyPlaybackRate(local.playbackRate) -
       normalizePartyPlaybackRate(previous.playbackRate)) > 0.01) {
     return { publish: true, reason: "rate" };
@@ -470,7 +479,7 @@ export function extrapolatedPosition(
   nowMs: number,
 ): number {
   let position = state.positionSec;
-  if (!state.paused && nowMs > receivedAtMs) {
+  if (!state.paused && !state.buffering && nowMs > receivedAtMs) {
     position += ((nowMs - receivedAtMs) / 1000) * normalizePartyPlaybackRate(state.playbackRate);
   }
   if (state.durationSec > 0) position = Math.min(position, state.durationSec);
@@ -653,11 +662,12 @@ export function decideGuestSync(input: {
   // de retomada: seek cedo demais pode se perder antes do metadata.
   // A reavaliação periódica corrige assim que o player confirma.
   const localKnown = local.hasPlayed || local.durationSec > 0 || input.forceSync;
-  if (drift > tolerance && cooldownOk && localKnown) {
+  const bufferingSuspendsDrift = room.state.buffering === true || local.buffering === true;
+  if (!bufferingSuspendsDrift && drift > tolerance && cooldownOk && localKnown) {
     actions.push({ type: "seek", positionSec: targetPositionSec });
   }
   if (room.state.paused && !local.paused) actions.push({ type: "pause" });
-  if (!room.state.paused && local.paused) actions.push({ type: "play" });
+  if (!room.state.paused && !room.state.buffering && local.paused) actions.push({ type: "play" });
   // Velocidade segue o anfitrião: sem isto o convidado em 1x com host
   // em 1.5x vivia levando seek de drift (e vice-versa).
   const hostRate = normalizePartyPlaybackRate(room.state.playbackRate);
@@ -757,4 +767,29 @@ export function canSendChatMessage(input: {
     return { ok: false, text, reason: "too-fast" };
   }
   return { ok: true, text };
+}
+
+/**
+ * Snapshot de presença (heartbeat de convidado, entrada/saída) não pode
+ * resetar o relógio de extrapolação: receivedAt só avança quando o
+ * estado de reprodução do anfitrião muda de verdade (rev ou campos).
+ * Sem isto cada presença puxava o alvo do guest p/ trás (drift/seek).
+ */
+export function nextRoomReceivedAtMs(
+  previous: WatchRoom | null | undefined,
+  next: WatchRoom,
+  previousReceivedAtMs: number,
+  nowMs: number,
+): number {
+  if (!previous || previous.code !== next.code) return nowMs;
+  const a = previous.state;
+  const b = next.state;
+  const stateChanged =
+    a.rev !== b.rev || a.paused !== b.paused || a.buffering !== b.buffering ||
+    a.positionSec !== b.positionSec || a.durationSec !== b.durationSec ||
+    a.season !== b.season || a.episode !== b.episode ||
+    a.serverKey !== b.serverKey ||
+    normalizePartyPlaybackRate(a.playbackRate) !== normalizePartyPlaybackRate(b.playbackRate) ||
+    mediaIdentityKey(previous.media) !== mediaIdentityKey(next.media);
+  return stateChanged ? nowMs : previousReceivedAtMs;
 }

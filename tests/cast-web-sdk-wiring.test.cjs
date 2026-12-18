@@ -107,7 +107,7 @@ test('CastModal: fluxo web = loadCastFramework → resolveCastStreamUrl → requ
   assert.ok(/ctx\.getCurrentSession\(\)/.test(webCast), 'obtém a sessão escolhida');
   assert.ok(/session\.loadMedia\(/.test(webCast), 'carrega a mídia na TV');
   assert.ok(
-    /buildWebCastLoadRequest\(\{\s*url: absoluteUrl,\s*isLive,\s*title\s*\}\)/.test(webCast),
+    /buildWebCastLoadRequest\(\{\s*url: absoluteUrl,\s*isLive,\s*title,\s*autoplay:/.test(webCast),
     'loadMedia recebe o LoadRequest montado pelo serviço (HLS p/ live, MP4 p/ VOD)'
   );
 });

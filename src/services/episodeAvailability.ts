@@ -26,6 +26,9 @@ export interface EpisodeAvailabilityInfo {
   /** Temporada a que esta disponibilidade pertence (anti-vazamento
    * da temporada anterior ao trocar). */
   season?: number;
+  /** Título a que esta disponibilidade pertence: season sozinha não
+   * amarra — a T1 da série anterior vazava p/ a T1 da nova. */
+  tmdbId?: number;
 }
 
 function fullRange(count: number): number[] {
@@ -129,15 +132,25 @@ export async function checkPlayableBatch(items: PlayableCheckItem[]): Promise<Se
  * Consulta a API do backend para saber quais temporadas de uma série
  * realmente possuem episódios ativos e verificados nos servidores homologados.
  */
-export async function getAvailableSeasonsForSeries(
+export interface AvailableSeasonsState {
+  seasons: number[];
+  /**
+   * true = temporadas provadas por catálogo/sonda do servidor;
+   * false = inconclusivo (rede fora ou nenhuma fonte confirmada) —
+   * seasons é só fallback e NÃO pode ser exibido como verdade.
+   */
+  verified: boolean;
+}
+
+export async function getAvailableSeasonsState(
   tmdbId: number | string,
   candidateSeasons?: number[],
   forceRefresh?: boolean
-): Promise<number[]> {
+): Promise<AvailableSeasonsState> {
   const fallbackSeasons = candidateSeasons && candidateSeasons.length > 0 ? candidateSeasons : [1];
   const idStr = String(tmdbId).trim();
   if (!idStr || isNaN(Number(idStr))) {
-    return fallbackSeasons;
+    return { seasons: fallbackSeasons, verified: false };
   }
 
   const cacheKey = `${idStr}:${(candidateSeasons || []).slice().sort((a, b) => a - b).join(",")}`;
@@ -147,7 +160,7 @@ export async function getAvailableSeasonsForSeries(
     // não use o cache para permitir que novas temporadas (ex: T2) sejam descobertas na VPS!
     const hasAllCandidates = !candidateSeasons || candidateSeasons.every(c => cached.seasons.includes(c));
     if (cached.seasons && cached.seasons.length > 0 && hasAllCandidates) {
-      return cached.seasons;
+      return { seasons: cached.seasons, verified: true };
     }
   }
 
@@ -162,18 +175,32 @@ export async function getAvailableSeasonsForSeries(
     if (res.ok) {
       const data = await res.json();
       if (data && data.success && Array.isArray(data.seasons) && data.seasons.length > 0) {
-        setCapped(clientSeasonsCache, cacheKey, {
-          timestamp: Date.now(),
-          seasons: data.seasons,
-        }, SEASONS_CACHE_MAX);
-        return data.seasons;
+        // hasCatalog=false é o fallback [1] do servidor sem nenhuma
+        // fonte confirmada: inconclusivo, não temporada provada.
+        const verified = data.hasCatalog !== false;
+        if (verified) {
+          setCapped(clientSeasonsCache, cacheKey, {
+            timestamp: Date.now(),
+            seasons: data.seasons,
+          }, SEASONS_CACHE_MAX);
+        }
+        return { seasons: data.seasons, verified };
       }
     }
   } catch (err) {
     console.warn("[episodeAvailability] Falha ao consultar temporadas disponíveis:", err);
   }
 
-  return fallbackSeasons;
+  return { seasons: fallbackSeasons, verified: false };
+}
+
+export async function getAvailableSeasonsForSeries(
+  tmdbId: number | string,
+  candidateSeasons?: number[],
+  forceRefresh?: boolean
+): Promise<number[]> {
+  const state = await getAvailableSeasonsState(tmdbId, candidateSeasons, forceRefresh);
+  return state.seasons;
 }
 
 /**
@@ -193,7 +220,7 @@ export async function getAvailableEpisodes(
 ): Promise<EpisodeAvailabilityInfo> {
   const idStr = String(tmdbId).trim();
   if (!idStr) {
-    return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
+    return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season, tmdbId: Number(idStr) || undefined };
   }
 
   const cacheKey = `${idStr}_${season}`;
@@ -205,6 +232,7 @@ export async function getAvailableEpisodes(
       verifiedFromCatalog: cached.verifiedFromCatalog,
       requested: totalSeasonEpisodes,
       season,
+      tmdbId: Number(idStr) || undefined,
     };
   }
 
@@ -215,7 +243,7 @@ export async function getAvailableEpisodes(
 
     if (!res.ok) {
       // Fallback gracioso em caso de instabilidade: não filtra nada
-      return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
+      return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season, tmdbId: Number(idStr) || undefined };
     }
 
     const data: AvailableEpisodesResponse = await res.json();
@@ -226,6 +254,7 @@ export async function getAvailableEpisodes(
         verifiedFromCatalog: Boolean(data.verifiedFromCatalog),
         requested: totalSeasonEpisodes,
         season,
+        tmdbId: Number(idStr) || undefined,
       };
       // Com inconclusivo no meio, não congela no cache do cliente:
       // re-sonda na próxima abertura em vez de segurar o transitório.
@@ -244,5 +273,5 @@ export async function getAvailableEpisodes(
   }
 
   // Fallback padrão se não conseguir verificar: não filtra nada
-  return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season };
+  return { episodes: fullRange(totalSeasonEpisodes), verifiedFromCatalog: false, requested: totalSeasonEpisodes, season, tmdbId: Number(idStr) || undefined };
 }

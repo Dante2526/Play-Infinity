@@ -1802,6 +1802,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       segments: positionConfirmed && isSeries ? skipSegments : [],
       currentTime: playerStatus.currentTime,
       autoSkipEnabled: autoSkipIntroEnabled,
+      paused: playerStatus.paused,
     });
     for (const kind of observation.dismissedSegments) {
       const segment = skipSegments.find((seg) => seg.kind === kind);
@@ -2604,6 +2605,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         recovery.startedAt = Date.now();
         recovery.actionsTaken = 0;
       }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        // Offline não é stall punível e não envelhece o episódio:
+        // reancora o relógio p/ o retorno online não cair no fallback.
+        recovery.startedAt = Date.now();
+        recovery.actionsTaken = 0;
+        return;
+      }
       const action = nextSyncStaleAction({
         elapsedMs: Date.now() - recovery.startedAt,
         actionsTaken: recovery.actionsTaken,
@@ -2611,6 +2619,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         documentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
         externalPlayer: isEffectiveExternal,
         guest: watchPartyGuestRef.current,
+        offline: typeof navigator !== "undefined" && navigator.onLine === false,
       });
       if (!action) return;
       recovery.actionsTaken += 1;
@@ -2668,6 +2677,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const id = setInterval(() => {
       const stall = bufferingStallRef.current;
       if (stall.key !== key) return;
+      // Offline congela o relógio do stall: sem isto o tempo sem rede
+      // envelhecia o episódio e o retorno online caía direto no
+      // fallback (troca de servidor) sem chance de retomar a fonte.
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        stall.startedAt += 1000;
+        return;
+      }
       // Avanço real de posição encerra o episódio de stall.
       if (currentTimeRef.current > stall.startPosition + 0.5) {
         bufferingStallRef.current = { key, startedAt: Date.now(), startPosition: currentTimeRef.current, actionsTaken: 0 };

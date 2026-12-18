@@ -28,6 +28,7 @@ function loadSync() {
     'OVERLAY_CAP', 'SNAPSHOT_MIN_TOTAL', 'SNAPSHOT_MAX_DROP_RATIO', 'cleanIds',
     'isPrimaryInstance', 'syncIntervalMs', 'jitterDelayMs', 'buildSnapshotVersion',
     'validateIdSnapshot', 'parseAvailableSnapshot', 'parseDeadSourceIds',
+    'parseAudioHints', 'audioHintFromLabel',
     'mergeOverlay', 'emptyOverlay', 'atomicWriteJsonSync',
   ], { fs, path, crypto });
 }
@@ -231,8 +232,16 @@ test('sync: validação de snapshot rejeita piso e queda brusca', async () => {
 
 test('sync: parse tolerante de snapshot e dead-source-ids', async () => {
   const sync = loadSync();
-  const runtime = sync.parseAvailableSnapshot({ movieIds: [3, 1, 1, -2], seriesIds: [9], updatedAt: 'x', version: 'v1' });
-  assert.deepEqual(runtime, { movieIds: [1, 3], seriesIds: [9], updatedAt: 'x', version: 'v1' });
+  const runtime = sync.parseAvailableSnapshot({
+    movieIds: [3, 1, 1, -2], seriesIds: [9], updatedAt: 'x', version: 'v1',
+    audioHints: { 'movie:3': 'Dublado', 'tv:9': 'Legendado', 'movie:1': 'qualquer', bad: 'Dublado' },
+  });
+  // Selo só explícito e chave tipada: rótulo qualquer/chave inválida fora.
+  assert.deepEqual(runtime, {
+    movieIds: [1, 3], seriesIds: [9], updatedAt: 'x', version: 'v1',
+    audioHints: { 'movie:3': 'dub', 'tv:9': 'sub' },
+  });
+  assert.equal(sync.parseAvailableSnapshot({ movieIds: [1], seriesIds: [] }).audioHints, undefined);
   const legacy = sync.parseAvailableSnapshot({ ids: [5, 4], generated_at: 'y' });
   assert.deepEqual(legacy.movieIds, [4, 5]);
   assert.deepEqual(legacy.seriesIds, [4, 5]);
@@ -281,7 +290,7 @@ test('sync: escrita atômica não deixa tmp e conteúdo íntegro', async () => {
 // ---------------------------------------------------------------- watchers
 
 test('watchers: overlay soma episódio/lançamento verificado sem dupla contagem', async () => {
-  const catalogWatcher = loadProduction('server/services/catalogWatcher.ts', ['countEpisodesWithOverlay']);
+  const catalogWatcher = loadProduction('server/services/catalogWatcher.ts', ['catalogEpisodeOrder', 'countEpisodesWithOverlay']);
   const { counts } = catalogWatcher.countEpisodesWithOverlay(
     [{ tmdb_id: 10, serie_id: 1, season: 1, episode: 1 }],
     [
@@ -330,7 +339,8 @@ test('fiação: batch usa hints de todos + sonda limitada; rota de IDs com cache
   assert.match(route, /saimoStore\?\.findEpisode\(item\.id, season, episode\)/);
   assert.match(route, /seasons\.includes\(season\)/);
   // Tri-state: null = inconclusivo, não confirma nem cacheia ausência.
-  assert.match(route, /checkVipSeasonState\(item\.id, item\.season \?\? 1\)\.catch\(\(\) => null\)/);
+  assert.match(route, /checkVipSeasonState\(item\.id, item\.season \?\? 1\)/);
+  assert.match(route, /checkVipEpisodeState\(item\.id, item\.season \?\? 1, item\.episode \?\? 1\)/);
   assert.match(route, /inconclusive: ok === null/);
   assert.match(route, /getProbeCacheKey\(item\.id, item\.type, item\.season, item\.episode\)/);
   assert.doesNotMatch(route, /\$\{item\.id\}:1:1/);

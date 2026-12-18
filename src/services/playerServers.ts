@@ -47,6 +47,8 @@ export interface BuildPlayerServersOptions {
   connection?: PlayerServersConnection | null;
   buildBalancedMixdropUrl: (fileId?: string | null, targetSeason?: number, targetEpisode?: number, exclude?: string[]) => string | null;
   buildMixdropFallbackUrl: (targetSeason?: number, targetEpisode?: number) => string;
+  /** Sessão Saimo desta abertura (pin MP4 + heartbeat na mesma sessão). */
+  saimoSessionId?: string;
 }
 
 /** Áudio conhecido deste título/episódio (health/hints), nunca o badge. */
@@ -90,6 +92,7 @@ export function buildPlayerServers({
   connection,
   buildBalancedMixdropUrl,
   buildMixdropFallbackUrl,
+  saimoSessionId,
 }: BuildPlayerServersOptions): PlayerServerItem[] {
   let list: PlayerServerItem[] = [];
 
@@ -231,6 +234,7 @@ export function buildPlayerServers({
     if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 0) {
       params.set('t', String(lastKnownTimeRef.current));
     }
+    if (saimoSessionId) params.set('session', saimoSessionId);
     return `/api/saimo-proxy-iframe?${params}`;
   };
   const saimoHlsEntry = {

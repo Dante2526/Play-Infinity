@@ -35,6 +35,9 @@ const fav = loadProduction(
   'src/services/favorites.ts',
   [
     'DYNAMIC_FAVORITES_META_KEY',
+    'FAVORITE_TYPES_KEY',
+    'getStoredFavoriteTypes',
+    'saveStoredFavoriteTypes',
     'getStoredDynamicFavoritesMeta',
     'saveDynamicFavoriteMeta',
     'removeDynamicFavoriteMeta',

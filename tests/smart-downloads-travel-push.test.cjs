@@ -31,6 +31,8 @@ const logic = loadProduction('src/services/smartDownloadLogic.ts', [
 const audience = loadProduction('server/services/newEpisodeAudience.ts', [
   'extractFcmTokens',
   'idListContains',
+  'favoriteTypesFor',
+  'isFavoriteInAnyProfile',
   'wantsNewEpisodePush',
   'userWatchesSeries',
   'selectNewEpisodeRecipients',

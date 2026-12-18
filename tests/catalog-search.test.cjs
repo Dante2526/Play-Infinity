@@ -17,7 +17,7 @@ beforeEach(async () => {
     plugins: [{ name: 'metadata-fixture', setup(build) {
       build.onResolve({ filter: /\/tmdb$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
-        export const searchMulti=async()=>{if(globalThis.__searchFixture.error)throw Error('TMDB timeout');return {results:globalThis.__searchFixture.metadata}};
+        export const searchMultiOutcome=async(query,page=1)=>globalThis.__searchFixture.error?{ok:false,response:{results:[]}}:{ok:true,response:{results:page===1?globalThis.__searchFixture.metadata:[]}};
         export const formatImageUrl=p=>p; export const formatResponsiveBackdropUrl=p=>p; export const getGenreNames=()=>[];
       ` }));
     } }],
@@ -36,6 +36,7 @@ test('Verônica com K appears through the named Encontrei lookup after the old b
       assert.deepEqual(JSON.parse(options.body), { items: [{ id: 210224, type: 'tv' }] });
       return Response.json({ playableIds: [], playableMovieIds: [], playableSeriesIds: [] });
     }
+    if (url.pathname === '/api/tmdb/tv/210224') return Response.json({});
     assert.equal(url.pathname, '/api/encontrei-lookup');
     assert.equal(url.searchParams.get('tmdb_id'), '210224');
     assert.equal(url.searchParams.get('name'), 'Verônica com K');
@@ -44,7 +45,8 @@ test('Verônica com K appears through the named Encontrei lookup after the old b
   };
   const updates = [];
   await api.searchCatalog('veronica com k', [], new AbortController().signal, items => updates.push(items));
-  assert.equal(calls.length, 2);
+  // batch + detalhes da série (alvo recente; vazio cai S1E1) + lookup
+  assert.equal(calls.length, 3);
   assert.deepEqual(updates.at(-1).map(i => [i.id, i.title, i.type]), [[210224, 'Verônica com K', 'series']]);
 });
 test('accent-insensitive local matches survive empty metadata or a metadata outage', async () => {
@@ -68,6 +70,7 @@ test('metadata alone, people and error responses never become playable catalogue
   let lookups = 0;
   global.fetch = async raw => {
     if (raw.startsWith('/api/check')) return new Response('', { status: 503 });
+    if (raw.startsWith('/api/tmdb/')) return Response.json({});
     lookups++; return Response.json({ error: 'Not found', mixdrop: 'ignore-invalid-error-response' });
   };
   const updates = [];
@@ -78,6 +81,7 @@ test('transient failures are retried on the next search and only positive confir
   let succeed = false, calls = 0;
   global.fetch = async raw => {
     calls++;
+    if (raw.startsWith('/api/tmdb/')) return Response.json({});
     return raw.startsWith('/api/check') ? Response.json({ playableMovieIds: [], playableSeriesIds: [] }) :
       succeed ? Response.json({ streamtape: 'working' }) : new Response('', { status: 503 });
   };
@@ -85,24 +89,25 @@ test('transient failures are retried on the next search and only positive confir
   const search = () => api.searchCatalog('veronica', [], new AbortController().signal, items => updates.push(items));
   await search(); assert.deepEqual(updates.at(-1), []);
   succeed = true; await search(); assert.equal(updates.at(-1)[0].id, 210224);
-  await search(); assert.equal(calls, 4);
+  await search(); assert.equal(calls, 6); // 2x(batch+detalhes+lookup); 3ª vem do cache positivo
 });
 test('obsolete searches cannot publish late sources or cache them for the next query', async () => {
   let finish;
-  global.fetch = async raw => raw.startsWith('/api/check') ? Response.json({}) : new Promise(resolve => { finish = resolve; });
+  global.fetch = async raw => raw.startsWith('/api/check') || raw.startsWith('/api/tmdb/')
+    ? Response.json({}) : new Promise(resolve => { finish = resolve; });
   const controller = new AbortController(), updates = [];
   const pending = api.searchCatalog('veronica', [], controller.signal, items => updates.push(items));
   await tick(); const count = updates.length; controller.abort(); finish(Response.json({ mixdrop: 'late-file' })); await pending;
   assert.equal(updates.length, count);
   let calls = 0; global.fetch = async () => { calls++; return Response.json({}); };
   await api.searchCatalog('veronica', [], new AbortController().signal, () => {});
-  assert.equal(calls, 2);
+  assert.equal(calls, 3); // batch+detalhes+lookup: tardio não cacheou
 });
 test('catalogue lookups are limited to two simultaneous requests and publish successes incrementally', async () => {
   fixture.metadata = Array.from({ length: 5 }, (_, i) => tv(100 + i, 'Series ' + i));
   let active = 0, maximum = 0; const updates = [];
   global.fetch = async raw => {
-    if (raw.startsWith('/api/check')) return Response.json({});
+    if (raw.startsWith('/api/check') || raw.startsWith('/api/tmdb/')) return Response.json({});
     active++; maximum = Math.max(maximum, active); await new Promise(resolve => setTimeout(resolve, 5)); active--;
     return Response.json({ mixdrop: 'file' });
   };
@@ -113,7 +118,7 @@ test('native Android lookups use the public HTTPS API origin', async () => {
   global.window = { Capacitor: { isNativePlatform: () => true }, location: { protocol: 'https:' } };
   global.fetch = async raw => {
     assert.ok(raw.startsWith('https://play-infinity.stream/api/'));
-    return Response.json(raw.includes('check-playable') ? {} : { streamtape: 'file' });
+    return Response.json(raw.includes('check-playable') || raw.includes('/api/tmdb/') ? {} : { streamtape: 'file' });
   };
   const updates = [];
   await api.searchCatalog('veronica', [], new AbortController().signal, items => updates.push(items));
@@ -124,9 +129,9 @@ test('a stalled lookup is cancelled within the search budget and cannot block la
   fixture.metadata = Array.from({ length: 6 }, (_, i) => tv(400 + i, 'Series ' + i));
   const originalTimeout = global.setTimeout;
   let aborted = 0, started = 0;
-  global.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 4500 ? 8 : ms === 10000 ? 20 : ms, ...args);
+  global.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 8000 ? 8 : ms === 15000 ? 20 : ms, ...args);
   global.fetch = async (raw, { signal }) => {
-    if (raw.startsWith('/api/check')) return Response.json({});
+    if (raw.startsWith('/api/check') || raw.startsWith('/api/tmdb/')) return Response.json({});
     started++;
     return new Promise((resolve, reject) => {
       const cancel = () => { aborted++; reject(new DOMException('Cancelled', 'AbortError')); };
@@ -141,7 +146,7 @@ test('a stalled lookup is cancelled within the search budget and cannot block la
 });
 
 test('Vizer-only lookup sources are included in search results when Encontrei has no file', async () => {
-  global.fetch = async raw => Response.json(raw.startsWith('/api/check') ? {} : { mixdrop_vizer: 'vizer-only-file', mixdrop_encontrei: null, source: 'vizer-live' });
+  global.fetch = async raw => Response.json(raw.startsWith('/api/check') || raw.startsWith('/api/tmdb/') ? {} : { mixdrop_vizer: 'vizer-only-file', mixdrop_encontrei: null, source: 'vizer-live' });
   const updates = [];
   await api.searchCatalog('veronica', [], new AbortController().signal, items => updates.push(items));
   assert.deepEqual(updates.at(-1).map(item => item.id), [210224]);

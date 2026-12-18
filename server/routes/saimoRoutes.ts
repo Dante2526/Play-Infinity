@@ -643,7 +643,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
   }
   // Sessão por abertura do iframe: pin MP4 é desta reprodução, não do
   // IP (outro aparelho/scrub no mesmo IP não contamina nem é contaminado).
-  streamParams.set("session", randomUUID());
+  const clientSession = String(req.query.session || "").slice(0, 64);
+  streamParams.set("session", /^[A-Za-z0-9_-]{8,64}$/.test(clientSession) ? clientSession : randomUUID());
   const streamUrl = `/api/saimo-stream?${streamParams}`;
 
   const html = `<!DOCTYPE html>
@@ -724,7 +725,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         capturePlaybackState();
         var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
         var dur = Number(v.duration) || 0;
-        if (dur > 10 && pos >= dur - 5) pos = 0;
+        if (dur > 10 && pos >= dur - 5) pos = Math.min(pos, dur - 1);
         initialSeek = pos > 0 ? pos : 0;
         appliedInitial = false;
         try { if (hls) hls.destroy(); } catch(e) {}
@@ -924,7 +925,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
           appliedInitial = true;
           var dur = Number(v.duration) || 0;
-          var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : clampSeekTarget(initialSeek, v.duration);
+          var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? Math.min(initialSeek, dur - 1) : clampSeekTarget(initialSeek, v.duration);
           if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
           try { v.currentTime = safeTarget; } catch(e) {}
         }
@@ -959,7 +960,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         } catch(e) {}
       }
 
-      statusInterval = setInterval(sendStatus, 300);
+      statusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
       window.addEventListener("pagehide", function() {
         if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
         try { if (hls) hls.destroy(); } catch(e) {}

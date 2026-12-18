@@ -34,6 +34,8 @@ export interface NewEpisodeCandidate {
   airDate?: string;
   status?: string;
   isWatched?: boolean;
+  /** Fonte confirmada p/ ESTE episódio (mesma evidência do sino). */
+  sourceConfirmed?: boolean;
   [key: string]: any;
 }
 
@@ -248,6 +250,11 @@ export function selectNewEpisodeCandidates(
   const bestByKey = new Map<string, NewEpisodeCandidate>();
   for (const candidate of candidates || []) {
     if (!candidate || candidate.isWatched) continue;
+    // Lançamento no TMDB não é fonte: sem sourceConfirmed === true o
+    // episódio não entra na fileira (mesmo gate do sino/calendário).
+    // A via histórico descartava o campo e anunciava episódio sem
+    // servidor; undefined (inconclusivo/cache antigo) também não entra.
+    if (candidate.sourceConfirmed !== true) continue;
     if (candidate.status && candidate.status !== "released" && candidate.status !== "today") continue;
     const airDate = typeof candidate.airDate === "string" ? candidate.airDate : "";
     if (!airDate || airDate > today || (oldest && airDate < oldest)) continue;
@@ -299,4 +306,87 @@ export function filterPersonalRecommendations(
     if (out.length >= limit) break;
   }
   return out;
+}
+
+export interface NextEpisodeSeasonInfo {
+  season_number?: number;
+  episode_count?: number;
+  air_date?: string | null;
+}
+
+export interface ConfirmedNextEpisode {
+  season: number;
+  episode: number;
+}
+
+/**
+ * Próximo episódio CONFIRMADO depois de um episódio concluído, validado
+ * contra os dados da série (temporadas/contagens + último episódio
+ * exibido do TMDB) — nunca o "+1" cego que inventava episódio fantasma
+ * no fim da temporada/série e rotulava a temporada errada no rollover.
+ *
+ * Retorna:
+ * - { season, episode }: próximo existe e já foi exibido (ordem <=
+ *   last_episode_to_air; série encerrada usa as contagens finais);
+ * - null: comprovadamente não há próximo exibido (fim de temporada sem
+ *   temporada seguinte exibida / fim de série) — o card sai do Continuar;
+ * - undefined: inconclusivo (sem dados p/ provar) — o card fica como
+ *   "concluído" no episódio atual, sem inventar o seguinte.
+ */
+export function resolveConfirmedNextEpisode(input: {
+  season?: number | null;
+  episode?: number | null;
+  seasons?: NextEpisodeSeasonInfo[] | null;
+  lastEpisodeToAir?: { season_number?: number; episode_number?: number; air_date?: string | null } | null;
+  seriesStatus?: string | null;
+  today?: string;
+}): ConfirmedNextEpisode | null | undefined {
+  const season = Number(input.season);
+  const episode = Number(input.episode);
+  if (!Number.isInteger(season) || season < 1 || !Number.isInteger(episode) || episode < 1) {
+    return undefined;
+  }
+  const order = (s: number, e: number) => s * 100000 + e;
+  const seasons = (input.seasons || [])
+    .map((s) => ({
+      season: Number(s?.season_number),
+      count: Number(s?.episode_count),
+      airDate: typeof s?.air_date === "string" ? s.air_date : "",
+    }))
+    .filter((s) => Number.isInteger(s.season) && s.season >= 1 && Number.isInteger(s.count) && s.count > 0)
+    .sort((a, b) => a.season - b.season);
+  if (seasons.length === 0) return undefined;
+
+  const current = seasons.find((s) => s.season === season);
+  // Episódio assistido além da contagem do TMDB: numeração do catálogo
+  // diverge (absoluta/temporada reagrupada) — inconclusivo, nunca
+  // declarar fim de série nem pular pra temporada seguinte.
+  if (current && episode > current.count) return undefined;
+  let candidate: ConfirmedNextEpisode | null = null;
+  if (current && episode < current.count) {
+    candidate = { season, episode: episode + 1 };
+  } else {
+    const nextSeason = seasons.find((s) => s.season > season);
+    if (nextSeason) candidate = { season: nextSeason.season, episode: 1 };
+  }
+  // Sem candidato nas contagens: fim de temporada/série conhecido.
+  // Temporada atual ausente das contagens (catálogo à frente do TMDB)
+  // é inconclusivo, não ausência provada.
+  if (!candidate) return current ? null : undefined;
+
+  const lastSeason = Number(input.lastEpisodeToAir?.season_number);
+  const lastEpisode = Number(input.lastEpisodeToAir?.episode_number);
+  if (Number.isInteger(lastSeason) && lastSeason >= 1 && Number.isInteger(lastEpisode) && lastEpisode >= 1) {
+    // Candidato além do último exibido ainda não saiu (anunciado ≠
+    // assistível): não é próximo confirmado.
+    return order(candidate.season, candidate.episode) <= order(lastSeason, lastEpisode)
+      ? candidate
+      : null;
+  }
+
+  const ended = /^(ended|canceled|cancelled)$/i.test(String(input.seriesStatus || ""));
+  if (ended) return candidate;
+  // Sem last_episode_to_air e série em andamento: a contagem pode
+  // incluir episódio anunciado/não exibido — inconclusivo.
+  return undefined;
 }

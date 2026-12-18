@@ -32,6 +32,7 @@ import {
   localDateString,
   SERIES_EPISODE_SCHEDULE
 } from "../services/favorites";
+import { isCalendarVisible } from "../utils/episodeSourceGate";
 
 interface ReleaseCalendarPageProps {
   onItemClick: (id: number, item?: CatalogItem) => void;
@@ -204,7 +205,8 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
     : followedSeries;
   const todayDate = new Date();
   const todayStr = localDateString(todayDate);
-  const nextWeekStr = localDateString(new Date(Date.now() + 7 * 86400000));
+  // Semana = hoje + 6 dias (7 no total, não 8).
+  const nextWeekStr = localDateString(new Date(Date.now() + 6 * 86400000));
   // Status derivado da data local de hoje, não do carimbo do fetch/cache:
   // episódio de ontem não continua "Estreia Hoje" depois da meia-noite.
   const statusFreshEpisodes = rawScheduledEpisodes.map((ep) => {
@@ -213,13 +215,16 @@ export const ReleaseCalendarPage: React.FC<ReleaseCalendarPageProps> = ({
       : ep.airDate < todayStr ? 'released' as const : 'upcoming' as const;
     return status === ep.status ? ep : { ...ep, status };
   });
+  // Lançado/hoje sem fonte confirmada não aparece como lançamento
+  // assistível; futuro segue como agenda (bug Sweetpea T2).
+  const sourceVisibleEpisodes = statusFreshEpisodes.filter((ep) => isCalendarVisible(ep, todayStr));
   const scheduledEpisodes = kidsProfile
-    ? statusFreshEpisodes.filter((ep) =>
+    ? sourceVisibleEpisodes.filter((ep) =>
         visibleFollowedSeries.some(
           (series) => series.id === ep.seriesId || (ep.tmdbId && (series.tmdbId === ep.tmdbId || series.id === ep.tmdbId)),
         ),
       )
-    : statusFreshEpisodes;
+    : sourceVisibleEpisodes;
 
   const handleSeriesClick = (ep: SeriesScheduleEpisode) => {
     const existing =

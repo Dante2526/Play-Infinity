@@ -17,6 +17,8 @@ interface UseLiveMiniPlayerOptions {
   hasError: boolean;
   setIsPlaying: Dispatch<SetStateAction<boolean>>;
   setIsFullscreen: Dispatch<SetStateAction<boolean>>;
+  /** Fullscreen REAL antes do PiP (restaurar só o que existia). */
+  isFullscreen?: boolean;
   setShowChannelList: Dispatch<SetStateAction<boolean>>;
   onClose: () => void;
   /** Nome do canal p/ MediaSession (notificação/fone). */
@@ -37,6 +39,7 @@ export function useLiveMiniPlayer({
   hasError,
   setIsPlaying,
   setIsFullscreen,
+  isFullscreen = false,
   setShowChannelList,
   onClose,
   channelTitle,
@@ -56,6 +59,9 @@ export function useLiveMiniPlayer({
 
   const pipRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasMiniBeforePiPRef = useRef<boolean>(false);
+  const wasFullscreenBeforePiPRef = useRef<boolean>(false);
+  const isFullscreenRef = useRef<boolean>(false);
+  isFullscreenRef.current = isFullscreen;
   const isMiniPlayerRef = useRef<boolean>(false);
   isMiniPlayerRef.current = isMiniPlayer;
 
@@ -80,6 +86,7 @@ export function useLiveMiniPlayer({
       setIsNativePiP(isPiP);
       if (isPiP) {
         wasMiniBeforePiPRef.current = isMiniPlayerRef.current;
+        wasFullscreenBeforePiPRef.current = isFullscreenRef.current || !!document.fullscreenElement;
         setIsMiniPlayer(false);
         setIsFullscreen(false);
         if (document.fullscreenElement) {
@@ -92,7 +99,7 @@ export function useLiveMiniPlayer({
         const restoreMode = decidePipRestore({
           dismissed: isDismissed,
           documentHidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
-          wasExpanded: !wasMiniBeforePiPRef.current,
+          wasExpanded: wasFullscreenBeforePiPRef.current,
           wasMini: wasMiniBeforePiPRef.current,
         });
         if (restoreMode === 'pause-dismissed') {
@@ -119,6 +126,17 @@ export function useLiveMiniPlayer({
           return;
         }
 
+        if (restoreMode === 'card') {
+          // Não estava fullscreen antes do PiP: volta como estava
+          // (retrato/card), sem forçar paisagem/fullscreen.
+          setIsMiniPlayer(false);
+          setIsFullscreen(false);
+          if (Capacitor.isNativePlatform()) {
+            StatusBar.show().catch(() => {});
+            ScreenOrientation.unlock().catch(() => {});
+          }
+          return;
+        }
         // Ao expandir de volta do PiP pelo botão de Tela Cheia, restaura paisagem widescreen + barra oculta.
         // Estado fullscreen também volta: sem ele o voltar fechava o
         // player direto (interceptor de sair do fullscreen não

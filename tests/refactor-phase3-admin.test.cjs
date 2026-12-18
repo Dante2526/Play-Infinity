@@ -62,8 +62,11 @@ test('AdminUsersList: lista e drawers só com props/callbacks', () => {
   assert.match(usersList, /onRevokeDirect\(client\)/);
   assert.match(usersList, /onAddManualHistoryEntry\(client\)/);
   assert.match(usersList, /onDeleteHistoryEntry\(client, /);
-  // Sem estado próprio, Firebase ou contexto global: só props.
-  assert.doesNotMatch(usersList, /useState|useEffect|firebase|createContext|useContext/);
+  // Sem Firebase ou contexto global: dados só via props. Estado local
+  // permitido é só o de animação (fantasma de saída ao revogar e
+  // exclusão de histórico), nunca dado de negócio.
+  assert.doesNotMatch(usersList, /firebase|createContext|useContext/);
+  assert.match(usersList, /useAdminExitGhosts\(filteredUsers\)/);
   // JSX da lista não ficou duplicado no pai.
   assert.doesNotMatch(adminPage, /Clientes Cadastrados|Controle de Histórico —|Aparelhos Conectados —/);
   assert.match(adminPage, /<AdminUsersList/);

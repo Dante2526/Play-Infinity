@@ -193,7 +193,8 @@ const AdminChannelCard = React.memo(function AdminChannelCard({
 
   return (
     <div
-      className={`p-3.5 sm:p-4 rounded-2xl border transition-all flex flex-col gap-3 ${
+      key={isBlocked ? 'blocked' : 'visible'}
+      className={`p-3.5 sm:p-4 rounded-2xl border transition-all flex flex-col gap-3 ${isBlocked ? 'pi-admin-block-slam' : 'pi-admin-unblock-rise'} ${
         isBlocked
           ? 'bg-red-950/15 border-red-500/20 hover:border-red-500/40 opacity-75'
           : 'bg-black/50 border-white/10 hover:border-white/20'
@@ -887,14 +888,14 @@ export function AdminLiveChannels() {
       {catalogueError && <p role="alert" className="text-amber-300 text-sm">{catalogueError}</p>}
       {/* Feedback flutuante */}
       {actionSuccess && (
-        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-lg">
+        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 pi-admin-toast-in shadow-lg">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{actionSuccess}</span>
         </div>
       )}
 
       {actionError && (
-        <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-lg">
+        <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 pi-admin-toast-error shadow-lg">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{actionError}</span>
         </div>

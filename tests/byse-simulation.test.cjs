@@ -68,10 +68,13 @@ test('native HLS wrapper responds to Netflix skin commands and emits playback st
  assert.doesNotMatch(html,/window\.open|<iframe|https:\/\/.*<script/);assert.match(html,/src="\/api\/byse-hls.js"/);
  const listeners={},messages=[],winListeners={};const parent={postMessage:x=>messages.push(x)};
  const v={currentTime:0,readyState:1,duration:900,paused:true,muted:false,volume:1,buffered:{length:0},addEventListener:(k,f)=>(listeners[k]||=[]).push(f),canPlayType:()=>true,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}};
- const window={parent,addEventListener:(k,f)=>winListeners[k]=f};let status;
- const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];vm.runInNewContext(script,{window,document:{getElementById:()=>v},setInterval:f=>status=f});
+ const window={parent,addEventListener:(k,f)=>winListeners[k]=f,location:{href:'http://fixture/'}};const intervals=[];
+ const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];vm.runInNewContext(script,{window,document:{getElementById:()=>v,querySelector:()=>v,hidden:false},setInterval:(f,ms)=>{intervals.push([ms,f]);return intervals.length},clearInterval:()=>{},setTimeout:()=>0});
  listeners.loadedmetadata[0]();assert.equal(v.currentTime,100);
- const command=data=>winListeners.message({source:parent,data});command({type:'PAUSE'});assert.equal(v.paused,true);command({type:'SEEK_ABSOLUTE',time:300});assert.equal(v.currentTime,300);command({type:'SET_MUTED',muted:true});assert.equal(v.muted,true);status();assert.equal(messages.at(-1).type,'WATCHPLAY_STATUS');
+ const command=data=>winListeners.message({source:parent,data});command({type:'PAUSE'});assert.equal(v.paused,true);command({type:'SEEK_ABSOLUTE',time:300});assert.equal(v.currentTime,300);command({type:'SET_MUTED',muted:true});assert.equal(v.muted,true);
+ // Status pausado é throttled (1 a cada 7 ticks de 300ms): emite em <=7.
+ const status=intervals.find(([ms])=>ms===300)[1];for(let i=0;i<7&&!messages.length;i++)status();
+ assert.equal(messages.at(-1).type,'WATCHPLAY_STATUS');
 });
 
 test('higher-quality HLS failure falls back to the next valid source',async()=>{

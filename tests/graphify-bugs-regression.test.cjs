@@ -65,8 +65,8 @@ test('notifications.ts & NotificationModal.tsx: ignora resumo sintético season_
   const notifSrc = read('src/services/notifications.ts');
   const modalSrc = read('src/components/NotificationModal.tsx');
   assert.ok(
-    notifSrc.includes("ep.status === 'series_ended' || ep.status === 'season_ended'"),
-    'getFavoriteEpisodeNotifications não emite notificação falsa para resumo sintético season_ended'
+    notifSrc.includes('isNotificationEligible(ep, todayStr)'),
+    'getFavoriteEpisodeNotifications não emite notificação falsa para resumo sintético season_ended nem episódio sem fonte'
   );
   assert.ok(
     notifSrc.includes('tmdbId: resolvedTmdbId') &&

@@ -109,7 +109,9 @@ test('regressões de conteúdo/SSRF presentes no backend', () => {
   assert.ok(!read('server/routes/byseRoutes.ts').includes('pool.select(sources,[])'), 'exclude não re-seleciona');
 
   const saimo = read('server/routes/saimoRoutes.ts');
-  assert.ok(saimo.includes('streamParams.set("session", randomUUID())'));
+  // Sessão por abertura: id do cliente só validado (8-64 [A-Za-z0-9_-]),
+  // senão UUID novo — nunca sessão crua da query.
+  assert.ok(saimo.includes('streamParams.set("session", /^[A-Za-z0-9_-]{8,64}$/.test(clientSession) ? clientSession : randomUUID())'));
   assert.ok(saimo.includes('Saimo sources temporarily unavailable'), 'deadline não vira 404 definitivo');
 
   const vip = read('server/routes/myembedRoutes.ts');

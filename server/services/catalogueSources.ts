@@ -341,6 +341,24 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   return found;
 }
 
+/**
+ * Áudio Saimo POR VARIANTE (HLS/MP4): prioridade 0 dublado / 2 legendado
+ * / null variante ausente, derivada só das URLs daquela variante.
+ * Dublado só em MP4 não rotula o HLS de dublado. Pura/testável.
+ */
+export function saimoVariantAudioPriorities(
+  dubUrls: string[],
+  legUrls: string[],
+): { hls: number | null; mp4: number | null } {
+  const isHlsUrl = (u: string) => /(\.m3u8|\.txt)(\?|$)/i.test(u) || u.includes('embedplayer2.xyz');
+  const variant = (isHls: boolean): number | null => {
+    if ((dubUrls || []).some((u) => isHlsUrl(u) === isHls)) return 0;
+    if ((legUrls || []).some((u) => isHlsUrl(u) === isHls)) return 2;
+    return null;
+  };
+  return { hls: variant(true), mp4: variant(false) };
+}
+
 // Snapshot hints only: absent entries are NOT proof that a provider lacks content.
 export function getPlaybackCataloguePresence(id: number, season?: number, episode?: number, name?: string) {
   loadCatalogs();
@@ -362,24 +380,22 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
     const hasLeg = legUrls.length > 0;
     if (hasDub || hasLeg) {
       // Saimo em duas variantes de servidor: HLS (ABR + multi-áudio, default
-      // do /api/saimo-stream) e MP4 (início rápido). Cada variante só fica
-      // "listed" quando o título tem fonte válida (não desativada nem blacklisted).
-      // Só-legendado é prioridade 2 (nunca 1/desconhecido): PT-BR primeiro.
-      const allSaimoUrls = [...dubUrls, ...legUrls];
-      const isHlsUrl = (u: string) => /(\.m3u8|\.txt)(\?|$)/i.test(u) || u.includes('embedplayer2.xyz');
-      const hasHls = allSaimoUrls.some(isHlsUrl);
-      const hasMp4 = allSaimoUrls.some((u: string) => !isHlsUrl(u));
+      // do /api/saimo-stream) e MP4 (início rápido). Áudio é POR VARIANTE:
+      // dublado só em MP4 não rotula o HLS de dublado (e vice-versa) —
+      // antes o hasDub do título pintava as duas variantes. Variante só
+      // fica "listed" com fonte válida dela; só-legendado é prioridade 2.
       result.srv_saimo = {
         audioPriority: hasDub ? 0 : 2,
         listed: true,
         warm: true,
         fileIds: []
       };
-      if (hasHls) {
-        result.srv_saimo_hls = { audioPriority: hasDub ? 0 : 2, listed: true, warm: true, fileIds: [] };
+      const variantAudio = saimoVariantAudioPriorities(dubUrls, legUrls);
+      if (variantAudio.hls !== null) {
+        result.srv_saimo_hls = { audioPriority: variantAudio.hls, listed: true, warm: true, fileIds: [] };
       }
-      if (hasMp4) {
-        result.srv_saimo_mp4 = { audioPriority: hasDub ? 0 : 2, listed: true, warm: true, fileIds: [] };
+      if (variantAudio.mp4 !== null) {
+        result.srv_saimo_mp4 = { audioPriority: variantAudio.mp4, listed: true, warm: true, fileIds: [] };
       }
     }
   }

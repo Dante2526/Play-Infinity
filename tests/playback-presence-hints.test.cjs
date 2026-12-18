@@ -141,7 +141,13 @@ test('Saimo só-legendado é prioridade 2 nas variantes (guarda de fonte)', () =
   const fs = require('node:fs');
   const src = fs.readFileSync(require('node:path').join(__dirname, '..', 'server/services/catalogueSources.ts'), 'utf8');
   assert.doesNotMatch(src, /hasDub \? 0 : 1/, 'legendado nunca é prioridade 1/desconhecido');
-  // 4 ocorrências: srv_saimo + hls + mp4 e o hint AnimesDigital
-  // (anidigitalPresenceHint), que segue a mesma regra dub=0/leg=2.
-  assert.equal((src.match(/audioPriority: hasDub \? 0 : 2/g) || []).length, 4, 'srv_saimo + hls + mp4 + anidigital');
+  // 2 ocorrências literais: srv_saimo (título) e o hint AnimesDigital.
+  // HLS/MP4 agora são POR VARIANTE (saimoVariantAudioPriorities):
+  // dublado só numa variante não rotula a outra, variante ausente é
+  // null (não lista) e só-legendado segue prioridade 2.
+  assert.equal((src.match(/audioPriority: hasDub \? 0 : 2/g) || []).length, 2, 'srv_saimo + anidigital');
+  assert.match(src, /const variantAudio = saimoVariantAudioPriorities\(dubUrls, legUrls\)/);
+  assert.match(src, /if \(variantAudio\.hls !== null\) \{\s*result\.srv_saimo_hls = \{ audioPriority: variantAudio\.hls/);
+  assert.match(src, /if \(variantAudio\.mp4 !== null\) \{\s*result\.srv_saimo_mp4 = \{ audioPriority: variantAudio\.mp4/);
+  assert.match(src, /if \(\(legUrls \|\| \[\]\)\.some\(\(u\) => isHlsUrl\(u\) === isHls\)\) return 2;/);
 });

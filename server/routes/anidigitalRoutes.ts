@@ -7,6 +7,7 @@ import {
   ANIDIGITAL_BASE,
   buildAnidigitalWrapperHtml,
   invalidateAnidigitalByMediaUrl,
+  invalidateAnidigitalIdentitiesByMediaUrl,
   isAnidigitalCdnUrl,
   resolveAnidigitalStream,
   rewriteAnidigitalPlaylist,
@@ -226,12 +227,51 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
       },
     });
     if (!upstream.ok) {
+      const status = upstream.status;
+      // Manifesto morto (401/403/404/410, ex.: pausa longa): invalida E
+      // re-resolve a identidade servindo o manifesto novo nesta
+      // requisição — antes o cache 6h devolvia a mesma URL morta no
+      // heartbeat (renovação ilusória). 206 nunca prova morte.
+      if (status !== 206) {
+        const { identity } = invalidateAnidigitalIdentitiesByMediaUrl(targetUrl, status);
+        if (identity && [401, 403, 404, 410].includes(status)) {
+          try {
+            const resolved = await resolveAnidigitalStream({ ...identity, force: true });
+            if (resolved.m3u8 && resolved.m3u8 !== targetUrl && isAnidigitalCdnUrl(resolved.m3u8)) {
+              const retry = await fetchWithValidatedRedirects(resolved.m3u8, {
+                headers: {
+                  "User-Agent": STREAM_USER_AGENT,
+                  Origin: "https://api.anivideo.net",
+                  Referer: "https://api.anivideo.net/",
+                },
+                signal: controller.signal,
+                maxRedirects: 4,
+                checkPrivateHost: isPrivateOrLocalHost,
+                validateUrl: (u) => {
+                  const str = u.toString();
+                  return isAnidigitalCdnUrl(str) && !isServerBlacklisted(str);
+                },
+              });
+              if (retry.ok) {
+                const retryBody = await readTextWithCap(retry, 2 * 1024 * 1024);
+                clearTimeout(timer);
+                if (!retryBody.exceeded && retryBody.text.trimStart().startsWith("#EXTM3U")) {
+                  const rewritten = rewriteAnidigitalForProxy(retryBody.text, retry.url || resolved.m3u8);
+                  res.status(200);
+                  res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+                  res.setHeader("Access-Control-Allow-Origin", "*");
+                  res.setHeader("Cache-Control", "no-cache");
+                  return res.send(rewritten);
+                }
+              } else {
+                try { await retry.body?.cancel(); } catch {}
+              }
+            }
+          } catch { /* re-resolução falhou: 502 honesto abaixo */ }
+        }
+      }
       clearTimeout(timer);
-      // Manifesto morto (401/403/404/410): invalida resolução + marca a
-      // URL pra o catálogo SQLite não ressuscitá-la. 206 é pedaço, nunca
-      // prova de morte: não invalida cache saudável.
-      if (upstream.status !== 206) invalidateAnidigitalByMediaUrl(targetUrl, upstream.status);
-      return res.status(502).send(`Upstream HTTP ${upstream.status}`);
+      return res.status(502).send(`Upstream HTTP ${status}`);
     }
 
     // O timer continua armado durante a leitura do corpo: manifesto é

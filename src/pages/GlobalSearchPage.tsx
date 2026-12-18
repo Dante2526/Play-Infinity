@@ -37,7 +37,7 @@ import {
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
 import { CatalogItem, checkIsCam, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";
-import { audioBadgeLabel } from "../services/availabilityHints";
+import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { searchCatalog } from "../services/catalogSearch";
 import { 
   searchMulti, 
@@ -54,8 +54,6 @@ import {
   getSeriesReleases,
   getAnimes,
   getDoramas,
-  FALLBACK_POSTER_IMAGE,
-  FALLBACK_BACKDROP_IMAGE,
   TMDBItem, 
   TMDBDetails, 
   Season,
@@ -110,16 +108,19 @@ import {
 import { getPlaybackHistory, PlaybackHistoryItem, removePlaybackItem } from "../services/playbackHistory";
 import { filterForKidsProfile, useKidsProfile } from "../hooks/useKidsProfile";
 
-const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
-const FALLBACK_BACKDROP = "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80";
+// Sem capa real = placeholder honesto (gradiente + título do card),
+// nunca foto genérica de banco de imagem fingindo ser o pôster.
+const honestImage = (url?: string | null) =>
+  url && !url.includes('images.unsplash.com') ? url : undefined;
 
 const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, backdropUrl?: string) => {
   const target = e.currentTarget;
-  if (backdropUrl && target.src !== backdropUrl) {
-    target.src = backdropUrl;
+  const backdrop = honestImage(backdropUrl);
+  if (backdrop && target.src !== backdrop) {
+    target.src = backdrop;
   } else {
     target.onerror = null;
-    target.src = FALLBACK_POSTER;
+    target.style.display = 'none';
   }
 };
 
@@ -144,14 +145,20 @@ const SearchResultCard = React.memo(function SearchResultCard({
       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
       className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
     >
-      <img 
-        src={item.posterUrl || item.imageUrl} 
-        alt={item.title} 
-        className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none" 
-        loading="lazy" 
-        decoding="async"
-        onError={(e) => handlePosterError(e, item.backdropUrl)}
-      />
+      {honestImage(item.posterUrl || item.imageUrl) ? (
+        <img
+          src={honestImage(item.posterUrl || item.imageUrl)}
+          alt={item.title}
+          className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none"
+          loading="lazy"
+          decoding="async"
+          onError={(e) => handlePosterError(e, item.backdropUrl)}
+        />
+      ) : (
+        <div className="w-full h-full bg-gradient-to-br from-neutral-800 via-neutral-900 to-black flex items-center justify-center" aria-hidden="true">
+          <Film className="w-10 h-10 text-neutral-600" />
+        </div>
+      )}
       <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
       
       {/* Badge Tipo e Nota */}
@@ -165,9 +172,14 @@ const SearchResultCard = React.memo(function SearchResultCard({
               CAM
             </span>
           )}
-          {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) && (
-            <span className={`px-1.5 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow ${audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
-              {audioBadgeLabel(item.audioHint ?? getAudioHint(item.tmdbId || item.id, item.type))}
+          {item.releaseDate && item.releaseDate > new Date().toISOString().slice(0, 10) && (
+            <span className="px-1.5 py-0.5 rounded bg-sky-500 text-black font-black text-[9px] tracking-wider uppercase shadow">
+              Em breve
+            </span>
+          )}
+          {audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt)) && (
+            <span className={`px-1.5 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow ${audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+              {audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt))}
             </span>
           )}
         </div>
@@ -183,7 +195,9 @@ const SearchResultCard = React.memo(function SearchResultCard({
         <div 
           tabIndex={0} role="button" onClick={(e) => {
             e.stopPropagation();
-            if (kidsProfile) { onItemClick(item.id, item); return; }
+            // Kids e título futuro abrem detalhes (gate/Em breve lá),
+            // nunca play direto do card.
+            if (kidsProfile || (item.releaseDate && item.releaseDate > new Date().toISOString().slice(0, 10))) { onItemClick(item.id, item); return; }
             onPlay?.(
               item.title, 
               item.playerUrl, 
@@ -244,6 +258,11 @@ export function GlobalSearchPage({
   const deferredFilter = React.useDeferredValue(activeFilter);
   const [tmdbResults, setTmdbResults] = useState<CatalogItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
+  // Confirmação de fonte ainda rodando / deadline com pendente:
+  // "verificando" e "não foi possível confirmar", nunca grade vazia
+  // fingindo que o título não existe.
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [searchIncomplete, setSearchIncomplete] = useState(false);
 
   // Hook de Busca por Voz
   const {
@@ -267,23 +286,32 @@ export function GlobalSearchPage({
     if (!searchQuery.trim()) {
       setTmdbResults([]);
       setIsSearching(false);
+      setIsVerifying(false);
+      setSearchIncomplete(false);
       return () => controller.abort();
     }
     setTmdbResults([]);
     setIsSearching(true);
+    setSearchIncomplete(false);
     const timeoutId = setTimeout(async () => {
       try {
-        await searchCatalog(searchQuery, allCatalogs, controller.signal, setTmdbResults, (item) => {
-          // Tipo/anime/kids antes do teto de candidatos (ver catalogSearch).
+        const outcome = await searchCatalog(searchQuery, allCatalogs, controller.signal, setTmdbResults, (item) => {
+          // Tipo/anime antes do teto de candidatos (ver catalogSearch).
+          // Kids vai por options: predicado aqui matava candidato sem
+          // classificação antes do enriquecimento dela.
           if (activeFilter === 'movie' && item.type !== 'movie') return false;
           if (activeFilter === 'tv' && item.type !== 'series') return false;
           if (activeFilter === 'anime' && !item.isAnime) return false;
-          return filterForKidsProfile<CatalogItem>([item], kidsProfile).length > 0;
+          return true;
+        }, {
+          kidsProfile,
+          onPendingChange: (pending) => { if (!controller.signal.aborted) setIsVerifying(pending); },
         });
+        if (!controller.signal.aborted) setSearchIncomplete(outcome.incomplete);
       } catch (err) {
         console.warn("Erro ao buscar no catálogo:", err);
       } finally {
-        if (!controller.signal.aborted) setIsSearching(false);
+        if (!controller.signal.aborted) { setIsSearching(false); setIsVerifying(false); }
       }
     }, 350);
     return () => { controller.abort(); clearTimeout(timeoutId); };
@@ -480,14 +508,20 @@ export function GlobalSearchPage({
                       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
                       className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
                     >
-                      <img 
-                        src={item.posterUrl || item.imageUrl} 
-                        alt={item.title} 
-                        className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none" 
-                        loading="lazy" 
-                        decoding="async"
-                        onError={(e) => handlePosterError(e, item.backdropUrl)}
-                      />
+                      {honestImage(item.posterUrl || item.imageUrl) ? (
+                        <img
+                          src={honestImage(item.posterUrl || item.imageUrl)}
+                          alt={item.title}
+                          className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none"
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => handlePosterError(e, item.backdropUrl)}
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-neutral-800 via-neutral-900 to-black flex items-center justify-center" aria-hidden="true">
+                          <Film className="w-10 h-10 text-neutral-600" />
+                        </div>
+                      )}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
                       
                       {/* Badge CAM */}
@@ -549,6 +583,12 @@ export function GlobalSearchPage({
                 <h2 className="text-xl font-bold text-white border-l-4 border-orange-500 pl-3">
                   Resultados para "{deferredQuery}" ({displayedResults.length})
                 </h2>
+                {isVerifying && (
+                  <span className="flex items-center gap-2 text-xs text-neutral-400" role="status">
+                    <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin" />
+                    Verificando mais títulos…
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
@@ -563,10 +603,15 @@ export function GlobalSearchPage({
                 ))}
               </div>
             </div>
-          ) : isSearching ? (
+          ) : isSearching || isVerifying ? (
             <div className="flex flex-col items-center justify-center py-20 text-neutral-400">
               <Loader2 className="w-10 h-10 text-orange-500 animate-spin mb-4" />
               <p className="text-base font-semibold">Consultando catálogo oficial e TMDB...</p>
+            </div>
+          ) : searchIncomplete ? (
+            <div className="flex flex-col items-center justify-center py-20 text-neutral-500" role="status">
+              <p className="text-lg mb-2 text-neutral-300">Não foi possível confirmar os títulos para "{searchQuery}" agora</p>
+              <p className="text-sm">A verificação demorou mais que o normal. Tente pesquisar novamente em instantes.</p>
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center py-20 text-neutral-500">

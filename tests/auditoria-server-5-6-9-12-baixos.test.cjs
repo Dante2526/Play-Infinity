@@ -215,7 +215,9 @@ test('9: todo handler message de wrapper server exige source === window.parent',
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith('.ts')) {
         const rel = path.relative(ROOT, full);
-        const lines = read(rel).split('\n');
+        // Linhas em branco não contam: a guarda tem que ser o próximo
+        // código do handler, independente da formatação do wrapper.
+        const lines = read(rel).split('\n').filter((l) => l.trim());
         lines.forEach((line, i) => {
           if (/addEventListener\(["']message["']/.test(line)) {
             const window3 = lines.slice(i, i + 4).join('\n');

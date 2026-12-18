@@ -1,5 +1,8 @@
-import { getFavoriteIds, getFavoriteTimestamps, getScheduleForFavorites, fetchDynamicScheduleForFavorites, scheduleCacheSignature, scheduleCacheMatches, SeriesScheduleEpisode } from "./favorites";
+import { getFavoriteTimestamps, getScheduleForFavorites, fetchDynamicScheduleForFavorites, getStoredDynamicFavoritesMeta, scheduleCacheSignature, scheduleCacheMatches, SeriesScheduleEpisode } from "./favorites";
 import { isEpisodeWatched } from "./watchedEpisodes";
+import { isNotificationEligible, type EpisodeAudio } from "../utils/episodeSourceGate";
+import { DEFAULT_PROFILE_ID, isAllowedForKids, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
+import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 
@@ -21,13 +24,63 @@ export interface EpisodeNotification {
   isToday: boolean;
   isWatched: boolean;
   releasedAgoText: string;
+  // Áudio da fonte confirmada; null = desconhecido, nunca anunciar
+  // dublagem sem fonte dublada provada.
+  audio: EpisodeAudio;
+  certification?: string;
+  adult?: boolean;
+  original_language?: string;
+  genre_ids?: number[];
+  isAnime?: boolean;
+  isDorama?: boolean;
+}
+
+/**
+ * Notificações visíveis no perfil criança: só série com classificação
+ * conhecida até 12 (decisão do dono 2026-12-16). Fonte única do modal
+ * E do badge do sino — antes o badge contava episódio escondido do
+ * kids e o sino marcava número que a lista não mostrava.
+ */
+export function filterKidsVisibleNotifications(
+  notifications: EpisodeNotification[],
+  catalogItems: CatalogItem[],
+): EpisodeNotification[] {
+  // Catálogo estático + meta dinâmico do favorito + meta da agenda:
+  // só título/id cegava o filtro (anime/adulto dinâmico passava e
+  // série kids fora do estático sumia do sino).
+  const dynamicMeta = Object.values(getStoredDynamicFavoritesMeta() || {});
+  const pool = [...(catalogItems || []), ...dynamicMeta];
+  return (notifications || []).filter((n) => {
+    const targetId = n.tmdbId || n.seriesId;
+    const catalog = pool.find(
+      (item) => item.type === 'series' && (item.tmdbId === targetId || item.id === n.seriesId || item.id === targetId),
+    );
+    const candidate: any = {
+      ...(catalog || {}),
+      title: n.seriesTitle,
+      tmdbId: targetId,
+      certification: (catalog as any)?.certification || n.certification,
+      adult: (catalog as any)?.adult ?? n.adult,
+      original_language: (catalog as any)?.original_language || n.original_language,
+      genre_ids: (catalog as any)?.genre_ids || n.genre_ids,
+      genres: (catalog as any)?.genres,
+      isAnime: Boolean((catalog as any)?.isAnime || n.isAnime),
+      isDorama: Boolean((catalog as any)?.isDorama || n.isDorama),
+    };
+    const hasProof = Boolean(catalog) || Boolean(n.certification);
+    return hasProof && isAllowedForKids(candidate) && isKidsSafe(candidate);
+  });
 }
 
 const READ_NOTIFICATIONS_STORAGE_KEY = "playinfinity_read_notifications";
 const SCHEDULE_CACHE_KEY = "playinfinity_schedule_cache_v3";
 
-let isSyncingDynamicSchedule = false;
-let lastDynamicSyncTime = 0;
+// Throttle POR ESCOPO (conta+perfil+favoritos): o throttle global
+// bloqueava a sincronização do perfil/conta novo por 2min depois de
+// sincronizar o anterior, e um sync em voo de outro escopo travava o
+// atual. Cada assinatura tem seu relógio e seu voo.
+const dynamicSyncInFlight = new Set<string>();
+const dynamicSyncLastTime = new Map<string, number>();
 const DYNAMIC_SYNC_THROTTLE = 2 * 60 * 1000; // 2 minutos
 
 /**
@@ -36,13 +89,24 @@ const DYNAMIC_SYNC_THROTTLE = 2 * 60 * 1000; // 2 minutos
  */
 export const syncNotificationsInBackground = (favoriteIds: number[]) => {
   if (!favoriteIds || favoriteIds.length === 0) return;
+  const scope = scheduleCacheSignature(favoriteIds);
   const now = Date.now();
-  if (isSyncingDynamicSchedule || now - lastDynamicSyncTime < DYNAMIC_SYNC_THROTTLE) return;
+  if (dynamicSyncInFlight.has(scope)) return;
+  if (now - (dynamicSyncLastTime.get(scope) || 0) < DYNAMIC_SYNC_THROTTLE) return;
 
-  isSyncingDynamicSchedule = true;
-  lastDynamicSyncTime = now;
+  dynamicSyncInFlight.add(scope);
+  dynamicSyncLastTime.set(scope, now);
+  // Poda do mapa de escopos (troca de perfil/favoritos gera assinatura
+  // nova; sem teto o mapa crescia a sessão inteira).
+  if (dynamicSyncLastTime.size > 20) {
+    for (const [key, ts] of dynamicSyncLastTime) {
+      if (now - ts >= DYNAMIC_SYNC_THROTTLE && !dynamicSyncInFlight.has(key)) {
+        dynamicSyncLastTime.delete(key);
+      }
+    }
+  }
 
-  const scopeAtStart = scheduleCacheSignature(favoriteIds);
+  const scopeAtStart = scope;
   fetchDynamicScheduleForFavorites(favoriteIds)
     .then(episodes => {
       // Conta/perfil trocou durante a busca: não grava a agenda do
@@ -62,15 +126,19 @@ export const syncNotificationsInBackground = (favoriteIds: number[]) => {
     })
     .catch(() => {})
     .finally(() => {
-      isSyncingDynamicSchedule = false;
+      dynamicSyncInFlight.delete(scope);
     });
 };
 
-export const getReadNotificationIds = (): string[] => {
+// Lidas POR PERFIL: principal usa chave/campo legados; demais perfis
+// chave sufixada + `readNotificationsPorPerfil`. Antes era global:
+// ler no perfil adulto apagava o badge do kids (e vice-versa).
+export const getReadNotificationIds = (profileId: string = readActiveProfileId()): string[] => {
   try {
-    const saved = localStorage.getItem(READ_NOTIFICATIONS_STORAGE_KEY);
+    const saved = localStorage.getItem(scopedStorageKey(READ_NOTIFICATIONS_STORAGE_KEY, profileId));
     if (saved) {
-      return JSON.parse(saved);
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
     }
   } catch (e) {
     console.error("Erro ao obter notificações lidas:", e);
@@ -78,42 +146,80 @@ export const getReadNotificationIds = (): string[] => {
   return [];
 };
 
-let syncReadTimeout: any = null;
+function saveReadNotificationIds(ids: string[], profileId: string) {
+  localStorage.setItem(
+    scopedStorageKey(READ_NOTIFICATIONS_STORAGE_KEY, profileId),
+    JSON.stringify([...new Set(ids)]),
+  );
+}
 
-function syncReadNotificationsToCloud(ids: string[]) {
-  if (syncReadTimeout) clearTimeout(syncReadTimeout);
-  
-  syncReadTimeout = setTimeout(async () => {
+const syncReadTimeouts = new Map<string, any>();
+
+function syncReadNotificationsToCloud(ids: string[], profileId: string = readActiveProfileId()) {
+  const pid = sanitizeProfileId(profileId);
+  const existing = syncReadTimeouts.get(pid);
+  if (existing) clearTimeout(existing);
+  const capturedUid = auth.currentUser?.uid;
+
+  const timer = setTimeout(async () => {
+    syncReadTimeouts.delete(pid);
     const user = auth.currentUser;
-    if (!user) return; // Só sincroniza se estiver logado
-    
+    if (!user || user.uid !== capturedUid) return; // mesma conta do agendamento
+
     try {
+      const current = getReadNotificationIds(pid);
       const userRef = doc(db, "usuarios", user.uid);
-      await setDoc(userRef, { readNotifications: ids }, { merge: true });
+      if (pid === DEFAULT_PROFILE_ID) {
+        await setDoc(userRef, { readNotifications: current }, { merge: true });
+      } else {
+        await setDoc(userRef, { readNotificationsPorPerfil: { [pid]: current } }, { merge: true });
+      }
     } catch (e) {
       console.warn("[Firestore Sync] Falha ao sincronizar notificações lidas:", e);
     }
   }, 5000);
+  syncReadTimeouts.set(pid, timer);
+}
+
+/**
+ * Aplica lidas vindas da nuvem (fetch ou snapshot do App) por perfil:
+ * união local+remoto de cada perfil, sem vazar leitura entre perfis.
+ * Retorna true se algo mudou (chamador emite o evento).
+ */
+export function applyRemoteReadNotifications(data: any): boolean {
+  if (!data || typeof data !== "object") return false;
+  let changed = false;
+  const mergeProfile = (pid: string, remote: unknown) => {
+    if (!Array.isArray(remote)) return;
+    const local = getReadNotificationIds(pid);
+    const merged = [...new Set([...local, ...remote.filter((id) => typeof id === "string")])];
+    if (merged.length !== local.length) {
+      saveReadNotificationIds(merged, pid);
+      changed = true;
+    }
+  };
+  mergeProfile(DEFAULT_PROFILE_ID, data.readNotifications);
+  const byProfile = data.readNotificationsPorPerfil || {};
+  for (const rawPid of Object.keys(byProfile)) {
+    const pid = sanitizeProfileId(rawPid);
+    if (pid === DEFAULT_PROFILE_ID) continue;
+    mergeProfile(pid, byProfile[rawPid]);
+  }
+  return changed;
 }
 
 export async function fetchReadNotificationsFromCloud(): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
-  
+  const capturedUid = user.uid;
+
   try {
     let snap = await getDoc(doc(db, "usuarios", user.uid));
     if (!snap.exists()) {
       snap = await getDoc(doc(db, "users", user.uid));
     }
-    if (snap.exists()) {
-      const data = snap.data();
-      const remoteReads = data.readNotifications;
-      if (remoteReads && Array.isArray(remoteReads)) {
-        const local = getReadNotificationIds();
-        const merged = Array.from(new Set([...local, ...remoteReads]));
-        localStorage.setItem(READ_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(merged));
-        window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
-      }
+    if (auth.currentUser?.uid === capturedUid && snap.exists() && applyRemoteReadNotifications(snap.data())) {
+      window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
     }
   } catch (e) {
     console.warn("[Firestore Fetch] Erro ao baixar notificações lidas:", e);
@@ -122,11 +228,12 @@ export async function fetchReadNotificationsFromCloud(): Promise<void> {
 
 export const markNotificationAsRead = (notificationId: string) => {
   try {
-    const current = getReadNotificationIds();
+    const pid = readActiveProfileId();
+    const current = getReadNotificationIds(pid);
     if (!current.includes(notificationId)) {
       const updated = [...current, notificationId];
-      localStorage.setItem(READ_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(updated));
-      syncReadNotificationsToCloud(updated);
+      saveReadNotificationIds(updated, pid);
+      syncReadNotificationsToCloud(updated, pid);
       window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
     }
   } catch (e) {
@@ -136,10 +243,11 @@ export const markNotificationAsRead = (notificationId: string) => {
 
 export const markAllNotificationsAsRead = (notificationIds: string[]) => {
   try {
-    const current = getReadNotificationIds();
+    const pid = readActiveProfileId();
+    const current = getReadNotificationIds(pid);
     const merged = Array.from(new Set([...current, ...notificationIds]));
-    localStorage.setItem(READ_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(merged));
-    syncReadNotificationsToCloud(merged);
+    saveReadNotificationIds(merged, pid);
+    syncReadNotificationsToCloud(merged, pid);
     window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
   } catch (e) {
     console.error("Erro ao marcar todas como lidas:", e);
@@ -187,12 +295,10 @@ export const getFavoriteEpisodeNotifications = (favoriteIds: number[]): EpisodeN
   const notifications: EpisodeNotification[] = [];
 
   allScheduled.forEach(ep => {
-    // Apenas episódios que já lançaram (data <= hoje)
-    if (ep.airDate <= todayStr) {
-      // Pula séries já concluídas (Ended) ou resumos sintéticos de temporada encerrada
-      if (ep.status === 'series_ended' || ep.status === 'season_ended' || ep.seriesStatus === 'Ended') {
-        return;
-      }
+    // Apenas episódios lançados COM fonte confirmada pra assistir:
+    // lançamento no TMDB sem servidor não notifica (bug Sweetpea T2),
+    // e cache antigo sem sourceConfirmed também não ressuscita.
+    if (isNotificationEligible(ep, todayStr)) {
       
       // Regra de Ouro (Pedido do Usuário): 
       // Não notificar episódios que foram lançados ANTES do usuário começar a seguir a série.
@@ -238,7 +344,14 @@ export const getFavoriteEpisodeNotifications = (favoriteIds: number[]): EpisodeN
           isNew: !isRead,
           isToday,
           isWatched,
-          releasedAgoText: formatReleasedAgo(ep.airDate)
+          releasedAgoText: formatReleasedAgo(ep.airDate),
+          audio: ep.audio ?? null,
+          certification: ep.certification,
+          adult: ep.adult,
+          original_language: ep.original_language,
+          genre_ids: ep.genre_ids,
+          isAnime: ep.isAnime,
+          isDorama: ep.isDorama,
         });
       }
     }

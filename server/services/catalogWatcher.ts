@@ -54,13 +54,37 @@ function prettySeriesNameFromSlug(slug: string): string {
  * soma episódio que o base ainda não tem — sem dupla contagem quando o
  * snapshot oficial alcança a descoberta. Pura/testável.
  */
+export interface CatalogMaxEpisode {
+  season: number;
+  episode: number;
+  /** Ordem comparável S*100000+E. */
+  order: number;
+}
+
+export function catalogEpisodeOrder(season: number, episode: number): number {
+  return season * 100000 + episode;
+}
+
 export function countEpisodesWithOverlay(
   episodes: CatalogEpisode[],
   overlayEpisodes: OverlayEpisode[],
-): { counts: Record<string, number>; tmdbToSerieId: Map<number, number> } {
+): {
+  counts: Record<string, number>;
+  tmdbToSerieId: Map<number, number>;
+  maxEpisodes: Record<string, CatalogMaxEpisode>;
+} {
   const counts: Record<string, number> = {};
   const tmdbToSerieId = new Map<number, number>();
+  const maxEpisodes: Record<string, CatalogMaxEpisode> = {};
   const seen = new Set<string>();
+  const noteMax = (tmdbId: number, season: unknown, episode: unknown) => {
+    const s = Number(season);
+    const e = Number(episode);
+    if (!Number.isInteger(s) || s < 1 || !Number.isInteger(e) || e < 1) return;
+    const order = catalogEpisodeOrder(s, e);
+    const prev = maxEpisodes[tmdbId];
+    if (!prev || order > prev.order) maxEpisodes[tmdbId] = { season: s, episode: e, order };
+  };
   for (const ep of episodes) {
     if (typeof ep.tmdb_id === "number" && ep.tmdb_id > 0) {
       // Dublado+legendado do MESMO episódio são 2 linhas no catálogo base:
@@ -81,6 +105,7 @@ export function countEpisodesWithOverlay(
         seen.add(key);
       }
       counts[ep.tmdb_id] = (counts[ep.tmdb_id] || 0) + 1;
+      noteMax(ep.tmdb_id, ep.season, ep.episode);
       if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
         tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
       }
@@ -91,11 +116,72 @@ export function countEpisodesWithOverlay(
     if (seen.has(key)) continue;
     seen.add(key);
     counts[ep.tmdb_id] = (counts[ep.tmdb_id] || 0) + 1;
+    noteMax(ep.tmdb_id, ep.season, ep.episode);
     if (!tmdbToSerieId.has(ep.tmdb_id) && typeof ep.serie_id === "number") {
       tmdbToSerieId.set(ep.tmdb_id, ep.serie_id);
     }
   }
-  return { counts, tmdbToSerieId };
+  return { counts, tmdbToSerieId, maxEpisodes };
+}
+
+export interface CatalogWatcherState {
+  counts: Record<string, number>;
+  maxEpisodes: Record<string, CatalogMaxEpisode>;
+}
+
+/**
+ * Estado persistido: v2 {counts, maxEpisodes}; legado era só o mapa de
+ * contagens. Legado sem maxEpisodes = baseline de episódio máximo
+ * desconhecida (primeiro ciclo v2 só estabelece, sem push).
+ */
+export function parseCatalogWatcherState(raw: unknown): CatalogWatcherState {
+  if (!raw || typeof raw !== "object") return { counts: {}, maxEpisodes: {} };
+  const obj = raw as Record<string, any>;
+  if (obj.counts && typeof obj.counts === "object") {
+    const maxEpisodes: Record<string, CatalogMaxEpisode> = {};
+    if (obj.maxEpisodes && typeof obj.maxEpisodes === "object") {
+      for (const [id, value] of Object.entries(obj.maxEpisodes)) {
+        const season = Number((value as any)?.season);
+        const episode = Number((value as any)?.episode);
+        if (Number.isInteger(season) && season >= 1 && Number.isInteger(episode) && episode >= 1) {
+          maxEpisodes[id] = { season, episode, order: catalogEpisodeOrder(season, episode) };
+        }
+      }
+    }
+    return { counts: obj.counts, maxEpisodes };
+  }
+  return { counts: obj as Record<string, number>, maxEpisodes: {} };
+}
+
+/**
+ * Séries com episódio NOVO de verdade: contagem subiu E o episódio
+ * máximo avançou além do anterior conhecido. Backfill de episódios
+ * antigos (contagem sobe, máximo igual) não vira push de "novo"; série
+ * nova no catálogo (sem baseline) também não. O episódio anunciado é
+ * o máximo exato presente no catálogo/overlay.
+ */
+export function detectUpdatedSeries(
+  current: CatalogWatcherState,
+  previous: CatalogWatcherState,
+): Array<{ tmdbId: number; season: number; episode: number }> {
+  const updated: Array<{ tmdbId: number; season: number; episode: number }> = [];
+  for (const tmdbIdStr of Object.keys(current.counts)) {
+    const currentCount = current.counts[tmdbIdStr];
+    const previousCount = previous.counts[tmdbIdStr] || 0;
+    if (!(currentCount > previousCount && previousCount > 0)) continue;
+    const currentMax = current.maxEpisodes[tmdbIdStr];
+    const previousMax = previous.maxEpisodes[tmdbIdStr];
+    // Sem máximo conhecido dos dois lados não dá pra distinguir
+    // backfill de episódio novo: estabelece baseline sem anunciar.
+    if (!currentMax || !previousMax) continue;
+    if (currentMax.order <= previousMax.order) continue;
+    updated.push({
+      tmdbId: parseInt(tmdbIdStr, 10),
+      season: currentMax.season,
+      episode: currentMax.episode,
+    });
+  }
+  return updated;
 }
 
 export function startCatalogWatcher() {
@@ -135,20 +221,25 @@ async function checkCatalogUpdates() {
     // o que fazia o watcher nunca detectar nenhuma atualização.)
     // Base + overlay runtime do sync: episódio novo descoberto/verificado
     // pelo sync conta como novidade real, sem esperar snapshot novo.
-    const { counts: currentCounts, tmdbToSerieId } = countEpisodesWithOverlay(
-      catalogData.episodes || [],
-      overlay.episodes,
-    );
+    const { counts: currentCounts, tmdbToSerieId, maxEpisodes: currentMaxEpisodes } =
+      countEpisodesWithOverlay(catalogData.episodes || [], overlay.episodes);
+    const currentState: CatalogWatcherState = {
+      counts: currentCounts,
+      maxEpisodes: currentMaxEpisodes,
+    };
 
-    // Ler estado antigo
-    let previousCounts: Record<string, number> = {};
+    // Ler estado antigo (v2 com episódio máximo; legado só contagens)
+    let previousState: CatalogWatcherState = { counts: {}, maxEpisodes: {} };
     if (fs.existsSync(STATE_PATH)) {
       try {
-        previousCounts = JSON.parse(fs.readFileSync(STATE_PATH, "utf-8"));
+        previousState = parseCatalogWatcherState(
+          JSON.parse(fs.readFileSync(STATE_PATH, "utf-8")),
+        );
       } catch {
-        previousCounts = {}; // estado corrompido: recomeça baseline sem disparar push
+        previousState = { counts: {}, maxEpisodes: {} }; // corrompido: baseline sem push
       }
     }
+    const previousCounts = previousState.counts;
 
     // Guarda anti-catástrofe: catálogo que encolhe >50% de uma vez é
     // arquivo quebrado/trocado, não remoção real — mantém baseline e não
@@ -160,32 +251,29 @@ async function checkCatalogUpdates() {
       return;
     }
 
-    // Comparar e descobrir séries atualizadas
-    const updatedTmdbIds: number[] = [];
+    // Episódio novo de verdade: contagem subiu E o episódio máximo
+    // avançou (backfill antigo não anuncia; episódio anunciado é o
+    // máximo exato presente no catálogo/overlay).
+    const updatedSeries = detectUpdatedSeries(currentState, previousState);
 
-    for (const tmdbIdStr of Object.keys(currentCounts)) {
-      const current = currentCounts[tmdbIdStr];
-      const previous = previousCounts[tmdbIdStr] || 0;
-
-      // previous > 0 evita floodar push na primeira vez que a série é adicionada
-      if (current > previous && previous > 0) {
-        updatedTmdbIds.push(parseInt(tmdbIdStr, 10));
-      }
-    }
-
-    if (updatedTmdbIds.length > 0) {
-      console.log(`[CatalogWatcher] Detectados novos episódios para ${updatedTmdbIds.length} séries (TMDB: ${updatedTmdbIds.join(", ")}). Disparando Push...`);
-      const failedTmdbIds = await sendNotificationsForUpdatedSeries(updatedTmdbIds, catalogData, tmdbToSerieId);
+    if (updatedSeries.length > 0) {
+      console.log(`[CatalogWatcher] Detectados novos episódios para ${updatedSeries.length} séries (TMDB: ${updatedSeries.map((s) => s.tmdbId).join(", ")}). Disparando Push...`);
+      const failedTmdbIds = await sendNotificationsForUpdatedSeries(updatedSeries, catalogData, tmdbToSerieId);
       // Série cujo push falhou (Firebase fora/erro de consulta) NÃO consome
-      // o episódio: volta a contagem dela ao baseline p/ re-detectar no
-      // próximo ciclo. As que enviaram salvam normal (sem duplicar).
+      // o episódio: volta contagem E máximo dela ao baseline p/
+      // re-detectar no próximo ciclo. As que enviaram salvam normal.
       for (const tmdbId of failedTmdbIds) {
         if (previousCounts[tmdbId] !== undefined) currentCounts[tmdbId] = previousCounts[tmdbId];
+        if (previousState.maxEpisodes[tmdbId]) {
+          currentMaxEpisodes[tmdbId] = previousState.maxEpisodes[tmdbId];
+        } else {
+          delete currentMaxEpisodes[tmdbId];
+        }
       }
     }
 
-    // Salvar o novo estado (atômico: outro worker nunca lê parcial)
-    atomicWriteJsonSync(STATE_PATH, currentCounts);
+    // Salvar o novo estado v2 (atômico: outro worker nunca lê parcial)
+    atomicWriteJsonSync(STATE_PATH, currentState);
 
   } catch (error) {
     console.error("[CatalogWatcher] Erro ao checar catálogo:", error);
@@ -193,10 +281,11 @@ async function checkCatalogUpdates() {
 }
 
 async function sendNotificationsForUpdatedSeries(
-  updatedTmdbIds: number[],
+  updatedSeries: Array<{ tmdbId: number; season: number; episode: number }>,
   catalogData: CatalogData,
   tmdbToSerieId: Map<number, number>
 ): Promise<number[]> {
+  const updatedTmdbIds = updatedSeries.map((s) => s.tmdbId);
   const db = getAdminDb();
   const messaging = getAdminMessaging();
 
@@ -214,7 +303,7 @@ async function sendNotificationsForUpdatedSeries(
     }
   }
 
-  for (const tmdbId of updatedTmdbIds) {
+  for (const { tmdbId, season: newSeason, episode: newEpisode } of updatedSeries) {
     try {
       // 1. Resolver o nome da série para o texto da notificação
       const serieId = tmdbToSerieId.get(tmdbId);
@@ -227,13 +316,19 @@ async function sendNotificationsForUpdatedSeries(
       // histórico/assistidos; ausente em cliente antigo = só
       // favoritos, como antes). Duas consultas indexadas, sem
       // varrer a coleção.
-      const [favSnapshot, watchingSnapshot] = await Promise.all([
+      // favoritos (principal legado) + favoritosTodosPerfis (união
+      // plana de todos os perfis, gravada pelo cliente) +
+      // seriesAssistindo. favoritosPorPerfil aninhado não é
+      // consultável por array-contains — o campo plano cobre.
+      const [favSnapshot, allProfilesSnapshot, watchingSnapshot] = await Promise.all([
         db.collection("usuarios").where("favoritos", "array-contains", tmdbId).get(),
+        db.collection("usuarios").where("favoritosTodosPerfis", "array-contains", tmdbId).get(),
         db.collection("usuarios").where("seriesAssistindo", "array-contains", tmdbId).get(),
       ]);
 
       const candidateDocs: Array<{ id: string; data: any; ref?: any }> = [];
       favSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
+      allProfilesSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
       watchingSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
       if (candidateDocs.length === 0) continue;
 
@@ -249,7 +344,7 @@ async function sendNotificationsForUpdatedSeries(
 
       const title = `Novo Episódio! 🍿`;
       const body = seriesName
-        ? `Novo episódio de "${seriesName}" acaba de ficar disponível. Vem assistir no Play Infinity!`
+        ? `T${newSeason}:E${newEpisode} de "${seriesName}" acaba de ficar disponível. Vem assistir no Play Infinity!`
         : `Acabou de sair um episódio inédito de uma série que você acompanha. Vem assistir!`;
 
       // 4. Enviar PUSH em lotes de 500 (limite do sendEachForMulticast),
@@ -266,6 +361,8 @@ async function sendNotificationsForUpdatedSeries(
             buildPushPayload(title, body, chunk, {
               type: "new_episode",
               tmdbId: String(tmdbId),
+              season: String(newSeason),
+              episode: String(newEpisode),
               url: `/?pushTmdbId=${tmdbId}`,
               tag: `new_episode_${tmdbId}`,
             }) as any

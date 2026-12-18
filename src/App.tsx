@@ -114,9 +114,10 @@ import {
 } from "./services/favorites";
 import {
   getFavoriteEpisodeNotifications,
-  getReadNotificationIds,
   markAllNotificationsAsRead,
-  fetchReadNotificationsFromCloud
+  fetchReadNotificationsFromCloud,
+  applyRemoteReadNotifications,
+  filterKidsVisibleNotifications
 } from "./services/notifications";
 import {
   isEpisodeWatched,
@@ -1211,14 +1212,10 @@ export default function App() {
         }
       }
 
-      // Sincroniza notificações lidas
-      if (data.readNotifications && Array.isArray(data.readNotifications) && isSubscribed) {
-        const local = getReadNotificationIds();
-        const merged = Array.from(new Set([...local, ...data.readNotifications]));
-        if (merged.length > local.length) {
-          localStorage.setItem("playinfinity_read_notifications", JSON.stringify(merged));
-          window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
-        }
+      // Sincroniza notificações lidas POR PERFIL (principal legado +
+      // readNotificationsPorPerfil), sem vazar leitura entre perfis.
+      if (isSubscribed && applyRemoteReadNotifications(data)) {
+        window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
       }
     }, (err) => {
       console.warn("[Auth] Listener do documento do usuário:", err);
@@ -1302,12 +1299,22 @@ export default function App() {
     };
   }, [currentUser]);
 
+  // Notificações que o perfil atual VÊ: no kids, mesmo filtro do modal
+  // (badge não conta episódio escondido; abrir o sino não marca o
+  // escondido como lido).
+  const getVisibleEpisodeNotifications = (favIds: number[]) => {
+    const notifs = getFavoriteEpisodeNotifications(favIds);
+    return activeProfile.kind === "kids"
+      ? filterKidsVisibleNotifications(notifs, getAllCatalogItems())
+      : notifs;
+  };
+
   // Carrega e atualiza a contagem de episódios novos das séries favoritas
   useEffect(() => {
     const updateUnread = () => {
       try {
         const favIds = getFavoriteIds();
-        const notifs = getFavoriteEpisodeNotifications(favIds);
+        const notifs = getVisibleEpisodeNotifications(favIds);
         const unread = notifs.filter(n => n.isNew).length;
         setUnreadNotificationsCount(unread);
       } catch (err) {
@@ -1320,13 +1327,17 @@ export default function App() {
     window.addEventListener("playinfinity:notifications_updated", updateUnread);
     window.addEventListener("playinfinity:favorites_updated", updateUnread);
     window.addEventListener("playinfinity:watched_updated", updateUnread);
+    window.addEventListener(PROFILES_UPDATED_EVENT, updateUnread);
 
     return () => {
       window.removeEventListener("playinfinity:notifications_updated", updateUnread);
       window.removeEventListener("playinfinity:favorites_updated", updateUnread);
       window.removeEventListener("playinfinity:watched_updated", updateUnread);
+      window.removeEventListener(PROFILES_UPDATED_EVENT, updateUnread);
     };
-  }, []);
+    // Troca de perfil recalcula o badge (favoritos/lidas/kids mudam).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProfile.id, activeProfile.kind]);
 
   // Sincronização com o botão de voltar e avançar nativo do navegador
   useEffect(() => {
@@ -2082,7 +2093,9 @@ export default function App() {
             onClick={() => {
               setNotificationModalOpen(true);
               const favIds = getFavoriteIds();
-              const notifs = getFavoriteEpisodeNotifications(favIds);
+              // Só marca o que o perfil atual VÊ (kids não marca
+              // episódio escondido dele como lido).
+              const notifs = getVisibleEpisodeNotifications(favIds);
               markAllNotificationsAsRead(notifs.map(n => n.id));
               setUnreadNotificationsCount(0);
             }}
@@ -2158,7 +2171,9 @@ export default function App() {
             onClick={() => {
               setNotificationModalOpen(true);
               const favIds = getFavoriteIds();
-              const notifs = getFavoriteEpisodeNotifications(favIds);
+              // Só marca o que o perfil atual VÊ (kids não marca
+              // episódio escondido dele como lido).
+              const notifs = getVisibleEpisodeNotifications(favIds);
               markAllNotificationsAsRead(notifs.map(n => n.id));
               setUnreadNotificationsCount(0);
             }}

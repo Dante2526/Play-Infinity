@@ -315,7 +315,7 @@ test('wrapper responde aos comandos da skin e emite WATCHPLAY_STATUS sem scripts
   const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];
   vm.runInNewContext(script, {
     window,
-    document: { getElementById: () => v },
+    document: { getElementById: () => v, querySelector: () => v, hidden: false },
     setInterval: f => { status = f; return 1; },
     clearInterval: () => {},
   });
@@ -344,8 +344,9 @@ test('wrapper responde aos comandos da skin e emite WATCHPLAY_STATUS sem scripts
   command({ type: 'SKIP_INTRO', seconds: 75 });
   assert.equal(v.currentTime, 385);
 
-  // status periódico com o payload completo do contrato
-  status();
+  // status periódico (pausado: throttled 1 a cada 7 ticks) com o
+  // payload completo do contrato
+  for (let i = 0; i < 7 && !messages.length; i++) status();
   const last = messages.at(-1);
   assert.equal(last.type, 'WATCHPLAY_STATUS');
   assert.equal(last.currentTime, 385);

@@ -71,7 +71,18 @@ export interface StreamberryCatalogIds {
   audio: "Dublado" | "Legendado" | "";
 }
 
+export interface StreamberryIdentity {
+  provider: StreamberryProvider;
+  id?: string;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name: string;
+}
+
 export interface StreamberryStreamResolution {
+  /** Identidade p/ re-resolver quando o manifesto morre (pausa longa). */
+  identity?: StreamberryIdentity;
   available: boolean;
   provider: StreamberryProvider;
   m3u8?: string;
@@ -163,10 +174,17 @@ export function clearStreamberryCache(): void {
  * demais títulos ficam intactos — nada de clear global.
  */
 export function invalidateStreamberryByMediaUrl(mediaUrl: string): number {
+  return invalidateStreamberryIdentitiesByMediaUrl(mediaUrl).removed;
+}
+
+/** Como acima, devolvendo as identidades p/ o proxy re-resolver e
+ *  servir o manifesto novo na mesma requisição (pausa longa). */
+export function invalidateStreamberryIdentitiesByMediaUrl(mediaUrl: string): { identities: StreamberryIdentity[]; removed: number } {
   const target = String(mediaUrl || "").trim();
-  if (!target) return 0;
+  if (!target) return { identities: [], removed: 0 };
   let targetUrl: URL | null = null;
-  try { targetUrl = new URL(target); } catch { return 0; }
+  try { targetUrl = new URL(target); } catch { return { identities: [], removed: 0 }; }
+  const identities: StreamberryIdentity[] = [];
   let removed = 0;
   for (const key of [...streamCache.keys()]) {
     const cached = streamCache.get(key);
@@ -181,11 +199,12 @@ export function invalidateStreamberryByMediaUrl(mediaUrl: string): number {
       } catch { match = false; }
     }
     if (match) {
+      if (cached.identity) identities.push(cached.identity);
       streamCache.delete(key);
-      removed++;
+      removed += 1;
     }
   }
-  return removed;
+  return { identities, removed };
 }
 
 export function slugifyStreamberryTitle(title: string): string {
@@ -1152,6 +1171,14 @@ export async function resolveStreamberryProviderStream(opts: {
             audio: winner.cand.audio,
             ...(winner.cand.audio === "unknown" ? { audioUnknown: true } : {}),
             resolvedAt: Date.now(),
+            identity: {
+              provider: opts.provider,
+              id: opts.id ? String(opts.id) : undefined,
+              type: opts.type,
+              season: opts.type === "tv" ? s : undefined,
+              episode: opts.type === "tv" ? e : undefined,
+              name: opts.name,
+            },
           };
           setBounded(streamCache, key, result);
           return result;
@@ -1279,7 +1306,7 @@ export function buildStreamberryWrapperHtml(
     capturePlaybackPrefs();
     var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
     var dur = Number(v.duration) || 0;
-    if (dur > 10 && pos >= dur - 5) pos = 0;
+    if (dur > 10 && pos >= dur - 5) pos = Math.min(pos, dur - 1);
     initialSeek = pos > 0 ? pos : 0;
     appliedInitial = false;
     try { if (hls) hls.destroy(); } catch(e) {}
@@ -1356,7 +1383,7 @@ export function buildStreamberryWrapperHtml(
     if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
       appliedInitial = true;
       var dur = Number(v.duration) || 0;
-      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+      var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? Math.min(initialSeek, dur - 1) : initialSeek;
       if (hls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
       try { v.currentTime = safeTarget; } catch(e) {}
     }
@@ -1389,7 +1416,7 @@ export function buildStreamberryWrapperHtml(
     } catch(e) {}
   }
 
-  statusInterval = setInterval(sendStatus, 300);
+  statusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
 
   v.addEventListener("loadedmetadata", applySeek);
   v.addEventListener("canplay", function() {

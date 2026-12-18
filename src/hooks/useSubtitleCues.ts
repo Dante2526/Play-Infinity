@@ -186,8 +186,13 @@ export function useSubtitleCues({
       if (subtitleOffsetStorageKey) {
         localStorage.setItem(`${subtitleOffsetStorageKey}_scalemode`, mode);
       }
+      // Escala é da temporada (mesma fonte/encode): propaga p/ os
+      // próximos episódios, igual ao offset — antes resetava a cada ep.
+      if (subtitleSeasonOffsetKey) {
+        localStorage.setItem(`${subtitleSeasonOffsetKey}_scalemode`, mode);
+      }
     } catch {}
-  }, [subtitleOffsetStorageKey]);
+  }, [subtitleOffsetStorageKey, subtitleSeasonOffsetKey]);
 
   // Relógio interpolado de alta precisão (~16ms) para eliminar o jitter de 300ms do postMessage
   const subtitleClockRef = useRef({
@@ -240,8 +245,12 @@ export function useSubtitleCues({
           ? localStorage.getItem(legacySeasonOffsetKey) : null;
         restoredOffset = seasonOffsetToRestore(rawSeason ?? rawLegacySeason) ?? 0;
       }
-      const rawScaleMode = subtitleOffsetStorageKey
-        ? localStorage.getItem(`${subtitleOffsetStorageKey}_scalemode`) : null;
+      const rawScaleMode = (subtitleOffsetStorageKey
+        ? localStorage.getItem(`${subtitleOffsetStorageKey}_scalemode`) : null) ??
+        (subtitleSeasonOffsetKey
+          ? localStorage.getItem(`${subtitleSeasonOffsetKey}_scalemode`) : null) ??
+        (legacySeasonOffsetKey
+          ? localStorage.getItem(`${legacySeasonOffsetKey}_scalemode`) : null);
       if (isSubtitleScaleMode(rawScaleMode)) restoredScaleMode = rawScaleMode;
     } catch {}
     setSubtitleOffset(restoredOffset);

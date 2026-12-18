@@ -192,6 +192,8 @@ export function observeIntroSkip(
     segments: SkippableSegment[];
     currentTime: number;
     autoSkipEnabled: boolean;
+    /** Pausa intencional: auto-skip nunca seeka por cima dela. */
+    paused?: boolean;
   },
 ): IntroSkipObservation {
   if (tracker.key !== input.key) resetTracker(tracker, input.key);
@@ -235,7 +237,7 @@ export function observeIntroSkip(
   const insideSegment = earliestEnding(inside);
 
   let autoSkipTarget: IntroSkipObservation["autoSkipTarget"] = null;
-  if (input.autoSkipEnabled && activeSegment) {
+  if (input.autoSkipEnabled && !input.paused && activeSegment) {
     // Encadeia segmentos contíguos (recap colado na intro = um seek só).
     let targetEndSec = activeSegment.endSec;
     const kinds: SkipSegmentKind[] = [activeSegment.kind];

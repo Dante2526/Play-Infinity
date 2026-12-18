@@ -2,11 +2,13 @@
  * newEpisodeAudience.ts — audiência DIRECIONADA do push de episódio
  * novo (item 8), lógica pura sem Firestore/rede.
  *
- * Regra: só recebe quem favorita OU assiste a série, e não desligou
- * a preferência. Nunca broadcast: o catalogWatcher consulta por
- * array-contains (`favoritos` legado + `seriesAssistindo` novo) e
- * esta seleção ainda confere cada documento antes de coletar token
- * (defesa em profundidade contra doc desatualizado/índice velho).
+ * Regra: só recebe quem favorita (qualquer perfil) OU assiste a
+ * série, e não desligou a preferência. Nunca broadcast: o
+ * catalogWatcher consulta por array-contains (`favoritos` legado +
+ * `favoritosTodosPerfis` plano + `seriesAssistindo`) e esta seleção
+ * ainda confere cada documento antes de coletar token (defesa em
+ * profundidade contra doc desatualizado/índice velho), incluindo a
+ * proteção contra filme homônimo de mesmo id nos favoritos.
  *
  * Retrocompatível: campo de preferência ausente = ligado
  * (comportamento histórico); `seriesAssistindo` ausente = só
@@ -52,16 +54,66 @@ function idListContains(list: unknown, tmdbId: number): boolean {
 }
 
 /**
+ * Tipos conhecidos do favorito homônimo: `favoritosTipos` (principal)
+ * + `favoritosTiposPorPerfil` (demais). Retorna os tipos registrados
+ * p/ este id nas listas onde ele aparece como favorito.
+ */
+function favoriteTypesFor(data: any, tmdbId: number): Array<'movie' | 'series'> {
+  const types: Array<'movie' | 'series'> = [];
+  const pushType = (map: unknown) => {
+    if (!map || typeof map !== "object") return;
+    const value = (map as Record<string, unknown>)[String(tmdbId)];
+    if (value === 'movie' || value === 'series') types.push(value);
+  };
+  if (idListContains(data.favoritos, tmdbId) || idListContains(data.favorites, tmdbId)) {
+    pushType(data.favoritosTipos);
+  }
+  const byProfile = data.favoritosPorPerfil;
+  if (byProfile && typeof byProfile === "object") {
+    for (const [pid, list] of Object.entries(byProfile as Record<string, unknown>)) {
+      if (!idListContains(list, tmdbId)) continue;
+      const typesByProfile = data.favoritosTiposPorPerfil;
+      if (typesByProfile && typeof typesByProfile === "object") {
+        pushType((typesByProfile as Record<string, unknown>)[pid]);
+      }
+    }
+  }
+  return types;
+}
+
+/**
+ * O id aparece como favorito em ALGUM perfil (principal legado ou
+ * `favoritosPorPerfil`)? Antes a audiência ignorava os perfis não-
+ * principais: favorito só no perfil 2/kids nunca recebia push.
+ */
+function isFavoriteInAnyProfile(data: any, tmdbId: number): boolean {
+  if (idListContains(data.favoritos, tmdbId)) return true;
+  if (idListContains(data.favorites, tmdbId)) return true;
+  if (idListContains(data.favoritosTodosPerfis, tmdbId)) return true;
+  const byProfile = data.favoritosPorPerfil;
+  if (byProfile && typeof byProfile === "object") {
+    for (const list of Object.values(byProfile as Record<string, unknown>)) {
+      if (idListContains(list, tmdbId)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * O usuário assiste/favorita esta série? Fontes, todas já existentes
- * no doc: `favoritos`, `seriesAssistindo` (novo, opcional),
- * `historicoReproducao` (chaves `series:{id}` / `series:{id}:sXeY`
- * ou itens com tmdbId/id de série) e `episodiosAssistidos`
- * (chaves `{id}_sXeY` verdadeiras).
+ * no doc: `favoritos` + `favoritosPorPerfil`/`favoritosTodosPerfis`
+ * (todos os perfis), `seriesAssistindo`, `historicoReproducao`
+ * (chaves `series:{id}` / `series:{id}:sXeY` ou itens com tmdbId/id
+ * de série) e `episodiosAssistidos` (chaves `{id}_sXeY` verdadeiras).
+ *
+ * Homônimo: ids de favoritos são só números — filme e série de mesmo
+ * id colidem. Se o tipo conhecido do favorito é só 'movie' (nenhum
+ * perfil registrou 'series') e não há evidência de série assistida,
+ * NÃO é audiência da série. Tipo desconhecido (legado) mantém o
+ * comportamento histórico.
  */
 export function userWatchesSeries(data: any, tmdbId: number): boolean {
   if (!data || typeof data !== "object" || !(tmdbId > 0)) return false;
-  if (idListContains(data.favoritos, tmdbId)) return true;
-  if (idListContains(data.favorites, tmdbId)) return true;
   if (idListContains(data.seriesAssistindo, tmdbId)) return true;
 
   const history = data.historicoReproducao;
@@ -81,6 +133,15 @@ export function userWatchesSeries(data: any, tmdbId: number): boolean {
       }
     }
   }
+  const historyByProfile = data.historicoReproducaoPorPerfil;
+  if (historyByProfile && typeof historyByProfile === "object") {
+    for (const map of Object.values(historyByProfile as Record<string, unknown>)) {
+      if (map && typeof map === "object"
+        && userWatchesSeries({ historicoReproducao: map }, tmdbId)) {
+        return true;
+      }
+    }
+  }
 
   const watched = data.episodiosAssistidos || data.watchedEpisodes;
   if (watched && typeof watched === "object") {
@@ -91,7 +152,12 @@ export function userWatchesSeries(data: any, tmdbId: number): boolean {
       }
     }
   }
-  return false;
+
+  if (!isFavoriteInAnyProfile(data, tmdbId)) return false;
+  const types = favoriteTypesFor(data, tmdbId);
+  // Só filme conhecido e nenhuma evidência de série acima: homônimo.
+  if (types.length > 0 && !types.includes('series')) return false;
+  return true;
 }
 
 export interface NewEpisodeRecipients {

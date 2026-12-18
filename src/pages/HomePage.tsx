@@ -89,6 +89,7 @@ import {
   getSimilarRecommendations,
   getSimilarTitles,
   mergeSimilarResults,
+  enrichItemsCertification,
   TrailerVideo
 } from "../services/tmdb";
 
@@ -120,13 +121,15 @@ function releaseCards(items: TMDBItem[], type: 'movie' | 'tv') {
     backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path),
     type: type === 'movie' ? 'movie' as const : 'series' as const,
     quality: type === 'movie' && checkIsCam(item.title || item.name) ? 'CAM' as const : 'HD' as const,
-    audioHint: item.audioHint ?? getAudioHint(item.id, type) ?? undefined,
+    audioHint: getAudioHint(item.id, type) ?? item.audioHint ?? undefined,
+    audioHintAt: getAudioHint(item.id, type) ? Date.now() : item.audioHintAt,
     // Metadados p/ filtro kids: sem gênero/adulto/idioma o card passava
     // no perfil criança mesmo sendo terror 18+ (filtro cego).
     genres: getGenreNames(item.genre_ids || []),
     genre_ids: item.genre_ids || [],
     adult: item.adult === true,
     original_language: item.original_language,
+    certification: item.certification,
     rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
     year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
     playerUrl: type === 'movie'
@@ -144,8 +147,8 @@ import {
   toggleFavorite,
   isItemFavorite,
   getAllCatalogItems,
-  getCatalogByIdMap,
   getCatalogByTitleMap,
+  getCatalogItemByTypeAndId,
   SERIES_EPISODE_SCHEDULE,
   getScheduleForFavorites,
   fetchDynamicScheduleForFavorites
@@ -164,7 +167,7 @@ import {
 } from "../services/watchedEpisodes";
 import { getPlaybackHistory, listContinueWatching, markPlaybackEpisodeCompleted, PlaybackHistoryItem, removePlaybackItem, stripSeriesEpisodeSuffix } from "../services/playbackHistory";
 import { isKidsProfileActive } from "../services/profiles";
-import { isAllowedForKids, PROFILES_UPDATED_EVENT } from "../services/profileScope";
+import { isAllowedForKids, PROFILE_SWITCHED_EVENT, PROFILES_UPDATED_EVENT, readActiveProfileId } from "../services/profileScope";
 import { triggerBysePrewarm, selectHomeBysePrewarmCandidates, shouldSkipHomeBysePrewarm } from "../services/bysePrewarm";
 import {
   filterPersonalRecommendations,
@@ -172,6 +175,7 @@ import {
   personalTitleKey,
   personalTitleKeys,
   pickBecauseYouWatchedSeeds,
+  resolveConfirmedNextEpisode,
   selectNewEpisodeCandidates,
 } from "../services/personalRows";
 
@@ -292,8 +296,23 @@ export function HomePage({
     window.addEventListener(PROFILES_UPDATED_EVENT, syncKids);
     return () => window.removeEventListener(PROFILES_UPDATED_EVENT, syncKids);
   }, []);
-  const kidsFilter = <T,>(list: T[]): T[] =>
-    kidsProfile ? (list || []).filter((item: any) => item && isAllowedForKids(item) && isKidsSafe(item)) : list;
+  // Classificação enriquecida dos cards visíveis (listagem TMDB não
+  // traz certification): sem isto o perfil criança esvaziava as
+  // fileiras dinâmicas inteiras. O efeito de coleta fica abaixo,
+  // depois das fileiras pessoais; aqui só o mapa + aplicação.
+  const [kidsCertifications, setKidsCertifications] = useState<Record<string, string>>({});
+  const kidsCertAttemptedRef = useRef<Map<string, number>>(new Map());
+  const kidsFilter = <T,>(list: T[]): T[] => {
+    if (!kidsProfile) return list;
+    return (list || [])
+      .map((item: any) => {
+        if (!item || item.certification) return item;
+        const key = `${item.mediaType === 'series' || item.type === 'series' || item.type === 'tv' ? 'tv' : 'movie'}:${item.tmdbId || item.id}`;
+        const certification = kidsCertifications[key];
+        return certification ? { ...item, certification } : item;
+      })
+      .filter((item: any) => item && isAllowedForKids(item) && isKidsSafe(item));
+  };
   // Fileiras de catálogo (não pessoais): morto confirmado sai na hora,
   // inclusive do cache do hero (24h) e do fallback estático curado, que
   // não passam pelo filtro de disponibilidade do fetch.
@@ -501,7 +520,7 @@ export function HomePage({
     const seenKids = new Set<string>();
     return rawList.filter(item => {
       if (!item || !isKidsSafe(item)) return false;
-      const key = `${item.type === 'series' ? 'series' : 'movie'}:${item.tmdbId || item.id}`;
+      const key = `${item.mediaType === 'series' || item.type === 'series' ? 'series' : 'movie'}:${item.tmdbId || item.id}`;
       if (seenKids.has(key)) return false;
       seenKids.add(key);
       return true;
@@ -541,7 +560,7 @@ export function HomePage({
           }
         });
       },
-      { rootMargin: "200px" } // carrega 200px antes de entrar na tela
+      { rootMargin: "400px" } // carrega 400px antes de entrar na tela
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -556,32 +575,50 @@ export function HomePage({
     });
   }, [lgbtMovieReleases, lgbtSeriesReleases, hydratedLgbtDetails]);
 
+  // Próximo episódio validado por card concluído (chave tmdb:S:E):
+  // {season,episode} confirmado, null = sem próximo (card sai),
+  // ausente = ainda não validado/inconclusivo (card "Concluído").
+  const validatedNextRef = useRef(new Map<string, { season: number; episode: number } | null>());
+  const validatingNextRef = useRef(new Set<string>());
+
   // Função auxiliar para mapear itens do histórico garantindo a capa/backdrop real
   const formatHistoryItem = (item: PlaybackHistoryItem) => {
-    const catalogMap = getCatalogByIdMap();
+    // Tipo do histórico manda: mapa sem tipo enriquecia série com o
+    // filme homônimo (classificação/idioma errados no gate kids).
+    const historyType: 'movie' | 'series' =
+      item.mediaType === 'series' || item.type === 'series' ? 'series' : 'movie';
     let catalogItem =
-      (item.id ? catalogMap.get(Number(item.id)) : undefined) ||
-      (item.tmdbId ? catalogMap.get(Number(item.tmdbId)) : undefined);
+      (item.tmdbId ? getCatalogItemByTypeAndId(Number(item.tmdbId), historyType) : undefined) ||
+      (item.id ? getCatalogItemByTypeAndId(Number(item.id), historyType) : undefined);
     if (!catalogItem && item.title) {
-      const targetTitle = item.title.trim().toLowerCase();
-      catalogItem = getCatalogByTitleMap().get(targetTitle);
+      const byTitle = getCatalogByTitleMap().get(item.title.trim().toLowerCase());
+      if (byTitle && byTitle.type === historyType) catalogItem = byTitle;
     }
     const isChair = (url?: string) => !url || url.includes("photo-1489599849927-2ee91cede3ba");
     const resolvedBackdrop = !isChair(item.backdropUrl) ? item.backdropUrl : (!isChair(catalogItem?.backdropUrl) ? catalogItem?.backdropUrl : undefined);
     const resolvedPoster = !isChair(item.imageUrl) ? item.imageUrl : (!isChair(item.posterUrl) ? item.posterUrl : (!isChair(catalogItem?.imageUrl) ? catalogItem?.imageUrl : catalogItem?.posterUrl));
     const finalImage = resolvedBackdrop || resolvedPoster || catalogItem?.backdropUrl || catalogItem?.imageUrl || FALLBACK_BACKDROP;
 
-    const isSeriesItem = (item.mediaType || item.type || catalogItem?.type) === 'series';
+    const isSeriesItem = historyType === 'series';
     const cleanTitle = isSeriesItem
       ? (stripSeriesEpisodeSuffix(item.title || catalogItem?.title || '') || item.title || catalogItem?.title || '')
       : (item.title || catalogItem?.title || '');
 
-    // Episódio concluído (regra única): o card aponta o PRÓXIMO episódio,
-    // nunca os créditos do anterior. Rollover de temporada depende da
-    // contagem de episódios (DetailsPage resolve ao abrir).
+    // Episódio concluído: o card só aponta o PRÓXIMO episódio quando
+    // ele é CONFIRMADO nos dados da série (resolveConfirmedNextEpisode
+    // via efeito abaixo) — o "+1" cego inventava episódio fantasma no
+    // fim da temporada/série e rotulava a temporada errada. Sem
+    // próximo confirmado o card sai; inconclusivo fica "Concluído"
+    // no episódio atual, sem inventar o seguinte.
     const completed = isSeriesItem && isResumeCompleted(item);
-    const effectiveSeason = item.season;
-    const effectiveEpisode = completed && item.episode ? item.episode + 1 : item.episode;
+    const validationKey = completed && item.season && item.episode
+      ? `${item.tmdbId || item.id}:${item.season}:${item.episode}`
+      : null;
+    const validatedNext = validationKey ? validatedNextRef.current.get(validationKey) : undefined;
+    if (completed && validatedNext === null) return null;
+    const hasConfirmedNext = completed && !!validatedNext;
+    const effectiveSeason = hasConfirmedNext ? validatedNext.season : item.season;
+    const effectiveEpisode = hasConfirmedNext ? validatedNext.episode : item.episode;
     const resolvedPlayerUrl = isSeriesItem && (item.tmdbId || item.id) && effectiveSeason && effectiveEpisode
       ? `https://v1.watchplay.shop/tvshow/${item.tmdbId || item.id}/${effectiveSeason}/${effectiveEpisode}`
       : (item.playerUrl || catalogItem?.playerUrl);
@@ -593,23 +630,34 @@ export function HomePage({
       imdbId: item.imdbId || catalogItem?.imdbId,
       title: cleanTitle,
       episode: isSeriesItem && effectiveSeason && effectiveEpisode
-        ? completed
+        ? hasConfirmedNext
           ? `T${effectiveSeason}:E${effectiveEpisode} - Próximo episódio`
-          : `T${effectiveSeason}:E${effectiveEpisode} - Continuar`
+          : completed
+            ? `T${effectiveSeason}:E${effectiveEpisode} - Concluído`
+            : `T${effectiveSeason}:E${effectiveEpisode} - Continuar`
         : `Continuar do min ${Math.floor(item.currentTime / 60)}`,
       episodeTitle: completed ? undefined : item.episodeTitle,
       remainingLabel: remaining ? `Restam ${remaining}` : undefined,
-      isNextEpisode: completed,
-      progress: completed
+      isNextEpisode: hasConfirmedNext,
+      isCompletedEpisode: completed,
+      completedSeason: completed ? item.season : undefined,
+      completedEpisode: completed ? item.episode : undefined,
+      progress: hasConfirmedNext
         ? 0
-        : Math.min(100, Math.max(1, Math.round((item.currentTime / (item.duration || 1)) * 100))),
+        : completed
+          ? 100
+          : Math.min(100, Math.max(1, Math.round((item.currentTime / (item.duration || 1)) * 100))),
       imageUrl: finalImage,
       backdropUrl: resolvedBackdrop || catalogItem?.backdropUrl,
       posterUrl: resolvedPoster || catalogItem?.posterUrl,
       playerUrl: resolvedPlayerUrl,
       currentTime: completed ? 0 : item.currentTime,
       duration: item.duration,
-      mediaType: item.mediaType || catalogItem?.type || 'movie',
+      mediaType: historyType,
+      type: historyType,
+      original_language: (catalogItem as any)?.original_language,
+      genre_ids: (catalogItem as any)?.genre_ids,
+      isDorama: Boolean((catalogItem as any)?.isDorama),
       season: effectiveSeason,
       episodeNumber: effectiveEpisode,
       quality: item.quality || catalogItem?.quality,
@@ -628,7 +676,8 @@ export function HomePage({
     listContinueWatching()
       .filter(shouldShowInContinueWatching)
       .slice(0, CONTINUE_WATCHING_DISPLAY_LIMIT)
-      .map(formatHistoryItem);
+      .map(formatHistoryItem)
+      .filter((item): item is NonNullable<typeof item> => item !== null);
 
   // Histórico real de reprodução do usuário, sem fallback mockado
   const [continueWatchingList, setContinueWatchingList] = useState<any[]>(() =>
@@ -670,16 +719,64 @@ export function HomePage({
     };
     const syncPersonal = () => setPersonalTick(t => t + 1);
 
+    const syncScope = () => {
+      validatedNextRef.current.clear();
+      setBecauseRow(null);
+      setHistoryScheduleState({ signature: '', episodes: [] });
+      syncHistory();
+    };
+    window.addEventListener(PROFILE_SWITCHED_EVENT, syncScope);
     window.addEventListener('playinfinity:history_updated', syncHistory);
     window.addEventListener('playinfinity:favorites_updated', syncPersonal);
     window.addEventListener('playinfinity:notifications_updated', syncPersonal);
     return () => {
+      window.removeEventListener(PROFILE_SWITCHED_EVENT, syncScope);
       window.removeEventListener('playinfinity:history_updated', syncHistory);
       window.removeEventListener('playinfinity:favorites_updated', syncPersonal);
       window.removeEventListener('playinfinity:notifications_updated', syncPersonal);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Valida o próximo episódio dos cards concluídos contra os dados da
+  // série (temporadas/contagens + último exibido): confirmado avança
+  // o card (com rollover de temporada certo), sem próximo o card sai,
+  // inconclusivo mantém "Concluído" e tenta de novo no próximo sync.
+  useEffect(() => {
+    const pending = continueWatchingList.filter((item: any) =>
+      item.isCompletedEpisode && !item.isNextEpisode
+      && item.completedSeason && item.completedEpisode
+      && !validatedNextRef.current.has(`${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`)
+      && !validatingNextRef.current.has(`${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`),
+    );
+    if (pending.length === 0) return;
+    let cancelled = false;
+    for (const item of pending) {
+      const key = `${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`;
+      validatingNextRef.current.add(key);
+      getDetails(Number(item.tmdbId || item.id), 'tv')
+        .then((details: any) => {
+          const next = details
+            ? resolveConfirmedNextEpisode({
+                season: item.completedSeason,
+                episode: item.completedEpisode,
+                seasons: details.seasons,
+                lastEpisodeToAir: details.last_episode_to_air,
+                seriesStatus: details.status,
+              })
+            : undefined;
+          if (next !== undefined) {
+            validatedNextRef.current.set(key, next);
+            if (!cancelled) setContinueWatchingList(buildContinueWatchingList());
+          }
+        })
+        .catch(() => {})
+        .finally(() => { validatingNextRef.current.delete(key); });
+    }
+    return () => { cancelled = true; };
+    // buildContinueWatchingList lê refs/store frescos.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [continueWatchingList]);
 
   // Menu do card: marcar episódio como assistido (watchedEpisodes) e
   // AVANÇAR o card p/ próximo episódio sem tombstone do título:
@@ -748,7 +845,7 @@ export function HomePage({
     }
     return ids;
   }, [personalHistory, personalFavoriteIds, hasPersonalHistory]);
-  const historySeriesSignature = historySeriesIds.join(',');
+  const historySeriesSignature = `${readActiveProfileId()}:${historySeriesIds.join(',')}`;
   // Assinatura junto do resultado: troca de conta/histórico não exibe
   // cronograma da conta anterior enquanto o fetch novo não volta.
   const [historyScheduleState, setHistoryScheduleState] = useState<{ signature: string; episodes: any[] }>({ signature: '', episodes: [] });
@@ -784,6 +881,8 @@ export function HomePage({
       airDate: ep.airDate,
       status: ep.isToday ? 'today' : 'released',
       isWatched: ep.isWatched,
+      // Notificação só existe com fonte confirmada (gate do sino).
+      sourceConfirmed: true,
     }));
     const fromHistory = historySchedule.map(ep => ({
       seriesId: ep.seriesId,
@@ -796,6 +895,9 @@ export function HomePage({
       episodeTitle: ep.episodeTitle,
       airDate: ep.airDate,
       status: ep.status,
+      // Via histórico NÃO descartar a evidência: sem fonte confirmada
+      // o episódio não entra na fileira (selectNewEpisodeCandidates).
+      sourceConfirmed: ep.sourceConfirmed === true,
       isWatched:
         isEpisodeWatched(ep.tmdbId || ep.seriesId, ep.seasonNumber, ep.episodeNumber) ||
         isEpisodeWatched(ep.seriesId, ep.seasonNumber, ep.episodeNumber),
@@ -832,7 +934,7 @@ export function HomePage({
     () => (hasPersonalHistory ? pickBecauseYouWatchedSeeds(personalHistory, 3) : []),
     [personalHistory, hasPersonalHistory]
   );
-  const becauseSeedSignature = becauseSeeds.map(seed => personalTitleKey(seed) || '').join('|');
+  const becauseSeedSignature = `${readActiveProfileId()}:${becauseSeeds.map(seed => personalTitleKey(seed) || '').join('|')}`;
   // seedKey junto do resultado: troca de conta/semente não exibe a
   // fileira anterior enquanto o fetch novo não volta.
   const [becauseRow, setBecauseRow] = useState<{ seedKey: string; seedTitle: string; items: any[] } | null>(null);
@@ -918,6 +1020,68 @@ export function HomePage({
     const items = filterPersonalRecommendations(becauseRow.items, excludeNow);
     return items.length >= 3 ? items : [];
   }, [becauseRow, becauseSeeds, hasPersonalHistory, personalHistory, personalFavoriteIds, displayedPersonalKeys, newEpisodeItems]);
+
+  // Perfil criança: enriquece a classificação dos cards visíveis de
+  // todas as fileiras (Porque você assistiu, Novos episódios, Mais
+  // Assistidos, Lançamentos, hero...) — mapper de listagem não traz
+  // certification e o filtro kids descartava tudo sem prova. Lote
+  // com cache (enrichItemsCertification); tentado uma vez por título
+  // nesta sessão, sem afrouxar a regra (sem classificação = fora).
+  useEffect(() => {
+    if (!kidsProfile) return;
+    const candidates: any[] = [];
+    const seen = new Set<string>();
+    const collect = (list: any[]) => {
+      for (const item of list || []) {
+        if (!item || item.certification) continue;
+        // rating curado em formato de classificação já prova (estático)
+        if (typeof item.rating === 'string' && /^(L|LIVRE|\d{1,2})$/i.test(item.rating.trim())) continue;
+        const id = Number(item.tmdbId || item.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        const type = item.mediaType === 'series' || item.type === 'series' || item.type === 'tv' ? 'series' : 'movie';
+        const key = `${type === 'series' ? 'tv' : 'movie'}:${id}`;
+        // Tentativa única prendia o título fora do kids a sessão
+        // inteira por falha transitória: re-tenta após 10min.
+        const attemptedAt = kidsCertAttemptedRef.current.get(key) || 0;
+        if (seen.has(key) || kidsCertifications[key]) continue;
+        if (attemptedAt && Date.now() - attemptedAt < 10 * 60 * 1000) continue;
+        seen.add(key);
+        candidates.push({ ...item, id, tmdbId: id, type });
+        if (candidates.length >= 80) return;
+      }
+    };
+    collect(heroItems);
+    collect(personalContinueItems);
+    collect(newEpisodeItems);
+    collect(becauseItems);
+    collect(displayedMostWatched);
+    collect(displayedKidsItems);
+    collect(movieReleases);
+    collect(seriesReleases);
+    collect(animeReleases);
+    collect(doramaReleases);
+    collect(displayedLgbtItems);
+    if (!candidates.length) return;
+    for (const item of candidates) {
+      kidsCertAttemptedRef.current.set(`${item.type === 'series' ? 'tv' : 'movie'}:${item.id}`, Date.now());
+    }
+    let cancelled = false;
+    void enrichItemsCertification(candidates).then((enriched) => {
+      if (cancelled) return;
+      const found: Record<string, string> = {};
+      for (const item of enriched) {
+        if (item.certification) {
+          found[`${item.type === 'series' ? 'tv' : 'movie'}:${item.id}`] = item.certification;
+        }
+      }
+      if (Object.keys(found).length) {
+        setKidsCertifications((prev) => ({ ...prev, ...found }));
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [kidsProfile, heroItems, personalContinueItems, newEpisodeItems, becauseItems,
+      displayedMostWatched, displayedKidsItems, movieReleases, seriesReleases,
+      animeReleases, doramaReleases, displayedLgbtItems, kidsCertifications]);
 
   // Pré-aquece no BYSE o item #1 de "Continuar Assistindo" logo ao abrir a Home
   useEffect(() => {
@@ -1095,9 +1259,17 @@ export function HomePage({
               return confirmedIds.has(`${isSeriesItem ? 'tv' : 'movie'}:${item.id}`);
             });
 
-          // 4. Junta: definitivos do snapshot + confirmados via live check
-          //    Mantém ordem original (definitivos primeiro, depois live confirmed)
-          const finalItems = [...definitelyAvailable, ...liveConfirmed].slice(0, 7);
+          // 4. Junta preservando o ranking do trending: confirmado
+          //    pelo snapshot não fura a fila de quem o TMDB pôs na
+          //    frente e confirmou no live check (antes o hero abria
+          //    com o item do snapshot, não com o #1 do trending).
+          const confirmedKeys = new Set<string>([
+            ...definitelyAvailable.map((item) => `${item.media_type === 'tv' || item.first_air_date ? 'tv' : 'movie'}:${item.id}`),
+            ...liveConfirmed.map((item) => `${item.media_type === 'tv' || item.first_air_date ? 'tv' : 'movie'}:${item.id}`),
+          ]);
+          const finalItems = validItems
+            .filter((item) => confirmedKeys.has(`${item.media_type === 'tv' || item.first_air_date ? 'tv' : 'movie'}:${item.id}`))
+            .slice(0, 7);
 
           // 5. Mapeia pra formato do carrossel
           const validTrending = finalItems.map((item: TMDBItem) => {
@@ -1155,252 +1327,6 @@ export function HomePage({
       }
     };
 
-    // Categorias especiais; lançamentos de filmes/séries são atualizados separadamente.
-    // AGORA: só busca dados das seções que estão visíveis (lazy-load via IntersectionObserver)
-    const fetchReleases = async () => {
-      try {
-        // Se nenhuma seção abaixo da dobra está visível, não faz nada
-        if (!showAnimeSection && !showDoramaSection && !showKidsSection && !showLgbtSection) {
-          return;
-        }
-
-        // Busca apenas o que é necessário
-        const promises: Promise<any>[] = [];
-        if (showAnimeSection) promises.push(getAnimes().catch(() => null));
-        if (showDoramaSection) promises.push(getDoramas().catch(() => null));
-        if (showKidsSection) {
-          promises.push(getKidsContent().catch(() => null));
-          promises.push(getKidsSeries().catch(() => null));
-        }
-        if (showLgbtSection) {
-          promises.push(getLgbtMovies(1).catch(() => null));
-          promises.push(getLgbtMovies(2).catch(() => null));
-          promises.push(getLgbtSeries(1).catch(() => null));
-          promises.push(getLgbtSeries(2).catch(() => null));
-        }
-
-        const results = await Promise.all(promises);
-
-        let resultIndex = 0;
-        const animesRes = showAnimeSection ? results[resultIndex++] : null;
-        const doramasRes = showDoramaSection ? results[resultIndex++] : null;
-        const kidsMoviesRes = showKidsSection ? results[resultIndex++] : null;
-        const kidsSeriesRes = showKidsSection ? results[resultIndex++] : null;
-        const lgbtMovies1 = showLgbtSection ? results[resultIndex++] : null;
-        const lgbtMovies2 = showLgbtSection ? results[resultIndex++] : null;
-        const lgbtSeries1 = showLgbtSection ? results[resultIndex++] : null;
-        const lgbtSeries2 = showLgbtSection ? results[resultIndex++] : null;
-
-        const lgbtMoviesRaw = [
-          ...(lgbtMovies1?.results || []),
-          ...(lgbtMovies2?.results || [])
-        ];
-        const lgbtSeriesRaw = [
-          ...(lgbtSeries1?.results || []),
-          ...(lgbtSeries2?.results || [])
-        ];
-
-        if (isMounted) {
-          // Processamento dinâmico de Animes
-          if (showAnimeSection && animesRes?.results && animesRes.results.length > 0) {
-            const tmdbFiltered = animesRes.results
-              .filter((a: TMDBItem) => 
-                a.poster_path && 
-                (a.name || a.title) && 
-                isMediaAvailable({ id: a.id, title: a.name || a.title, type: 'series' })
-              )
-              .map((a: TMDBItem) => ({
-                id: a.id,
-                tmdbId: a.id,
-                title: (a.name || a.title || "").toUpperCase(),
-                imageUrl: formatImageUrl(a.poster_path, 'w500'),
-                backdropUrl: formatResponsiveBackdropUrl(a.backdrop_path),
-                type: 'series' as const,
-                quality: "HD" as const,
-                isAnime: true,
-                genres: getGenreNames(a.genre_ids || []),
-                genre_ids: a.genre_ids || [],
-                adult: a.adult === true,
-                original_language: a.original_language,
-                rating: a.vote_average ? a.vote_average.toFixed(1) : undefined,
-                year: a.first_air_date ? a.first_air_date.substring(0, 4) : undefined,
-                playerUrl: `https://v2.watchplay.shop/tvshow/${a.id}/1/1`
-              }));
-
-            if (tmdbFiltered.length > 0) {
-              setAnimeReleases(tmdbFiltered);
-            }
-          }
-
-          // Processamento dinâmico de Doramas
-          if (showDoramaSection && doramasRes?.results && doramasRes.results.length > 0) {
-            const tmdbFiltered = doramasRes.results
-              .filter((d: TMDBItem) => d.poster_path && (d.name || d.title) && isMediaAvailable({ id: d.id, title: d.name || d.title, type: 'series' }))
-              .map((d: TMDBItem) => ({
-                id: d.id,
-                tmdbId: d.id,
-                title: (d.name || d.title || "").toUpperCase(),
-                imageUrl: formatImageUrl(d.poster_path, 'w500'),
-                backdropUrl: formatResponsiveBackdropUrl(d.backdrop_path),
-                type: 'series' as const,
-                quality: "HD" as const,
-                isDorama: true,
-                genres: getGenreNames(d.genre_ids || []),
-                genre_ids: d.genre_ids || [],
-                adult: d.adult === true,
-                original_language: d.original_language,
-                rating: d.vote_average ? d.vote_average.toFixed(1) : undefined,
-                year: d.first_air_date ? d.first_air_date.substring(0, 4) : undefined,
-                playerUrl: `https://v2.watchplay.shop/tvshow/${d.id}/1/1`
-              }));
-
-            if (tmdbFiltered.length > 0) {
-              setDoramaReleases(tmdbFiltered);
-            }
-          }
-
-          // Processamento dinâmico de Filmes e Animações Infantis (Área Kids)
-          if (showKidsSection && kidsMoviesRes?.results && kidsMoviesRes.results.length > 0) {
-            const tmdbKidsMovies = kidsMoviesRes.results
-              .filter((m: TMDBItem) => 
-                m.poster_path && 
-                (m.title || m.name) && 
-                isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }) &&
-                isKidsSafe(m)
-              )
-              .map((m: TMDBItem) => ({
-                id: m.id,
-                tmdbId: m.id,
-                title: (m.title || m.name || "").toUpperCase(),
-                imageUrl: formatImageUrl(m.poster_path, 'w500'),
-                backdropUrl: formatResponsiveBackdropUrl(m.backdrop_path),
-                type: 'movie' as const,
-                quality: checkIsCam(m.title || m.name) ? "CAM" : "HD",
-                genres: getGenreNames(m.genre_ids || []),
-                genre_ids: m.genre_ids || [],
-                adult: m.adult === true,
-                original_language: m.original_language,
-                rating: m.vote_average ? m.vote_average.toFixed(1) : undefined,
-                year: m.release_date ? m.release_date.substring(0, 4) : undefined,
-                playerUrl: `https://v2.watchplay.shop/movie/${m.id}`
-              }));
-
-            if (tmdbKidsMovies.length > 0) {
-              setKidsReleases(tmdbKidsMovies);
-            }
-          }
-
-          // Processamento dinâmico de Séries e Desenhos Infantis (Área Kids)
-          if (showKidsSection && kidsSeriesRes?.results && kidsSeriesRes.results.length > 0) {
-            const tmdbKidsSeries = kidsSeriesRes.results
-              .filter((s: TMDBItem) => 
-                s.poster_path && 
-                (s.name || s.title) && 
-                isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }) &&
-                isKidsSafe(s)
-              )
-              .map((s: TMDBItem) => ({
-                id: s.id,
-                tmdbId: s.id,
-                title: (s.name || s.title || "").toUpperCase(),
-                imageUrl: formatImageUrl(s.poster_path, 'w500'),
-                backdropUrl: formatResponsiveBackdropUrl(s.backdrop_path),
-                type: 'series' as const,
-                quality: "HD" as const,
-                genres: getGenreNames(s.genre_ids || []),
-                genre_ids: s.genre_ids || [],
-                adult: s.adult === true,
-                original_language: s.original_language,
-                rating: s.vote_average ? s.vote_average.toFixed(1) : undefined,
-                year: s.first_air_date ? s.first_air_date.substring(0, 4) : undefined,
-                playerUrl: `https://v2.watchplay.shop/tvshow/${s.id}/1/1`
-              }));
-
-            if (tmdbKidsSeries.length > 0) {
-              setKidsSeriesReleases(tmdbKidsSeries);
-            }
-          }
-
-          // Processamento dinâmico de Filmes e Séries LGBT+
-          if (showLgbtSection) {
-            const seenLgbtMovies = new Set<number>();
-            const tmdbLgbtMovies = lgbtMoviesRaw
-              .filter((m: TMDBItem) => {
-                if (!m?.id || seenLgbtMovies.has(m.id)) return false;
-                seenLgbtMovies.add(m.id);
-                return (
-                  hasTmdbArtwork(m) &&
-                  !!(m.title || m.name) &&
-                  isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' })
-                );
-              })
-              .map((m: TMDBItem) => mapTmdbToLgbtCard(m, 'movie'))
-              .filter((x): x is CatalogItem => x !== null);
-
-            const seenLgbtSeries = new Set<number>();
-            const tmdbLgbtSeries = lgbtSeriesRaw
-              .filter((s: TMDBItem) => {
-                if (!s?.id || seenLgbtSeries.has(s.id)) return false;
-                seenLgbtSeries.add(s.id);
-                return (
-                  hasTmdbArtwork(s) &&
-                  !!(s.name || s.title) &&
-                  isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' })
-                );
-              })
-              .map((s: TMDBItem) => mapTmdbToLgbtCard(s, 'tv'))
-              .filter((x): x is CatalogItem => x !== null);
-
-            if (tmdbLgbtMovies.length > 0) {
-              setLgbtMovieReleases(tmdbLgbtMovies);
-            }
-            if (tmdbLgbtSeries.length > 0) {
-              setLgbtSeriesReleases(tmdbLgbtSeries);
-            }
-
-            // Hidrata pôsteres portrait oficiais (w500) do catálogo curado LGBT+ que não veio no Discover
-            const liveLgbtKeys = new Set<string>([
-              ...tmdbLgbtMovies.map((item) => getLgbtItemKey(item)),
-              ...tmdbLgbtSeries.map((item) => getLgbtItemKey(item))
-            ]);
-            const fallbackToHydrate = lgbtContent
-              .filter(
-                (item) =>
-                  isMediaAvailable(item) &&
-                  !liveLgbtKeys.has(getLgbtItemKey(item)) &&
-                  needsLgbtPosterHydration(item)
-              )
-              .slice(0, 14);
-
-            if (fallbackToHydrate.length > 0) {
-              Promise.all(
-                fallbackToHydrate.map(async (item) => {
-                  const mediaType: 'movie' | 'tv' = item.type === 'series' ? 'tv' : 'movie';
-                  const details = await getDetails(item.tmdbId || item.id, mediaType).catch(() => null);
-                  return { key: getLgbtItemKey(item), details };
-                })
-              )
-                .then((hydratedEntries) => {
-                  if (!isMounted) return;
-                  const nextMap: Record<string, TMDBDetails> = {};
-                  for (const entry of hydratedEntries) {
-                    if (entry.details && entry.details.id && hasTmdbArtwork(entry.details)) {
-                      nextMap[entry.key] = entry.details;
-                    }
-                  }
-                  if (Object.keys(nextMap).length > 0) {
-                    setHydratedLgbtDetails((prev) => ({ ...prev, ...nextMap }));
-                  }
-                })
-                .catch(() => {});
-            }
-          }
-        }
-      } catch (err) {
-        console.error("Erro ao sincronizar lançamentos automáticos com TMDB:", err);
-      }
-    };
-
     // Busca do Top 10 Mais Assistidos da plataforma (decidido pelos usuários)
     const fetchMostWatched = async () => {
       try {
@@ -1420,41 +1346,291 @@ export function HomePage({
     fetchTopTrending();
     fetchMostWatched();
 
-    // Fileiras abaixo da dobra (Animes, Doramas, Kids, LGBT+ e hidratações) rodam
-    // após o primeiro paint/idle para não congestionar LCP e conexão mobile no boot.
-    // AGORA: só dispara fetchReleases quando a seção correspondente entra no viewport.
-    let cancelDeferred: (() => void) | null = null;
-    const observerCleanups: Array<() => void> = [];
-    const startObservers = () => {
-      for (const [key, setter] of [
-        ["anime", setShowAnimeSection],
-        ["dorama", setShowDoramaSection],
-        ["kids", setShowKidsSection],
-        ["lgbt", setShowLgbtSection],
-      ] as const) {
-        const cleanup = observeSection(key, setter);
-        if (cleanup) observerCleanups.push(cleanup);
-      }
-    };
-    if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-      const idleId = (window as any).requestIdleCallback(() => {
-        if (isMounted) startObservers();
-      }, { timeout: 900 });
-      cancelDeferred = () => (window as any).cancelIdleCallback(idleId);
-    } else {
-      const timerId = setTimeout(() => {
-        if (isMounted) startObservers();
-      }, 600);
-      cancelDeferred = () => clearTimeout(timerId);
-    }
-
     return () => {
       isMounted = false;
-      cancelDeferred?.();
-      // Sem isto cada troca de snapshot empilhava 4 observers novos.
-      for (const cleanup of observerCleanups) cleanup();
     };
-  }, [observeSection, availabilitySnapshotVersion]);
+  }, [availabilitySnapshotVersion]);
+
+  // Fileiras abaixo da dobra (Anime/Dorama/Kids/LGBT+): fetch de
+  // verdade quando a seção se aproxima da tela. Antes fetchReleases
+  // era definida e NUNCA chamada — as fileiras viviam eternas no
+  // catálogo estático, e os refs do observer só existiam depois de
+  // a seção já estar visível (render condicional), então nem o
+  // observer disparava. Agora a fileira renderiza sempre (estático
+  // como placeholder) e o observer liga o fetch dinâmico.
+  const fetchedSectionsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const sectionKey = (name: string) => `${name}:${availabilitySnapshotVersion}`;
+    const pendingAnime = showAnimeSection && !fetchedSectionsRef.current.has(sectionKey('anime'));
+    const pendingDorama = showDoramaSection && !fetchedSectionsRef.current.has(sectionKey('dorama'));
+    const pendingKids = showKidsSection && !fetchedSectionsRef.current.has(sectionKey('kids'));
+    const pendingLgbt = showLgbtSection && !fetchedSectionsRef.current.has(sectionKey('lgbt'));
+    if (!pendingAnime && !pendingDorama && !pendingKids && !pendingLgbt) return;
+    if (pendingAnime) fetchedSectionsRef.current.add(sectionKey('anime'));
+    if (pendingDorama) fetchedSectionsRef.current.add(sectionKey('dorama'));
+    if (pendingKids) fetchedSectionsRef.current.add(sectionKey('kids'));
+    if (pendingLgbt) fetchedSectionsRef.current.add(sectionKey('lgbt'));
+    let isMounted = true;
+    const fetchReleases = async () => {
+    try {
+
+      // Busca apenas o que é necessário
+      const promises: Promise<any>[] = [];
+      if (pendingAnime) promises.push(getAnimes().catch(() => null));
+      if (pendingDorama) promises.push(getDoramas().catch(() => null));
+      if (pendingKids) {
+        promises.push(getKidsContent().catch(() => null));
+        promises.push(getKidsSeries().catch(() => null));
+      }
+      if (pendingLgbt) {
+        promises.push(getLgbtMovies(1).catch(() => null));
+        promises.push(getLgbtMovies(2).catch(() => null));
+        promises.push(getLgbtSeries(1).catch(() => null));
+        promises.push(getLgbtSeries(2).catch(() => null));
+      }
+
+      const results = await Promise.all(promises);
+
+      let resultIndex = 0;
+      const animesRes = pendingAnime ? results[resultIndex++] : null;
+      const doramasRes = pendingDorama ? results[resultIndex++] : null;
+      const kidsMoviesRes = pendingKids ? results[resultIndex++] : null;
+      const kidsSeriesRes = pendingKids ? results[resultIndex++] : null;
+      const lgbtMovies1 = pendingLgbt ? results[resultIndex++] : null;
+      const lgbtMovies2 = pendingLgbt ? results[resultIndex++] : null;
+      const lgbtSeries1 = pendingLgbt ? results[resultIndex++] : null;
+      const lgbtSeries2 = pendingLgbt ? results[resultIndex++] : null;
+
+      const lgbtMoviesRaw = [
+        ...(lgbtMovies1?.results || []),
+        ...(lgbtMovies2?.results || [])
+      ];
+      const lgbtSeriesRaw = [
+        ...(lgbtSeries1?.results || []),
+        ...(lgbtSeries2?.results || [])
+      ];
+
+      if (isMounted) {
+        // Processamento dinâmico de Animes
+        if (pendingAnime && animesRes?.results && animesRes.results.length > 0) {
+          const tmdbFiltered = animesRes.results
+            .filter((a: TMDBItem) => 
+              a.poster_path && 
+              (a.name || a.title) && 
+              isMediaAvailable({ id: a.id, title: a.name || a.title, type: 'series' })
+            )
+            .map((a: TMDBItem) => ({
+              id: a.id,
+              tmdbId: a.id,
+              title: (a.name || a.title || "").toUpperCase(),
+              imageUrl: formatImageUrl(a.poster_path, 'w500'),
+              backdropUrl: formatResponsiveBackdropUrl(a.backdrop_path),
+              type: 'series' as const,
+              quality: "HD" as const,
+              isAnime: true,
+              genres: getGenreNames(a.genre_ids || []),
+              genre_ids: a.genre_ids || [],
+              adult: a.adult === true,
+              original_language: a.original_language,
+              rating: a.vote_average ? a.vote_average.toFixed(1) : undefined,
+              year: a.first_air_date ? a.first_air_date.substring(0, 4) : undefined,
+              playerUrl: `https://v2.watchplay.shop/tvshow/${a.id}/1/1`
+            }));
+
+          if (tmdbFiltered.length > 0) {
+            setAnimeReleases(tmdbFiltered);
+          }
+        }
+
+        // Processamento dinâmico de Doramas
+        if (pendingDorama && doramasRes?.results && doramasRes.results.length > 0) {
+          const tmdbFiltered = doramasRes.results
+            .filter((d: TMDBItem) => d.poster_path && (d.name || d.title) && isMediaAvailable({ id: d.id, title: d.name || d.title, type: 'series' }))
+            .map((d: TMDBItem) => ({
+              id: d.id,
+              tmdbId: d.id,
+              title: (d.name || d.title || "").toUpperCase(),
+              imageUrl: formatImageUrl(d.poster_path, 'w500'),
+              backdropUrl: formatResponsiveBackdropUrl(d.backdrop_path),
+              type: 'series' as const,
+              quality: "HD" as const,
+              isDorama: true,
+              genres: getGenreNames(d.genre_ids || []),
+              genre_ids: d.genre_ids || [],
+              adult: d.adult === true,
+              original_language: d.original_language,
+              rating: d.vote_average ? d.vote_average.toFixed(1) : undefined,
+              year: d.first_air_date ? d.first_air_date.substring(0, 4) : undefined,
+              playerUrl: `https://v2.watchplay.shop/tvshow/${d.id}/1/1`
+            }));
+
+          if (tmdbFiltered.length > 0) {
+            setDoramaReleases(tmdbFiltered);
+          }
+        }
+
+        // Processamento dinâmico de Filmes e Animações Infantis (Área Kids)
+        if (pendingKids && kidsMoviesRes?.results && kidsMoviesRes.results.length > 0) {
+          const tmdbKidsMovies = kidsMoviesRes.results
+            .filter((m: TMDBItem) => 
+              m.poster_path && 
+              (m.title || m.name) && 
+              isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' }) &&
+              isKidsSafe(m)
+            )
+            .map((m: TMDBItem) => ({
+              id: m.id,
+              tmdbId: m.id,
+              title: (m.title || m.name || "").toUpperCase(),
+              imageUrl: formatImageUrl(m.poster_path, 'w500'),
+              backdropUrl: formatResponsiveBackdropUrl(m.backdrop_path),
+              type: 'movie' as const,
+              quality: checkIsCam(m.title || m.name) ? "CAM" : "HD",
+              genres: getGenreNames(m.genre_ids || []),
+              genre_ids: m.genre_ids || [],
+              adult: m.adult === true,
+              original_language: m.original_language,
+              rating: m.vote_average ? m.vote_average.toFixed(1) : undefined,
+              year: m.release_date ? m.release_date.substring(0, 4) : undefined,
+              playerUrl: `https://v2.watchplay.shop/movie/${m.id}`
+            }));
+
+          if (tmdbKidsMovies.length > 0) {
+            // Listagem não traz classification: sem enriquecer, o
+            // perfil criança descartava a fileira dinâmica inteira.
+            setKidsReleases(await enrichItemsCertification(tmdbKidsMovies));
+          }
+        }
+
+        // Processamento dinâmico de Séries e Desenhos Infantis (Área Kids)
+        if (pendingKids && kidsSeriesRes?.results && kidsSeriesRes.results.length > 0) {
+          const tmdbKidsSeries = kidsSeriesRes.results
+            .filter((s: TMDBItem) => 
+              s.poster_path && 
+              (s.name || s.title) && 
+              isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }) &&
+              isKidsSafe(s)
+            )
+            .map((s: TMDBItem) => ({
+              id: s.id,
+              tmdbId: s.id,
+              title: (s.name || s.title || "").toUpperCase(),
+              imageUrl: formatImageUrl(s.poster_path, 'w500'),
+              backdropUrl: formatResponsiveBackdropUrl(s.backdrop_path),
+              type: 'series' as const,
+              quality: "HD" as const,
+              genres: getGenreNames(s.genre_ids || []),
+              genre_ids: s.genre_ids || [],
+              adult: s.adult === true,
+              original_language: s.original_language,
+              rating: s.vote_average ? s.vote_average.toFixed(1) : undefined,
+              year: s.first_air_date ? s.first_air_date.substring(0, 4) : undefined,
+              playerUrl: `https://v2.watchplay.shop/tvshow/${s.id}/1/1`
+            }));
+
+          if (tmdbKidsSeries.length > 0) {
+            setKidsSeriesReleases(await enrichItemsCertification(tmdbKidsSeries));
+          }
+        }
+
+        // Processamento dinâmico de Filmes e Séries LGBT+
+        if (pendingLgbt) {
+          const seenLgbtMovies = new Set<number>();
+          const tmdbLgbtMovies = lgbtMoviesRaw
+            .filter((m: TMDBItem) => {
+              if (!m?.id || seenLgbtMovies.has(m.id)) return false;
+              seenLgbtMovies.add(m.id);
+              return (
+                hasTmdbArtwork(m) &&
+                !!(m.title || m.name) &&
+                isMediaAvailable({ id: m.id, title: m.title || m.name, type: 'movie' })
+              );
+            })
+            .map((m: TMDBItem) => mapTmdbToLgbtCard(m, 'movie'))
+            .filter((x): x is CatalogItem => x !== null);
+
+          const seenLgbtSeries = new Set<number>();
+          const tmdbLgbtSeries = lgbtSeriesRaw
+            .filter((s: TMDBItem) => {
+              if (!s?.id || seenLgbtSeries.has(s.id)) return false;
+              seenLgbtSeries.add(s.id);
+              return (
+                hasTmdbArtwork(s) &&
+                !!(s.name || s.title) &&
+                isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' })
+              );
+            })
+            .map((s: TMDBItem) => mapTmdbToLgbtCard(s, 'tv'))
+            .filter((x): x is CatalogItem => x !== null);
+
+          if (tmdbLgbtMovies.length > 0) {
+            setLgbtMovieReleases(tmdbLgbtMovies);
+          }
+          if (tmdbLgbtSeries.length > 0) {
+            setLgbtSeriesReleases(tmdbLgbtSeries);
+          }
+
+          // Hidrata pôsteres portrait oficiais (w500) do catálogo curado LGBT+ que não veio no Discover
+          const liveLgbtKeys = new Set<string>([
+            ...tmdbLgbtMovies.map((item) => getLgbtItemKey(item)),
+            ...tmdbLgbtSeries.map((item) => getLgbtItemKey(item))
+          ]);
+          const fallbackToHydrate = lgbtContent
+            .filter(
+              (item) =>
+                isMediaAvailable(item) &&
+                !liveLgbtKeys.has(getLgbtItemKey(item)) &&
+                needsLgbtPosterHydration(item)
+            )
+            .slice(0, 14);
+
+          if (fallbackToHydrate.length > 0) {
+            Promise.all(
+              fallbackToHydrate.map(async (item) => {
+                const mediaType: 'movie' | 'tv' = item.type === 'series' ? 'tv' : 'movie';
+                const details = await getDetails(item.tmdbId || item.id, mediaType).catch(() => null);
+                return { key: getLgbtItemKey(item), details };
+              })
+            )
+              .then((hydratedEntries) => {
+                if (!isMounted) return;
+                const nextMap: Record<string, TMDBDetails> = {};
+                for (const entry of hydratedEntries) {
+                  if (entry.details && entry.details.id && hasTmdbArtwork(entry.details)) {
+                    nextMap[entry.key] = entry.details;
+                  }
+                }
+                if (Object.keys(nextMap).length > 0) {
+                  setHydratedLgbtDetails((prev) => ({ ...prev, ...nextMap }));
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Erro ao sincronizar lançamentos automáticos com TMDB:", err);
+    }
+  };
+    void fetchReleases();
+    return () => { isMounted = false; };
+  }, [showAnimeSection, showDoramaSection, showKidsSection, showLgbtSection, availabilitySnapshotVersion]);
+
+  // Observer das seções: refs existem desde o primeiro render
+  // (fileira sempre montada com placeholder estático).
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    for (const [key, setter] of [
+      ["anime", setShowAnimeSection],
+      ["dorama", setShowDoramaSection],
+      ["kids", setShowKidsSection],
+      ["lgbt", setShowLgbtSection],
+    ] as const) {
+      const cleanup = observeSection(key, setter);
+      if (cleanup) cleanups.push(cleanup);
+    }
+    return () => { for (const cleanup of cleanups) cleanup(); };
+  }, [observeSection]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1878,9 +2054,9 @@ export function HomePage({
         )}
 
         {/* Continue Assistindo (Redesign Padrão Netflix com Indicador Slim 2px) */}
-        {kidsFilter(personalContinueItems).length > 0 && (
+        {catalogFilter(personalContinueItems).length > 0 && (
           <ContinueWatchingRow
-            items={kidsFilter(personalContinueItems)}
+            items={catalogFilter(personalContinueItems)}
             onPlay={kidsProfile ? undefined : onPlay}
             onItemClick={onItemClick}
             onRemoveItem={handleRemoveHistoryItem}
@@ -1894,7 +2070,7 @@ export function HomePage({
         {newEpisodeItems.length > 0 && (
           <ContentRow
             title="Novos episódios das suas séries"
-            items={kidsFilter(newEpisodeItems)}
+            items={catalogFilter(newEpisodeItems)}
             onItemClick={onItemClick}
           />
         )}
@@ -1938,26 +2114,20 @@ export function HomePage({
         {/* Lançamentos Séries */}
         <ContentRow title="Lançamentos Séries" items={catalogFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
 
-        {/* Animes (lazy-load) */}
-        {showAnimeSection && (
-          <div ref={(el) => { sectionRefs.current.anime = el; }}>
-            <ContentRow title="Animes" items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
-          </div>
-        )}
+        {/* Animes: placeholder estático até o fetch dinâmico (observer) */}
+        <div ref={(el) => { sectionRefs.current.anime = el; }}>
+          <ContentRow title="Animes" items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
+        </div>
 
-        {/* Doramas (lazy-load) */}
-        {showDoramaSection && (
-          <div ref={(el) => { sectionRefs.current.dorama = el; }}>
-            <ContentRow title="Doramas" items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
-          </div>
-        )}
+        {/* Doramas: placeholder estático até o fetch dinâmico (observer) */}
+        <div ref={(el) => { sectionRefs.current.dorama = el; }}>
+          <ContentRow title="Doramas" items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
+        </div>
 
-        {/* LGBT+ (lazy-load) */}
-        {showLgbtSection && (
-          <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
-            <ContentRow title="LGBT+" items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
-          </div>
-        )}
+        {/* LGBT+: placeholder estático até o fetch dinâmico (observer) */}
+        <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
+          <ContentRow title="LGBT+" items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
+        </div>
       </main>
     </>
   );

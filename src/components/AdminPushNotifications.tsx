@@ -165,7 +165,7 @@ export function AdminPushNotifications() {
     <div className="bg-[#1c1c1e]/60 border border-white/10 backdrop-blur-xl rounded-[28px] p-6 sm:p-8 shadow-xl animate-fade-in flex flex-col items-center">
       <div className="flex flex-col items-center text-center gap-4 mb-8">
         <div className="p-4 bg-purple-500/20 text-purple-400 rounded-2xl">
-          <Bell className="w-8 h-8" />
+          <Bell className={`w-8 h-8 ${loading || success ? "pi-admin-bell-swing" : ""}`} />
         </div>
         <div>
           <h2 className="text-2xl font-bold text-white">Notificações</h2>
@@ -185,7 +185,7 @@ export function AdminPushNotifications() {
         ) : notifStats ? (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-6">
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Ativadas</span>
                   <BellRing className="w-3.5 h-3.5 text-emerald-400" />
@@ -193,7 +193,7 @@ export function AdminPushNotifications() {
                 <div className="text-xl sm:text-2xl font-black text-emerald-400">{notifStats.grantedWithToken}</div>
                 <div className="text-[10px] text-white/35 mt-0.5">{notifStats.granted} aceitaram</div>
               </div>
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Dispensaram</span>
                   <Clock className="w-3.5 h-3.5 text-amber-400" />
@@ -201,7 +201,7 @@ export function AdminPushNotifications() {
                 <div className="text-xl sm:text-2xl font-black text-amber-400">{notifStats.dismissed}</div>
                 <div className="text-[10px] text-white/35 mt-0.5">re-prompt pendente (7-30d)</div>
               </div>
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Bloquearam</span>
                   <BellOff className="w-3.5 h-3.5 text-red-400" />
@@ -209,7 +209,7 @@ export function AdminPushNotifications() {
                 <div className="text-xl sm:text-2xl font-black text-red-400">{notifStats.denied}</div>
                 <div className="text-[10px] text-white/35 mt-0.5">navegador bloqueou — só via settings</div>
               </div>
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Não Perguntados</span>
                   <Users className="w-3.5 h-3.5 text-white/50" />
@@ -217,7 +217,7 @@ export function AdminPushNotifications() {
                 <div className="text-xl sm:text-2xl font-black text-white/70">{notifStats.notAsked}</div>
                 <div className="text-[10px] text-white/35 mt-0.5">verão o pedido na próxima visita</div>
               </div>
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Dispositivos</span>
                   <Smartphone className="w-3.5 h-3.5 text-purple-400" />
@@ -225,7 +225,7 @@ export function AdminPushNotifications() {
                 <div className="text-xl sm:text-2xl font-black text-purple-400">{notifStats.totalTokens}</div>
                 <div className="text-[10px] text-white/35 mt-0.5">aparelhos com push registrado</div>
               </div>
-              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4">
+              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 sm:p-4 pi-admin-row-in">
                 <div className="flex items-center justify-between text-white/50 text-[11px] font-bold uppercase tracking-wider mb-1">
                   <span>Inadimplentes</span>
                   <HeartHandshake className="w-3.5 h-3.5 text-orange-400" />
@@ -314,13 +314,13 @@ export function AdminPushNotifications() {
         </div>
 
         {success && (
-          <div className="mb-6 p-4 bg-green-500/10 border border-green-500/20 rounded-[20px] text-green-400 text-sm font-medium text-center">
+          <div className="mb-6 p-4 bg-green-500/10 border border-green-500/20 rounded-[20px] text-green-400 text-sm font-medium text-center pi-admin-success-pop">
             ✅ {success}
           </div>
         )}
 
         {error && (
-          <div className="mb-6 p-4 bg-red-500/10 border border-red-500/20 rounded-[20px] text-red-400 text-sm font-medium text-center">
+          <div className="mb-6 p-4 bg-red-500/10 border border-red-500/20 rounded-[20px] text-red-400 text-sm font-medium text-center pi-admin-error-shake">
             ❌ {error}
           </div>
         )}

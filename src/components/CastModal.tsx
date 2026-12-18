@@ -60,7 +60,29 @@ export function subscribeCastSession(listener: (state: CastSessionState) => void
   return () => { castSessionListeners.delete(listener); };
 }
 
+let webCastDisconnectBound = false;
+/**
+ * Desconexão externa (TV/botão do Chrome/outro sender encerrou): sem
+ * ouvir SESSION_STATE_CHANGED a sessão observável ficava ativa p/
+ * sempre — local pausado, lease segurado, zap recarregando TV morta.
+ */
+function bindWebCastDisconnect(): void {
+  if (webCastDisconnectBound || typeof window === 'undefined') return;
+  const framework = (window as any)?.cast?.framework;
+  const ctx = framework?.CastContext?.getInstance?.();
+  const eventType = framework?.CastContextEventType?.SESSION_STATE_CHANGED;
+  if (!ctx || !eventType || typeof ctx.addEventListener !== 'function') return;
+  webCastDisconnectBound = true;
+  ctx.addEventListener(eventType, (event: any) => {
+    const state = String(event?.sessionState || '');
+    if (/SESSION_ENDED|NO_SESSION/.test(state) && castSessionState.active) {
+      publishCastSession({ active: false, isLive: false, url: null, title: null, startedAtMs: null });
+    }
+  });
+}
+
 function markCastStarted(input: { url: string; title?: string; isLive: boolean }): void {
+  bindWebCastDisconnect();
   publishCastSession({
     active: true,
     isLive: input.isLive,
@@ -81,6 +103,8 @@ export async function reloadCastMedia(input: {
   title?: string;
   isLive: boolean;
   startTimeSec?: number;
+  /** false = pausa intencional: TV carrega pausada, sem autoplay. */
+  autoplay?: boolean;
 }): Promise<boolean> {
   if (!castSessionState.active || !input.url) return false;
   if (castSessionState.url === input.url && castSessionState.isLive === input.isLive) return true;
@@ -96,7 +120,7 @@ export async function reloadCastMedia(input: {
         contentId: input.url,
         contentType: castContentType(input.url, input.isLive),
         streamType: input.isLive ? 'live' : 'buffered',
-        autoPlay: true,
+        autoPlay: input.autoplay !== false,
         ...(startTime > 0 ? { currentTime: startTime } : {}),
         metadata: { title: input.title || 'Play Infinity' },
       });
@@ -109,6 +133,7 @@ export async function reloadCastMedia(input: {
         isLive: input.isLive,
         title: input.title,
         startTimeSec: input.startTimeSec,
+        autoplay: input.autoplay,
       }));
     }
   } catch {
@@ -450,7 +475,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     try {
       const absoluteUrl = new URL(directUrl, window.location.origin).href;
       const startAt = await resolveStartTimeSec();
-      const loadRequest = buildWebCastLoadRequest({ url: absoluteUrl, isLive, title });
+      const loadRequest = buildWebCastLoadRequest({ url: absoluteUrl, isLive, title, autoplay: !(videoElement && videoElement.paused) });
       if (startAt > 0) loadRequest.currentTime = startAt;
       await session.loadMedia(loadRequest);
       confirmCastStarted(absoluteUrl);
@@ -520,7 +545,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               contentId: streamUrl,
               contentType: 'application/x-mpegURL',
               streamType: 'live',
-              autoPlay: true,
+              autoPlay: !(videoElement && videoElement.paused),
               metadata: { title: title || 'TV ao vivo' }
             });
             if (streamUrl) confirmCastStarted(streamUrl);
@@ -538,7 +563,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               contentId: absoluteUrl,
               contentType: castContentType(absoluteUrl, false),
               streamType: 'buffered',
-              autoPlay: true,
+              autoPlay: !(videoElement && videoElement.paused),
               ...(startAt > 0 ? { currentTime: startAt } : {}),
               metadata: { title: title || 'Play Infinity' }
             });

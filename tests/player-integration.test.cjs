@@ -53,6 +53,10 @@ test('episode advancement remains available independently of the removed Vizer p
     console,
   });
   const { normalizeVisibleServerKey, filterVisibleServers, filterServersWithContent } = mod.exports;
+  // Produção roda em vm (outro realm): Array.from traz as chaves pro
+  // realm do teste, senão deepStrictEqual reprova por prototype mesmo
+  // com as chaves certas (a lista nova é montada dentro do vm).
+  const keysOf = (list) => Array.from(list, (srv) => srv.key);
 
   const sampleServers = [
     { key: 'srv_mixdrop', internalOnly: false },
@@ -73,10 +77,10 @@ test('episode advancement remains available independently of the removed Vizer p
   });
 
   nodeTest('filterVisibleServers oculta internalOnly normalmente, mas exibe quando está ativo', () => {
-    const withMixdropActive = filterVisibleServers(sampleServers, 'srv_mixdrop').map((s) => s.key);
+    const withMixdropActive = keysOf(filterVisibleServers(sampleServers, 'srv_mixdrop'));
     assertStrict.deepEqual(withMixdropActive, ['srv_mixdrop', 'srv_saimo_hls', 'srv_saimo_mp4']);
 
-    const withStreamtapeActive = filterVisibleServers(sampleServers, 'srv_streamtape').map((s) => s.key);
+    const withStreamtapeActive = keysOf(filterVisibleServers(sampleServers, 'srv_streamtape'));
     assertStrict.deepEqual(withStreamtapeActive, ['srv_mixdrop', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape']);
   });
 
@@ -90,44 +94,59 @@ test('episode advancement remains available independently of the removed Vizer p
     };
     // StreamTape internalOnly aparece com evidência; sem hint, os demais somem.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', hints, {}).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_byse', hints, {})),
       ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
     );
     // Reserva sondada available aparece mesmo sem hint de catálogo.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', hints, { srv_lulu: { state: 'available' } }).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_byse', hints, { srv_lulu: { state: 'available' } })),
       ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_lulu'],
     );
     // Unavailable confirmado sai mesmo listado; ativo sempre fica.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', hints, { srv_mixdrop: { state: 'unavailable' } }).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_byse', hints, { srv_mixdrop: { state: 'unavailable' } })),
       ['srv_byse', 'srv_streamtape'],
     );
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_vidara', hints, { srv_vidara: { state: 'unavailable' } }).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_vidara', hints, { srv_vidara: { state: 'unavailable' } })),
       ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidara'],
     );
-    // Desconhecido sem hint sai quando há evidência de outros.
+    // Inconclusivo (unknown) aparece junto marcado "Não confirmado"
+    // (mesma evidência da cascata; regra da reserva do dono).
+    const withInconclusive = filterServersWithContent(servers, 'srv_byse', hints, { srv_saimo_hls: { state: 'unknown' } });
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', hints, { srv_saimo_hls: { state: 'unknown' } }).map((s) => s.key),
-      ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
+      keysOf(withInconclusive),
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_saimo_hls'],
     );
+    assertStrict.match(withInconclusive.find((s) => s.key === 'srv_saimo_hls').badge, /Não confirmado/);
     // internalOnly sem evidência continua oculto.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', { srv_byse: { listed: true } }, {}).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_byse', { srv_byse: { listed: true } }, {})),
       ['srv_byse'],
     );
     // Sem evidência nenhuma (falha de rede): comportamento histórico.
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_byse', {}, {}).map((s) => s.key),
+      keysOf(filterServersWithContent(servers, 'srv_byse', {}, {})),
       ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_lulu'],
     );
     // Evidência mas filtro vazio (ativo fora da lista, ninguém com o
     // conteúdo): devolve vazio — regra do dono, nunca volta pra lista
     // completa mostrando servidor sem o episódio (caso Rauls).
     assertStrict.deepEqual(
-      filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {}),
+      keysOf(filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {})),
       [],
+    );
+    // Ausente confirmado (listed:false) fica fora mesmo com outros
+    // confirmados na lista; inconclusivo entra marcado, absent não.
+    assertStrict.deepEqual(
+      keysOf(filterServersWithContent(servers, 'srv_byse',
+        { srv_byse: { listed: true }, srv_mixdrop: { listed: false } },
+        { srv_saimo_hls: { state: 'unknown' } })),
+      ['srv_byse', 'srv_saimo_hls'],
+    );
+    assertStrict.equal(
+      withInconclusive.find((srv) => srv.key === 'srv_saimo_hls').contentEvidence,
+      'inconclusive',
     );
   });
 

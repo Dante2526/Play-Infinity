@@ -104,13 +104,15 @@ import {
   getStaticFavoriteItems,
   resolveFavoriteItems,
   SERIES_EPISODE_SCHEDULE,
-  getScheduleForFavorites
+  getScheduleForFavorites,
+  localDateString
 } from "../services/favorites";
 import {
   getFavoriteEpisodeNotifications,
   getReadNotificationIds,
   syncNotificationsInBackground
 } from "../services/notifications";
+import { isCalendarVisible } from "../utils/episodeSourceGate";
 import {
   isEpisodeWatched,
   toggleEpisodeWatched,
@@ -544,17 +546,28 @@ export function UserProfilePage({
   const [favoriteItems, setFavoriteItems] = useState<CatalogItem[]>(() => getStaticFavoriteItems(getFavoriteIds()));
   const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
   const [scheduleTick, setScheduleTick] = useState<number>(0);
+  // Token de identidade da resolução de favoritos: resolve antigo e
+  // lento (TMDB) não sobrescreve o resultado da lista/perfil atual —
+  // `mounted` sozinho não distinguia duas resoluções vivas.
+  const favoriteResolveTokenRef = useRef(0);
+  const resolveFavoritesGuarded = (ids: number[]) => {
+    const token = ++favoriteResolveTokenRef.current;
+    const signature = ids.join(',');
+    resolveFavoriteItems(ids).then(items => {
+      if (favoriteResolveTokenRef.current === token
+        && getFavoriteIds().join(',') === signature) {
+        setFavoriteItems(items);
+      }
+    }).catch(() => {});
+  };
 
   // Resolve favoritos completos (catálogo estático + cache local + TMDB para itens fora do catálogo local)
   useEffect(() => {
-    let mounted = true;
-    resolveFavoriteItems(favoriteIds).then(items => {
-      if (mounted) setFavoriteItems(items);
-    });
+    resolveFavoritesGuarded(favoriteIds);
     if (favoriteIds.length > 0) {
       syncNotificationsInBackground(favoriteIds);
     }
-    return () => { mounted = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favoriteIds]);
 
   useEffect(() => {
@@ -563,9 +576,7 @@ export function UserProfilePage({
       const ids = e.detail || getFavoriteIds();
       setFavoriteIds(ids);
       setFavoriteItems(getStaticFavoriteItems(ids));
-      resolveFavoriteItems(ids).then(items => {
-        if (mounted) setFavoriteItems(items);
-      });
+      resolveFavoritesGuarded(ids);
     };
     const handleScheduleUpdate = () => {
       if (mounted) setScheduleTick(t => t + 1);
@@ -579,12 +590,23 @@ export function UserProfilePage({
     };
   }, []);
 
-  const todayStr = new Date().toISOString().split('T')[0];
-  const nextWeekStr = new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0];
+  // Data LOCAL (UTC virava o dia às 21h no Brasil e a "semana"
+  // contava episódio de amanhã como hoje / perdia o de hoje).
+  const todayStr = localDateString();
+  const nextWeekDate = new Date();
+  nextWeekDate.setDate(nextWeekDate.getDate() + 7);
+  const nextWeekStr = localDateString(nextWeekDate);
   const followedSeries = visibleFavoriteItems.filter(item => item.type === 'series');
   const scheduledEpisodes = React.useMemo(() => getScheduleForFavorites(favoriteIds), [favoriteIds, scheduleTick]);
+  // Kids: contagem só de série visível no perfil criança (a agenda vem
+  // de todos os favoritos; episódio adulto escondido não conta).
+  const kidsVisibleSeriesIds = new Set(
+    followedSeries.flatMap(item => [Number(item.id), Number(item.tmdbId)]).filter(n => n > 0),
+  );
   const thisWeekEpisodes = scheduledEpisodes.filter(
-    e => e.status === 'today' || (e.status !== 'season_ended' && e.status !== 'series_ended' && e.airDate >= todayStr && e.airDate <= nextWeekStr)
+    e => (!kidsProfile || kidsVisibleSeriesIds.has(Number(e.seriesId)) || (e.tmdbId ? kidsVisibleSeriesIds.has(Number(e.tmdbId)) : false))
+      && isCalendarVisible(e, todayStr)
+      && (e.status === 'today' || (e.status !== 'season_ended' && e.status !== 'series_ended' && e.airDate >= todayStr && e.airDate <= nextWeekStr))
   );
 
   return (

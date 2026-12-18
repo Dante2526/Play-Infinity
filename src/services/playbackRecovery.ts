@@ -135,12 +135,14 @@ export function nextSyncStaleAction(input: {
   externalPlayer: boolean;
   /** Convidado da watch party: transporte/servidor são do anfitrião. */
   guest?: boolean;
+  /** Sem rede: status não chega e fallback não resolve — nunca punir. */
+  offline?: boolean;
 }): SyncStaleAction | null {
   // Pausa do usuário, aba oculta (timers/status estrangulados), player
   // externo (sem protocolo de status) e convidado (nudge/fallback
   // trocaria o servidor fora de sincronia com a sala) nunca são stall
   // punível.
-  if (input.paused || input.documentHidden || input.externalPlayer || input.guest) return null;
+  if (input.paused || input.documentHidden || input.externalPlayer || input.guest || input.offline) return null;
   const stage = Math.floor(input.actionsTaken);
   if (!Number.isFinite(stage) || stage < 0 || stage >= SYNC_STALE_ACTIONS.length) return null;
   if (!Number.isFinite(input.elapsedMs) || input.elapsedMs < SYNC_STALE_STAGE_MS[stage]) return null;

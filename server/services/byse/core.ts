@@ -1,377 +1,744 @@
-import { solveBysePowAsync } from "./pow";
+import { solveBysePowAsync } from "./pow";
+
 import { buildSilentPlayerErrorPage } from "../playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
-import { readTextWithCap } from "../../utils/httpSecurity";
-
-/**
-
- * BYSE Resolver — Porta fiel da PoC validada (23/10/2026).
-
- *
-
- * Fluxo server-side (sem iframe, sem frame-busting, sem ads):
-
- *   1. GET  bysebuho.com/api/videos/{fileId}/embed/details  → embed_frame_url (n1mwq.org)
-
- *   2. POST n1mwq.org/api/videos/access/challenge            → challenge_id + nonce
-
- *   3. POST n1mwq.org/api/videos/access/attest               → token + device_id
-
- *      (ECDSA P-256 sobre o nonce UTF-8, assinatura DER em base64url; upstream também aceita r||s raw)
-
- *   4. POST n1mwq.org/api/videos/{code}/embed/captcha        → pow_nonce + difficulty (16)
-
- *   5. PoW: hash custom (porta fiel de pow-DEJGtdh2.js)
-
- *   6. POST .../embed/captcha/verify                          → clearance (X-Captcha-Token)
-
- *   7. POST .../embed/playback (X-Embed-Parent: bysebuho.com/e/{code}) → AES-256-GCM
-
- *   8. key = b64u(key_parts[n-1]) + b64u(key_parts[31-n-1]) (version n, tabela n..20)
-
- *      → decriptografa JSON com sources[0].url = m3u8 1080p na CDN r66nv9ed.com
-
- *
-
- * Cache de 20min (token m3u8 dura ~3h). Dedup de requisições concorrentes.
-
- */
-
-import crypto from "node:crypto";
-
-import fs from "node:fs";
-
-import path from "node:path";
-
-
-
-const BYSE_UA =
-
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// PoW — porta fiel e VALIDADA do pow-DEJGtdh2.js
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-const POW_BE = 512, POW_LT = POW_BE - 1, POW_DR = 2, POW_LR = 2654435761, POW_HR = 2246822519;
-
-const powRotl = (t: number, e: number) => ((t << e) | (t >>> (32 - e))) >>> 0;
-
-const powMul = (t: number, e: number) => Math.imul(t, e) >>> 0;
-
-
-
-function powMix(t: Uint32Array) {
-
-  t[0] = (t[0] + t[1]) >>> 0; t[3] = powRotl(t[3] ^ t[0], 16);
-
-  t[2] = (t[2] + t[3]) >>> 0; t[1] = powRotl(t[1] ^ t[2], 12);
-
-  t[0] = (t[0] + t[1]) >>> 0; t[3] = powRotl(t[3] ^ t[0], 8);
-
-  t[2] = (t[2] + t[3]) >>> 0; t[1] = powRotl(t[1] ^ t[2], 7);
-
-}
-
-
-
-function powHash(t: Uint8Array): Uint32Array {
-
-  const e = new Uint32Array([1779033703, 3144134277, 1013904242, 2773480762]);
-
-  for (let i = 0; i < t.length; i++) { e[0] = (e[0] + t[i]) >>> 0; e[0] = powRotl(e[0], 7); powMix(e); }
-
-  for (let i = 0; i < 8; i++) powMix(e);
-
-  const r = new Uint32Array(POW_BE);
-
-  for (let i = 0; i < POW_BE; i++) { powMix(e); r[i] = (e[0] ^ e[2]) >>> 0; }
-
-  for (let i = 0; i < POW_DR; i++) {
-
-    for (let s = 0; s < POW_BE; s++) {
-
-      const a = r[s] & POW_LT;
-
-      let c = (r[s] + r[a]) >>> 0;
-
-      c = powRotl(c, 13);
-
-      c = (c ^ powMul(r[(s + 1) & POW_LT], POW_LR)) >>> 0;
-
-      r[s] = c; e[0] = (e[0] ^ c) >>> 0; powMix(e);
-
-    }
-
-  }
-
-  const n = new Uint32Array(8), o = POW_BE / 8;
-
-  for (let i = 0; i < 8; i++) {
-
-    powMix(e);
-
-    let s = e[0];
-
-    const a = i * o;
-
-    for (let c = 0; c < o; c++) {
-
-      const d = r[a + c];
-
-      s = (s + d) >>> 0; s = powRotl(s, 5); s = (s ^ powMul(d, POW_HR)) >>> 0;
-
-    }
-
-    n[i] = (s ^ e[2]) >>> 0;
-
-  }
-
-  return n;
-
-}
-
-
-
-function powLeadingZeros(t: Uint32Array): number {
-
-  let e = 0;
-
-  for (let r = 0; r < t.length; r++) {
-
-    const n = t[r];
-
-    if (n === 0) { e += 32; continue; }
-
-    return e + Math.clz32(n);
-
-  }
-
-  return e;
-
-}
-
-
-
-function powStrBytes(t: string): Uint8Array {
-
-  const e = new Uint8Array(t.length);
-
-  for (let r = 0; r < t.length; r++) e[r] = t.charCodeAt(r) & 255;
-
-  return e;
-
-}
-
-
-
-function solveBysePow(nonce: string, difficulty: number, timeoutMs = 10000): string | null {
-
-  if (difficulty <= 0) return "0";
-
-  const prefix = nonce + ":";
-
-  const start = Date.now();
-
-  let s = 0;
-
-  for (;;) {
-
-    for (let c = 0; c < 1024; c++) {
-
-      if (powLeadingZeros(powHash(powStrBytes(prefix + s))) >= difficulty) return String(s);
-
-      s++;
-
-    }
-
-    if (Date.now() - start > timeoutMs) return null;
-
-  }
-
-}
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// SESSÃO BYSE (identidade persistente por processo — como o browser faz)
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-const b64u = (buf: Buffer | string) => Buffer.from(buf as string).toString("base64url");
-
-
-
-function rndId(len = 22): string {
-
-  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-
-  let s = "";
-
-  for (let i = 0; i < len; i++) s += abc[crypto.randomInt(abc.length)];
-
-  return s;
-
-}
-
-
-
-interface ByseSession {
-
-  viewerId: string;
-
-  privateKey: crypto.KeyObject;
-
-  publicJwk: { kty: string; crv: string; x: string; y: string };
-
-  attest: { origin: string; token: string; deviceId: string; confidence: number; expiresAt: number } | null;
-
-}
-
-let _session: ByseSession | null = null;
-
-
-
-function getByseSession(): ByseSession {
-
-  if (_session) return _session;
-
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-
-  const jwk = publicKey.export({ format: "jwk" }) as { kty: string; crv: string; x: string; y: string };
-
-  _session = {
-
-    viewerId: rndId(22),
-
-    privateKey,
-
-    publicJwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
-
-    attest: null,
-
-  };
-
-  return _session;
-
-}
-
-
-
-let stableFingerprint: ReturnType<typeof createClientFingerprint> | undefined;
-
-function buildClientFingerprint() { return stableFingerprint ||= createClientFingerprint(); }
-
-function createClientFingerprint() {
-
-  return {
-
-    user_agent: BYSE_UA,
-
-    architecture: "x86", bitness: "64", platform: "Win32", platform_version: "10.0", model: "",
-
-    ua_full_version: "131.0.0.0",
-
-    brand_full_versions: [
-
-      { brand: "Google Chrome", version: "131.0.0.0" },
-
-      { brand: "Chromium", version: "131.0.0.0" },
-
-      { brand: "Not A(Brand", version: "24.0.0.0" },
-
-    ],
-
-    pixel_ratio: 1, screen_width: 1920, screen_height: 1080, color_depth: 24,
-
-    languages: ["pt-BR", "pt", "en"], timezone: "America/Sao_Paulo",
-
-    hardware_concurrency: 8, device_memory: 8, touch_points: 0,
-
-    webgl_vendor: "Google Inc. (NVIDIA)",
-
-    webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0)",
-
-    canvas_hash: b64u(crypto.randomBytes(24)),
-
-    audio_hash: b64u(crypto.randomBytes(24)),
-
-    webgl_params_hash: b64u(crypto.randomBytes(24)),
-
-    fonts_hash: b64u(crypto.randomBytes(24)),
-
-    codecs_hash: b64u(crypto.randomBytes(24)),
-
-    media_devices: b64u(crypto.randomBytes(10)),
-
-    pointer_type: "fine,hover",
-
-    extra: {
-
-      vendor: "Google Inc.",
-
-      appVersion: "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-
-    },
-
-  };
-
-}
-
-
-
-async function byseJsonFetch(url: string, opts: { method?: string; body?: string; headers?: Record<string, string>; timeoutMs?: number } = {}) {
-
-  const res = await fetch(url, {
-
-    method: opts.method || "GET",
-
-    redirect: "manual",
-
-    body: opts.body,
-
-    headers: {
-
-      "User-Agent": BYSE_UA,
-
-      Accept: "application/json, text/plain, */*",
-
-      "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-
-      ...(opts.body ? { "Content-Type": "application/json" } : {}),
-
-      ...(opts.headers || {}),
-
-    },
-
-    signal: AbortSignal.timeout(Math.max(1, Math.min(15000, opts.timeoutMs ?? 15000))),
-
-  });
-
-  if (!res.ok) { let loc = ''; try { const u = new URL(url); loc = ` (${u.hostname}${u.pathname})`; } catch {} throw new Error('BYSE upstream HTTP ' + res.status + loc); }
-
+import { readTextWithCap } from "../../utils/httpSecurity";
+
+
+
+/**
+
+
+
+ * BYSE Resolver — Porta fiel da PoC validada (23/10/2026).
+
+
+
+ *
+
+
+
+ * Fluxo server-side (sem iframe, sem frame-busting, sem ads):
+
+
+
+ *   1. GET  bysebuho.com/api/videos/{fileId}/embed/details  → embed_frame_url (n1mwq.org)
+
+
+
+ *   2. POST n1mwq.org/api/videos/access/challenge            → challenge_id + nonce
+
+
+
+ *   3. POST n1mwq.org/api/videos/access/attest               → token + device_id
+
+
+
+ *      (ECDSA P-256 sobre o nonce UTF-8, assinatura DER em base64url; upstream também aceita r||s raw)
+
+
+
+ *   4. POST n1mwq.org/api/videos/{code}/embed/captcha        → pow_nonce + difficulty (16)
+
+
+
+ *   5. PoW: hash custom (porta fiel de pow-DEJGtdh2.js)
+
+
+
+ *   6. POST .../embed/captcha/verify                          → clearance (X-Captcha-Token)
+
+
+
+ *   7. POST .../embed/playback (X-Embed-Parent: bysebuho.com/e/{code}) → AES-256-GCM
+
+
+
+ *   8. key = b64u(key_parts[n-1]) + b64u(key_parts[31-n-1]) (version n, tabela n..20)
+
+
+
+ *      → decriptografa JSON com sources[0].url = m3u8 1080p na CDN r66nv9ed.com
+
+
+
+ *
+
+
+
+ * Cache de 20min (token m3u8 dura ~3h). Dedup de requisições concorrentes.
+
+
+
+ */
+
+
+
+import crypto from "node:crypto";
+
+
+
+import fs from "node:fs";
+
+
+
+import path from "node:path";
+
+
+
+
+
+
+
+const BYSE_UA =
+
+
+
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// PoW — porta fiel e VALIDADA do pow-DEJGtdh2.js
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+const POW_BE = 512, POW_LT = POW_BE - 1, POW_DR = 2, POW_LR = 2654435761, POW_HR = 2246822519;
+
+
+
+const powRotl = (t: number, e: number) => ((t << e) | (t >>> (32 - e))) >>> 0;
+
+
+
+const powMul = (t: number, e: number) => Math.imul(t, e) >>> 0;
+
+
+
+
+
+
+
+function powMix(t: Uint32Array) {
+
+
+
+  t[0] = (t[0] + t[1]) >>> 0; t[3] = powRotl(t[3] ^ t[0], 16);
+
+
+
+  t[2] = (t[2] + t[3]) >>> 0; t[1] = powRotl(t[1] ^ t[2], 12);
+
+
+
+  t[0] = (t[0] + t[1]) >>> 0; t[3] = powRotl(t[3] ^ t[0], 8);
+
+
+
+  t[2] = (t[2] + t[3]) >>> 0; t[1] = powRotl(t[1] ^ t[2], 7);
+
+
+
+}
+
+
+
+
+
+
+
+function powHash(t: Uint8Array): Uint32Array {
+
+
+
+  const e = new Uint32Array([1779033703, 3144134277, 1013904242, 2773480762]);
+
+
+
+  for (let i = 0; i < t.length; i++) { e[0] = (e[0] + t[i]) >>> 0; e[0] = powRotl(e[0], 7); powMix(e); }
+
+
+
+  for (let i = 0; i < 8; i++) powMix(e);
+
+
+
+  const r = new Uint32Array(POW_BE);
+
+
+
+  for (let i = 0; i < POW_BE; i++) { powMix(e); r[i] = (e[0] ^ e[2]) >>> 0; }
+
+
+
+  for (let i = 0; i < POW_DR; i++) {
+
+
+
+    for (let s = 0; s < POW_BE; s++) {
+
+
+
+      const a = r[s] & POW_LT;
+
+
+
+      let c = (r[s] + r[a]) >>> 0;
+
+
+
+      c = powRotl(c, 13);
+
+
+
+      c = (c ^ powMul(r[(s + 1) & POW_LT], POW_LR)) >>> 0;
+
+
+
+      r[s] = c; e[0] = (e[0] ^ c) >>> 0; powMix(e);
+
+
+
+    }
+
+
+
+  }
+
+
+
+  const n = new Uint32Array(8), o = POW_BE / 8;
+
+
+
+  for (let i = 0; i < 8; i++) {
+
+
+
+    powMix(e);
+
+
+
+    let s = e[0];
+
+
+
+    const a = i * o;
+
+
+
+    for (let c = 0; c < o; c++) {
+
+
+
+      const d = r[a + c];
+
+
+
+      s = (s + d) >>> 0; s = powRotl(s, 5); s = (s ^ powMul(d, POW_HR)) >>> 0;
+
+
+
+    }
+
+
+
+    n[i] = (s ^ e[2]) >>> 0;
+
+
+
+  }
+
+
+
+  return n;
+
+
+
+}
+
+
+
+
+
+
+
+function powLeadingZeros(t: Uint32Array): number {
+
+
+
+  let e = 0;
+
+
+
+  for (let r = 0; r < t.length; r++) {
+
+
+
+    const n = t[r];
+
+
+
+    if (n === 0) { e += 32; continue; }
+
+
+
+    return e + Math.clz32(n);
+
+
+
+  }
+
+
+
+  return e;
+
+
+
+}
+
+
+
+
+
+
+
+function powStrBytes(t: string): Uint8Array {
+
+
+
+  const e = new Uint8Array(t.length);
+
+
+
+  for (let r = 0; r < t.length; r++) e[r] = t.charCodeAt(r) & 255;
+
+
+
+  return e;
+
+
+
+}
+
+
+
+
+
+
+
+function solveBysePow(nonce: string, difficulty: number, timeoutMs = 10000): string | null {
+
+
+
+  if (difficulty <= 0) return "0";
+
+
+
+  const prefix = nonce + ":";
+
+
+
+  const start = Date.now();
+
+
+
+  let s = 0;
+
+
+
+  for (;;) {
+
+
+
+    for (let c = 0; c < 1024; c++) {
+
+
+
+      if (powLeadingZeros(powHash(powStrBytes(prefix + s))) >= difficulty) return String(s);
+
+
+
+      s++;
+
+
+
+    }
+
+
+
+    if (Date.now() - start > timeoutMs) return null;
+
+
+
+  }
+
+
+
+}
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// SESSÃO BYSE (identidade persistente por processo — como o browser faz)
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+const b64u = (buf: Buffer | string) => Buffer.from(buf as string).toString("base64url");
+
+
+
+
+
+
+
+function rndId(len = 22): string {
+
+
+
+  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+
+
+
+  let s = "";
+
+
+
+  for (let i = 0; i < len; i++) s += abc[crypto.randomInt(abc.length)];
+
+
+
+  return s;
+
+
+
+}
+
+
+
+
+
+
+
+interface ByseSession {
+
+
+
+  viewerId: string;
+
+
+
+  privateKey: crypto.KeyObject;
+
+
+
+  publicJwk: { kty: string; crv: string; x: string; y: string };
+
+
+
+  attest: { origin: string; token: string; deviceId: string; confidence: number; expiresAt: number } | null;
+
+
+
+}
+
+
+
+let _session: ByseSession | null = null;
+
+
+
+
+
+
+
+function getByseSession(): ByseSession {
+
+
+
+  if (_session) return _session;
+
+
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+
+
+
+  const jwk = publicKey.export({ format: "jwk" }) as { kty: string; crv: string; x: string; y: string };
+
+
+
+  _session = {
+
+
+
+    viewerId: rndId(22),
+
+
+
+    privateKey,
+
+
+
+    publicJwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+
+
+
+    attest: null,
+
+
+
+  };
+
+
+
+  return _session;
+
+
+
+}
+
+
+
+
+
+
+
+let stableFingerprint: ReturnType<typeof createClientFingerprint> | undefined;
+
+
+
+function buildClientFingerprint() { return stableFingerprint ||= createClientFingerprint(); }
+
+
+
+function createClientFingerprint() {
+
+
+
+  return {
+
+
+
+    user_agent: BYSE_UA,
+
+
+
+    architecture: "x86", bitness: "64", platform: "Win32", platform_version: "10.0", model: "",
+
+
+
+    ua_full_version: "131.0.0.0",
+
+
+
+    brand_full_versions: [
+
+
+
+      { brand: "Google Chrome", version: "131.0.0.0" },
+
+
+
+      { brand: "Chromium", version: "131.0.0.0" },
+
+
+
+      { brand: "Not A(Brand", version: "24.0.0.0" },
+
+
+
+    ],
+
+
+
+    pixel_ratio: 1, screen_width: 1920, screen_height: 1080, color_depth: 24,
+
+
+
+    languages: ["pt-BR", "pt", "en"], timezone: "America/Sao_Paulo",
+
+
+
+    hardware_concurrency: 8, device_memory: 8, touch_points: 0,
+
+
+
+    webgl_vendor: "Google Inc. (NVIDIA)",
+
+
+
+    webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0)",
+
+
+
+    canvas_hash: b64u(crypto.randomBytes(24)),
+
+
+
+    audio_hash: b64u(crypto.randomBytes(24)),
+
+
+
+    webgl_params_hash: b64u(crypto.randomBytes(24)),
+
+
+
+    fonts_hash: b64u(crypto.randomBytes(24)),
+
+
+
+    codecs_hash: b64u(crypto.randomBytes(24)),
+
+
+
+    media_devices: b64u(crypto.randomBytes(10)),
+
+
+
+    pointer_type: "fine,hover",
+
+
+
+    extra: {
+
+
+
+      vendor: "Google Inc.",
+
+
+
+      appVersion: "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+
+
+
+    },
+
+
+
+  };
+
+
+
+}
+
+
+
+
+
+
+
+async function byseJsonFetch(url: string, opts: { method?: string; body?: string; headers?: Record<string, string>; timeoutMs?: number } = {}) {
+
+
+
+  const res = await fetch(url, {
+
+
+
+    method: opts.method || "GET",
+
+
+
+    redirect: "manual",
+
+
+
+    body: opts.body,
+
+
+
+    headers: {
+
+
+
+      "User-Agent": BYSE_UA,
+
+
+
+      Accept: "application/json, text/plain, */*",
+
+
+
+      "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+
+
+
+      ...(opts.body ? { "Content-Type": "application/json" } : {}),
+
+
+
+      ...(opts.headers || {}),
+
+
+
+    },
+
+
+
+    signal: AbortSignal.timeout(Math.max(1, Math.min(15000, opts.timeoutMs ?? 15000))),
+
+
+
+  });
+
+
+
+  if (!res.ok) { let loc = ''; try { const u = new URL(url); loc = ` (${u.hostname}${u.pathname})`; } catch {} throw new Error('BYSE upstream HTTP ' + res.status + loc); }
+
+
+
   const cappedBody = await readTextWithCap(res, 4 * 1024 * 1024);
 
   if (cappedBody.exceeded) throw new Error("BYSE upstream body too large");
 
-  const text = cappedBody.text;
-
-  let json: unknown = null;
-
-  try { json = JSON.parse(text); } catch { /* resposta não-JSON */ }
-
-  return { status: res.status, json, text };
-
-}
-
-
-
+  const text = cappedBody.text;
+
+
+
+  let json: unknown = null;
+
+
+
+  try { json = JSON.parse(text); } catch { /* resposta não-JSON */ }
+
+
+
+  return { status: res.status, json, text };
+
+
+
+}
+
+
+
+
+
+
+
 const attestPending = new Map<string, ReturnType<typeof createByseAttest>>();
 async function getByseAttest(N1: string, embedUrl: string, timeoutMs?: number) {
   let pending = attestPending.get(N1);
@@ -383,167 +750,327 @@ async function getByseAttest(N1: string, embedUrl: string, timeoutMs?: number) {
 }
 async function createByseAttest(N1: string, embedUrl: string, timeoutMs?: number) {
   const sess = getByseSession();
-  if (sess.attest && sess.attest.origin === N1 && sess.attest.expiresAt > Date.now()) {
-
-    return { token: sess.attest.token, deviceId: sess.attest.deviceId, confidence: sess.attest.confidence };
-
-  }
-
-  const base = { Origin: N1, Referer: embedUrl, Cookie: `byse_viewer_id=${sess.viewerId}` };
-
-  const ch = await byseJsonFetch(`${N1}/api/videos/access/challenge`, { method: "POST", body: "{}", headers: base, timeoutMs });
-
-  if (!ch.json || typeof ch.json !== "object" || !("nonce" in ch.json) || !("challenge_id" in ch.json)) {
-
-    throw new Error(`challenge falhou (${ch.status}): [upstream]`);
-
-  }
-
-  const cj = ch.json as { nonce: string; challenge_id: string };
-
-  const signature = b64u(crypto.sign("sha256", Buffer.from(cj.nonce, "utf8"), sess.privateKey));
-
-  const att = await byseJsonFetch(`${N1}/api/videos/access/attest`, {
-
-    method: "POST",
-
-    body: JSON.stringify({
-
-      viewer_id: "", device_id: "",
-
-      challenge_id: cj.challenge_id,
-
-      nonce: cj.nonce,
-
-      signature,
-
-      public_key: { crv: "P-256", ext: true, key_ops: ["verify"], kty: "EC", x: sess.publicJwk.x, y: sess.publicJwk.y },
-
-      client: buildClientFingerprint(),
-
-      storage: {},
-
-      attributes: { entropy: "high" },
-
-    }),
-
+  if (sess.attest && sess.attest.origin === N1 && sess.attest.expiresAt > Date.now()) {
+
+
+
+    return { token: sess.attest.token, deviceId: sess.attest.deviceId, confidence: sess.attest.confidence };
+
+
+
+  }
+
+
+
+  const base = { Origin: N1, Referer: embedUrl, Cookie: `byse_viewer_id=${sess.viewerId}` };
+
+
+
+  const ch = await byseJsonFetch(`${N1}/api/videos/access/challenge`, { method: "POST", body: "{}", headers: base, timeoutMs });
+
+
+
+  if (!ch.json || typeof ch.json !== "object" || !("nonce" in ch.json) || !("challenge_id" in ch.json)) {
+
+
+
+    throw new Error(`challenge falhou (${ch.status}): [upstream]`);
+
+
+
+  }
+
+
+
+  const cj = ch.json as { nonce: string; challenge_id: string };
+
+
+
+  const signature = b64u(crypto.sign("sha256", Buffer.from(cj.nonce, "utf8"), sess.privateKey));
+
+
+
+  const att = await byseJsonFetch(`${N1}/api/videos/access/attest`, {
+
+
+
+    method: "POST",
+
+
+
+    body: JSON.stringify({
+
+
+
+      viewer_id: "", device_id: "",
+
+
+
+      challenge_id: cj.challenge_id,
+
+
+
+      nonce: cj.nonce,
+
+
+
+      signature,
+
+
+
+      public_key: { crv: "P-256", ext: true, key_ops: ["verify"], kty: "EC", x: sess.publicJwk.x, y: sess.publicJwk.y },
+
+
+
+      client: buildClientFingerprint(),
+
+
+
+      storage: {},
+
+
+
+      attributes: { entropy: "high" },
+
+
+
+    }),
+
+
+
     headers: base, timeoutMs,
-  });
-
-  if (!att.json || typeof att.json !== "object" || !("token" in att.json) || !("device_id" in att.json)) {
-
-    throw new Error(`attest falhou (${att.status}): [upstream]`);
-
-  }
-
-  const aj = att.json as { token: string; device_id: string; confidence?: number };
-
-  const confidence = Number(aj.confidence ?? 0.55);
-
-  sess.attest = { origin: N1, token: aj.token, deviceId: aj.device_id, confidence, expiresAt: Date.now() + 8 * 60 * 1000 };
-
-  return { token: aj.token, deviceId: aj.device_id, confidence };
-
-}
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// DECRYPT — chave AES via tabela de versões (version n → partes [n, 31-n])
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-function b64uToBuf(s: string): Buffer { return Buffer.from(s, "base64url"); }
-
-
-
-function deriveByseKey(playback: any): Buffer | null {
-
-  const parts: string[] = Array.isArray(playback?.key_parts) ? playback.key_parts : [];
-
-  if (parts.length === 0) return null;
-
-  const n = Number(String(playback?.version ?? "").trim());
-
-  let sel: string[];
-
-  if (Number.isInteger(n) && n >= 1 && n <= 20 && n <= parts.length && 31 - n >= 1 && 31 - n <= parts.length) {
-
-    sel = [parts[n - 1], parts[31 - n - 1]];
-
-  } else {
-
-    return null;
-
-  }
-
-  const bufs = sel.filter((p) => typeof p === "string" && p.length > 0).map(b64uToBuf);
-
-  if (bufs.length === 0) return null;
-
-  return Buffer.concat(bufs);
-
-}
-
-
-
-function decryptBysePlayback(playback: any): any | null {
-
-  try {
-
-    const key = deriveByseKey(playback);
-
-    const iv = b64uToBuf(String(playback.iv));
-
-    const payload = b64uToBuf(String(playback.payload));
-
-    if (!key || key.length !== 32 || iv.length !== 12 || payload.length <= 16) return null;
-
-    const ct = payload.subarray(0, payload.length - 16);
-
-    const tag = payload.subarray(payload.length - 16);
-
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
-
-    decipher.setAuthTag(tag);
-
-    const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
-
-    return JSON.parse(plain.toString("utf8"));
-
-  } catch {
-
-    return null;
-
-  }
-
-}
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// RESOLVEDOR PRINCIPAL (com cache + dedup)
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-export interface ByseResolved {
-
-  fileId: string;
-
-  m3u8: string;
-
-  resolvedAt: number;
-
-  expiresAt: number;
-
-}
-
-
-
-const byseResolveCache = new Map<string, ByseResolved>();
-
+  });
+
+
+
+  if (!att.json || typeof att.json !== "object" || !("token" in att.json) || !("device_id" in att.json)) {
+
+
+
+    throw new Error(`attest falhou (${att.status}): [upstream]`);
+
+
+
+  }
+
+
+
+  const aj = att.json as { token: string; device_id: string; confidence?: number };
+
+
+
+  const confidence = Number(aj.confidence ?? 0.55);
+
+
+
+  sess.attest = { origin: N1, token: aj.token, deviceId: aj.device_id, confidence, expiresAt: Date.now() + 8 * 60 * 1000 };
+
+
+
+  return { token: aj.token, deviceId: aj.device_id, confidence };
+
+
+
+}
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// DECRYPT — chave AES via tabela de versões (version n → partes [n, 31-n])
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+function b64uToBuf(s: string): Buffer { return Buffer.from(s, "base64url"); }
+
+
+
+
+
+
+
+function deriveByseKey(playback: any): Buffer | null {
+
+
+
+  const parts: string[] = Array.isArray(playback?.key_parts) ? playback.key_parts : [];
+
+
+
+  if (parts.length === 0) return null;
+
+
+
+  const n = Number(String(playback?.version ?? "").trim());
+
+
+
+  let sel: string[];
+
+
+
+  if (Number.isInteger(n) && n >= 1 && n <= 20 && n <= parts.length && 31 - n >= 1 && 31 - n <= parts.length) {
+
+
+
+    sel = [parts[n - 1], parts[31 - n - 1]];
+
+
+
+  } else {
+
+
+
+    return null;
+
+
+
+  }
+
+
+
+  const bufs = sel.filter((p) => typeof p === "string" && p.length > 0).map(b64uToBuf);
+
+
+
+  if (bufs.length === 0) return null;
+
+
+
+  return Buffer.concat(bufs);
+
+
+
+}
+
+
+
+
+
+
+
+function decryptBysePlayback(playback: any): any | null {
+
+
+
+  try {
+
+
+
+    const key = deriveByseKey(playback);
+
+
+
+    const iv = b64uToBuf(String(playback.iv));
+
+
+
+    const payload = b64uToBuf(String(playback.payload));
+
+
+
+    if (!key || key.length !== 32 || iv.length !== 12 || payload.length <= 16) return null;
+
+
+
+    const ct = payload.subarray(0, payload.length - 16);
+
+
+
+    const tag = payload.subarray(payload.length - 16);
+
+
+
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+
+
+
+    decipher.setAuthTag(tag);
+
+
+
+    const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
+
+
+
+    return JSON.parse(plain.toString("utf8"));
+
+
+
+  } catch {
+
+
+
+    return null;
+
+
+
+  }
+
+
+
+}
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// RESOLVEDOR PRINCIPAL (com cache + dedup)
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+export interface ByseResolved {
+
+
+
+  fileId: string;
+
+
+
+  m3u8: string;
+
+
+
+  resolvedAt: number;
+
+
+
+  expiresAt: number;
+
+
+
+}
+
+
+
+
+
+
+
+const byseResolveCache = new Map<string, ByseResolved>();
+
+
+
 const byseResolveInflight = new Map<string, { promise: Promise<ByseResolved>; refresh: boolean }>();
 // Cache negativo curto (<=60s) so pra falha transitoria (429/5xx):
 // sem ele, cada play repete a cadeia inteira (challenge+PoW+captcha)
@@ -567,7 +1094,8 @@ export function byseFailureStatus(err: unknown): number | null {
   const match = message.match(/\((\d{3})\)/) || message.match(/HTTP (\d{3})\b/);
   return match ? Number(match[1]) : null;
 }
-
+
+
 const BYSE_CACHE_TTL = Math.floor(2.5 * 60 * 60 * 1000); // 2h30min (tokens CDN duram ~3h)
 export const BYSE_RENEW_BEFORE_MS = 15 * 60 * 1000; // renovar 15min antes de expirar
 
@@ -583,7 +1111,8 @@ export function isBysePrimaryInstance(env: Record<string, string | undefined> = 
 }
 
 const BYSE_SHARED_CACHE_FILE = path.join(process.cwd(), "data", "byse-resolve-cache.json");
-
+
+
 let sharedCacheMtimeMs = 0;
 let sharedCacheSize = -1;
 // Tombstones de invalidação (fileId -> instante): sem eles o outro
@@ -602,29 +1131,51 @@ function noteByseTombstone(fileId: string, at = Date.now()) {
   }
   byseTombstones.set(fileId, at);
   byseResolveCache.delete(fileId);
-}
-
-
-
-const isTestEnv = (process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"))) && !process.env.TEST_SHARED_CACHE;
-
-function syncFromSharedByseCache(force = false): void {
-  if (isTestEnv) return;
-  try {
-
-    if (!fs.existsSync(BYSE_SHARED_CACHE_FILE)) return;
-
-    const stat = fs.statSync(BYSE_SHARED_CACHE_FILE);
-
-    if (!force && stat.mtimeMs <= sharedCacheMtimeMs && stat.size === sharedCacheSize) return;
-
+}
+
+
+
+
+
+
+
+const isTestEnv = (process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"))) && !process.env.TEST_SHARED_CACHE;
+
+
+
+function syncFromSharedByseCache(force = false): void {
+
+  if (isTestEnv) return;
+
+  try {
+
+
+
+    if (!fs.existsSync(BYSE_SHARED_CACHE_FILE)) return;
+
+
+
+    const stat = fs.statSync(BYSE_SHARED_CACHE_FILE);
+
+
+
+    if (!force && stat.mtimeMs <= sharedCacheMtimeMs && stat.size === sharedCacheSize) return;
+
+
+
     sharedCacheMtimeMs = stat.mtimeMs;
-    sharedCacheSize = stat.size;
-
-    const raw = JSON.parse(fs.readFileSync(BYSE_SHARED_CACHE_FILE, "utf8"));
-
-    const now = Date.now();
-
+    sharedCacheSize = stat.size;
+
+
+
+    const raw = JSON.parse(fs.readFileSync(BYSE_SHARED_CACHE_FILE, "utf8"));
+
+
+
+    const now = Date.now();
+
+
+
     if (raw && typeof raw === "object") {
       // Tombstones primeiro: invalidação de outro worker apaga a cópia
       // local (se não for mais nova que a invalidação).
@@ -656,16 +1207,26 @@ function syncFromSharedByseCache(force = false): void {
       }
     }
 
-  } catch {
-
-    /* ignora falha transitória de leitura concorrente */
-
-  }
-
-}
-
-
-
+  } catch {
+
+
+
+    /* ignora falha transitória de leitura concorrente */
+
+
+
+  }
+
+
+
+}
+
+
+
+
+
+
+
 /**
  * Sync forçado do cache compartilhado (boot e antes de renovar/prewarm):
  * relê o arquivo mesmo se o mtime não avançou (escritas no mesmo ms entre
@@ -1035,64 +1596,116 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
     recordByseHostFailure(N1);
     throw err;
   }
-}
-
-
-
-// A startup probe must not create a new PoW job just to inspect availability.
-
-export function getWarmByseStream(fileId: string) {
-
-  let value = byseResolveCache.get(fileId);
-
-  if (!value || value.expiresAt <= Date.now() + 15000) {
-
-    syncFromSharedByseCache();
-
-    value = byseResolveCache.get(fileId);
-
-  }
-
-  return value && value.expiresAt > Date.now() + 15000 ? value : null;
-
-}
-
-export function hasWarmByseStream(fileId:string){return !!getWarmByseStream(fileId);}
-
-
-
-export async function resolveByseStream(fileId: string, refresh = false): Promise<ByseResolved> {
-
-  const cleanId = String(fileId || "").trim();
-
-  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(cleanId)) throw new Error("fileId inválido");
-
-  if (refresh) {
-
-    noteByseTombstone(cleanId);
-
-    persistSharedByseCache();
-
-  } else {
-
-    let cached = byseResolveCache.get(cleanId);
-
-    if (!cached || cached.expiresAt <= Date.now() + BYSE_RENEW_BEFORE_MS) {
-
-      syncFromSharedByseCache();
-
-      cached = byseResolveCache.get(cleanId);
-
-    }
-
+}
+
+
+
+
+
+
+
+// A startup probe must not create a new PoW job just to inspect availability.
+
+
+
+export function getWarmByseStream(fileId: string) {
+
+
+
+  let value = byseResolveCache.get(fileId);
+
+
+
+  if (!value || value.expiresAt <= Date.now() + 15000) {
+
+
+
+    syncFromSharedByseCache();
+
+
+
+    value = byseResolveCache.get(fileId);
+
+
+
+  }
+
+
+
+  return value && value.expiresAt > Date.now() + 15000 ? value : null;
+
+
+
+}
+
+
+
+export function hasWarmByseStream(fileId:string){return !!getWarmByseStream(fileId);}
+
+
+
+
+
+
+
+export async function resolveByseStream(fileId: string, refresh = false): Promise<ByseResolved> {
+
+
+
+  const cleanId = String(fileId || "").trim();
+
+
+
+  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(cleanId)) throw new Error("fileId inválido");
+
+
+
+  if (refresh) {
+
+
+
+    noteByseTombstone(cleanId);
+
+
+
+    persistSharedByseCache();
+
+
+
+  } else {
+
+
+
+    let cached = byseResolveCache.get(cleanId);
+
+
+
+    if (!cached || cached.expiresAt <= Date.now() + BYSE_RENEW_BEFORE_MS) {
+
+
+
+      syncFromSharedByseCache();
+
+
+
+      cached = byseResolveCache.get(cleanId);
+
+
+
+    }
+
+
+
     if (cached && cached.expiresAt > Date.now()) return cached;
 
     const negative = byseNegativeCache.get(cleanId);
     if (negative && negative.expiresAt > Date.now()) throw new Error(negative.message);
     if (negative) byseNegativeCache.delete(cleanId);
 
-  }
-
+  }
+
+
+
   const inflight = byseResolveInflight.get(cleanId);
 
   if (inflight) {
@@ -1167,16 +1780,26 @@ export function invalidateByseStream(fileId: string, m3u8?: string, status?: num
   noteByseTombstone(cleanId);
   persistSharedByseCache();
   return true;
-}
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// PROXY HLS — allowlist de hosts
-
-// ─────────────────────────────────────────────────────────────────────────────
-
+}
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// PROXY HLS — allowlist de hosts
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
 const BYSE_EMBED_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const BYSE_FORBIDDEN_HOST_RE = /(?:^|\.)(?:localhost|local|internal|lan|home|arpa|invalid|test|example|play-infinity\.stream)$/;
 const BYSE_IPV4_RE = /^\d+(?:\.\d+){1,3}$/;
@@ -1265,308 +1888,610 @@ export function allowedByseMediaUrl(value: string): boolean {
       h === "img-place.com" || h.endsWith(".img-place.com")
     );
   } catch { return false; }
-}
-
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-// WRAPPER HTML — hls.js inline (CDN fallback) + protocolo WATCHPLAY
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialTime: number): string {
-
-  return `<!DOCTYPE html>
-
-<html lang="pt-BR">
-
-<head>
-
-<meta charset="utf-8">
-
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-
-<title>Byse Player</title>
-
-<style>
-
-  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
-
-  #container { width: 100%; height: 100%; position: relative; }
-
-  video { width: 100%; height: 100%; object-fit: contain; }
-
-</style>
-
-</head>
-
-<body>
-
-  <div id="container">
-
-    <video id="video" playsinline webkit-playsinline></video>
-
-  </div>
-
-  <script src="/api/byse-hls.js"><\/script>
-
-  <script>
-
-  (function() {
-
+}
+
+
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+// WRAPPER HTML — hls.js inline (CDN fallback) + protocolo WATCHPLAY
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+
+
+export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialTime: number): string {
+
+
+
+  return `<!DOCTYPE html>
+
+
+
+<html lang="pt-BR">
+
+
+
+<head>
+
+
+
+<meta charset="utf-8">
+
+
+
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+
+
+
+<title>Byse Player</title>
+
+
+
+<style>
+
+
+
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
+
+
+
+  #container { width: 100%; height: 100%; position: relative; }
+
+
+
+  video { width: 100%; height: 100%; object-fit: contain; }
+
+
+
+</style>
+
+
+
+</head>
+
+
+
+<body>
+
+
+
+  <div id="container">
+
+
+
+    <video id="video" playsinline webkit-playsinline></video>
+
+
+
+  </div>
+
+
+
+  <script src="/api/byse-hls.js"><\/script>
+
+
+
+  <script>
+
+
+
+  (function() {
+
+
+
     var v = document.getElementById("video");
-    ${buildPlayerAudioNormalizerScript("v")}
-
+    ${buildPlayerAudioNormalizerScript("v")}
+
+
+
     var streamUrl = ${JSON.stringify(streamUrl)};
     window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "hls" };
-    ${SCRUB_CAPTURE_SCRIPT}
-
-    var initialSeek = ${Number(initialTime) || 0};
-
-    var fatalReported = false;
-
-    var appliedInitial = false;
-
-    var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, hasStartedPlayback = false, startupPauseRetries = 0, lastPlayCmdAt = 0;
-
-    /* Só NotAllowedError é autoplay bloqueado: AbortError (play
-       interrompido por load/pause/seek) e NotSupportedError (sem fonte
-       ainda, ex.: play antes do attachMedia/MSE pronto) NÃO podem forçar
-       mute nem avisar WATCHPLAY_AUTOPLAY_MUTED — era auto-mute falso. */
-    function playOrMutedFallback() {
-      var p = v.play();
-      if (p !== undefined) {
-        p.then(function() { sendStatus(); }).catch(function(err) {
-          if (!err || err.name !== "NotAllowedError") return;
-          v.muted = true;
-          v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {});
-        });
-      }
-    }
-
-    function requestPlay() {
-
-      desiredPaused = false;
-
-      if (renewing) return;
-
-      if (pausedAt !== null && Date.now() - pausedAt > 180000) {
-
-        /* Pausa gravada no fim (pause antes do ended): PLAY depois da
-           tela de fim é replay do zero, nunca renovação pro fim. */
-        if (v.duration > 10 && pausedPosition >= v.duration - 5) {
-          pausedAt = null; pausedPosition = 0;
-          try { v.currentTime = 0; } catch (e) {}
-        } else {
-          initialSeek = pausedPosition; pausedAt = null;
-          reportFatal("Byse: renovando após pausa longa", true); return;
-        }
-
-      }
-
-      pausedAt = null; lastPlayCmdAt = Date.now(); playOrMutedFallback();
-
-    }
-
-
-
-    function applySeek() {
-
-      if (!appliedInitial && v && v.readyState >= 1 && initialSeek >= 0) {
-
-        appliedInitial = true;
-
+    ${SCRUB_CAPTURE_SCRIPT}
+
+
+
+    var initialSeek = ${Number(initialTime) || 0};
+
+
+
+    var fatalReported = false;
+
+
+
+    var appliedInitial = false;
+
+
+
+    var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, hasStartedPlayback = false, startupPauseRetries = 0, lastPlayCmdAt = 0;
+
+
+
+    /* Só NotAllowedError é autoplay bloqueado: AbortError (play
+
+       interrompido por load/pause/seek) e NotSupportedError (sem fonte
+
+       ainda, ex.: play antes do attachMedia/MSE pronto) NÃO podem forçar
+
+       mute nem avisar WATCHPLAY_AUTOPLAY_MUTED — era auto-mute falso. */
+
+    function playOrMutedFallback() {
+
+      var p = v.play();
+
+      if (p !== undefined) {
+
+        p.then(function() { sendStatus(); }).catch(function(err) {
+
+          if (!err || err.name !== "NotAllowedError") return;
+
+          v.muted = true;
+
+          v.play().then(function() { try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {} sendStatus(); }).catch(function() {});
+
+        });
+
+      }
+
+    }
+
+
+
+    function requestPlay() {
+
+
+
+      desiredPaused = false;
+
+
+
+      if (renewing) return;
+
+
+
+      if (pausedAt !== null && Date.now() - pausedAt > 180000) {
+
+
+
+        /* Pausa gravada no fim (pause antes do ended): PLAY depois da
+
+           tela de fim é replay do zero, nunca renovação pro fim. */
+
+        if (v.duration > 10 && pausedPosition >= v.duration - 5) {
+
+          pausedAt = null; pausedPosition = 0;
+
+          try { v.currentTime = 0; } catch (e) {}
+
+        } else {
+
+          initialSeek = pausedPosition; pausedAt = null;
+
+          reportFatal("Byse: renovando após pausa longa", true); return;
+
+        }
+
+
+
+      }
+
+
+
+      pausedAt = null; lastPlayCmdAt = Date.now(); playOrMutedFallback();
+
+
+
+    }
+
+
+
+
+
+
+
+    function applySeek() {
+
+
+
+      if (!appliedInitial && v && v.readyState >= 1 && initialSeek >= 0) {
+
+
+
+        appliedInitial = true;
+
+
+
         var dur = Number(v.duration) || 0;
-        var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? 0 : initialSeek;
+        var safeTarget = (dur > 10 && initialSeek >= dur - 5) ? Math.min(initialSeek, dur - 1) : initialSeek;
         if (activeHls && Math.abs((v.currentTime || 0) - safeTarget) < 3) return;
-        try { v.currentTime = safeTarget; } catch (e) {}
-
-      }
-
-    }
-
-
-
-    function sendStatus() {
-
-      if (!v || renewing) return;
-
-      var dur = v.duration || 0;
-
-      var cur = v.currentTime || 0;
-
-      var bufferedEnd = 0;
-
-      if (v.buffered && v.buffered.length > 0) {
-
-        bufferedEnd = v.buffered.end(v.buffered.length - 1);
-
-      }
-
-      try {
-
-        window.parent.postMessage({
-
-          type: "WATCHPLAY_STATUS",
-
-          currentTime: cur,
-
-          duration: dur,
-
+        try { v.currentTime = safeTarget; } catch (e) {}
+
+
+
+      }
+
+
+
+    }
+
+
+
+
+
+
+
+    function sendStatus() {
+
+
+
+      if (!v) return;
+      if (renewing) { try { window.parent.postMessage({ type: "WATCHPLAY_STATUS", renewing: true, paused: false, currentTime: pausedPosition || v.currentTime || 0, duration: v.duration || 0, buffering:true, readyState: v.readyState || 0 }, "*"); } catch (e) {} return; }
+
+
+
+      var dur = v.duration || 0;
+
+
+
+      var cur = v.currentTime || 0;
+
+
+
+      var bufferedEnd = 0;
+
+
+
+      if (v.buffered && v.buffered.length > 0) {
+
+
+
+        bufferedEnd = v.buffered.end(v.buffered.length - 1);
+
+
+
+      }
+
+
+
+      try {
+
+
+
+        window.parent.postMessage({
+
+
+
+          type: "WATCHPLAY_STATUS",
+
+
+
+          currentTime: cur,
+
+
+
+          duration: dur,
+
+
+
           paused: !!v.paused, buffering: (v.readyState < 2 && !(v.duration > 0) && !(v.currentTime > 0)) || (v.readyState < 3 && !v.paused),
-
-          muted: !!v.muted,
-
-          volume: typeof v.volume === "number" ? v.volume : 1,
-
-          buffered: bufferedEnd,
-
-          playbackRate: v.playbackRate || 1,
-
-          readyState: v.readyState || 0,
-          videoWidth: v.videoWidth || 0,
-          videoHeight: v.videoHeight || 0,
-
-        }, "*");
-
-      } catch (e) {}
-
-    }
-
-    setInterval(sendStatus, 300);
-
-
-
-    v.addEventListener("loadedmetadata", applySeek);
-
+
+
+          muted: !!v.muted,
+
+
+
+          volume: typeof v.volume === "number" ? v.volume : 1,
+
+
+
+          buffered: bufferedEnd,
+
+
+
+          playbackRate: v.playbackRate || 1,
+
+
+
+          readyState: v.readyState || 0,
+
+          videoWidth: v.videoWidth || 0,
+
+          videoHeight: v.videoHeight || 0,
+
+
+
+        }, "*");
+
+
+
+      } catch (e) {}
+
+
+
+    }
+
+
+
+    setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
+
+
+
+
+
+
+
+    v.addEventListener("loadedmetadata", applySeek);
+
+
+
     v.addEventListener("canplay", function() {
       applySeek();
       if (!desiredPaused && v.paused) playOrMutedFallback();
-    });
-
-    v.addEventListener("play", function() {
-
-      applySeek();
-
-      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch (e) {}
-
-    });
-
-    v.addEventListener("pause", function() {
-
-      if (!renewing && !v.ended && !desiredPaused && ((!hasStartedPlayback && startupPauseRetries < 2) || (lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200))) { if (!hasStartedPlayback) startupPauseRetries++; setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || initialSeek || 0; desiredPaused = true; }
-
-      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch (e) {}
-
-    });
-
-    v.addEventListener("seeked", function() { if (!renewing && v.paused) pausedPosition = v.currentTime; });
-
-    v.addEventListener("playing", function() { hasStartedPlayback = true; startupPauseRetries = 0; });
-    v.addEventListener("ended", function() {
-
-      /* Fim não é pausa longa: limpa a posição pra um PLAY/Assistir de
-         novo minutos depois não renovar de volta pro fim. */
-      pausedAt = null; pausedPosition = 0; desiredPaused = true;
-
-      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch (e) {}
-
-    });
-
-    v.addEventListener("error", function() {
-
-      if (activeHls) return; /* hls.js/MSE acoplado trata e recupera os erros de mídia; fatal só via Hls.Events.ERROR após os retries. Sem activeHls (HLS nativo Safari) o erro do elemento é a única prova e continua fatal. */
-
-      reportFatal("Byse: erro de mídia no elemento de vídeo");
-
-    });
-
-
-
-    window.addEventListener("message", function(event) {
-
-      if (event.source !== window.parent || !event.data) return;
-
-      var d = event.data;
-
-      if (d.type === "PAUSE" && v) { desiredPaused = true; v.pause(); }
-
-      if (d.type === "PLAY" && v) requestPlay();
-
-      /* Seek explícito (ex.: Assistir de novo = SEEK 0 + PLAY no mesmo
-         tick) vence a pausa longa: sem limpar pausedAt/pausedPosition o
-         requestPlay seguinte renovava de volta pra posição pausada (o
-         fim). Deferido (readyState < 1) rearma appliedInitial, senão o
-         alvo nunca era aplicado. */
-      if (d.type === "SEEK" && v && typeof d.targetTime === "number" && isFinite(d.targetTime)) { d = Object.assign({}, d, { targetTime: Math.max(0, Math.min(d.targetTime, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
-        pausedAt = null; pausedPosition = d.targetTime;
-        if (v.readyState >= 1) v.currentTime = d.targetTime; else { initialSeek = d.targetTime; appliedInitial = false; }
-      }
-
-      if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number" && isFinite(d.time)) { d = Object.assign({}, d, { time: Math.max(0, Math.min(d.time, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
-        pausedAt = null; pausedPosition = d.time;
-        if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
-      }
-
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
-
-      if (d.type === "SKIP_INTRO" && v) {
-
-        var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
-
-        pausedAt = null;
-        /* readyState<1: deferir como SEEK_RELATIVE (base initialSeek
-           + appliedInitial=false); currentTime direto era
-           sobrescrito pelo applySeek da retomada. */
-        var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
-        var introTarget = Math.max(0, Math.min(introBase + secIntro, isFinite(v.duration) && v.duration > 0 ? v.duration - 5 : Infinity));
-        if (v.readyState >= 1) v.currentTime = introTarget; else { initialSeek = introTarget; appliedInitial = false; }
-        pausedPosition = introTarget;
-
-      }
-
-      if (d.type === "SET_MUTED") v.muted = !!d.muted;
-
-      if (d.type === "TOGGLE_PLAY") { if (desiredPaused) requestPlay(); else { desiredPaused=true; v.pause(); } }
-
-      if (d.type === "MUTE" && v) v.muted = true;
-
-      if (d.type === "UNMUTE" && v) v.muted = false;
-
-      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); sendStatus(); }
-
+    });
+
+
+
+    v.addEventListener("play", function() {
+
+
+
+      applySeek();
+
+
+
+      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PLAYING" }, "*"); } catch (e) {}
+
+
+
+    });
+
+
+
+    v.addEventListener("pause", function() {
+
+
+
+      if (!renewing && !v.ended && !desiredPaused && ((!hasStartedPlayback && startupPauseRetries < 2) || (lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200))) { if (!hasStartedPlayback) startupPauseRetries++; setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || initialSeek || 0; desiredPaused = true; }
+
+
+
+      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_PAUSED" }, "*"); } catch (e) {}
+
+
+
+    });
+
+
+
+    v.addEventListener("seeked", function() { if (!renewing && v.paused) pausedPosition = v.currentTime; });
+
+
+
+    var sustainedPlaySince = 0;
+    v.addEventListener("playing", function() { hasStartedPlayback = true; startupPauseRetries = 0; if (!sustainedPlaySince) sustainedPlaySince = Date.now(); });
+    v.addEventListener("pause", function() { sustainedPlaySince = 0; });
+    /* Reprodução sustentada (>2min) prova fonte saudável: orçamento de
+       renovação zera (teto 8 por episódio de falha, não por filme). */
+    setInterval(function() {
+      if (sustainedPlaySince && Date.now() - sustainedPlaySince > 120000) {
+        if (typeof renewalCount !== "undefined") renewalCount = 0;
+        if (typeof renewalFailedFatal !== "undefined") renewalFailedFatal = false;
+        sustainedPlaySince = Date.now();
+      }
+    }, 5000);
+    v.addEventListener("ended", function() {
+
+
+
+      /* Fim não é pausa longa: limpa a posição pra um PLAY/Assistir de
+
+         novo minutos depois não renovar de volta pro fim. */
+
+      pausedAt = null; pausedPosition = 0; desiredPaused = true;
+
+
+
+      try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch (e) {}
+
+
+
+    });
+
+
+
+    v.addEventListener("error", function() {
+
+
+
+      if (activeHls) return; /* hls.js/MSE acoplado trata e recupera os erros de mídia; fatal só via Hls.Events.ERROR após os retries. Sem activeHls (HLS nativo Safari) o erro do elemento é a única prova e continua fatal. */
+
+
+
+      reportFatal("Byse: erro de mídia no elemento de vídeo");
+
+
+
+    });
+
+
+
+
+
+
+
+    window.addEventListener("message", function(event) {
+
+
+
+      if (event.source !== window.parent || !event.data) return;
+
+
+
+      var d = event.data;
+
+
+
+      if (d.type === "PAUSE" && v) { desiredPaused = true; v.pause(); }
+
+
+
+      if (d.type === "PLAY" && v) requestPlay();
+
+
+
+      /* Seek explícito (ex.: Assistir de novo = SEEK 0 + PLAY no mesmo
+
+         tick) vence a pausa longa: sem limpar pausedAt/pausedPosition o
+
+         requestPlay seguinte renovava de volta pra posição pausada (o
+
+         fim). Deferido (readyState < 1) rearma appliedInitial, senão o
+
+         alvo nunca era aplicado. */
+
+      if (d.type === "SEEK" && v && typeof d.targetTime === "number" && isFinite(d.targetTime)) { d = Object.assign({}, d, { targetTime: Math.max(0, Math.min(d.targetTime, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
+
+        if (!desiredPaused) pausedAt = null; pausedPosition = d.targetTime;
+
+        if (v.readyState >= 1) v.currentTime = d.targetTime; else { initialSeek = d.targetTime; appliedInitial = false; }
+
+      }
+
+
+
+      if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number" && isFinite(d.time)) { d = Object.assign({}, d, { time: Math.max(0, Math.min(d.time, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
+
+        if (!desiredPaused) pausedAt = null; pausedPosition = d.time;
+
+        if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
+
+      }
+
+
+
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { if (!desiredPaused) pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
+
+
+
+      if (d.type === "SKIP_INTRO" && v) {
+
+
+
+        var secIntro = typeof d.seconds === "number" ? d.seconds : 75;
+
+
+
+        pausedAt = null;
+
+        /* readyState<1: deferir como SEEK_RELATIVE (base initialSeek
+
+           + appliedInitial=false); currentTime direto era
+
+           sobrescrito pelo applySeek da retomada. */
+
+        var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+
+        var introTarget = Math.max(0, Math.min(introBase + secIntro, isFinite(v.duration) && v.duration > 0 ? v.duration - 5 : Infinity));
+
+        if (v.readyState >= 1) v.currentTime = introTarget; else { initialSeek = introTarget; appliedInitial = false; }
+
+        pausedPosition = introTarget;
+
+
+
+      }
+
+
+
+      if (d.type === "SET_MUTED") v.muted = !!d.muted;
+
+
+
+      if (d.type === "TOGGLE_PLAY") { if (desiredPaused) requestPlay(); else { desiredPaused=true; v.pause(); } }
+
+
+
+      if (d.type === "MUTE" && v) v.muted = true;
+
+
+
+      if (d.type === "UNMUTE" && v) v.muted = false;
+
+
+
+      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); sendStatus(); }
+
+
+
       if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
-      if (d.type === "REQUEST_STATUS") sendStatus();
-
-    });
-
-
-
-    function reportFatal(reason, resume) {
-
-      if (fatalReported) return;
-
-      fatalReported = true;
-
-      try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch (e) {}
-
-    }
-
-
-
-    var activeHls;
-
-    window.addEventListener("pagehide",function(){if(activeHls)activeHls.destroy()});
-
-    function startHls() {
-
-      if(activeHls){activeHls.destroy();activeHls=null;}
-
-      if (window.Hls && window.Hls.isSupported()) {
-
-        var hls = new window.Hls({
-
+      if (d.type === "REQUEST_STATUS") sendStatus();
+
+
+
+    });
+
+
+
+
+
+
+
+    function reportFatal(reason, resume) {
+
+
+
+      if (fatalReported) return;
+
+
+
+      fatalReported = true;
+
+
+
+      try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, playerFrameUrl: window.location.href }, "*"); } catch (e) {}
+
+
+
+    }
+
+
+
+
+
+
+
+    var activeHls;
+
+
+
+    window.addEventListener("pagehide",function(){if(activeHls)activeHls.destroy()});
+
+
+
+    function startHls() {
+
+
+
+      if(activeHls){activeHls.destroy();activeHls=null;}
+
+
+
+      if (window.Hls && window.Hls.isSupported()) {
+
+
+
+        var hls = new window.Hls({
+
+
+
           enableWorker: true,
           startPosition: initialSeek > 0 ? initialSeek : -1,
           capLevelToPlayerSize: false,
@@ -1574,173 +2499,336 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
           abrBandWidthFactor: 0.85,
           abrBandWidthUpFactor: 0.7,
           fragLoadingRetryDelay: 500,
-
-          lowLatencyMode: false,
-
+
+
+          lowLatencyMode: false,
+
+
+
           maxBufferLength: 30,
-
+
+
           maxMaxBufferLength: 60,
-
-          backBufferLength: 30,
-
-          fragLoadingMaxRetry: 4,
-
-          manifestLoadingMaxRetry: 2,
-
-          levelLoadingMaxRetry: 2
-
-        });
-
-        activeHls=hls;
-
-        hls.loadSource(streamUrl);
-
+
+
+          backBufferLength: 30,
+
+
+
+          fragLoadingMaxRetry: 4,
+
+
+
+          manifestLoadingMaxRetry: 2,
+
+
+
+          levelLoadingMaxRetry: 2
+
+
+
+        });
+
+
+
+        activeHls=hls;
+
+
+
+        hls.loadSource(streamUrl);
+
+
+
         hls.attachMedia(v); hls.on(window.Hls.Events.FRAG_LOADED, function() { hls._netFails = 0; hls._mediaFails = 0; });
 
         hls.on(window.Hls.Events.MANIFEST_PARSED, function() {
           applySeek();
           if (!desiredPaused) playOrMutedFallback();
-        });
-
-        hls.on(window.Hls.Events.ERROR, function(evt, data) {
-
-          if (!data || !data.fatal) return;
-
-          switch (data.type) {
-
-            case window.Hls.ErrorTypes.NETWORK_ERROR:
-
-              if (data.details === window.Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
-
-                  data.details === window.Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
-
-                reportFatal("Byse: manifesto HLS indisponível (CDN offline ou link expirado)");
-
-              } else {
-
-                hls._netFails = (hls._netFails || 0) + 1; if (hls._netFails > 3) { reportFatal("Byse: CDN sem resposta ou link expirado (" + (data.details || "rede") + ")"); } else { setTimeout(function() { try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch (e) {} }, Math.min(4000, 700 * hls._netFails)); }
-
-              }
-
-              break;
-
-            case window.Hls.ErrorTypes.MEDIA_ERROR:
-
-              hls._mediaFails = (hls._mediaFails || 0) + 1; if (hls._mediaFails > 3) { reportFatal("Byse: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); } else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch (e) {} }
-
-              break;
-
-            default:
-
-              reportFatal("Byse: erro fatal no player HLS (" + (data.details || "?") + ")");
-
-          }
-
-        });
-
-      } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
-
-        v.src = streamUrl;
-
-      } else {
-
-        reportFatal("Byse: navegador sem suporte a HLS");
-
-      }
-
-    }
-
-    startHls();
-
-
-
-    playOrMutedFallback();
-
-  })();
-
-  <\/script>
-
-</body>
-
-</html>`;
-
-}
-
-
-
-export function notFoundHtml(msg: string): string {
-
-  // Sinal interno invisível: nunca expõe "Byse Indisponível" no iframe — o
-
-  // modal mantém o spinner de carregamento e aciona o fallback silencioso.
-
-  return buildSilentPlayerErrorPage({ reason: "Byse: " + msg.replace(/"/g, "'") });
-
-}
-
-
-
-/** Reescreve todas as URLs de um m3u8 para passar pelo nosso proxy. */
-
-export function rewriteM3u8(body: string, playlistUrl: string, proxyPrefix: string | ((url: string) => string)): string {
-
-  const lines = body.split(/\r?\n/);
-
-  const out: string[] = [];
-
-  const proxied = (url: string) => typeof proxyPrefix === "function" ? proxyPrefix(url) : `${proxyPrefix}?url=${encodeURIComponent(url)}`;
-
-  for (const raw of lines) {
-
-    const line = raw.trim();
-
-    if (line === "") { out.push(raw); continue; }
-
-    if (line.startsWith("#")) {
-
-      if (/URI="/i.test(line)) {
-
-        out.push(
-
-          line.replace(/URI="([^"]+)"/gi, (m, uri: string) => {
-
-            try {
-
-              const abs = new URL(uri, playlistUrl).toString();
-
-              if (allowedByseMediaUrl(abs)) return `URI="${proxied(abs)}"`;
-
-            } catch { /* mantém original */ }
-
-            throw new Error("Recurso HLS não autorizado");
-
-          })
-
-        );
-
-      } else { out.push(raw); }
-
-      continue;
-
-    }
-
-    try {
-
-      const abs = new URL(line, playlistUrl).toString();
-
-      if (!allowedByseMediaUrl(abs)) throw new Error("Recurso HLS não autorizado");
-
-      out.push(proxied(abs));
-
-    } catch { throw new Error("Recurso HLS não autorizado"); }
-
-  }
-
-  return out.join("\n");
-
-}
-
-
-
-export const BYSE_USER_AGENT = BYSE_UA;
-
+        });
+
+
+
+        hls.on(window.Hls.Events.ERROR, function(evt, data) {
+
+
+
+          if (!data || !data.fatal) return;
+
+
+
+          switch (data.type) {
+
+
+
+            case window.Hls.ErrorTypes.NETWORK_ERROR:
+
+
+
+              if (data.details === window.Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+
+
+
+                  data.details === window.Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
+
+
+
+                reportFatal("Byse: manifesto HLS indisponível (CDN offline ou link expirado)");
+
+
+
+              } else {
+
+
+
+                hls._netFails = (hls._netFails || 0) + 1; if (hls._netFails > 3) { reportFatal("Byse: CDN sem resposta ou link expirado (" + (data.details || "rede") + ")"); } else { setTimeout(function() { try { hls.startLoad(Math.floor(v.currentTime || 0)); } catch (e) {} }, Math.min(4000, 700 * hls._netFails)); }
+
+
+
+              }
+
+
+
+              break;
+
+
+
+            case window.Hls.ErrorTypes.MEDIA_ERROR:
+
+
+
+              hls._mediaFails = (hls._mediaFails || 0) + 1; if (hls._mediaFails > 3) { reportFatal("Byse: erro de mídia irrecuperável (" + (data.details || "mídia") + ")"); } else { try { if (hls._mediaFails === 2) hls.swapAudioCodec(); hls.recoverMediaError(); } catch (e) {} }
+
+
+
+              break;
+
+
+
+            default:
+
+
+
+              reportFatal("Byse: erro fatal no player HLS (" + (data.details || "?") + ")");
+
+
+
+          }
+
+
+
+        });
+
+
+
+      } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
+
+
+
+        v.src = streamUrl;
+
+
+
+      } else {
+
+
+
+        reportFatal("Byse: navegador sem suporte a HLS");
+
+
+
+      }
+
+
+
+    }
+
+
+
+    startHls();
+
+
+
+
+
+
+
+    playOrMutedFallback();
+
+
+
+  })();
+
+
+
+  <\/script>
+
+
+
+</body>
+
+
+
+</html>`;
+
+
+
+}
+
+
+
+
+
+
+
+export function notFoundHtml(msg: string): string {
+
+
+
+  // Sinal interno invisível: nunca expõe "Byse Indisponível" no iframe — o
+
+
+
+  // modal mantém o spinner de carregamento e aciona o fallback silencioso.
+
+
+
+  return buildSilentPlayerErrorPage({ reason: "Byse: " + msg.replace(/"/g, "'") });
+
+
+
+}
+
+
+
+
+
+
+
+/** Reescreve todas as URLs de um m3u8 para passar pelo nosso proxy. */
+
+
+
+export function rewriteM3u8(body: string, playlistUrl: string, proxyPrefix: string | ((url: string) => string)): string {
+
+
+
+  const lines = body.split(/\r?\n/);
+
+
+
+  const out: string[] = [];
+
+
+
+  const proxied = (url: string) => typeof proxyPrefix === "function" ? proxyPrefix(url) : `${proxyPrefix}?url=${encodeURIComponent(url)}`;
+
+
+
+  for (const raw of lines) {
+
+
+
+    const line = raw.trim();
+
+
+
+    if (line === "") { out.push(raw); continue; }
+
+
+
+    if (line.startsWith("#")) {
+
+
+
+      if (/URI="/i.test(line)) {
+
+
+
+        out.push(
+
+
+
+          line.replace(/URI="([^"]+)"/gi, (m, uri: string) => {
+
+
+
+            try {
+
+
+
+              const abs = new URL(uri, playlistUrl).toString();
+
+
+
+              if (allowedByseMediaUrl(abs)) return `URI="${proxied(abs)}"`;
+
+
+
+            } catch { /* mantém original */ }
+
+
+
+            throw new Error("Recurso HLS não autorizado");
+
+
+
+          })
+
+
+
+        );
+
+
+
+      } else { out.push(raw); }
+
+
+
+      continue;
+
+
+
+    }
+
+
+
+    try {
+
+
+
+      const abs = new URL(line, playlistUrl).toString();
+
+
+
+      if (!allowedByseMediaUrl(abs)) throw new Error("Recurso HLS não autorizado");
+
+
+
+      out.push(proxied(abs));
+
+
+
+    } catch { throw new Error("Recurso HLS não autorizado"); }
+
+
+
+  }
+
+
+
+  return out.join("\n");
+
+
+
+}
+
+
+
+
+
+
+
+export const BYSE_USER_AGENT = BYSE_UA;
+
+
+

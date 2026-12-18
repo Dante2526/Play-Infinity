@@ -15,12 +15,12 @@ test('encontreiLookup check-playable-batch isola verificação de filme e série
 
   // Evidência local por tipo: filme só confirma filme, série só confirma série
   assert.match(content, /const types: BatchType\[\] = item\.type \? \[item\.type\] : \["movie", "tv"\];/);
-  assert.match(content, /confirmed\.set\(`\$\{type\}:\$\{id\}`/);
+  assert.match(content, /const key = exactEpisode && type === \"tv\" \? `\$\{type\}:\$\{item\.id\}:\$\{season\}:\$\{episode\}` : `\$\{type\}:\$\{item\.id\}`/);
   assert.match(content, /playableMovieIds = confirmedItems\.filter\(\(i\) => i\.type === "movie"\)/);
   assert.match(content, /playableSeriesIds = confirmedItems\.filter\(\(i\) => i\.type === "tv"\)/);
 
   // Sonda grava/lê pela chave tipada (com alvo S/E quando informado)
-  assert.match(content, /_playableProbeCache\.run\(\s*getProbeCacheKey\(item\.id, item\.type, item\.season, item\.episode\)/);
+  assert.match(content, /_playableProbeCache\.run\([\s\S]{0,200}?getProbeCacheKey\(item\.id, item\.type, item\.season, item\.episode\) \+ \(exactEpisode \? \":exact\" : \"\"\)/);
 });
 
 test('episodeAvailability checkPlayableBatch usa chave tipada e separa playableMovieIds de playableSeriesIds', () => {

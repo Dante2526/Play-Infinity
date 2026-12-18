@@ -533,3 +533,246 @@ html.pi-high-contrast *:focus-visible {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Painel admin: uma animação por tipo de ação (pedido do Near).
+   Cada efeito é curto, roda uma vez e só acompanha a ação real —
+   nunca segura clique, salvamento nem remoção. Saída de linha usa
+   "fantasma" no componente (a ação já aconteceu; o card só encena a
+   despedida e some). Movimento reduzido desliga tudo no fim do bloco.
+   ========================================================================== */
+
+/* Entrada de lista com stagger (delay inline, teto no componente). */
+@keyframes pi-admin-row-in {
+  from { opacity: 0; translate: 0 14px; scale: 0.985; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+.pi-admin-row-in { animation: pi-admin-row-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Revogar: desliza pra direita com brilho vermelho, murcha e colapsa. */
+@keyframes pi-admin-revoke-exit {
+  0% { opacity: 1; translate: 0 0; scale: 1; filter: none; }
+  35% { opacity: 1; translate: 26px 0; scale: 0.99; filter: drop-shadow(0 0 14px rgba(239, 68, 68, 0.55)) saturate(0.4); }
+  70% { opacity: 0.35; translate: 64px 0; scale: 0.96; }
+  100% { opacity: 0; translate: 96px 0; scale: 0.92; }
+}
+.pi-admin-revoke-exit {
+  animation: pi-admin-revoke-exit 0.55s cubic-bezier(0.55, 0, 0.85, 0.36) both;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+/* Excluir item pequeno (histórico, bug, bloqueio): encolhe girando e borra. */
+@keyframes pi-admin-delete-exit {
+  from { opacity: 1; scale: 1; rotate: 0deg; filter: blur(0); }
+  to { opacity: 0; scale: 0.82; rotate: -2.5deg; filter: blur(3px); }
+}
+.pi-admin-delete-exit {
+  animation: pi-admin-delete-exit 0.42s ease-in both;
+  pointer-events: none;
+}
+
+/* Sucesso/ativação: pop elástico com anel verde expandindo. */
+@keyframes pi-admin-success-pop {
+  0% { scale: 0.92; }
+  45% { scale: 1.045; }
+  70% { scale: 0.99; }
+  100% { scale: 1; }
+}
+@keyframes pi-admin-success-ring {
+  from { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
+  to { box-shadow: 0 0 0 18px rgba(16, 185, 129, 0); }
+}
+.pi-admin-success-pop {
+  animation:
+    pi-admin-success-pop 0.5s cubic-bezier(0.22, 1, 0.36, 1) both,
+    pi-admin-success-ring 0.65s ease-out both;
+}
+
+/* Tempo adicionado: card dá um pulso âmbar e o selo "+1Ano" sobe flutuando. */
+@keyframes pi-admin-time-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.5); }
+  100% { box-shadow: 0 0 0 20px rgba(245, 158, 11, 0); }
+}
+.pi-admin-time-added { animation: pi-admin-time-pulse 0.8s ease-out both; }
+@keyframes pi-admin-time-float {
+  0% { opacity: 0; translate: 0 10px; scale: 0.8; }
+  25% { opacity: 1; translate: 0 0; scale: 1.08; }
+  70% { opacity: 1; translate: 0 -14px; scale: 1; }
+  100% { opacity: 0; translate: 0 -30px; scale: 0.95; }
+}
+.pi-admin-time-float { animation: pi-admin-time-float 1.4s ease-out both; }
+@keyframes pi-admin-clock-spin {
+  from { rotate: 0deg; }
+  to { rotate: 360deg; }
+}
+.pi-admin-clock-spin { animation: pi-admin-clock-spin 0.7s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Troca de plano/preço: badge vira como carta (flip) já com a cor nova. */
+@keyframes pi-admin-plan-flip {
+  0% { rotate: x 90deg; opacity: 0.2; }
+  60% { rotate: x -12deg; opacity: 1; }
+  100% { rotate: x 0deg; opacity: 1; }
+}
+.pi-admin-plan-flip { animation: pi-admin-plan-flip 0.45s ease-out both; transform-origin: center; }
+
+/* Copiar: check nasce com pop e giro curto. */
+@keyframes pi-admin-copy-check {
+  0% { scale: 0.3; rotate: -40deg; opacity: 0; }
+  55% { scale: 1.35; rotate: 8deg; opacity: 1; }
+  100% { scale: 1; rotate: 0deg; opacity: 1; }
+}
+.pi-admin-copy-check { animation: pi-admin-copy-check 0.38s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Erro: shake horizontal curto, sem piscar tela. */
+@keyframes pi-admin-error-shake {
+  0%, 100% { translate: 0 0; }
+  20% { translate: -7px 0; }
+  40% { translate: 6px 0; }
+  60% { translate: -4px 0; }
+  80% { translate: 3px 0; }
+}
+.pi-admin-error-shake { animation: pi-admin-error-shake 0.42s ease-in-out both; }
+
+/* Toast sucesso entra deslizando da direita; erro entra caindo com shake. */
+@keyframes pi-admin-toast-in {
+  from { opacity: 0; translate: 56px 0; scale: 0.96; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+.pi-admin-toast-in { animation: pi-admin-toast-in 0.38s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.pi-admin-toast-error {
+  animation:
+    pi-admin-toast-in 0.3s ease-out both,
+    pi-admin-error-shake 0.42s ease-in-out 0.18s both;
+}
+
+/* Modal abre subindo com escala; backdrop só funde. */
+@keyframes pi-admin-modal-in {
+  from { opacity: 0; translate: 0 26px; scale: 0.96; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+.pi-admin-modal-in { animation: pi-admin-modal-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Troca de aba/seção: conteúdo entra deslizando de leve. */
+@keyframes pi-admin-section-in {
+  from { opacity: 0; translate: 18px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+.pi-admin-section-in { animation: pi-admin-section-in 0.34s ease-out both; }
+
+/* Filtro/chip selecionado: pop curto no toque. */
+@keyframes pi-admin-chip-pop {
+  0% { scale: 0.94; }
+  55% { scale: 1.06; }
+  100% { scale: 1; }
+}
+.pi-admin-chip-pop { animation: pi-admin-chip-pop 0.32s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Painel expansível (notas/histórico/dispositivos): abre descendo. */
+@keyframes pi-admin-expand-in {
+  from { opacity: 0; translate: 0 -10px; scale: 0.99; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+.pi-admin-expand-in { animation: pi-admin-expand-in 0.3s ease-out both; transform-origin: top center; }
+
+/* Skeleton com shimmer (carregando de verdade, não enfeite). */
+@keyframes pi-admin-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+.pi-admin-skeleton {
+  background-image: linear-gradient(100deg, rgba(255,255,255,0.04) 40%, rgba(255,255,255,0.13) 50%, rgba(255,255,255,0.04) 60%);
+  background-size: 200% 100%;
+  animation: pi-admin-shimmer 1.3s linear infinite;
+}
+
+/* Push manual: sino balança e solta onda. */
+@keyframes pi-admin-bell-swing {
+  0%, 100% { rotate: 0deg; }
+  20% { rotate: 18deg; }
+  40% { rotate: -14deg; }
+  60% { rotate: 9deg; }
+  80% { rotate: -5deg; }
+}
+.pi-admin-bell-swing { animation: pi-admin-bell-swing 0.7s ease-in-out both; transform-origin: top center; }
+
+/* Bloquear canal/título: card assenta pra baixo e dessatura; reativar sobe colorido. */
+@keyframes pi-admin-block-slam {
+  0% { translate: 0 -6px; filter: saturate(1); }
+  55% { translate: 0 3px; }
+  100% { translate: 0 0; filter: saturate(0.35); }
+}
+.pi-admin-block-slam { animation: pi-admin-block-slam 0.42s ease-out both; }
+@keyframes pi-admin-unblock-rise {
+  0% { translate: 0 8px; filter: saturate(0.3); opacity: 0.6; }
+  100% { translate: 0 0; filter: saturate(1); opacity: 1; }
+}
+.pi-admin-unblock-rise { animation: pi-admin-unblock-rise 0.45s ease-out both; }
+
+/* Resolver bug: varredura verde da esquerda pra direita. */
+@keyframes pi-admin-resolve-sweep {
+  from { box-shadow: inset 0 0 0 0 rgba(16, 185, 129, 0); }
+  40% { box-shadow: inset 420px 0 60px -40px rgba(16, 185, 129, 0.28); }
+  to { box-shadow: inset 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+.pi-admin-resolve-sweep { animation: pi-admin-resolve-sweep 0.7s ease-out both; }
+
+/* Salvar: brilho que atravessa o botão/card uma vez. */
+@keyframes pi-admin-save-glow {
+  0% { box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.55); }
+  100% { box-shadow: 0 0 0 16px rgba(249, 115, 22, 0); }
+}
+.pi-admin-save-glow { animation: pi-admin-save-glow 0.65s ease-out both; }
+
+/* Atualizar/recarregar: ícone gira uma volta só. */
+@keyframes pi-admin-refresh-spin {
+  from { rotate: 0deg; }
+  to { rotate: 360deg; }
+}
+.pi-admin-refresh-spin { animation: pi-admin-refresh-spin 0.65s ease-in-out both; }
+
+/* Número de estatística mudou: pop discreto no valor novo. */
+@keyframes pi-admin-count-pop {
+  0% { scale: 1.22; }
+  100% { scale: 1; }
+}
+.pi-admin-count-pop { animation: pi-admin-count-pop 0.4s ease-out both; display: inline-block; }
+
+/* Cliente criado: card de credenciais sobe celebrando (sem confete). */
+@keyframes pi-admin-created-in {
+  0% { opacity: 0; translate: 0 34px; scale: 0.97; }
+  60% { opacity: 1; translate: 0 -4px; scale: 1.005; }
+  100% { opacity: 1; translate: 0 0; scale: 1; }
+}
+.pi-admin-created-in { animation: pi-admin-created-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pi-admin-row-in,
+  .pi-admin-revoke-exit,
+  .pi-admin-delete-exit,
+  .pi-admin-success-pop,
+  .pi-admin-time-added,
+  .pi-admin-time-float,
+  .pi-admin-clock-spin,
+  .pi-admin-plan-flip,
+  .pi-admin-copy-check,
+  .pi-admin-error-shake,
+  .pi-admin-toast-in,
+  .pi-admin-toast-error,
+  .pi-admin-modal-in,
+  .pi-admin-section-in,
+  .pi-admin-chip-pop,
+  .pi-admin-expand-in,
+  .pi-admin-skeleton,
+  .pi-admin-bell-swing,
+  .pi-admin-block-slam,
+  .pi-admin-unblock-rise,
+  .pi-admin-resolve-sweep,
+  .pi-admin-save-glow,
+  .pi-admin-refresh-spin,
+  .pi-admin-count-pop,
+  .pi-admin-created-in {
+    animation: none;
+  }
+  .pi-admin-time-float { opacity: 0; }
+}

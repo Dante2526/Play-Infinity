@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Play, Loader2, Film } from 'lucide-react';
 import { sagas, Saga } from '../data/sagas';
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, buildBackdropSrcSet, FALLBACK_POSTER_IMAGE, type TMDBDetails } from '../services/tmdb';
-import { checkIsCam, isMediaAvailable } from '../utils/mediaUtils';
+import { checkIsCam, ensureRuntimeSnapshot, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, isMediaAvailable, subscribeAudioHints, subscribeAvailabilitySnapshot } from '../utils/mediaUtils';
+import { audioBadgeLabel } from '../services/availabilityHints';
 import { OnPlayHandler } from '../types';
 import { filterForKidsProfile, useKidsProfile } from '../hooks/useKidsProfile';
 import { extractTmdbCertification } from '../services/profileScope';
@@ -17,6 +18,11 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
   const [sagaMovies, setSagaMovies] = useState<TMDBDetails[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const kidsProfile = useKidsProfile();
+  // Snapshot/áudio como no Provider: filme confirmado/morto pelo
+  // runtime e selo de áudio reagem sem remontar a página.
+  React.useSyncExternalStore(subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAvailabilitySnapshotVersion);
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
+  useEffect(() => { void ensureRuntimeSnapshot(); }, []);
   // Índice original preservado: filtrar (kids/fonte morta) não renumera
   // a saga — "Parte 2" continua Parte 2 mesmo se a Parte 1 sair da grade.
   const visibleSagaMovies = filterForKidsProfile<TMDBDetails & { certification: string | null; sagaIndex: number }>(
@@ -127,7 +133,11 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
               <span className="w-1.5 h-6 bg-blue-500 rounded-full"></span>
               Ordem Cronológica
             </h2>
-            <span className="text-sm font-bold text-neutral-500">{visibleSagaMovies.length} Filmes</span>
+            <span className="text-sm font-bold text-neutral-500">
+              {visibleSagaMovies.length === activeSaga.movies.length
+                ? `${visibleSagaMovies.length} Filmes`
+                : `${visibleSagaMovies.length} de ${activeSaga.movies.length} Filmes`}
+            </span>
           </div>
 
           {isLoading ? (
@@ -172,6 +182,11 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
                         </span>
                       ) : <span />}
                     </div>
+                    {audioBadgeLabel(getAudioHint(movie.id, 'movie')) && (
+                      <span className={`absolute top-10 left-2.5 z-10 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${audioBadgeLabel(getAudioHint(movie.id, 'movie')) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                        {audioBadgeLabel(getAudioHint(movie.id, 'movie'))}
+                      </span>
+                    )}
 
                     {/* Play Overlay */}
                     <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none">

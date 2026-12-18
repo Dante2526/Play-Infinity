@@ -3,6 +3,7 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 // As requisições agora passam pelo proxy /api/tmdb definido em server.ts.
 
 import { titleSimilarity } from "../utils/mediaUtils";
+import { extractTmdbCertification } from "./profileScope";
 
 const BASE_URL = '/api/tmdb';
 
@@ -24,13 +25,21 @@ export interface TMDBItem {
   vote_average: number;
   release_date?: string;
   first_air_date?: string;
-  media_type?: 'movie' | 'tv';
+  media_type?: 'movie' | 'tv' | 'person';
+  original_title?: string;
+  original_name?: string;
+  origin_country?: string[];
+  /** Pessoa no /search/multi: obras conhecidas dela (funil de fonte da busca). */
+  known_for?: TMDBItem[];
   genre_ids: number[];
   popularity?: number;
   adult?: boolean;
   original_language?: string;
   /** Selo confirmado pelo backend (batch/snapshot); ausente = desconhecido. */
   audioHint?: 'dub' | 'sub' | null;
+  audioHintAt?: number;
+  /** Classificação indicativa enriquecida via detalhes (listagem não traz). */
+  certification?: string;
   /** Temporada/episódio recente confirmado (lançamento de temporada nova). */
   releaseSeason?: number;
   releaseEpisode?: number;
@@ -85,6 +94,8 @@ export interface TMDBDetails {
   last_episode_to_air?: { season_number?: number; episode_number?: number; air_date?: string | null } | null;
   last_air_date?: string;
   imdb_id?: string;
+  original_title?: string;
+  original_name?: string;
   origin_country?: string[];
   original_language?: string;
   videos?: { results?: any[] };
@@ -210,6 +221,7 @@ function readSeasonsCache(): Record<string, CachedSeasonEntry> {
 
     const clean: Record<string, CachedSeasonEntry> = {};
     const now = Date.now();
+    let migratedLegacy = false;
     for (const [id, entry] of Object.entries(parsed)) {
       if (entry && typeof entry === "object" && Array.isArray((entry as any).seasons) && typeof (entry as any).timestamp === "number") {
         if (now - (entry as any).timestamp < TV_SEASONS_CACHE_TTL) {
@@ -217,9 +229,19 @@ function readSeasonsCache(): Record<string, CachedSeasonEntry> {
         }
       } else if (Array.isArray(entry)) {
         // Formato legado sem timestamp: aceita no primeiro load, mas
-        // carimba agora — sem isso ele nunca expirava.
+        // carimba agora — sem isso ele nunca expirava. O carimbo é
+        // PERSISTIDO abaixo: só em memória, todo load re-carimbava e
+        // a entrada legada vivia para sempre.
+        migratedLegacy = true;
         clean[id] = { timestamp: now, seasons: entry };
       }
+    }
+    if (migratedLegacy) {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(TV_SEASONS_CACHE_KEY, JSON.stringify(clean));
+        }
+      } catch { /* quota/privacidade */ }
     }
     return clean;
   } catch {
@@ -263,7 +285,10 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
     return cached.outcome as TmdbFetchOutcome<T>;
   }
 
-  const existingInflight = _clientTmdbInflight.get(url);
+  // cache:false não entra no voo de quem aceita cache (podia receber
+  // stale-if-error) nem o voo dele é reaproveitado por quem cacheia.
+  const inflightKey = opts?.cache === false ? `${url}|nocache` : url;
+  const existingInflight = _clientTmdbInflight.get(inflightKey);
   if (existingInflight) {
     return existingInflight as Promise<TmdbFetchOutcome<T>>;
   }
@@ -325,11 +350,11 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
       return { ok: false, status: 0, data: null };
     } finally {
       clearTimeout(timeoutId);
-      _clientTmdbInflight.delete(url);
+      _clientTmdbInflight.delete(inflightKey);
     }
   })();
 
-  _clientTmdbInflight.set(url, requestPromise);
+  _clientTmdbInflight.set(inflightKey, requestPromise);
   return requestPromise;
 }
 
@@ -359,9 +384,25 @@ export const getTopRated = async (type: 'movie' | 'tv'): Promise<TMDBResponse> =
   return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/top_rated?language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
 };
 
-export const searchMulti = async (query: string): Promise<TMDBResponse> => {
-  if (!query || !query.trim()) return DEFAULT_EMPTY_RESPONSE;
-  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/search/multi?query=${encodeURIComponent(query.trim())}&language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
+export const searchMulti = async (query: string, page: number = 1): Promise<TMDBResponse> => {
+  return (await searchMultiOutcome(query, page)).response;
+};
+
+/** Busca distinguindo falha transitória de resultado vazio legítimo:
+ *  quem chama marca incomplete em vez de "nenhum título". */
+export const searchMultiOutcome = async (
+  query: string,
+  page: number = 1,
+): Promise<{ response: TMDBResponse; ok: boolean }> => {
+  if (!query || !query.trim()) return { response: DEFAULT_EMPTY_RESPONSE, ok: true };
+  const safePage = Math.max(1, Math.floor(page) || 1);
+  const outcome = await fetchTmdbRaw<TMDBResponse>(
+    `${BASE_URL}/search/multi?query=${encodeURIComponent(query.trim())}&language=pt-BR&page=${safePage}`,
+  );
+  return {
+    response: outcome.ok && outcome.data ? outcome.data : DEFAULT_EMPTY_RESPONSE,
+    ok: outcome.ok,
+  };
 };
 
 // ==== Auto-correção de identidade do card ====
@@ -369,7 +410,8 @@ export const searchMulti = async (query: string): Promise<TMDBResponse> => {
 // Potter e a Câmara Secreta colado num id de filme 1101412 → marcado como série,
 // sem nunca existir em /tv). Quando a consulta no tipo pedido responde 404 de
 // forma DEFINITIVA (não é timeout), resolve o verdadeiro id/tipo buscando o
-// título no TMDB e reusando a semântica de similaridade do repo (>= 0.5).
+// título no TMDB e reusando a semântica de similaridade do repo (>= 0.8:
+// substring/franquia vizinha não troca a obra).
 // Nunca age sobre timeout/erro de rede (conteúdo pode estar só lento).
 
 export interface CardIdentity {
@@ -424,7 +466,7 @@ export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 't
   //    (ex.: filme catalogado como série) → adota o tipo real, mesmo id.
   if (original.status === 404 && original.crossType && usable(original.crossDetails) && opts.title) {
     const candidateTitle = original.crossDetails!.title || original.crossDetails!.name || "";
-    if (titleSimilarity(opts.title, candidateTitle) >= 0.5) {
+    if (Math.max(titleSimilarity(opts.title, candidateTitle), titleSimilarity(opts.title, original.crossDetails!.original_title || original.crossDetails!.original_name || "")) >= 0.8) {
       const out: CardIdentity = { id: opts.id, type: original.crossType, corrected: true, details: original.crossDetails || DEFAULT_DETAILS, detailsOk: true };
       setIdentityCache(sig, { ...out, ts: Date.now() });
       return out;
@@ -444,9 +486,9 @@ export const resolveCardIdentity = async (opts: { id: number; type: 'movie' | 't
       .filter((r: any) => r && (r.media_type === "movie" || r.media_type === "tv" || !!(r.name && !r.title) || !!(r.title && !r.name)))
       .map((r: any) => {
         const media_type = r.media_type === "movie" || r.media_type === "tv" ? r.media_type : (r.name && !r.title ? "tv" : r.title && !r.name ? "movie" : null);
-        return { r, media_type, s: titleSimilarity(opts.title, r.title || r.name || "") };
+        return { r, media_type, s: Math.max(titleSimilarity(opts.title || "", r.title || r.name || ""), titleSimilarity(opts.title || "", r.original_title || r.original_name || "")) };
       })
-      .filter((c: any) => c.media_type && c.s >= 0.5 && Number(c.r.id) !== opts.id)
+      .filter((c: any) => c.media_type && c.s >= 0.8 && Number(c.r.id) !== opts.id)
       .sort((a: any, b: any) => b.s - a.s);
 
     const best = candidates.find((c: any) => prefs[0] === c.media_type) || candidates.find((c: any) => prefs[1] === c.media_type);
@@ -492,7 +534,11 @@ type LookupFailMemo = {
   status: number;
   crossType: 'movie' | 'tv' | null;
   cross: { id: number; title?: string; name?: string } | null;
+  /** Carimbo p/ TTL: sessionStorage sobrevive a reload da aba e um 404
+   *  de obra que o TMDB cadastrou depois ficava memoizado sem prazo. */
+  ts: number;
 };
+const FAIL_MEMO_TTL = 30 * 60 * 1000;
 const FAIL_MEMO_KEY = "play-infinity:tmdb-lookup-failures";
 const _failMemo = new Map<string, LookupFailMemo>();
 (function readFailMemo() {
@@ -502,8 +548,14 @@ const _failMemo = new Map<string, LookupFailMemo>();
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
+          const now = Date.now();
           for (const k of Object.keys(parsed)) {
-            _failMemo.set(k, parsed[k]);
+            const entry = parsed[k];
+            // Sem carimbo (formato antigo) ou vencido: descarta e
+            // re-sonda uma vez, em vez de memo eterno na sessão.
+            if (entry && typeof entry.ts === "number" && now - entry.ts < FAIL_MEMO_TTL) {
+              _failMemo.set(k, entry);
+            }
           }
         }
       }
@@ -528,7 +580,10 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
   const memoKey = `${type}:${id}`;
   const memo = _failMemo.get(memoKey);
 
-  if (memo) {
+  if (memo && Date.now() - memo.ts >= FAIL_MEMO_TTL) {
+    _failMemo.delete(memoKey);
+    persistFailMemo();
+  } else if (memo) {
     // Falha já conhecida nesta sessão: devolve o resumo sem refetchar o 404.
     return {
       details: DEFAULT_DETAILS,
@@ -570,6 +625,7 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
       status: outcome.status,
       crossType,
       cross: crossDetails ? { id: crossDetails.id, title: crossDetails.title, name: crossDetails.name } : null,
+      ts: Date.now(),
     });
     persistFailMemo();
   }
@@ -606,6 +662,122 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
 export const getDetails = async (id: number, type: 'movie' | 'tv'): Promise<TMDBDetails> => {
   return (await lookupDetails(id, type)).details;
 };
+
+// ---------------------------------------------------------------------------
+// Classificação indicativa em lote (perfil criança)
+//
+// Listagem/discover do TMDB não traz certification — só os detalhes
+// (release_dates/content_ratings). Sem enriquecer, o filtro kids
+// (classificação conhecida ≤12, decisão do dono) esvaziava fileiras
+// dinâmicas inteiras. Padrão das Sagas (getDetails por título), mas
+// em lote com concorrência limitada e cache: positivo 7 dias,
+// "sem classificação no TMDB" 24h (pode ser cadastrada depois),
+// falha de rede não cacheia (transitório não vira ausência).
+// ---------------------------------------------------------------------------
+const CERT_CACHE_KEY = 'play-infinity:tmdb-certifications:v1';
+const CERT_POSITIVE_TTL = 7 * 24 * 60 * 60 * 1000;
+const CERT_NEGATIVE_TTL = 24 * 60 * 60 * 1000;
+type CertCacheEntry = { certification: string | null; expiresAt: number };
+const certCache = new Map<string, CertCacheEntry>();
+const certInflight = new Map<string, Promise<string | null>>();
+let certCacheLoaded = false;
+
+function loadCertCache(): void {
+  if (certCacheLoaded) return;
+  certCacheLoaded = true;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const parsed = JSON.parse(localStorage.getItem(CERT_CACHE_KEY) || 'null');
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    for (const [key, entry] of Object.entries(parsed as Record<string, CertCacheEntry>)) {
+      if (entry && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        certCache.set(key, entry);
+      }
+    }
+  } catch { /* storage indisponível: cache só em memória */ }
+}
+
+function persistCertCache(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const now = Date.now();
+    const alive = [...certCache.entries()].filter(([, e]) => e.expiresAt > now).slice(-600);
+    localStorage.setItem(CERT_CACHE_KEY, JSON.stringify(Object.fromEntries(alive)));
+  } catch { /* quota/privacidade */ }
+}
+
+export async function getCertification(id: number, type: 'movie' | 'tv'): Promise<string | null> {
+  const numericId = Number(id);
+  if (!Number.isInteger(numericId) || numericId <= 0) return null;
+  loadCertCache();
+  const key = `${type}:${numericId}`;
+  const cached = certCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.certification;
+  const inflight = certInflight.get(key);
+  if (inflight) return inflight;
+  const promise = (async (): Promise<string | null> => {
+    try {
+      const details = await getDetails(numericId, type);
+      // id 0 = falha/404: não cacheia ausência por falha transitória.
+      if (!details || details.id !== numericId) return null;
+      const certification = extractTmdbCertification(details);
+      certCache.set(key, {
+        certification,
+        expiresAt: Date.now() + (certification ? CERT_POSITIVE_TTL : CERT_NEGATIVE_TTL),
+      });
+      persistCertCache();
+      return certification;
+    } catch {
+      return null;
+    } finally {
+      certInflight.delete(key);
+    }
+  })();
+  certInflight.set(key, promise);
+  return promise;
+}
+
+export interface CertifiableItem {
+  id?: number;
+  tmdbId?: number;
+  type?: string;
+  media_type?: string;
+  certification?: string | null;
+}
+
+/**
+ * Enriquece itens visíveis sem classificação conhecida, em lote
+ * (concorrência 4). Não afrouxa a regra kids: quem não provar
+ * classificação continua fora do perfil criança.
+ */
+export async function enrichItemsCertification<T extends CertifiableItem>(items: T[]): Promise<T[]> {
+  const pending = (items || []).filter((item) => {
+    if (!item || (typeof item.certification === 'string' && item.certification.trim())) return false;
+    const id = Number(item.tmdbId || item.id);
+    return Number.isInteger(id) && id > 0;
+  });
+  if (!pending.length) return items;
+  const found = new Map<string, string>();
+  let cursor = 0;
+  await Promise.all([0, 1, 2, 3].map(async () => {
+    while (cursor < pending.length) {
+      const item = pending[cursor++];
+      const id = Number(item.tmdbId || item.id);
+      const type: 'movie' | 'tv' =
+        item.type === 'series' || item.type === 'tv' || item.media_type === 'tv' ? 'tv' : 'movie';
+      const certification = await getCertification(id, type);
+      if (certification) found.set(`${type}:${id}`, certification);
+    }
+  }));
+  if (!found.size) return items;
+  return items.map((item) => {
+    const id = Number(item.tmdbId || item.id);
+    const type = item.type === 'series' || item.type === 'tv' || item.media_type === 'tv' ? 'tv' : 'movie';
+    const certification = found.get(`${type}:${id}`);
+    return certification && !item.certification ? { ...item, certification } : item;
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Remapeamento de temporadas fonte → TMDB
@@ -696,9 +868,23 @@ export const getSeasonDetails = async (seriesId: number, seasonNumber: number): 
       const remapped = await fetchTmdbRaw<Season>(`${BASE_URL}/tv/${seriesId}/season/${mapped}?language=pt-BR`);
       if (remapped.ok && remapped.data) {
         console.info(`[TMDB Service] tv/${seriesId}: temporada ${seasonNumber} não existe no TMDB; exibindo dados da temporada ${mapped} (numeração da fonte difere do TMDB).`);
-        return catalogVerified.length > 0
-          ? { ...remapped.data, catalogVerifiedEpisodes: catalogVerified }
-          : remapped.data;
+        // Extras verificados além da grade TMDB não somem no remapeamento
+        // (a tentativa direta já mesclava; aqui eles desapareciam) e a
+        // temporada exibida é a pedida, não a remapeada.
+        const eps = remapped.data.episodes || [];
+        const have = new Set(eps.map(e => e.episode_number));
+        const extra = catalogVerified.filter(n => !have.has(n));
+        const merged = [...eps.map(e => ({ ...e, season_number: seasonNumber })),
+          ...extra.map(n => ({ id: 0, name: `Episódio ${n}`, episode_number: n,
+            season_number: seasonNumber, overview: '', still_path: '', air_date: '' }))]
+          .sort((a, b) => a.episode_number - b.episode_number);
+        return {
+          ...remapped.data,
+          season_number: seasonNumber,
+          episodes: merged,
+          episode_count: Math.max(remapped.data.episode_count || 0, merged.length),
+          ...(catalogVerified.length > 0 ? { catalogVerifiedEpisodes: catalogVerified } : {}),
+        };
       }
     }
   }
@@ -753,14 +939,23 @@ export const getCollection = async (collectionId: number): Promise<TMDBCollectio
   return fetchTmdbSafe<TMDBCollection | null>(`${BASE_URL}/collection/${collectionId}?language=pt-BR`, null);
 };
 
-export const getSimilarRecommendations = async (id: number, type: 'movie' | 'tv'): Promise<TMDBResponse> => {
-  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/recommendations?language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
+export const getSimilarRecommendations = async (id: number, type: 'movie' | 'tv', page: number = 1): Promise<TMDBResponse> => {
+  const safePage = Math.max(1, Math.floor(page) || 1);
+  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/recommendations?language=pt-BR&page=${safePage}`, DEFAULT_EMPTY_RESPONSE);
+};
+
+/** Sinopse em inglês quando o pt-BR vem vazio (exibida rotulada). */
+export const fetchEnglishOverview = async (id: number, type: 'movie' | 'tv'): Promise<string> => {
+  if (!id) return '';
+  const outcome = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${type}/${id}?language=en-US`, { silent: true });
+  return outcome.ok && typeof outcome.data?.overview === 'string' ? outcome.data.overview.trim() : '';
 };
 
 /** TMDB /similar (gênero/keywords): complementa /recommendations, que
  *  às vezes vem vazio/curto para títulos de nicho. Mesmo proxy/cache. */
-export const getSimilarTitles = async (id: number, type: 'movie' | 'tv'): Promise<TMDBResponse> => {
-  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/similar?language=pt-BR&page=1`, DEFAULT_EMPTY_RESPONSE);
+export const getSimilarTitles = async (id: number, type: 'movie' | 'tv', page: number = 1): Promise<TMDBResponse> => {
+  const safePage = Math.max(1, Math.floor(page) || 1);
+  return fetchTmdbSafe<TMDBResponse>(`${BASE_URL}/${type}/${id}/similar?language=pt-BR&page=${safePage}`, DEFAULT_EMPTY_RESPONSE);
 };
 
 /**
@@ -794,49 +989,119 @@ export function mergeSimilarResults(
 // Apple TV+: network 2552, provider 350
 // Globoplay: network 3290 (originais) + 60 TV Globo (novelas — Avenida
 // Brasil/Vale Tudo são network 60, sem o 60 o card não mostra novela), provider 307
-export const getProviderSeries = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number, releaseDateGte?: string): Promise<TMDBResponse> => {
-  let networkId: number | string = 213; // default Netflix
-  const p = provider.toLowerCase();
-
-  if (p.includes('netflix')) {
-    networkId = 213;
-  } else if (p.includes('disney')) {
-    networkId = 2739;
-  } else if (p.includes('max') || p.includes('hbo')) {
-    networkId = '49|3186'; // HBO + Max Originals (só 49 escondia os originais Max)
-  } else if (p.includes('prime') || p.includes('amazon')) {
-    networkId = 1024;
-  } else if (p.includes('apple')) {
-    networkId = 2552;
-  } else if (p.includes('paramount')) {
-    networkId = 4330;
-  } else if (p.includes('globo')) {
-    networkId = '60|3290'; // TV Globo (novelas) + Globoplay (originais)
+/**
+ * Une as duas evidências de catálogo de séries de uma plataforma:
+ * - watch provider BR: catálogo licenciado disponível no Brasil;
+ * - network: originais da marca (inclui novela Globo network 60, que
+ *   nem sempre está etiquetada no provider Globoplay).
+ * Só rede escondia o catálogo licenciado (Max virava só originais
+ * HBO/Max); só provider perdia original/novela sem etiqueta. Dedupe
+ * por id e reordena pelo critério ativo. Pura p/ teste sem rede.
+ */
+export function mergeProviderSeriesResponses(
+  responses: Array<TMDBResponse | null | undefined>,
+  sortBy: string = 'popularity.desc',
+): TMDBResponse {
+  const byId = new Map<number, TMDBItem>();
+  for (const response of responses) {
+    for (const item of response?.results || []) {
+      const id = Number(item?.id);
+      if (!Number.isInteger(id) || id <= 0 || byId.has(id)) continue;
+      byId.set(id, item);
+    }
   }
+  const results = [...byId.values()];
+  const dateValue = (item: TMDBItem) => Date.parse(item.first_air_date || '') || 0;
+  if (sortBy === 'first_air_date.desc') {
+    results.sort((a, b) => dateValue(b) - dateValue(a) || (b.popularity || 0) - (a.popularity || 0));
+  } else if (sortBy === 'vote_average.desc') {
+    results.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0) || (b.popularity || 0) - (a.popularity || 0));
+  } else {
+    results.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  }
+  const valid = responses.filter((r): r is TMDBResponse => !!r);
+  return {
+    page: valid[0]?.page || 1,
+    results,
+    total_pages: Math.max(0, ...valid.map(r => r.total_pages || 0)),
+    // União pode repetir título entre as consultas: total é teto, não
+    // contagem exata exibida; quem decide a grade é o filtro de fonte.
+    total_results: Math.max(0, ...valid.map(r => r.total_results || 0)),
+  };
+}
 
-  let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${sortBy}&page=${page}&with_networks=${networkId}&watch_region=BR`;
-  if (releaseDateLte) url += `&first_air_date.lte=${releaseDateLte}&vote_count.gte=0&include_adult=false`;
-  if (releaseDateGte) url += `&first_air_date.gte=${releaseDateGte}`;
-  // "Melhor avaliados" sem piso de votos: 10,0 com 1 voto lidera a grade.
-  else if (sortBy === 'vote_average.desc') url += `&vote_count.gte=10&include_adult=false`;
-  if (genreId) url += `&with_genres=${TV_GENRE_REMAP[genreId] || genreId}`;
-  return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+/** Alias genérico da união acima p/ fileiras da home. */
+export const mergeTmdbResponses = mergeProviderSeriesResponses;
+
+/**
+ * Fileira da home consome duas páginas do TMDB: uma só, depois do
+ * filtro de fonte confirmada, deixava a fileira curta mesmo com
+ * catálogo de sobra na página seguinte.
+ */
+async function fetchTwoTmdbPages(
+  fetchPage: (page: number) => Promise<TMDBResponse>,
+  page: number,
+): Promise<TMDBResponse> {
+  const [first, second] = await Promise.all([fetchPage(page), fetchPage(page + 1)]);
+  return mergeTmdbResponses([first, second], 'popularity.desc');
+}
+
+export interface ProviderTmdbIds {
+  networkId: number | string;
+  providerId: number | string;
+}
+
+/**
+ * Plataforma -> ids TMDB. Desconhecida retorna null: antes caía no
+ * default Netflix em silêncio e a grade de outra plataforma aparecia
+ * sob o nome errado.
+ */
+export function resolveProviderTmdbIds(provider: string): ProviderTmdbIds | null {
+  const p = String(provider || '').toLowerCase();
+  if (p.includes('netflix')) return { networkId: 213, providerId: 8 };
+  if (p.includes('disney')) return { networkId: 2739, providerId: 337 };
+  // HBO + Max Originals (só 49 escondia os originais Max);
+  // Max atual + HBO Max legado (384) no watch provider.
+  if (p.includes('max') || p.includes('hbo')) return { networkId: '49|3186', providerId: '1899|384' };
+  if (p.includes('prime') || p.includes('amazon')) return { networkId: 1024, providerId: 119 };
+  if (p.includes('apple')) return { networkId: 2552, providerId: 350 };
+  if (p.includes('paramount')) return { networkId: 4330, providerId: 531 };
+  // TV Globo (novelas) + Globoplay (originais)
+  if (p.includes('globo')) return { networkId: '60|3290', providerId: 307 };
+  return null;
+}
+
+export const getProviderSeries = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number, releaseDateGte?: string): Promise<TMDBResponse> => {
+  const ids = resolveProviderTmdbIds(provider);
+  if (!ids) return DEFAULT_EMPTY_RESPONSE;
+  // Romance não existe como gênero de TV: consulta vazia honesta em
+  // vez de with_genres=10749 (nenhuma série carrega esse id).
+  const tvGenre = genreId ? tvGenreForMovieGenre(genreId) : undefined;
+  if (genreId && !tvGenre) return DEFAULT_EMPTY_RESPONSE;
+  const suffix = () => {
+    let extra = '';
+    if (releaseDateLte) extra += `&first_air_date.lte=${releaseDateLte}&include_adult=false`;
+    if (releaseDateGte) extra += `&first_air_date.gte=${releaseDateGte}`;
+    // "Melhor avaliados" sem piso de votos: 10,0 com 1 voto lidera a grade.
+    else if (sortBy === 'vote_average.desc') extra += `&vote_count.gte=10&include_adult=false`;
+    if (tvGenre) extra += `&with_genres=${tvGenre}`;
+    return extra;
+  };
+  const base = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${sortBy}&page=${page}&watch_region=BR`;
+  const [byProvider, byNetwork] = await Promise.all([
+    fetchTmdbSafe<TMDBResponse>(`${base}&with_watch_providers=${ids.providerId}&with_watch_monetization_types=flatrate|free|ads${suffix()}`, DEFAULT_EMPTY_RESPONSE),
+    fetchTmdbSafe<TMDBResponse>(`${base}&with_networks=${ids.networkId}${suffix()}`, DEFAULT_EMPTY_RESPONSE),
+  ]);
+  return mergeProviderSeriesResponses([byProvider, byNetwork], sortBy);
 };
 
 export const getProviderMovies = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number, releaseDateGte?: string): Promise<TMDBResponse> => {
-  let providerId = 8;
-  const p = provider.toLowerCase();
-
-  if (p.includes('netflix')) providerId = 8;
-  else if (p.includes('disney')) providerId = 337;
-  else if (p.includes('max') || p.includes('hbo')) providerId = 1899;
-  else if (p.includes('prime') || p.includes('amazon')) providerId = 119;
-  else if (p.includes('apple')) providerId = 350;
-  else if (p.includes('paramount')) providerId = 531;
-  else if (p.includes('globo')) providerId = 307;
-
-  let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&with_watch_providers=${providerId}&watch_region=BR`;
-  if (releaseDateLte) url += `&primary_release_date.lte=${releaseDateLte}&vote_count.gte=0&include_adult=false`;
+  const ids = resolveProviderTmdbIds(provider);
+  if (!ids) return DEFAULT_EMPTY_RESPONSE;
+  // Mesmo providerId das séries: Max filme inclui o legado 384
+  // (antes só 1899 — filme etiquetado HBO Max sumia da grade).
+  let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&with_watch_providers=${ids.providerId}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads`;
+  if (releaseDateLte) url += `&primary_release_date.lte=${releaseDateLte}&include_adult=false`;
   if (releaseDateGte) url += `&primary_release_date.gte=${releaseDateGte}`;
   else if (sortBy === 'vote_average.desc') url += `&vote_count.gte=10&include_adult=false`;
   if (genreId) url += `&with_genres=${genreId}`;
@@ -852,36 +1117,115 @@ const TV_GENRE_REMAP: Record<number, string> = {
   27: '9648|10765', // Terror -> Mystery | Sci-Fi & Fantasy (TV)
 };
 
+/**
+ * Gênero de filme -> filtro de gênero de TV. null = não existe em TV
+ * (Romance 10749): quem chama decide (grade de séries vazia honesta /
+ * Todos só com filmes), nunca with_genres impossível nem Drama
+ * disfarçado de Romance.
+ */
+export function tvGenreForMovieGenre(genreId: number): string | null {
+  if (genreId === 10749) return null;
+  return TV_GENRE_REMAP[genreId] || String(genreId);
+}
+
+const normalizeGenreName = (name: string): string =>
+  String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+
+/**
+ * Chips de gênero da grade. Em séries, Ação/Aventura são o MESMO id
+ * de TV (10759) e Fantasia/Ficção científica o mesmo (10765): dois
+ * chips geravam a grade idêntica. Série mostra o chip composto;
+ * Romance/Terror/Thriller não existem como gênero de TV (Terror e
+ * Thriller têm remap aproximado, mas o chip promete o que a TV não
+ * entrega — fora das séries, como já era).
+ */
+export function catalogGenreChips(type: 'all' | 'movie' | 'series'): string[] {
+  if (type === 'series') {
+    return [
+      'Ação e Aventura', 'Animação', 'Comédia', 'Crime', 'Documentário',
+      'Drama', 'Família', 'Ficção e Fantasia', 'Mistério',
+    ];
+  }
+  return [
+    'Ação', 'Aventura', 'Animação', 'Comédia', 'Crime', 'Documentário',
+    'Drama', 'Família', 'Fantasia', 'Ficção científica', 'Mistério',
+    'Romance', 'Terror', 'Thriller',
+  ];
+}
+
+/** Normaliza o gênero selecionado ao trocar o tipo da grade. */
+export function normalizeGenreForType(genre: string, type: 'all' | 'movie' | 'series'): string {
+  if (!genre || genre === 'all') return 'all';
+  if (type === 'series') {
+    if (['Romance', 'Terror', 'Thriller'].includes(genre)) return 'all';
+    if (genre === 'Ação' || genre === 'Aventura') return 'Ação e Aventura';
+    if (genre === 'Fantasia' || genre === 'Ficção científica') return 'Ficção e Fantasia';
+    return genre;
+  }
+  if (genre === 'Ação e Aventura') return 'Ação';
+  if (genre === 'Ficção e Fantasia') return 'Ficção científica';
+  return genre;
+}
+
+/**
+ * Item carrega o gênero do chip? Comparação sem caixa/acento (o
+ * fallback local usava includes() exato e 'Ficção Científica' do
+ * catálogo estático não casava com 'Ficção científica' do chip) e
+ * chip composto de TV casa com qualquer um dos gêneros de filme.
+ */
+export function hasGenreName(genres: string[] | undefined, genre: string): boolean {
+  if (!genre || genre === 'all') return true;
+  const wanted = normalizeGenreName(genre);
+  const aliases: Record<string, string[]> = {
+    'acao e aventura': ['acao', 'aventura', 'acao e aventura'],
+    'ficcao e fantasia': ['ficcao cientifica', 'fantasia', 'ficcao e fantasia'],
+  };
+  const accepted = aliases[wanted] || [wanted];
+  return (genres || []).some((g) => accepted.includes(normalizeGenreName(g)));
+}
+
 export const discoverMovies = async (page: number = 1, genreId?: number, sortBy: string = 'popularity.desc', year?: number, yearRange?: { from: number; to: number }): Promise<TMDBResponse> => {
-  let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&include_adult=false&vote_count.gte=10`;
+  // Sem piso de votos fora da ordenação por nota: vote_count.gte=10
+  // escondia lançamento do ano com fonte confirmada e poucos votos —
+  // quem decide se entra na grade é a confirmação de fonte.
+  let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&include_adult=false`;
+  if (sortBy === 'vote_average.desc') url += '&vote_count.gte=10';
+  const today = new Date().toISOString().split('T')[0];
   if (sortBy === 'primary_release_date.desc') {
-    const today = new Date().toISOString().split('T')[0];
     url += `&primary_release_date.lte=${today}`;
   }
   if (genreId) url += `&with_genres=${genreId}`;
-  if (yearRange) url += `&primary_release_date.gte=${yearRange.from}-01-01&primary_release_date.lte=${yearRange.to}-12-31`;
-  else if (year) url += `&primary_release_year=${year}`;
+  if (yearRange) url += `&primary_release_date.gte=${yearRange.from}-01-01&primary_release_date.lte=${yearRange.to >= new Date().getFullYear() ? today : `${yearRange.to}-12-31`}`;
+  else if (year) {
+    url += `&primary_release_year=${year}`;
+    // Ano corrente não mostra estreia futura sob "Lançamentos".
+    if (year >= new Date().getFullYear()) url += `&primary_release_date.lte=${today}`;
+  }
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const discoverSeries = async (page: number = 1, genreId?: number, sortBy: string = 'popularity.desc', year?: number, yearRange?: { from: number; to: number }): Promise<TMDBResponse> => {
+  const tvGenre = genreId ? tvGenreForMovieGenre(genreId) : undefined;
+  if (genreId && !tvGenre) return DEFAULT_EMPTY_RESPONSE;
   const tvSortBy = sortBy === 'primary_release_date.desc' ? 'first_air_date.desc' : sortBy;
-  let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${tvSortBy}&page=${page}&include_adult=false&vote_count.gte=10`;
+  let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${tvSortBy}&page=${page}&include_adult=false`;
+  if (tvSortBy === 'vote_average.desc') url += '&vote_count.gte=10';
+  const today = new Date().toISOString().split('T')[0];
   if (tvSortBy === 'first_air_date.desc') {
-    const today = new Date().toISOString().split('T')[0];
     url += `&first_air_date.lte=${today}`;
   }
-  if (genreId) {
-    const tvGenre = TV_GENRE_REMAP[genreId] || String(genreId);
-    url += `&with_genres=${tvGenre}`;
+  if (tvGenre) url += `&with_genres=${tvGenre}`;
+  if (yearRange) url += `&first_air_date.gte=${yearRange.from}-01-01&first_air_date.lte=${yearRange.to >= new Date().getFullYear() ? today : `${yearRange.to}-12-31`}`;
+  else if (year) {
+    url += `&first_air_date_year=${year}`;
+    if (year >= new Date().getFullYear()) url += `&first_air_date.lte=${today}`;
   }
-  if (yearRange) url += `&first_air_date.gte=${yearRange.from}-01-01&first_air_date.lte=${yearRange.to}-12-31`;
-  else if (year) url += `&first_air_date_year=${year}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const getGenreIdByName = (name: string): number | undefined => {
-  const entry = Object.entries(genreMap).find(([_, val]) => val.toLowerCase() === name.toLowerCase());
+  const wanted = normalizeGenreName(name);
+  const entry = Object.entries(genreMap).find(([_, val]) => normalizeGenreName(val) === wanted);
   return entry ? parseInt(entry[0]) : undefined;
 };
 
@@ -889,7 +1233,7 @@ export const getMovieReleases = async (page: number = 1): Promise<TMDBResponse> 
   const today = new Date().toISOString().split('T')[0];
   const providers = "8|119|337|1899|350|531|307";
   const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&primary_release_date.gte=${oneYearAgo}&primary_release_date.lte=${today}&vote_count.gte=5&include_adult=false&with_watch_providers=${providers}&watch_region=BR&page=${page}`;
+  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&primary_release_date.gte=${oneYearAgo}&primary_release_date.lte=${today}&include_adult=false&with_watch_providers=${providers}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
@@ -897,7 +1241,7 @@ export const getSeriesReleases = async (page: number = 1): Promise<TMDBResponse>
   const today = new Date().toISOString().split('T')[0];
   const providers = "8|119|337|1899|350|531|307";
   const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&first_air_date.gte=${oneYearAgo}&first_air_date.lte=${today}&vote_count.gte=3&include_adult=false&with_watch_providers=${providers}&watch_region=BR&page=${page}`;
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&first_air_date.gte=${oneYearAgo}&first_air_date.lte=${today}&include_adult=false&with_watch_providers=${providers}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
@@ -907,14 +1251,14 @@ export const getSeriesReleases = async (page: number = 1): Promise<TMDBResponse>
 export const getMovieReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
   const today = new Date().toISOString().split('T')[0];
   const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=primary_release_date.desc&primary_release_date.gte=${sixMonthsAgo}&primary_release_date.lte=${today}&vote_count.gte=5&include_adult=false&page=${page}`;
+  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=primary_release_date.desc&primary_release_date.gte=${sixMonthsAgo}&primary_release_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const getSeriesReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
   const today = new Date().toISOString().split('T')[0];
   const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=first_air_date.desc&first_air_date.gte=${sixMonthsAgo}&first_air_date.lte=${today}&vote_count.gte=3&include_adult=false&page=${page}`;
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=first_air_date.desc&first_air_date.gte=${sixMonthsAgo}&first_air_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
@@ -924,53 +1268,60 @@ export const getSeriesReleasesByDate = async (page: number = 1): Promise<TMDBRes
 export const getSeriesRecentEpisodes = async (page: number = 1): Promise<TMDBResponse> => {
   const today = new Date().toISOString().split('T')[0];
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&air_date.gte=${ninetyDaysAgo}&air_date.lte=${today}&vote_count.gte=10&include_adult=false&page=${page}`;
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&air_date.gte=${ninetyDaysAgo}&air_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const getAnimes = async (page: number = 1): Promise<TMDBResponse> => {
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_genres=16&with_original_language=ja&vote_count.gte=20&include_adult=false`;
-  return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+  return fetchTwoTmdbPages(async (pg) => {
+    const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_genres=16&with_original_language=ja&include_adult=false`;
+    return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+  }, page);
 };
 
 export const getDoramas = async (page: number = 1): Promise<TMDBResponse> => {
   // Streaming providers no Brasil: Netflix (8), Prime Video (119), Disney+ (337), Max (1899), Rakuten Viki (344), Apple TV+ (350), Globoplay (307), Paramount+ (531)
   const streamingProvidersBR = '8|119|337|1899|344|350|307|531|619';
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_origin_country=KR&with_watch_providers=${streamingProvidersBR}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&vote_count.gte=5&include_adult=false`;
-  const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
-  
-  // Fallback se a consulta com watch_providers retornar poucos itens
-  if (!res.results || res.results.length === 0) {
-    const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_origin_country=KR&with_genres=18&vote_count.gte=20&include_adult=false`;
-    return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
-  }
-  return res;
+  return fetchTwoTmdbPages(async (pg) => {
+    const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_origin_country=KR&with_watch_providers=${streamingProvidersBR}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&include_adult=false`;
+    const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+    // Fallback se a consulta com watch_providers retornar poucos itens
+    if (!res.results || res.results.length === 0) {
+      const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_origin_country=KR&with_genres=18&include_adult=false`;
+      return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
+    }
+    return res;
+  }, page);
 };
 
 /**
  * Busca conteúdos familiares e infantis (Animação + Família) para a Área Kids
  */
 export const getKidsContent = async (page: number = 1): Promise<TMDBResponse> => {
-  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_genres=16,10751&without_genres=27,80,53,10752,99&without_original_language=ja,ko,zh&include_adult=false&vote_count.gte=10`;
-  const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
-  if (!res.results || res.results.length === 0) {
-    const fallbackUrl = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_genres=16,10751&without_genres=27,80,53,10752,99&without_original_language=ja,ko,zh&include_adult=false&vote_count.gte=5`;
-    return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
-  }
-  return res;
+  return fetchTwoTmdbPages(async (pg) => {
+    const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_genres=16,10751&without_genres=27,80,53,10752,99&without_original_language=ja,ko,zh&include_adult=false`;
+    const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+    if (!res.results || res.results.length === 0) {
+      const fallbackUrl = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_genres=16,10751&without_genres=27,80,53,10752,99&without_original_language=ja,ko,zh&include_adult=false`;
+      return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
+    }
+    return res;
+  }, page);
 };
 
 /**
  * Busca séries e desenhos animados infantis para a Área Kids
  */
 export const getKidsSeries = async (page: number = 1): Promise<TMDBResponse> => {
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_genres=10762&without_genres=18,80,27,10768,99,10759&without_original_language=ja,ko,zh&include_adult=false&vote_count.gte=2`;
-  const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
-  if (!res.results || res.results.length === 0) {
-    const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_genres=10762&without_genres=18,80,27,10768,99,10759&without_original_language=ja,ko,zh&include_adult=false&vote_count.gte=1`;
-    return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
-  }
-  return res;
+  return fetchTwoTmdbPages(async (pg) => {
+    const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_genres=10762&without_genres=18,80,27,10768,99,10759&without_original_language=ja,ko,zh&include_adult=false`;
+    const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
+    if (!res.results || res.results.length === 0) {
+      const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${pg}&with_genres=10762&without_genres=18,80,27,10768,99,10759&without_original_language=ja,ko,zh&include_adult=false`;
+      return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
+    }
+    return res;
+  }, page);
 };
 
 // Seed verificada diretamente no dataset TMDB: 1862 ("coming out").
@@ -1153,10 +1504,10 @@ export const resolveLgbtKeywordIds = async (): Promise<number[]> => {
 export const getLgbtMovies = async (page: number = 1): Promise<TMDBResponse> => {
   const keywordIds = await resolveLgbtKeywordIds();
   const withKeywords = keywordIds.join('|');
-  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false&vote_count.gte=5`;
+  const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false`;
   const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
   if (!res.results || res.results.length === 0) {
-    const fallbackUrl = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false&vote_count.gte=1`;
+    const fallbackUrl = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false`;
     return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
   }
   return res;
@@ -1168,10 +1519,10 @@ export const getLgbtMovies = async (page: number = 1): Promise<TMDBResponse> => 
 export const getLgbtSeries = async (page: number = 1): Promise<TMDBResponse> => {
   const keywordIds = await resolveLgbtKeywordIds();
   const withKeywords = keywordIds.join('|');
-  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false&vote_count.gte=5`;
+  const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false`;
   const res = await fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
   if (!res.results || res.results.length === 0) {
-    const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false&vote_count.gte=1`;
+    const fallbackUrl = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&page=${page}&with_keywords=${withKeywords}&include_adult=false`;
     return fetchTmdbSafe<TMDBResponse>(fallbackUrl, DEFAULT_EMPTY_RESPONSE);
   }
   return res;

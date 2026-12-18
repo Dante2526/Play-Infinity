@@ -50,6 +50,9 @@ export function preferredServerStorageKey(tmdbId: string | number, isSeries: boo
 export interface SelectableServerItem {
   key: string;
   internalOnly?: boolean;
+  badge?: string;
+  /** Evidência de conteúdo anotada pelo seletor (filterServersWithContent). */
+  contentEvidence?: ServerContentEvidence;
 }
 
 /**
@@ -208,21 +211,21 @@ export function resolveVerifiedHints<H extends ServerContentHint>(
 }
 
 /**
- * Seletor de servidores mostrando SÓ quem tem o conteúdo do título/episódio
- * atual: o ativo sempre aparece; os demais precisam de evidência — hint de
- * catálogo `listed=true` ou probe `available`. `unavailable` confirmado sai
- * (mesmo listado: não reproduz agora), desconhecido sem hint sai, e
- * `internalOnly` (StreamTape) APARECE quando há evidência de conteúdo —
- * internalOnly só esconde sem evidência.
+ * Seletor de servidores com a MESMA evidência da cascata de fallback
+ * (regra do dono: a reserva aparece junto na lista): confirmado entra
+ * normal; inconclusivo (probe busy/timeout/expirado) entra MARCADO
+ * "Não confirmado" no badge — antes a cascata tentava o inconclusivo
+ * que o seletor escondia, e o usuário não via nem podia escolher a
+ * reserva que o fallback usaria. Ausente confirmado e não-sondado
+ * ficam fora; o ativo sempre aparece (está reproduzindo = prova) e
+ * `internalOnly` (StreamTape) aparece quando há evidência.
  *
- * Guarda sem-evidência: só mantém o comportamento histórico de
- * filterVisibleServers quando NÃO há evidência nenhuma (nenhum hint
- * listed true/false nem health available/unavailable — ex.: falha de
- * rede nos candidates), pra não esconder tudo por falta de informação.
- * Havendo evidência, NUNCA volta à lista completa (regra do dono):
- * se o filtro esvaziar (ativo fora da lista e ninguém confirmado),
- * devolve vazio e a UI mostra "nenhum confirmado", não sem-conteúdo.
- * Ordem preservada.
+ * Guarda sem-evidência NOMEADA: sem evidência nenhuma (candidates/
+ * probes falharam por rede), a lista completa histórica volta, mas
+ * cada servidor não-ativo vai marcado "Não confirmado" — lista cega
+ * nunca se apresenta como lista verificada. Havendo evidência, NUNCA
+ * volta à lista completa: se o filtro esvaziar, devolve vazio e a UI
+ * mostra "nenhum confirmado". Ordem preservada.
  */
 export function filterServersWithContent<T extends SelectableServerItem>(
   servers: readonly T[],
@@ -230,11 +233,40 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
 ): T[] {
-  if (!hasAnyServerContentEvidence(hints, health)) return filterVisibleServers(servers, activeKey);
-  return servers.filter((server) => {
-    if (server.key === activeKey) return true;
-    return serverContentEvidence(server.key, hints, health) === 'confirmed';
-  });
+  const markUnconfirmed = (server: T, evidence: ServerContentEvidence): T => {
+    if (server.key === activeKey || evidence === 'confirmed') {
+      return { ...server, contentEvidence: server.key === activeKey ? 'confirmed' : evidence };
+    }
+    const badge = server.badge && !/não confirmado/i.test(server.badge)
+      ? `${server.badge} • Não confirmado`
+      : server.badge || 'Não confirmado';
+    return { ...server, badge, contentEvidence: evidence };
+  };
+  if (!hasAnyServerContentEvidence(hints, health)) {
+    // Mesma lista da cascata: unknown-only (inconclusivo) entra na
+    // cascata, então o internalOnly (StreamTape) inconclusivo também
+    // aparece no seletor marcado — nunca servidor fantasma só no
+    // fallback. Sem evidência alguma dele, segue oculto.
+    return servers
+      .filter((server) =>
+        !server.internalOnly || server.key === activeKey ||
+        serverContentEvidence(server.key, hints, health) === 'inconclusive')
+      .map((server) =>
+        markUnconfirmed(server, serverContentEvidence(server.key, hints, health)),
+      );
+  }
+  const visible: T[] = [];
+  for (const server of servers) {
+    if (server.key === activeKey) {
+      visible.push(markUnconfirmed(server, 'confirmed'));
+      continue;
+    }
+    const evidence = serverContentEvidence(server.key, hints, health);
+    if (evidence === 'confirmed' || evidence === 'inconclusive') {
+      visible.push(markUnconfirmed(server, evidence));
+    }
+  }
+  return visible;
 }
 
 export interface EpisodeItem {

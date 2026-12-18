@@ -59,6 +59,43 @@ export function readHomeReleases(type: ReleaseType): TMDBItem[] {
   return [];
 }
 
+/** Data efetiva de lançamento p/ ordenação da fileira. */
+export function homeReleaseDateValue(
+  item: TMDBItem,
+  type: ReleaseType,
+  source: number | undefined,
+  recentEpisodesSource: number,
+  now: number,
+): number {
+  const raw = Date.parse((type === 'movie' ? item.release_date : item.first_air_date) || '');
+  const date = Number.isFinite(raw) ? raw : 0;
+  // Temporada nova de série antiga: a estreia original é velha, mas o
+  // episódio recente (janela de 90 dias da fonte) é o lançamento.
+  if (type === 'tv' && source !== undefined && source >= recentEpisodesSource && recentEpisodesSource >= 0) {
+    return Math.max(date, now - 90 * 24 * 60 * 60 * 1000);
+  }
+  return date;
+}
+
+/**
+ * Ordem da fileira "Lançamentos": data de estreia primeiro,
+ * popularidade só desempata. Antes valia a ordem dos candidatos
+ * (fontes de popularidade primeiro) e lançamento de ontem ficava
+ * atrás de popular de meses atrás.
+ */
+export function sortHomeReleases(
+  items: TMDBItem[],
+  type: ReleaseType,
+  sourceById: Map<number, number> = new Map(),
+  recentEpisodesSource = -1,
+  now = Date.now(),
+): TMDBItem[] {
+  return [...items].sort((a, b) =>
+    homeReleaseDateValue(b, type, sourceById.get(b.id), recentEpisodesSource, now)
+    - homeReleaseDateValue(a, type, sourceById.get(a.id), recentEpisodesSource, now)
+    || (b.popularity || 0) - (a.popularity || 0));
+}
+
 export function saveHomeReleases(type: ReleaseType, items: TMDBItem[]) {
   if (!items.length) return;
   try { localStorage.setItem(storageKey(type), JSON.stringify({ savedAt: Date.now(), items })); } catch { /* Keep the in-memory list. */ }
@@ -114,7 +151,7 @@ async function confirmViaLookup(item: TMDBItem, type: ReleaseType, target: Seaso
     const available = lookupResponseHasSource(data);
     if (available) {
       const hint = normalizeAudioHint(data?.audio ?? data?.audioHint);
-      if (hint) { item.audioHint = hint; rememberAudioHint(type, item.id, hint); }
+      if (hint) { item.audioHint = hint; item.audioHintAt = Date.now(); rememberAudioHint(type, item.id, hint); }
     }
     return available;
   } catch { return null; }
@@ -143,6 +180,7 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
   );
   if (!entries.length) throw new Error('No release metadata available');
   const candidates = entries.map((entry) => entry.item);
+  const sourceById = new Map(entries.map((entry) => [entry.item.id, entry.source]));
 
   const now = Date.now();
   const confirmed = new Set<number>();
@@ -155,7 +193,7 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
     if (!dead && (isMediaAvailable({ ...item, type }) || (cached?.available && cached.expires > now))) {
       confirmed.add(item.id);
       // Selo só de hint confirmado conhecido (snapshot/batch anterior).
-      if (!item.audioHint) item.audioHint = getAudioHint(item.id, type);
+      const freshHint = getAudioHint(item.id, type); if (freshHint) { item.audioHint = freshHint; item.audioHintAt = Date.now(); }
     }
     if (cached && !cached.available && cached.expires > now) negativeUntil.set(item.id, cached.expires);
     const attempt = lastAttempt.get(key);
@@ -164,10 +202,11 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
 
   const publish = (force = false) => {
     if (signal.aborted) return;
-    const items = candidates
-      .filter((item) => confirmed.has(item.id)
-        && !isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type }))
-      .slice(0, 20);
+    const items = sortHomeReleases(
+      candidates.filter((item) => confirmed.has(item.id)
+        && !isMediaConfirmedDead({ id: item.id, title: item.title || item.name, type })),
+      type, sourceById, recentEpisodesSource,
+    ).slice(0, 20);
     if (items.length) { saveHomeReleases(type, items); onUpdate(items); }
     // Fim do ciclo com confirmados que morreram: avisa vazio pra fileira
     // sair. Nada confirmado (falha transitória) NÃO esvazia a fileira boa.
@@ -209,7 +248,7 @@ export async function loadHomeReleases(type: ReleaseType, signal: AbortSignal, o
       item.releaseSeason = target.season;
       item.releaseEpisode = target.episode;
     }
-    if (audio) { item.audioHint = audio; rememberAudioHint(type, item.id, audio); }
+    if (audio) { item.audioHint = audio; item.audioHintAt = Date.now(); rememberAudioHint(type, item.id, audio); }
     confirmed.add(item.id);
   };
 

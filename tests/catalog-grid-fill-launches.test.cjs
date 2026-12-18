@@ -11,19 +11,7 @@ const root = path.resolve(__dirname, '..');
 let paging;
 
 before(async () => {
-  const entry = 'src/services/catalogPaging';
-  try {
-    const esbuild = require('esbuild');
-    const out = await esbuild.build({
-      stdin: { contents: `export * from './${entry}';`, resolveDir: root, loader: 'ts' },
-      bundle: true, platform: 'node', format: 'cjs', write: false,
-    });
-    const mod = { exports: {} };
-    new Function('module', 'exports', out.outputFiles[0].text)(mod, mod.exports);
-    paging = mod.exports;
-  } catch {
-    paging = await import(pathToFileURL(path.join(root, `${entry}.ts`)).href);
-  }
+  paging = await import(pathToFileURL(path.join(root, 'src/services/catalogPaging.ts')).href);
 });
 
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -35,15 +23,12 @@ test('página da UI consome bloco fixo de páginas TMDB sem sobrepor a seguinte'
   assert.equal(paging.catalogTotalPages(0), 1);
 });
 
-test('merge completa 20 visíveis mesmo com filtro derrubando 60% e deduplica', () => {
+test('merge deduplica sem cortar (corte fazia título pular de página)', () => {
   const page = (start) => Array.from({ length: 8 }, (_, i) => ({ id: start + i }));
   const merged = paging.mergeCatalogPage([page(1), page(9), page(1)], (i) => `movie-${i.id}`);
   assert.equal(merged.length, 16);
   const full = paging.mergeCatalogPage([page(1), page(9), page(17)], (i) => `movie-${i.id}`);
-  assert.equal(full.length, paging.CATALOG_PAGE_SIZE);
-  assert.equal(full.length % 5, 0);
-  assert.equal(full.length % 4, 0);
-  assert.equal(full.length % 2, 0);
+  assert.equal(full.length, 24);
 });
 
 test('interleave não deixa séries engolirem filmes no corte', () => {
@@ -54,13 +39,13 @@ test('interleave não deixa séries engolirem filmes no corte', () => {
 test('catálogo geral e provider abrem nos lançamentos e usam a paginação cheia', () => {
   const global = read('src/pages/GlobalCatalogPage.tsx');
   assert.match(global, /useState<string>\(LAUNCHES_YEAR_LABEL\)/);
-  assert.match(global, /tmdbPagesForCatalogPage\(effectivePage\)/);
-  assert.match(global, /catalogTotalPages\(res\.total_pages/);
+  assert.match(global, /new CatalogPager/);
+  assert.match(global, /slice\.totalPages/);
 
   const provider = read('src/pages/ProviderPage.tsx');
   assert.match(provider, /useState<[^>]+>\('first_air_date\.desc'\)/);
   assert.match(provider, /Lançamentos ✨/);
-  assert.match(provider, /tmdbPagesForCatalogPage\(effectivePage\)/);
+  assert.match(provider, /new CatalogPager/);
   assert.match(provider, /interleaveCatalogBlocks/);
 
   const tmdb = read('src/services/tmdb.ts');

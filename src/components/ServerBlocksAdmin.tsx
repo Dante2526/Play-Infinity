@@ -443,20 +443,20 @@ export function ServerBlocksAdmin() {
 
       {/* Mensagens de Sucesso ou Erro */}
       {success && (
-        <div className="flex items-center gap-2 p-3.5 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl text-emerald-300 text-sm animate-fade-in">
+        <div className="flex items-center gap-2 p-3.5 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl text-emerald-300 text-sm pi-admin-toast-in">
           <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" />
           <span>{success}</span>
         </div>
       )}
       {error && (
-        <div className="flex items-center gap-2 p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-red-300 text-sm animate-fade-in">
+        <div className="flex items-center gap-2 p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-red-300 text-sm pi-admin-toast-error">
           <AlertCircle className="w-5 h-5 shrink-0 text-red-400" />
           <span>{error}</span>
         </div>
       )}
 
       {/* CARD PRINCIPAL: Adicionar Novo Bloqueio */}
-      <div className="bg-[#1c1c1e]/70 border border-white/10 backdrop-blur-xl rounded-[28px] p-5 sm:p-6 space-y-6 shadow-2xl">
+      <div className={`bg-[#1c1c1e]/70 border border-white/10 backdrop-blur-xl rounded-[28px] p-5 sm:p-6 space-y-6 shadow-2xl ${success ? "pi-admin-block-slam" : ""}`}>
         <div className="flex items-center justify-between border-b border-white/5 pb-4">
           <div className="flex items-center gap-2.5">
             <span className="flex h-2.5 w-2.5 rounded-full bg-orange-500"></span>
@@ -793,7 +793,7 @@ export function ServerBlocksAdmin() {
             {[1, 2, 3].map((i) => (
               <div
                 key={i}
-                className="border border-white/10 rounded-2xl overflow-hidden bg-black/20 motion-safe:animate-pulse"
+                className="border border-white/10 rounded-2xl overflow-hidden bg-black/20 pi-admin-skeleton"
               >
                 <div className="bg-white/5 px-4 py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -826,7 +826,7 @@ export function ServerBlocksAdmin() {
               return (
                 <div
                   key={tmdbId}
-                  className="border border-white/10 rounded-2xl overflow-hidden bg-black/20"
+                  className="border border-white/10 rounded-2xl overflow-hidden bg-black/20 pi-admin-row-in"
                 >
                   {/* Cabeçalho do Grupo (Filme / Série) */}
                   <div className="bg-white/5 px-4 py-3 flex items-center justify-between gap-3">

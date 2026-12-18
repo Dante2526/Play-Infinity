@@ -1,11 +1,22 @@
 // Paginação das grades de catálogo (Filmes/Séries/Provider).
 //
 // O TMDB devolve 20 títulos por página, mas os filtros locais
-// (arte, fonte confirmada) derrubam parte deles — a página chegava
-// com 8 itens numa grade de 5 colunas e sobravam 2 buracos na
-// segunda fileira. Cada página da UI consome um bloco fixo de
-// páginas do TMDB, filtra, deduplica e corta em 20 visíveis:
-// 20 fecha fileiras em todos os breakpoints (2/4/5 colunas).
+// (arte, fonte confirmada, classificação kids) derrubam parte deles.
+// O modelo anterior consumia um bloco fixo de 3 páginas do TMDB por
+// página da UI, filtrava e CORTAVA em 20 visíveis: o excedente
+// filtrado era descartado e a página seguinte começava 3 páginas
+// depois — título confirmado simplesmente pulava da grade. Na união
+// provider+network (séries do Provider) o mesmo título ainda
+// reaparecia em páginas diferentes da UI, porque cada consulta o
+// posicionava numa página distinta.
+//
+// Modelo atual: cursor com sobra. O pager consome páginas do TMDB
+// em ordem (lotes paralelos de 3, anexados na ordem da página),
+// deduplica contra TUDO que já entrou no buffer e serve páginas da
+// UI de 20 a partir do buffer. O que sobra de um lote fica para a
+// próxima página — nada pula, nada duplica entre páginas. Página
+// vazia/429 no meio do lote não descarta as vizinhas: o cursor
+// avança e continua buscando até encher a página ou esgotar.
 export const CATALOG_PAGE_SIZE = 20;
 export const TMDB_PAGES_PER_CATALOG_PAGE = 3;
 
@@ -21,7 +32,11 @@ export function catalogTotalPages(tmdbTotalPages: number): number {
   return Math.max(1, Math.ceil(Math.min(total, 500) / TMDB_PAGES_PER_CATALOG_PAGE));
 }
 
-/** Junta os blocos já filtrados, deduplica por chave e corta no tamanho da grade. */
+/**
+ * Junta os blocos já filtrados e deduplica por chave, SEM cortar:
+ * cortar aqui era o que fazia título confirmado pular de página.
+ * Quem pagina é o CatalogPager (cursor com sobra).
+ */
 export function mergeCatalogPage<T>(blocks: T[][], keyOf: (item: T) => string): T[] {
   const seen = new Set<string>();
   const merged: T[] = [];
@@ -31,10 +46,180 @@ export function mergeCatalogPage<T>(blocks: T[][], keyOf: (item: T) => string): 
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(item);
-      if (merged.length >= CATALOG_PAGE_SIZE) return merged;
     }
   }
   return merged;
+}
+
+export interface CatalogTmdbPage<T> {
+  items: T[];
+  totalPages?: number;
+  totalResults?: number;
+  /** Falha transitória (rede/429/TMDB fora): NÃO é ausência. O cursor
+   *  não avança sobre ela e a próxima chamada tenta a mesma página. */
+  failed?: boolean;
+}
+
+export interface CatalogPageSlice<T> {
+  items: T[];
+  /** Exato quando esgotado; estimativa (piso) enquanto há cursor. */
+  totalPages: number;
+  totalResults: number;
+  exhausted: boolean;
+  /** Buffer ainda não encheu a página pedida (falha ou teto de varredura). */
+  incomplete: boolean;
+  /** Páginas da UI já preenchidas pelo buffer (salto além volta pra cá). */
+  filledPages: number;
+}
+
+/**
+ * Totais de um lote de páginas: o melhor (maior) entre as páginas,
+ * não o da primeira — página 1 vazia/429 com total 0 não pode
+ * apagar o total real que as páginas 2-3 trouxeram.
+ */
+export function bestCatalogTotals<T>(
+  pages: Array<CatalogTmdbPage<T> | null | undefined>,
+): { totalPages: number; totalResults: number } {
+  let totalPages = 0;
+  let totalResults = 0;
+  for (const page of pages) {
+    if (!page) continue;
+    totalPages = Math.max(totalPages, Math.floor(page.totalPages || 0));
+    totalResults = Math.max(totalResults, Math.floor(page.totalResults || 0));
+  }
+  return { totalPages, totalResults };
+}
+
+export class CatalogPager<T> {
+  buffer: T[] = [];
+  seen = new Set<string>();
+  nextTmdbPage = 1;
+  tmdbTotalPages = 0;
+  totalResults = 0;
+  exhausted = false;
+  inflight: Promise<CatalogPageSlice<T>> | null = null;
+  fetchTmdbPage: (page: number) => Promise<CatalogTmdbPage<T>>;
+  keyOf: (item: T) => string;
+  options: { pageSize?: number; batchPages?: number; maxPagesPerCall?: number };
+
+  constructor(
+    fetchTmdbPage: (page: number) => Promise<CatalogTmdbPage<T>>,
+    keyOf: (item: T) => string,
+    options: { pageSize?: number; batchPages?: number; maxPagesPerCall?: number } = {},
+  ) {
+    this.fetchTmdbPage = fetchTmdbPage;
+    this.keyOf = keyOf;
+    this.options = options;
+  }
+
+  /**
+   * Snapshot de disponibilidade novo no MESMO recorte: preserva o
+   * buffer (página >1 não esvazia esperando re-varredura), poda o que
+   * morreu e re-varre do início p/ título recém-confirmado entrar —
+   * dedupe contra o buffer impede duplicar.
+   */
+  revalidate(
+    fetchTmdbPage: (page: number) => Promise<CatalogTmdbPage<T>>,
+    retain?: (item: T) => boolean,
+  ): void {
+    this.fetchTmdbPage = fetchTmdbPage;
+    if (retain) this.buffer = this.buffer.filter(retain);
+    this.seen = new Set(this.buffer.map((item) => this.keyOf(item)));
+    this.nextTmdbPage = 1;
+    this.exhausted = false;
+  }
+
+  get pageSize(): number {
+    return Math.max(1, this.options.pageSize || CATALOG_PAGE_SIZE);
+  }
+
+  /** Serializa chamadas: duas páginas pedidas juntas não duplicam fetch. */
+  getPage(uiPage: number): Promise<CatalogPageSlice<T>> {
+    const run = () => this.loadPage(uiPage);
+    const result = this.inflight ? this.inflight.then(run, run) : run();
+    this.inflight = result.catch(() => undefined as never);
+    return result;
+  }
+
+  async loadPage(uiPage: number): Promise<CatalogPageSlice<T>> {
+    const page = Math.max(1, Math.floor(uiPage) || 1);
+    const need = page * this.pageSize;
+    const batchPages = Math.max(1, this.options.batchPages || TMDB_PAGES_PER_CATALOG_PAGE);
+    // Teto de varredura por chamada: filtro pesado (kids) pode exigir
+    // muitas páginas do TMDB p/ encher 20; sem teto a grade travaria
+    // buscando. O cursor guarda a posição — a próxima página continua
+    // de onde parou, sem pular nem repetir.
+    // Salto de janela (página 1 -> 7) precisa varrer proporcional:
+    // teto fixo de 9 devolvia página vazia sem estar esgotado.
+    const maxScan = Math.max(
+      batchPages,
+      this.options.maxPagesPerCall || Math.min(60, Math.max(9, page * batchPages)),
+    );
+    let scanned = 0;
+
+    while (this.buffer.length < need && !this.exhausted && scanned < maxScan) {
+      const remaining = this.tmdbTotalPages > 0
+        ? this.tmdbTotalPages - this.nextTmdbPage + 1
+        : batchPages;
+      if (remaining <= 0) {
+        this.exhausted = true;
+        break;
+      }
+      const batchSize = Math.min(batchPages, maxScan - scanned, remaining);
+      const pageNumbers = Array.from({ length: batchSize }, (_, i) => this.nextTmdbPage + i);
+      // Página que falha (429/rede) vira página vazia do lote, sem
+      // derrubar as vizinhas boas nem travar o cursor nela.
+      const results = await Promise.all(pageNumbers.map(async (pg) => {
+        try {
+          return await this.fetchTmdbPage(pg);
+        } catch {
+          return { items: [], failed: true } as CatalogTmdbPage<T>;
+        }
+      }));
+      // Falha transitória não vira ausência nem pula título: só o
+      // prefixo bom do lote entra e o cursor para NA página que
+      // falhou (as vizinhas boas depois dela são re-buscadas na
+      // próxima chamada, na ordem). Sem total conhecido, lote vazio
+      // também não esgota — pode ser filtro local pesado.
+      const firstFailed = results.findIndex((r) => r?.failed);
+      const usable = firstFailed === -1 ? results : results.slice(0, firstFailed);
+      const totals = bestCatalogTotals(usable);
+      if (totals.totalPages > 0) {
+        this.tmdbTotalPages = Math.max(this.tmdbTotalPages, Math.min(totals.totalPages, 500));
+      }
+      if (totals.totalResults > 0) {
+        this.totalResults = Math.max(this.totalResults, totals.totalResults);
+      }
+      for (const result of usable) {
+        for (const item of result?.items || []) {
+          const key = this.keyOf(item);
+          if (this.seen.has(key)) continue;
+          this.seen.add(key);
+          this.buffer.push(item);
+        }
+      }
+      this.nextTmdbPage += usable.length;
+      scanned += usable.length;
+      if (this.tmdbTotalPages > 0 && this.nextTmdbPage > this.tmdbTotalPages) {
+        this.exhausted = true;
+      }
+      if (firstFailed !== -1) break; // tenta a mesma página na próxima chamada
+    }
+
+    const start = (page - 1) * this.pageSize;
+    const items = this.buffer.slice(start, start + this.pageSize);
+    const totalPages = this.exhausted
+      ? Math.max(1, Math.ceil(this.buffer.length / this.pageSize))
+      : Math.max(page, catalogTotalPages(this.tmdbTotalPages));
+    return {
+      items,
+      totalPages,
+      totalResults: this.totalResults,
+      exhausted: this.exhausted,
+      incomplete: !this.exhausted && this.buffer.length < need,
+      filledPages: Math.floor(this.buffer.length / this.pageSize),
+    };
+  }
 }
 
 /**

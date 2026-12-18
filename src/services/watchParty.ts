@@ -117,7 +117,8 @@ export async function currentPartyUser(): Promise<{ uid: string; name: string }>
  */
 let partyRateUnsupported = false;
 function stateWithoutRate(state: WatchPartyPlaybackState): WatchPartyPlaybackState {
-  const { playbackRate: _rate, ...rest } = state;
+  // Regras antigas também não conhecem buffering: degrada os dois.
+  const { playbackRate: _rate, buffering: _buffering, ...rest } = state;
   return rest;
 }
 
@@ -145,6 +146,7 @@ export async function createWatchRoom(input: {
     episode: Math.max(1, input.local.episode || 1),
     serverKey: input.local.serverKey || "",
     playbackRate: normalizePartyPlaybackRate(input.local.playbackRate),
+    ...(input.local.buffering ? { buffering: true } : {}),
     updatedAtMs: nowMs,
   };
   // Colisão de código (praticamente impossível) cai em update negado

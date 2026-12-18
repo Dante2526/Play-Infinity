@@ -1,35 +1,97 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { searchMulti, formatImageUrl, formatResponsiveBackdropUrl, getGenreNames, type TMDBItem } from './tmdb';
-import { getAudioHint, isMediaConfirmedDead, rememberAudioHint, type CatalogItem } from '../utils/mediaUtils';
-import { lookupResponseHasSource, normalizeAudioHint, parsePlayableBatch } from './availabilityHints';
+import { searchMultiOutcome, formatImageUrl, formatResponsiveBackdropUrl, getGenreNames, type TMDBItem } from './tmdb';
+import {
+  classifyAnimeDorama, getAudioHint, isKidsSafe, isMediaConfirmedDead,
+  rememberAudioHint, WATCHPLAY_ANIME_IDS, WATCHPLAY_DORAMA_IDS, type CatalogItem,
+} from '../utils/mediaUtils';
+import { extractTmdbCertification, isAllowedForKids, knownKidsCertificationAge } from './profileScope';
+import { lookupResponseHasSource, normalizeAudioHint, parsePlayableBatch, recentSeasonTarget } from './availabilityHints';
 
 const confirmed = new Map<string, number>();
+/** Classificação conhecida por título (kids): positivo e negativo com
+ *  TTL — sem isso toda busca kids re-sondava os mesmos detalhes. */
+const certificationCache = new Map<string, { certification: string | null; expiresAt: number }>();
 export const catalogSearchKey = (item: Pick<CatalogItem, 'id' | 'type'>) => `${item.type === 'movie' ? 'movie' : 'tv'}:${item.id}`;
 export const normalizeCatalogSearch = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const apiBase = getApiBaseUrl;
 
+const isGenericStockImage = (url?: string | null) =>
+  !url || url.includes('images.unsplash.com');
+
 function formatResult(item: TMDBItem): CatalogItem {
   const tv = item.media_type === 'tv' || (!item.media_type && !!(item.name && !item.title));
+  // Sem capa no TMDB = sem capa (placeholder honesto na UI), nunca foto
+  // genérica de banco de imagem fingindo ser o pôster do título.
   const poster = item.poster_path
     ? formatImageUrl(item.poster_path, 'w500')
-    : formatImageUrl(item.backdrop_path, 'w780');
+    : item.backdrop_path
+      ? formatImageUrl(item.backdrop_path, 'w780')
+      : '';
+  const releaseDate = item.release_date || item.first_air_date || undefined;
+  const flags = classifyAnimeDorama({
+    type: tv ? 'series' : 'movie',
+    genre_ids: item.genre_ids || [],
+    original_language: item.original_language,
+    origin_country: item.origin_country,
+  });
   return {
     id: item.id, tmdbId: item.id, title: item.title || item.name || 'Sem título',
+    originalTitle: item.original_title || item.original_name || undefined,
     imageUrl: poster, posterUrl: poster,
-    backdropUrl: formatResponsiveBackdropUrl(item.backdrop_path || item.poster_path),
+    backdropUrl: item.backdrop_path || item.poster_path
+      ? formatResponsiveBackdropUrl(item.backdrop_path || item.poster_path)
+      : '',
     type: tv ? 'series' : 'movie', genres: getGenreNames(item.genre_ids || []),
-    synopsis: item.overview || 'Sem sinopse disponível em português.',
-    year: parseInt((item.release_date || item.first_air_date || '').slice(0, 4)) || undefined,
+    synopsis: item.overview || '',
+    year: parseInt((releaseDate || '').slice(0, 4)) || undefined,
+    releaseDate,
     // Sem voto no TMDB = sem nota. Antes virava '14' (classificação
     // inventada exibida como nota) e match 70-99 inventado.
     rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : undefined,
     duration: tv ? 'Série' : 'Filme',
     adult: item.adult === true,
-    original_language: (item as any).original_language,
+    original_language: item.original_language,
     genre_ids: item.genre_ids || [],
-    isAnime: (item.genre_ids || []).includes(16) && (item as any).original_language === 'ja',
+    isAnime: flags.isAnime || WATCHPLAY_ANIME_IDS.includes(item.id),
+    isDorama: flags.isDorama || WATCHPLAY_DORAMA_IDS.includes(item.id),
     playerUrl: tv ? `https://v1.watchplay.shop/tvshow/${item.id}/1/1` : `https://v1.watchplay.shop/movie/${item.id}`,
   };
+}
+
+/** Completa o item local com metadados do TMDB que faltam nele (capa
+ *  real no lugar de foto genérica, idioma/gêneros p/ gate kids, flags). */
+function fillMissingMetadata(target: CatalogItem, incoming: CatalogItem): void {
+  if (isGenericStockImage(target.posterUrl || target.imageUrl) && incoming.posterUrl) {
+    target.posterUrl = incoming.posterUrl;
+    target.imageUrl = incoming.imageUrl;
+  }
+  if (isGenericStockImage(target.backdropUrl) && incoming.backdropUrl) target.backdropUrl = incoming.backdropUrl;
+  if (!target.synopsis && incoming.synopsis) target.synopsis = incoming.synopsis;
+  if (!target.year && incoming.year) target.year = incoming.year;
+  if (!target.releaseDate && incoming.releaseDate) target.releaseDate = incoming.releaseDate;
+  if (!target.originalTitle && incoming.originalTitle) target.originalTitle = incoming.originalTitle;
+  if (!target.rating && incoming.rating) target.rating = incoming.rating;
+  if ((!target.genres || target.genres.length === 0) && incoming.genres?.length) target.genres = incoming.genres;
+  if ((!target.genre_ids || target.genre_ids.length === 0) && incoming.genre_ids?.length) target.genre_ids = incoming.genre_ids;
+  if (!target.original_language && incoming.original_language) target.original_language = incoming.original_language;
+  if (target.adult === undefined && incoming.adult !== undefined) target.adult = incoming.adult;
+  if (!target.isAnime && incoming.isAnime) target.isAnime = true;
+  if (!target.isDorama && incoming.isDorama) target.isDorama = true;
+}
+
+export interface CatalogSearchOptions {
+  /** Perfil criança: só publica com classificação conhecida ≤12;
+   *  candidato confirmado sem classificação é enriquecido (detalhes
+   *  TMDB em lote/cache) em vez de sumir — a regra não afrouxa. */
+  kidsProfile?: boolean;
+  /** true enquanto confirmação/enriquecimento roda; false ao assentar. */
+  onPendingChange?: (pending: boolean) => void;
+}
+
+export interface CatalogSearchOutcome {
+  /** Deadline estourou com candidato ainda não confirmado: a UI mostra
+   *  "verificando/não foi possível confirmar", não "nenhum título". */
+  incomplete: boolean;
 }
 
 /** Batch probes only cover part of the catalogue. Their negative result must
@@ -37,64 +99,67 @@ function formatResult(item: TMDBItem): CatalogItem {
 export async function searchCatalog(
   query: string, local: CatalogItem[], signal: AbortSignal,
   onUpdate: (items: CatalogItem[]) => void,
-  // Filtro da UI (tipo/anime/kids) aplicado ANTES do teto de 60: cortar
+  // Filtro da UI (tipo/anime) aplicado ANTES do teto de 60: cortar
   // primeiro e filtrar depois esvaziava a aba Séries/Animes quando os 60
-  // mais relevantes eram todos filmes (e o kids idem).
+  // mais relevantes eram todos filmes. Kids NÃO entra aqui: sem
+  // classificação o predicado matava o candidato antes do enriquecimento.
   predicate?: (item: CatalogItem) => boolean,
-): Promise<void> {
+  options?: CatalogSearchOptions,
+): Promise<CatalogSearchOutcome> {
+  const kidsProfile = options?.kidsProfile === true;
   const normalized = normalizeCatalogSearch(query);
-  if (!normalized || signal.aborted) return;
+  if (!normalized || signal.aborted) return { incomplete: false };
   const queryTokens = normalized.split(' ').filter(Boolean);
-  const localMatches = local.filter(item => {
-    if (isMediaConfirmedDead(item)) return false;
-    const title = normalizeCatalogSearch(item.title);
-    // Tokens fora de ordem também casam ("aranha homem"); antes só a
-    // frase contígua casava no snapshot local.
-    return title.includes(normalized) || queryTokens.every(token => title.includes(token));
-  });
-  // Metadata failure must not discard matching entries already in our catalogue.
-  let metadata: TMDBItem[] = [];
-  try { metadata = (await searchMulti(query)).results || []; } catch { /* Keep local matches. */ }
-  if (signal.aborted) return;
-  const candidates = new Map<string, CatalogItem>();
-  for (const item of [...localMatches, ...metadata.filter(item =>
-    (item.media_type === 'movie' || item.media_type === 'tv' || (!item.media_type && (item.title || item.name))) &&
-    Number.isInteger(item.id) && item.id > 0 && (item.title || item.name)
-  ).map(formatResult)]) {
-    // Morto confirmado não ressuscita nem pelo cache de confirmação
-    // positivo (10 min) nem pelo snapshot local.
-    if (isMediaConfirmedDead(item)) continue;
-    if (predicate && !predicate(item)) continue;
-    const key = catalogSearchKey(item);
-    if (!candidates.has(key)) candidates.set(key, item);
-  }
-  // Relevância antes da origem: título exato do TMDB não fica atrás de
-  // substring qualquer do snapshot local. Empate mantém a ordem original
-  // (local primeiro, depois a ordem de popularidade do TMDB).
-  const relevance = (item: CatalogItem) => {
-    const title = normalizeCatalogSearch(item.title);
-    if (title === normalized) return 0;
-    if (title.startsWith(normalized)) return 1;
+
+  // Match local por prefixo de palavra (título e título original):
+  // substring crua casava "arte" dentro de "Quarteto" e escondia o
+  // título pelo nome original ("Spirited Away").
+  const titleMatches = (value?: string | null) => {
+    if (!value) return false;
+    const title = normalizeCatalogSearch(value);
+    if (!title) return false;
+    if (title === normalized || title.startsWith(normalized)) return true;
     const words = title.split(' ');
+    return queryTokens.every(token => words.some(word => word.startsWith(token)));
+  };
+  const relevanceOf = (title?: string | null) => {
+    if (!title) return 3;
+    const value = normalizeCatalogSearch(title);
+    if (value === normalized) return 0;
+    if (value.startsWith(normalized)) return 1;
+    const words = value.split(' ');
     // Consulta com espaço nunca é prefixo de uma palavra só: exige cada
     // token como prefixo de alguma palavra do título.
     if (queryTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
     return 3;
   };
-  const items = [...candidates.values()]
+  const relevance = (item: CatalogItem) =>
+    Math.min(relevanceOf(item.title), relevanceOf(item.originalTitle));
+
+  const localMatches = local.filter(item =>
+    !isMediaConfirmedDead(item) &&
+    (titleMatches(item.title) || titleMatches(item.originalTitle)) &&
+    (!predicate || predicate(item)),
+  );
+
+  // Estado mutável da busca: itens correntes + chaves confirmadas.
+  let items: CatalogItem[] = [...localMatches]
     .map((item, index) => ({ item, index, score: relevance(item) }))
     .sort((a, b) => a.score - b.score || a.index - b.index)
     .map(entry => entry.item)
-    // Teto de grade/confirmação: termo de 1-2 letras casava centenas de
-    // locais e renderizava a grade inteira de uma vez.
     .slice(0, 60);
-  for (const item of items) {
-    if (!item.audioHint) item.audioHint = getAudioHint(item.id, item.type) ?? undefined;
-  }
-  if (!items.length) { onUpdate([]); return; }
   const available = new Set(localMatches.map(catalogSearchKey));
-  for (const item of items) if ((confirmed.get(catalogSearchKey(item)) || 0) > Date.now()) available.add(catalogSearchKey(item));
-  const publish = () => { if (!signal.aborted) onUpdate(items.filter(item => available.has(catalogSearchKey(item)) && !isMediaConfirmedDead(item))); };
+
+  const kidsVisible = (item: CatalogItem) =>
+    !kidsProfile || (isAllowedForKids(item as any) && isKidsSafe(item as any));
+  const publish = () => {
+    if (!signal.aborted) {
+      onUpdate(items.filter(item =>
+        available.has(catalogSearchKey(item)) && !isMediaConfirmedDead(item) && kidsVisible(item)));
+    }
+  };
+  // Local já publica, sem esperar o TMDB: título do snapshot aparecia
+  // só depois das 3 páginas + confirmação.
   publish();
 
   const controller = new AbortController();
@@ -102,7 +167,8 @@ export async function searchCatalog(
   signal.addEventListener('abort', cancel, { once: true });
   if (signal.aborted) controller.abort();
   // This deadline also bounds the worker queue; late results never update the UI.
-  const timer = setTimeout(cancel, 15000);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; cancel(); }, 15000);
   const request = async (url: string, init?: RequestInit) => {
     const phase = new AbortController();
     const stop = () => phase.abort();
@@ -116,51 +182,200 @@ export async function searchCatalog(
     } catch { return null; }
     finally { clearTimeout(phaseTimer); controller.signal.removeEventListener('abort', stop); }
   };
-  const confirm = (item: CatalogItem, audio?: unknown) => {
-    if (controller.signal.aborted) return;
-    const hint = normalizeAudioHint(audio);
-    if (hint) {
-      item.audioHint = hint;
-      rememberAudioHint(item.type === 'movie' ? 'movie' : 'tv', item.id, hint);
-    }
-    const key = catalogSearchKey(item); available.add(key);
-    if (confirmed.size >= 1000) confirmed.delete(confirmed.keys().next().value!);
-    confirmed.set(key, Date.now() + 10 * 60 * 1000);
-  };
-  try {
-    // Preserve type: a movie and a series can legitimately share a TMDB number.
-    const unknown = items.filter(item => !available.has(catalogSearchKey(item)));
-    if (!unknown.length) return;
-    const batch = await request('/api/check-playable-batch', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: unknown.map(item => ({ id: item.id, type: item.type === 'movie' ? 'movie' : 'tv' })) }),
-    });
-    const parsed = parsePlayableBatch(batch, unknown.map(item => ({
-      id: item.id, type: item.type === 'movie' ? 'movie' as const : 'tv' as const,
-    })));
-    for (const item of unknown) {
-      const result = parsed.get(catalogSearchKey(item));
-      if (result?.playable) confirm(item, result.audio);
-    }
-    publish();
-    const remaining = unknown.filter(item => !available.has(catalogSearchKey(item)));
+
+  // Enriquecimento kids: classificação dos detalhes TMDB (release_dates
+  // p/ filme, content_ratings p/ série), só de candidato já confirmado,
+  // concorrência 2 e cache com TTL. Falha de rede não cacheia negativo.
+  const enrichCertifications = async (targets: CatalogItem[]) => {
+    if (!kidsProfile) return;
+    const pending = targets.filter(item =>
+      available.has(catalogSearchKey(item)) && knownKidsCertificationAge(item as any) === null);
+    if (!pending.length) return;
     let cursor = 0;
-    // Listing/search never downloads media. At most two catalogue lookups run
-    // together; only positive answers are cached, so outages cannot hide titles.
     await Promise.all([0, 1].map(async () => {
-      while (!controller.signal.aborted && cursor < remaining.length) {
-        const item = remaining[cursor++];
-        const params = new URLSearchParams({ tmdb_id: String(item.id), type: item.type === 'movie' ? 'movie' : 'tv', name: item.title });
-        if (item.type === 'series') { params.set('season', '1'); params.set('episode', '1'); }
-        const data = await request('/api/encontrei-lookup?' + params);
-        // Qualquer servidor homologado confirma (Saimo/Vidara/VIP/Watch/
-        // AniDigital incluídos) — a lista curta anterior escondia título
-        // que só existia fora dos hosters de arquivo.
-        if (lookupResponseHasSource(data)) {
-          confirm(item, data.audio ?? data.audioHint); publish();
+      while (!controller.signal.aborted && cursor < pending.length) {
+        const item = pending[cursor++];
+        const key = catalogSearchKey(item);
+        const cached = certificationCache.get(key);
+        if (cached && cached.expiresAt > Date.now()) {
+          if (cached.certification) item.certification = cached.certification;
+          continue;
         }
+        const type = item.type === 'movie' ? 'movie' : 'tv';
+        const append = type === 'movie' ? 'release_dates' : 'content_ratings';
+        const details = await request(`/api/tmdb/${type}/${item.id}?language=pt-BR&append_to_response=${append}`);
+        if (!details || controller.signal.aborted) continue;
+        const certification = extractTmdbCertification(details);
+        if (certification) item.certification = certification;
+        if (!item.original_language && details.original_language) item.original_language = details.original_language;
+        if ((!item.genre_ids || item.genre_ids.length === 0) && Array.isArray(details.genres)) {
+          item.genre_ids = details.genres.map((g: any) => g?.id).filter((id: any) => Number.isInteger(id));
+        }
+        if (certificationCache.size >= 1000) certificationCache.delete(certificationCache.keys().next().value!);
+        certificationCache.set(key, { certification, expiresAt: Date.now() + 30 * 60 * 1000 });
       }
     }));
+    publish();
+  };
+
+  let incomplete = false;
+  try {
+    // Kids local sem classificação enriquece em paralelo com o TMDB.
+    const localEnrichment = enrichCertifications([...items]);
+
+    // Metadata failure must not discard matching entries already in our catalogue.
+    let metadata: TMDBItem[] = [];
+    let metadataFailed = false;
+    try {
+      // Três páginas do TMDB: só a primeira escondia título confirmado
+      // em busca genérica (20 resultados crus, parte pessoa/sem fonte).
+      const pages = await Promise.all([1, 2, 3].map(page => searchMultiOutcome(query, page)));
+      metadata = pages.flatMap(page => page.response.results || []);
+      // Falha TMDB não é "nenhum título": incomplete avisa a UI.
+      metadataFailed = pages.some(page => !page.ok);
+    } catch { metadataFailed = true; /* Keep local matches. */ }
+    if (signal.aborted) { await localEnrichment.catch(() => {}); return { incomplete: false }; }
+
+    // Pessoa no resultado não vira card, mas as obras dela (known_for)
+    // entram pelo mesmo funil de confirmação de fonte — buscar pelo
+    // ator achava a pessoa e descartava os filmes dela.
+    const knownForKeys = new Set<string>();
+    const expanded: TMDBItem[] = [];
+    for (const item of metadata) {
+      if (item.media_type === 'person') {
+        for (const work of item.known_for || []) {
+          if (work && (work.media_type === 'movie' || work.media_type === 'tv') && work.id) {
+            knownForKeys.add(`${work.media_type}:${work.id}`);
+            expanded.push(work);
+          }
+        }
+      } else {
+        expanded.push(item);
+      }
+    }
+
+    const candidates = new Map<string, CatalogItem>();
+    for (const item of [...localMatches, ...expanded.filter(item =>
+      (item.media_type === 'movie' || item.media_type === 'tv' || (!item.media_type && (item.title || item.name))) &&
+      Number.isInteger(item.id) && item.id > 0 && (item.title || item.name)
+    ).map(formatResult)]) {
+      // Morto confirmado não ressuscita nem pelo cache de confirmação
+      // positivo (10 min) nem pelo snapshot local.
+      if (isMediaConfirmedDead(item)) continue;
+      if (predicate && !predicate(item)) continue;
+      const key = catalogSearchKey(item);
+      const existing = candidates.get(key);
+      if (existing) fillMissingMetadata(existing, item);
+      else candidates.set(key, item);
+    }
+    // Relevância antes da origem: título exato do TMDB não fica atrás de
+    // substring qualquer do snapshot local. Título original conta igual;
+    // obra de pessoa buscada entra logo depois dos matches de título.
+    // Empate mantém a ordem original (local primeiro, depois TMDB).
+    items = [...candidates.values()]
+      .map((item, index) => ({
+        item, index,
+        score: knownForKeys.has(catalogSearchKey(item)) && relevance(item) === 3 ? 2.5 : relevance(item),
+      }))
+      .sort((a, b) => a.score - b.score || a.index - b.index)
+      .map(entry => entry.item)
+      // Teto de grade/confirmação: termo de 1-2 letras casava centenas de
+      // locais e renderizava a grade inteira de uma vez.
+      .slice(0, 60);
+    for (const item of items) {
+      const freshHint = getAudioHint(item.id, item.type); if (freshHint) { item.audioHint = freshHint; item.audioHintAt = Date.now(); }
+      if ((confirmed.get(catalogSearchKey(item)) || 0) > Date.now()) available.add(catalogSearchKey(item));
+    }
+    publish();
+    await localEnrichment.catch(() => {});
+    publish();
+
+    const confirm = (item: CatalogItem, audio?: unknown) => {
+      if (controller.signal.aborted) return;
+      const hint = normalizeAudioHint(audio);
+      if (hint) {
+        item.audioHint = hint; item.audioHintAt = Date.now();
+        rememberAudioHint(item.type === 'movie' ? 'movie' : 'tv', item.id, hint);
+      }
+      const key = catalogSearchKey(item); available.add(key);
+      if (confirmed.size >= 1000) confirmed.delete(confirmed.keys().next().value!);
+      confirmed.set(key, Date.now() + 10 * 60 * 1000);
+    };
+
+    const unknown = items.filter(item => !available.has(catalogSearchKey(item)));
+    const kidsPending = kidsProfile && items.some(item =>
+      available.has(catalogSearchKey(item)) && knownKidsCertificationAge(item as any) === null);
+    if (!unknown.length && !kidsPending) return { incomplete: metadataFailed };
+    options?.onPendingChange?.(true);
+    try {
+      if (unknown.length) {
+        // Fatia em 25: teto de sonda do servidor — o resto nem era
+        // sondado e caía no lookup unitário à toa (ou sumia).
+        const newlyConfirmed: CatalogItem[] = [];
+        for (let start = 0; start < unknown.length && !controller.signal.aborted; start += 25) {
+          const chunk = unknown.slice(start, start + 25);
+          const batch = await request('/api/check-playable-batch', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: chunk.map(item => ({ id: item.id, type: item.type === 'movie' ? 'movie' : 'tv' })) }),
+          });
+          const parsed = parsePlayableBatch(batch, chunk.map(item => ({
+            id: item.id, type: item.type === 'movie' ? 'movie' as const : 'tv' as const,
+          })));
+          for (const item of chunk) {
+            const result = parsed.get(catalogSearchKey(item));
+            if (result?.playable) { confirm(item, result.audio); newlyConfirmed.push(item); }
+          }
+          publish();
+        }
+        publish();
+        await enrichCertifications(newlyConfirmed);
+        const remaining = unknown.filter(item => !available.has(catalogSearchKey(item)));
+        let cursor = 0;
+        // Listing/search never downloads media. At most two catalogue lookups run
+        // together; only positive answers are cached, so outages cannot hide titles.
+        await Promise.all([0, 1].map(async () => {
+          while (!controller.signal.aborted && cursor < remaining.length) {
+            const item = remaining[cursor++];
+            const params = new URLSearchParams({ tmdb_id: String(item.id), type: item.type === 'movie' ? 'movie' : 'tv', name: item.title });
+            if (item.type === 'series') {
+              // S1E1 fora do catálogo escondia série com temporada
+              // nova disponível: sonda o episódio recente conhecido.
+              let season = 1;
+              let episode = 1;
+              const details = await request(`/api/tmdb/tv/${item.id}?language=pt-BR`);
+              const target = recentSeasonTarget(details, Date.now())
+                || (details?.last_episode_to_air?.season_number
+                  ? { season: details.last_episode_to_air.season_number, episode: details.last_episode_to_air.episode_number || 1 }
+                  : null);
+              if (target) { season = target.season; episode = target.episode; }
+              params.set('season', String(season));
+              params.set('episode', String(episode));
+            }
+            const data = await request('/api/encontrei-lookup?' + params);
+            // Qualquer servidor homologado confirma (Saimo/Vidara/VIP/Watch/
+            // AniDigital incluídos) — a lista curta anterior escondia título
+            // que só existia fora dos hosters de arquivo.
+            if (lookupResponseHasSource(data)) {
+              confirm(item, data.audio ?? data.audioHint);
+              publish();
+              await enrichCertifications([item]);
+            }
+          }
+        }));
+        // Deadline com pendente: inconclusivo, não "não existe".
+        incomplete = metadataFailed || (timedOut && remaining.some(item => !available.has(catalogSearchKey(item))));
+      }
+      // Confirmados de cache/local que ainda esperam classificação.
+      await enrichCertifications(items);
+      if (timedOut && kidsProfile && items.some(item =>
+        available.has(catalogSearchKey(item)) && knownKidsCertificationAge(item as any) === null)) {
+        incomplete = true;
+      }
+      publish();
+    } finally {
+      options?.onPendingChange?.(false);
+    }
+    return { incomplete };
   } finally {
     clearTimeout(timer); signal.removeEventListener('abort', cancel);
   }

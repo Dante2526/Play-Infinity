@@ -1,5 +1,5 @@
 import { providerCatalogs, featured, featuredCarousel, top10, releases, newest, animes, doramas, lgbtContent, kidsContent } from "../data";
-import { CatalogItem, isMediaAvailable } from "../utils/mediaUtils";
+import { CatalogItem, getAvailabilitySnapshotVersion, isMediaAvailable } from "../utils/mediaUtils";
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
@@ -8,6 +8,13 @@ import {
   scheduleCacheSignature as buildScheduleCacheSignature,
   scheduleCacheMatches as matchesScheduleCache,
 } from "../utils/scheduleCache";
+import { getApiBaseUrl } from "../utils/apiBaseUrl";
+import {
+  applySourceVerdicts,
+  isReleasedScheduleEpisode,
+  type EpisodeAudio,
+  type SourceVerdict,
+} from "../utils/episodeSourceGate";
 
 export interface SeriesScheduleEpisode {
   id: string;
@@ -30,6 +37,19 @@ export interface SeriesScheduleEpisode {
   seriesStatus?: 'Ended' | 'Returning Series' | 'In Production' | 'Canceled' | string;
   nextAirDate?: string;
   lastAirDate?: string;
+  // Fonte confirmada em algum servidor p/ ESTE episódio (check-playable
+  // -batch com season/episode alvo). undefined = ainda não provado
+  // (inconclusivo/cache antigo): não notifica. false = sem fonte.
+  sourceConfirmed?: boolean;
+  audio?: EpisodeAudio;
+  // Metadados kids da série (detalhes TMDB): sino/calendário filtram
+  // pelo título real, não só título/id.
+  certification?: string;
+  adult?: boolean;
+  original_language?: string;
+  genre_ids?: number[];
+  isAnime?: boolean;
+  isDorama?: boolean;
 }
 
 const FAVORITES_STORAGE_KEY = "playinfinity_user_favorites";
@@ -54,15 +74,22 @@ export function localDateString(date = new Date()): string {
 
 // Cache singleton para evitar reconstrução desnecessária do Map a cada verificação
 let cachedCatalogItems: CatalogItem[] | null = null;
+let cachedCatalogSnapshotVersion = -1;
+let cachedCatalogTitleMap: Map<string, CatalogItem> | null = null;
 let cachedCatalogMap: Map<number, CatalogItem> | null = null;
 let cachedCatalogTypedMap: Map<string, CatalogItem> | null = null;
 
 // Catálogo completo inicial para busca de itens por ID (Memoizado O(1))
 // Indexado por chave composta `${type}:${id}` para não mesclar Filme e Série com o mesmo TMDB ID
 export const getAllCatalogItems = (): CatalogItem[] => {
-  if (cachedCatalogItems) {
+  // Filtro de disponibilidade não congela na 1ª chamada: snapshot
+  // runtime novo (título confirmado/morto) reconstrói o catálogo.
+  const snapshotVersion = getAvailabilitySnapshotVersion();
+  if (cachedCatalogItems && cachedCatalogSnapshotVersion === snapshotVersion) {
     return cachedCatalogItems;
   }
+  cachedCatalogSnapshotVersion = snapshotVersion;
+  cachedCatalogTitleMap = null;
 
   const map = new Map<string, CatalogItem>();
   
@@ -133,21 +160,19 @@ export const getAllCatalogItems = (): CatalogItem[] => {
 };
 
 export const getCatalogItemByTypeAndId = (id: number, type: 'movie' | 'series'): CatalogItem | undefined => {
-  if (!cachedCatalogTypedMap) {
-    getAllCatalogItems();
-  }
+  getAllCatalogItems();
+  if (!cachedCatalogTypedMap) return undefined;
   return cachedCatalogTypedMap!.get(`${type}:${Number(id)}`);
 };
 
 export const getCatalogByIdMap = (): Map<number, CatalogItem> => {
-  if (!cachedCatalogMap) {
-    getAllCatalogItems();
-  }
+  getAllCatalogItems();
+  if (!cachedCatalogMap) cachedCatalogMap = new Map();
   return cachedCatalogMap!;
 };
 
-let cachedCatalogTitleMap: Map<string, CatalogItem> | null = null;
 export const getCatalogByTitleMap = (): Map<string, CatalogItem> => {
+  getAllCatalogItems();
   if (!cachedCatalogTitleMap) {
     cachedCatalogTitleMap = new Map<string, CatalogItem>();
     for (const item of getAllCatalogItems()) {
@@ -195,6 +220,142 @@ export const getFavoriteIds = (profileId: string = readActiveProfileId()): numbe
   return [...DEFAULT_FAVORITE_IDS];
 };
 
+// ── Tombstones de favoritos (remoção não ressuscita no merge) ──────────
+// Antes o merge local+nuvem era união pura: remover num aparelho e
+// abrir noutro (lista velha) trazia o favorito de volta. Padrão do
+// histórico: tombstone por perfil com timestamp, local + nuvem
+// (`favoritosRemovidos` / `favoritosRemovidosPorPerfil`), e timestamp
+// de favoritação também sincronizado — re-favoritar depois da remoção
+// (timestamp maior) vence o tombstone; legado sem timestamp perde
+// pro tombstone (a lista velha não prova re-favoritação).
+const FAVORITE_TOMBSTONES_KEY = "playinfinity_favorite_tombstones";
+const FAVORITE_TOMBSTONE_MAX_AGE_MS = 2 * 365 * 24 * 60 * 60 * 1000;
+const FAVORITE_TOMBSTONE_MAX_ENTRIES = 1000;
+
+export type FavoriteTimestampMap = Record<number, number>;
+
+/** Merge de mapas de timestamp: por id vale o MAIOR (mais recente). */
+export function mergeFavoriteTimestampMaps(
+  local: FavoriteTimestampMap | null | undefined,
+  remote: Record<string, unknown> | FavoriteTimestampMap | null | undefined,
+  now = Date.now(),
+): FavoriteTimestampMap {
+  const merged: FavoriteTimestampMap = {};
+  for (const source of [local, remote]) {
+    if (!source || typeof source !== "object") continue;
+    for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
+      const id = Number(key);
+      const ts = Number(value);
+      if (!Number.isInteger(id) || id <= 0 || !Number.isFinite(ts) || ts <= 0) continue;
+      // Carimbo futuro absurdo (relógio quebrado) não envenena o merge
+      // pra sempre: clamp em agora + 1 dia de tolerância.
+      const clamped = Math.min(ts, now + 24 * 60 * 60 * 1000);
+      if (clamped > (merged[id] || 0)) merged[id] = clamped;
+    }
+  }
+  const entries = Object.entries(merged)
+    .filter(([, ts]) => now - ts <= FAVORITE_TOMBSTONE_MAX_AGE_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, FAVORITE_TOMBSTONE_MAX_ENTRIES);
+  return Object.fromEntries(entries.map(([id, ts]) => [Number(id), ts]));
+}
+
+/**
+ * União local+nuvem filtrada por tombstone: id removido só volta se
+ * foi re-favoritado DEPOIS da remoção (timestamp de favoritação maior
+ * que o tombstone). Sem tombstone, comportamento legado intacto.
+ */
+export function mergeFavoriteIdsWithTombstones(
+  localIds: number[],
+  remoteIds: unknown,
+  tombstones: FavoriteTimestampMap,
+  favoriteTimestamps: FavoriteTimestampMap,
+): number[] {
+  const union = new Set<number>();
+  for (const id of [...(localIds || []), ...(Array.isArray(remoteIds) ? remoteIds : [])]) {
+    const num = Number(id);
+    if (Number.isInteger(num) && num > 0) union.add(num);
+  }
+  return [...union].filter((id) => {
+    const removedAt = tombstones?.[id] || 0;
+    if (!removedAt) return true;
+    return (favoriteTimestamps?.[id] || 0) > removedAt;
+  });
+}
+
+export const getFavoriteTombstones = (
+  profileId: string = readActiveProfileId(),
+): FavoriteTimestampMap => {
+  try {
+    const saved = localStorage.getItem(scopedStorageKey(FAVORITE_TOMBSTONES_KEY, profileId));
+    if (saved) return mergeFavoriteTimestampMaps(JSON.parse(saved), null);
+  } catch {}
+  return {};
+};
+
+export const saveFavoriteTombstones = (
+  tombstones: FavoriteTimestampMap,
+  profileId: string = readActiveProfileId(),
+) => {
+  try {
+    localStorage.setItem(
+      scopedStorageKey(FAVORITE_TOMBSTONES_KEY, profileId),
+      JSON.stringify(mergeFavoriteTimestampMaps(tombstones, null)),
+    );
+  } catch {}
+};
+
+/**
+ * Tipo conhecido de cada favorito (filme vs série homônima de mesmo id)
+ * p/ a audiência do push não avisar episódio novo pra quem favoritou o
+ * FILME. Metadado dinâmico (o que o usuário favoritou) vence o catálogo
+ * estático; desconhecido fica fora do mapa (legado = sem prova).
+ */
+export function buildFavoriteTypeMap(
+  ids: number[],
+  profileId: string = readActiveProfileId(),
+): Record<number, 'movie' | 'series'> {
+  const types: Record<number, 'movie' | 'series'> = {};
+  try {
+    const dynamicMeta = getStoredDynamicFavoritesMeta(profileId);
+    const staticById = new Map<number, CatalogItem>();
+    for (const item of getStaticFavoriteItems(ids)) {
+      staticById.set(Number(item.id), item);
+      if (item.tmdbId) staticById.set(Number(item.tmdbId), item);
+    }
+    const storedTypes = getStoredFavoriteTypes(profileId);
+    for (const id of ids) {
+      const num = Number(id);
+      const known = dynamicMeta[num]?.type || storedTypes[num] || staticById.get(num)?.type;
+      if (known === 'movie' || known === 'series') types[num] = known;
+    }
+  } catch {}
+  return types;
+}
+
+/**
+ * União dos favoritos de TODOS os perfis (campo plano consultável por
+ * array-contains no push; `favoritosPorPerfil` aninhado não é).
+ */
+function collectAllProfileFavoriteIds(currentProfileId: string, currentIds: number[]): number[] {
+  const union = new Set<number>(currentIds.map(Number).filter((n) => Number.isInteger(n) && n > 0));
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || (key !== FAVORITES_STORAGE_KEY && !key.startsWith(`${FAVORITES_STORAGE_KEY}__p_`))) continue;
+      if (key === scopedStorageKey(FAVORITES_STORAGE_KEY, currentProfileId)) continue;
+      const parsed = JSON.parse(localStorage.getItem(key) || "[]");
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          const num = Number(id);
+          if (Number.isInteger(num) && num > 0) union.add(num);
+        }
+      }
+    }
+  } catch {}
+  return [...union];
+}
+
 // Timers por perfil para evitar spam de writes no Firestore (Debounce de 5s)
 
 const syncTimeouts = new Map<string, any>();
@@ -203,20 +364,42 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
   const pid = sanitizeProfileId(profileId);
   const existing = syncTimeouts.get(pid);
   if (existing) clearTimeout(existing);
+  // Conta capturada no agendamento: trocar de conta nos 5s do debounce
+  // não pode gravar os favoritos da conta anterior na nova.
+  const capturedUid = auth.currentUser?.uid;
 
   const timer = setTimeout(async () => {
     syncTimeouts.delete(pid);
     const user = auth.currentUser;
-    if (!user) return; // Só sincroniza se estiver logado
+    if (!user || user.uid !== capturedUid) return; // Só sincroniza logado, na mesma conta
 
     try {
+      // Estado fresco no disparo (não o capturado): toggle rápido
+      // durante o debounce grava a lista/tombstone mais recentes.
+      const currentIds = getFavoriteIds(pid);
+      const tombstones = getFavoriteTombstones(pid);
+      const timestamps = mergeFavoriteTimestampMaps(getFavoriteTimestamps(pid), null);
+      const types = buildFavoriteTypeMap(currentIds, pid);
+      const allProfiles = collectAllProfileFavoriteIds(pid, currentIds);
       const userRef = doc(db, "usuarios", user.uid);
       if (pid === DEFAULT_PROFILE_ID) {
-        await setDoc(userRef, { favoritos: ids }, { merge: true });
+        await setDoc(userRef, {
+          favoritos: currentIds,
+          favoritosRemovidos: tombstones,
+          favoritosTimestamps: timestamps,
+          favoritosTipos: types,
+          favoritosTodosPerfis: allProfiles,
+        }, { merge: true });
       } else {
         // Merge profundo: preserva os favoritos dos outros perfis e o
         // campo legado `favoritos` (perfil principal/cliente antigo).
-        await setDoc(userRef, { favoritosPorPerfil: { [pid]: ids } }, { merge: true });
+        await setDoc(userRef, {
+          favoritosPorPerfil: { [pid]: currentIds },
+          favoritosRemovidosPorPerfil: { [pid]: tombstones },
+          favoritosTimestampsPorPerfil: { [pid]: timestamps },
+          favoritosTiposPorPerfil: { [pid]: types },
+          favoritosTodosPerfis: allProfiles,
+        }, { merge: true });
       }
     } catch (e) {
       console.warn("[Firestore Sync] Falha ao sincronizar favoritos:", e);
@@ -228,26 +411,87 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
 export async function fetchFavoritesFromCloud(): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
-  
+  const capturedUid = user.uid;
+
   try {
     let snap = await getDoc(doc(db, "usuarios", user.uid));
     if (!snap.exists()) {
       snap = await getDoc(doc(db, "users", user.uid));
     }
+    // Conta trocou durante o fetch: não mescla favoritos da anterior.
+    if (auth.currentUser?.uid !== capturedUid) return;
     if (snap.exists()) {
       const data = snap.data();
       const activeProfileId = readActiveProfileId();
-      const mergeRemote = (pid: string, remoteFavorites: unknown) => {
-        if (!Array.isArray(remoteFavorites)) return;
-        // Mescla favoritos da nuvem com os locais e remove duplicatas
-        const local = getFavoriteIds(pid);
-        const merged = Array.from(new Set([...local, ...remoteFavorites]));
-        saveFavoriteIds(merged, pid, { sync: pid === activeProfileId });
+      const sameIdSet = (a: number[], b: unknown) => {
+        if (!Array.isArray(b)) return false;
+        const setA = new Set(a.map(Number));
+        const setB = new Set(b.map(Number));
+        return setA.size === setB.size && [...setA].every((id) => setB.has(id));
       };
-      mergeRemote(DEFAULT_PROFILE_ID, data.favoritos || data.favorites);
+      const mergeRemote = (
+        pid: string,
+        remoteFavorites: unknown,
+        remoteTombstones: unknown,
+        remoteTimestamps: unknown,
+        remoteTypes?: unknown,
+      ) => {
+        const hasRemote = Array.isArray(remoteFavorites)
+          || (remoteTombstones && typeof remoteTombstones === "object")
+          || (remoteTimestamps && typeof remoteTimestamps === "object")
+          || (remoteTypes && typeof remoteTypes === "object");
+        if (!hasRemote) return;
+        const local = getFavoriteIds(pid);
+        const tombstones = mergeFavoriteTimestampMaps(
+          getFavoriteTombstones(pid),
+          remoteTombstones as Record<string, unknown>,
+        );
+        const timestamps = mergeFavoriteTimestampMaps(
+          getFavoriteTimestamps(pid),
+          remoteTimestamps as Record<string, unknown>,
+        );
+        // União filtrada por tombstone: removido não ressuscita da
+        // lista velha; re-favoritado depois da remoção volta.
+        const merged = mergeFavoriteIdsWithTombstones(local, remoteFavorites, tombstones, timestamps);
+        saveFavoriteTombstones(tombstones, pid);
+        saveFavoriteTimestamps(timestamps, pid);
+        // Tipo da nuvem importa de verdade: sem ele o favorito série
+        // homônimo de filme nunca era importado como série.
+        saveStoredFavoriteTypes(
+          mergeFavoriteTypes(getStoredFavoriteTypes(pid), remoteTypes),
+          pid,
+        );
+        // Empurra de volta quando o merge difere da nuvem (tombstone
+        // local mais novo, id removido ainda na lista remota): sem
+        // isso o próximo aparelho ressuscitava o removido. Qualquer
+        // perfil, não só o ativo — o merge já é a verdade unida.
+        const differsFromRemote = !sameIdSet(merged, remoteFavorites)
+          || JSON.stringify(tombstones) !== JSON.stringify(
+            mergeFavoriteTimestampMaps(null, remoteTombstones as Record<string, unknown>),
+          );
+        saveFavoriteIds(merged, pid, { sync: differsFromRemote });
+      };
+      mergeRemote(
+        DEFAULT_PROFILE_ID,
+        data.favoritos || data.favorites,
+        data.favoritosRemovidos,
+        data.favoritosTimestamps,
+        data.favoritosTipos,
+      );
       const byProfile = data.favoritosPorPerfil || {};
-      for (const pid of Object.keys(byProfile)) {
-        mergeRemote(sanitizeProfileId(pid), byProfile[pid]);
+      const tombByProfile = data.favoritosRemovidosPorPerfil || {};
+      const tsByProfile = data.favoritosTimestampsPorPerfil || {};
+      const typesByProfile = data.favoritosTiposPorPerfil || {};
+      const profileIds = new Set([
+        ...Object.keys(byProfile),
+        ...Object.keys(tombByProfile),
+        ...Object.keys(tsByProfile),
+        ...Object.keys(typesByProfile),
+      ]);
+      for (const rawPid of profileIds) {
+        const pid = sanitizeProfileId(rawPid);
+        if (pid === DEFAULT_PROFILE_ID) continue;
+        mergeRemote(pid, byProfile[rawPid], tombByProfile[rawPid], tsByProfile[rawPid], typesByProfile[rawPid]);
       }
       // Volta o cache para o perfil ativo (mergeRemote passeou perfis).
       getFavoriteIds(activeProfileId);
@@ -286,6 +530,19 @@ export const clearLocalFavoritesState = (): void => {
   cachedFavProfileId = DEFAULT_PROFILE_ID;
   for (const timer of syncTimeouts.values()) clearTimeout(timer);
   syncTimeouts.clear();
+  // Tombstones são da conta: não vazam pra próxima no mesmo aparelho
+  // (filtrariam os favoritos baixados da conta nova).
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith(FAVORITE_TOMBSTONES_KEY) || key.startsWith(FAVORITE_TYPES_KEY))) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {}
+  // Troca de conta: superfícies relêem o escopo novo em vez de
+  // segurar favoritos/agenda da conta anterior.
+  try { window.dispatchEvent(new CustomEvent("playinfinity:favorites_updated")); } catch {}
 };
 
 const FAVORITE_TIMESTAMPS_KEY = "playinfinity_favorite_timestamps";
@@ -307,6 +564,12 @@ export const saveDynamicFavoriteMeta = (item: Partial<CatalogItem> & { id: numbe
     const meta = getStoredDynamicFavoritesMeta();
     const id = Number(item.id);
     const tmdbId = Number(item.tmdbId || item.id);
+    // Troca de tipo (homônimo): classificação/idioma/gêneros/imdb do
+    // título anterior NÃO acompanham — herdar decidia o gate kids e a
+    // identidade da obra nova com dado da velha.
+    const previous = meta[id];
+    const sameIdentity = !previous || !item.type || previous.type === item.type;
+    if (!sameIdentity) meta[id] = undefined as any;
     meta[id] = {
       id,
       tmdbId,
@@ -335,6 +598,9 @@ export const saveDynamicFavoriteMeta = (item: Partial<CatalogItem> & { id: numbe
       certification: item.certification || meta[id]?.certification
     };
     localStorage.setItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, readActiveProfileId()), JSON.stringify(meta));
+    const types = getStoredFavoriteTypes();
+    types[id] = meta[id].type;
+    saveStoredFavoriteTypes(types);
   } catch {}
 };
 
@@ -346,8 +612,59 @@ export const removeDynamicFavoriteMeta = (itemId: number): void => {
       delete meta[id];
       localStorage.setItem(scopedStorageKey(DYNAMIC_FAVORITES_META_KEY, readActiveProfileId()), JSON.stringify(meta));
     }
+    const types = getStoredFavoriteTypes();
+    if (types[id]) { delete types[id]; saveStoredFavoriteTypes(types); }
   } catch {}
 };
+
+// Tipo conhecido de cada favorito, separado do metadado dinâmico:
+// a nuvem manda `favoritosTipos` sem título/capa — importar como meta
+// criava card fantasma "Sem título" que bloqueava a resolução TMDB e
+// o homônimo estático (filme) aparecia no lugar da série favoritada.
+export const FAVORITE_TYPES_KEY = "playinfinity_favorite_types";
+export type FavoriteTypeMap = Record<number, 'movie' | 'series'>;
+
+export const getStoredFavoriteTypes = (
+  profileId: string = readActiveProfileId(),
+): FavoriteTypeMap => {
+  try {
+    const saved = localStorage.getItem(scopedStorageKey(FAVORITE_TYPES_KEY, profileId));
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      const out: FavoriteTypeMap = {};
+      for (const [key, value] of Object.entries(parsed || {})) {
+        const id = Number(key);
+        if (Number.isInteger(id) && id > 0 && (value === 'movie' || value === 'series')) out[id] = value;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+};
+
+export const saveStoredFavoriteTypes = (
+  types: FavoriteTypeMap,
+  profileId: string = readActiveProfileId(),
+): void => {
+  try {
+    localStorage.setItem(scopedStorageKey(FAVORITE_TYPES_KEY, profileId), JSON.stringify(types));
+  } catch {}
+};
+
+/** Importa tipos da nuvem: local conhecido (meta/toggle) vence o remoto. */
+export function mergeFavoriteTypes(
+  local: FavoriteTypeMap,
+  remote: unknown,
+): FavoriteTypeMap {
+  const merged: FavoriteTypeMap = {};
+  if (remote && typeof remote === 'object') {
+    for (const [key, value] of Object.entries(remote as Record<string, unknown>)) {
+      const id = Number(key);
+      if (Number.isInteger(id) && id > 0 && (value === 'movie' || value === 'series')) merged[id] = value;
+    }
+  }
+  return { ...merged, ...(local || {}) };
+}
 
 export const getFavoriteTimestamps = (
   profileId: string = readActiveProfileId(),
@@ -389,6 +706,11 @@ export const toggleFavorite = (itemId: number, meta?: Partial<CatalogItem>): boo
     updated = current.filter(id => id !== itemId);
     delete timestamps[itemId];
     removeDynamicFavoriteMeta(itemId);
+    // Tombstone da remoção: sem ele o merge com a lista velha de outro
+    // aparelho/nuvem ressuscitava o favorito removido.
+    const tombstones = getFavoriteTombstones(profileId);
+    tombstones[itemId] = Date.now();
+    saveFavoriteTombstones(tombstones, profileId);
   } else {
     updated = [...current, itemId];
     // Salva o timestamp exato de quando foi favoritado (em ms)
@@ -410,8 +732,11 @@ export const isItemFavorite = (itemId: number, tmdbId?: number, type?: 'movie' |
   if (type) {
     const meta = getStoredDynamicFavoritesMeta();
     const known = meta[Number(itemId)] || (tmdbId ? meta[Number(tmdbId)] : undefined);
-    // Metadado conhecido de outro tipo = o favorito é do homônimo numérico.
-    if (known?.type && known.type !== type) return false;
+    const storedTypes = getStoredFavoriteTypes();
+    const knownType = known?.type || storedTypes[Number(itemId)]
+      || (tmdbId ? storedTypes[Number(tmdbId)] : undefined);
+    // Tipo conhecido de outro tipo = o favorito é do homônimo numérico.
+    if (knownType && knownType !== type) return false;
   }
   return true;
 };
@@ -451,6 +776,7 @@ const tmdbFavoriteCache = new Map<number, CatalogItem>();
 export const getStaticFavoriteItems = (ids: number[]): CatalogItem[] => {
   const allItems = getAllCatalogItems();
   const dynamicMeta = getStoredDynamicFavoritesMeta();
+  const storedTypes = getStoredFavoriteTypes();
   const idsNum = ids.map(Number).filter(n => Number.isFinite(n) && n > 0);
 
   return idsNum
@@ -460,6 +786,9 @@ export const getStaticFavoriteItems = (ids: number[]): CatalogItem[] => {
       // Favorito dinâmico de outro tipo vence o estático homônimo: era o
       // título que o usuário favoritou, não o filme/série de mesmo id.
       if (dynamicItem && staticItem && dynamicItem.type !== staticItem.type) return dynamicItem;
+      // Tipo conhecido (nuvem/toggle) difere do estático homônimo e
+      // não há meta dinâmico: não exibe a obra errada — resolve no TMDB.
+      if (staticItem && storedTypes[Number(id)] && storedTypes[Number(id)] !== staticItem.type) return null;
       if (staticItem) return staticItem;
       if (dynamicItem) return dynamicItem;
       return null;
@@ -485,7 +814,8 @@ export async function resolveFavoriteItems(ids: number[]): Promise<CatalogItem[]
 
       // Se já sabemos que é filme (ou é o ID fantasma 1101412), resolve direto como filme
       const knownMeta = getStoredDynamicFavoritesMeta()[id];
-      if (id === 1101412 || (knownMeta && knownMeta.type === 'movie')) {
+      const knownType = knownMeta?.type || getStoredFavoriteTypes()[id];
+      if (id === 1101412 || knownType === 'movie') {
         try {
           const movie = await getDetails(id, 'movie');
           if (movie && movie.id === id) {
@@ -507,15 +837,17 @@ export async function resolveFavoriteItems(ids: number[]): Promise<CatalogItem[]
         }
       } catch { /* tenta como filme */ }
 
-      try {
-        const movie = await getDetails(id, 'movie');
-        if (movie && movie.id === id) {
-          const item = buildCatalogItemFromTmdb(movie, 'movie');
-          tmdbFavoriteCache.set(id, item);
-          saveDynamicFavoriteMeta(item);
-          return item;
-        }
-      } catch { /* não resolvível via TMDB */ }
+      if (knownType !== 'series') {
+        try {
+          const movie = await getDetails(id, 'movie');
+          if (movie && movie.id === id) {
+            const item = buildCatalogItemFromTmdb(movie, 'movie');
+            tmdbFavoriteCache.set(id, item);
+            saveDynamicFavoriteMeta(item);
+            return item;
+          }
+        } catch { /* não resolvível via TMDB */ }
+      }
 
       // Se falhou no TMDB mas temos metadados salvos no storage
       const meta = getStoredDynamicFavoritesMeta()[id];
@@ -532,11 +864,13 @@ export async function resolveFavoriteItems(ids: number[]): Promise<CatalogItem[]
         imageUrl: FALLBACK_POSTER_IMAGE,
         posterUrl: FALLBACK_POSTER_IMAGE,
         backdropUrl: FALLBACK_BACKDROP_IMAGE,
-        type: 'series',
+        type: knownType || 'series',
         genres: [],
         synopsis: "Sincronizando detalhes do título...",
-        duration: "Série",
-        playerUrl: `https://v1.watchplay.shop/tvshow/${id}/1/1`
+        duration: knownType === 'movie' ? "Filme" : "Série",
+        playerUrl: knownType === 'movie'
+          ? `https://v1.watchplay.shop/movie/${id}`
+          : `https://v1.watchplay.shop/tvshow/${id}/1/1`
       };
       return fallbackItem;
     })
@@ -592,6 +926,100 @@ export const getDayOfWeekFromDate = (dateStr: string): string => {
   }
 };
 
+/**
+ * Confirma fonte de cada episódio JÁ LANÇADO da agenda na mesma
+ * evidência do catálogo/seletor (check-playable-batch com o episódio
+ * alvo). Um pedido por episódio: a resposta do batch funde itens da
+ * mesma série, e T2E3 com fonte não pode confirmar o T2E4 sem fonte.
+ * Falha de rede = inconclusivo (null), nunca ausência nem confirmação.
+ */
+async function verifyReleasedEpisodeSources(
+  episodes: SeriesScheduleEpisode[],
+  todayStr: string,
+): Promise<SeriesScheduleEpisode[]> {
+  const targets = episodes.filter((ep) => isReleasedScheduleEpisode(ep, todayStr));
+  if (targets.length === 0) return episodes;
+  const verdicts = new Map<string, SourceVerdict | null>();
+  let cursor = 0;
+  await Promise.all([0, 1, 2, 3].map(async () => {
+    while (cursor < targets.length) {
+      const ep = targets[cursor++];
+      const tmdbId = Number(ep.tmdbId || ep.seriesId);
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(`${getApiBaseUrl()}/api/check-playable-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            // Estrito: só o episódio exato confirma/dá áudio — temporada
+            // listada ou sonda do E1 não anunciam episódio sem fonte.
+            exactEpisode: true,
+            items: [{
+              id: tmdbId,
+              type: "tv",
+              name: ep.seriesTitle,
+              season: ep.seasonNumber,
+              episode: ep.episodeNumber,
+            }],
+          }),
+          signal: controller.signal,
+        }).finally(() => clearTimeout(timer));
+        if (!res.ok) { verdicts.set(ep.id, null); continue; }
+        const data = await res.json();
+        const item = Array.isArray(data?.items)
+          ? data.items.find((i: any) => Number(i?.id) === tmdbId && i?.type === "tv"
+              && (i?.season === undefined || Number(i.season) === ep.seasonNumber)
+              && (i?.episode === undefined || Number(i.episode) === ep.episodeNumber))
+          : null;
+        // playableSeriesIds só como fallback de servidor antigo sem
+        // `items`: com items, ausência do episódio exato é ausência.
+        const playable = Boolean(item)
+          || (!Array.isArray(data?.items)
+            && Array.isArray(data?.playableSeriesIds) && data.playableSeriesIds.includes(tmdbId));
+        const audio: EpisodeAudio = item?.audio === "dub" || item?.audio === "sub" ? item.audio : null;
+        verdicts.set(ep.id, { playable, audio: playable ? audio : null });
+      } catch {
+        verdicts.set(ep.id, null);
+      }
+    }
+  }));
+  return applySourceVerdicts(episodes, verdicts, todayStr);
+}
+
+/** Mescla agenda nova com entradas preservadas das séries que falharam. */
+export function mergePreservedSchedule(
+  fresh: SeriesScheduleEpisode[],
+  cached: SeriesScheduleEpisode[],
+  failedIds: Set<number>,
+): SeriesScheduleEpisode[] {
+  if (!failedIds.size) return fresh;
+  const freshIds = new Set(fresh.map((ep) => ep.id));
+  const preserved = (cached || []).filter((ep) =>
+    (failedIds.has(Number(ep.seriesId)) || (ep.tmdbId ? failedIds.has(Number(ep.tmdbId)) : false))
+    && !freshIds.has(ep.id));
+  return [...fresh, ...preserved];
+}
+
+function readCachedScheduleEpisodes(favoriteIds: number[]): SeriesScheduleEpisode[] {
+  try {
+    const raw = localStorage.getItem("playinfinity_schedule_cache_v3");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.episodes)) return [];
+    // Mesmo escopo (perfil+ids, uid compatível), validade estendida:
+    // preservar em falha transitória não pode ressuscitar agenda de
+    // outro escopo nem viver para sempre (teto de 7 dias).
+    const age = Date.now() - (Number(parsed.savedAt) || 0);
+    if (!(age >= 0 && age < 7 * 24 * 60 * 60 * 1000)) return [];
+    const [cachedUid, cachedProfile, cachedIds] = String(parsed.signature || "").split("|");
+    const [uid, profile, ids] = scheduleCacheSignature(favoriteIds).split("|");
+    if (cachedProfile !== profile || cachedIds !== ids) return [];
+    if (cachedUid !== uid && cachedUid !== "guest" && uid !== "guest") return [];
+    return parsed.episodes;
+  } catch { return []; }
+}
+
 // Busca do cronograma dinâmico e status oficial via TMDB para as séries seguidas
 export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): Promise<SeriesScheduleEpisode[]> => {
   const allCatalog = getAllCatalogItems();
@@ -599,6 +1027,7 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
   const todayStr = localDateString();
 
   const results: SeriesScheduleEpisode[] = [];
+  const failedIds = new Set<number>();
 
   await Promise.all(
     idsToFetch.map(async (id) => {
@@ -608,13 +1037,15 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
 
         const dynamicMeta = getStoredDynamicFavoritesMeta()[id];
         if (dynamicMeta && dynamicMeta.type === 'movie') return;
+        if (getStoredFavoriteTypes()[id] === 'movie') return;
 
         // ID fantasma 1101412 (A Queda 2 - filme) nunca deve ser buscado como série
         if (id === 1101412 || Number(localItem?.tmdbId) === 1101412 || Number(dynamicMeta?.tmdbId) === 1101412) return;
 
         const tmdbId = localItem?.tmdbId || id;
         const data = await getDetails(Number(tmdbId), 'tv') as any;
-        if (!data || !data.id) return;
+        // Falha TMDB não apaga a agenda da série: preserva o cache.
+        if (!data || !data.id) { failedIds.add(id); failedIds.add(Number(tmdbId)); return; }
 
         const seriesTitle = (data.name || localItem?.title || "Série").toUpperCase();
         const seriesPoster = data.poster_path 
@@ -645,6 +1076,12 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
             seriesPoster,
             seriesBackdrop,
             provider,
+            certification: extractTmdbCertification(data) || dynamicMeta?.certification || (localItem as any)?.certification,
+            adult: data.adult === true,
+            original_language: data.original_language || dynamicMeta?.original_language,
+            genre_ids: (data.genres || []).map((g: any) => g.id).filter(Boolean),
+            isAnime: Boolean(dynamicMeta?.isAnime || (localItem as any)?.isAnime),
+            isDorama: Boolean(dynamicMeta?.isDorama || (localItem as any)?.isDorama),
             seasonNumber: nextEp.season_number,
             episodeNumber: nextEp.episode_number,
             episodeTitle: nextEp.name || `Episódio ${nextEp.episode_number}`,
@@ -669,6 +1106,12 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
               seriesPoster,
               seriesBackdrop,
               provider,
+              certification: extractTmdbCertification(data) || dynamicMeta?.certification || (localItem as any)?.certification,
+              adult: data.adult === true,
+              original_language: data.original_language || dynamicMeta?.original_language,
+              genre_ids: (data.genres || []).map((g: any) => g.id).filter(Boolean),
+              isAnime: Boolean(dynamicMeta?.isAnime || (localItem as any)?.isAnime),
+              isDorama: Boolean(dynamicMeta?.isDorama || (localItem as any)?.isDorama),
               seasonNumber: lastEp.season_number,
               episodeNumber: lastEp.episode_number,
               episodeTitle: lastEp.name || `Episódio ${lastEp.episode_number}`,
@@ -698,6 +1141,12 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
             seriesPoster,
             seriesBackdrop,
             provider,
+            certification: extractTmdbCertification(data) || dynamicMeta?.certification || (localItem as any)?.certification,
+            adult: data.adult === true,
+            original_language: data.original_language || dynamicMeta?.original_language,
+            genre_ids: (data.genres || []).map((g: any) => g.id).filter(Boolean),
+            isAnime: Boolean(dynamicMeta?.isAnime || (localItem as any)?.isAnime),
+            isDorama: Boolean(dynamicMeta?.isDorama || (localItem as any)?.isDorama),
             seasonNumber: lastEp.season_number,
             episodeNumber: lastEp.episode_number,
             episodeTitle: isEnded 
@@ -716,6 +1165,7 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
           });
         }
       } catch (err) {
+        failedIds.add(id);
         console.warn(`[CalendarService] Erro ao sincronizar série ${id}:`, err);
       }
     })
@@ -729,7 +1179,18 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
     series_ended: 5
   };
 
-  return results.sort((a, b) => {
+  // Lançamento no TMDB não é fonte: episódio lançado só entra no
+  // sino/calendário de hoje com fonte confirmada (bug Sweetpea T2).
+  // Séries que falharam mantêm as entradas anteriores (não grava
+  // agenda vazia por 6h por uma falha transitória do TMDB).
+  const withPreserved = mergePreservedSchedule(
+    results,
+    readCachedScheduleEpisodes(favoriteIds),
+    failedIds,
+  );
+  const verified = await verifyReleasedEpisodeSources(withPreserved, todayStr);
+
+  return verified.sort((a, b) => {
     const pA = statusPriority[a.status] || 99;
     const pB = statusPriority[b.status] || 99;
     if (pA !== pB) return pA - pB;

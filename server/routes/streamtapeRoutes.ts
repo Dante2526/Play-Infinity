@@ -110,6 +110,14 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
     const identity = readIdentity(req);
     res.setHeader("Cache-Control", "no-store");
     let directUrl: string | null = null, source = 'direct';
+    // Heartbeat somente-leitura: valida o fileId ATUAL sem preparar
+    // ticket nem selecionar outra cópia.
+    if (req.query.readonly === '1' && fileId) {
+      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(fileId)) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
+      const resolution = await resolveStreamTapeDetails(fileId, false);
+      if (!resolution.directUrl) return res.status(502).json({ success: false, error: 'Fonte atual não confirmada.', diagnostic: resolution.failure });
+      return res.json({ success: true, source: 'readonly', fileId });
+    }
     if (identity) {
       const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 32);
       if (exclude.some(value => !/^[a-zA-Z0-9_-]{1,100}$/.test(value))) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
@@ -350,7 +358,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         } catch(e) {}
       }
 
-      var _streamtapeStatusInterval = setInterval(sendStatus, 300);
+      var _streamtapeStatusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
       window.addEventListener("pagehide", function() { clearInterval(_streamtapeStatusInterval); });
 
       v.addEventListener("loadedmetadata", function() {

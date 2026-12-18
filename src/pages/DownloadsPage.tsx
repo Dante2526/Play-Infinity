@@ -34,6 +34,7 @@ import {
   cancelActiveDownload,
   reorderQueuedDownload,
   retryOfflineSubtitle,
+  retainOfflineBlobUrl,
   ActiveDownload,
   DownloadHistoryItem
 } from "../services/downloadService";
@@ -58,10 +59,8 @@ import {
   TravelQueueItem
 } from "../services/smartDownloads";
 
-// Blob URL offline em reprodução: escopo de módulo (não da página)
-// p/ revogar a anterior mesmo após remontar a página — retenção de
-// no máximo 1 arquivo, sem matar o playback no unmount.
-let activeOfflineBlobUrl: string | null = null;
+// Blob URL offline: retenção por geração no downloadService — a
+// anterior pode seguir tocando no mini/modal irmão.
 
 export function DownloadsPage({
 
@@ -259,9 +258,8 @@ export function DownloadsPage({
 
   // Sem revoke no unmount: o modal/mini-player (irmão no App) pode
   // seguir tocando este blob depois que a página desmonta — revogar
-  // aqui matava o playback offline no meio. Retenção limitada a 1
-  // URL: a anterior é revogada ao criar a próxima (handlePlay) e o
-  // navegador libera no unload.
+  // aqui matava o playback offline no meio. Retenção por geração
+  // (downloadService): só revoga além das últimas gerações.
 
   const handlePlay = async (item: DownloadHistoryItem) => {
     if (!visibleToMe(item.profileId)) return;
@@ -286,11 +284,8 @@ export function DownloadsPage({
           console.log(`[DownloadsPage] Reproduzindo offline (mobile, file://): ${stored.size ? (stored.size / 1024 / 1024).toFixed(1) + 'MB' : '?'} de "${item.title}"`);
         } else if (stored.blob && stored.blob.size > 1024) {
           // Web — cria blob URL a partir do blob no IndexedDB
-          if (activeOfflineBlobUrl) {
-            try { URL.revokeObjectURL(activeOfflineBlobUrl); } catch {}
-          }
           playUrl = URL.createObjectURL(stored.blob);
-          activeOfflineBlobUrl = playUrl;
+          retainOfflineBlobUrl(playUrl);
           console.log(`[DownloadsPage] Reproduzindo offline (web, blob): ${(stored.blob.size / 1024 / 1024).toFixed(1)}MB de "${item.title}"`);
         }
 

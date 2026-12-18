@@ -95,6 +95,12 @@ export interface ResumeIdentity {
   season?: number;
   episode?: number;
   name?: string;
+  /** Áudio REAL em reprodução (dub/leg); ausente = dub (prioridade). */
+  audio?: "dub" | "leg";
+  /** Sessão Saimo da abertura (pin MP4 é dela). */
+  session?: string;
+  /** fileId ATUAL MixDrop/StreamTape (heartbeat somente-leitura). */
+  fileId?: string;
 }
 
 /**
@@ -119,9 +125,19 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
     case "srv_mixdrop":
       if (name) params.set("name", name);
       params.set("format", "json");
+      // Heartbeat somente-leitura do arquivo ATUAL: sem preparar
+      // ticket nem selecionar outra cópia por cima da que está tocando.
+      if (identity.fileId) {
+        params.set("fileId", identity.fileId);
+        params.set("readonly", "1");
+      }
       return `/api/md-stream?${params}`;
     case "srv_streamtape":
       if (name) params.set("name", name);
+      if (identity.fileId) {
+        params.set("fileId", identity.fileId);
+        params.set("readonly", "1");
+      }
       return `/api/streamtape-resolve?${params}`;
     case "srv_vidara":
     case "srv_lulu":
@@ -134,7 +150,7 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
         name,
         type: identity.type,
         tmdb_id: String(identity.id),
-        audio: "dub",
+        audio: identity.audio === "leg" ? "leg" : "dub",
       });
       if (tv) {
         ani.set("s", String(identity.season || 1));
@@ -146,6 +162,10 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
     case "srv_saimo_mp4":
       params.set("type", identity.type);
       params.set("prefer", serverKey === "srv_saimo_mp4" ? "mp4" : "hls");
+      // Mesma sessão+áudio da reprodução: valida o pin MP4 real, não
+      // uma fonte genérica qualquer do catálogo.
+      params.set("audio", identity.audio === "leg" ? "leg" : "dub");
+      if (identity.session) params.set("session", identity.session);
       return `/api/saimo-stream?${params}`;
     default:
       return null;
@@ -218,4 +238,33 @@ export function buildResumeTelemetry(input: {
     outcome: input.outcome,
     renewedWhilePaused: input.renewedWhilePaused,
   };
+}
+
+/**
+ * Prova de renovação: renewedOk só com evidência real da resposta.
+ * Resolve/lookup JSON precisa afirmar disponibilidade (available/
+ * success/fileId/streamUrl); manifesto precisa ser HLS/MP4 de verdade
+ * (content-type), não 200 de página de erro. Sem prova, o watchdog de
+ * retomada usa o prazo cheio em vez de confiar numa renovação ilusória.
+ */
+export function renewalResponseProvesSource(input: {
+  strategy: ResumeStrategy;
+  status: number;
+  contentType?: string | null;
+  json?: unknown;
+}): boolean {
+  if (input.status !== 200 && input.status !== 206) return false;
+  if (input.strategy === "manifest") {
+    const ct = String(input.contentType || "").toLowerCase();
+    return ct.includes("mpegurl") || ct.includes("vnd.apple") ||
+      ct.startsWith("video/") || ct.includes("octet-stream");
+  }
+  if (input.strategy !== "resolve") return false;
+  const j = input.json as Record<string, unknown> | null;
+  if (!j || typeof j !== "object") return false;
+  if (j.available === false || j.success === false) return false;
+  return j.available === true || j.success === true ||
+    (typeof j.fileId === "string" && j.fileId.length > 0) ||
+    (typeof j.streamUrl === "string" && j.streamUrl.length > 0) ||
+    (typeof j.proxyUrl === "string" && j.proxyUrl.length > 0);
 }

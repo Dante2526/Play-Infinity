@@ -21,6 +21,7 @@ import {
   isRoomStale,
   mediaIdentityKey,
   nextRev,
+  nextRoomReceivedAtMs,
   normalizePartyCode,
   reconcileAttemptedSyncKeys,
   shouldPublishHostState,
@@ -307,8 +308,10 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
           }
           return;
         }
+        roomReceivedAtRef.current = nextRoomReceivedAtMs(
+          roomRef.current, nextRoom, roomReceivedAtRef.current, Date.now(),
+        );
         roomRef.current = nextRoom;
-        roomReceivedAtRef.current = Date.now();
         revRef.current = Math.max(revRef.current, nextRoom.state.rev);
         setRoom(nextRoom);
       },

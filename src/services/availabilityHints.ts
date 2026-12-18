@@ -36,6 +36,26 @@ export function normalizeAudioHint(value: unknown): AudioHint | null {
   return null;
 }
 
+export const EMBEDDED_AUDIO_HINT_TTL_MS = BATCH_POSITIVE_TTL_MS;
+
+/**
+ * Selo exibido: hint fresco (snapshot/confirmado agora) vence o
+ * embutido no item/cache; embutido sem carimbo ou vencido expira —
+ * selo velho de cache de 24h não pode contradizer a fonte atual.
+ */
+export function resolveAudioHint(
+  fresh: AudioHint | null | undefined,
+  embedded: AudioHint | null | undefined,
+  embeddedAt: number | null | undefined,
+  now: number = Date.now(),
+): AudioHint | null {
+  if (fresh === 'dub' || fresh === 'sub') return fresh;
+  if ((embedded === 'dub' || embedded === 'sub')
+    && typeof embeddedAt === 'number' && embeddedAt > 0
+    && now - embeddedAt < EMBEDDED_AUDIO_HINT_TTL_MS) return embedded;
+  return null;
+}
+
 export function audioBadgeLabel(hint: AudioHint | null | undefined): 'Dublado' | 'Legendado' | null {
   if (hint === 'dub') return 'Dublado';
   if (hint === 'sub') return 'Legendado';

@@ -75,10 +75,22 @@ export function useVerticalSlider({ trackRef, barRef, isDragging, setIsDragging,
         scheduleUpdate(e.touches[0].clientX, e.touches[0].clientY);
       }
     };
-    const handleEnd = () => {
-      if (isDragging) {
-        setIsDragging(false);
+    const handleEnd = (e?: MouseEvent | TouchEvent) => {
+      if (!isDragging) return;
+      // Flush final: o último ponto coalescido no rAF é aplicado já
+      // (cleanup cancelava o rAF e o valor final do arraste se perdia).
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
       }
+      const endPt = e && "changedTouches" in e && e.changedTouches[0]
+        ? { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY }
+        : e && "clientX" in e
+          ? { x: (e as MouseEvent).clientX, y: (e as MouseEvent).clientY }
+          : pendingPtRef.current;
+      pendingPtRef.current = null;
+      if (endPt) updateFromPoint(endPt.x, endPt.y);
+      setIsDragging(false);
     };
     if (isDragging) {
       window.addEventListener("mousemove", handleMouseMove);
@@ -98,7 +110,7 @@ export function useVerticalSlider({ trackRef, barRef, isDragging, setIsDragging,
         rafRef.current = null;
       }
     };
-  }, [isDragging, scheduleUpdate, setIsDragging]);
+  }, [isDragging, scheduleUpdate, setIsDragging, updateFromPoint]);
 
   return { updateFromPoint, handleMouseDown, handleTouchStart };
 }

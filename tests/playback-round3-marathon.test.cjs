@@ -157,8 +157,13 @@ test('troca de perfil durante o play: sessão presa ao perfil e player fecha', (
 
 test('blob offline: unmount da página não revoga URL em reprodução', () => {
   const downloads = read('src/pages/DownloadsPage.tsx');
-  // Só o revoke ao criar a próxima URL (handlePlay); o do unmount
-  // matava o blob tocando no modal/mini-player (irmão no App).
-  assert.equal((downloads.match(/revokeObjectURL/g) || []).length, 1);
+  // Página nunca revoga: retenção por geração no downloadService
+  // (revoga só além das últimas OFFLINE_BLOB_URL_RETENTION), senão o
+  // unmount matava o blob tocando no modal/mini-player (irmão no App).
+  assert.equal((downloads.match(/revokeObjectURL/g) || []).length, 0);
+  assert.match(downloads, /retainOfflineBlobUrl\(playUrl\)/);
   assert.match(downloads, /Sem revoke no unmount/);
+  const service = read('src/services/downloadService.ts');
+  assert.match(service, /OFFLINE_BLOB_URL_RETENTION = 3/);
+  assert.match(service, /while \(queue\.length > OFFLINE_BLOB_URL_RETENTION\)/);
 });

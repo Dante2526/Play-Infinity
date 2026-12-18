@@ -417,7 +417,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
                   if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
                   _initialSeekPending = false;
-                  if (dur > 0 && initialSeek >= dur - 2) return;
+                  if (dur > 0 && initialSeek >= dur - 2) initialSeek = Math.max(0, dur - 1);
                   try { art.currentTime = initialSeek; } catch(e) {}
                   try { v.currentTime = initialSeek; } catch(e) {}
                   if (art.hls && typeof art.hls.startLoad === "function") {
@@ -466,7 +466,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                 }
 
                 window.addEventListener("pagehide", function() { clearInterval(_animeStatusInterval); });
-                var _animeStatusInterval = setInterval(sendStatus, 300);
+                var _animeStatusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
 
                 // Auto-Healer A/V Sync para Artplayer HLS
                 (function initAVSyncArtHls() {
@@ -782,7 +782,11 @@ const resumeTimeQuery = (raw: unknown): string => {
                   // (o iframe do Blogger nao aceita seek; mesmo contrato
                   // do SEEK do modal neste wrapper).
                   var curTime = ${initialSeekSec};
-                  var isPaused = true;
+                  // Iframe montado toca de verdade: estado honesto.
+                  // PAUSE desmonta o iframe (único jeito de calar o
+                  // cross-origin) — nunca só flag com áudio tocando.
+                  var isPaused = false;
+                  var bloggerSrc = null;
                   var playbackRate = 1;
                   var volume = 1;
                   var muted = false;
@@ -811,13 +815,17 @@ const resumeTimeQuery = (raw: unknown): string => {
                     } catch(e) {}
                   }
 
-                  // Detecta quando o usuário clica diretamente no player do iframe
-                  window.addEventListener("blur", function() {
-                    if (isPaused) {
-                      isPaused = false;
-                      sendStatus();
+                  function mountBlogger() {
+                    if (frame && bloggerSrc && !frame.getAttribute("src")) {
+                      frame.setAttribute("src", bloggerSrc);
                     }
-                  });
+                  }
+                  function unmountBlogger() {
+                    if (frame && frame.getAttribute("src")) {
+                      bloggerSrc = frame.getAttribute("src");
+                      frame.removeAttribute("src");
+                    }
+                  }
 
                   // Incrementa o tempo segundo a segundo quando não
                   // pausado — sem teto e sem ended sintetico (acima).
@@ -868,15 +876,18 @@ const resumeTimeQuery = (raw: unknown): string => {
                     if (!e.data) return;
                     switch(e.data.type) {
                       case "PLAY":
+                        mountBlogger();
                         isPaused = false;
                         sendStatus();
                         break;
                       case "PAUSE":
+                        unmountBlogger();
                         isPaused = true;
                         sendStatus();
                         break;
                       case "TOGGLE_PLAY":
                         isPaused = !isPaused;
+                        if (isPaused) unmountBlogger(); else mountBlogger();
                         sendStatus();
                         break;
                       case "SEEK":
@@ -1104,7 +1115,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                     var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
                     if (!dur && Date.now() - _initialSeekArmedAt < 8000) return;
                     _initialSeekPending = false;
-                    if (dur > 0 && initialSeek >= dur - 2) return;
+                    if (dur > 0 && initialSeek >= dur - 2) initialSeek = Math.max(0, dur - 1);
                     try { art.currentTime = initialSeek; } catch(e) {}
                     try { v.currentTime = initialSeek; } catch(e) {}
                     if (art.hls && typeof art.hls.startLoad === "function") {
@@ -1153,7 +1164,7 @@ const resumeTimeQuery = (raw: unknown): string => {
                   }
 
                   window.addEventListener("pagehide", function() { clearInterval(_animeStatusInterval2); });
-                  var _animeStatusInterval2 = setInterval(sendStatus, 300);
+                  var _animeStatusInterval2 = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
 
                   // Auto-Healer A/V Sync
                   (function initAVSyncArt2() {

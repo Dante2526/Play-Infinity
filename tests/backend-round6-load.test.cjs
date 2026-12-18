@@ -173,7 +173,10 @@ test('available-episodes: sem fan-out ilimitado, chave inclui total, parcial nã
 test('series-seasons: timeout do probe não vira negativo cacheado', () => {
   const src = read('server/routes/encontreiLookup.ts');
   assert.match(src, /probeTimedOut/);
-  assert.match(src, /if \(!probeTimedOut\) \{\s*setBoundedMapEntry\(_verifiedSeasonsCache/);
+  // Guarda atual é mais forte: além de não ter estourado o deadline,
+  // TODAS as candidatas precisam ter concluído — parcial (timeout ou
+  // corrida) nunca vira negativo cacheado.
+  assert.match(src, /if \(!probeTimedOut && completed\.size === seasonsToProbe\.length\) \{\s*setBoundedMapEntry\(_verifiedSeasonsCache/);
 });
 
 test('check-season: deadline total e dedup por episódio', () => {

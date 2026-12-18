@@ -213,7 +213,7 @@ export function resolveCastStartTime(input: {
 }
 
 /** Monta o LoadRequest (MediaInfo + metadata + autoplay) para o receiver default. */
-export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string; startTimeSec?: number }): any {
+export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string; startTimeSec?: number; autoplay?: boolean }): any {
   const chromeAny = (window as any).chrome;
   const mediaInfo = new chromeAny.cast.media.MediaInfo(
     opts.url,
@@ -226,7 +226,8 @@ export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; ti
   metadata.title = opts.title || 'Play Infinity';
   mediaInfo.metadata = metadata;
   const request = new chromeAny.cast.media.LoadRequest(mediaInfo);
-  request.autoplay = true;
+  // Pausa intencional local não vira autoplay na TV.
+  request.autoplay = opts.autoplay !== false;
   // Retomada na TV (antes o cast VOD sempre começava do zero).
   const startTime = resolveCastStartTime({
     isLive: opts.isLive,

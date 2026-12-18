@@ -44,8 +44,14 @@ export type CatalogItem = {
   /** Ids de gênero TMDB crus: o filtro kids não pode depender só do nome
    * traduzido (mapper que corta a lista de nomes cegava o filtro). */
   genre_ids?: number[];
+  /** Título original TMDB (busca/relevância: "Spirited Away" acha "A Viagem de Chihiro"). */
+  originalTitle?: string;
+  /** Data de estreia TMDB (YYYY-MM-DD): selo/CTA de título futuro. */
+  releaseDate?: string;
   /** Selo de áudio confirmado pelo backend; ausente/null = desconhecido, sem selo. */
   audioHint?: AudioHint | null;
+  /** Carimbo do hint embutido: sem ele/vencido, o selo expira. */
+  audioHintAt?: number;
   /** Título estilizado do hero (fallback visual, sem logo oficial). */
   logoText?: string;
 };
@@ -105,8 +111,11 @@ let runtimeSnapshotFetchedAt = 0;
 let runtimeSnapshotInflight: Promise<void> | null = null;
 const runtimeSnapshotListeners = new Set<() => void>();
 
-// Hints de áudio confirmados (batch/lookup/snapshot). Desconhecido = ausente.
-const confirmedAudioHints = new Map<string, AudioHint>();
+// Hints de áudio confirmados (batch/lookup). Desconhecido = ausente.
+// Com TTL: selo confirmado uma vez não pode viver a sessão inteira —
+// a fonte pode trocar de áudio e o selo velho mentiria no card.
+const AUDIO_HINT_TTL_MS = BATCH_POSITIVE_TTL_MS;
+const confirmedAudioHints = new Map<string, { hint: AudioHint; expiresAt: number }>();
 
 let audioHintVersion = 0;
 const audioHintListeners = new Set<() => void>();
@@ -114,9 +123,14 @@ const audioHintListeners = new Set<() => void>();
 export function rememberAudioHint(type: MediaKind, id: number, hint: AudioHint | null | undefined): void {
   if (!hint || !id) return;
   const key = hintKey(type, id);
-  if (confirmedAudioHints.get(key) === hint) return;
-  if (confirmedAudioHints.size >= 2000) confirmedAudioHints.delete(confirmedAudioHints.keys().next().value!);
-  confirmedAudioHints.set(key, hint);
+  const previous = confirmedAudioHints.get(key);
+  const fresh = previous && previous.expiresAt > Date.now() ? previous.hint : null;
+  // Reconfrmação do mesmo hint só renova o TTL, sem re-render à toa.
+  if (confirmedAudioHints.size >= 2000 && !previous) {
+    confirmedAudioHints.delete(confirmedAudioHints.keys().next().value!);
+  }
+  confirmedAudioHints.set(key, { hint, expiresAt: Date.now() + AUDIO_HINT_TTL_MS });
+  if (fresh === hint) return;
   // Selo lê este mapa global: sem aviso, o memo do card segurava o selo
   // ausente/velho mesmo depois da confirmação chegar.
   audioHintVersion += 1;
@@ -140,9 +154,13 @@ export function getAudioHint(id: number, type?: string | null): AudioHint | null
   const kind: MediaKind | null = type === 'movie' ? 'movie'
     : (type === 'tv' || type === 'series') ? 'tv' : null;
   if (kind) {
-    return confirmedAudioHints.get(hintKey(kind, id))
-      ?? runtimeSnapshot?.audio.get(hintKey(kind, id))
-      ?? null;
+    const key = hintKey(kind, id);
+    const remembered = confirmedAudioHints.get(key);
+    if (remembered) {
+      if (remembered.expiresAt > Date.now()) return remembered.hint;
+      confirmedAudioHints.delete(key); // vencido: volta a desconhecido
+    }
+    return runtimeSnapshot?.audio.get(key) ?? null;
   }
   // Sem tipo não há como atribuir o hint: o id pode ser do filme homônimo
   // numérico da série. Selo errado é pior que selo nenhum.
@@ -159,6 +177,13 @@ function snapshotSignature(snapshot: RuntimeSnapshot): string {
   mix(snapshot.seriesIds, 2);
   mix(snapshot.deadMovieIds, 3);
   mix(snapshot.deadSeriesIds, 4);
+  // Áudio entra no hash, não só no tamanho: mesmo nº de hints com
+  // títulos/áudios trocados é snapshot novo e o selo tem que reagir.
+  for (const [key, hint] of snapshot.audio) {
+    let keyHash = hint === 'dub' ? 11 : 17;
+    for (let i = 0; i < key.length; i++) keyHash = (Math.imul(keyHash ^ key.charCodeAt(i), 2654435761) >>> 0);
+    hash = (Math.imul(hash ^ keyHash, 2654435761) >>> 0);
+  }
   return [
     snapshot.version ?? '',
     snapshot.updatedAt ?? '',
@@ -574,20 +599,25 @@ export async function checkLiveAvailabilityBatch(
   }
   if (toFetch.length === 0) return confirmed;
 
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`${getApiBaseUrl()}/api/check-playable-batch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: toFetch }),
-      signal: controller.signal,
-    }).finally(() => clearTimeout(timeout));
-
-    if (res.ok) {
+  // Fatia em blocos de 25: o servidor sonda no máximo 25 não
+  // confirmados por requisição — mandar 40 cacheava negativo dos 15
+  // que nem foram sondados (título com fonte escondido por 10min).
+  const unprobed: typeof toFetch = [];
+  for (let start = 0; start < toFetch.length; start += 25) {
+    const chunk = toFetch.slice(start, start + 25);
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${getApiBaseUrl()}/api/check-playable-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: chunk }),
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeout));
+      if (!res.ok) { unprobed.push(...chunk); continue; }
       const data = await res.json();
-      const parsed = parsePlayableBatch(data, toFetch);
-      for (const reqItem of toFetch) {
+      const parsed = parsePlayableBatch(data, chunk);
+      for (const reqItem of chunk) {
         const result = parsed.get(hintKey(reqItem.type, reqItem.id));
         const playable = !!result?.playable;
         rememberLiveResult(reqItem.type, reqItem.id, playable);
@@ -596,11 +626,15 @@ export async function checkLiveAvailabilityBatch(
           rememberAudioHint(reqItem.type, reqItem.id, result?.audio);
         }
       }
-      return confirmed;
+    } catch {
+      unprobed.push(...chunk);
     }
-  } catch {
-    // Fallback silencioso para checks unitários abaixo
   }
+  if (unprobed.length === 0) return confirmed;
+  // Só quem o batch não respondeu cai p/ lookup unitário (sem
+  // cachear negativo de rede).
+  toFetch.length = 0;
+  toFetch.push(...unprobed);
 
   let cursor = 0;
   await Promise.all([0, 1].map(async () => {
@@ -646,8 +680,12 @@ export function quickAvailabilityCheck(item: {
   return 'unknown';
 }
 
-// Compara títulos ignorando acentos, pontuação e caixa. Retorna a fração dos
-// tokens relevantes do título procurado presentes no candidato (0..1).
+// Compara títulos ignorando acentos, pontuação e caixa. Score simétrico
+// por tokens (palavra inteira, nunca substring crua): interseção / maior
+// conjunto. Substring NÃO vale 1 — "Harry Potter" contido em "Harry
+// Potter e a Câmara Secreta" é outra obra (score 0,5), e "Avatar" em
+// "Avatar: O Caminho da Água" idem. Número de sequência é token que
+// conta ("Avatar 2" != "Avatar 3"); artigo/preposição curta não conta.
 export const titleSimilarity = (wanted: string, candidate: string): number => {
   const norm = (s: string) =>
     (s || "")
@@ -660,16 +698,58 @@ export const titleSimilarity = (wanted: string, candidate: string): number => {
   const a = norm(wanted);
   const b = norm(candidate);
   if (!a || !b) return 0;
-  if (a === b || a.includes(b) || b.includes(a)) return 1;
-  const tokens = a.split(" ").filter((t) => t.length > 3);
-  if (!tokens.length) return 0;
-  return tokens.filter((t) => b.includes(t)).length / tokens.length;
+  if (a === b) return 1;
+  const tokens = (value: string) =>
+    value.split(" ").filter((t) => t.length > 2 || /^\d+$/.test(t));
+  const aTokens = tokens(a);
+  const bTokens = tokens(b);
+  if (!aTokens.length || !bTokens.length) return 0;
+  const remaining = new Map<string, number>();
+  for (const t of bTokens) remaining.set(t, (remaining.get(t) || 0) + 1);
+  let matched = 0;
+  for (const t of aTokens) {
+    const left = remaining.get(t) || 0;
+    if (left > 0) {
+      matched += 1;
+      remaining.set(t, left - 1);
+    }
+  }
+  return matched / Math.max(aTokens.length, bTokens.length);
 };
 
 // Usado para confirmar que um item realmente corresponde ao id consultado antes
 // de adotar metadados (evita casar obras diferentes que compartilham o mesmo id).
-export const titlesLookLikeSame = (a: string, b: string, threshold = 0.5): boolean =>
+// Limiar alto: com 0,5 a correção de identidade trocava a obra por uma
+// sequência/franquia vizinha que compartilha metade dos tokens.
+export const titlesLookLikeSame = (a: string, b: string, threshold = 0.8): boolean =>
   titleSimilarity(a, b) >= threshold;
+
+/**
+ * Critério único anime/dorama (busca, similares, detalhes): animação
+ * (gênero 16) em japonês, chinês (donghua) ou coreano é anime; série
+ * coreana live-action é dorama. Antes só `ja` contava e donghua/animação
+ * coreana caíam fora do filtro Animes, e dorama nunca era gravado na
+ * busca/similares.
+ */
+export function classifyAnimeDorama(input: {
+  type?: string;
+  genre_ids?: number[] | null;
+  genres?: Array<{ id?: number; name?: string } | string> | null;
+  original_language?: string | null;
+  origin_country?: string[] | null;
+}): { isAnime: boolean; isDorama: boolean } {
+  const genreIds = new Set<number>(input.genre_ids || []);
+  for (const genre of input.genres || []) {
+    if (genre && typeof genre === "object" && typeof genre.id === "number") genreIds.add(genre.id);
+  }
+  const lang = (input.original_language || "").toLowerCase();
+  const countries = (input.origin_country || []).map((c) => String(c).toUpperCase());
+  const isAnimation = genreIds.has(16);
+  const isAnime = isAnimation && (lang === "ja" || lang === "zh" || lang === "ko");
+  const isSeries = input.type === "series" || input.type === "tv";
+  const isDorama = isSeries && !isAnimation && (lang === "ko" || countries.includes("KR"));
+  return { isAnime, isDorama };
+}
 
 // Palavras-chave estritamente proibidas na Área Kids (Animações adultas, sátiras e animes japoneses)
 const ADULT_ANIMATION_BLOCKLIST = [

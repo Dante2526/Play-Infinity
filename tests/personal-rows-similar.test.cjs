@@ -101,13 +101,13 @@ test('novos episódios: lançado, não assistido, à frente do ponteiro, sem dup
   const today = '2026-12-13';
   const history = [series(10, 2, 3, 1000, 2700), series(11, 1, 5, 2700, 2700, { completed: true })];
   const candidates = [
-    { seriesId: 10, tmdbId: 10, seasonNumber: 2, episodeNumber: 4, airDate: '2026-12-12', status: 'released' },
-    { seriesId: 10, tmdbId: 10, seasonNumber: 2, episodeNumber: 5, airDate: '2026-12-13', status: 'today' },
-    { seriesId: 11, tmdbId: 11, seasonNumber: 1, episodeNumber: 6, airDate: '2026-12-12', status: 'released' }, // próximo do concluído: está no Continuar
+    { seriesId: 10, tmdbId: 10, seasonNumber: 2, episodeNumber: 4, airDate: '2026-12-12', status: 'released', sourceConfirmed: true },
+    { seriesId: 10, tmdbId: 10, seasonNumber: 2, episodeNumber: 5, airDate: '2026-12-13', status: 'today', sourceConfirmed: true },
+    { seriesId: 11, tmdbId: 11, seasonNumber: 1, episodeNumber: 6, airDate: '2026-12-12', status: 'released', sourceConfirmed: true }, // próximo do concluído: está no Continuar
     { seriesId: 12, tmdbId: 12, seasonNumber: 1, episodeNumber: 2, airDate: '2026-12-20', status: 'upcoming' },
-    { seriesId: 13, tmdbId: 13, seasonNumber: 1, episodeNumber: 2, airDate: '2026-11-01', status: 'released' }, // >30 dias
-    { seriesId: 14, tmdbId: 14, seasonNumber: 1, episodeNumber: 2, airDate: '2026-12-12', status: 'released', isWatched: true },
-    { seriesId: 15, tmdbId: 15, seasonNumber: 3, episodeNumber: 1, airDate: '2026-12-11', status: 'released' },
+    { seriesId: 13, tmdbId: 13, seasonNumber: 1, episodeNumber: 2, airDate: '2026-11-01', status: 'released', sourceConfirmed: true }, // >30 dias
+    { seriesId: 14, tmdbId: 14, seasonNumber: 1, episodeNumber: 2, airDate: '2026-12-12', status: 'released', sourceConfirmed: true, isWatched: true },
+    { seriesId: 15, tmdbId: 15, seasonNumber: 3, episodeNumber: 1, airDate: '2026-12-11', status: 'released', sourceConfirmed: true },
     { seriesId: 16, tmdbId: 16, seasonNumber: 1, episodeNumber: 1, airDate: '2026-12-12', status: 'season_ended' },
   ];
   const picked = personal.selectNewEpisodeCandidates(candidates, {
@@ -152,8 +152,11 @@ test('wiring Home: fileiras, ordem e dedup entre pessoais', () => {
   assert.match(home, /getSimilarTitles\(seedId, tmdbType\)/);
   // Continuar com tudo em andamento (sem fileira de terminar); no perfil
   // kids a fileira passa pelo kidsFilter (fora dele, lista integral).
-  assert.match(home, /items=\{kidsFilter\(personalContinueItems\)\}/);
-  assert.match(home, /kidsProfile \? \(list \|\| \[\]\)\.filter/);
+  assert.match(home, /items=\{catalogFilter\(personalContinueItems\)\}/);
+  // kidsFilter atual: fora do kids devolve a lista integral; dentro,
+  // enriquece classificação e aplica o filtro estrito.
+  assert.match(home, /if \(!kidsProfile\) return list;/);
+  assert.match(home, /\.filter\(\(item: any\) => item && isAllowedForKids\(item\) && isKidsSafe\(item\)\)/);
 });
 
 test('wiring Details: Parecido com esse só TMDB, clique abre detalhes', () => {
@@ -161,8 +164,11 @@ test('wiring Details: Parecido com esse só TMDB, clique abre detalhes', () => {
   const tmdb = read('src/services/tmdb.ts');
   assert.match(details, />Parecido com esse</);
   assert.match(details, /getSimilarTitles\(identity\.id, identity\.type\)/);
-  assert.match(details, /mergeSimilarResults\(recResults, similar\?\.results, identity\.id, 20\)/);
-  assert.match(details, /isMediaAvailable\(\{ id: r\.id, title: r\.title \|\| r\.name, type: \(r\.media_type \? r\.media_type === 'tv' : similarType === 'tv'\) \? 'series' : 'movie' \}\)/);
+  // Complemento /similar decidido pós-filtro de fonte, sem corte de 20
+  // pré-filtro; desconhecido confirma em lote como a busca.
+  assert.match(details, /mergeSimilarResults\(recResults, similar\?\.results, identity\.id, 100\)/);
+  assert.match(details, /checkLiveAvailabilityBatch\(\s*chunk\.map/);
+  assert.match(details, /getSimilarTitles\(identity\.id, identity\.type, 2\)/);
   assert.match(details, /onClick=\{\(\) => handleSimilarClick\(sim\)\}/);
   assert.match(details, /onItemClick\(sim\.id, sim\)/);
   // Sem preenchimento genérico do catálogo nem ano/nota inventados.

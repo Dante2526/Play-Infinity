@@ -1666,6 +1666,8 @@ export function clearLocalPlaybackHistoryState(): void {
       if (key && key.startsWith(DIRTY_STORAGE_KEY)) localStorage.removeItem(key);
     }
   } catch {}
+  // Troca de conta: Continue/fileiras pessoais relêem o escopo novo.
+  try { window.dispatchEvent(new CustomEvent("playinfinity:history_updated")); } catch {}
 }
 
 // Garante que o progresso final chegue ao Firebase mesmo se o usuário

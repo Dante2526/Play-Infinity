@@ -57,7 +57,7 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
         <p className="text-white/50 text-[14px] text-center mb-8">Acesso restrito à equipe administrativa.</p>
 
         {error && (
-          <div className="mb-6 p-3 bg-red-500/10 border border-red-500/20 rounded-[20px] text-red-400 text-sm text-center font-medium">
+          <div className="mb-6 p-3 bg-red-500/10 border border-red-500/20 rounded-[20px] text-red-400 text-sm text-center font-medium pi-admin-error-shake">
             {error}
           </div>
         )}

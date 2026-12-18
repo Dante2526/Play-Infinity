@@ -174,6 +174,10 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                 // (health/hints via knownServerAudio do modal): sem
                 // prova não afirma dublado (A1).
                 const badge = serverBadgeForAudio(srv.badge, srv.audio);
+                // Reserva inconclusiva aparece junto marcada (mesma
+                // evidência da cascata): badge âmbar, nunca como provada.
+                const unconfirmed = (srv as { contentEvidence?: string }).contentEvidence === 'inconclusive'
+                  || /não confirmado/i.test(srv.badge || '');
                 return (
                   <button
                     key={srv.key}
@@ -193,7 +197,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                     <div className="flex flex-col pr-2 min-w-0">
                       <span className="font-medium truncate">{srv.label || srv.name || srv.key}</span>
                       {badge && (
-                        <span className={`text-[10px] line-clamp-1 ${isSelected ? "text-neutral-700" : "text-neutral-400"}`}>
+                        <span className={`text-[10px] line-clamp-1 ${isSelected ? "text-neutral-700" : unconfirmed ? "text-amber-400/90" : "text-neutral-400"}`}>
                           {badge}
                         </span>
                       )}

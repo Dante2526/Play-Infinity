@@ -22,6 +22,7 @@ import {
 } from '../services/liveQuality';
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
 import { deriveLiveStreamUrl } from '../services/liveStreamUrl';
+import { fetchLiveCatalogue } from '../services/liveCatalogue';
 import { startLiveDashEngine, resetLiveDashPlayer } from '../services/liveDashEngine';
 import { Capacitor } from '@capacitor/core';
 import { LiveChannelDrawer } from './live/LiveChannelDrawer';
@@ -63,9 +64,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const hlsRef = useRef<Hls | null>(null);
 
   const [selectedServerIndex, setSelectedServerIndex] = useState<number>(0);
+  const [refreshedServers, setRefreshedServers] = useState<{ channelId: string; servers: LiveChannel['servers'] } | null>(null);
+
   // Servidores idênticos (mesma URL/modo/embed) colapsam: "Servidor 2" nunca
   // é o mesmo stream do 1 disfarçado.
-  const servers = useMemo(() => dedupeLiveServers(channel.servers || []), [channel.servers]);
+  const servers = useMemo(
+    () => dedupeLiveServers(
+      (refreshedServers?.channelId === channel.id ? refreshedServers.servers : channel.servers) || [],
+    ),
+    [channel.servers, channel.id, refreshedServers],
+  );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const {
     isMuted,
@@ -122,6 +130,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Servidor escolhido manualmente neste canal: reconexão (online)
   // mantém a escolha em vez de voltar p/ o Servidor 1.
   const manualServerIndexRef = useRef<number | null>(null);
+  // Troca automática adiada enquanto pausado/suspenso: aplica no play,
+  // sem limpar a escolha manual nem dar play por cima da pausa.
+  const pendingServerSwitchRef = useRef<string | null>(null);
+  const switchToNextServerRef = useRef<(reason?: string) => void>(() => {});
+  const channelIdRef = useRef(channel.id);
+  channelIdRef.current = channel.id;
+  const embedSuspendedAtRef = useRef(0);
   // Última posição conhecida na lista (prev/next com canal fora da lista).
   const lastKnownChannelIndexRef = useRef(-1);
   // Navegação de canal p/ MediaSession do hook (handleNext/Prev nascem
@@ -222,6 +237,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     hasError,
     setIsPlaying,
     setIsFullscreen,
+    isFullscreen,
     setShowChannelList,
     onClose,
     channelTitle: channel.name,
@@ -238,6 +254,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     lastSingleServerReloadAtRef.current = 0;
     manualEmbedOverrideRef.current = null;
     manualServerIndexRef.current = null;
+    pendingServerSwitchRef.current = null;
     userPausedRef.current = false;
     if (singleServerReloadTimerRef.current) {
       clearTimeout(singleServerReloadTimerRef.current);
@@ -289,6 +306,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     // trocar aqui recarregaria a mídia na TV à toa. Troca manual e zap
     // não passam por aqui e continuam valendo (a TV acompanha).
     if (castActiveRef.current) return;
+    // Pausado/suspenso: adia a troca automática p/ o play. Trocar agora
+    // recarregava/dava play por cima da pausa e apagava a escolha manual.
+    if (userPausedRef.current || embedSuspendedRef.current) {
+      pendingServerSwitchRef.current = reason || 'troca adiada';
+      return;
+    }
     if (servers.length <= 1) {
       // Servidor único morto NÃO recarrega para sempre: teto de 3
       // reloads com backoff crescente (mesma política do freeze) e
@@ -370,7 +393,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     console.log(`[LivePlayer] Alternando automaticamente de servidor (${servers[selectedServerIndex]?.name} -> ${servers[nextIdx]?.name}). Motivo: ${reason || 'queda ou erro'}`);
     manualServerIndexRef.current = null;
     setSelectedServerIndex(nextIdx);
-  }, [servers, selectedServerIndex, embedStatus]);
+  }, [servers, selectedServerIndex, embedStatus, embedSuspended]);
+  switchToNextServerRef.current = switchToNextServer;
 
   // Recuperação automática em caso de queda e retorno de conexão com a internet
   useEffect(() => {
@@ -502,7 +526,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (castReloadInFlightRef.current.has(absoluteUrl)) return;
     castReloadInFlightRef.current.add(absoluteUrl);
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true }).then((ok) => {
+    void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current }).then((ok) => {
       if (ok) {
         castReloadInFlightRef.current.delete(absoluteUrl);
         return;
@@ -511,7 +535,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // sessão em vez de fingir sincronia com canal errado na TV.
       retryTimer = setTimeout(() => {
         if (!castActiveRef.current) return;
-        void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true }).then((retryOk) => {
+        void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current }).then((retryOk) => {
           castReloadInFlightRef.current.delete(absoluteUrl);
           if (!retryOk && castActiveRef.current) {
             void endCastSession();
@@ -553,6 +577,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   useEffect(() => {
     const suspend = () => {
       if (!isEmbedStreamRef.current) return;
+      if (!embedSuspendedRef.current) embedSuspendedAtRef.current = Date.now();
       embedSuspendedRef.current = true;
       setEmbedSuspended(true);
       setIsPlaying(false);
@@ -565,11 +590,36 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
     const resume = () => {
       if (!embedSuspendedRef.current) return;
-      embedSuspendedRef.current = false;
-      setEmbedSuspended(false);
-      setIsPlaying(true);
-      userPausedRef.current = false;
-      setReloadNonce((n) => n + 1);
+      const suspendedMs = embedSuspendedAtRef.current ? Date.now() - embedSuspendedAtRef.current : 0;
+      embedSuspendedAtRef.current = 0;
+      const finishResume = () => {
+        embedSuspendedRef.current = false;
+        setEmbedSuspended(false);
+        setIsPlaying(true);
+        userPausedRef.current = false;
+        setReloadNonce((n) => n + 1);
+        // Troca automática adiada na suspensão vale agora (no play).
+        if (pendingServerSwitchRef.current) {
+          const reason = pendingServerSwitchRef.current;
+          pendingServerSwitchRef.current = null;
+          switchToNextServerRef.current(reason);
+        }
+      };
+      // Suspensão longa (MinhaTela): URL do catálogo pode ter expirado —
+      // re-busca o canal antes de remontar; falha mantém a URL atual.
+      if (suspendedMs > 5 * 60_000) {
+        void fetchLiveCatalogue()
+          .then((channels) => {
+            const fresh = channels.find((c) => c.id === channelIdRef.current);
+            if (fresh?.servers?.length) {
+              setRefreshedServers({ channelId: fresh.id, servers: fresh.servers });
+            }
+          })
+          .catch(() => {})
+          .finally(finishResume);
+        return;
+      }
+      finishResume();
     };
     const onAppStopped = (e: Event) => {
       const inPip = Boolean((e as any)?.detail?.isPiP ?? (e as any)?.isPiP);
@@ -1481,6 +1531,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       setIsPlaying(true);
       userPausedRef.current = false;
       setReloadNonce((n) => n + 1);
+      if (pendingServerSwitchRef.current) {
+        const reason = pendingServerSwitchRef.current;
+        pendingServerSwitchRef.current = null;
+        switchToNextServer(reason);
+      }
       return true;
     }
     if (isEmbedStream) {
@@ -1491,7 +1546,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (!video) return false;
     if (video.paused) {
       userPausedRef.current = false;
-      video.play().then(() => setIsPlaying(true)).catch(() => {});
+      if (pendingServerSwitchRef.current) {
+        const reason = pendingServerSwitchRef.current;
+        pendingServerSwitchRef.current = null;
+        switchToNextServer(reason);
+      } else {
+        video.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
     } else {
       userPausedRef.current = true;
       video.pause();

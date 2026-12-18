@@ -172,7 +172,7 @@ function historyToCatalogItem(item: PlaybackHistoryItem): CatalogItem {
   const type = item.type === "series" || item.mediaType === "series" ? "series" : "movie";
   return {
     id: Number(item.tmdbId || item.id) || 0,
-    tmdbId: item.tmdbId,
+    tmdbId: item.tmdbId || (Number(item.id) > 0 ? Number(item.id) : undefined),
     imdbId: item.imdbId,
     title: item.title,
     imageUrl: item.posterUrl || item.imageUrl || item.backdropUrl || "",
@@ -202,7 +202,7 @@ export function ViewingHistoryPanel({ kidsProfile, onItemClick, onPlay }: {
     // Mesmo mecanismo do Continue Assistindo: tombstone do título,
     // sincroniza pra nuvem e não ressuscita em outro aparelho.
     removePlaybackItem(item.id, item.type === "series" || item.mediaType === "series" ? "series" : "movie", undefined, undefined, {
-      tmdbId: item.tmdbId,
+      tmdbId: item.tmdbId || (Number(item.id) > 0 ? Number(item.id) : undefined),
       imdbId: item.imdbId,
       title: item.title,
     });
@@ -216,10 +216,13 @@ export function ViewingHistoryPanel({ kidsProfile, onItemClick, onPlay }: {
   const visibleItems = kidsProfile
     ? items.filter((item) => {
         const type = item.type === "series" || item.mediaType === "series" ? "series" : "movie";
-        const catalog = kidsCatalogItems.find(
-          (entry) => entry.type === type &&
-            (entry.tmdbId === item.tmdbId || entry.id === Number(item.tmdbId || item.id)),
-        );
+        const targetId = Number(item.tmdbId || item.id);
+        const catalog = Number.isInteger(targetId) && targetId > 0
+          ? kidsCatalogItems.find(
+              (entry) => entry.type === type &&
+                (entry.tmdbId === targetId || entry.id === targetId),
+            )
+          : undefined;
         return Boolean(catalog) && isAllowedForKids(catalog as any) && isKidsSafe(catalog as any);
       })
     : items;

@@ -55,7 +55,10 @@ test('2 kids: superfícies usam o filtro estrito (home/busca/provider/sagas/favo
   assert.match(read('src/pages/DetailsPage.tsx'), /isAllowedForKids\(\{\s*\n\s*certification,/);
   assert.match(read('src/pages/DetailsPage.tsx'), /isAllowedForKids\(sim as any\)/);
   // Notificações e histórico: sem classificação conhecida, fora do kids
-  assert.match(read('src/components/NotificationModal.tsx'), /isAllowedForKids\(catalog as any\)/);
+  // Notificações: predicado extraído p/ filterKidsVisibleNotifications
+  // (mesmo filtro estrito, reusado no badge/marcar-lido); modal usa ele.
+  assert.match(read('src/components/NotificationModal.tsx'), /filterKidsVisibleNotifications\(notifications, getAllCatalogItems\(\)\)/);
+  assert.match(read('src/services/notifications.ts'), /hasProof && isAllowedForKids\(candidate\) && isKidsSafe\(candidate\)/);
   assert.match(read('src/components/ProfileHistorySettings.tsx'), /visibleItems[\s\S]*?isAllowedForKids\(catalog as any\)/);
   // Favorito resolvido pelo TMDB carrega a classificação dos detalhes
   assert.match(read('src/services/favorites.ts'), /certification: extractTmdbCertification\(details\)/);

@@ -2,6 +2,7 @@ import { CatalogItem } from './utils/mediaUtils';
 
 export const featured = {
   id: 969681,
+  type: "movie" as const,
   tmdbId: 969681,
   imdbId: "tt22084616",
   title: "HOMEM-ARANHA: UM NOVO DIA",
@@ -126,6 +127,7 @@ export const top10 = [
   {
     id: 969681,
     tmdbId: 969681,
+    type: "movie" as const,
     imdbId: "tt22084616",
     title: "HOMEM-ARANHA: UM NOVO DIA",
     quality: "CAM" as const,
@@ -136,6 +138,7 @@ export const top10 = [
   {
     id: 533535,
     tmdbId: 533535,
+    type: "movie" as const,
     title: "DEADPOOL & WOLVERINE",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
@@ -144,6 +147,7 @@ export const top10 = [
   {
     id: 693134,
     tmdbId: 693134,
+    type: "movie" as const,
     title: "DUNA: PARTE DOIS",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/hH5lhwd8RzvVGbpRixPvIOltZLt.jpg",
@@ -152,6 +156,7 @@ export const top10 = [
   {
     id: 1022789,
     tmdbId: 1022789,
+    type: "movie" as const,
     title: "DIVERTIDA MENTE 2",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/lHKNS35r4RTa9GO72vdadMLxoiV.jpg",
@@ -172,6 +177,7 @@ export const releases = [
   {
     id: 1284041,
     tmdbId: 1284041,
+    type: "movie" as const,
     title: "A ÚLTIMA CASA",
     imageUrl: "https://image.tmdb.org/t/p/w500/AqOwuZ4X0Ssi3LIsYqXNw52IIvW.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/1284041",
@@ -179,6 +185,7 @@ export const releases = [
   {
     id: 969681,
     tmdbId: 969681,
+    type: "movie" as const,
     title: "HOMEM-ARANHA: UM NOVO DIA",
     quality: "CAM" as const,
     imageUrl:
@@ -188,6 +195,7 @@ export const releases = [
   {
     id: 533535,
     tmdbId: 533535,
+    type: "movie" as const,
     title: "DEADPOOL & WOLVERINE",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/cJFqqiDYprqExaXatu4AaoMzDG2.jpg",
@@ -196,6 +204,7 @@ export const releases = [
   {
     id: 693134,
     tmdbId: 693134,
+    type: "movie" as const,
     title: "DUNA: PARTE DOIS",
     imageUrl:
       "https://image.tmdb.org/t/p/w500/8LJJjLjAzAwXS40S5mx79PJ2jSs.jpg",
@@ -204,6 +213,7 @@ export const releases = [
   {
     id: 1022789,
     tmdbId: 1022789,
+    type: "movie" as const,
     title: "DIVERTIDA MENTE 2",
     imageUrl: "https://image.tmdb.org/t/p/w500/lHKNS35r4RTa9GO72vdadMLxoiV.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/1022789",
@@ -211,6 +221,7 @@ export const releases = [
   {
     id: 823464,
     tmdbId: 823464,
+    type: "movie" as const,
     title: "GODZILLA E KONG: O NOVO IMPÉRIO",
     imageUrl: "https://image.tmdb.org/t/p/w500/fWSGD2yrzz6hscocnMD8AEXIThk.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/823464",
@@ -218,6 +229,7 @@ export const releases = [
   {
     id: 1011985,
     tmdbId: 1011985,
+    type: "movie" as const,
     title: "KUNG FU PANDA 4",
     imageUrl: "https://image.tmdb.org/t/p/w500/aNK6MA5EApIo0UJE7ZWSYcZBJKy.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/1011985",
@@ -225,6 +237,7 @@ export const releases = [
   {
     id: 786892,
     tmdbId: 786892,
+    type: "movie" as const,
     title: "FURIOSA: UMA SAGA MAD MAX",
     imageUrl: "https://image.tmdb.org/t/p/w500/7qOSKoOAPgemYhBwbJgBWcCxPWZ.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/786892",
@@ -232,6 +245,7 @@ export const releases = [
   {
     id: 519182,
     tmdbId: 519182,
+    type: "movie" as const,
     title: "MEU MALVADO FAVORITO 4",
     imageUrl: "https://image.tmdb.org/t/p/w500/s8BefU3RIJrfipTpsDtOiatlp8j.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/519182",
@@ -239,6 +253,7 @@ export const releases = [
   {
     id: 558449,
     tmdbId: 558449,
+    type: "movie" as const,
     title: "GLADIADOR 2",
     imageUrl: "https://image.tmdb.org/t/p/w500/342bly9MqveL65TnEFzx8TTUxcL.jpg",
     playerUrl: "https://v2.watchplay.shop/movie/558449",
@@ -969,21 +984,6 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       duration: "6 Temporadas",
       match: 96,
       playerUrl: "https://v2.watchplay.shop/series/65495/1/1",
-    },
-    {
-      id: 108978,
-      tmdbId: 108978,
-      title: "BRIDGERTON",
-      imageUrl: "https://image.tmdb.org/t/p/w500/f1VCQIG2iCyOookdgOzwtUpwWC0.jpg",
-      backdropUrl: "https://image.tmdb.org/t/p/original/pF0qkRsrHkdYadPWY9AMeFZfcwk.jpg",
-      type: "series",
-      genres: ["Drama", "Romance"],
-      synopsis: "Oito irmãos inseparáveis da família Bridgerton buscam o amor e a felicidade na alta sociedade de Londres.",
-      year: 2024,
-      rating: "16",
-      duration: "3 Temporadas",
-      match: 95,
-      playerUrl: "https://v2.watchplay.shop/tvshow/108978/1/1",
     }
   ],
   "Disney+": [

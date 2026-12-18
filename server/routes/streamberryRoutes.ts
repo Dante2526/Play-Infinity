@@ -17,6 +17,7 @@ import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
   buildStreamberryWrapperHtml,
   invalidateStreamberryByMediaUrl,
+  invalidateStreamberryIdentitiesByMediaUrl,
   isSafeStreamberryMediaUrl,
   isStreamberryRefererUrl,
   resolveStreamberryProviderStream,
@@ -56,6 +57,47 @@ function invalidateStreamberryDeadMedia(status: number, mediaUrl: string): void 
   if (status === 206) return;
   if (!shouldInvalidateStreamberryCache(status)) return;
   invalidateStreamberryByMediaUrl(mediaUrl);
+}
+
+/**
+ * Manifesto morto (401/403/404/410, ex.: pausa longa): invalida E
+ * re-resolve a identidade servindo o manifesto NOVO nesta requisição —
+ * antes só invalidava e o heartbeat seguinte devolvia a mesma URL
+ * morta do cache 2h/6h (renovação ilusória). Uma tentativa só.
+ */
+async function reResolveStreamberryManifest(
+  status: number,
+  mediaUrl: string,
+): Promise<{ text: string; finalUrl: string; referer: string } | null> {
+  if (status === 206 || !shouldInvalidateStreamberryCache(status)) return null;
+  if (!/\.m3u8?(\?|$)/i.test(mediaUrl)) {
+    invalidateStreamberryDeadMedia(status, mediaUrl);
+    return null;
+  }
+  const identities = invalidateStreamberryIdentitiesByMediaUrl(mediaUrl);
+  const identity = identities.identities[0];
+  if (!identity) return null;
+  try {
+    const resolved = await resolveStreamberryProviderStream({ ...identity, force: true });
+    if (!resolved.available || !resolved.m3u8 || resolved.m3u8 === mediaUrl) return null;
+    if (!isSafeStreamberryMediaUrl(resolved.m3u8)) return null;
+    const upstream = await fetchWithValidatedRedirects(resolved.m3u8, {
+      headers: {
+        "User-Agent": STREAM_USER_AGENT,
+        "Accept-Language": "pt-BR,pt;q=0.9",
+        ...(resolved.referer ? { Referer: resolved.referer } : {}),
+      },
+      maxRedirects: 4,
+      checkPrivateHost: isPrivateOrLocalHost,
+      validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
+    });
+    if (!upstream.ok) { try { await upstream.body?.cancel(); } catch {} return null; }
+    const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+    if (exceeded || !isStreamberryManifestText(text)) return null;
+    return { text, finalUrl: upstream.url || resolved.m3u8, referer: resolved.referer || "" };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -326,12 +368,21 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
 
     let upstream = await fetchUpstream(true);
     if (!upstream.ok && upstream.status !== 206) {
+      const status = upstream.status;
+      try { await upstream.body?.cancel(); } catch {}
+      const renewed = await reResolveStreamberryManifest(status, targetUrl);
       if (timer) clearTimeout(timer);
-      // 401/403/404/410 = URL resolvida morta/expirada: derruba só a
-      // resolução deste título para a próxima abertura re-resolver em vez
-      // de reusar o mesmo m3u8 morto até o TTL.
-      invalidateStreamberryDeadMedia(upstream.status, targetUrl);
-      return res.status(502).send(`Upstream HTTP ${upstream.status}`);
+      if (renewed) {
+        const rewritten = rewriteStreamberryPlaylist(renewed.text, renewed.finalUrl, (absUrl) =>
+          buildSignedHlsUrl(absUrl, renewed.referer)
+        );
+        res.status(200);
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Cache-Control", "no-cache");
+        return res.send(rewritten);
+      }
+      return res.status(502).send(`Upstream HTTP ${status}`);
     }
 
     let finalUrl = upstream.url || targetUrl;

@@ -252,13 +252,13 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
     </p>
 
     {createSuccess && (
-      <div className="mb-4 p-3 sm:p-4 bg-green-500/10 border border-green-500/20 rounded-xl sm:rounded-[20px] text-green-400 text-xs sm:text-sm font-medium">
+      <div className="mb-4 p-3 sm:p-4 bg-green-500/10 border border-green-500/20 rounded-xl sm:rounded-[20px] text-green-400 pi-admin-success-pop text-xs sm:text-sm font-medium">
         ✅ {createSuccess}
       </div>
     )}
     
     {createError && (
-      <div className="mb-4 p-3 sm:p-4 bg-red-500/10 border border-red-500/20 rounded-xl sm:rounded-[20px] text-red-400 text-xs sm:text-sm font-medium">
+      <div className="mb-4 p-3 sm:p-4 bg-red-500/10 border border-red-500/20 rounded-xl sm:rounded-[20px] text-red-400 pi-admin-error-shake text-xs sm:text-sm font-medium">
         ❌ {createError}
       </div>
     )}
@@ -273,7 +273,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('30min')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === '30min' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -284,7 +284,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('teste')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === 'teste' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -295,7 +295,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('4horas')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === '4horas' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -306,7 +306,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('1dia')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === '1dia' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -317,7 +317,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('7dias')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === '7dias' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -328,7 +328,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('mensal')}
             className={`py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === 'mensal' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -339,7 +339,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
             onClick={() => setAccessType('vitalicio')}
             className={`col-span-2 sm:col-span-1 py-2 sm:py-2.5 px-1 rounded-xl sm:rounded-[22px] font-bold text-xs sm:text-sm transition-all text-center ${
               accessType === 'vitalicio' 
-                ? 'bg-orange-500 text-white shadow-md shadow-orange-500/30' 
+                ? 'pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30' 
                 : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -417,7 +417,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
                   onClick={() => setMonthlyPrice("13.00")}
                   className={`flex-1 h-[42px] sm:h-[46px] rounded-xl sm:rounded-[20px] font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${
                     monthlyPrice === "13.00"
-                      ? "bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
+                      ? "pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                       : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
                   }`}
                 >
@@ -428,7 +428,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
                   onClick={() => setMonthlyPrice("17.00")}
                   className={`flex-1 h-[42px] sm:h-[46px] rounded-xl sm:rounded-[20px] font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${
                     monthlyPrice === "17.00"
-                      ? "bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
+                      ? "pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                       : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
                   }`}
                 >
@@ -439,7 +439,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
                   onClick={() => setMonthlyPrice("9.90")}
                   className={`flex-1 h-[42px] sm:h-[46px] rounded-xl sm:rounded-[20px] font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${
                     monthlyPrice === "9.90"
-                      ? "bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
+                      ? "pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                       : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
                   }`}
                 >
@@ -452,7 +452,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
               <button
                 type="submit"
                 disabled={createLoading}
-                className="w-full h-[42px] sm:h-[46px] bg-orange-600 hover:bg-orange-500 active:scale-[0.98] text-white font-bold text-xs sm:text-sm rounded-xl sm:rounded-[20px] transition-all disabled:opacity-50 shadow-md shadow-orange-600/30"
+                className={`w-full h-[42px] sm:h-[46px] bg-orange-600 hover:bg-orange-500 active:scale-[0.98] text-white font-bold text-xs sm:text-sm rounded-xl sm:rounded-[20px] transition-all disabled:opacity-50 shadow-md shadow-orange-600/30 ${createSuccess ? "pi-admin-save-glow" : ""}`}
               >
                 {createLoading ? "Criando..." : "Criar Acesso"}
               </button>

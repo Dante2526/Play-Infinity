@@ -75,20 +75,27 @@ test('detalhes: gate pending/blocked em play, download, cast e trailer', () => {
   const src = read('src/pages/DetailsPage.tsx');
   assert.match(src, /resolveKidsPlaybackGate\(\{/);
   assert.match(src, /detailsPending: tmdbSettledItemId !== itemId/);
-  assert.match(src, /disabled=\{kidsPending\}/);
+  // CTA principal desabilita por mainCtaBlocked, que inclui kidsPending
+  // (e lançamento futuro/temporada sem prova) — pending segue barrado.
+  assert.match(src, /const mainCtaBlocked = kidsPending \|\|/);
+  assert.match(src, /disabled=\{mainCtaBlocked\}/);
   assert.ok((src.match(/kidsGate !== "allowed"/g) || []).length >= 5);
   assert.match(src, /kidsProfile && !\(isAllowedForKids\(sim as any\) && isKidsSafe\(sim as any\)\)/);
 });
 
 test('play kids passa pelos detalhes nas superfícies diretas', () => {
   assert.match(read('src/pages/HomePage.tsx'), /onPlay=\{kidsProfile \? undefined : onPlay\}/);
-  assert.match(read('src/pages/HomePage.tsx'), /items=\{kidsFilter\(personalContinueItems\)\}/);
-  assert.match(read('src/pages/FavoritesPage.tsx'), /if \(kidsProfile\) \{ onItemClick\(item\.id, item\); return; \}/);
+  assert.match(read('src/pages/HomePage.tsx'), /items=\{catalogFilter\(personalContinueItems\)\}/);
+  assert.match(read('src/pages/FavoritesPage.tsx'), /if \(kidsProfile \|\| isDead\) \{ onItemClick\(item\.id, item\); return; \}/);
   assert.match(read('src/pages/UserProfilePage.tsx'), /visibleFavoriteItems = filterForKidsProfile/);
   assert.match(read('src/components/ReleaseCalendarPage.tsx'), /if \(kidsProfile\) \{ handleSeriesClick\(ep\); return; \}/);
   assert.match(read('src/components/NotificationModal.tsx'), /if \(kidsProfile\) \{[\s\S]*?onNavigateToSeries\(notif\.seriesId/);
   const search = read('src/pages/GlobalSearchPage.tsx');
-  assert.ok((search.match(/if \(kidsProfile\) \{ onItemClick\(item\.id, item\); return; \}/g) || []).length >= 2);
+  // Duas superfícies de play direto na busca, ambas desviando kids p/
+  // detalhes: sugestões (kidsProfile puro) e card de resultado
+  // (kidsProfile ou lançamento futuro).
+  assert.match(search, /if \(kidsProfile\) \{ onItemClick\(item\.id, item\); return; \}/);
+  assert.match(search, /if \(kidsProfile \|\| \(item\.releaseDate[\s\S]{0,120}?\) \{ onItemClick\(item\.id, item\); return; \}/);
 });
 
 test('calendário vazio não sugere catálogo adulto no kids; fileira vazia some', () => {

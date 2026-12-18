@@ -1672,7 +1672,25 @@ export async function retryOfflineSubtitle(id: string): Promise<boolean> {
   );
 }
 
-let activeResolvedOfflineSubtitleUrl: string | null = null;
+/**
+ * Retenção por geração de blob URLs: a anterior pode estar em uso
+ * (mini/player irmão, troca de episódio em andamento) — revogar na
+ * criação da próxima matava o playback. Mantém as últimas 3 gerações
+ * e revoga só as mais velhas que isso.
+ */
+export const OFFLINE_BLOB_URL_RETENTION = 3;
+const retainedOfflineBlobUrls: string[] = [];
+const retainedOfflineSubtitleUrls: string[] = [];
+function retainBlobUrl(queue: string[], url: string): void {
+  queue.push(url);
+  while (queue.length > OFFLINE_BLOB_URL_RETENTION) {
+    const old = queue.shift();
+    if (old && old !== url) { try { URL.revokeObjectURL(old); } catch {} }
+  }
+}
+export function retainOfflineBlobUrl(url: string): void {
+  retainBlobUrl(retainedOfflineBlobUrls, url);
+}
 
 /**
  * URL da legenda VTT salva junto do download deste título/episódio,
@@ -1701,10 +1719,7 @@ export async function resolveOfflineSubtitleUrl(input: {
     if (stored.webviewUrl) return stored.webviewUrl;
     if (!stored.blob || stored.blob.size <= 20) return null;
     const url = URL.createObjectURL(stored.blob);
-    if (activeResolvedOfflineSubtitleUrl && activeResolvedOfflineSubtitleUrl !== url) {
-      try { URL.revokeObjectURL(activeResolvedOfflineSubtitleUrl); } catch {}
-    }
-    activeResolvedOfflineSubtitleUrl = url;
+    retainBlobUrl(retainedOfflineSubtitleUrls, url);
     return url;
   } catch {
     return null;
@@ -1732,10 +1747,8 @@ export async function getOfflineBlob(id: string) {
   return getBlob(id);
 }
 
-// URL blob: criada por resolveOfflinePlaybackFor: retenção de 1, a
-// anterior é revogada ao criar a próxima (o modal/mini pode seguir
-// tocando a atual depois da página que pediu desmontar).
-let activeResolvedOfflineBlobUrl: string | null = null;
+// URL blob de resolveOfflinePlaybackFor: retenção por geração (ver
+// retainOfflineBlobUrl) — nunca revoga a que pode estar tocando.
 
 /**
  * Resolve playback OFFLINE de um título/episódio-alvo, se houver
@@ -1786,10 +1799,7 @@ export async function resolveOfflinePlaybackFor(input: {
       if (!verdict.ok) return null;
     } catch { /* sem leitura do head, o tamanho já provou algo */ }
     const url = URL.createObjectURL(stored.blob);
-    if (activeResolvedOfflineBlobUrl && activeResolvedOfflineBlobUrl !== url) {
-      try { URL.revokeObjectURL(activeResolvedOfflineBlobUrl); } catch {}
-    }
-    activeResolvedOfflineBlobUrl = url;
+    retainOfflineBlobUrl(url);
     return { id, url };
   } catch {
     return null;

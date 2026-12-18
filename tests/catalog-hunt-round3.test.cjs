@@ -57,7 +57,11 @@ test('home: mappers carregam gênero/adulto/idioma p/ o filtro kids', () => {
   assert.ok((home.match(/genre_ids: (item|a|d|m|s)\.genre_ids/g) || []).length >= 7);
   assert.ok((home.match(/adult: (item|a|d|m|s)\.adult === true/g) || []).length >= 7);
   assert.match(read('src/utils/lgbtUtils.ts'), /genre_ids: item\.genre_ids/);
-  assert.match(read('src/pages/DetailsPage.tsx'), /genre_ids: r\.genre_ids/);
+  // Similares: mapper renomeou r -> cand e carrega o trio completo.
+  const details = read('src/pages/DetailsPage.tsx');
+  assert.match(details, /genre_ids: cand\.genre_ids \|\| \[\]/);
+  assert.match(details, /adult: cand\.adult === true/);
+  assert.match(details, /original_language: cand\.original_language/);
 });
 
 test('busca: predicado tipo/anime/kids antes do teto de candidatos', () => {
@@ -86,11 +90,11 @@ test('provider/global: lançamentos com piso de ano e gênero válido por tipo',
   assert.match(tmdb, /'49\|3186'/);
   const provider = read('src/pages/ProviderPage.tsx');
   assert.match(provider, /releaseDateGte = isReleases \? `\$\{new Date\(\)\.getFullYear\(\)\}-01-01`/);
-  assert.match(provider, /filterType === 'series'\s*\n?\s*\? PROVIDER_GENRES\.filter/);
+  assert.match(provider, /catalogGenreChips\(filterType\)/);
   assert.doesNotMatch(provider, /Catálogo completo de séries/);
   const global = read('src/pages/GlobalCatalogPage.tsx');
   assert.match(global, /CURRENT_YEAR - 1/);
-  assert.match(global, /type !== 'series' \|\| !\['Romance', 'Terror', 'Thriller'\]/);
+  assert.match(global, /catalogGenreChips\(type === 'series' \? 'series' : 'movie'\)/);
 });
 
 test('TMDB: identidade só memoiza 404 e fallback kids mantém without_genres', () => {

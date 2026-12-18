@@ -117,7 +117,7 @@ test('resolveLgbtKeywordIds cai com segurança para a seed verificada 1862 se /s
   assert.equal(storage.has('play-infinity:tmdb-lgbt-keywords:v1'), false);
 });
 
-test('getLgbtMovies e getLgbtSeries usam parâmetros PT-BR corretos e caem para vote_count.gte=1 se vazio', async () => {
+test('getLgbtMovies e getLgbtSeries usam parâmetros PT-BR corretos e sem piso de votos', async () => {
   const calls = [];
   global.fetch = async (rawUrl) => {
     const url = new URL(rawUrl, 'http://localhost');
@@ -130,9 +130,6 @@ test('getLgbtMovies e getLgbtSeries usam parâmetros PT-BR corretos e caem para 
     }
 
     if (url.pathname === '/api/tmdb/discover/movie') {
-      if (url.searchParams.get('vote_count.gte') === '5') {
-        return Response.json({ page: 1, results: [], total_pages: 0, total_results: 0 });
-      }
       return Response.json({
         page: 1,
         results: [{ id: 376867, title: 'Moonlight', poster_path: '/moonlight.jpg', backdrop_path: null, vote_average: 7.4, genre_ids: [18] }],
@@ -163,19 +160,23 @@ test('getLgbtMovies e getLgbtSeries usam parâmetros PT-BR corretos e caem para 
   assert.equal(seriesRes.results.length, 1);
   assert.equal(seriesRes.results[0].id, 124834);
 
+  // Sem piso de votos (removido na caçada de catálogo: quem decide se
+  // entra é a confirmação de fonte, não vote_count): uma chamada só
+  // quando há resultado, e nenhum vote_count.gte em filme nem série.
   const movieCalls = calls.filter((u) => u.pathname === '/api/tmdb/discover/movie');
-  assert.equal(movieCalls.length, 2, 'deve tentar vote_count.gte=5 e depois fallback vote_count.gte=1');
+  assert.equal(movieCalls.length, 1, 'sem fallback por piso de votos');
   assert.equal(movieCalls[0].searchParams.get('language'), 'pt-BR');
   assert.equal(movieCalls[0].searchParams.get('sort_by'), 'popularity.desc');
   assert.equal(movieCalls[0].searchParams.get('include_adult'), 'false');
   assert.equal(movieCalls[0].searchParams.get('with_keywords'), '1862|158718');
-  assert.equal(movieCalls[1].searchParams.get('vote_count.gte'), '1');
+  assert.equal(movieCalls[0].searchParams.get('vote_count.gte'), null);
 
   const tvCall = calls.find((u) => u.pathname === '/api/tmdb/discover/tv');
   assert.ok(tvCall);
   assert.equal(tvCall.searchParams.get('page'), '2');
   assert.equal(tvCall.searchParams.get('language'), 'pt-BR');
   assert.equal(tvCall.searchParams.get('with_keywords'), '1862|158718');
+  assert.equal(tvCall.searchParams.get('vote_count.gte'), null);
 });
 
 test('mapTmdbToLgbtCard valida hasTmdbArtwork, aplica formatPosterUrl (w500 vs w780) e gera playerUrl correto', () => {

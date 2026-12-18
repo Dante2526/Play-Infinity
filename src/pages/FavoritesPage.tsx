@@ -36,7 +36,8 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
+import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { 
   searchMulti, 
   getDetails, 
@@ -92,7 +93,6 @@ import {
   isItemFavorite,
   getStaticFavoriteItems,
   resolveFavoriteItems,
-  SERIES_EPISODE_SCHEDULE,
   getScheduleForFavorites
 } from "../services/favorites";
 import {
@@ -148,14 +148,27 @@ export function FavoritesPage({
   const kidsProfile = useKidsProfile();
   const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
 
+  // Token de identidade: resolução antiga/lenta não sobrescreve a
+  // lista atual (mounted sozinho não distinguia duas resoluções).
+  const favoriteResolveTokenRef = React.useRef(0);
+  const resolveFavoritesGuarded = (ids: number[], trackResolving = false) => {
+    const token = ++favoriteResolveTokenRef.current;
+    const signature = ids.join(',');
+    const isCurrent = () => favoriteResolveTokenRef.current === token
+      && getFavoriteIds().join(',') === signature;
+    resolveFavoriteItems(ids).then(items => {
+      if (isCurrent()) {
+        setFavoriteItems(items);
+        if (trackResolving) setResolving(false);
+      }
+    }).catch(() => { if (trackResolving && isCurrent()) setResolving(false); });
+  };
+
   // Resolve favoritos completos (catálogo estático + TMDB para itens fora do catálogo local)
   useEffect(() => {
-    let mounted = true;
     if (favoriteIds.length > 0) setResolving(true);
-    resolveFavoriteItems(favoriteIds).then(items => {
-      if (mounted) { setFavoriteItems(items); setResolving(false); }
-    }).catch(() => { if (mounted) setResolving(false); });
-    return () => { mounted = false; };
+    resolveFavoritesGuarded(favoriteIds, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favoriteIds]);
 
   useEffect(() => {
@@ -164,9 +177,7 @@ export function FavoritesPage({
       const ids = e.detail || getFavoriteIds();
       setFavoriteIds(ids);
       setFavoriteItems(getStaticFavoriteItems(ids));
-      resolveFavoriteItems(ids).then(items => {
-        if (mounted) setFavoriteItems(items);
-      });
+      resolveFavoritesGuarded(ids);
     };
     window.addEventListener("playinfinity:favorites_updated", handleFavUpdate);
     return () => {
@@ -267,7 +278,9 @@ export function FavoritesPage({
         {filteredItems.length > 0 ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
             {filteredItems.map(item => {
-              const hasSchedule = item.type === 'series' && !!SERIES_EPISODE_SCHEDULE[item.id];
+              const isDead = isMediaConfirmedDead(item);
+              const audioLabel = audioBadgeLabel(resolveAudioHint(
+                getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt));
 
               return (
                 <div 
@@ -291,11 +304,15 @@ export function FavoritesPage({
                       <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-orange-400 font-bold text-[10px] uppercase border border-white/10">
                         {item.type === 'series' ? 'Série' : 'Filme'}
                       </span>
-                      {hasSchedule && (
-                        <span className="px-2 py-0.5 rounded bg-orange-600 text-white font-black text-[9px] uppercase tracking-wider shadow">
-                          No Calendário
+                      {isDead ? (
+                        <span className="px-2 py-0.5 rounded bg-red-600/90 text-white font-black text-[9px] uppercase tracking-wider shadow">
+                          Indisponível
                         </span>
-                      )}
+                      ) : audioLabel ? (
+                        <span className={`px-2 py-0.5 rounded font-black text-[9px] uppercase tracking-wider shadow ${audioLabel === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                          {audioLabel}
+                        </span>
+                      ) : null}
                     </div>
 
                     {/* Botão Remover dos Favoritos */}
@@ -313,7 +330,9 @@ export function FavoritesPage({
                     <div 
                       tabIndex={0} role="button" onClick={(e) => {
                         e.stopPropagation();
-                        if (kidsProfile) { onItemClick(item.id, item); return; }
+                        // Morto confirmado: play direto só gerava erro;
+                        // abre detalhes (estado honesto + alternativas).
+                        if (kidsProfile || isDead) { onItemClick(item.id, item); return; }
                         onPlay?.(
                           item.title, 
                           item.playerUrl, 

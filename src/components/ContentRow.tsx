@@ -2,7 +2,7 @@ import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { checkIsCam, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
 import { resizeTmdbImageUrl } from "../utils/tmdbImage";
-import { audioBadgeLabel } from "../services/availabilityHints";
+import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -267,7 +267,7 @@ const AudioBadge = ({ item, className }: { item: any; className: string }) => {
   // para o selo aparecer mesmo com o card memoizado.
   React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
   React.useSyncExternalStore(subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAvailabilitySnapshotVersion);
-  const label = audioBadgeLabel(item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type));
+  const label = audioBadgeLabel(resolveAudioHint(getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type), item?.audioHint, item?.audioHintAt));
   if (!label) return null;
   return (
     <span className={`absolute z-20 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${label === 'Dublado'
@@ -403,8 +403,8 @@ export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
   // mediaType o memo segurava capa e selo antigos quando só eles mudavam.
   // O selo também lê o hint global confirmado, então compara o rótulo
   // resolvido, não só o audioHint embutido no item.
-  const badgeOf = (item: any) => audioBadgeLabel(
-    item?.audioHint ?? getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type));
+  const badgeOf = (item: any) => audioBadgeLabel(resolveAudioHint(
+    getAudioHint(Number(item?.tmdbId || item?.id), item?.mediaType || item?.type), item?.audioHint, item?.audioHintAt));
   return prev.item.id === next.item.id &&
          prev.item.tmdbId === next.item.tmdbId &&
          prev.item.type === next.item.type &&

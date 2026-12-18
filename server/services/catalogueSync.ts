@@ -97,8 +97,30 @@ export interface CatalogOverlay {
 export interface AvailableIdsSnapshot {
   movieIds: number[];
   seriesIds: number[];
+  /** Selo de áudio confirmado por título (`movie:123`/`tv:123`). */
+  audioHints?: Record<string, "dub" | "sub">;
   updatedAt: string;
   version: string;
+}
+
+/** Rótulo -> selo, só explícito: qualquer rótulo não vira Legendado. */
+export function audioHintFromLabel(label: unknown): "dub" | "sub" | null {
+  const text = String(label || "").trim();
+  if (/dublad|nacional|portugu|pt[-_ ]?br/i.test(text)) return "dub";
+  if (/legendad|^leg$|^sub$/i.test(text)) return "sub";
+  return null;
+}
+
+/** Melhor selo entre evidências de uma entrada (dub vence; sub explícito). */
+export function audioHintFromEntry(entry: any): "dub" | "sub" | null {
+  const labels = [entry?.audio, ...Object.values(entry?.server_audio || {})];
+  let sub = false;
+  for (const label of labels) {
+    const hint = audioHintFromLabel(label);
+    if (hint === "dub") return "dub";
+    if (hint === "sub") sub = true;
+  }
+  return sub ? "sub" : null;
 }
 
 const OVERLAY_CAP = 4000; // por lista; poda os mais antigos (descoberta é incremental)
@@ -176,6 +198,7 @@ export function parseAvailableSnapshot(raw: unknown): AvailableIdsSnapshot | nul
     return {
       movieIds,
       seriesIds,
+      audioHints: parseAudioHints(data.audioHints),
       updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : typeof data.generated_at === "string" ? data.generated_at : "",
       version: typeof data.version === "string" && data.version ? data.version : buildSnapshotVersion(movieIds, seriesIds),
     };
@@ -238,6 +261,17 @@ export function mergeOverlay(base: CatalogOverlay, incoming: Partial<CatalogOver
 
 export function emptyOverlay(nowIso = new Date(0).toISOString()): CatalogOverlay {
   return { version: 1, updatedAt: nowIso, movies: [], series: [], episodes: [] };
+}
+
+function parseAudioHints(raw: unknown): Record<string, "dub" | "sub"> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, "dub" | "sub"> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^(movie|tv):\d+$/.test(key)) continue;
+    const hint = audioHintFromLabel(value);
+    if (hint) out[key] = hint;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function parseOverlay(raw: unknown): CatalogOverlay | null {
@@ -325,7 +359,11 @@ function indexIds(index: any): number[] {
   return [];
 }
 
-export function collectAvailableIds(): { movieIds: number[]; seriesIds: number[] } {
+export function collectAvailableIds(): {
+  movieIds: number[];
+  seriesIds: number[];
+  audioHints: Record<string, "dub" | "sub">;
+} {
   loadCatalogs();
   const overlay = readCatalogOverlay();
   const movieIds = new Set<number>([
@@ -353,7 +391,33 @@ export function collectAvailableIds(): { movieIds: number[]; seriesIds: number[]
   for (const m of overlay.movies) movieIds.add(m.tmdb_id);
   for (const s of overlay.series) seriesIds.add(s.tmdb_id);
   for (const ep of overlay.episodes) seriesIds.add(ep.tmdb_id);
-  return { movieIds: cleanIds([...movieIds]), seriesIds: cleanIds([...seriesIds]) };
+  // Selo de áudio do snapshot: sem ele o card dependia só do batch
+  // ao vivo e título confirmado do snapshot nascia sem selo.
+  const audioHints: Record<string, "dub" | "sub"> = {};
+  const noteHint = (kind: "movie" | "tv", id: number, entry: any) => {
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const hint = audioHintFromEntry(entry);
+    if (!hint) return;
+    const key = `${kind}:${id}`;
+    if (audioHints[key] !== "dub") audioHints[key] = hint;
+  };
+  try {
+    for (const index of [getEncontreiMovieIndex(), getVizerMovieIndex()]) {
+      if (index instanceof Map) for (const [id, entry] of index) noteHint("movie", Number(id), entry);
+    }
+    for (const index of [getEncontreiEpisodeIndex(), getVizerEpisodeIndex()]) {
+      if (index instanceof Map) {
+        for (const entry of index.values()) noteHint("tv", Number((entry as any)?.tmdb_id), entry);
+      }
+    }
+  } catch { /* índice indisponível: snapshot segue sem selo */ }
+  for (const m of overlay.movies) noteHint("movie", m.tmdb_id, m);
+  for (const ep of overlay.episodes) noteHint("tv", ep.tmdb_id, ep);
+  return {
+    movieIds: cleanIds([...movieIds]),
+    seriesIds: cleanIds([...seriesIds]),
+    audioHints,
+  };
 }
 
 /**
@@ -361,9 +425,13 @@ export function collectAvailableIds(): { movieIds: number[]; seriesIds: number[]
  * vivo dos índices > snapshot commitado do build (fallback).
  */
 export function getAvailableIdsSnapshot(): AvailableIdsSnapshot {
-  const runtime = readRuntimeSnapshot();
-  if (runtime) return runtime;
   const collected = collectAvailableIds();
+  const runtime = readRuntimeSnapshot();
+  if (runtime) {
+    return runtime.audioHints && Object.keys(runtime.audioHints).length
+      ? runtime
+      : { ...runtime, audioHints: collected.audioHints };
+  }
   if (collected.movieIds.length + collected.seriesIds.length >= SNAPSHOT_MIN_TOTAL) {
     return {
       ...collected,
@@ -371,7 +439,13 @@ export function getAvailableIdsSnapshot(): AvailableIdsSnapshot {
       version: buildSnapshotVersion(collected.movieIds, collected.seriesIds),
     };
   }
-  return readCommittedSnapshot() || { movieIds: [], seriesIds: [], updatedAt: "", version: "empty" };
+  const committed = readCommittedSnapshot();
+  if (committed) {
+    return committed.audioHints && Object.keys(committed.audioHints).length
+      ? committed
+      : { ...committed, audioHints: collected.audioHints };
+  }
+  return { movieIds: [], seriesIds: [], updatedAt: "", version: "empty" };
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +649,7 @@ async function syncCatalogs(): Promise<CatalogSyncResult> {
         atomicWriteJsonSync(runtimeSnapshotPath(), {
           movieIds: collected.movieIds,
           seriesIds: collected.seriesIds,
+          audioHints: collected.audioHints,
           updatedAt: nowIso,
           version,
         } satisfies AvailableIdsSnapshot);

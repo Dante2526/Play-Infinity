@@ -47,8 +47,8 @@ test('6: Assistir de novo limpa handledEndedKey e irmãos do estado de fim', () 
 
 test('7: troca automática Live barrada com cast ativo (manual/zap fora dela)', () => {
   const src = read('src/components/LivePlayerModal.tsx');
-  const sw = src.slice(src.indexOf('const switchToNextServer'));
-  assert.match(sw.slice(0, 700), /if \(castActiveRef\.current\) return;/);
+  const sw = src.slice(src.indexOf('const switchToNextServer ='));
+  assert.match(sw.slice(0, 2000), /if \(castActiveRef\.current\) return;/);
   assert.match(src, /if \(userPausedRef\.current \|\| castActiveRef\.current\) return;/); // online
 });
 
