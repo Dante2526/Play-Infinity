@@ -55,7 +55,7 @@ import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
 import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
-import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, isSlowConnectionStall, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
+import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, createSlowConnectionState, observeSlowConnection, tickSlowConnection, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
 import { getOfflineEpisodeIndex, markDownloadIncompatible } from "../services/downloadService";
 import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
 import {
@@ -299,6 +299,7 @@ export function VideoPlayerModal({
   const prefsAppliedForRef = useRef<string>("");
   const prefsAppliedAtRef = useRef(0);
   const lastAdvanceRef = useRef<{ time: number; at: number; playing: boolean }>({ time: 0, at: Date.now(), playing: false });
+  const slowTrackerRef = useRef(createSlowConnectionState(Date.now()));
   const introMarkerRef = useRef<IntroMarker | null>(null);
   const episodeNavRef = useRef<{ episodeNumbers: number[]; availableSeasons: number[] }>({ episodeNumbers: [], availableSeasons: [] });
   // Lista de server_keys bloqueados para o tmdbId atual (vindos do painel admin)
@@ -3501,12 +3502,20 @@ export function VideoPlayerModal({
         // Frente C: avanço real do relógio alimenta o aviso de conexão
         // lenta; rate/volume só persistem DEPOIS de aplicar as prefs salvas
         // (status inicial 1x/100% não apaga a preferência do usuário).
-        if (incomingTime > lastAdvanceRef.current.time + 0.25) {
+        if (incomingTime > lastAdvanceRef.current.time + 0.25 || incomingTime < lastAdvanceRef.current.time - 2) {
           lastAdvanceRef.current = { time: incomingTime, at: Date.now(), playing: isPaused === false };
-          setSlow(false);
         } else if (isPaused !== undefined) {
           lastAdvanceRef.current.playing = isPaused === false;
-          if (isPaused === true) { lastAdvanceRef.current.at = Date.now(); setSlow(false); }
+          if (isPaused === true) lastAdvanceRef.current.at = Date.now();
+        }
+        // Aviso só com evidência sustentada: liso (avançando ou
+        // buffering=false) nunca avisa, nem após seek p/ trás.
+        if (hasValidIncoming && isPaused !== undefined && !isOfflineMediaRef.current) {
+          slowTrackerRef.current = observeSlowConnection(slowTrackerRef.current, {
+            nowMs: Date.now(), timeSec: incomingTime, playing: isPaused === false,
+            buffering: typeof data.buffering === "boolean" ? data.buffering : null,
+          });
+          setSlow(slowTrackerRef.current.slow);
         }
         if (prefsAppliedForRef.current === `${healthIdentityRef.current}:${selectedServerKey}` && Date.now() - prefsAppliedAtRef.current > 3000) {
           const patch: Partial<PlayerPrefs> = {};
@@ -4215,9 +4224,9 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (!isOpen) return;
     const tick = setInterval(() => {
-      const adv = lastAdvanceRef.current;
-      if (!isOffline && !isOfflineMediaRef.current && playbackConfirmedRef.current && adv.playing && isSlowConnectionStall(Date.now() - adv.at)) {
-        setSlow(true);
+      if (!isOffline && !isOfflineMediaRef.current && playbackConfirmedRef.current) {
+        slowTrackerRef.current = tickSlowConnection(slowTrackerRef.current, Date.now());
+        setSlow(slowTrackerRef.current.slow);
       }
     }, 500);
     return () => clearInterval(tick);
@@ -4241,6 +4250,7 @@ export function VideoPlayerModal({
     if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
     gestureGraceTimerRef.current = null;
     lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
+    slowTrackerRef.current = createSlowConnectionState(Date.now());
   }, [season, episode, isOpen, playerTitleKey, clearAutoplayCandidate, setAwaitingGesture]);
 
   // Troca de título também aposenta cobertura/plano do título anterior

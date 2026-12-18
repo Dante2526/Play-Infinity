@@ -11,6 +11,12 @@ export const MAX_PLAYBACK_RATE = 2;
 export const AUTOPLAY_COUNTDOWN_SECONDS = 10;
 /** Stall contínuo acima disto vira aviso de conexão lenta. */
 export const SLOW_CONNECTION_STALL_MS = 8000;
+/** Buffering explícito precisa persistir isto p/ avisar (anti-flap). */
+export const SLOW_CONNECTION_BUFFERING_MS = 4000;
+/** Sem sinal de buffering, só relógio parado por isto avisa. */
+export const SLOW_CONNECTION_UNKNOWN_MS = 12000;
+/** Recuperação precisa se sustentar isto p/ o aviso sair sem piscar. */
+export const SLOW_CONNECTION_RECOVERY_MS = 1000;
 
 export interface PlayerPrefs {
   playbackRate: number;
@@ -143,6 +149,81 @@ export function loadingStageLabel(elapsedMs: number, opts: { verifyingServers?: 
 
 export function isSlowConnectionStall(stallMs: number): boolean {
   return stallMs >= SLOW_CONNECTION_STALL_MS;
+}
+
+export interface SlowConnectionState {
+  lastTime: number | null;
+  lastAdvanceAt: number;
+  bufferingSince: number | null;
+  healthySince: number | null;
+  playing: boolean;
+  buffering: boolean | null;
+  slow: boolean;
+}
+
+export function createSlowConnectionState(nowMs = 0): SlowConnectionState {
+  return { lastTime: null, lastAdvanceAt: nowMs, bufferingSince: null, healthySince: null, playing: false, buffering: null, slow: false };
+}
+
+function slowVerdict(st: SlowConnectionState, nowMs: number): boolean {
+  if (!st.playing) return false;
+  if (st.buffering === true && st.bufferingSince !== null) {
+    return nowMs - st.bufferingSince >= SLOW_CONNECTION_BUFFERING_MS;
+  }
+  if (st.buffering === false) return false;
+  return nowMs - st.lastAdvanceAt >= SLOW_CONNECTION_UNKNOWN_MS;
+}
+
+/**
+ * Aviso "conexão lenta" só com evidência sustentada. Reproduzindo liso
+ * (relógio avançando ou wrapper dizendo buffering=false) nunca avisa —
+ * inclusive após seek p/ trás, que antes mantinha o baseline no tempo
+ * antigo e disparava o aviso com o vídeo tocando normalmente.
+ */
+export function observeSlowConnection(
+  prev: SlowConnectionState,
+  input: { nowMs: number; timeSec: number; playing: boolean; buffering?: boolean | null },
+): SlowConnectionState {
+  const st = { ...prev, playing: input.playing, buffering: input.buffering ?? prev.buffering };
+  if (!input.playing) {
+    return { ...st, lastTime: input.timeSec, lastAdvanceAt: input.nowMs, bufferingSince: null, healthySince: null, slow: false };
+  }
+  const discontinuity = st.lastTime !== null && Math.abs(input.timeSec - st.lastTime) > 2;
+  const advanced = st.lastTime !== null && input.timeSec > st.lastTime + 0.25 && !discontinuity;
+  if (discontinuity) {
+    st.lastAdvanceAt = input.nowMs;
+    st.bufferingSince = input.buffering === true ? input.nowMs : null;
+    st.healthySince = input.nowMs;
+    st.slow = false;
+  } else if (advanced) {
+    st.lastAdvanceAt = input.nowMs;
+    if (st.healthySince === null) st.healthySince = input.nowMs;
+  }
+  st.lastTime = input.timeSec;
+  if (input.buffering === true) {
+    if (st.bufferingSince === null) st.bufferingSince = input.nowMs;
+    st.healthySince = null;
+  } else if (input.buffering === false) {
+    st.bufferingSince = null;
+    if (st.healthySince === null) st.healthySince = input.nowMs;
+  }
+  const verdict = slowVerdict(st, input.nowMs);
+  if (verdict) st.slow = true;
+  else if (st.slow && st.healthySince !== null && input.nowMs - st.healthySince >= SLOW_CONNECTION_RECOVERY_MS) st.slow = false;
+  else if (!st.slow) st.slow = false;
+  return st;
+}
+
+/** Tick sem status novo: só confirma stall já evidenciado, nunca inventa. */
+export function tickSlowConnection(prev: SlowConnectionState, nowMs: number): SlowConnectionState {
+  if (!prev.playing) return prev.slow ? { ...prev, slow: false } : prev;
+  const verdict = slowVerdict(prev, nowMs);
+  if (verdict === prev.slow) return prev;
+  if (verdict) return { ...prev, slow: true };
+  if (prev.healthySince !== null && nowMs - prev.healthySince >= SLOW_CONNECTION_RECOVERY_MS) {
+    return { ...prev, slow: false };
+  }
+  return prev;
 }
 
 export interface IntroMarker { start: number; end: number }

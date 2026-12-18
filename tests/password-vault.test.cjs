@@ -100,7 +100,11 @@ test('round-trip AES-256-GCM com IV diferente a cada registro', () => {
 
 test('adulteração e chave errada falham, nunca devolvem lixo', () => {
   const enc = vault.encryptPassword('senha-sintetica-2');
-  const tampered = enc.slice(0, -2) + (enc.endsWith('A') ? 'B' : 'A') + enc.slice(-1);
+  // Adultera de verdade: troca o penúltimo caractere por um diferente
+  // dele mesmo. (A versão anterior escolhia pelo último caractere e
+  // em ~1/64 das vezes gerava a string idêntica — flake no gate.)
+  const tampered = enc.slice(0, -2) + (enc.at(-2) === 'A' ? 'B' : 'A') + enc.slice(-1);
+  assert.notEqual(tampered, enc);
   assert.throws(() => vault.decryptPassword(tampered));
   process.env.PASSWORD_ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
   assert.throws(() => vault.decryptPassword(enc));
