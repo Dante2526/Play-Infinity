@@ -56,7 +56,7 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
       role="region"
       aria-label={isMovieContinuation ? "Próximo filme da saga" : "Próximo episódio"}
       onClick={(e) => e.stopPropagation()}
-      className="absolute bottom-[max(4rem,calc(env(safe-area-inset-bottom)+3.5rem))] sm:bottom-20 left-3 right-3 sm:left-auto sm:right-[max(1.5rem,env(safe-area-inset-right))] sm:w-[410px] z-40 transition-all duration-300 animate-in fade-in slide-in-from-bottom-4 pointer-events-auto motion-reduce:animate-none"
+      className={`absolute bottom-[max(4rem,calc(env(safe-area-inset-bottom)+3.5rem))] sm:bottom-20 left-3 right-3 sm:left-auto sm:right-[max(1.5rem,env(safe-area-inset-right))] sm:w-[410px] z-40 pointer-events-auto pi-site-drawer-in`}
     >
       <div className="bg-neutral-950 border border-white/15 rounded-2xl shadow-[0_15px_50px_rgba(0,0,0,0.9)] overflow-hidden">
         {/* Cabeçalho do Card */}

@@ -810,7 +810,7 @@ export function ServerBlocksAdmin() {
             ))}
           </div>
         ) : blocks.length === 0 ? (
-          <div className="text-center py-12 text-white/40 text-sm">
+          <div className="text-center py-12 text-white/40 text-sm pi-admin-empty-in">
             Nenhum servidor bloqueado atualmente. Quando precisar ignorar uma fonte em algum título, adicione no formulário acima.
           </div>
         ) : groupedByTmdb.length === 0 ? (

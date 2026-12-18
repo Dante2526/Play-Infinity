@@ -302,7 +302,7 @@ export function AdminUsersList({
               ))}
             </div>
           ) : filteredUsers.length === 0 ? (
-            <div className="text-center py-12 border border-dashed border-white/10 rounded-[22px] bg-white/[0.02]">
+            <div className="text-center py-12 border border-dashed border-white/10 rounded-[22px] bg-white/[0.02] pi-admin-empty-in">
               <Users className="w-10 h-10 text-white/20 mx-auto mb-3" />
               <p className="text-white/50 text-sm font-medium">
                 {searchTerm

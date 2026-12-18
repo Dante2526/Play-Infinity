@@ -132,18 +132,21 @@ const SearchResultCard = React.memo(function SearchResultCard({
   item,
   onItemClick,
   onPlay,
-  kidsProfile = false
+  kidsProfile = false,
+  index = 0
 }: {
   item: CatalogItem;
   onItemClick: (id: number, item?: CatalogItem) => void;
   onPlay?: OnPlayHandler;
   kidsProfile?: boolean;
+  index?: number;
 }) {
   return (
     <div 
       tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
-      className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
+      style={{ ["--pi-delay" as any]: `${Math.min(index, 8) * 35}ms` }}
+      className="pi-site-card-in relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300"
     >
       {honestImage(item.posterUrl || item.imageUrl) ? (
         <img
@@ -328,11 +331,11 @@ export function GlobalSearchPage({
   }, [tmdbResults, deferredFilter, kidsProfile]);
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 px-4 md:px-12 bg-[#0a0a0a]">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 px-4 md:px-12 bg-[#0a0a0a]">
       <div className="max-w-6xl mx-auto w-full flex flex-col items-center">
         
         {/* Cabeçalho de Busca */}
-        <div className="text-center mb-8">
+        <div className="pi-site-hero-in text-center mb-8">
           <h1 className="text-4xl md:text-5xl font-black text-white tracking-tighter uppercase">
             Buscar no <span className="text-orange-500">Catálogo</span>
           </h1>
@@ -465,25 +468,25 @@ export function GlobalSearchPage({
           <div className="flex gap-2 mb-8">
             <button 
               onClick={() => setActiveFilter('all')}
-              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'all' ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
+              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'all' ? 'pi-site-chip-pop bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
             >
               Todos
             </button>
             <button 
               onClick={() => setActiveFilter('movie')}
-              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'movie' ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
+              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'movie' ? 'pi-site-chip-pop bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
             >
               Filmes
             </button>
             <button 
               onClick={() => setActiveFilter('tv')}
-              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'tv' ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
+              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'tv' ? 'pi-site-chip-pop bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
             >
               Séries
             </button>
             <button
               onClick={() => setActiveFilter('anime')}
-              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'anime' ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
+              className={`px-5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer ${activeFilter === 'anime' ? 'pi-site-chip-pop bg-orange-600 text-white shadow-lg shadow-orange-600/30' : 'bg-[#181818] text-neutral-400 hover:text-white border border-neutral-800'}`}
             >
               Animes
             </button>
@@ -494,7 +497,7 @@ export function GlobalSearchPage({
         <div className="w-full">
           {searchQuery.trim() === '' ? (
             /* Vitrines de Conteúdo Recomendado quando a busca estiver vazia */
-            <div className="space-y-12 py-6">
+            <div className="pi-site-row-in space-y-12 py-6">
               <div>
                 <h2 className="text-xl font-bold mb-6 text-white border-l-4 border-orange-500 pl-3 flex items-center gap-2">
                   <Sparkles className="w-5 h-5 text-orange-500" />
@@ -506,7 +509,8 @@ export function GlobalSearchPage({
                       key={`rec-${item.id}-${idx}`} 
                       tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
                       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
-                      className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
+                      style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }}
+                      className="pi-site-card-in relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
                     >
                       {honestImage(item.posterUrl || item.imageUrl) ? (
                         <img
@@ -595,6 +599,7 @@ export function GlobalSearchPage({
                 {displayedResults.map((item, idx) => (
                   <SearchResultCard
                     key={`search-${item.type || 'media'}-${item.id}-${idx}`}
+                    index={idx}
                     item={item}
                     onItemClick={onItemClick}
                     onPlay={onPlay}
@@ -604,17 +609,21 @@ export function GlobalSearchPage({
               </div>
             </div>
           ) : isSearching || isVerifying ? (
-            <div className="flex flex-col items-center justify-center py-20 text-neutral-400">
-              <Loader2 className="w-10 h-10 text-orange-500 animate-spin mb-4" />
-              <p className="text-base font-semibold">Consultando catálogo oficial e TMDB...</p>
+            <div aria-busy="true">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6" aria-hidden="true">
+                {Array.from({ length: 10 }).map((_, i) => (
+                  <div key={i} className="pi-site-skeleton aspect-[2/3] rounded-xl bg-neutral-900/60 border border-neutral-800/60" />
+                ))}
+              </div>
+              <p className="text-center text-sm font-semibold text-neutral-400 mt-6" role="status">Consultando catálogo oficial e TMDB...</p>
             </div>
           ) : searchIncomplete ? (
-            <div className="flex flex-col items-center justify-center py-20 text-neutral-500" role="status">
+            <div className="pi-site-empty-in flex flex-col items-center justify-center py-20 text-neutral-500" role="status">
               <p className="text-lg mb-2 text-neutral-300">Não foi possível confirmar os títulos para "{searchQuery}" agora</p>
               <p className="text-sm">A verificação demorou mais que o normal. Tente pesquisar novamente em instantes.</p>
             </div>
           ) : (
-            <div className="flex flex-col items-center justify-center py-20 text-neutral-500">
+            <div className="pi-site-empty-in flex flex-col items-center justify-center py-20 text-neutral-500">
               <p className="text-lg mb-2 text-neutral-300">Nenhum título encontrado para "{searchQuery}"</p>
               <p className="text-sm">Tente pesquisar com outro nome ou palavra-chave.</p>
             </div>

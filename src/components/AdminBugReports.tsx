@@ -175,7 +175,7 @@ export function AdminBugReports() {
         </h2>
 
         {pending.length === 0 ? (
-          <p className="text-gray-400">Nenhum bug pendente no momento.</p>
+          <p className="text-gray-400 pi-admin-empty-in">Nenhum bug pendente no momento.</p>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
             {pending.map((report, reportIndex) => (
@@ -309,7 +309,7 @@ export function AdminBugReports() {
           Bugs Resolvidos
         </h2>
         {resolved.length === 0 ? (
-          <p className="text-gray-400">Nenhum bug resolvido na fila.</p>
+          <p className="text-gray-400 pi-admin-empty-in">Nenhum bug resolvido na fila.</p>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
             {resolved.map(report => (

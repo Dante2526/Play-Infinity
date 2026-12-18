@@ -385,9 +385,9 @@ export function ProviderPage({
   );
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen">
       {/* Provider Hero Header */}
-      <div className="relative pt-32 pb-12 px-6 md:px-12 bg-gradient-to-b from-orange-500/10 to-[#0a0a0a] border-b border-orange-500/10">
+      <div className="pi-site-hero-in relative pt-32 pb-12 px-6 md:px-12 bg-gradient-to-b from-orange-500/10 to-[#0a0a0a] border-b border-orange-500/10">
         <button 
           onClick={onBack}
           className="flex items-center gap-2 text-sm font-semibold text-neutral-400 hover:text-white px-4 py-2 bg-white/5 rounded-full hover:bg-white/10 transition-colors w-fit mb-8 cursor-pointer"
@@ -408,9 +408,9 @@ export function ProviderPage({
         </div>
       </div>
 
-      <main className="flex-1 px-4 md:px-12 py-6 md:py-10 space-y-6 md:space-y-10 bg-[#0a0a0a] animate-in fade-in duration-500">
+      <main className="pi-site-content-in flex-1 px-4 md:px-12 py-6 md:py-10 space-y-6 md:space-y-10 bg-[#0a0a0a]">
         {/* FILTERS */}
-        <div className="space-y-4 bg-neutral-950/60 p-3.5 md:p-5 rounded-2xl border border-neutral-800/80 text-center">
+        <div className="pi-site-row-in space-y-4 bg-neutral-950/60 p-3.5 md:p-5 rounded-2xl border border-neutral-800/80 text-center">
           {/* Tipo de Conteúdo */}
           <div>
             <span className="text-[11px] font-semibold text-neutral-400 uppercase tracking-wider block mb-2 text-center">
@@ -491,7 +491,7 @@ export function ProviderPage({
         {loading && filteredItems.length === 0 ? (
           <div ref={gridSectionRef} className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 scroll-mt-20" aria-busy="true" aria-label={`Carregando catálogo completo do ${provider}`}>
             {Array.from({ length: 20 }).map((_, i) => (
-              <div key={i} className="aspect-[2/3] rounded-xl bg-neutral-900/60 animate-pulse border border-neutral-800/60" />
+              <div key={i} className="pi-site-skeleton aspect-[2/3] rounded-xl bg-neutral-900/60 border border-neutral-800/60" />
             ))}
           </div>
         ) : filteredItems.length > 0 ? (
@@ -512,7 +512,8 @@ export function ProviderPage({
                 <div 
                   key={`prov-${item.type}-${item.id}-${idx}`} 
                   tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)} 
-                  className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/50 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
+                  style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }}
+                  className="pi-site-card-in relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/50 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
                 >
                   <img 
                     src={item.posterUrl || item.imageUrl} 
@@ -620,7 +621,7 @@ export function ProviderPage({
                         }}
                         className={`w-9 h-9 rounded-lg font-bold text-xs transition-all cursor-pointer border ${
                           currentPage === pageNum
-                            ? 'bg-orange-600 text-white border-orange-500 shadow-[0_0_12px_rgba(234,88,12,0.4)]'
+                            ? 'pi-site-chip-pop bg-orange-600 text-white border-orange-500 shadow-[0_0_12px_rgba(234,88,12,0.4)]'
                             : 'bg-neutral-900/80 text-neutral-400 border-white/5 hover:bg-neutral-800 hover:text-white hover:border-white/20'
                         }`}
                       >
@@ -645,7 +646,7 @@ export function ProviderPage({
             )}
           </section>
         ) : (
-          <div className="flex flex-col items-center justify-center py-20 text-neutral-500">
+          <div className="pi-site-empty-in flex flex-col items-center justify-center py-20 text-neutral-500">
             <Film className="w-16 h-16 mb-4 opacity-50" />
             <h3 className="text-xl font-bold text-neutral-400">Catálogo Vazio</h3>
             <p className="mt-1 text-sm">Nenhum conteúdo encontrado para este filtro.</p>

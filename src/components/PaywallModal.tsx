@@ -514,7 +514,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
             </button>
 
             {step === 'intro' ? (
-              <div className="relative p-5 sm:p-8 text-center flex flex-col items-center">
+              <div className="pi-site-content-in relative p-5 sm:p-8 text-center flex flex-col items-center">
                 <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-xl sm:rounded-2xl bg-gradient-to-br from-purple-500 to-blue-600 p-[2px] mb-4 sm:mb-6 shadow-lg shadow-purple-500/20">
                   <div className="w-full h-full rounded-xl sm:rounded-2xl bg-zinc-900 flex items-center justify-center">
                     <Lock className="text-purple-400 w-6 h-6 sm:w-8 sm:h-8" />
@@ -540,7 +540,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
 
                 <div className="w-full bg-black/40 border border-white/5 rounded-xl sm:rounded-2xl p-4 sm:p-6 mb-5 sm:mb-7 text-left space-y-3 sm:space-y-4">
                   {benefits.map((b, i) => (
-                    <div key={i} className="flex items-center gap-3">
+                    <div key={i} style={{ ["--pi-delay" as any]: `${Math.min(i, 8) * 35}ms` }} className="pi-site-card-in flex items-center gap-3">
                       <div className="p-1.5 sm:p-2 rounded-lg bg-white/5 border border-white/10 shrink-0">
                         {b.icon}
                       </div>
@@ -600,7 +600,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                 )}
               </div>
             ) : (
-              <div className="relative p-4 sm:p-8 flex flex-col">
+              <div className="pi-site-content-in relative p-4 sm:p-8 flex flex-col">
                 <button 
                   onClick={() => {
                     if (pixData) setPixData(null);
@@ -616,14 +616,14 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                 </h2>
 
                 {error && (
-                  <div className="mb-4 sm:mb-5 p-3 sm:p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs sm:text-sm w-full leading-relaxed">
+                  <div className="pi-site-content-in mb-4 sm:mb-5 p-3 sm:p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs sm:text-sm w-full leading-relaxed">
                     {error}
                   </div>
                 )}
 
                 {/* Se já gerou o PIX, mostra apenas a tela do QR Code */}
                 {pixData ? (
-                  <div className="flex flex-col items-center">
+                  <div className="pi-site-content-in flex flex-col items-center">
                     <div className="bg-white p-3 sm:p-4 rounded-2xl mb-4 sm:mb-6 shadow-md">
                       <img src={`data:image/jpeg;base64,${pixData.encodedImage}`} alt="QR Code Pix" className="w-36 h-36 sm:w-44 sm:h-44 object-contain" />
                     </div>
@@ -632,7 +632,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       onClick={handleCopyPix}
                       className="w-full py-2.5 sm:py-3 bg-zinc-800 hover:bg-zinc-700 rounded-xl text-white font-medium text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors mb-3 sm:mb-4 border border-white/5"
                     >
-                      {copied ? <Check size={18} className="text-green-400" /> : <Copy size={18} />}
+                      {copied ? <Check size={18} className="pi-site-check-pop text-green-400" /> : <Copy size={18} />}
                       {copied ? "Código Copiado!" : "Copiar código Pix"}
                     </button>
 
@@ -704,7 +704,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                           )}
                           {midCycleUpgrade ? null : activeTab === 'CREDIT_CARD' ? (
                             <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
-                              <Check size={13} className="text-emerald-400 shrink-0" />
+                              <Check size={13} className="pi-site-check-pop text-emerald-400 shrink-0" />
                               <span>Desconto de R$ 1,00 aplicado automaticamente no cartão</span>
                             </div>
                           ) : (
@@ -726,7 +726,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       <button
                         onClick={() => setActiveTab('CREDIT_CARD')}
                         disabled={!!midCycleUpgrade?.currentMethod && midCycleUpgrade.currentMethod !== 'CREDIT_CARD'}
-                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'CREDIT_CARD' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
+                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'CREDIT_CARD' ? 'pi-site-chip-pop bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
                       >
                         <CreditCard size={16} className="sm:w-4 sm:h-4" />
                         <span>Cartão</span>
@@ -737,7 +737,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
                       <button
                         onClick={() => setActiveTab('PIX')}
                         disabled={!!midCycleUpgrade?.currentMethod && midCycleUpgrade.currentMethod !== 'PIX'}
-                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'PIX' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
+                        className={`flex-1 py-2 sm:py-2.5 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 sm:gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${activeTab === 'PIX' ? 'pi-site-chip-pop bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
                       >
                         <QrCode size={16} className="sm:w-4 sm:h-4" />
                         <span>Pix Nativo</span>

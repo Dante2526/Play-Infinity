@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { X, Lock, Mail, AlertCircle, User } from "lucide-react";
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, sendPasswordResetEmail, deleteUser } from "firebase/auth";
 import { doc, getDoc, setDoc } from "firebase/firestore";
@@ -42,6 +42,15 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
   const [error, setError] = useState("");
   const [resetSent, setResetSent] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  // Fechamento pelo X anima a saída (180ms) antes de desmontar;
+  // sucesso de login fecha na hora pelo onClose direto.
+  const [isClosing, setIsClosing] = useState(false);
+  useEffect(() => { if (isOpen) setIsClosing(false); }, [isOpen]);
+  const handleClose = () => {
+    if (isClosing) return;
+    setIsClosing(true);
+    window.setTimeout(onClose, 180);
+  };
 
   // No app nativo (Capacitor) e em WebViews Android o desafio do Cloudflare
   // Turnstile não completa: o WebView bloqueia cookies de terceiros por
@@ -316,12 +325,12 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
   return (
     <div className={`fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 pt-[calc(var(--pi-safe-top)+0.75rem)] sm:pt-[calc(var(--pi-safe-top)+1.5rem)] overflow-y-auto animate-fade-in motion-reduce:animate-none ${isNativeApp ? "bg-black/95" : "bg-black/60 backdrop-blur-md"}`}>
       <div
-        className={`${isNativeApp ? "bg-[#1c1c1e]/95" : "bg-[#1c1c1e]/80 backdrop-blur-3xl"} border border-white/10 w-full max-w-sm sm:max-w-md relative shadow-[0_8px_32px_rgba(0,0,0,0.5)] animate-fade-in motion-reduce:animate-none my-auto max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-3rem)] overflow-y-auto overflow-x-hidden`}
+        className={`${isNativeApp ? "bg-[#1c1c1e]/95" : "bg-[#1c1c1e]/80 backdrop-blur-3xl"} border border-white/10 w-full max-w-sm sm:max-w-md relative shadow-[0_8px_32px_rgba(0,0,0,0.5)] ${isClosing ? "pi-site-modal-out" : "pi-site-drawer-in"} my-auto max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-3rem)] overflow-y-auto overflow-x-hidden`}
         style={{ borderRadius: '28px' }}
       >
         {isDismissible && (
           <button
-            onClick={onClose}
+            onClick={handleClose}
             className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-white/50 hover:text-white transition-all z-10"
           >
             <X className="w-4 h-4" />
@@ -330,7 +339,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
 
         <div className="p-6 sm:p-8">
           <div className="text-center mb-6 sm:mb-8 mt-1">
-            <h2 className="text-[26px] sm:text-[28px] leading-tight font-extrabold text-white tracking-tight mb-2">
+            <h2 key={isLogin ? "login" : "signup"} className="pi-site-content-in text-[26px] sm:text-[28px] leading-tight font-extrabold text-white tracking-tight mb-2">
               {isLogin ? "Entrar" : "Criar Conta"}
             </h2>
             <p className="text-white/50 text-[14px] sm:text-[15px] font-medium px-2 sm:px-4">
@@ -341,15 +350,15 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
           </div>
 
           {error && (
-            <div className="mb-5 p-3.5 bg-red-500/10 border border-red-500/20 flex items-start gap-3 text-red-400 text-sm" style={{ borderRadius: '20px' }}>
+            <div className="pi-site-content-in mb-5 p-3.5 bg-red-500/10 border border-red-500/20 flex items-start gap-3 text-red-400 text-sm" style={{ borderRadius: '20px' }}>
               <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
               <span className="font-medium leading-relaxed">{error}</span>
             </div>
           )}
 
           {resetSent && (
-            <div className="mb-5 p-3.5 bg-emerald-500/10 border border-emerald-500/20 flex items-start gap-3 text-emerald-300 text-sm" style={{ borderRadius: '20px' }}>
-              <Mail className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="pi-site-content-in mb-5 p-3.5 bg-emerald-500/10 border border-emerald-500/20 flex items-start gap-3 text-emerald-300 text-sm" style={{ borderRadius: '20px' }}>
+              <Mail className="pi-site-check-pop w-5 h-5 shrink-0 mt-0.5" />
               <span className="font-medium leading-relaxed">
                 Se houver uma conta com esse e-mail, enviamos um link para criar uma nova senha. Confira a caixa de entrada e o spam.
               </span>

@@ -1,6 +1,6 @@
 import React from 'react';
 
-const block = 'rounded-lg bg-white/10 motion-safe:animate-pulse';
+const block = 'rounded-lg bg-white/10 pi-site-skeleton';
 export function PageLoading({ view = 'home' }: { view?: string }) {
   const hero = view === 'home' || view === 'details';
   return <section role="status" aria-label="Carregando conteúdo" aria-busy="true" className="w-full px-5 sm:px-10 py-8 min-h-[60vh]">

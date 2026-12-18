@@ -271,9 +271,9 @@ export function GlobalCatalogPage({
     : 'Séries com fonte confirmada no catálogo, com temporadas e episódios.';
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen">
       {/* Global Hero Header */}
-      <div className="relative pt-24 md:pt-32 pb-4 md:pb-8 px-4 md:px-12 bg-[#0a0a0a]">
+      <div className="pi-site-hero-in relative pt-24 md:pt-32 pb-4 md:pb-8 px-4 md:px-12 bg-[#0a0a0a]">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-3 md:gap-4">
           <div>
             <h1 className="text-3xl md:text-5xl lg:text-6xl font-black text-white tracking-tighter drop-shadow-lg leading-tight uppercase">
@@ -303,9 +303,9 @@ export function GlobalCatalogPage({
         </div>
       </div>
 
-      <main className="flex-1 px-4 md:px-12 py-4 md:py-6 space-y-6 md:space-y-8 bg-[#0a0a0a]">
+      <main className="pi-site-content-in flex-1 px-4 md:px-12 py-4 md:py-6 space-y-6 md:space-y-8 bg-[#0a0a0a]">
         {/* FILTERS */}
-        <div className="space-y-4 bg-neutral-950/60 p-3.5 md:p-5 rounded-2xl border border-neutral-800/80 text-center">
+        <div className="pi-site-row-in space-y-4 bg-neutral-950/60 p-3.5 md:p-5 rounded-2xl border border-neutral-800/80 text-center">
           {/* Gêneros */}
           <div>
             <span className="text-[11px] font-semibold text-neutral-400 uppercase tracking-wider block mb-2 text-center">
@@ -350,7 +350,7 @@ export function GlobalCatalogPage({
         {loading && visibleItems.length === 0 ? (
           <div ref={gridSectionRef} className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 py-4 scroll-mt-20">
             {Array.from({ length: 20 }).map((_, i) => (
-              <div key={i} className="aspect-[2/3] rounded-xl bg-neutral-900/60 animate-pulse border border-neutral-800/60" />
+              <div key={i} className="pi-site-skeleton aspect-[2/3] rounded-xl bg-neutral-900/60 border border-neutral-800/60" />
             ))}
           </div>
         ) : visibleItems.length > 0 ? (
@@ -379,7 +379,8 @@ export function GlobalCatalogPage({
                     }
                   }}
                   onClick={() => onItemClick(item.id, item)} 
-                  className="relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/50 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
+                  style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }}
+                  className="pi-site-card-in relative rounded-xl overflow-hidden shadow-lg border border-neutral-800 group cursor-pointer aspect-[2/3] hover:border-orange-500/50 hover:shadow-[0_0_20px_rgba(234,88,12,0.25)] transition-all duration-300"
                 >
                   <img 
                     src={item.posterUrl || item.imageUrl || FALLBACK_POSTER_IMAGE} 
@@ -488,7 +489,7 @@ export function GlobalCatalogPage({
                         }}
                         className={`w-8 h-8 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                           currentPage === pageNum
-                            ? "bg-orange-600 text-white shadow-md shadow-orange-600/30"
+                            ? "pi-site-chip-pop bg-orange-600 text-white shadow-md shadow-orange-600/30"
                             : "bg-neutral-900 text-neutral-400 hover:text-white border border-neutral-800"
                         }`}
                       >
@@ -515,7 +516,7 @@ export function GlobalCatalogPage({
             </div>
           </section>
         ) : (
-          <div className="flex flex-col items-center justify-center py-20 text-neutral-500">
+          <div className="pi-site-empty-in flex flex-col items-center justify-center py-20 text-neutral-500">
             <Film className="w-16 h-16 mb-4 opacity-50" />
             <h3 className="text-xl font-bold text-neutral-400">Nenhum título encontrado</h3>
             <p className="text-sm mt-1">Tente trocar os filtros ou a ordenação selecionada.</p>

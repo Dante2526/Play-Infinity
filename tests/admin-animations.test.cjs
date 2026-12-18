@@ -63,6 +63,13 @@ describe("admin animações: CSS distinto por ação", () => {
     "pi-admin-refresh-spin",
     "pi-admin-count-pop",
     "pi-admin-created-in",
+    "pi-admin-tab-pop",
+    "pi-admin-modal-out",
+    "pi-admin-backdrop-out",
+    "pi-admin-toast-out",
+    "pi-admin-status-flip",
+    "pi-admin-empty-in",
+    "pi-admin-panel-out",
   ];
 
   test("cada ação tem keyframe próprio definido", () => {
@@ -70,11 +77,12 @@ describe("admin animações: CSS distinto por ação", () => {
       assert.ok(css.includes(`.${cls}`), `classe ${cls} definida`);
     }
     const keyframes = new Set([...css.matchAll(/@keyframes (pi-admin-[a-z-]+)/g)].map((m) => m[1]));
-    assert.ok(keyframes.size >= 20, `keyframes distintos: ${keyframes.size}`);
+    assert.ok(keyframes.size >= 26, `keyframes distintos: ${keyframes.size}`);
   });
 
   test("movimento reduzido desliga todas", () => {
-    const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
+    const adminCss = css.slice(css.indexOf("Painel admin:"), css.indexOf("Site (fora do admin)"));
+    const reduced = adminCss.slice(adminCss.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
     for (const cls of classes) {
       assert.ok(reduced.includes(`.${cls}`), `${cls} no reduced-motion`);
     }
@@ -120,5 +128,27 @@ describe("admin animações: ligadas nas ações reais", () => {
     assert.ok(read("src/components/admin/AdminEditUserModal.tsx").includes("pi-admin-modal-in"));
     assert.ok(read("src/components/admin/AdminLastClientCard.tsx").includes("pi-admin-created-in"));
     assert.ok(read("src/components/admin/AdminUsersDashboard.tsx").includes("pi-admin-count-pop"));
+  });
+  test("rodada 2: aba, fechamentos, saúde, vazios, mascote, deploy", () => {
+    const page = read("src/pages/AdminPage.tsx");
+    assert.ok(page.includes("pi-admin-tab-pop"));
+    assert.ok(page.includes("pi-admin-toast-out"));
+    assert.ok(page.includes("pi-admin-modal-out"));
+    assert.ok(page.includes("closeAdminModal"));
+    const confirm = read("src/components/ConfirmModal.tsx");
+    assert.ok(confirm.includes("pi-admin-modal-out"));
+    assert.ok(confirm.includes("lastOpenProps"));
+    const health = read("src/components/AdminHealthMonitor.tsx");
+    assert.ok(health.includes("pi-admin-status-flip"));
+    assert.ok(health.includes("pi-admin-skeleton"));
+    assert.ok(read("src/components/AdminMascotWidget.tsx").includes("pi-admin-panel-out"));
+    assert.ok(read("src/components/AdminDeployMonitor.tsx").includes("pi-admin-modal-in"));
+    for (const f of [
+      "src/components/admin/AdminUsersList.tsx",
+      "src/components/AdminBugReports.tsx",
+      "src/components/AdminLiveChannels.tsx",
+      "src/components/ServerBlocksAdmin.tsx",
+      "src/components/AdminPushNotifications.tsx",
+    ]) assert.ok(read(f).includes("pi-admin-empty-in"), f);
   });
 });

@@ -288,7 +288,7 @@ export function AdminPushNotifications() {
                   </div>
                 ))}
                 {!showAllUsers && notifUsers.length === 0 && (
-                  <div className="px-4 py-8 text-center text-white/40 text-sm">Nenhum usuário registrado ainda.</div>
+                  <div className="px-4 py-8 text-center text-white/40 text-sm pi-admin-empty-in">Nenhum usuário registrado ainda.</div>
                 )}
               </div>
             </div>

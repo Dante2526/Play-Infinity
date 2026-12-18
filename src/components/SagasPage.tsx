@@ -150,8 +150,8 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
             </p>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4 md:gap-6">
-              {visibleSagaMovies.map((movie) => (
-                <div key={movie.id} className="relative group flex flex-col">
+              {visibleSagaMovies.map((movie, idx) => (
+                <div key={movie.id} className="relative group flex flex-col pi-site-card-in" style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }}>
                   {/* Badge numérico para ordem */}
                   <div className="absolute -left-2 -top-2 w-8 h-8 rounded-full bg-blue-600 text-white font-black flex items-center justify-center text-sm shadow-lg shadow-blue-900/50 z-20 border-[3px] border-[#0a0a0a]">
                     {movie.sagaIndex + 1}

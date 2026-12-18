@@ -132,6 +132,8 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
   isUpcoming,
   airDateFormatted,
   isDownloading,
+  enterDelayMs,
+  checkPopNonce,
   onPrewarm,
   onPlayEpisode,
   onToggleWatched,
@@ -148,6 +150,10 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
   isUpcoming: boolean;
   airDateFormatted: string | null;
   isDownloading: boolean;
+  /** Stagger de entrada da linha (teto aplicado por quem chama). */
+  enterDelayMs?: number;
+  /** >0 só no episódio recém-marcado visto: dispara o check-pop uma vez. */
+  checkPopNonce?: number;
   onPrewarm: (epNum: number) => void;
   onPlayEpisode: (epNum: number) => void;
   onToggleWatched: (epNum: number) => void;
@@ -157,7 +163,8 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
 }) {
   return (
     <div
-      className={`flex items-center justify-between p-3 sm:p-3.5 border rounded-xl transition-colors group ${
+      style={{ '--pi-delay': `${enterDelayMs ?? 0}ms` } as React.CSSProperties}
+      className={`pi-site-row-in flex items-center justify-between p-3 sm:p-3.5 border rounded-xl transition-colors group ${
         watched
           ? "bg-[#131914] border-emerald-500/30 hover:border-emerald-500/50"
           : isUpcoming
@@ -263,7 +270,9 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
               }`}
               title={watched ? "Desmarcar como assistido" : "Marcar como assistido"}
             >
-              <Check className="w-4 h-4 stroke-[3] text-white" />
+              <span key={checkPopNonce ?? 0} className={`inline-flex${checkPopNonce ? ' pi-site-check-pop' : ''}`}>
+                <Check className="w-4 h-4 stroke-[3] text-white" />
+              </span>
             </button>
 
             <button
@@ -481,6 +490,11 @@ export function DetailsPage({
   }, [itemId, initialItem, allCatalogs]);
 
   const [isFavorite, setIsFavorite] = useState<boolean>(() => isItemFavorite(itemId, item.tmdbId, item.type));
+  // Animações pontuais (uma vez, sem segurar a ação): nonce > 0 só
+  // depois do gesto do usuário, nunca na montagem inicial.
+  const [favPopNonce, setFavPopNonce] = useState(0);
+  const [lastCheckedEp, setLastCheckedEp] = useState<{ season: number; ep: number; nonce: number } | null>(null);
+  const [seasonCheckNonce, setSeasonCheckNonce] = useState(0);
   const [, setWatchedUpdateTick] = useState(0);
   const [trailerVideo, setTrailerVideo] = useState<TrailerVideo | null>(null);
   const [trailerVideosList, setTrailerVideosList] = useState<TrailerVideo[]>([]);
@@ -580,6 +594,7 @@ export function DetailsPage({
       certification: item.certification
     });
     setIsFavorite(newState);
+    setFavPopNonce(n => n + 1);
   };
 
   // Carregar dados estendidos do TMDB e Trailer Oficial caso disponível
@@ -1465,7 +1480,11 @@ export function DetailsPage({
   }, [isSeries, effectiveTmdbId, selectedSeason, item, onPlay, displayPoster, displayBackdrop, isAnimeItem, kidsGate]);
 
   const handleEpisodeToggleWatched = React.useCallback((epNum: number) => {
+    const wasWatched = isEpisodeWatched(effectiveTmdbId, selectedSeason, epNum);
     toggleEpisodeWatched(effectiveTmdbId, selectedSeason, epNum);
+    if (!wasWatched) {
+      setLastCheckedEp(prev => ({ season: selectedSeason, ep: epNum, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
   }, [effectiveTmdbId, selectedSeason]);
 
   const handleEpisodeDownload = React.useCallback((epNum: number) => {
@@ -1631,7 +1650,7 @@ export function DetailsPage({
 
         {/* Informações do Filme/Série sobre o Hero (Com pt seguro para nunca sobrepor o menu superior fixo) */}
         <div className="relative z-10 w-full flex flex-col justify-end flex-1 px-4 pt-28 sm:pt-32 md:pt-36 lg:pt-40 pb-10 md:px-12 md:pb-16 mx-auto max-w-7xl">
-          <div className="mt-auto max-w-4xl">
+          <div className="mt-auto max-w-4xl pi-site-hero-in">
             {/* Tag TMDB / Tipo */}
             <div className="flex items-center gap-2.5 mb-4 flex-wrap">
               <span className="px-3 py-1 bg-orange-600/30 text-orange-400 border border-orange-500/40 rounded-full text-xs font-black tracking-wider uppercase">
@@ -1842,7 +1861,9 @@ export function DetailsPage({
                   className={`w-12 h-12 shrink-0 flex items-center justify-center rounded-full transition-all border backdrop-blur-md cursor-pointer ${isFavorite ? 'bg-orange-600/30 border-orange-500 text-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.4)]' : 'bg-neutral-900/60 hover:bg-neutral-800 border-white/10 text-neutral-400 hover:text-white'}`}
                   title={isFavorite ? "Remover dos Favoritos / Deixar de Seguir" : "Adicionar aos Favoritos"}
                 >
-                  {isFavorite ? <BookmarkCheck className="w-5 h-5 fill-current" /> : <Bookmark className="w-5 h-5" />}
+                  <span key={favPopNonce} className={`inline-flex${favPopNonce ? ' pi-site-fav-pop' : ''}`}>
+                    {isFavorite ? <BookmarkCheck className="w-5 h-5 fill-current" /> : <Bookmark className="w-5 h-5" />}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1851,14 +1872,14 @@ export function DetailsPage({
       </div>
 
       {/* Conteúdo Principal / Colunas */}
-      <div className="max-w-7xl mx-auto px-4 md:px-12 pb-24 w-full grid grid-cols-1 lg:grid-cols-3 gap-10 lg:gap-14 relative z-30 pt-8">
+      <div className="pi-site-content-in max-w-7xl mx-auto px-4 md:px-12 pb-24 w-full grid grid-cols-1 lg:grid-cols-3 gap-10 lg:gap-14 relative z-30 pt-8">
         
         {/* Coluna Esquerda: Poster oficial e detalhes completos */}
         <div className="lg:col-span-2 space-y-10">
 
           {/* BANNER DE CRONOGRAMA DE EPISÓDIOS (Se for série com agendamento) */}
           {isSeries && SERIES_EPISODE_SCHEDULE[Number(effectiveTmdbId)] && (
-            <div className="bg-gradient-to-r from-[#171412] via-[#1a1512] to-[#121212] border border-orange-500/30 rounded-2xl p-5 md:p-6 shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="pi-site-card-in bg-gradient-to-r from-[#171412] via-[#1a1512] to-[#121212] border border-orange-500/30 rounded-2xl p-5 md:p-6 shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-4">
                 <div className="w-12 h-12 rounded-xl bg-orange-600/20 text-orange-500 border border-orange-500/30 flex items-center justify-center shrink-0 shadow-[0_0_15px_rgba(234,88,12,0.2)]">
                   <CalendarDays className="w-6 h-6" />
@@ -1885,7 +1906,7 @@ export function DetailsPage({
                 {!isFavorite && (
                   <button
                     onClick={() => { if (isFavorite || kidsGate === "allowed") handleToggleFavorite(); }}
-                    className="flex-1 sm:flex-initial px-4 py-2.5 rounded-full bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                    className="pi-site-chip-pop flex-1 sm:flex-initial px-4 py-2.5 rounded-full bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 border border-orange-500/30 text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
                   >
                     <Bookmark className="w-3.5 h-3.5" />
                     <span>+ Seguir Série</span>
@@ -1905,7 +1926,7 @@ export function DetailsPage({
           )}
           
           {/* Card com Poster e Sinopse */}
-          <div className="flex flex-col sm:flex-row gap-6 items-start bg-[#121212] border border-neutral-800/80 p-6 rounded-2xl shadow-xl">
+          <div style={{ '--pi-delay': '60ms' } as React.CSSProperties} className="pi-site-card-in flex flex-col sm:flex-row gap-6 items-start bg-[#121212] border border-neutral-800/80 p-6 rounded-2xl shadow-xl">
             <div className="w-36 sm:w-44 shrink-0 rounded-xl overflow-hidden shadow-2xl border border-neutral-700 mx-auto sm:mx-0">
               {honestImage(displayPoster) ? (
                 <img
@@ -1936,7 +1957,7 @@ export function DetailsPage({
               
               <div className="flex flex-wrap gap-2 pt-2">
                 {currentGenres.map((g, idx) => (
-                  <span key={`${g}-${idx}`} className="px-3 py-1 bg-[#1c1c1c] border border-neutral-800 rounded-lg text-xs font-medium text-neutral-300">
+                  <span key={`${g}-${idx}`} style={{ '--pi-delay': `${Math.min(idx, 7) * 35}ms` } as React.CSSProperties} className="pi-site-card-in inline-block px-3 py-1 bg-[#1c1c1c] border border-neutral-800 rounded-lg text-xs font-medium text-neutral-300">
                     {g}
                   </span>
                 ))}
@@ -1946,7 +1967,7 @@ export function DetailsPage({
 
           {/* Se for série: Lista de Temporadas e Episódios */}
           {isSeries && (
-            <div className="bg-[#121212] border border-neutral-800/80 rounded-2xl p-6 space-y-5 shadow-xl">
+            <div className="pi-site-drawer-in bg-[#121212] border border-neutral-800/80 rounded-2xl p-6 space-y-5 shadow-xl">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
                 <div className="flex items-start sm:items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">
                   <div className="flex items-center gap-2 shrink-0">
@@ -1965,6 +1986,7 @@ export function DetailsPage({
                     tabIndex={0} role="button" onClick={() => {
                       const fullyWatched = isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers);
                       markSeasonWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, !fullyWatched, releasedEpisodeNumbers);
+                      if (!fullyWatched) setSeasonCheckNonce(n => n + 1);
                     }}
                     className={`shrink-0 justify-center px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 border backdrop-blur-sm active:scale-95 ${
                       isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers)
@@ -1973,7 +1995,9 @@ export function DetailsPage({
                     }`}
                     title="Marcar ou desmarcar todos os episódios desta temporada como vistos"
                   >
-                    <Check className={`w-3.5 h-3.5 ${isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers) ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
+                    <span key={seasonCheckNonce} className={`inline-flex${seasonCheckNonce ? ' pi-site-check-pop' : ''}`}>
+                      <Check className={`w-3.5 h-3.5 ${isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers) ? "text-emerald-400 stroke-[3]" : "text-neutral-400"}`} />
+                    </span>
                     <span>
                       {isSeasonFullyWatched(effectiveTmdbId, selectedSeason, totalSeasonEpisodes, releasedEpisodeNumbers) ? `T${selectedSeason} Vista` : `Marcar T${selectedSeason}`}
                     </span>
@@ -2023,7 +2047,7 @@ export function DetailsPage({
                               autoSeasonResolvedForIdRef.current = String(effectiveTmdbId || '');
                               setSelectedSeason(s);
                             }}
-                            className={`relative px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0 ${
+                            className={`relative px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0${isCurrent ? ' pi-site-chip-pop' : ''} ${
                               isCurrent
                                 ? 'bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold'
                                 : seasonDone
@@ -2034,7 +2058,9 @@ export function DetailsPage({
                           >
                             <span>T{s}</span>
                             {seasonDone && (
-                              <Check className={`w-3 h-3 ${isCurrent ? "text-white" : "text-emerald-400"} stroke-[3]`} />
+                              <span key={isCurrent ? seasonCheckNonce : 0} className={`inline-flex${isCurrent && seasonCheckNonce ? ' pi-site-check-pop' : ''}`}>
+                                <Check className={`w-3 h-3 ${isCurrent ? "text-white" : "text-emerald-400"} stroke-[3]`} />
+                              </span>
                             )}
                           </button>
                         );
@@ -2066,16 +2092,16 @@ export function DetailsPage({
                 <div className="space-y-3" role="status" aria-label="Carregando temporadas disponíveis">
                   <div className="flex gap-1.5">
                     {[0, 1, 2].map((i) => (
-                      <div key={i} className="h-8 w-14 rounded-lg bg-white/5 motion-safe:animate-pulse" />
+                      <div key={i} className="h-8 w-14 rounded-lg bg-white/5 pi-site-skeleton" />
                     ))}
                   </div>
                   {[0, 1, 2].map((i) => (
-                    <div key={i} className="h-20 rounded-2xl bg-white/5 motion-safe:animate-pulse" />
+                    <div key={i} className="h-20 rounded-2xl bg-white/5 pi-site-skeleton" />
                   ))}
                 </div>
               )}
               {seasonsDisplay.kind === 'inconclusive' && (
-                <div className="py-4 text-sm text-neutral-400 space-y-3" role="status">
+                <div className="pi-site-empty-in py-4 text-sm text-neutral-400 space-y-3" role="status">
                   <p>Não foi possível confirmar as temporadas disponíveis para assistir agora.</p>
                   <button
                     type="button"
@@ -2098,14 +2124,14 @@ export function DetailsPage({
                 </div>
               )}
               {seasonsDisplay.kind === 'ready' && !loadingSeason && currentEpisodes.length === 0 && (
-                <p className="py-4 text-sm text-neutral-400" role="status">
+                <p className="pi-site-empty-in py-4 text-sm text-neutral-400" role="status">
                   Não foi possível confirmar a lista de episódios desta temporada. Tente novamente em instantes.
                 </p>
               )}
 
               {seasonsDisplay.kind === 'ready' && (
               <div className="space-y-3">
-                {currentEpisodes.slice(0, visibleEpisodeCount).map(ep => {
+                {currentEpisodes.slice(0, visibleEpisodeCount).map((ep, epIndex) => {
                   const watched = isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep);
                   const isUpcoming = !isEpisodeReleasedRow(ep);
                   const airDateFormatted = formatEpisodeAirDate(ep.airDate);
@@ -2136,6 +2162,8 @@ export function DetailsPage({
                       isUpcoming={isUpcoming}
                       airDateFormatted={airDateFormatted}
                       isDownloading={downloadingEp === ep.ep}
+                      enterDelayMs={Math.min(epIndex, 9) * 40}
+                      checkPopNonce={lastCheckedEp && lastCheckedEp.season === selectedSeason && lastCheckedEp.ep === ep.ep ? lastCheckedEp.nonce : 0}
                       onPrewarm={handleEpisodePrewarm}
                       onPlayEpisode={handleEpisodePlay}
                       onToggleWatched={handleEpisodeToggleWatched}
@@ -2166,7 +2194,7 @@ export function DetailsPage({
             const activeTrailer = trailerVideosList[selectedTrailerIndex] || trailerVideo;
             if (!activeTrailer) return null;
             return (
-              <div id="trailer-section" className="space-y-4 pt-2">
+              <div id="trailer-section" className="pi-site-content-in space-y-4 pt-2">
                 <div className="flex items-center gap-3 pb-2 border-b border-neutral-800/60">
                   <div className="w-10 h-10 rounded-xl bg-orange-600/20 text-orange-500 flex items-center justify-center border border-orange-500/30 shrink-0 shadow-[0_0_15px_rgba(234,88,12,0.15)]">
                     <Film className="w-5 h-5 text-orange-400" />
@@ -2234,7 +2262,8 @@ export function DetailsPage({
                      handleSimilarClick(sim);
                    }
                  }}
-                 className="relative rounded-xl overflow-hidden border border-neutral-800/80 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 transition-all duration-300 shadow-lg hover:shadow-[0_0_20px_rgba(234,88,12,0.2)] hover:scale-[1.02] active:scale-95"
+                 style={{ '--pi-delay': `${Math.min(idx, 7) * 40}ms` } as React.CSSProperties}
+                 className="pi-site-card-in relative rounded-xl overflow-hidden border border-neutral-800/80 group cursor-pointer aspect-[2/3] hover:border-orange-500/60 transition-all duration-300 shadow-lg hover:shadow-[0_0_20px_rgba(234,88,12,0.2)] hover:scale-[1.02] active:scale-95"
                >
                   <img 
                     src={sim.posterUrl || sim.imageUrl} 
@@ -2270,7 +2299,7 @@ export function DetailsPage({
           onClick={() => setIsTrailerModalOpen(false)}
         >
           <div 
-            className="relative w-full max-w-4xl bg-neutral-900 border border-neutral-800 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_0_50px_rgba(0,0,0,0.8)] flex flex-col"
+            className="pi-site-drawer-in relative w-full max-w-4xl bg-neutral-900 border border-neutral-800 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_0_50px_rgba(0,0,0,0.8)] flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal Header */}

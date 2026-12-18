@@ -1718,37 +1718,37 @@ export function HomePage({
           // Mostra placeholder animado enquanto fetchTopTrending não completa
           // (primeira visita do user ou após 24h sem abrir). Substitui os 4
           // itens hardcoded em data.ts (Homem-Aranha/Deadpool/Casa Dragão/Fallout).
-          <div className="absolute inset-0 bg-[#0a0a0a] animate-pulse">
+          <div className="absolute inset-0 bg-[#0a0a0a]">
             {/* Placeholder do backdrop */}
             <div className="absolute inset-0 bg-gradient-to-b from-neutral-900 via-neutral-950 to-[#0a0a0a]" />
             {/* Placeholder do conteúdo */}
             <div className="relative z-10 w-full flex flex-col justify-end flex-1 px-6 md:px-20 pt-28 sm:pt-32 md:pt-36 pb-8 md:pb-12">
               <div className="mt-auto flex flex-col items-center md:items-start text-center md:text-left">
                 {/* Placeholder do título */}
-                <div className="h-10 sm:h-12 md:h-16 w-3/4 max-w-md rounded-lg bg-white/10 mb-3" />
-                <div className="h-8 sm:h-10 md:h-12 w-1/2 max-w-sm rounded-lg bg-white/10 mb-5" />
+                <div className="h-10 sm:h-12 md:h-16 w-3/4 max-w-md rounded-lg bg-white/10 pi-site-skeleton mb-3" />
+                <div className="h-8 sm:h-10 md:h-12 w-1/2 max-w-sm rounded-lg bg-white/10 pi-site-skeleton mb-5" />
                 {/* Placeholder dos meta details */}
                 <div className="flex items-center gap-2 mb-3">
-                  <div className="h-4 w-12 rounded bg-white/10" />
-                  <div className="h-4 w-10 rounded bg-white/10" />
-                  <div className="h-4 w-16 rounded bg-white/10" />
+                  <div className="h-4 w-12 rounded bg-white/10 pi-site-skeleton" />
+                  <div className="h-4 w-10 rounded bg-white/10 pi-site-skeleton" />
+                  <div className="h-4 w-16 rounded bg-white/10 pi-site-skeleton" />
                 </div>
                 {/* Placeholder dos genres */}
                 <div className="flex items-center gap-2 mb-5">
-                  <div className="h-6 w-20 rounded-md bg-white/10" />
-                  <div className="h-6 w-24 rounded-md bg-white/10" />
-                  <div className="h-6 w-16 rounded-md bg-white/10" />
+                  <div className="h-6 w-20 rounded-md bg-white/10 pi-site-skeleton" />
+                  <div className="h-6 w-24 rounded-md bg-white/10 pi-site-skeleton" />
+                  <div className="h-6 w-16 rounded-md bg-white/10 pi-site-skeleton" />
                 </div>
                 {/* Placeholder da descrição */}
                 <div className="w-full md:max-w-2xl space-y-2 mb-6">
-                  <div className="h-4 w-full rounded bg-white/10" />
-                  <div className="h-4 w-11/12 rounded bg-white/10" />
-                  <div className="h-4 w-9/12 rounded bg-white/10" />
+                  <div className="h-4 w-full rounded bg-white/10 pi-site-skeleton" />
+                  <div className="h-4 w-11/12 rounded bg-white/10 pi-site-skeleton" />
+                  <div className="h-4 w-9/12 rounded bg-white/10 pi-site-skeleton" />
                 </div>
                 {/* Placeholder dos botões */}
                 <div className="flex items-center gap-3">
-                  <div className="h-12 w-32 rounded-lg bg-orange-600/30" />
-                  <div className="h-12 w-24 rounded-lg bg-white/10" />
+                  <div className="h-12 w-32 rounded-lg bg-orange-600/30 pi-site-skeleton" />
+                  <div className="h-12 w-24 rounded-lg bg-white/10 pi-site-skeleton" />
                 </div>
               </div>
             </div>
@@ -1815,9 +1815,14 @@ export function HomePage({
           </>
         )}
 
-        {/* Content (Fluxo normal relativo com mt-auto para nunca ultrapassar o topo) */}
+        {/* Content (Fluxo normal relativo com mt-auto para nunca ultrapassar o topo).
+            Key por slide: título/meta/CTA entram com hero-in a cada troca,
+            acompanhando o crossfade do backdrop (skeleton -> conteúdo idem). */}
         <div className="relative z-10 w-full flex flex-col justify-end flex-1 px-6 md:px-20 pt-28 sm:pt-32 md:pt-36 pb-8 md:pb-12">
-          <div className="mt-auto flex flex-col items-center md:items-start text-center md:text-left">
+          <div
+            key={`hero-content-${heroItem?.type || 'movie'}-${heroItem?.tmdbId || heroItem?.id || heroItem?.title || 'slide'}`}
+            className="pi-site-hero-in mt-auto flex flex-col items-center md:items-start text-center md:text-left"
+          >
             {/* Logo / Title area for Hero */}
             <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-black text-white tracking-tighter mb-2.5 md:mb-3 leading-[0.95] drop-shadow-[0_4px_20px_rgba(0,0,0,0.9)]">
               {(heroItem?.logoText || heroItem?.title || '').split('\n').map((line: string, i: number) => (
@@ -1953,7 +1958,8 @@ export function HomePage({
                 <button
                   key={p}
                   tabIndex={0} role="button" onClick={() => onProviderSelect(p)}
-                  className={`group w-full md:w-[135px] lg:w-[150px] xl:w-[150px] h-14 sm:h-16 md:h-18 lg:h-20 px-3 sm:px-4 md:px-5 backdrop-blur-md border rounded-xl sm:rounded-2xl flex items-center justify-center transition-all bg-white/5 hover:bg-white/10 border-white/5 hover:border-orange-500/30 cursor-pointer shadow-sm active:scale-95 ${isOddLast ? "col-span-2 sm:col-span-3 md:col-auto" : ""}`}
+                  style={{ "--pi-delay": `${Math.min(280, providerIdx * 40)}ms` } as React.CSSProperties}
+                  className={`pi-site-card-in group w-full md:w-[135px] lg:w-[150px] xl:w-[150px] h-14 sm:h-16 md:h-18 lg:h-20 px-3 sm:px-4 md:px-5 backdrop-blur-md border rounded-xl sm:rounded-2xl flex items-center justify-center transition-all bg-white/5 hover:bg-white/10 border-white/5 hover:border-orange-500/30 cursor-pointer shadow-sm active:scale-95 ${isOddLast ? "col-span-2 sm:col-span-3 md:col-auto" : ""}`}
                 >
                   {logoInfo ? (
                     <img
@@ -1976,7 +1982,10 @@ export function HomePage({
         {/* Destaque TV Ao Vivo & Futebol e Sagas */}
         {onNavigateToLiveTv && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <section className="relative rounded-3xl overflow-hidden border border-orange-500/25 bg-gradient-to-r from-neutral-950 via-neutral-900 to-orange-950/40 p-6 shadow-2xl group">
+            <section
+              style={{ "--pi-delay": "60ms" } as React.CSSProperties}
+              className="pi-site-row-in relative rounded-3xl overflow-hidden border border-orange-500/25 bg-gradient-to-r from-neutral-950 via-neutral-900 to-orange-950/40 p-6 shadow-2xl group"
+            >
               <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 relative z-10 h-full">
                 <div className="flex items-center gap-4 md:gap-5">
                   <div className="w-14 h-14 md:w-16 md:h-16 rounded-2xl bg-orange-600/20 border border-orange-500/40 flex items-center justify-center text-orange-500 shrink-0 shadow-lg shadow-orange-600/20 group-hover:scale-105 transition-transform">
@@ -2014,7 +2023,10 @@ export function HomePage({
             </section>
 
             {onNavigateToSagas && (
-              <section className="relative rounded-3xl overflow-hidden border border-blue-500/25 bg-gradient-to-r from-neutral-950 via-neutral-900 to-blue-950/40 p-6 shadow-2xl group">
+              <section
+                style={{ "--pi-delay": "120ms" } as React.CSSProperties}
+                className="pi-site-row-in relative rounded-3xl overflow-hidden border border-blue-500/25 bg-gradient-to-r from-neutral-950 via-neutral-900 to-blue-950/40 p-6 shadow-2xl group"
+              >
                 <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 relative z-10 h-full">
                   <div className="flex items-center gap-4 md:gap-5">
                     <div className="w-14 h-14 md:w-16 md:h-16 rounded-2xl bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-500 shrink-0 shadow-lg shadow-blue-600/20 group-hover:scale-105 transition-transform">
@@ -2062,6 +2074,7 @@ export function HomePage({
             onRemoveItem={handleRemoveHistoryItem}
             onMarkWatched={handleMarkHistoryWatched}
             onPosterError={handlePosterError}
+            entranceDelayMs={150}
           />
         )}
 
@@ -2071,6 +2084,7 @@ export function HomePage({
           <ContentRow
             title="Novos episódios das suas séries"
             items={catalogFilter(newEpisodeItems)}
+            entranceDelayMs={200}
             onItemClick={onItemClick}
           />
         )}
@@ -2080,6 +2094,7 @@ export function HomePage({
           <ContentRow
             title={kidsProfile ? "Recomendado para você" : `Porque você assistiu ${becauseRow.seedTitle}`}
             items={catalogFilter(becauseItems)}
+            entranceDelayMs={250}
             aspect="portait"
             onItemClick={onItemClick}
           />
@@ -2092,6 +2107,7 @@ export function HomePage({
             title={displayedMostWatched.length >= 10 ? "10 Mais Assistidos" : "Mais Assistidos"}
             items={displayedMostWatched}
             isTop10
+            entranceDelayMs={300}
             startNumber={1}
             onItemClick={onItemClick}
           />
@@ -2102,6 +2118,7 @@ export function HomePage({
         <div ref={(el) => { sectionRefs.current.kids = el; }}>
           <ContentRow
             title="Animações & Família"
+            entranceDelayMs={300}
             items={catalogFilter(displayedKidsItems)}
             aspect="portait"
             onItemClick={onItemClick}
@@ -2109,24 +2126,24 @@ export function HomePage({
         </div>
 
         {/* Lançamentos Filmes */}
-        <ContentRow title="Lançamentos Filmes" items={catalogFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Filmes" entranceDelayMs={300} items={catalogFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Lançamentos Séries */}
-        <ContentRow title="Lançamentos Séries" items={catalogFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Séries" entranceDelayMs={300} items={catalogFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Animes: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.anime = el; }}>
-          <ContentRow title="Animes" items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="Animes" entranceDelayMs={300} items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
         </div>
 
         {/* Doramas: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.dorama = el; }}>
-          <ContentRow title="Doramas" items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="Doramas" entranceDelayMs={300} items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
         </div>
 
         {/* LGBT+: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
-          <ContentRow title="LGBT+" items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="LGBT+" entranceDelayMs={300} items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
         </div>
       </main>
     </>

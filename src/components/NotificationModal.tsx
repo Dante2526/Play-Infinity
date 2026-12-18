@@ -55,6 +55,8 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
 }) => {
   const kidsProfile = useKidsProfile();
   const [notifications, setNotifications] = useState<EpisodeNotification[]>([]);
+  // Check-pop uma vez, só no episódio recém-marcado visto.
+  const [justChecked, setJustChecked] = useState<{ id: string; nonce: number } | null>(null);
 
   const loadNotifications = () => {
     const favIds = getFavoriteIds();
@@ -155,7 +157,11 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
 
   const handleToggleWatched = (e: React.MouseEvent, notif: EpisodeNotification) => {
     e.stopPropagation();
+    const wasWatched = notif.isWatched;
     toggleEpisodeWatched(notif.tmdbId || notif.seriesId, notif.seasonNumber, notif.episodeNumber);
+    if (!wasWatched) {
+      setJustChecked(prev => ({ id: notif.id, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
     markNotificationAsRead(notif.id);
     loadNotifications();
   };
@@ -188,7 +194,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
             <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-800/80 bg-[#161616]">
           <div className="flex items-center gap-3">
             <div className="relative p-2 rounded-xl bg-orange-600/10 border border-orange-500/20 text-orange-500">
-              <Bell className="w-5 h-5" />
+              <Bell className="w-5 h-5 pi-site-bell-swing" />
             </div>
             <div>
               <h2 className="text-white font-bold text-base flex items-center gap-2">
@@ -218,9 +224,9 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
         </div>
 
         {/* LISTA DE NOTIFICAÇÕES */}
-        <div className="flex-1 overflow-y-auto divide-y divide-neutral-850 p-2 sm:p-3 space-y-1 scrollbar-thin scrollbar-thumb-neutral-800">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden divide-y divide-neutral-850 p-2 sm:p-3 space-y-1 scrollbar-thin scrollbar-thumb-neutral-800">
           {displayedNotifications.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
+            <div className="pi-site-empty-in flex flex-col items-center justify-center py-12 px-4 text-center">
               <div className="w-12 h-12 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center text-neutral-500 mb-3">
                 <Bell className="w-6 h-6" />
               </div>
@@ -232,7 +238,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
               </p>
             </div>
           ) : (
-            displayedNotifications.map((notif) => (
+            displayedNotifications.map((notif, notifIndex) => (
               <div
                 key={notif.id}
                 tabIndex={0}
@@ -240,7 +246,8 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                 aria-label={`Abrir ${notif.seriesTitle} T${notif.seasonNumber}:E${notif.episodeNumber}`}
                 onClick={() => handleItemClick(notif)}
                 onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); handleItemClick(notif); } }}
-                className="group relative flex items-center gap-3.5 p-3 rounded-2xl transition-all cursor-pointer bg-neutral-900/40 hover:bg-neutral-850 border border-transparent"
+                style={{ '--pi-delay': `${Math.min(notifIndex, 9) * 40}ms` } as React.CSSProperties}
+                className="pi-site-row-in group relative flex items-center gap-3.5 p-3 rounded-2xl transition-all cursor-pointer bg-neutral-900/40 hover:bg-neutral-850 border border-transparent"
               >
                 {/* POSTER / MINIATURA */}
                 <div className="relative w-14 h-20 sm:w-16 sm:h-24 rounded-xl overflow-hidden bg-neutral-950 shrink-0 border border-white/10 shadow-md">
@@ -285,13 +292,15 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
                   <div className="flex items-center gap-3 mt-2">
                     <button
                       onClick={(e) => handleToggleWatched(e, notif)}
-                      className={`text-[11px] font-medium flex items-center gap-1.5 px-2 py-0.8 rounded-md transition-colors cursor-pointer ${
+                      className={`text-[11px] font-medium flex items-center gap-1.5 px-2 py-0.8 rounded-md transition-colors cursor-pointer${justChecked?.id === notif.id ? ' pi-site-chip-pop' : ''} ${
                         notif.isWatched 
                           ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800/40' 
                           : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300'
                       }`}
                     >
-                      <Check className={`w-3 h-3 ${notif.isWatched ? 'text-emerald-400' : 'text-neutral-400'}`} />
+                      <span key={justChecked?.id === notif.id ? justChecked.nonce : 0} className={`inline-flex${justChecked?.id === notif.id ? ' pi-site-check-pop' : ''}`}>
+                        <Check className={`w-3 h-3 ${notif.isWatched ? 'text-emerald-400' : 'text-neutral-400'}`} />
+                      </span>
                       <span>{notif.isWatched ? 'Assistido' : 'Marcar visto'}</span>
                     </button>
 

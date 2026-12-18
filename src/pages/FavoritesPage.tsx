@@ -146,6 +146,26 @@ export function FavoritesPage({
   // Perfil criança: favorito de perfil convertido/adulto não aparece;
   // play passa pelos detalhes (gate de classificação), nunca direto.
   const kidsProfile = useKidsProfile();
+  // Saída animada ao remover: o favorito sai dos dados na hora
+  // (toggleFavorite imediato); só o card fica ~300ms como fantasma
+  // com pi-site-remove-exit, sem segurar a ação nem os outros cards.
+  const [exitingIds, setExitingIds] = useState<ReadonlySet<number>>(new Set());
+  const exitingIdsRef = useRef<ReadonlySet<number>>(new Set());
+  const exitTimersRef = useRef<number[]>([]);
+  useEffect(() => () => { exitTimersRef.current.forEach(t => window.clearTimeout(t)); }, []);
+  // Mantém os fantasmas na posição original quando a lista é
+  // substituída (evento de favoritos / resolução TMDB) durante a saída.
+  const mergeExitingItems = (prev: CatalogItem[], next: CatalogItem[]): CatalogItem[] => {
+    const exiting = exitingIdsRef.current;
+    if (exiting.size === 0) return next;
+    const kept = prev.filter(item => exiting.has(item.id) && !next.some(n => n.id === item.id));
+    if (kept.length === 0) return next;
+    const merged = [...next];
+    for (const item of kept) {
+      merged.splice(Math.min(prev.indexOf(item), merged.length), 0, item);
+    }
+    return merged;
+  };
   const visibleFavoriteItems = filterForKidsProfile<CatalogItem>(favoriteItems, kidsProfile);
 
   // Token de identidade: resolução antiga/lenta não sobrescreve a
@@ -158,7 +178,7 @@ export function FavoritesPage({
       && getFavoriteIds().join(',') === signature;
     resolveFavoriteItems(ids).then(items => {
       if (isCurrent()) {
-        setFavoriteItems(items);
+        setFavoriteItems(prev => mergeExitingItems(prev, items));
         if (trackResolving) setResolving(false);
       }
     }).catch(() => { if (trackResolving && isCurrent()) setResolving(false); });
@@ -176,7 +196,7 @@ export function FavoritesPage({
     const handleFavUpdate = (e: any) => {
       const ids = e.detail || getFavoriteIds();
       setFavoriteIds(ids);
-      setFavoriteItems(getStaticFavoriteItems(ids));
+      setFavoriteItems(prev => mergeExitingItems(prev, getStaticFavoriteItems(ids)));
       resolveFavoritesGuarded(ids);
     };
     window.addEventListener("playinfinity:favorites_updated", handleFavUpdate);
@@ -194,17 +214,34 @@ export function FavoritesPage({
 
   const handleRemoveFavorite = (e: React.MouseEvent, id: number) => {
     e.stopPropagation();
+    if (exitingIdsRef.current.has(id)) return;
+    const nextExiting = new Set(exitingIdsRef.current);
+    nextExiting.add(id);
+    exitingIdsRef.current = nextExiting;
+    setExitingIds(nextExiting);
+    // Ação imediata: dados/nuvem já sem o favorito; o evento mantém
+    // o fantasma via mergeExitingItems até a saída terminar.
     toggleFavorite(id);
-    const updatedIds = getFavoriteIds();
-    setFavoriteIds(updatedIds);
-    setFavoriteItems(prev => prev.filter(item => item.id !== id && item.tmdbId !== id));
+    setFavoriteIds(getFavoriteIds());
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const timer = window.setTimeout(() => {
+      const remaining = new Set(exitingIdsRef.current);
+      remaining.delete(id);
+      exitingIdsRef.current = remaining;
+      setExitingIds(remaining);
+      // Re-favoritado por outra superfície durante a saída: fica.
+      if (!getFavoriteIds().includes(id)) {
+        setFavoriteItems(prev => prev.filter(item => item.id !== id && item.tmdbId !== id));
+      }
+    }, reduced ? 0 : 320);
+    exitTimersRef.current.push(timer);
   };
 
   const seriesCount = visibleFavoriteItems.filter(i => i.type === 'series').length;
   const movieCount = visibleFavoriteItems.filter(i => i.type === 'movie').length;
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-24 text-white">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-24 text-white">
       <div className="max-w-7xl mx-auto w-full">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
           <button 
@@ -246,7 +283,7 @@ export function FavoritesPage({
               onClick={() => setTypeFilter('all')}
               className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
                 typeFilter === 'all'
-                  ? 'bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
+                  ? 'pi-site-chip-pop bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
                   : 'bg-white/5 hover:bg-white/10 text-neutral-300'
               }`}
             >
@@ -256,7 +293,7 @@ export function FavoritesPage({
               onClick={() => setTypeFilter('series')}
               className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
                 typeFilter === 'series'
-                  ? 'bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
+                  ? 'pi-site-chip-pop bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
                   : 'bg-white/5 hover:bg-white/10 text-neutral-300'
               }`}
             >
@@ -266,7 +303,7 @@ export function FavoritesPage({
               onClick={() => setTypeFilter('movies')}
               className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
                 typeFilter === 'movies'
-                  ? 'bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
+                  ? 'pi-site-chip-pop bg-orange-600 text-white shadow-[0_0_12px_rgba(234,88,12,0.4)]'
                   : 'bg-white/5 hover:bg-white/10 text-neutral-300'
               }`}
             >
@@ -277,17 +314,19 @@ export function FavoritesPage({
 
         {filteredItems.length > 0 ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6">
-            {filteredItems.map(item => {
+            {filteredItems.map((item, itemIndex) => {
+              const isExiting = exitingIds.has(item.id);
               const isDead = isMediaConfirmedDead(item);
               const audioLabel = audioBadgeLabel(resolveAudioHint(
                 getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt));
 
               return (
-                <div 
-                  key={item.id} 
-                  tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
+                <div
+                  key={item.id}
+                  style={{ '--pi-delay': `${Math.min(itemIndex, 11) * 35}ms` } as React.CSSProperties}
+                  tabIndex={isExiting ? -1 : 0} role="button" aria-hidden={isExiting || undefined} onClick={() => { if (!isExiting) onItemClick(item.id, item); }}
                   onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick(item.id, item); } }}
-                  className="relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300 group cursor-pointer aspect-[2/3] flex flex-col justify-between"
+                  className={`pi-site-card-in${isExiting ? ' pi-site-remove-exit' : ''} relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 hover:shadow-[0_0_25px_rgba(234,88,12,0.25)] transition-all duration-300 group cursor-pointer aspect-[2/3] flex flex-col justify-between`}
                 >
                   <img 
                     src={item.posterUrl || item.imageUrl} 
@@ -317,19 +356,21 @@ export function FavoritesPage({
 
                     {/* Botão Remover dos Favoritos */}
                     <button
+                      disabled={isExiting}
                       onClick={(e) => handleRemoveFavorite(e, item.id)}
                       className="p-2 rounded-full bg-black/70 hover:bg-red-600/80 text-orange-500 hover:text-white backdrop-blur-md transition-all border border-white/10 shadow-md cursor-pointer"
                       title="Remover dos favoritos"
                     >
-                      <BookmarkCheck className="w-4 h-4 fill-current" />
+                      <BookmarkCheck className={`w-4 h-4 fill-current${isExiting ? ' pi-site-fav-pop' : ''}`} />
                     </button>
                   </div>
 
                   {/* Play Overlay */}
                   <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none z-10 pointer-events-none">
                     <div 
-                      tabIndex={0} role="button" onClick={(e) => {
+                      tabIndex={isExiting ? -1 : 0} role="button" onClick={(e) => {
                         e.stopPropagation();
+                        if (isExiting) return;
                         // Morto confirmado: play direto só gerava erro;
                         // abre detalhes (estado honesto + alternativas).
                         if (kidsProfile || isDead) { onItemClick(item.id, item); return; }
@@ -371,12 +412,19 @@ export function FavoritesPage({
             })}
           </div>
         ) : resolving && favoriteIds.length > 0 ? (
-          <div className="flex flex-col items-center justify-center py-20 text-neutral-400" role="status">
-            <Loader2 className="w-10 h-10 animate-spin text-orange-500 mb-4" />
-            <p className="text-sm font-semibold">Carregando seus favoritos…</p>
+          <div className="text-neutral-400" role="status">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6" aria-hidden="true">
+              {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(i => (
+                <div key={i} className="aspect-[2/3] rounded-2xl bg-white/5 pi-site-skeleton" />
+              ))}
+            </div>
+            <p className="flex items-center justify-center gap-2 text-sm font-semibold mt-6">
+              <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
+              Carregando seus favoritos…
+            </p>
           </div>
         ) : (
-          <div className="bg-[#121212] border border-white/5 rounded-3xl p-12 text-center my-6 flex flex-col items-center">
+          <div className="pi-site-empty-in bg-[#121212] border border-white/5 rounded-3xl p-12 text-center my-6 flex flex-col items-center">
             <Bookmark className="w-16 h-16 text-neutral-600 mb-4" />
             <h3 className="text-xl font-bold text-white mb-2">Nenhum favorito encontrado</h3>
             <p className="text-sm text-neutral-400 max-w-md mb-6 leading-relaxed">

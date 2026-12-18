@@ -99,9 +99,11 @@ test('NotificationModal nao marca lido se fechar antes dos 500ms', () => {
   assert.match(src, /group-focus-visible:opacity-100/, 'icone play visivel no foco de teclado');
 });
 
-test('ConfirmModal usa o conjunto de entrada definido (sem classe orfa)', () => {
+test('ConfirmModal entra e sai com animacao do admin (sem classe orfa)', () => {
   const src = read('src/components/ConfirmModal.tsx');
-  assert.match(src, /animate-in zoom-in-95 duration-200 motion-reduce:animate-none/);
+  assert.match(src, /pi-admin-modal-in/);
+  assert.match(src, /pi-admin-modal-out/);
+  assert.match(src, /motion-reduce:animate-none/);
 });
 
 test('CustomDatePicker nao paga blur sobre fundo opaco', () => {

@@ -223,6 +223,16 @@ export function AdminPage({ onBack }: AdminPageProps) {
   const [recentlyExtended, setRecentlyExtended] = useState<{ id: string; label: string; at: number } | null>(null);
   const [actionSuccessToast, setActionSuccessToast] = useState<string | null>(null);
   const [actionErrorToast, setActionErrorToast] = useState<string | null>(null);
+  const [toastLeaving, setToastLeaving] = useState<"success" | "error" | null>(null);
+  const [closingModal, setClosingModal] = useState<"viewers" | "revoke" | null>(null);
+  const closeAdminModal = (which: "viewers" | "revoke") => {
+    setClosingModal(which);
+    setTimeout(() => {
+      if (which === "viewers") setShowActiveViewersModal(false);
+      else setConfirmRevokeUser(null);
+      setClosingModal(null);
+    }, 180);
+  };
 
   // Estado do Modal de Usuários Assistindo Agora
   const [showActiveViewersModal, setShowActiveViewersModal] = useState(false);
@@ -261,12 +271,16 @@ export function AdminPage({ onBack }: AdminPageProps) {
   // Edição de cliente + histórico manual (controller da Fase 3): estado e
   // handlers em useAdminEditUser; toasts e recarga da lista seguem no pai.
   const showActionSuccessToast = (message: string, durationMs: number) => {
+    setToastLeaving(null);
     setActionSuccessToast(message);
-    setTimeout(() => setActionSuccessToast(null), durationMs);
+    setTimeout(() => setToastLeaving("success"), Math.max(0, durationMs - 200));
+    setTimeout(() => { setActionSuccessToast(null); setToastLeaving(null); }, durationMs);
   };
   const showActionErrorToast = (message: string, durationMs: number) => {
+    setToastLeaving(null);
     setActionErrorToast(message);
-    setTimeout(() => setActionErrorToast(null), durationMs);
+    setTimeout(() => setToastLeaving("error"), Math.max(0, durationMs - 200));
+    setTimeout(() => { setActionErrorToast(null); setToastLeaving(null); }, durationMs);
   };
   const editUserController = useAdminEditUser({
     onUsersChanged: loadStats,
@@ -431,14 +445,12 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
       setRecentlyExtended({ id: client.id, label: durationLabel, at: Date.now() });
       setTimeout(() => setRecentlyExtended((prev) => (prev?.id === client.id ? null : prev)), 1500);
-      setActionSuccessToast(`Acesso de "${client.name || client.email}" renovado manualmente por mais ${durationLabel}!`);
-      setTimeout(() => setActionSuccessToast(null), 4000);
+      showActionSuccessToast(`Acesso de "${client.name || client.email}" renovado manualmente por mais ${durationLabel}!`, 4000);
 
       await loadStats();
     } catch (err: any) {
       console.error("Erro ao renovar tempo:", err);
-      setActionErrorToast(getFriendlyErrorMessage(err, "Erro ao renovar tempo de acesso."));
-      setTimeout(() => setActionErrorToast(null), 5000);
+      showActionErrorToast(getFriendlyErrorMessage(err, "Erro ao renovar tempo de acesso."), 5000);
     } finally {
       setQuickExtendLoadingId(null);
     }
@@ -460,13 +472,13 @@ export function AdminPage({ onBack }: AdminPageProps) {
     <div className="min-h-screen bg-[#0a0a0a] pb-10 sm:pb-16 pt-[calc(var(--pi-safe-top)+5rem)] px-4 sm:px-8 relative">
       {/* Toast de Notificação de Renovação / Ação */}
       {actionSuccessToast && (
-        <div className="fixed top-6 right-6 z-50 p-4 bg-emerald-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-emerald-500/40 flex items-center gap-3 pi-admin-toast-in border border-emerald-400/30">
+        <div className={`fixed top-6 right-6 z-50 p-4 bg-emerald-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-emerald-500/40 flex items-center gap-3 ${toastLeaving === "success" ? "pi-admin-toast-out" : "pi-admin-toast-in"} border border-emerald-400/30`}>
           <CheckCircle2 className="w-5 h-5 text-white shrink-0" />
           <span>{actionSuccessToast}</span>
         </div>
       )}
       {actionErrorToast && (
-        <div className="fixed top-6 right-6 z-50 p-4 bg-red-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-red-500/40 flex items-center gap-3 pi-admin-toast-error border border-red-400/30">
+        <div className={`fixed top-6 right-6 z-50 p-4 bg-red-600 text-white font-bold text-sm rounded-2xl shadow-2xl shadow-red-500/40 flex items-center gap-3 ${toastLeaving === "error" ? "pi-admin-toast-out" : "pi-admin-toast-error"} border border-red-400/30`}>
           <AlertTriangle className="w-5 h-5 text-white shrink-0" />
           <span>{actionErrorToast}</span>
         </div>
@@ -516,7 +528,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("users")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer w-full ${
               adminSection === "users"
-                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -534,7 +546,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("blocks")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer w-full ${
               adminSection === "blocks"
-                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -549,7 +561,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("deploy")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
               adminSection === "deploy"
-                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -565,7 +577,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("health")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
               adminSection === "health"
-                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -579,7 +591,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("bugs")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
               adminSection === "bugs"
-                ? "bg-red-600 text-white shadow-lg shadow-red-600/30"
+                ? "bg-red-600 text-white shadow-lg shadow-red-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -593,7 +605,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("channels")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
               adminSection === "channels"
-                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -608,7 +620,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             onClick={() => setAdminSection("push")}
             className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
               adminSection === "push"
-                ? "bg-purple-600 text-white shadow-lg shadow-purple-600/30"
+                ? "bg-purple-600 text-white shadow-lg shadow-purple-600/30 pi-admin-tab-pop"
                 : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
             }`}
           >
@@ -708,11 +720,11 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
       {/* Modal de Usuários Assistindo Agora (Apenas Nome e Bolinha Verde) */}
       {showActiveViewersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative pi-admin-modal-in">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md ${closingModal === "viewers" ? "pi-admin-backdrop-out" : "animate-fade-in"}`}>
+          <div className={`bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative ${closingModal === "viewers" ? "pi-admin-modal-out" : "pi-admin-modal-in"}`}>
             <button
               type="button"
-              onClick={() => setShowActiveViewersModal(false)}
+              onClick={() => closeAdminModal("viewers")}
               className="absolute top-5 right-5 p-2 text-white/40 hover:text-white hover:bg-white/10 rounded-full transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
@@ -744,7 +756,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
                 if (activeUsers.length === 0) {
                   return (
-                    <div className="text-center py-8 text-white/40 text-sm">
+                    <div className="text-center py-8 text-white/40 text-sm pi-admin-empty-in">
                       Nenhum usuário assistindo no momento.
                     </div>
                   );
@@ -782,7 +794,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
             <div className="mt-6 pt-4 border-t border-white/5 flex justify-end">
               <button
                 type="button"
-                onClick={() => setShowActiveViewersModal(false)}
+                onClick={() => closeAdminModal("viewers")}
                 className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-bold text-sm transition-all cursor-pointer"
               >
                 Fechar
@@ -796,11 +808,11 @@ export function AdminPage({ onBack }: AdminPageProps) {
       {isAdmin && <AdminMascotWidget onSelectSection={setAdminSection} />}
 
       {confirmRevokeUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative pi-admin-modal-in">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md ${closingModal === "revoke" ? "pi-admin-backdrop-out" : "animate-fade-in"}`}>
+          <div className={`bg-[#1c1c1e] border border-white/10 rounded-[28px] p-6 sm:p-8 max-w-md w-full shadow-2xl relative ${closingModal === "revoke" ? "pi-admin-modal-out" : "pi-admin-modal-in"}`}>
             <button
               type="button"
-              onClick={() => setConfirmRevokeUser(null)}
+              onClick={() => closeAdminModal("revoke")}
               className="absolute top-5 right-5 p-2 text-white/40 hover:text-white hover:bg-white/10 rounded-full transition-colors"
             >
               <X className="w-5 h-5" />
@@ -825,14 +837,14 @@ export function AdminPage({ onBack }: AdminPageProps) {
             <div className="flex items-center justify-end gap-3 pt-4 border-t border-white/5">
               <button
                 type="button"
-                onClick={() => setConfirmRevokeUser(null)}
+                onClick={() => closeAdminModal("revoke")}
                 className="px-5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-sm font-semibold transition-colors"
               >
                 Cancelar
               </button>
               <button
                 type="button"
-                onClick={confirmRevokeAction}
+                onClick={() => { void confirmRevokeAction(); closeAdminModal("revoke"); }}
                 className="px-6 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-bold transition-all shadow-lg shadow-red-600/30 flex items-center gap-2"
               >
                 Sim, Revogar Acesso

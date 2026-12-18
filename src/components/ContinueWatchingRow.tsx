@@ -380,6 +380,8 @@ interface ContinueWatchingRowProps {
   /** Menu do card: marcar episódio como assistido (padrão watchedEpisodes). */
   onMarkWatched?: (item: ContinueWatchingItem) => void;
   onPosterError: (e: React.SyntheticEvent<HTMLImageElement, Event>, fallbackUrl?: string) => void;
+  /** Stagger de entrada da fileira (teto aplicado aqui: 300ms). */
+  entranceDelayMs?: number;
 }
 
 function ContinueWatchingRowInner({
@@ -390,7 +392,34 @@ function ContinueWatchingRowInner({
   onRemoveItem,
   onMarkWatched,
   onPosterError,
+  entranceDelayMs = 0,
 }: ContinueWatchingRowProps) {
+  // Entrada animada só na primeira montagem com itens: sync/remoção
+  // depois não refaz o stagger nos cards que sobraram (idx muda).
+  const [animateEntrance, setAnimateEntrance] = useState(true);
+  const entranceStartedRef = useRef(false);
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    if (!hasItems || entranceStartedRef.current) return;
+    entranceStartedRef.current = true;
+    const timer = setTimeout(() => setAnimateEntrance(false), 950);
+    return () => clearTimeout(timer);
+  }, [hasItems]);
+  // Fantasma de saída da remoção: a ação roda na hora (onRemoveItem
+  // imediato) e uma cópia fixa do card só acompanha visualmente.
+  const [exitGhosts, setExitGhosts] = useState<Array<{
+    id: number;
+    item: ContinueWatchingItem;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }>>([]);
+  const exitGhostSeqRef = useRef(0);
+  const exitGhostTimersRef = useRef<number[]>([]);
+  useEffect(() => () => {
+    exitGhostTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+  }, []);
   // Menu ⋮ em portal (fixed): dentro do card ele era cortado pelo
   // overflow-hidden — ver continueWatchingMenuPosition.
   const [openMenu, setOpenMenu] = useState<{
@@ -639,10 +668,67 @@ function ContinueWatchingRowInner({
     playItem(item, item.isNextEpisode ? 0 : item.currentTime);
   };
 
-  if (!items.length) return null;
+  const handleRemoveWithGhost = (e: React.MouseEvent | React.TouchEvent, item: ContinueWatchingItem) => {
+    // Captura a posição do card ANTES de fechar o menu/remover: o
+    // fantasma é só visual (pointer-events none via classe), a
+    // remoção em si não espera animação nenhuma.
+    const cardEl = menuAnchorRef.current?.closest<HTMLElement>("[data-cw-card]");
+    const rect = cardEl?.getBoundingClientRect();
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    closeMenu();
+    onRemoveItem(e, item);
+    if (!rect || reducedMotion || rect.bottom < 0 || rect.top > window.innerHeight) return;
+    const ghostId = ++exitGhostSeqRef.current;
+    setExitGhosts((prev) => [...prev, {
+      id: ghostId,
+      item,
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    }]);
+    const timer = window.setTimeout(() => {
+      setExitGhosts((prev) => prev.filter((ghost) => ghost.id !== ghostId));
+    }, 360);
+    exitGhostTimersRef.current.push(timer);
+  };
+
+  const exitGhostPortals = exitGhosts.map((ghost) => createPortal(
+    <div
+      key={`cw-exit-${ghost.id}`}
+      aria-hidden="true"
+      style={{ left: ghost.left, top: ghost.top, width: ghost.width, height: ghost.height }}
+      className="pi-site-remove-exit fixed z-[70] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80"
+    >
+      <img
+        src={resizeTmdbImageUrl(ghost.item.imageUrl, "w780")}
+        alt=""
+        className="w-full h-full object-cover"
+        decoding="async"
+        onError={(e) => onPosterError(e, ghost.item.backdropUrl)}
+      />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
+      <div className="absolute bottom-3 left-3 right-3 sm:bottom-4 sm:left-4 sm:right-4">
+        <h3 className="font-bold text-white text-sm sm:text-base md:text-lg drop-shadow-md truncate">
+          {ghost.item.title}
+        </h3>
+        {ghost.item.episode && (
+          <p className="text-neutral-300 text-xs mt-0.5 drop-shadow-md truncate">{ghost.item.episode}</p>
+        )}
+      </div>
+    </div>,
+    document.body,
+  ));
+
+  // Último card removido: só o fantasma termina a saída, sem segurar
+  // cabeçalho/fileira vazia na página.
+  if (!items.length) return exitGhostPortals.length ? <>{exitGhostPortals}</> : null;
 
   return (
-    <section className="relative group/row my-4 sm:my-6">
+    <section
+      className={`relative group/row my-4 sm:my-6 ${animateEntrance ? "pi-site-row-in" : ""}`}
+      style={animateEntrance ? ({ "--pi-delay": `${Math.min(300, Math.max(0, entranceDelayMs))}ms` } as React.CSSProperties) : undefined}
+    >
       {/* Cabeçalho da Seção com Título e Botões Redondos de Navegação (Padrão Netflix) */}
       <div className="flex items-center justify-between mb-3 sm:mb-4 pl-2 pr-4 sm:pr-6">
         <h2 className="text-xl md:text-2xl font-bold text-white border-l-4 border-orange-500 pl-2">
@@ -709,6 +795,8 @@ function ContinueWatchingRowInner({
             tabIndex={0}
             role="button"
             data-tv-focusable="true"
+            data-cw-card="true"
+            style={animateEntrance && idx < 8 ? ({ "--pi-delay": `${Math.min(280, idx * 40)}ms` } as React.CSSProperties) : undefined}
             onFocus={(e) => {
               const el = e.currentTarget;
               // Idem ContentRow: TV rola pelo motor espacial; clique/
@@ -728,7 +816,7 @@ function ContinueWatchingRowInner({
                 handleCardClick(item);
               }
             }}
-            className="snap-start shrink-0 relative group cursor-pointer w-[270px] sm:w-[300px] md:w-[320px] h-[155px] sm:h-[170px] md:h-[180px] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80 hover:border-orange-500/60 transition-all outline-none"
+            className={`snap-start shrink-0 relative group cursor-pointer w-[270px] sm:w-[300px] md:w-[320px] h-[155px] sm:h-[170px] md:h-[180px] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80 hover:border-orange-500/60 transition-all outline-none ${animateEntrance && idx < 8 ? "pi-site-card-in" : ""}`}
           >
             <img
               src={resizeTmdbImageUrl(item.imageUrl, "w780")}
@@ -841,7 +929,7 @@ function ContinueWatchingRowInner({
             maxWidth: "calc(100vw - 16px)",
             maxHeight: openMenu.maxHeight,
           }}
-          className="fixed z-[80] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
+          className="pi-site-content-in fixed z-[80] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
         >
           {onItemClick && (
             <button
@@ -882,7 +970,7 @@ function ContinueWatchingRowInner({
             type="button"
             role="menuitem"
             aria-label={`Remover ${openMenu.item.title} do Continue Assistindo`}
-            onClick={(e) => { const item = openMenu.item; closeMenu(); onRemoveItem(e, item); }}
+            onClick={(e) => handleRemoveWithGhost(e, openMenu.item)}
             className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 py-1.5 text-left leading-tight text-red-300 hover:bg-red-500/15 focus-visible:bg-red-500/15 cursor-pointer"
           >
             <Trash2 className="w-4 h-4 shrink-0" /> Remover do Continue Assistindo
@@ -890,6 +978,7 @@ function ContinueWatchingRowInner({
         </div>,
         document.body,
       )}
+      {exitGhostPortals}
     </section>
   );
 }

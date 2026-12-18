@@ -1097,7 +1097,7 @@ export function AdminLiveChannels() {
           <span>Carregando canais e configurações de nuvem...</span>
         </div>
       ) : filteredChannels.length === 0 ? (
-        <div className="p-8 text-center border border-dashed border-white/10 rounded-2xl bg-white/[0.02] text-white/40 text-sm">
+        <div className="p-8 text-center border border-dashed border-white/10 rounded-2xl bg-white/[0.02] text-white/40 text-sm pi-admin-empty-in">
           Nenhum canal encontrado com os filtros selecionados.
         </div>
       ) : !isDesktop ? (

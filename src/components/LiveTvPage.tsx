@@ -67,6 +67,8 @@ interface LiveChannelItemProps {
   onDelete: (channelId: string, e: React.MouseEvent) => void;
   /** Perfil criança não edita/exclui canais (nem os oficiais). */
   canManage?: boolean;
+  /** Posição na grade/lista p/ stagger de entrada (teto no estilo). */
+  index?: number;
 }
 
 const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
@@ -77,12 +79,14 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
   onEdit,
   onDelete,
   canManage = true,
+  index = 0,
 }: LiveChannelItemProps) {
   return (
     <div
       tabIndex={0} role="button" onClick={() => onPlay(channel)}
       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onPlay(channel); } }}
-      className="group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-3.5 transition-all duration-200 flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden shadow-sm active:scale-[0.99]"
+      style={{ ["--pi-delay" as any]: `${Math.min(index, 8) * 35}ms` }}
+      className="pi-site-card-in group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-3.5 transition-all duration-200 flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden shadow-sm active:scale-[0.99]"
     >
       <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1">
         {/* Logo */}
@@ -128,7 +132,7 @@ const LiveChannelListItem = React.memo(function LiveChannelListItemInner({
           }`}
           title={isFav ? 'Remover dos favoritos' : 'Favoritar canal'}
         >
-          <Star className={`w-4 h-4 ${isFav ? 'fill-yellow-400' : ''}`} />
+          <Star key={isFav ? 'fav' : 'unfav'} className={`w-4 h-4 ${isFav ? 'fill-yellow-400 pi-site-fav-pop' : ''}`} />
         </button>
 
         {canManage && (
@@ -175,12 +179,14 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
   onEdit,
   onDelete,
   canManage = true,
+  index = 0,
 }: LiveChannelItemProps) {
   return (
     <div
       tabIndex={0} role="button" onClick={() => onPlay(channel)}
       onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onPlay(channel); } }}
-      className="group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 transition-all duration-300 hover:shadow-xl hover:shadow-orange-600/10 flex flex-col justify-between cursor-pointer overflow-hidden active:scale-[0.98] min-w-0"
+      style={{ ["--pi-delay" as any]: `${Math.min(index, 8) * 35}ms` }}
+      className="pi-site-card-in group relative bg-neutral-900/60 hover:bg-neutral-900 border border-white/5 hover:border-orange-500/40 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 transition-all duration-300 hover:shadow-xl hover:shadow-orange-600/10 flex flex-col justify-between cursor-pointer overflow-hidden active:scale-[0.98] min-w-0"
     >
       {/* Efeito sutil ao passar o mouse */}
       <div className="absolute inset-0 bg-gradient-to-t from-orange-600/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" />
@@ -211,7 +217,7 @@ const LiveChannelGridCard = React.memo(function LiveChannelGridCardInner({
               }`}
               title={isFav ? 'Remover dos favoritos' : 'Favoritar canal'}
             >
-              <Star className={`w-4 h-4 ${isFav ? 'fill-yellow-400' : ''}`} />
+              <Star key={isFav ? 'fav' : 'unfav'} className={`w-4 h-4 ${isFav ? 'fill-yellow-400 pi-site-fav-pop' : ''}`} />
             </button>
 
             {canManage && channel.isCustom && (
@@ -551,13 +557,19 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   };
 
   const [toastMsg, setToastMsg] = useState<string>('');
+  const [toastLeaving, setToastLeaving] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Timer unico: toast novo cancela o prazo do anterior (antes o
-  // primeiro apagava o segundo no meio).
+  // primeiro apagava o segundo no meio). Saída animada nos 200ms
+  // finais, sem mudar o tempo total exibido.
   const showToast = (msg: string, ms: number) => {
     setToastMsg(msg);
+    setToastLeaving(false);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastMsg(''), ms);
+    if (toastLeaveTimerRef.current) clearTimeout(toastLeaveTimerRef.current);
+    toastLeaveTimerRef.current = setTimeout(() => setToastLeaving(true), Math.max(0, ms - 200));
+    toastTimerRef.current = setTimeout(() => { setToastMsg(''); setToastLeaving(false); }, ms);
   };
 
   const customChannelsCount = useMemo(() => {
@@ -584,18 +596,18 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
   }, [refreshChannels, onCloseActiveChannel, kidsProfile]);
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white pt-[calc(var(--pi-safe-top)+3.5rem)] sm:pt-[calc(var(--pi-safe-top)+5rem)] pb-28 md:pb-16 px-3 sm:px-4 md:px-8 max-w-7xl mx-auto w-full overflow-x-hidden">
+    <div className="pi-site-page-in min-h-screen bg-[#0a0a0a] text-white pt-[calc(var(--pi-safe-top)+3.5rem)] sm:pt-[calc(var(--pi-safe-top)+5rem)] pb-28 md:pb-16 px-3 sm:px-4 md:px-8 max-w-7xl mx-auto w-full overflow-x-hidden">
       {catalogueError && <p role="alert" className="text-amber-300 text-sm py-2">{catalogueError}</p>}
       {/* Toast de Notificação / Feedback de Ação */}
       {toastMsg && (
-        <div className="fixed top-16 sm:top-20 left-1/2 -translate-x-1/2 z-50 bg-emerald-600/95 text-white px-4 py-2 rounded-full shadow-2xl border border-emerald-400/40 flex items-center gap-2 text-xs font-bold animate-in fade-in slide-in-from-top-3 duration-200">
-          <Check className="w-3.5 h-3.5" />
+        <div className={`fixed top-16 sm:top-20 left-1/2 -translate-x-1/2 z-50 bg-emerald-600/95 text-white px-4 py-2 rounded-full shadow-2xl border border-emerald-400/40 flex items-center gap-2 text-xs font-bold ${toastLeaving ? 'pi-site-toast-out' : 'animate-in fade-in slide-in-from-top-3 duration-200'}`}>
+          <Check className="pi-site-check-pop w-3.5 h-3.5" />
           <span>{toastMsg}</span>
         </div>
       )}
       {/* BANNER PRINCIPAL HERO: AO VIVO */}
       {heroChannel && (
-        <div className="relative rounded-2xl sm:rounded-3xl overflow-hidden border border-white/10 mb-6 sm:mb-10 shadow-[0_15px_35px_rgba(0,0,0,0.8)] bg-neutral-950">
+        <div className="pi-site-hero-in relative rounded-2xl sm:rounded-3xl overflow-hidden border border-white/10 mb-6 sm:mb-10 shadow-[0_15px_35px_rgba(0,0,0,0.8)] bg-neutral-950">
           <div className="absolute inset-0 bg-gradient-to-r from-black via-black/85 to-transparent z-10"></div>
           
           {/* Fundo decorativo sutil */}
@@ -665,7 +677,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       )}
 
       {/* BARRA DE PESQUISA & GERENCIADOR */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 sm:gap-4 mb-5 sm:mb-8">
+      <div className="pi-site-row-in flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 sm:gap-4 mb-5 sm:mb-8">
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -734,7 +746,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               onClick={() => toggleViewMode('grid')}
               className={`p-2 sm:p-2.5 rounded-lg sm:rounded-xl transition-all cursor-pointer min-h-[38px] min-w-[38px] flex items-center justify-center ${
                 viewMode === 'grid' 
-                  ? 'bg-orange-600 text-white shadow-md shadow-orange-600/30' 
+                  ? 'pi-site-chip-pop bg-orange-600 text-white shadow-md shadow-orange-600/30' 
                   : 'text-neutral-400 hover:text-white'
               }`}
               title="Visualização em Grade"
@@ -745,7 +757,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               onClick={() => toggleViewMode('list')}
               className={`p-2 sm:p-2.5 rounded-lg sm:rounded-xl transition-all cursor-pointer min-h-[38px] min-w-[38px] flex items-center justify-center ${
                 viewMode === 'list' 
-                  ? 'bg-orange-600 text-white shadow-md shadow-orange-600/30' 
+                  ? 'pi-site-chip-pop bg-orange-600 text-white shadow-md shadow-orange-600/30' 
                   : 'text-neutral-400 hover:text-white'
               }`}
               title="Visualização em Lista (Otimizada para celular)"
@@ -829,7 +841,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       )}
 
       {/* CHIPS DE CATEGORIAS (Scroll fluido com espaço seguro para foco e contornos) */}
-      <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto pt-3 pb-4 mb-4 sm:mb-6 scrollbar-none -mx-3 px-3 sm:mx-0 sm:px-2">
+      <div className="pi-site-row-in flex items-center gap-1.5 sm:gap-2 overflow-x-auto pt-3 pb-4 mb-4 sm:mb-6 scrollbar-none -mx-3 px-3 sm:mx-0 sm:px-2">
         {/* Chips de importação removidos */}
 
         {categories.map((cat) => {
@@ -840,7 +852,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
               onClick={() => setSelectedCategory(cat.id)}
               className={`flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-1.5 sm:py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 border ${
                 isActive
-                  ? 'bg-orange-600 text-white border-orange-500 shadow-md shadow-orange-600/30'
+                  ? 'pi-site-chip-pop bg-orange-600 text-white border-orange-500 shadow-md shadow-orange-600/30'
                   : 'bg-neutral-900/80 hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 border-white/5'
               }`}
             >
@@ -858,7 +870,7 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
 
       {/* GRADE OU LISTA DE CANAIS */}
       {filteredChannels.length === 0 ? (
-        <div className="flex flex-col items-center justify-center py-16 sm:py-20 text-center bg-neutral-950/50 rounded-2xl sm:rounded-3xl border border-white/5 p-6 sm:p-8">
+        <div className="pi-site-empty-in flex flex-col items-center justify-center py-16 sm:py-20 text-center bg-neutral-950/50 rounded-2xl sm:rounded-3xl border border-white/5 p-6 sm:p-8">
           <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-orange-600/10 border border-orange-500/30 flex items-center justify-center mb-4 text-orange-500">
             <Tv className="w-7 h-7 sm:w-8 sm:h-8" />
           </div>
@@ -882,9 +894,10 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       ) : viewMode === 'list' ? (
         /* VISUALIZAÇÃO EM LISTA (EXTREMAMENTE RÁPIDA E ERGONÔMICA NO CELULAR) */
         <div className="space-y-2 sm:space-y-2.5">
-          {filteredChannels.slice(0, visibleCount).map((channel) => (
+          {filteredChannels.slice(0, visibleCount).map((channel, idx) => (
             <LiveChannelListItem
               key={channel.id}
+              index={idx}
               channel={channel}
               isFav={favoriteIdSet.has(channel.id)}
               onPlay={handlePlayChannel}
@@ -898,9 +911,10 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
       ) : (
         /* VISUALIZAÇÃO EM GRADE (2 COLUNAS NO CELULAR, 3-4 NO DESKTOP) */
         <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4 md:gap-5">
-          {filteredChannels.slice(0, visibleCount).map((channel) => (
+          {filteredChannels.slice(0, visibleCount).map((channel, idx) => (
             <LiveChannelGridCard
               key={channel.id}
+              index={idx}
               channel={channel}
               isFav={favoriteIdSet.has(channel.id)}
               onPlay={handlePlayChannel}

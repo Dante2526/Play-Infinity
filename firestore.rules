@@ -223,7 +223,7 @@ service cloud.firestore {
 
     function isValidPartyState(s) {
       return s is map
-        && s.keys().hasOnly(["rev", "paused", "positionSec", "durationSec", "season", "episode", "serverKey", "playbackRate", "updatedAtMs"])
+        && s.keys().hasOnly(["rev", "paused", "positionSec", "durationSec", "season", "episode", "serverKey", "playbackRate", "buffering", "updatedAtMs"])
         && s.rev is int && s.rev >= 1
         && s.paused is bool
         && s.positionSec is number && s.positionSec >= 0 && s.positionSec <= 86400
@@ -233,6 +233,7 @@ service cloud.firestore {
         && s.serverKey is string && s.serverKey.size() <= 64
         && (s.serverKey == "" || s.serverKey.matches('^srv_[a-z0-9_]+$'))
         && (!("playbackRate" in s) || (s.playbackRate is number && s.playbackRate >= 0.5 && s.playbackRate <= 2))
+        && (!("buffering" in s) || s.buffering is bool)
         && s.updatedAtMs is number && s.updatedAtMs >= 0;
     }
 

@@ -610,14 +610,14 @@ export function UserProfilePage({
   );
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-24 text-white">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-24 text-white">
       <div className="max-w-4xl mx-auto w-full">
         <h1 className="text-3xl md:text-5xl font-black text-white tracking-tighter mb-8 uppercase text-center md:text-left">
           Meu Perfil
         </h1>
         
         {/* Card do Usuário */}
-        <div className="bg-[#111111] border border-white/5 rounded-3xl p-6 md:p-8 mb-8 flex flex-col md:flex-row items-center md:items-start gap-6 md:gap-8 shadow-xl relative overflow-hidden">
+        <div className="pi-site-hero-in bg-[#111111] border border-white/5 rounded-3xl p-6 md:p-8 mb-8 flex flex-col md:flex-row items-center md:items-start gap-6 md:gap-8 shadow-xl relative overflow-hidden">
           {/* Decorative glow */}
           <div className="absolute -top-32 -right-32 w-96 h-96 bg-orange-600/10 rounded-full blur-[100px] pointer-events-none"></div>
           
@@ -626,7 +626,7 @@ export function UserProfilePage({
             className="group relative w-24 h-24 md:w-32 md:h-32 rounded-full border-[4px] border-[#0a0a0a] flex items-center justify-center shadow-[0_0_30px_rgba(234,88,12,0.6)] shrink-0 overflow-hidden transition-transform hover:scale-105 bg-gradient-to-tr from-orange-600 to-orange-400"
           >
             {userAvatar ? (
-              <img src={userAvatar} alt={userName} className="w-full h-full object-cover" />
+              <img key={userAvatar} src={userAvatar} alt={userName} className="pi-site-content-in w-full h-full object-cover" />
             ) : (
               <span className="font-black text-4xl md:text-5xl text-white">{userInitial}</span>
             )}
@@ -779,7 +779,7 @@ export function UserProfilePage({
 
         {/* CARD INDIQUE UM AMIGO */}
         {userReferralCode && (
-          <div className="bg-gradient-to-br from-orange-600/15 via-[#161616] to-[#111111] border border-orange-500/25 rounded-2xl sm:rounded-3xl p-4 sm:p-6 md:p-8 mb-8 shadow-xl relative overflow-hidden w-full min-w-0">
+          <div className="pi-site-row-in bg-gradient-to-br from-orange-600/15 via-[#161616] to-[#111111] border border-orange-500/25 rounded-2xl sm:rounded-3xl p-4 sm:p-6 md:p-8 mb-8 shadow-xl relative overflow-hidden w-full min-w-0">
             <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-5 sm:gap-6 w-full min-w-0">
               <div className="flex-1 min-w-0 w-full">
                 <div className="flex items-center gap-2 mb-2 flex-wrap">
@@ -817,7 +817,7 @@ export function UserProfilePage({
                     >
                       {isCopiedRef ? (
                         <>
-                          <Check className="w-4 h-4 text-white" />
+                          <Check className="pi-site-check-pop w-4 h-4 text-white" />
                           <span>Copiado!</span>
                         </>
                       ) : (
@@ -852,7 +852,7 @@ export function UserProfilePage({
         <AccessibilitySettingsSection />
 
         {/* PRÉVIA DOS FAVORITOS NO PERFIL */}
-        <div className="mb-10">
+        <div className="pi-site-row-in mb-10">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-xl font-bold text-white pl-3 border-l-4 border-orange-500 flex items-center gap-2">
               <Bookmark className="w-4 h-4 text-orange-500" />
@@ -874,14 +874,15 @@ export function UserProfilePage({
 
           {visibleFavoriteItems.length > 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-              {visibleFavoriteItems.slice(0, 4).map(item => (
+              {visibleFavoriteItems.slice(0, 4).map((item, idx) => (
                 <div 
-                  key={item.id} 
+                  key={item.id}
+                  style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }} 
                   tabIndex={0}
                   role="button"
                   onClick={() => onItemClick?.(item.id, item)}
                   onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onItemClick?.(item.id, item); } }}
-                  className="relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 transition-all duration-300 group cursor-pointer aspect-[2/3]"
+                  className="pi-site-card-in relative rounded-2xl overflow-hidden bg-[#121212] border border-neutral-800 hover:border-orange-500/50 transition-all duration-300 group cursor-pointer aspect-[2/3]"
                 >
                   <img 
                     src={item.posterUrl || item.imageUrl} 
@@ -937,7 +938,7 @@ export function UserProfilePage({
               ))}
             </div>
           ) : (
-            <div className="bg-[#111111] border border-white/5 rounded-2xl p-6 text-center text-neutral-500">
+            <div className="pi-site-empty-in bg-[#111111] border border-white/5 rounded-2xl p-6 text-center text-neutral-500">
               <p className="text-sm">Você ainda não possui títulos nos favoritos.</p>
               <button 
                 onClick={() => onNavigate('home')} 
@@ -993,8 +994,9 @@ export function UserProfilePage({
             <div
               tabIndex={0}
               role="button"
-              onClick={item.onClick} 
-              className="bg-white/5 hover:bg-white/10 border border-white/5 rounded-2xl p-4 sm:p-5 flex items-center justify-between cursor-pointer transition-colors group"
+              onClick={item.onClick}
+              style={{ ["--pi-delay" as any]: `${Math.min(i, 8) * 35}ms` }}
+              className="pi-site-card-in bg-white/5 hover:bg-white/10 border border-white/5 rounded-2xl p-4 sm:p-5 flex items-center justify-between cursor-pointer transition-colors group"
             >
               <div className="flex items-center gap-4">
                 <div className="p-2.5 rounded-xl bg-black/40 border border-white/5 shrink-0">
@@ -1014,9 +1016,11 @@ export function UserProfilePage({
               <ChevronRight className={`w-5 h-5 text-neutral-500 group-hover:text-orange-500 transition-all shrink-0 ${'panel' in item && openProfilePanel === item.panel ? 'rotate-90 text-orange-500' : ''}`} />
             </div>
             {'panel' in item && openProfilePanel === item.panel && (
-              item.panel === 'history'
-                ? <ViewingHistoryPanel kidsProfile={kidsProfile} onItemClick={onItemClick} onPlay={onPlay} />
-                : <AppSettingsPanel />
+              <div className="pi-site-drawer-in">
+                {item.panel === 'history'
+                  ? <ViewingHistoryPanel kidsProfile={kidsProfile} onItemClick={onItemClick} onPlay={onPlay} />
+                  : <AppSettingsPanel />}
+              </div>
             )}
             </React.Fragment>
           ))}
@@ -1026,7 +1030,7 @@ export function UserProfilePage({
           <div className="bg-white/5 hover:bg-white/10 border border-white/5 rounded-2xl p-4 sm:p-5 flex items-center justify-between transition-colors group mt-8">
             <div className="flex items-center gap-4">
               <div className="p-2.5 rounded-xl bg-black/40 border border-white/5 shrink-0">
-                <Bell className={`w-5 h-5 ${pushEnabled ? "text-orange-500" : "text-neutral-500"}`} />
+                <Bell key={pushEnabled ? "on" : "off"} className={`w-5 h-5 ${pushEnabled ? "text-orange-500 pi-site-bell-swing" : "text-neutral-500"}`} />
               </div>
               <div>
                 <span className="font-semibold text-neutral-200 group-hover:text-white transition-colors block text-sm sm:text-base">
@@ -1059,7 +1063,7 @@ export function UserProfilePage({
           <div className="bg-white/5 hover:bg-white/10 border border-white/5 rounded-2xl p-4 sm:p-5 flex items-center justify-between transition-colors group mt-3">
             <div className="flex items-center gap-4">
               <div className="p-2.5 rounded-xl bg-black/40 border border-white/5 shrink-0">
-                <Bell className={`w-5 h-5 ${newEpisodePush ? "text-orange-500" : "text-neutral-500"}`} />
+                <Bell key={newEpisodePush ? "on" : "off"} className={`w-5 h-5 ${newEpisodePush ? "text-orange-500 pi-site-bell-swing" : "text-neutral-500"}`} />
               </div>
               <div>
                 <span className="font-semibold text-neutral-200 group-hover:text-white transition-colors block text-sm sm:text-base">
@@ -1119,7 +1123,7 @@ export function UserProfilePage({
       {/* Modal de Troca de Senha */}
       {isChangePasswordOpen && (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-md p-4 sm:p-6 animate-fade-in">
-          <div className="bg-[#1c1c1e]/90 backdrop-blur-3xl border border-white/10 w-full max-w-sm sm:max-w-md overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)]" style={{ borderRadius: '28px' }}>
+          <div className="pi-site-drawer-in bg-[#1c1c1e]/90 backdrop-blur-3xl border border-white/10 w-full max-w-sm sm:max-w-md overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)]" style={{ borderRadius: '28px' }}>
             <button
               type="button"
               onClick={() => setIsChangePasswordOpen(false)}
@@ -1149,8 +1153,8 @@ export function UserProfilePage({
               )}
 
               {passwordSuccess && (
-                <div className="mb-6 p-4 bg-green-500/10 border border-green-500/20 flex items-start gap-3 text-green-400 text-sm rounded-[20px]">
-                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+                <div className="pi-site-content-in mb-6 p-4 bg-green-500/10 border border-green-500/20 flex items-start gap-3 text-green-400 text-sm rounded-[20px]">
+                  <CheckCircle2 className="pi-site-check-pop w-5 h-5 shrink-0 mt-0.5" />
                   <span className="font-medium leading-relaxed">{passwordSuccess}</span>
                 </div>
               )}
@@ -1248,7 +1252,7 @@ export function UserProfilePage({
         <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6">
           <div className="absolute inset-0 bg-black/80 backdrop-blur-xl" onClick={() => !avatarLoading && setIsAvatarModalOpen(false)} />
           <div 
-            className="bg-[#111111] border border-white/10 w-full max-w-3xl relative flex flex-col overflow-hidden shadow-2xl max-h-[85vh] animate-fade-in" 
+            className="pi-site-drawer-in bg-[#111111] border border-white/10 w-full max-w-3xl relative flex flex-col overflow-hidden shadow-2xl max-h-[85vh]" 
             style={{ borderRadius: '24px' }}
           >
             <div className="flex items-center justify-between p-6 border-b border-white/5 bg-[#1a1a1c]">
@@ -1274,7 +1278,7 @@ export function UserProfilePage({
                     disabled={avatarLoading}
                     className={`relative aspect-square rounded-full overflow-hidden border-[3px] transition-all group ${
                       userAvatar === avatar.url 
-                        ? 'border-orange-500 shadow-[0_0_15px_rgba(249,115,22,0.5)] scale-105' 
+                        ? 'pi-site-chip-pop border-orange-500 shadow-[0_0_15px_rgba(249,115,22,0.5)] scale-105' 
                         : 'border-transparent hover:border-white/30 hover:scale-105'
                     } ${avatarLoading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
                   >
@@ -1286,7 +1290,7 @@ export function UserProfilePage({
                     />
                     {userAvatar === avatar.url && (
                       <div className="absolute inset-0 bg-orange-500/20 flex items-center justify-center">
-                        <CheckCircle2 className="w-8 h-8 text-white drop-shadow-md" />
+                        <CheckCircle2 className="pi-site-check-pop w-8 h-8 text-white drop-shadow-md" />
                       </div>
                     )}
                     

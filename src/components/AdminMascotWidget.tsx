@@ -128,6 +128,8 @@ function persistPosition(p: BytePosition) {
 
 export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const [panelClosing, setPanelClosing] = useState(false);
+  const closePanel = () => { setPanelClosing(true); setTimeout(() => { setIsOpen(false); setPanelClosing(false); }, 180); };
   const [status, setStatus] = useState<SentinelStatusData | null>(null);
   const [loading, setLoading] = useState(false);
   const [probingNow, setProbingNow] = useState(false);
@@ -228,7 +230,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
       swallowClickRef.current = false;
       return;
     }
-    setIsOpen((prev) => !prev);
+    if (isOpen) closePanel(); else setIsOpen(true);
   };
 
   // Duplo clique restaura o canto padrão (inferior direito)
@@ -525,9 +527,9 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
         </button>
 
         {/* Modal / Card Expansível do Mascote */}
-        {isOpen && (
+        {(isOpen || panelClosing) && (
           <div
-            className={`absolute w-[calc(100vw-32px)] max-w-sm sm:w-96 bg-[#121214]/95 border border-white/15 rounded-3xl p-4 sm:p-5 shadow-2xl backdrop-blur-2xl flex flex-col gap-3.5 animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none ${
+            className={`absolute w-[calc(100vw-32px)] max-w-sm sm:w-96 bg-[#121214]/95 border border-white/15 rounded-3xl p-4 sm:p-5 shadow-2xl backdrop-blur-2xl flex flex-col gap-3.5 ${panelClosing ? "pi-admin-panel-out" : "animate-in fade-in zoom-in-95 duration-200"} motion-reduce:animate-none ${
               openUpward ? "bottom-16" : "top-16"
             } ${alignRight ? "right-0" : "left-0"}`}
           >
@@ -542,7 +544,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setIsOpen(false)}
+                onClick={closePanel}
                 className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-white/60 hover:text-white transition-colors shrink-0"
               >
                 <X className="w-4 h-4" />

@@ -49,7 +49,7 @@ test('menu ⋮ tem Ver detalhes abrindo onItemClick (detalhes) e fecha o menu', 
 
 test('irmãos já abrem detalhes no clique (sem menu duplicado)', () => {
   // Favoritos, histórico e fileiras (novos episódios) clicam -> detalhes.
-  assert.match(read('src/pages/FavoritesPage.tsx'), /onClick=\{\(\) => onItemClick\(item\.id, item\)\}/);
+  assert.match(read('src/pages/FavoritesPage.tsx'), /onClick=\{\(\) => \{ if \(!isExiting\) onItemClick\(item\.id, item\); \}\}/);
   assert.match(read('src/components/ProfileHistorySettings.tsx'), /onClick=\{\(\) => onItemClick\?\.\(catalog\.id, catalog\)\}/);
   assert.match(read('src/components/ContentRow.tsx'), /onItemClick && onItemClick\(item\.id, item\);/);
 });

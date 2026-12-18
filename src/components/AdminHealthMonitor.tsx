@@ -121,8 +121,9 @@ export function AdminHealthMonitor() {
 
     return (
       <div
-        key={idx}
-        className={`p-4 rounded-xl border flex flex-col gap-2 ${
+        key={item.name}
+        style={{ animationDelay: `${Math.min(idx, 10) * 45}ms` }}
+        className={`p-4 rounded-xl border flex flex-col gap-2 pi-admin-row-in ${
           encontreiProblem
             ? "bg-amber-500/5 border-amber-500/40 hover:border-amber-500/60" // destaque âmbar estático: pulse no card inteiro fazia texto/link oscilarem
             : item.status === "ONLINE"
@@ -135,27 +136,27 @@ export function AdminHealthMonitor() {
         <div className="flex items-center justify-between">
           <h4 className="text-white font-bold text-sm truncate pr-2">{item.name}</h4>
           {item.status === "ONLINE" && !encontreiProblem ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-500/20 text-emerald-400 rounded-lg text-xs font-bold">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-500/20 text-emerald-400 rounded-lg text-xs font-bold pi-admin-status-flip" key={encontreiProblem ? "cookie" : item.status}>
               <CheckCircle2 className="w-3.5 h-3.5" />
               ONLINE
             </div>
           ) : encontreiProblem ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/30 text-amber-300 rounded-lg text-xs font-bold">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/30 text-amber-300 rounded-lg text-xs font-bold pi-admin-status-flip" key={encontreiProblem ? "cookie" : item.status}>
               <AlertTriangle className="w-3.5 h-3.5" />
               {cookieMissing ? "SEM COOKIE" : "COOKIE EXPIRADO"}
             </div>
           ) : item.status === "SEM_FONTE" ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Lookup respondeu, mas sem fonte pro título de teste">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold pi-admin-status-flip" key={item.status} title="Lookup respondeu, mas sem fonte pro título de teste">
               <AlertTriangle className="w-3.5 h-3.5" />
               SEM FONTE NO TESTE
             </div>
           ) : item.status === "NAO_CONFIRMADO" ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold" title="Sem prova de reprodução neste probe (ou probe inconclusivo) — re-sonda automática">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-xs font-bold pi-admin-status-flip" key={item.status} title="Sem prova de reprodução neste probe (ou probe inconclusivo) — re-sonda automática">
               <AlertTriangle className="w-3.5 h-3.5" />
               SEM PROVA
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 px-2 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs font-bold">
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs font-bold pi-admin-status-flip" key={encontreiProblem ? "cookie" : item.status}>
               <XCircle className="w-3.5 h-3.5" />
               OFFLINE
             </div>
@@ -292,7 +293,7 @@ export function AdminHealthMonitor() {
           {Array.from({ length: 10 }).map((_, idx) => (
             <div
               key={idx}
-              className="p-4 rounded-xl border border-white/5 bg-white/[0.02] flex flex-col gap-3 motion-safe:animate-pulse"
+              className="p-4 rounded-xl border border-white/5 bg-white/[0.02] flex flex-col gap-3 pi-admin-skeleton"
             >
               <div className="flex items-center justify-between">
                 <div className="h-4 w-28 bg-white/10 rounded-md" />

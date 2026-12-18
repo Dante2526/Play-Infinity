@@ -901,7 +901,7 @@ export function AdminDeployMonitor() {
                             </>
                           ) : (
                             <>
-                              <ChevronDown className="w-3.5 h-3.5 text-orange-400" />
+                              <ChevronDown className={`w-3.5 h-3.5 text-orange-400 transition-transform duration-200 ${expandCommitDetails ? "rotate-180" : ""}`} />
                               <span className="text-orange-300">Ver detalhes</span>
                             </>
                           )}
@@ -911,7 +911,7 @@ export function AdminDeployMonitor() {
 
                     {/* Detalhes expandidos formatados em bloco rolável */}
                     {expandCommitDetails && commitInfo.body && (
-                      <div className="mt-2.5 p-3.5 bg-black/60 border border-white/10 rounded-xl max-h-60 overflow-y-auto font-mono text-[11px] text-white/70 leading-relaxed whitespace-pre-wrap select-text animate-fade-in shadow-inner">
+                      <div className="mt-2.5 p-3.5 bg-black/60 border border-white/10 rounded-xl max-h-60 overflow-y-auto font-mono text-[11px] text-white/70 leading-relaxed whitespace-pre-wrap select-text pi-admin-expand-in shadow-inner">
                         {commitInfo.body}
                       </div>
                     )}
@@ -1511,7 +1511,7 @@ export function AdminDeployMonitor() {
       {/* Terminal Output Modal */}
       {terminalOutput && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#121214] border border-white/10 rounded-[24px] w-full max-w-2xl overflow-hidden shadow-2xl">
+          <div className="bg-[#121214] border border-white/10 rounded-[24px] w-full max-w-2xl overflow-hidden shadow-2xl pi-admin-modal-in">
             <div className="p-4 bg-white/5 border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-orange-400" />

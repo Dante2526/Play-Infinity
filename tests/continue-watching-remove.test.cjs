@@ -62,7 +62,7 @@ test('menu vira para cima perto do rodapé e clampa nas bordas', () => {
 test('menu é portal fixed fora do card, com remover nomeado', () => {
   const src = read('src/components/ContinueWatchingRow.tsx');
   assert.match(src, /createPortal\(/);
-  assert.match(src, /className="fixed z-\[80\] overflow-y-auto/);
+  assert.match(src, /className="[^"]*fixed z-\[80\] [^"]*overflow-y-auto/);
   assert.match(src, /Remover do Continue Assistindo/);
   assert.doesNotMatch(src, /Remover da lista/);
   // Nada de menu absolute dentro do card overflow-hidden.

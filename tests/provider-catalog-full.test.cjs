@@ -64,7 +64,7 @@ test('provider abre em lançamentos/séries (pedido do Near), catálogo completo
   assert.match(page, /isMediaAvailable\(\{ id: s\.id/);
   assert.match(page, /isMediaAvailable\(\{ id: m\.id/);
   // Skeleton de grade, sem spinner solto.
-  assert.match(page, /animate-pulse/);
+  assert.match(page, /pi-site-skeleton/);
 });
 
 test('busca lê três páginas do TMDB e fileiras da home duas', () => {

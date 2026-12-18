@@ -84,6 +84,17 @@ export function DownloadsPage({
   const visibleToMe = (ownerProfileId?: string) =>
     isDownloadVisibleToProfile(ownerProfileId, activeProfileId, kidsProfile);
   const [typeFilter, setTypeFilter] = useState<"all" | "movie" | "series">("all");
+  // Item saindo da lista: anima 320ms e só então remove de verdade
+  // (clique responde na hora, reprodução não é afetada).
+  const [removingIds, setRemovingIds] = useState<ReadonlySet<string>>(new Set());
+  const handleRemoveDownload = (id: string) => {
+    if (removingIds.has(id)) return;
+    setRemovingIds(prev => new Set(prev).add(id));
+    window.setTimeout(() => {
+      removeDownloadFromHistory(id);
+      setRemovingIds(prev => { const next = new Set(prev); next.delete(id); return next; });
+    }, 320);
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(() => getDownloadHistory());
   const [activeDownloads, setActiveDownloads] = useState<ActiveDownload[]>(() => getActiveDownloads());
@@ -363,10 +374,10 @@ export function DownloadsPage({
   };
 
   return (
-    <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-28 sm:pb-32 text-white">
+    <div className="pi-site-page-in flex-1 w-full flex flex-col z-20 relative min-h-screen pt-28 md:pt-32 px-4 md:px-12 bg-[#0a0a0a] pb-28 sm:pb-32 text-white">
       <div className="max-w-6xl mx-auto w-full">
         {/* Cabeçalho */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
+        <div className="pi-site-hero-in flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
           <div>
             <div className="flex items-center gap-3 mb-1.5">
               <div className="p-2.5 rounded-2xl bg-orange-500/15 border border-orange-500/30 text-orange-400">
@@ -516,7 +527,7 @@ export function DownloadsPage({
 
 
         {/* (5/7/8) DOWNLOADS INTELIGENTES + MODO VIAGEM + AVISO DIRECIONADO */}
-        <div className="bg-[#121212] border border-white/5 rounded-2xl p-4 md:p-5 mb-8 space-y-4">
+        <div className="pi-site-row-in bg-[#121212] border border-white/5 rounded-2xl p-4 md:p-5 mb-8 space-y-4">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-orange-400" />
             <h2 className="font-bold text-sm sm:text-base text-white">Downloads inteligentes</h2>
@@ -598,7 +609,7 @@ export function DownloadsPage({
 
           {visibleTravelQueue.length > 0 && (
             <div className="space-y-2">
-              {visibleTravelQueue.map(item => {
+              {visibleTravelQueue.map((item, idx) => {
                 const downloaded = visibleHistory.find(d => d.id === item.id);
                 const status = travelItemStatus(item, Date.now(), !!downloaded?.hasOfflineBlob, activeDownloads.some(d => d.id === item.id));
                 const statusLabel =
@@ -608,7 +619,7 @@ export function DownloadsPage({
                   status === "downloading" ? "Baixando…" :
                   "Na fila — baixa no Wi-Fi";
                 return (
-                  <div key={item.id} className="flex items-center justify-between gap-3 bg-black/30 border border-white/5 rounded-xl px-3 py-2.5">
+                  <div key={item.id} style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }} className="pi-site-card-in flex items-center justify-between gap-3 bg-black/30 border border-white/5 rounded-xl px-3 py-2.5">
                     <div className="min-w-0">
                       <span className="font-semibold text-neutral-200 block text-xs sm:text-sm truncate">
                         {item.title}
@@ -659,14 +670,14 @@ export function DownloadsPage({
         </div>
 
         {/* Barra de Filtros e Busca */}
-        <div className="bg-[#121212] border border-white/5 rounded-2xl p-3 md:p-4 mb-8 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg">
+        <div className="pi-site-row-in bg-[#121212] border border-white/5 rounded-2xl p-3 md:p-4 mb-8 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg">
           {/* Filtro por tipo */}
           <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0">
             <button
               onClick={() => setTypeFilter("all")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
                 typeFilter === "all"
-                  ? "bg-orange-500/20 text-orange-400 border border-orange-500/40"
+                  ? "pi-site-chip-pop bg-orange-500/20 text-orange-400 border border-orange-500/40"
                   : "bg-white/5 text-neutral-400 hover:text-white border border-transparent"
               }`}
             >
@@ -676,7 +687,7 @@ export function DownloadsPage({
               onClick={() => setTypeFilter("movie")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 flex items-center gap-1.5 ${
                 typeFilter === "movie"
-                  ? "bg-orange-500/20 text-orange-400 border border-orange-500/40"
+                  ? "pi-site-chip-pop bg-orange-500/20 text-orange-400 border border-orange-500/40"
                   : "bg-white/5 text-neutral-400 hover:text-white border border-transparent"
               }`}
             >
@@ -687,7 +698,7 @@ export function DownloadsPage({
               onClick={() => setTypeFilter("series")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 flex items-center gap-1.5 ${
                 typeFilter === "series"
-                  ? "bg-orange-500/20 text-orange-400 border border-orange-500/40"
+                  ? "pi-site-chip-pop bg-orange-500/20 text-orange-400 border border-orange-500/40"
                   : "bg-white/5 text-neutral-400 hover:text-white border border-transparent"
               }`}
             >
@@ -711,7 +722,7 @@ export function DownloadsPage({
 
         {/* LISTAGEM DE DOWNLOADS */}
         {filteredHistory.length === 0 ? (
-          <div className="bg-[#111111] border border-white/5 rounded-3xl p-10 sm:p-14 text-center max-w-lg mx-auto shadow-xl">
+          <div className="pi-site-empty-in bg-[#111111] border border-white/5 rounded-3xl p-10 sm:p-14 text-center max-w-lg mx-auto shadow-xl">
             <div className="w-16 h-16 rounded-full bg-orange-500/10 border border-orange-500/20 text-orange-400 flex items-center justify-center mx-auto mb-4">
               <ArrowDownToLine className="w-8 h-8" />
             </div>
@@ -746,7 +757,7 @@ export function DownloadsPage({
           </div>
         ) : (
           <div className="space-y-4">
-            {filteredHistory.map((item) => {
+            {filteredHistory.map((item, idx) => {
               const itemActiveDownload = activeDownloads.find(d => d.id === item.id) || null;
               const isCurrentlyDownloading = !!itemActiveDownload &&
                 itemActiveDownload.status !== "completed" && itemActiveDownload.status !== "error";
@@ -754,7 +765,8 @@ export function DownloadsPage({
               return (
                 <div
                   key={item.id}
-                  className={`bg-[#111111] border ${
+                  style={{ ["--pi-delay" as any]: `${Math.min(idx, 8) * 35}ms` }}
+                  className={`${removingIds.has(item.id) ? "pi-site-remove-exit" : "pi-site-card-in"} bg-[#111111] border ${
                     isCurrentlyDownloading 
                       ? "border-orange-500/80 shadow-[0_0_20px_rgba(249,115,22,0.25)]" 
                       : "border-white/5 hover:border-orange-500/40"
@@ -804,7 +816,7 @@ export function DownloadsPage({
                           {/* NOVO: badge de status offline (texto maior) */}
                           {item.hasOfflineBlob ? (
                             <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold flex items-center gap-0.5">
-                              <CheckCircle2 className="w-2.5 h-2.5" />
+                              <CheckCircle2 className="pi-site-check-pop w-2.5 h-2.5" />
                               Offline pronto
                               {item.blobSize && (
                                 <span className="text-emerald-500/60 ml-0.5">
@@ -913,7 +925,7 @@ export function DownloadsPage({
 
                       {/* Remover do Histórico */}
                       <button
-                        onClick={() => removeDownloadFromHistory(item.id)}
+                        onClick={() => handleRemoveDownload(item.id)}
                         className="p-2 rounded-xl bg-white/5 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-white/5 hover:border-red-500/30 transition-all cursor-pointer"
                         title="Remover da lista"
                       >

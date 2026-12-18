@@ -17,25 +17,39 @@ const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, bac
   }
 };
 
-function ContentRowInner({ 
-  title, 
-  items, 
-  isTop10 = false, 
+function ContentRowInner({
+  title,
+  items,
+  isTop10 = false,
   aspect = "landscape",
   startNumber = 1,
   onItemClick,
   badge,
-  customHeader
-}: { 
-  title: string, 
-  items: any[], 
-  isTop10?: boolean, 
+  customHeader,
+  entranceDelayMs = 0
+}: {
+  title: string,
+  items: any[],
+  isTop10?: boolean,
   aspect?: "landscape" | "portait" | "portrait",
   startNumber?: number,
   onItemClick?: (id: number, item?: any) => void,
   badge?: string,
-  customHeader?: React.ReactNode
+  customHeader?: React.ReactNode,
+  /** Stagger de entrada da fileira (teto aplicado aqui: 300ms). */
+  entranceDelayMs?: number
 }) {
+  // Entrada animada só na primeira montagem com itens: troca de lista
+  // depois (refresh/snapshot) não refaz o stagger nem pisca a fileira.
+  const [animateEntrance, setAnimateEntrance] = React.useState(true);
+  const entranceStartedRef = React.useRef(false);
+  const hasItems = Boolean(items?.length);
+  React.useEffect(() => {
+    if (!hasItems || entranceStartedRef.current) return;
+    entranceStartedRef.current = true;
+    const timer = setTimeout(() => setAnimateEntrance(false), 950);
+    return () => clearTimeout(timer);
+  }, [hasItems]);
   const rowRef = React.useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = React.useState(false);
   const [canScrollRight, setCanScrollRight] = React.useState(true);
@@ -169,7 +183,10 @@ function ContentRowInner({
   if (!items || items.length === 0) return null;
 
   return (
-    <section className="relative group/row cv-auto-row">
+    <section
+      className={`relative group/row cv-auto-row ${animateEntrance ? "pi-site-row-in" : ""}`}
+      style={animateEntrance ? ({ "--pi-delay": `${Math.min(300, Math.max(0, entranceDelayMs))}ms` } as React.CSSProperties) : undefined}
+    >
       {/* Cabeçalho da Seção com Título e Botões Redondos de Navegação */}
       <div className="flex items-center justify-between mb-4 md:mb-6 pl-2 pr-4">
         {customHeader ? (
@@ -253,6 +270,7 @@ function ContentRowInner({
             aspect={aspect}
             onItemClick={onItemClick}
             hasDraggedRef={hasDraggedRef}
+            animateEntrance={animateEntrance}
           />
         ))}
       </div>
@@ -278,7 +296,10 @@ const AudioBadge = ({ item, className }: { item: any; className: string }) => {
   );
 };
 
-const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick, hasDraggedRef }: any) => {
+const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick, hasDraggedRef, animateEntrance }: any) => {
+  // Stagger só nos primeiros cards visíveis, delay com teto de 280ms:
+  // card fora da tela não entra atrasado ao rolar, clique nunca espera.
+  const entrance = animateEntrance && idx < 8;
   const prewarmCard = () => {
     if (hasDraggedRef.current) return;
     if (item?.type === "live" || item?.isLive || item?.type === "anime" || item?.isAnime) return;
@@ -332,9 +353,10 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
         }
         onItemClick && onItemClick(item.id, item);
       }} 
+      style={entrance ? ({ "--pi-delay": `${Math.min(280, idx * 40)}ms` } as React.CSSProperties) : undefined}
       className={`snap-start shrink-0 relative group cursor-pointer transition-transform duration-300 motion-reduce:transition-none motion-safe:[@media(hover:hover)]:hover:scale-105 hover:z-20 origin-bottom outline-none ${
         isTop10 ? "rounded-2xl" : "rounded-xl"
-      }`}
+      } ${entrance ? "pi-site-card-in" : ""}`}
     >
       {isTop10 ? (
         <div className="flex relative items-end w-[280px] md:w-[320px] h-[160px] md:h-[180px] rounded-2xl">
@@ -424,6 +446,7 @@ export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
          prev.isTop10 === next.isTop10 &&
          prev.aspect === next.aspect &&
          prev.startNumber === next.startNumber &&
+         prev.animateEntrance === next.animateEntrance &&
          prev.onItemClick === next.onItemClick;
 });
 
@@ -444,5 +467,6 @@ export const ContentRow = React.memo(ContentRowInner, (prev, next) => {
          prev.startNumber === next.startNumber &&
          prev.badge === next.badge &&
          prev.customHeader === next.customHeader &&
+         prev.entranceDelayMs === next.entranceDelayMs &&
          prev.onItemClick === next.onItemClick;
 });

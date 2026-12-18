@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { AlertTriangle, Trash2, RotateCcw, HelpCircle, X, Loader2 } from 'lucide-react';
 
@@ -32,38 +32,56 @@ export function ConfirmModal({
   // handler bubble antigo nunca disparava (useSmartTV captura Escape
   // antes e o voltar navegava a tela atrás do modal).
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // Saída animada: quando o pai fecha, encena 180ms com o último
+  // conteúdo (props podem mudar no fechamento) sem segurar a ação.
+  const [closing, setClosing] = useState(false);
+  const lastOpenProps = useRef({ title, message, confirmText, cancelText, variant, iconType });
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (isOpen) {
+      wasOpen.current = true;
+      setClosing(false);
+      lastOpenProps.current = { title, message, confirmText, cancelText, variant, iconType };
+    } else if (wasOpen.current) {
+      wasOpen.current = false;
+      setClosing(true);
+      const t = setTimeout(() => setClosing(false), 180);
+      return () => clearTimeout(t);
+    }
+  }, [isOpen, title, message, confirmText, cancelText, variant, iconType]);
+  const shown = isOpen ? { title, message, confirmText, cancelText, variant, iconType } : lastOpenProps.current;
   useFocusTrap(dialogRef, {
     active: isOpen,
     initialFocus: '[data-confirm-cancel="true"]',
     onEscape: () => { if (!loading) onCancel(); },
   });
 
-  if (!isOpen) return null;
+  if (!isOpen && !closing) return null;
 
   const renderIcon = () => {
-    if (iconType === 'trash') {
+    if (shown.iconType === 'trash') {
       return <Trash2 className="w-5 h-5 text-red-400" />;
     }
-    if (iconType === 'reset') {
+    if (shown.iconType === 'reset') {
       return <RotateCcw className="w-5 h-5 text-orange-400" />;
     }
-    if (iconType === 'info') {
+    if (shown.iconType === 'info') {
       return <HelpCircle className="w-5 h-5 text-cyan-400" />;
     }
     return <AlertTriangle className="w-5 h-5 text-amber-400" />;
   };
 
   const getIconBg = () => {
-    if (variant === 'danger' || iconType === 'trash') return 'bg-red-500/10 border-red-500/20';
-    if (variant === 'warning' || iconType === 'reset') return 'bg-orange-500/10 border-orange-500/20';
+    if (shown.variant === 'danger' || shown.iconType === 'trash') return 'bg-red-500/10 border-red-500/20';
+    if (shown.variant === 'warning' || shown.iconType === 'reset') return 'bg-orange-500/10 border-orange-500/20';
     return 'bg-amber-500/10 border-amber-500/20';
   };
 
   const getConfirmButtonClasses = () => {
-    if (variant === 'danger') {
+    if (shown.variant === 'danger') {
       return 'bg-red-600 hover:bg-red-500 active:scale-95 text-white shadow-lg shadow-red-600/30';
     }
-    if (variant === 'warning') {
+    if (shown.variant === 'warning') {
       return 'bg-orange-600 hover:bg-orange-500 active:scale-95 text-white shadow-lg shadow-orange-600/30';
     }
     return 'bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white shadow-lg shadow-emerald-600/30';
@@ -71,7 +89,7 @@ export function ConfirmModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in motion-reduce:animate-none"
+      className={`fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md ${closing ? "pi-admin-backdrop-out" : "animate-fade-in"} motion-reduce:animate-none`}
       onClick={() => {
         if (!loading) onCancel();
       }}
@@ -80,8 +98,8 @@ export function ConfirmModal({
         ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
-        aria-label={title}
-        className="bg-[#1c1c1e] border border-white/10 rounded-2xl sm:rounded-3xl p-5 sm:p-6 max-w-sm sm:max-w-md w-full shadow-2xl relative space-y-4 animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
+        aria-label={shown.title}
+        className={`bg-[#1c1c1e] border border-white/10 rounded-2xl sm:rounded-3xl p-5 sm:p-6 max-w-sm sm:max-w-md w-full shadow-2xl relative space-y-4 ${closing ? "pi-admin-modal-out" : "pi-admin-modal-in"} motion-reduce:animate-none`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Cabeçalho */}
@@ -92,7 +110,7 @@ export function ConfirmModal({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-bold text-white leading-tight">
-                {title}
+                {shown.title}
               </h3>
             </div>
           </div>
@@ -111,7 +129,7 @@ export function ConfirmModal({
 
         {/* Mensagem descritiva */}
         <div className="text-xs sm:text-sm text-white/70 leading-relaxed whitespace-pre-line">
-          {message}
+          {shown.message}
         </div>
 
         {/* Botões de Ação Mobile-First */}
@@ -123,7 +141,7 @@ export function ConfirmModal({
             disabled={loading}
             className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer min-h-[44px] disabled:opacity-40"
           >
-            {cancelText}
+            {shown.cancelText}
           </button>
           <button
             type="button"
@@ -137,7 +155,7 @@ export function ConfirmModal({
                 <span>Processando...</span>
               </>
             ) : (
-              <span>{confirmText}</span>
+              <span>{shown.confirmText}</span>
             )}
           </button>
         </div>

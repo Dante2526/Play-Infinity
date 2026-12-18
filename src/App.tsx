@@ -2067,7 +2067,7 @@ export default function App() {
             </button>
           )}
           {isVoiceSearchListening && (
-            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-black/90 border border-orange-500/50 shadow-2xl text-white text-xs sm:text-sm pointer-events-none">
+            <div className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-black/90 border border-orange-500/50 shadow-2xl text-white text-xs sm:text-sm pointer-events-none">
               <span className="relative flex items-center justify-center w-6 h-6 rounded-full bg-orange-600/20 text-orange-500 shrink-0">
                 <span className="absolute inset-0 rounded-full bg-orange-500/30 animate-ping" />
                 <Mic className="w-3.5 h-3.5 relative z-10 animate-pulse" />
@@ -2079,7 +2079,7 @@ export default function App() {
             </div>
           )}
           {voiceSearchError && !isVoiceSearchListening && (
-            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2 px-4 py-2.5 rounded-full bg-red-950/90 border border-red-500/50 shadow-2xl text-red-200 text-xs sm:text-sm">
+            <div className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2 px-4 py-2.5 rounded-full bg-red-950/90 border border-red-500/50 shadow-2xl text-red-200 text-xs sm:text-sm">
               <MicOff className="w-4 h-4 text-red-400 shrink-0" />
               <span className="truncate max-w-[70vw]">{voiceSearchError}</span>
               <button onClick={clearVoiceSearchError} className="p-0.5 hover:text-white shrink-0 cursor-pointer" title="Fechar aviso">
@@ -2102,9 +2102,9 @@ export default function App() {
             className="relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
             title="Notificações de Episódios"
           >
-            <Bell className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
+            <Bell key={unreadNotificationsCount} className={`w-3.5 h-3.5 lg:w-4 lg:h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
             {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
+              <span key={`badge-${unreadNotificationsCount}`} className="pi-site-badge-pop absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
               </span>
             )}
@@ -2180,9 +2180,9 @@ export default function App() {
             className="relative p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
             title="Notificações de Episódios"
           >
-            <Bell className="w-4 h-4" />
+            <Bell key={unreadNotificationsCount} className={`w-4 h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
             {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
+              <span key={`badge-${unreadNotificationsCount}`} className="pi-site-badge-pop absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
               </span>
             )}
@@ -2406,7 +2406,7 @@ export default function App() {
       {trialWarning && (
         <div
           role="status"
-          className="fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/85 border border-white/20 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
+          className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/85 border border-white/20 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
         >
           {trialWarning}
         </div>
@@ -2426,7 +2426,7 @@ export default function App() {
       {kidsBlockedNotice && (
         <div
           role="alert"
-          className="fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/90 border border-orange-500/50 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
+          className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[100000] max-w-[92vw] rounded-full bg-black/90 border border-orange-500/50 px-5 py-2.5 text-sm text-white shadow-2xl pointer-events-none text-center"
         >
           {kidsBlockedNotice}
         </div>
