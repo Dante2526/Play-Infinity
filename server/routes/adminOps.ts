@@ -15,6 +15,7 @@ import { isDelinquentUser } from "../services/dunningWatcher";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { classifyAndroidJobs, filterVisibleDeployRuns, isAndroidWorkflow, isDeployWorkflow, pickLatestDeployRun } from "../../src/utils/deployRuns";
 
 export const adminOpsRouter = Router();
 
@@ -1191,7 +1192,9 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
   }
 
   const [owner, repoName] = parts;
-  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs?per_page=8`;
+  // per_page maior: runs Android pulados pela trava são filtrados
+  // abaixo e não podem esvaziar o histórico visível.
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs?per_page=20`;
 
   try {
     const headers: Record<string, string> = {
@@ -1228,7 +1231,7 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
     }
 
     const data: any = await response.json();
-    const runs = (data.workflow_runs || []).map((run: any) => {
+    const allRuns = (data.workflow_runs || []).map((run: any) => {
       const createdAt = new Date(run.created_at).getTime();
       const updatedAt = new Date(run.updated_at).getTime();
       const isCompleted = run.status === "completed";
@@ -1260,6 +1263,23 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
       };
     });
 
+    // Build Android pulado pela trava não aparece no painel (pedido do
+    // Near): prova pelos jobs — build skipped ou decide ainda rodando
+    // some; só fica Android que realmente compilou/falhou. Consulta
+    // falhando deixa androidBuildRan=null e o filtro usa a heurística
+    // de duração/falha, nunca inventa build.
+    await Promise.all(allRuns.filter((r: any) => isAndroidWorkflow(r.name)).map(async (run: any) => {
+      try {
+        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${run.id}/jobs`;
+        const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
+        run.androidBuildRan = jobsRes.ok ? classifyAndroidJobs((await jobsRes.json()).jobs || []) : null;
+      } catch {
+        run.androidBuildRan = null;
+      }
+    }));
+    const runs = filterVisibleDeployRuns(allRuns).slice(0, 8);
+    const latestRun: any = pickLatestDeployRun(runs);
+
     // Se houver deploy em andamento ou na fila, consultamos os jobs e steps em tempo real
     let activeRunDetails: {
       currentStepName: string | null;
@@ -1268,9 +1288,9 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
       estimatedProgressPercent: number;
     } | null = null;
 
-    if (runs.length > 0 && (runs[0].status === "in_progress" || runs[0].status === "queued")) {
+    if (latestRun && (latestRun.status === "in_progress" || latestRun.status === "queued")) {
       try {
-        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${runs[0].id}/jobs`;
+        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
         const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
         if (jobsRes.ok) {
           const jobsData: any = await jobsRes.json();
@@ -1299,9 +1319,9 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
 
     // Se a última execução falhou, buscamos os jobs para descobrir o passo exato do erro
     let latestFailedJobStep: string | null = null;
-    if (runs.length > 0 && runs[0].conclusion === "failure") {
+    if (latestRun && latestRun.conclusion === "failure") {
       try {
-        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${runs[0].id}/jobs`;
+        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
         const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
         if (jobsRes.ok) {
           const jobsData: any = await jobsRes.json();
@@ -1320,15 +1340,15 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
     }
 
     // Calcular média histórica de deploys com sucesso para estimar tempo restante
-    const successfulRuns = runs.filter((r: any) => r.status === "completed" && r.conclusion === "success" && r.durationSeconds >= 20);
+    const successfulRuns = runs.filter((r: any) => isDeployWorkflow(r.name) && r.status === "completed" && r.conclusion === "success" && r.durationSeconds >= 20);
     const averageDurationSeconds = successfulRuns.length > 0
       ? Math.round(successfulRuns.reduce((acc: number, r: any) => acc + r.durationSeconds, 0) / successfulRuns.length)
       : 85; // Média de ~85 segundos padrão
 
-    if (activeRunDetails && runs.length > 0) {
-      const elapsed = runs[0].durationSeconds;
+    if (activeRunDetails && latestRun) {
+      const elapsed = latestRun.durationSeconds;
       activeRunDetails.estimatedRemainingSeconds = Math.max(5, averageDurationSeconds - elapsed);
-      activeRunDetails.estimatedProgressPercent = runs[0].status === "queued"
+      activeRunDetails.estimatedProgressPercent = latestRun.status === "queued"
         ? 5
         : Math.min(95, Math.max(8, Math.round((elapsed / averageDurationSeconds) * 100)));
     }

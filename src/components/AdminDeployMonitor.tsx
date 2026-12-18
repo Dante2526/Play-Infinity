@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { adminFetch } from "../services/adminApi";
+import { filterVisibleDeployRuns, pickLatestDeployRun } from "../utils/deployRuns";
 import { ConfirmModal } from "./ConfirmModal";
 import {
   Server,
@@ -89,6 +90,7 @@ interface GitHubRun {
   created_at: string;
   updated_at: string;
   durationSeconds: number;
+  androidBuildRan?: boolean | null;
   actor: {
     login: string;
     avatar_url: string;
@@ -281,7 +283,8 @@ export function AdminDeployMonitor() {
 
   // Ticker de 1 segundo para atualizar o cronômetro e a barra de progresso em tempo real quando houver deploy em andamento
   useEffect(() => {
-    const isRunning = githubData?.runs?.[0]?.status === "in_progress" || githubData?.runs?.[0]?.status === "queued";
+    const active = pickLatestDeployRun(githubData?.runs || []);
+    const isRunning = active?.status === "in_progress" || active?.status === "queued";
     if (!isRunning) return;
 
     const timer = setInterval(() => {
@@ -400,7 +403,8 @@ export function AdminDeployMonitor() {
     fetchBotLogs();
 
     // Se o deploy estiver em execução na fila ou rodando, acelera para 4s para acompanhar os steps
-    const isRunning = githubData?.runs?.[0]?.status === "in_progress" || githubData?.runs?.[0]?.status === "queued";
+    const active = pickLatestDeployRun(githubData?.runs || []);
+    const isRunning = active?.status === "in_progress" || active?.status === "queued";
     const intervalMs = isRunning ? 4000 : 10000;
 
     const interval = setInterval(() => {
@@ -410,7 +414,7 @@ export function AdminDeployMonitor() {
     }, intervalMs);
 
     return () => clearInterval(interval);
-  }, [fetchVpsData, fetchGithubRuns, fetchBotLogs, githubData?.runs?.[0]?.status]);
+  }, [fetchVpsData, fetchGithubRuns, fetchBotLogs, githubData?.runs]);
 
   // Executar ação de manutenção na VPS (Reiniciar, Git pull & build)
   const handleVpsAction = async (action: "restart-all" | "reload-all" | "restart-proxy" | "restart-app" | "reload-app" | "git-pull-build", title: string) => {
@@ -485,7 +489,11 @@ export function AdminDeployMonitor() {
     }
   };
 
-  const latestRun = githubData?.runs && githubData.runs.length > 0 ? githubData.runs[0] : null;
+  // Android pulado pela trava nem aparece (servidor já filtra; aqui é
+  // a mesma regra de novo, pra cache/servidor antigo não ressuscitar).
+  const visibleRuns: GitHubRun[] = filterVisibleDeployRuns(githubData?.runs || []);
+  const latestRun = pickLatestDeployRun(visibleRuns);
+  const historyRuns = visibleRuns.filter((run) => run.id !== latestRun?.id).slice(0, 4);
   const isDeployActive = latestRun?.status === "in_progress" || latestRun?.status === "queued";
 
   // Cálculo de duração decorrida ao vivo
@@ -956,7 +964,7 @@ export function AdminDeployMonitor() {
               </h4>
 
               <div className="space-y-2">
-                {githubData?.runs.slice(1, 5).map((run) => (
+                {historyRuns.map((run) => (
                   <div
                     key={run.id}
                     className="p-3.5 bg-white/[0.02] hover:bg-white/[0.05] border border-white/5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs transition-colors"
