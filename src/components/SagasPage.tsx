@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Play, Loader2, Film } from 'lucide-react';
 import { sagas, Saga } from '../data/sagas';
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, buildBackdropSrcSet, FALLBACK_POSTER_IMAGE, type TMDBDetails } from '../services/tmdb';
-import { checkIsCam, ensureRuntimeSnapshot, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, isMediaAvailable, subscribeAudioHints, subscribeAvailabilitySnapshot } from '../utils/mediaUtils';
+import { isCamForItem, ensureRuntimeSnapshot, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, isMediaAvailable, subscribeAudioHints, subscribeAvailabilitySnapshot } from '../utils/mediaUtils';
 import { audioBadgeLabel } from '../services/availabilityHints';
 import { OnPlayHandler } from '../types';
 import { filterForKidsProfile, useKidsProfile } from '../hooks/useKidsProfile';
@@ -171,7 +171,7 @@ export default function SagasPage({ onItemClick, onPlay }: SagasPageProps) {
                     
                     {/* Badge de nota e CAM */}
                     <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
-                      {checkIsCam(movie.title || movie.name || '') ? (
+                      {isCamForItem({ ...movie, type: 'movie', releaseDate: movie.release_date }) ? (
                         <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md">
                           CAM
                         </span>

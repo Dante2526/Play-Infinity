@@ -10,7 +10,7 @@ import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../uti
 import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
-import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 
 export const saimoRouter = Router();
 
@@ -1331,6 +1331,11 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
       const fetchCandidate = async (includeRange: boolean) => {
         const headers: Record<string, string> = {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          // Sem identity o fetch anuncia gzip/br, a CDN pode codificar e
+          // o undici descomprime mantendo CL/CR da representação
+          // codificada — repassar isso é ERR_CONTENT_LENGTH_MISMATCH.
+          // Mesmo pedido dos proxies MixDrop/StreamTape/BYSE.
+          "Accept-Encoding": "identity",
         };
         if (streamUrl.includes("embedplayer2.xyz")) {
           headers["Referer"] = "https://embedplayer2.xyz/";
@@ -1510,80 +1515,185 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
         continue;
       }
 
-      // Encaminha headers essenciais de streaming de vídeo MP4
-      res.status(upstreamRes.status);
-      res.setHeader("Content-Type", contentType || "video/mp4");
-      res.setHeader("Accept-Ranges", "bytes");
-
-      const cl = upstreamRes.headers.get("content-length");
-      if (cl) res.setHeader("Content-Length", cl);
-
-      const cr = upstreamRes.headers.get("content-range");
-      if (cr) res.setHeader("Content-Range", cr);
-
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("X-Accel-Buffering", "no");
-
-      if (upstreamRes.body) {
-        // Fonte MP4 que respondeu vira o pin desta sessão/cliente.
-        markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
-        const bodyAny = upstreamRes.body as any;
-        if (req.destroyed) {
-          try { await bodyAny.cancel?.(); } catch {}
-          return;
-        }
-        // Idle-timeout só esperando bytes do upstream (reader.read), nunca
-        // no drain de cliente lento. Fallback pipeUpstreamToResponse pra
-        // corpos sem getReader (mocks/legado), mesmo modelo de idle.
-        if (typeof bodyAny.getReader === "function" && typeof (res as any).write === "function") {
-          const reader = bodyAny.getReader();
-          const client = new AbortController();
-          const onClose = () => { if (!client.signal.aborted) client.abort(); timeoutCtrl.abort(); };
-          if (typeof res.once === "function") res.once("close", onClose);
-          try {
-            const { once } = (await import("node:events")) as any;
-            while (!client.signal.aborted && !clientAborted.signal.aborted) {
-              let idleTimer: ReturnType<typeof setTimeout> | undefined;
-              let chunk: ReadableStreamReadResult<Uint8Array>;
-              try {
-                chunk = await Promise.race([
-                  reader.read(),
-                  new Promise<never>((_, reject) => {
-                    idleTimer = setTimeout(() => {
-                      reject(new Error("upstream parado"));
-                      timeoutCtrl.abort();
-                    }, 15000);
-                    if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
-                  }),
-                ]);
-              } finally { clearTimeout(idleTimer); }
-              if (chunk.done) { res.end(); return; }
-              if (!chunk.value.byteLength) continue;
-              if (!(res as any).write(chunk.value)) await once(res as any, "drain", { signal: client.signal });
-            }
-          } catch {
-            timeoutCtrl.abort();
-            if (!client.signal.aborted && !clientAborted.signal.aborted &&
-                typeof (res as any).destroy === "function") (res as any).destroy();
-          } finally {
-            if (typeof (res as any).off === "function") (res as any).off("close", onClose);
-            try { await reader.cancel(); } catch {}
-          }
-          return;
-        }
-        const nodeStream: any = typeof bodyAny.pipe === "function"
-          ? bodyAny
-          : Readable.fromWeb(upstreamRes.body as any);
-        // Mesmo modelo do reader acima: idle só no upstream.
-        pipeUpstreamToResponse(nodeStream, res, {
-          idleMs: 15000,
-          onTimeout: () => timeoutCtrl.abort(),
-        });
+      // Enquadramento validado ANTES de comprometer headers/pin: CL/CR
+      // crus do upstream (206 com CL total, gzip descomprimido pelo
+      // fetch mantendo CL codificado, 206 sem CR ou em offset errado)
+      // são o ERR_CONTENT_LENGTH_MISMATCH + "sem metadados" do cliente.
+      // Inválido = fonte falha transitória, próximo candidato — nunca
+      // promete ao navegador byte que o corpo não vai entregar.
+      const framing = proxyMediaFraming({
+        status: upstreamRes.status,
+        contentLength: upstreamRes.headers.get("content-length"),
+        contentRange: upstreamRes.headers.get("content-range"),
+        contentEncoding: upstreamRes.headers.get("content-encoding"),
+        requestedRange: rangeForwarded && typeof req.headers.range === "string"
+          ? req.headers.range
+          : null,
+      });
+      if (!framing.ok || !upstreamRes.body) {
+        try { await upstreamRes.body?.cancel(); } catch {}
+        markSourceFailed(streamUrl);
+        continue;
+      }
+      if (req.destroyed || clientAborted.signal.aborted) {
+        try { await upstreamRes.body.cancel(); } catch {}
         return;
       }
-      markSourceFailed(streamUrl);
+      const commitMp4Headers = () => {
+        res.status(framing.status);
+        res.setHeader("Content-Type", contentType || "video/mp4");
+        res.setHeader("Accept-Ranges", "bytes");
+        if (framing.contentLength !== null) {
+          res.setHeader("Content-Length", String(framing.contentLength));
+        }
+        if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Accel-Buffering", "no");
+      };
+      const bodyAny = upstreamRes.body as any;
+      // Idle-timeout só esperando bytes do upstream (reader.read), nunca
+      // no drain de cliente lento. Fallback pipeUpstreamToResponse pra
+      // corpos sem getReader (mocks/legado), mesmo modelo de idle.
+      if (typeof bodyAny.getReader === "function" && typeof (res as any).write === "function") {
+        const reader = bodyAny.getReader();
+        const client = new AbortController();
+        const onClose = () => { if (!client.signal.aborted) client.abort(); timeoutCtrl.abort(); };
+        if (typeof res.once === "function") res.once("close", onClose);
+        const expectedBytes = framing.expectedBytes;
+        let sentBytes = 0;
+        let committed = false;
+        const readWithTimeout = async (timeoutMs: number) => {
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              reader.read(),
+              new Promise<never>((_, reject) => {
+                idleTimer = setTimeout(() => {
+                  reject(new Error("upstream parado"));
+                  timeoutCtrl.abort();
+                }, Math.max(1, timeoutMs));
+                if (typeof (idleTimer as any)?.unref === "function") (idleTimer as any).unref();
+              }),
+            ]);
+          } finally { clearTimeout(idleTimer); }
+        };
+        try {
+          const { once } = (await import("node:events")) as any;
+          // Peek pré-commit: na abertura (sem Range ou do byte 0) segura
+          // até 512 KiB — cobre o moov faststart típico — dentro do
+          // orçamento do candidato. Fonte que trunca/para/erro nesse
+          // trecho cai pro próximo candidato SEM headers enviados e sem
+          // virar pin: antes, markSourceOk rodava nos headers, o corpo
+          // morria, o navegador via CL prometido sem metadados e o
+          // fallback repetia a mesma fonte pinada. Mid-range só exige o
+          // 1º chunk (metadado já existe; buffer grande atrasaria seek).
+          const peekTarget = rangeStart === null || rangeStart === 0
+            ? Math.min(512 * 1024, expectedBytes ?? 512 * 1024)
+            : 1;
+          const peekDeadlineAt = Math.max(
+            Date.now() + 1000,
+            Math.min(candidateDeadlineAt, selectionDeadlineAt),
+          );
+          const buffered: Uint8Array[] = [];
+          let bufferedBytes = 0;
+          let upstreamDone = false;
+          while (bufferedBytes < peekTarget && !upstreamDone) {
+            if (client.signal.aborted || clientAborted.signal.aborted) {
+              try { await reader.cancel(); } catch {}
+              return;
+            }
+            const chunk = await readWithTimeout(peekDeadlineAt - Date.now());
+            if (chunk.done) { upstreamDone = true; break; }
+            if (!chunk.value.byteLength) continue;
+            let value = chunk.value;
+            if (expectedBytes !== null && bufferedBytes + value.byteLength > expectedBytes) {
+              value = value.subarray(0, expectedBytes - bufferedBytes);
+            }
+            if (value.byteLength) {
+              buffered.push(value);
+              bufferedBytes += value.byteLength;
+            }
+            if (expectedBytes !== null && bufferedBytes >= expectedBytes) break;
+          }
+          if (bufferedBytes === 0 ||
+              (upstreamDone && expectedBytes !== null && bufferedBytes < expectedBytes)) {
+            // Vazio/truncado antes de qualquer byte ao cliente: troca de
+            // fonte em vez de entregar mismatch.
+            try { await reader.cancel(); } catch {}
+            markSourceFailed(streamUrl);
+            continue;
+          }
+          commitMp4Headers();
+          committed = true;
+          // Só fonte que entregou bytes de verdade vira pin/sucesso.
+          markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
+          const writeValue = async (value: Uint8Array): Promise<boolean> => {
+            sentBytes += value.byteLength;
+            if (!(res as any).write(value)) {
+              await once(res as any, "drain", { signal: client.signal });
+            }
+            return !client.signal.aborted && !clientAborted.signal.aborted;
+          };
+          for (const value of buffered) {
+            if (!(await writeValue(value))) return;
+          }
+          buffered.length = 0;
+          while (!upstreamDone &&
+                 (expectedBytes === null || sentBytes < expectedBytes) &&
+                 !client.signal.aborted && !clientAborted.signal.aborted) {
+            const chunk = await readWithTimeout(15000);
+            if (chunk.done) { upstreamDone = true; break; }
+            if (!chunk.value.byteLength) continue;
+            let value = chunk.value;
+            if (expectedBytes !== null && sentBytes + value.byteLength > expectedBytes) {
+              // Excedente além do CL prometido: corta e encerra limpo.
+              value = value.subarray(0, expectedBytes - sentBytes);
+            }
+            if (value.byteLength && !(await writeValue(value))) return;
+          }
+          if (client.signal.aborted || clientAborted.signal.aborted) return;
+          if (expectedBytes !== null && sentBytes < expectedBytes) {
+            // Truncou depois do commit: mismatch já é inevitável neste
+            // request, mas a fonte perde pin/entra no negativo pra
+            // próxima tentativa não repetir a mesma cópia.
+            markSourceFailed(streamUrl);
+            if (typeof (res as any).destroy === "function") (res as any).destroy();
+            return;
+          }
+          res.end();
+          return;
+        } catch {
+          timeoutCtrl.abort();
+          if (client.signal.aborted || clientAborted.signal.aborted) return;
+          if (!committed) {
+            // Erro/stall no peek: nenhum header saiu — próximo candidato.
+            markSourceFailed(streamUrl);
+            continue;
+          }
+          markSourceFailed(streamUrl);
+          if (typeof (res as any).destroy === "function") (res as any).destroy();
+          return;
+        } finally {
+          if (typeof (res as any).off === "function") (res as any).off("close", onClose);
+          try { await reader.cancel(); } catch {}
+        }
+      }
+      commitMp4Headers();
+      markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
+      const nodeStream: any = typeof bodyAny.pipe === "function"
+        ? bodyAny
+        : Readable.fromWeb(upstreamRes.body as any);
+      // Mesmo modelo do reader acima: idle só no upstream, contagem
+      // contra o CL prometido e fonte marcada falha se truncar.
+      pipeUpstreamToResponse(nodeStream, res, {
+        idleMs: 15000,
+        expectedBytes: framing.expectedBytes,
+        onTimeout: () => timeoutCtrl.abort(),
+        onIncomplete: () => markSourceFailed(streamUrl),
+      });
+      return;
     } catch (e: any) {
       clearTimeout(timer);
       clientAborted.signal.removeEventListener("abort", onAbort);

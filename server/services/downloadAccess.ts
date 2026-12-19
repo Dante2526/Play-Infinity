@@ -31,7 +31,7 @@
  *  - Falha de leitura do Firestore = 503 (fecha, mas com código
  *    próprio p/ o cliente não mostrar card do Plus p/ quem é Plus).
  */
-import { deriveStatus } from "../../src/utils/subscriptionStatus";
+import { deriveStatus, isAdminEmail } from "../../src/utils/subscriptionStatus";
 import { signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { verifyFirebaseUserToken } from "../middlewares/requireAdminAuth";
 import { getAdminDb } from "../firebaseAdmin";
@@ -60,16 +60,22 @@ export interface DownloadAccessDecision {
 export function decideDownloadAccess(
   data: Record<string, unknown> | null | undefined,
   email?: string | null,
+  emailVerified?: boolean,
 ): DownloadAccessDecision {
+  // Admin só com e-mail VERIFICADO (mesma regra do lease de telas):
+  // conta criada com o e-mail de um admin sem provar posse não ganha
+  // download vitalício — deriveStatus trataria o e-mail cru como admin.
+  const verifiedAdminEmail =
+    emailVerified === true && isAdminEmail(email) ? email : undefined;
   if (!data) {
     // Admin sem doc (conta do dono recém-criada) continua vitalício
     // pela regra do deriveStatus; qualquer outro sem doc não baixa.
-    const status = deriveStatus({}, email);
+    const status = deriveStatus({}, verifiedAdminEmail);
     return status.isVitalicio
       ? { allowed: true, reason: "vitalicio" }
       : { allowed: false, reason: "no-doc" };
   }
-  const status = deriveStatus(data, email);
+  const status = deriveStatus(data, verifiedAdminEmail);
   if (status.isVitalicio) return { allowed: true, reason: "vitalicio" };
   if (status.isPlus && status.isPremium) return { allowed: true, reason: "plus" };
   if (status.isPlus && !status.isPremium) return { allowed: false, reason: "expired" };
@@ -178,7 +184,7 @@ export function bearerTokenOf(req: any): string {
  * Banco indisponível/erro de leitura fecha com 503 próprio — nunca
  * libera no escuro, nunca diz "sem Plus" p/ quem talvez seja Plus.
  */
-async function decideForUser(uid: string, email?: string | null): Promise<DownloadAuthResult> {
+async function decideForUser(uid: string, email?: string | null, emailVerified?: boolean): Promise<DownloadAuthResult> {
   try {
     const db = getAdminDb();
     if (!db) return authUnavailable();
@@ -187,7 +193,7 @@ async function decideForUser(uid: string, email?: string | null): Promise<Downlo
       const legacy = await db.collection("users").doc(uid).get();
       if (legacy.exists) snap = legacy;
     }
-    const decision = decideDownloadAccess(snap.exists ? snap.data() : null, email);
+    const decision = decideDownloadAccess(snap.exists ? snap.data() : null, email, emailVerified);
     return decision.allowed
       ? { ok: true, uid, via: "bearer", reason: decision.reason }
       : plusRequired();
@@ -207,7 +213,7 @@ export async function authorizeDownloadTicketIssue(req: any): Promise<DownloadAu
   if (!token) return authRequired();
   const user = await verifyFirebaseUserToken(token).catch(() => null);
   if (!user?.uid) return authRequired();
-  return decideForUser(user.uid, user.email);
+  return decideForUser(user.uid, user.email, user.emailVerified);
 }
 
 /**

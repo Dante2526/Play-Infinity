@@ -97,6 +97,10 @@ export class CatalogPager<T> {
   tmdbTotalPages = 0;
   totalResults = 0;
   exhausted = false;
+  /** Buffer anterior aguardando reconstrução ordenada (revalidate). */
+  pendingRebuild: T[] | null = null;
+  /** Chaves podadas pelo retain do revalidate: não voltam na re-varredura. */
+  bannedKeys = new Set<string>();
   inflight: Promise<CatalogPageSlice<T>> | null = null;
   fetchTmdbPage: (page: number) => Promise<CatalogTmdbPage<T>>;
   keyOf: (item: T) => string;
@@ -113,20 +117,24 @@ export class CatalogPager<T> {
   }
 
   /**
-   * Snapshot de disponibilidade novo no MESMO recorte: preserva o
-   * buffer (página >1 não esvazia esperando re-varredura), poda o que
-   * morreu e re-varre do início p/ título recém-confirmado entrar —
-   * dedupe contra o buffer impede duplicar.
+   * Snapshot de disponibilidade novo no MESMO recorte: poda o que
+   * morreu e marca reconstrução ordenada. Antes o buffer antigo era
+   * preservado e a re-varredura só ANEXAVA no fim: título
+   * recém-confirmado (ex.: lançamento de hoje) caía na última página
+   * em vez da posição da ordenação. Agora a próxima página re-varre
+   * do início na ordem certa; o buffer antigo só volta como reserva
+   * se a re-varredura falhar/não encher (página >1 não esvazia).
    */
   revalidate(
     fetchTmdbPage: (page: number) => Promise<CatalogTmdbPage<T>>,
     retain?: (item: T) => boolean,
   ): void {
     this.fetchTmdbPage = fetchTmdbPage;
-    if (retain) this.buffer = this.buffer.filter(retain);
-    this.seen = new Set(this.buffer.map((item) => this.keyOf(item)));
-    this.nextTmdbPage = 1;
-    this.exhausted = false;
+    const base = this.pendingRebuild ?? this.buffer;
+    this.bannedKeys = new Set(
+      retain ? base.filter((item) => !retain(item)).map((item) => this.keyOf(item)) : [],
+    );
+    this.pendingRebuild = retain ? base.filter(retain) : [...base];
   }
 
   get pageSize(): number {
@@ -144,6 +152,17 @@ export class CatalogPager<T> {
   async loadPage(uiPage: number): Promise<CatalogPageSlice<T>> {
     const page = Math.max(1, Math.floor(uiPage) || 1);
     const need = page * this.pageSize;
+    // Reconstrução pós-snapshot: buffer fresco na ordem da consulta;
+    // o antigo fica de reserva p/ falha/teto de varredura (abaixo).
+    const staleBuffer = this.pendingRebuild;
+    if (staleBuffer) {
+      this.pendingRebuild = null;
+      this.buffer = [];
+      this.seen = new Set();
+      this.nextTmdbPage = 1;
+      this.exhausted = false;
+    }
+    let sawFailure = false;
     const batchPages = Math.max(1, this.options.batchPages || TMDB_PAGES_PER_CATALOG_PAGE);
     // Teto de varredura por chamada: filtro pesado (kids) pode exigir
     // muitas páginas do TMDB p/ encher 20; sem teto a grade travaria
@@ -193,7 +212,7 @@ export class CatalogPager<T> {
       for (const result of usable) {
         for (const item of result?.items || []) {
           const key = this.keyOf(item);
-          if (this.seen.has(key)) continue;
+          if (this.seen.has(key) || this.bannedKeys.has(key)) continue;
           this.seen.add(key);
           this.buffer.push(item);
         }
@@ -203,14 +222,44 @@ export class CatalogPager<T> {
       if (this.tmdbTotalPages > 0 && this.nextTmdbPage > this.tmdbTotalPages) {
         this.exhausted = true;
       }
-      if (firstFailed !== -1) break; // tenta a mesma página na próxima chamada
+      if (firstFailed !== -1) {
+        sawFailure = true;
+        break; // tenta a mesma página na próxima chamada
+      }
+    }
+
+    // Reserva da reconstrução: varredura fresca incompleta (falha ou
+    // teto) não esvazia a grade — títulos antigos que a fresca ainda
+    // não alcançou completam no fim. Esgotado é verdade fresca: nada
+    // de reserva ressuscitando título que saiu da consulta.
+    if (staleBuffer && !this.exhausted && this.buffer.length < need) {
+      for (const item of staleBuffer) {
+        const key = this.keyOf(item);
+        if (this.seen.has(key) || this.bannedKeys.has(key)) continue;
+        this.seen.add(key);
+        this.buffer.push(item);
+      }
+      // Falha transitória: a próxima chamada reconstrói de novo p/
+      // restaurar a ordem quando a consulta voltar (cursor sozinho
+      // anexaria o que faltou no fim do buffer mesclado).
+      if (sawFailure) this.pendingRebuild = [...this.buffer];
     }
 
     const start = (page - 1) * this.pageSize;
     const items = this.buffer.slice(start, start + this.pageSize);
+    // Estimativa ceil(totalTMDB/3) supõe sobrevivência de 1/3: com
+    // filtro leve (ou união séries+filmes, 40 crus/página) o real é
+    // maior e o "Próxima" desabilitava na página estimada com
+    // catálogo de sobra atrás — título inalcançável. Não esgotado e
+    // página cheia = existe pelo menos mais uma página p/ tentar;
+    // o total exibido é piso e cresce ao avançar.
     const totalPages = this.exhausted
       ? Math.max(1, Math.ceil(this.buffer.length / this.pageSize))
-      : Math.max(page, catalogTotalPages(this.tmdbTotalPages));
+      : Math.max(
+          page + (this.buffer.length >= need ? 1 : 0),
+          catalogTotalPages(this.tmdbTotalPages),
+          Math.ceil(this.buffer.length / this.pageSize),
+        );
     return {
       items,
       totalPages,

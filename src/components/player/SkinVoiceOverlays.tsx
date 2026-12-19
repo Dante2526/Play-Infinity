@@ -75,7 +75,7 @@ export const SkinVoiceOverlays = React.memo(function SkinVoiceOverlays({
 
   {/* Feedback Visual Futurista do Assistente de Voz Infinity */}
   {voiceFeedback.visible && (
-    <div role="status" aria-live="polite" aria-label={`Assistente Infinity: ${voiceFeedback.text}`}
+    <div key={voiceFeedback.id} role="status" aria-live="polite" aria-label={`Assistente Infinity: ${voiceFeedback.text}`}
     className="absolute top-[max(4rem,calc(env(safe-area-inset-top)+3rem))] sm:top-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none flex items-center gap-3 px-5 py-2.5 rounded-2xl bg-neutral-950 border border-white/20 text-white shadow-[0_12px_40px_rgba(0,0,0,0.9),0_0_25px_rgba(249,115,22,0.35)] transition-all duration-300 animate-in fade-in zoom-in-95 motion-reduce:animate-none">
       {voiceFeedback.type === "listening" ? (
         /* Equalizador Animado de Ondas Sonoras (Soundwave Visualizer) */

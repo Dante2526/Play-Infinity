@@ -69,7 +69,7 @@ test('provider abre em lançamentos/séries (pedido do Near), catálogo completo
 
 test('busca lê três páginas do TMDB e fileiras da home duas', () => {
   const search = read('src/services/catalogSearch.ts');
-  assert.match(search, /\[1, 2, 3\]\.map\(page => searchMultiOutcome\(query, page\)\)/);
+  assert.match(search, /\[1, 2, 3\]\.map\(page =>\s*searchMultiOutcome\(queryYear \? titleQuery : query, page\)\)/);
   const src = read('src/services/tmdb.ts');
   assert.match(src, /searchMulti = async \(query: string, page: number = 1\)/);
   for (const fn of ['getAnimes', 'getDoramas', 'getKidsContent', 'getKidsSeries']) {

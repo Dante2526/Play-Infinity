@@ -339,7 +339,7 @@ test('HomePage.tsx e ContentRow.tsx estão conectados corretamente para renderiz
   const homeSrc = fs.readFileSync(path.join(root, 'src/pages/HomePage.tsx'), 'utf8');
   const rowSrc = fs.readFileSync(path.join(root, 'src/components/ContentRow.tsx'), 'utf8');
 
-  assert.match(homeSrc, /<ContentRow\s+title="LGBT\+"[^>]*items=\{catalogFilter\(displayedLgbtItems\)\}\s+aspect="portait"\s+onItemClick=\{onItemClick\}\s*\/>/);
+  assert.match(homeSrc, /<ContentRow\s+title="LGBT\+"[^>]*items=\{catalogRowFilter\(displayedLgbtItems\)\}\s+aspect="portait"\s+onItemClick=\{onItemClick\}\s*\/>/);
   // catalogFilter é mais forte que kidsFilter: kids + remove fonte confirmada morta.
   assert.match(homeSrc, /const catalogFilter = <T,>\(list: T\[\]\): T\[\] =>\s*kidsFilter\(list\)\.filter\(\(item: any\) => item && !isMediaConfirmedDead\(item\)\);/);
   assert.match(homeSrc, /getLgbtMovies\(/);

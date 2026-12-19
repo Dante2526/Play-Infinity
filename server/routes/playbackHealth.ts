@@ -60,7 +60,7 @@ router.get('/api/playback-candidates',async(req,res)=>{
       discovery.set(key,created);entry=created;
     }
     const mergeSources=(sources:any[])=>{
-      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad|pt[-_ ]?br|nacional/i.test(v.audio||''))?0:sources.every((v:any)=>/legendad|original|ingl/i.test(v.audio||''))?2:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
+      if(sources?.length)hints.srv_byse={audioPriority:sources.some((v:any)=>/dublad/i.test(v.audio||''))?0:sources.length&&sources.every((v:any)=>/legendad/i.test(v.audio||''))?2:1,listed:true,warm:false,fileIds:sources.map((v:any)=>v.fileId)};
     };
     if(!hasAnyListed&&entry){
       let timer:ReturnType<typeof setTimeout>|undefined;

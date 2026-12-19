@@ -36,6 +36,10 @@ export interface VoiceAssistantFeedback {
   visible: boolean;
   text: string;
   type: 'listening' | 'success' | 'info' | 'error';
+  /** Sequência de cada exibição: vira key do overlay p/ a animação de
+   * entrada remontar/repetir em acionamentos rápidos seguidos (sem id,
+   * o mesmo elemento só troca o texto e a animação não aparece de novo). */
+  id: number;
 }
 
 const ABORT_COOLDOWN_MS = 150;
@@ -48,6 +52,13 @@ const POST_COMMAND_WAKE_COOLDOWN_MS = 2200;
 const PLAY_AUDIO_FOCUS_GUARD_MS = 800;
 const MOBILE_PLAY_AUDIO_FOCUS_GUARD_MS = 2500;
 const MOBILE_ZOMBIE_RENEW_MS = 90000;
+// Eco pós-comando: interim/re-emissão da mesma fala executada não reabre
+// a escuta fantasma; final idêntico vindo de sessão reiniciada idem.
+const POST_COMMAND_ECHO_INTERIM_MS = 4000;
+const POST_COMMAND_ECHO_RESTART_MS = 5000;
+// Teto da janela awake renovada por interim (diálogo do filme): sem teto,
+// interim contínuo mantinha a animação de escuta na tela para sempre.
+const MAX_AWAKE_RENEW_MS = 12000;
 
 function isMobileAudioFocusSensitive(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -168,7 +179,8 @@ export function usePlayerVoiceAssistant({
   const [feedback, setFeedback] = useState<VoiceAssistantFeedback>({
     visible: false,
     text: '',
-    type: 'info'
+    type: 'info',
+    id: 0
   });
 
   const recognitionRef = useRef<any>(null);
@@ -177,6 +189,7 @@ export function usePlayerVoiceAssistant({
   const isListeningRef = useRef(false);
   const isAwakeRef = useRef(false);
   const awakeTimerRef = useRef<any>(null);
+  const awakeSinceRef = useRef(0);
   const lastExecutedRef = useRef<{ action: string; at: number }>({ action: '', at: 0 });
   const lastCommandExecutedAtRef = useRef(0);
   const lastConsumedTranscriptRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
@@ -215,6 +228,10 @@ export function usePlayerVoiceAssistant({
   const startSessionRef = useRef<(allowOneShot?: boolean) => void>(() => {});
   const restartTimerRef = useRef<any>(null);
   const feedbackTimeoutRef = useRef<any>(null);
+  const feedbackSeqRef = useRef(0);
+  // Espelho síncrono do feedback p/ decidir reexibir o overlay sem
+  // depender de render (chamar "Infinity" já acordado com overlay fechado).
+  const feedbackRef = useRef<{ visible: boolean; type: VoiceAssistantFeedback['type'] }>({ visible: false, type: 'info' });
 
   useEffect(() => { onCommandRef.current = onCommand; }, [onCommand]);
   useEffect(() => { onWakeRef.current = onWakeWordDetected; }, [onWakeWordDetected]);
@@ -225,8 +242,11 @@ export function usePlayerVoiceAssistant({
 
   const showFeedback = useCallback((text: string, type: VoiceAssistantFeedback['type'] = 'info', durationMs = 3000) => {
     if (feedbackTimeoutRef.current) clearTimeout(feedbackTimeoutRef.current);
-    setFeedback({ visible: true, text, type });
+    feedbackSeqRef.current += 1;
+    feedbackRef.current = { visible: true, type };
+    setFeedback({ visible: true, text, type, id: feedbackSeqRef.current });
     feedbackTimeoutRef.current = setTimeout(() => {
+      feedbackRef.current = { visible: false, type: 'info' };
       setFeedback(prev => ({ ...prev, visible: false, type: 'info' }));
     }, durationMs);
   }, []);
@@ -270,6 +290,7 @@ export function usePlayerVoiceAssistant({
 
   const deactivateAwake = useCallback((delayMs = 0) => {
     if (awakeTimerRef.current) clearTimeout(awakeTimerRef.current);
+    awakeSinceRef.current = 0;
     pendingInterimRef.current = null;
     if (delayMs > 0) {
       awakeTimerRef.current = setTimeout(() => {
@@ -339,6 +360,9 @@ export function usePlayerVoiceAssistant({
         isContinuousRef.current = false;
         setIsContinuous(false);
         safeStopCurrentRecognition();
+        // Nunca desligar mudo: sem aviso, chamar "Infinity" depois parece
+        // assistente travado. O clique no mic religa.
+        showFeedback('Assistente pausado p/ liberar o fone Bluetooth. Toque no microfone p/ religar.', 'info', 4000);
       }
     }
     return true;
@@ -353,6 +377,9 @@ export function usePlayerVoiceAssistant({
 
   const activateAwake = useCallback((durationMs = 4500) => {
     if (awakeTimerRef.current) clearTimeout(awakeTimerRef.current);
+    if (!isAwakeRef.current || awakeSinceRef.current === 0) {
+      awakeSinceRef.current = Date.now();
+    }
     isAwakeRef.current = true;
     setIsAwake(true);
     awakeTimerRef.current = setTimeout(() => {
@@ -360,7 +387,11 @@ export function usePlayerVoiceAssistant({
         return;
       }
       isAwakeRef.current = false;
+      awakeSinceRef.current = 0;
       setIsAwake(false);
+      if (feedbackRef.current.type === 'listening') {
+        feedbackRef.current = { visible: false, type: 'info' };
+      }
       setFeedback(prev => (prev.type === 'listening' ? { ...prev, visible: false, type: 'info' } : prev));
       onWakeExpiredRef.current?.();
       if (!isContinuousRef.current) {
@@ -395,11 +426,13 @@ export function usePlayerVoiceAssistant({
     }
   }, [isPlaying]);
 
-  const registerFailure = useCallback((reason: string, notifyAtThird = false) => {
+  const registerFailure = useCallback((reason: string, notifyAtThird = true) => {
     consecutiveFailuresRef.current += 1;
     const rawBackoff = computeVoiceBackoffMs(consecutiveFailuresRef.current);
-    // Queda de socket ocioso na Web Speech API ('network') reconecta em no máximo 2s
-    const backoff = reason === 'network' ? Math.min(rawBackoff, 2000) : rawBackoff;
+    // Teto de 2s p/ TODA falha transitória (network, not-allowed pós-abort,
+    // audio-capture, start_error): backoff escalando até 30s deixava o
+    // assistente mudo chamando "Infinity" sem overlay nem resposta.
+    const backoff = Math.min(rawBackoff, 2000);
     nextRetryAtRef.current = Date.now() + backoff;
     if (notifyAtThird && consecutiveFailuresRef.current === 3) {
       showFeedback('Microfone ocupado ou indisponível. Tentando reconectar...', 'error', 3500);
@@ -439,6 +472,34 @@ export function usePlayerVoiceAssistant({
       return;
     }
 
+    // Eco pós-comando (sintoma: aumentou o volume e a animação de escuta
+    // voltou e não sumiu): interim re-emitido da mesma fala executada, com
+    // assistente já dormindo, não reabre wake/overlay nem guarda pending
+    // que executaria de novo no expiry. Final idêntico vindo de sessão
+    // contínua reiniciada depois da execução também é eco do restart.
+    // Repetição intencional na mesma sessão / depois da janela segue valendo.
+    const lastConsumed = lastConsumedTranscriptRef.current;
+    if (
+      lastConsumed.text &&
+      primaryNorm &&
+      (primaryNorm === lastConsumed.text ||
+        lastConsumed.text.startsWith(primaryNorm) ||
+        primaryNorm.startsWith(lastConsumed.text))
+    ) {
+      if (!isFinal && !isAwakeRef.current && now - lastConsumed.at < POST_COMMAND_ECHO_INTERIM_MS) {
+        return;
+      }
+      if (
+        isFinal &&
+        command !== null &&
+        primaryNorm === lastConsumed.text &&
+        now - lastConsumed.at < POST_COMMAND_ECHO_RESTART_MS &&
+        sessionStartedAtRef.current > lastConsumed.at
+      ) {
+        return;
+      }
+    }
+
     const wasAlreadyAwake = isAwakeRef.current;
 
     const inPostPlayCooldown =
@@ -448,8 +509,12 @@ export function usePlayerVoiceAssistant({
     let wakeJustActivated = false;
     const awakeWindowMs = useWebAudioFallbackRef.current ? 6000 : 4500;
 
-    // 1. Acorda rapidamente mesmo no interim para pausar o filme na hora e abrir a janela de comando
-    if (wakeDetected && !inPostPlayCooldown) {
+    // 1. Acorda rapidamente mesmo no interim para pausar o filme na hora e abrir a janela de comando.
+    // Cooldown pós-PLAY é anti-eco do wake sozinho: wake+comando na mesma
+    // fala já executava, mas sem overlay/animação — sequência rápida
+    // ("continua" -> "Infinity pausar") parecia morta. Com comando, acorda
+    // e mostra; wake sozinho no cooldown segue ignorado.
+    if (wakeDetected && (!inPostPlayCooldown || command)) {
       if (!isAwakeRef.current) {
         wakeJustActivated = true;
         unmatchedRenewalsRef.current = 0;
@@ -462,6 +527,11 @@ export function usePlayerVoiceAssistant({
         showFeedback('🎤 Ouvindo comando...', 'listening', awakeWindowMs);
       } else {
         activateAwake(awakeWindowMs);
+        // Já acordado mas overlay fechado/trocado: chamar de novo re-mostro
+        // o "Ouvindo comando" (sem remontar a cada interim da mesma fala).
+        if (!feedbackRef.current.visible || feedbackRef.current.type !== 'listening') {
+          showFeedback('🎤 Ouvindo comando...', 'listening', awakeWindowMs);
+        }
       }
     }
 
@@ -470,7 +540,12 @@ export function usePlayerVoiceAssistant({
       if ((wakeDetected || isAwakeRef.current) && command) {
         pendingInterimRef.current = { command, resultIndex };
       }
-      if (isAwakeRef.current && !wakeJustActivated) {
+      if (
+        isAwakeRef.current &&
+        !wakeJustActivated &&
+        awakeSinceRef.current > 0 &&
+        now - awakeSinceRef.current < MAX_AWAKE_RENEW_MS
+      ) {
         activateAwake(awakeWindowMs);
       }
       return;
@@ -609,7 +684,7 @@ export function usePlayerVoiceAssistant({
           // roda via timer sem User Gesture recente, mesmo com permissão já concedida.
           if (isMicrophonePermissionGranted()) {
             console.warn('[VoiceAssistant] not-allowed transitório no mobile (aguardando toque físico).');
-            registerFailure('not_allowed_transient', false);
+            registerFailure('not_allowed_transient');
             return;
           }
           syncMicrophonePermission('denied');
@@ -632,7 +707,7 @@ export function usePlayerVoiceAssistant({
             }
           }
           console.warn(`[VoiceAssistant] Falha na voz (${err}), aplicando backoff...`);
-          registerFailure(err, err === 'audio-capture' || err === 'service-not-allowed');
+          registerFailure(err);
         }
       };
 
@@ -851,8 +926,26 @@ export function usePlayerVoiceAssistant({
           })
           .catch((err: any) => {
             if (stopped) return;
-            // 401/429 já entraram em cooldown: não contam pra troca de motor.
-            if (err?.sttCooldown) return;
+            // 401/429/sem token entram em cooldown longo: no desktop com
+            // Web Speech nativa, ficar no WebAudio prendia o assistente
+            // mudo no cooldown (utterance nem era enviada, streak nunca
+            // chegava ao limiar de troca). Volta pro nativo com streak de
+            // rede zerado p/ ele ter chance real. Mobile/Edge mantêm
+            // cooldown (nativo é o motor quebrado lá).
+            if (err?.sttCooldown) {
+              const SpeechClass = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+              if (!isMobileAudioFocusSensitive() && !isEdgeBrowser() && SpeechClass) {
+                console.warn('[VoiceAssistant] /api/voice-stt em cooldown (401/429/sem token). Voltando para SpeechRecognition nativo.');
+                useWebAudioFallbackRef.current = false;
+                sttErrorStreakRef.current = 0;
+                networkErrorStreakRef.current = 0;
+                safeStopCurrentRecognition();
+                if (isContinuousRef.current) {
+                  scheduleSessionStart(250);
+                }
+              }
+              return;
+            }
             sttErrorStreakRef.current += 1;
             // NUNCA desliga o motor WebAudio no celular: voltar para SpeechRecognition no Android
             // disputa AudioFocus com o <video> e mata a escuta permanentemente após 3 oscilações de rede/rate-limit!
@@ -866,6 +959,7 @@ export function usePlayerVoiceAssistant({
               console.warn('[VoiceAssistant] /api/voice-stt indisponível (5 falhas desktop). Alternando para SpeechRecognition nativo.');
               useWebAudioFallbackRef.current = false;
               sttErrorStreakRef.current = 0;
+              networkErrorStreakRef.current = 0;
               safeStopCurrentRecognition();
               if (isContinuousRef.current) {
                 scheduleSessionStart(250);
@@ -1060,7 +1154,7 @@ export function usePlayerVoiceAssistant({
         try { if (preCreatedCtx.state !== 'closed') void preCreatedCtx.close(); } catch {}
       }
       isStartingRef.current = false;
-      registerFailure('start_error', false);
+      registerFailure('start_error');
     }
   }, [lang, handleTranscript, showFeedback, registerFailure, scheduleSessionStart, safeStopCurrentRecognition]);
 
@@ -1128,7 +1222,7 @@ export function usePlayerVoiceAssistant({
       recognitionRef.current = null;
       isListeningRef.current = false;
       isStartingRef.current = false;
-      registerFailure('start_error', false);
+      registerFailure('start_error');
     }
   }, [isSupported, safeStopCurrentRecognition, scheduleSessionStart, createRecognition, registerFailure, startWebAudioSttSession]);
 

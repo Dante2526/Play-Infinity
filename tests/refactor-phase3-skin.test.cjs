@@ -83,7 +83,7 @@ test('condicionais e handlers dos blocos preservados nos componentes', () => {
   assert.match(components.SkinLockOverlay, /\{isLocked && \(/);
   assert.match(components.SkinTopBar, /\{!isMiniPlayer && \(/);
   assert.match(components.SkinTopBar, /min-h-\[44px\] min-w-\[44px\]/);
-  assert.match(components.SkinVerticalSliders, /\{isFullscreen && !isEffectiveExternal && isTouchDevice && \(/);
+  assert.match(components.SkinVerticalSliders, /\{isFullscreen && !isEffectiveExternal && \(/);
   assert.match(components.SkinCenterControls, /handleSeekRelative\(-10\)/);
   assert.match(components.SkinCenterControls, /handleSeekRelative\(10\)/);
   assert.match(components.SpeedMenu, /\{showSpeedMenu && \(/);

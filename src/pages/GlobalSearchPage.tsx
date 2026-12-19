@@ -36,7 +36,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable } from "../utils/mediaUtils";
+import { CatalogItem, isCamForItem, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, isMediaAvailable, subscribeAudioHints, getAudioHintVersion, subscribeCamEvidence, getCamEvidenceVersion, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, ensureRuntimeSnapshot } from "../utils/mediaUtils";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { searchCatalog } from "../services/catalogSearch";
 import { 
@@ -141,6 +141,10 @@ const SearchResultCard = React.memo(function SearchResultCard({
   kidsProfile?: boolean;
   index?: number;
 }) {
+  // Selo de áudio/CAM chega assíncrono (confirmação/evidência) e o item
+  // é o mesmo objeto: sem assinar, o memo segurava o card sem selo.
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
+  React.useSyncExternalStore(subscribeCamEvidence, getCamEvidenceVersion, getCamEvidenceVersion);
   return (
     <div 
       tabIndex={0} role="button" onClick={() => onItemClick(item.id, item)}
@@ -170,7 +174,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
           <span className="px-2 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white border border-white/10 uppercase">
             {item.type === 'series' ? 'Série' : 'Filme'}
           </span>
-          {checkIsCam(item.title, item.quality) && (
+          {isCamForItem(item) && (
             <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black font-black text-[9px] tracking-wider uppercase shadow">
               CAM
             </span>
@@ -210,7 +214,7 @@ const SearchResultCard = React.memo(function SearchResultCard({
               1, 
               1, 
               item.quality, 
-              checkIsCam(item.title, item.quality),
+              isCamForItem(item),
               undefined,
               false,
               item.imageUrl,
@@ -237,6 +241,13 @@ const SearchResultCard = React.memo(function SearchResultCard({
   );
 });
 
+// Busca lembrada entre remontagens: abrir detalhes e voltar remontava
+// a página com termo/filtro vazios (e o termo de voz antigo da home
+// ressuscitava por cima do que a pessoa digitou depois). Voz nova
+// (nonce novo) sempre vence; voltar mantém o que estava na tela.
+let rememberedSearch: { query: string; filter: 'all' | 'movie' | 'tv' | 'anime' } = { query: '', filter: 'all' };
+let consumedVoiceNonce = 0;
+
 export function GlobalSearchPage({
   onItemClick,
   onPlay,
@@ -249,13 +260,20 @@ export function GlobalSearchPage({
   initialQuery?: string,
   initialQueryNonce?: number
 }) {
-  const [searchQuery, setSearchQuery] = useState(initialQuery);
+  const voiceIsNew = Boolean(initialQuery) && initialQueryNonce !== consumedVoiceNonce;
+  const [searchQuery, setSearchQuery] = useState(voiceIsNew ? initialQuery : rememberedSearch.query);
 
   // Nova fala na home com a página já montada: atualiza o termo (dispara a busca)
   React.useEffect(() => {
-    if (initialQuery) setSearchQuery(initialQuery);
+    if (initialQuery && initialQueryNonce !== consumedVoiceNonce) {
+      consumedVoiceNonce = initialQueryNonce;
+      setSearchQuery(initialQuery);
+    }
   }, [initialQuery, initialQueryNonce]);
-  const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv' | 'anime'>('all');
+  const [activeFilter, setActiveFilter] = useState<'all' | 'movie' | 'tv' | 'anime'>(rememberedSearch.filter);
+  React.useEffect(() => {
+    rememberedSearch = { query: searchQuery, filter: activeFilter };
+  }, [searchQuery, activeFilter]);
   const kidsProfile = useKidsProfile();
   const deferredQuery = React.useDeferredValue(searchQuery);
   const deferredFilter = React.useDeferredValue(activeFilter);
@@ -281,19 +299,31 @@ export function GlobalSearchPage({
     }
   });
 
-  const allCatalogs = React.useMemo(() => getAllCatalogItems(), []);
+  // Snapshot runtime/áudio/CAM como catálogo e provider: título morto
+  // confirmado sai e selo confirmado entra sem remontar a página.
+  const snapshotVersion = React.useSyncExternalStore(subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAvailabilitySnapshotVersion);
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
+  React.useSyncExternalStore(subscribeCamEvidence, getCamEvidenceVersion, getCamEvidenceVersion);
+  React.useEffect(() => { void ensureRuntimeSnapshot(); }, []);
+  const allCatalogs = React.useMemo(() => getAllCatalogItems(), [snapshotVersion]);
 
   // Search metadata and confirm new sources without relying on the build snapshot.
+  const lastSearchedQueryRef = useRef<string | null>(null);
   React.useEffect(() => {
     const controller = new AbortController();
     if (!searchQuery.trim()) {
+      lastSearchedQueryRef.current = searchQuery;
       setTmdbResults([]);
       setIsSearching(false);
       setIsVerifying(false);
       setSearchIncomplete(false);
       return () => controller.abort();
     }
-    setTmdbResults([]);
+    // Troca de aba/perfil/snapshot com o mesmo termo mantém a grade
+    // (já filtrada na exibição) enquanto reverifica; termo novo limpa
+    // pra não rotular resultado velho com a consulta nova.
+    if (lastSearchedQueryRef.current !== searchQuery) setTmdbResults([]);
+    lastSearchedQueryRef.current = searchQuery;
     setIsSearching(true);
     setSearchIncomplete(false);
     const timeoutId = setTimeout(async () => {
@@ -354,8 +384,9 @@ export function GlobalSearchPage({
                 <Search className="w-5 h-5 text-neutral-500 group-focus-within:text-orange-500 transition-colors" />
               )}
             </div>
-            <input 
-              type="text" 
+            <input
+              type="text"
+              aria-label="Buscar filme, série, anime ou dorama"
               placeholder={isListening ? "Ouvindo sua voz... Fale agora..." : "Digite o nome do filme ou série (ex: Avatar, Harry Potter)..."} 
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -528,21 +559,33 @@ export function GlobalSearchPage({
                       )}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/20 to-transparent"></div>
                       
-                      {/* Badge CAM */}
-                      {checkIsCam(item.title, item.quality) && (
-                        <div className="absolute top-2.5 left-2.5 z-10">
+                      {/* Badges: mesmos selos verdadeiros do resultado */}
+                      <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1">
+                        {isCamForItem(item) && (
                           <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md">
                             CAM
                           </span>
-                        </div>
-                      )}
+                        )}
+                        {item.releaseDate && item.releaseDate > new Date().toISOString().slice(0, 10) && (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-500 text-black font-black text-[9px] tracking-wider uppercase shadow">
+                            Em breve
+                          </span>
+                        )}
+                        {audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt)) && (
+                          <span className={`px-1.5 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow ${audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                            {audioBadgeLabel(resolveAudioHint(getAudioHint(item.tmdbId || item.id, item.type), item.audioHint, item.audioHintAt))}
+                          </span>
+                        )}
+                      </div>
 
                       {/* Play Overlay */}
                       <div className="absolute inset-0 flex items-center justify-center opacity-0 [@media(hover:hover)]:group-hover:opacity-100 group-focus-within:opacity-100 group-[.tv-focused]:opacity-100 transition-opacity motion-reduce:transition-none">
                         <div 
                           tabIndex={0} role="button" onClick={(e) => {
                             e.stopPropagation();
-                            if (kidsProfile) { onItemClick(item.id, item); return; }
+                            // Kids e título futuro abrem detalhes, como no
+                            // card de resultado — nunca play direto.
+                            if (kidsProfile || (item.releaseDate && item.releaseDate > new Date().toISOString().slice(0, 10))) { onItemClick(item.id, item); return; }
                             onPlay?.(
                               item.title, 
                               item.playerUrl, 
@@ -552,7 +595,7 @@ export function GlobalSearchPage({
                               1, 
                               1, 
                               item.quality, 
-                              checkIsCam(item.title, item.quality),
+                              isCamForItem(item),
                               undefined,
                               false,
                               item.imageUrl,
@@ -587,10 +630,14 @@ export function GlobalSearchPage({
                 <h2 className="text-xl font-bold text-white border-l-4 border-orange-500 pl-3">
                   Resultados para "{deferredQuery}" ({displayedResults.length})
                 </h2>
-                {isVerifying && (
+                {isVerifying ? (
                   <span className="flex items-center gap-2 text-xs text-neutral-400" role="status">
                     <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin" />
                     Verificando mais títulos…
+                  </span>
+                ) : searchIncomplete && (
+                  <span className="text-xs text-neutral-400" role="status">
+                    Alguns títulos não puderam ser confirmados agora.
                   </span>
                 )}
               </div>

@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { checkIsCam, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
+import { isCamForItem, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
 import { resizeTmdbImageUrl } from "../utils/tmdbImage";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
@@ -366,7 +366,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
           </span>
           {/* Image */}
           <div className="relative w-[78%] md:w-[80%] ml-auto h-full rounded-xl overflow-hidden shadow-lg border border-neutral-800 group-hover:border-orange-500/50 group-focus:border-orange-500/50 transition-colors z-10">
-             {checkIsCam(item.title, item.quality) && (
+             {isCamForItem(item) && (
                <span className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md flex items-center gap-1">
                  CAM
                </span>
@@ -396,7 +396,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
             </span>
           )}
           <AudioBadge item={item} className={item.provider ? "top-8 left-2" : "top-2 left-2"} />
-          {checkIsCam(item.title, item.quality) && (
+          {isCamForItem(item) && (
             <span className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md flex items-center gap-1">
               CAM
             </span>
@@ -442,6 +442,7 @@ export const ContentCard = React.memo(ContentCardInner, (prev, next) => {
          prev.item.season === next.item.season &&
          prev.item.episodeNumber === next.item.episodeNumber &&
          badgeOf(prev.item) === badgeOf(next.item) &&
+         isCamForItem(prev.item) === isCamForItem(next.item) &&
          prev.idx === next.idx &&
          prev.isTop10 === next.isTop10 &&
          prev.aspect === next.aspect &&
@@ -458,7 +459,7 @@ export const ContentRow = React.memo(ContentRowInner, (prev, next) => {
   const sameItems = prev.items === next.items || (
     Array.isArray(prev.items) && Array.isArray(next.items) &&
     prev.items.length === next.items.length &&
-    prev.items.every((item: any, i: number) => item === next.items[i])
+    prev.items.every((item: any, i: number) => item === next.items[i] && isCamForItem(item) === isCamForItem(next.items[i]))
   );
   return prev.title === next.title &&
          sameItems &&

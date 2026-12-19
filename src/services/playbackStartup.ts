@@ -558,7 +558,30 @@ export function createStartupMediaClock() {
  *   demais voltam a 12s.
  * - Demais provedores: 12s.
  */
-export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean, soleProven = false) {
+/**
+ * Orçamento de seleção fria das rotas StreamTape/MixDrop no servidor
+ * (selectIdentitySource / md-stream: ondas de medição do pool + refresh
+ * de catálogo, teto de 18s antes do 502). O HTML do iframe só existe
+ * DEPOIS dessa seleção — metadados antes disso são impossíveis, igual
+ * ao BYSE frio. Cliente que corta em 10,5–15s abandona a seleção no
+ * meio (o 502 chega com o frame já descartado) e a cascata revisita o
+ * mesmo servidor depois. Sem alternativa VERIFICADA, o prazo cobre a
+ * seleção inteira + metadados; com alternativa verificada quem corta
+ * rápido é o prazo sem-metadados (6s/8s), não este teto.
+ */
+export const COLD_POOL_SELECT_BUDGET_MS = 18000;
+export const isColdPoolSelectKey = (key: string) =>
+  key === 'srv_streamtape' || key === 'srv_mixdrop';
+
+export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean, soleProven = false, coldSelect = false) {
+  // Seleção fria StreamTape/MixDrop sem ticket preparado: 18s de
+  // seleção server-side + margem p/ HTML/metadados/1º frame. Vale
+  // também com alternativa unknown por tentar (trocar um desconhecido
+  // por outro no meio da seleção não acelera nada) e como única
+  // listada restante (era o corte de 15s contra seleção de 18s).
+  if (coldSelect && !prepared && isColdPoolSelectKey(key)) {
+    return COLD_POOL_SELECT_BUDGET_MS + 3000;
+  }
   // Única fonte provada/listada: seleção upstream + TTFB + moov no 4G
   // passa dos 12s genéricos (T7E25/E26: TTFB ~1,7s daqui, seleção no
   // servidor tem deadline próprio de 12s) — matar aos 12s e cair em
@@ -609,7 +632,7 @@ export function startupNoMetadataLimit(
   candidates: string[],
   attempted: ReadonlySet<string>,
   health: ServerHealthMap,
-  opts: { coldByse?: boolean; hints?: Record<string, CatalogueHint> } = {},
+  opts: { coldByse?: boolean; coldSelect?: boolean; hints?: Record<string, CatalogueHint> } = {},
 ) {
   const freshHealth = normalizePlaybackHealth(health);
   const verified = (k: string) => freshHealth[k]?.state === 'available';
@@ -617,6 +640,16 @@ export function startupNoMetadataLimit(
     k => k !== selectedKey && !attempted.has(k) && verified(k),
   );
   if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  // StreamTape/MixDrop frios (sem ticket do health): o iframe é a
+  // própria seleção server-side (teto 18s) — sem metadados até ela
+  // fechar ou devolver o 502 exhausted, que dispara o fallback na
+  // hora pelo postMessage. Cortar em 10,5s (listado com outra listada)
+  // ou 15s (única listada restante) matava a seleção antes da resposta
+  // e o 502 chegava num frame já descartado. 19s = seleção + 1s de
+  // metadados; alternativa verificada continua cortando em 6s/8s.
+  if (opts.coldSelect && isColdPoolSelectKey(selectedKey)) {
+    return COLD_POOL_SELECT_BUDGET_MS + 1000;
+  }
   // BYSE frio sem alternativa verificada: sem metadados até a resolução
   // server-side fechar (PoW/ticket) — 7,5s/10,5s abandonava a tentativa
   // que estava aquecendo o cache e a cascata voltava pra ele depois.
@@ -658,14 +691,28 @@ export function provenSourceRetryKey(
   rawHealth: ServerHealthMap,
   alreadyRetried: ReadonlySet<string>,
   hints?: Record<string, CatalogueHint>,
+  exhaustedDefinitive?: ReadonlySet<string>,
 ): string | undefined {
+  // UMA retomada TOTAL por identity, não uma por servidor: com 4
+  // listados falhando a frio, o conjunto por-chave revisitava cada um
+  // em sequência (2ª cascata inteira, ~45s a mais de spinner — log
+  // 2026-12-18: byse/saimo/mixdrop/streamtape e depois byse/saimo de
+  // novo). A retomada é pra fonte única provada (T7E25); com várias, a
+  // melhor da ordem da cascata ganha a única chance.
+  if (alreadyRetried.size > 0) return undefined;
   // Sem normalizar por expiração: available da abertura continua sendo
   // prova de existência pra UMA retomada, mesmo que a cascata pelas
   // reservas tenha passado do TTL de ordenação (75s). Listado no
   // catálogo também é prova: probe que não confirmou a tempo no
   // aparelho (unknown) não apaga o episódio do catálogo do provedor.
+  // Fora da retomada: quem o probe confirmou indisponível e quem o
+  // iframe declarou exhausted DEFINITIVO (cópias distintas esgotadas
+  // sem transitório) — retomar esse ciclo só repete a seleção morta e
+  // rouba a única retomada de outra fonte provada.
   return candidates.find(k =>
     attempted.has(k) && !alreadyRetried.has(k) &&
+    rawHealth[k]?.state !== 'unavailable' &&
+    !exhaustedDefinitive?.has(k) &&
     (rawHealth[k]?.state === 'available' || hints?.[k]?.listed === true));
 }
 

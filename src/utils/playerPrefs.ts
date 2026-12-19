@@ -85,8 +85,14 @@ export function shouldReapplyPlaybackRate(input: {
 
 export function normalizePlayerPrefs(raw: unknown): PlayerPrefs {
   const p = (raw && typeof raw === "object" ? raw : {}) as Partial<PlayerPrefs>;
-  const volume = Number(p.volume);
-  const brightness = Number(p.brightness);
+  // null/false/"" corrompidos NÃO são 0: Number(null)===0 mutava o
+  // player e jogava o brilho no mínimo a cada abertura.
+  const numeric = (value: unknown) =>
+    typeof value === "number" || (typeof value === "string" && value.trim() !== "")
+      ? Number(value)
+      : NaN;
+  const volume = numeric(p.volume);
+  const brightness = numeric(p.brightness);
   return {
     playbackRate: normalizePlaybackRate(p.playbackRate),
     volume: Number.isFinite(volume) ? clamp(volume, 0, 1) : DEFAULT_PLAYER_PREFS.volume,

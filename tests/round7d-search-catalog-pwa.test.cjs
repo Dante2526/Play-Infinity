@@ -27,7 +27,7 @@ test('busca confirma qualquer servidor homologado e anexa selo', async () => {
   assert.match(search, /lookupResponseHasSource\(data\)/);
   assert.match(search, /item\.audioHint = hint/);
   assert.match(search, /slice\(0, 60\)/);
-  assert.match(search, /title === normalized/);
+  assert.match(search, /title === wanted/);
 });
 
 test('snapshot embutido tipado: gerador emite movieIds/seriesIds e consulta usa o lado certo', () => {

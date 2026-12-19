@@ -159,7 +159,7 @@ test('resolucoes em voo compartilham a mesma promessa (sem scraping duplicado)',
   const all = await Promise.all(Array.from({ length: 8 }, () =>
     api.resolveAnidigitalStream({ name: 'Tank Chair', type: 'tv', season: 1, episode: 5 })));
   assert.ok(all.every(r => r.m3u8));
-  assert.equal(calls.length, 4, 'uma única cadeia de scraping para 8 chamadas simultâneas');
+  assert.equal(calls.length, 5, 'uma única cadeia de scraping para 8 chamadas simultâneas');
 });
 
 test('cache: segunda resolução não refaz o scraping; force= true refaz', async () => {
@@ -169,9 +169,9 @@ test('cache: segunda resolução não refaz o scraping; force= true refaz', asyn
   });
   await api.resolveAnidigitalStream({ name: 'Tank Chair', type: 'tv', season: 1, episode: 5 });
   await api.resolveAnidigitalStream({ name: 'Tank Chair', type: 'tv', season: 1, episode: 5 });
-  assert.equal(calls.length, 4, 'cache atende a segunda chamada');
+  assert.equal(calls.length, 5, 'cache atende a segunda chamada');
   await api.resolveAnidigitalStream({ name: 'Tank Chair', type: 'tv', season: 1, episode: 5, force: true });
-  assert.equal(calls.length, 7, 'force refaz a cadeia (token permanece cacheado)');
+  assert.equal(calls.length, 9, 'force refaz a cadeia (token permanece cacheado)');
 });
 
 test('preferência de áudio: dub seleciona resultado Dublado quando existe', async () => {

@@ -50,6 +50,20 @@ export interface TMDBResponse {
   results: TMDBItem[];
   total_pages: number;
   total_results: number;
+  /** Falha transitória (rede/429) em alguma consulta da resposta —
+   *  distinto de resultado vazio legítimo (total_pages pode vir > 0
+   *  da consulta irmã que deu certo). Quem pagina não avança o cursor. */
+  failed?: boolean;
+}
+
+/**
+ * Data local YYYY-MM-DD. `toISOString()` é UTC: à noite no Brasil
+ * (UTC-3) já é "amanhã" e o teto de lançamentos liberava estreia do
+ * dia seguinte sob o chip do ano corrente.
+ */
+export function localDateString(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 export interface Episode {
@@ -102,7 +116,9 @@ export interface TMDBDetails {
   recommendations?: TMDBResponse;
   adult?: boolean;
   /** Classificação indicativa (append release_dates/content_ratings). */
-  release_dates?: { results?: Array<{ iso_3166_1: string; release_dates?: Array<{ certification?: string }> }> };
+  release_dates?: { results?: Array<{ iso_3166_1: string; release_dates?: Array<{ certification?: string; release_date?: string; type?: number }> }> };
+  /** Streaming/aluguel por país (append watch/providers): evidência CAM. */
+  'watch/providers'?: { results?: Record<string, { flatrate?: unknown[]; free?: unknown[]; ads?: unknown[]; rent?: unknown[]; buy?: unknown[] }> };
   content_ratings?: { results?: Array<{ iso_3166_1: string; rating?: string }> };
 }
 
@@ -397,7 +413,7 @@ export const searchMultiOutcome = async (
   if (!query || !query.trim()) return { response: DEFAULT_EMPTY_RESPONSE, ok: true };
   const safePage = Math.max(1, Math.floor(page) || 1);
   const outcome = await fetchTmdbRaw<TMDBResponse>(
-    `${BASE_URL}/search/multi?query=${encodeURIComponent(query.trim())}&language=pt-BR&page=${safePage}`,
+    `${BASE_URL}/search/multi?query=${encodeURIComponent(query.trim())}&language=pt-BR&page=${safePage}&include_adult=false`,
   );
   return {
     response: outcome.ok && outcome.data ? outcome.data : DEFAULT_EMPTY_RESPONSE,
@@ -598,7 +614,7 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
   // Classificação indicativa p/ perfil criança: filme usa
   // release_dates, série usa content_ratings (append por tipo).
   const detailsQueryFor = (t: 'movie' | 'tv') =>
-    `language=pt-BR&append_to_response=videos,recommendations,${t === 'movie' ? 'release_dates' : 'content_ratings'}&include_video_language=pt,pt-BR,en,null`;
+    `language=pt-BR&append_to_response=videos,recommendations,watch/providers,${t === 'movie' ? 'release_dates' : 'content_ratings'}&include_video_language=pt,en,null`;
   const detailsQuery = detailsQueryFor(type);
   const outcome = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${type}/${id}?${detailsQuery}`, { silent: true });
 
@@ -1023,6 +1039,10 @@ export function mergeProviderSeriesResponses(
   return {
     page: valid[0]?.page || 1,
     results,
+    // Falha de UMA das consultas não some atrás do total da outra:
+    // sem isto o cursor avançava e título só da consulta que falhou
+    // pulava da grade até o próximo snapshot.
+    failed: valid.some(r => r.failed) || undefined,
     total_pages: Math.max(0, ...valid.map(r => r.total_pages || 0)),
     // União pode repetir título entre as consultas: total é teto, não
     // contagem exata exibida; quem decide a grade é o filtro de fonte.
@@ -1088,11 +1108,16 @@ export const getProviderSeries = async (provider: string, page: number = 1, sort
     return extra;
   };
   const base = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${sortBy}&page=${page}&watch_region=BR`;
+  // Raw (não Safe): distingue falha transitória de vazio legítimo —
+  // Safe devolvia o mesmo vazio p/ os dois e a união mascarava a
+  // metade que falhou atrás do total da metade boa.
   const [byProvider, byNetwork] = await Promise.all([
-    fetchTmdbSafe<TMDBResponse>(`${base}&with_watch_providers=${ids.providerId}&with_watch_monetization_types=flatrate|free|ads${suffix()}`, DEFAULT_EMPTY_RESPONSE),
-    fetchTmdbSafe<TMDBResponse>(`${base}&with_networks=${ids.networkId}${suffix()}`, DEFAULT_EMPTY_RESPONSE),
+    fetchTmdbRaw<TMDBResponse>(`${base}&with_watch_providers=${ids.providerId}&with_watch_monetization_types=flatrate|free|ads${suffix()}`),
+    fetchTmdbRaw<TMDBResponse>(`${base}&with_networks=${ids.networkId}${suffix()}`),
   ]);
-  return mergeProviderSeriesResponses([byProvider, byNetwork], sortBy);
+  const asResponse = (outcome: TmdbFetchOutcome<TMDBResponse>): TMDBResponse =>
+    outcome.ok && outcome.data ? outcome.data : { ...DEFAULT_EMPTY_RESPONSE, failed: true };
+  return mergeProviderSeriesResponses([asResponse(byProvider), asResponse(byNetwork)], sortBy);
 };
 
 export const getProviderMovies = async (provider: string, page: number = 1, sortBy: string = 'popularity.desc', releaseDateLte?: string, genreId?: number, releaseDateGte?: string): Promise<TMDBResponse> => {
@@ -1190,7 +1215,7 @@ export const discoverMovies = async (page: number = 1, genreId?: number, sortBy:
   // quem decide se entra na grade é a confirmação de fonte.
   let url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=${sortBy}&page=${page}&include_adult=false`;
   if (sortBy === 'vote_average.desc') url += '&vote_count.gte=10';
-  const today = new Date().toISOString().split('T')[0];
+  const today = localDateString();
   if (sortBy === 'primary_release_date.desc') {
     url += `&primary_release_date.lte=${today}`;
   }
@@ -1210,7 +1235,7 @@ export const discoverSeries = async (page: number = 1, genreId?: number, sortBy:
   const tvSortBy = sortBy === 'primary_release_date.desc' ? 'first_air_date.desc' : sortBy;
   let url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=${tvSortBy}&page=${page}&include_adult=false`;
   if (tvSortBy === 'vote_average.desc') url += '&vote_count.gte=10';
-  const today = new Date().toISOString().split('T')[0];
+  const today = localDateString();
   if (tvSortBy === 'first_air_date.desc') {
     url += `&first_air_date.lte=${today}`;
   }
@@ -1230,17 +1255,17 @@ export const getGenreIdByName = (name: string): number | undefined => {
 };
 
 export const getMovieReleases = async (page: number = 1): Promise<TMDBResponse> => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = localDateString();
   const providers = "8|119|337|1899|350|531|307";
-  const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const oneYearAgo = localDateString(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000));
   const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=popularity.desc&primary_release_date.gte=${oneYearAgo}&primary_release_date.lte=${today}&include_adult=false&with_watch_providers=${providers}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const getSeriesReleases = async (page: number = 1): Promise<TMDBResponse> => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = localDateString();
   const providers = "8|119|337|1899|350|531|307";
-  const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const oneYearAgo = localDateString(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000));
   const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&first_air_date.gte=${oneYearAgo}&first_air_date.lte=${today}&include_adult=false&with_watch_providers=${providers}&watch_region=BR&with_watch_monetization_types=flatrate|free|ads&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
@@ -1249,15 +1274,15 @@ export const getSeriesReleases = async (page: number = 1): Promise<TMDBResponse>
 // título recém-lançado ainda sem popularidade/provider não fica invisível —
 // quem decide se entra na fileira é a confirmação de fonte no backend.
 export const getMovieReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
-  const today = new Date().toISOString().split('T')[0];
-  const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const today = localDateString();
+  const sixMonthsAgo = localDateString(new Date(Date.now() - 180 * 24 * 60 * 60 * 1000));
   const url = `${BASE_URL}/discover/movie?language=pt-BR&sort_by=primary_release_date.desc&primary_release_date.gte=${sixMonthsAgo}&primary_release_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
 
 export const getSeriesReleasesByDate = async (page: number = 1): Promise<TMDBResponse> => {
-  const today = new Date().toISOString().split('T')[0];
-  const sixMonthsAgo = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const today = localDateString();
+  const sixMonthsAgo = localDateString(new Date(Date.now() - 180 * 24 * 60 * 60 * 1000));
   const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=first_air_date.desc&first_air_date.gte=${sixMonthsAgo}&first_air_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
@@ -1266,8 +1291,8 @@ export const getSeriesReleasesByDate = async (page: number = 1): Promise<TMDBRes
 // estreia da série): temporada nova de série antiga vira candidata a
 // lançamento. A confirmação usa a temporada/episódio recente, não só S1E1.
 export const getSeriesRecentEpisodes = async (page: number = 1): Promise<TMDBResponse> => {
-  const today = new Date().toISOString().split('T')[0];
-  const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const today = localDateString();
+  const ninetyDaysAgo = localDateString(new Date(Date.now() - 90 * 24 * 60 * 60 * 1000));
   const url = `${BASE_URL}/discover/tv?language=pt-BR&sort_by=popularity.desc&air_date.gte=${ninetyDaysAgo}&air_date.lte=${today}&include_adult=false&page=${page}`;
   return fetchTmdbSafe<TMDBResponse>(url, DEFAULT_EMPTY_RESPONSE);
 };
@@ -1551,53 +1576,77 @@ export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
 
   if (youtubeVideos.length === 0) return [];
 
-  // Deduplica por chave do YouTube (key), priorizando entradas PT-BR
+  // Classificação de idioma do trailer (regra do dono: PT-BR primeiro,
+  // inglês SÓ na falta de português):
+  //  4 = PT-BR (iso pt sem país PT, país BR, ou nome com marcador
+  //      dublado/legendado/pt-br — TMDB às vezes registra trailer em
+  //      português com iso 'en'/null, e o nome é a evidência real);
+  //  3 = português de Portugal (iso pt + país PT);
+  //  2 = inglês; 1 = sem idioma; 0 = outro idioma.
+  // Fronteira de palavra: 'dub' casava "Dublin", 'leg' casava "Legend".
+  const classify = (v: any) => {
+    const lowerName = (v.name || '').toLowerCase();
+    const isDubName = /\b(dublado|dublada)\b/.test(lowerName) || lowerName.includes('áudio br') || lowerName.includes('audio br');
+    const isLegName = /\b(legendado|legendada)\b/.test(lowerName);
+    const isPtName = isDubName || isLegName || /\bpt-?br\b/.test(lowerName) || lowerName.includes('português') || lowerName.includes('portugues');
+    const iso = typeof v.iso_639_1 === 'string' ? v.iso_639_1.toLowerCase() : '';
+    const country = typeof v.iso_3166_1 === 'string' ? v.iso_3166_1.toUpperCase() : '';
+    let langTier: number;
+    if (isPtName || country === 'BR' || (iso === 'pt' && country !== 'PT')) langTier = 4;
+    else if (iso === 'pt') langTier = 3;
+    else if (iso === 'en') langTier = 2;
+    else if (!iso) langTier = 1;
+    else langTier = 0;
+    const isShort = lowerName.includes('#shorts') || /\bshorts?\b/.test(lowerName);
+    const isBts = lowerName.includes('behind the scenes') || lowerName.includes('bastidores') || lowerName.includes('making of');
+    // Pool: trailer/teaser de verdade primeiro. Short vertical, bastidores
+    // e clip/featurette não são o trailer — só entram se não houver
+    // trailer/teaser em idioma nenhum (aí o português volta a mandar).
+    const isTrailerType = v.type === 'Trailer' || v.type === 'Teaser';
+    const pool = isTrailerType && !isShort && !isBts ? 2 : isTrailerType || v.type === 'Clip' ? 1 : 0;
+    return { lowerName, isDubName, isLegName, langTier, pool, isShort, isBts };
+  };
+
+  // Deduplica por chave do YouTube, mantendo a entrada de maior evidência
+  // de português (mesmo vídeo pode vir nas buscas pt e en com iso distinto).
   const uniqueMap = new Map<string, any>();
   for (const v of youtubeVideos) {
     const existing = uniqueMap.get(v.key);
-    if (!existing) {
-      uniqueMap.set(v.key, v);
-    } else if (v.iso_639_1 === 'pt' || v.iso_3166_1 === 'BR') {
+    if (!existing || classify(v).langTier > classify(existing).langTier) {
       uniqueMap.set(v.key, v);
     }
   }
 
   const candidates = Array.from(uniqueMap.values());
 
-  const scoreVideo = (v: any) => {
-    let score = 0;
-    const lowerName = (v.name || '').toLowerCase();
-    // Fronteira de palavra: 'dub' casava "Dublin", 'leg' casava "Legend".
-    const isDub = /\b(dublado|dublada|dub)\b/.test(lowerName) || lowerName.includes('áudio br') || lowerName.includes('audio br');
-    const isLeg = /\b(legendado|legendada|leg|sub)\b/.test(lowerName);
-    const isShort = lowerName.includes('#shorts') || lowerName.includes('shorts') || lowerName.includes('short');
-    const isBts = lowerName.includes('behind the scenes') || lowerName.includes('bastidores') || lowerName.includes('making of');
-
-    if (isDub) score += 3000;
-    if (isLeg) score += 2000;
-    if (v.iso_639_1 === 'pt' || v.iso_3166_1 === 'BR') score += 1200;
-
-    if (v.type === 'Trailer') score += 800;
-    else if (v.type === 'Teaser') score += 400;
-    else if (v.type === 'Clip') score += 100;
-    else score += 50;
-
-    if (v.official) score += 300;
-
-    if (isShort) score -= 1500;
-    if (isBts) score -= 1000;
-
-    return score;
+  // Ordem lexicográfica, sem soma de pontos que deixe inglês passar
+  // português: pool → idioma (PT-BR > PT > EN > sem idioma > outro) →
+  // dublado > legendado > sem marcador (só dentro do português; "Dub/Sub"
+  // em inglês não ganha selo nem prioridade) → Trailer > Teaser > Clip →
+  // oficial → mais recente.
+  const rankOf = (v: any) => {
+    const c = classify(v);
+    const dubLeg = c.langTier >= 3 ? (c.isDubName ? 2 : c.isLegName ? 1 : 0) : 0;
+    const typeRank = v.type === 'Trailer' ? 3 : v.type === 'Teaser' ? 2 : v.type === 'Clip' ? 1 : 0;
+    const published = typeof v.published_at === 'string' ? v.published_at : '';
+    return [c.pool, c.langTier, dubLeg, typeRank, v.official ? 1 : 0, published] as const;
   };
-
-  candidates.sort((a, b) => scoreVideo(b) - scoreVideo(a));
+  candidates.sort((a, b) => {
+    const ra = rankOf(a); const rb = rankOf(b);
+    for (let i = 0; i < ra.length; i++) {
+      if (ra[i] < rb[i]) return 1;
+      if (ra[i] > rb[i]) return -1;
+    }
+    return 0;
+  });
 
   return candidates.map((v) => {
-    const lowerName = (v.name || '').toLowerCase();
-    const isDubbed = /\b(dublado|dublada|dub)\b/.test(lowerName) || lowerName.includes('áudio br') || lowerName.includes('audio br');
+    const c = classify(v);
+    // Selo Dub/Leg é promessa PT-BR na UI: só com evidência de português.
     // Trailer em pt sem marcador explícito pode ser dublado: não rotula
     // legendado só pelo idioma.
-    const isSubtitled = !isDubbed && /\b(legendado|legendada|leg|sub)\b/.test(lowerName);
+    const isDubbed = c.langTier >= 3 && c.isDubName;
+    const isSubtitled = c.langTier >= 3 && !isDubbed && c.isLegName;
 
     return {
       id: v.id,
@@ -1607,10 +1656,15 @@ export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
       type: v.type || 'Trailer',
       isDubbed,
       isSubtitled,
-      language: v.iso_639_1 || 'pt',
+      language: c.langTier >= 3 ? 'pt' : (typeof v.iso_639_1 === 'string' ? v.iso_639_1 : ''),
       official: Boolean(v.official)
     };
   });
+}
+
+/** Há trailer/teaser em português (PT-BR ou PT) nesta lista já ranqueada? */
+export function hasPortugueseTrailer(list: TrailerVideo[]): boolean {
+  return Array.isArray(list) && list.some(v => v.language === 'pt' || v.isDubbed || v.isSubtitled);
 }
 
 /**
@@ -1623,8 +1677,8 @@ export const getTrailerList = async (id: number, type: 'movie' | 'tv'): Promise<
 
   try {
     // 1. Busca em paralelo vídeos em Português do Brasil (pt-BR) e no catálogo global (en-US / all)
-    const ptUrl = `${BASE_URL}/${type}/${id}/videos?language=pt-BR`;
-    const allUrl = `${BASE_URL}/${type}/${id}/videos`;
+    const ptUrl = `${BASE_URL}/${type}/${id}/videos?language=pt-BR&include_video_language=pt`;
+    const allUrl = `${BASE_URL}/${type}/${id}/videos?language=en-US&include_video_language=en,null`;
 
     const [ptRes, allRes] = await Promise.all([
       fetch(ptUrl, options).catch(() => null),

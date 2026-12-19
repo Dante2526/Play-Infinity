@@ -29,6 +29,120 @@ export interface PipeUpstreamOptions {
   endOnError?: boolean;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  /**
+   * Bytes prometidos ao cliente (Content-Length já validado). Com isto o
+   * pipe nunca escreve além do prometido (excedente é cortado e a
+   * resposta encerra limpa) e corpo que termina antes destrói a
+   * resposta + chama onIncomplete, em vez de end() fingindo corpo
+   * completo — end()/destroy() com CL maior que o entregue é o
+   * ERR_CONTENT_LENGTH_MISMATCH do navegador.
+   */
+  expectedBytes?: number | null;
+  onIncomplete?: (sentBytes: number, expectedBytes: number) => void;
+}
+
+export type ProxyMediaFraming =
+  | {
+      ok: true;
+      status: 200 | 206;
+      /** Content-Length seguro pra repassar; null = chunked. */
+      contentLength: number | null;
+      /** Content-Range seguro pra repassar; null = não repassar. */
+      contentRange: string | null;
+      /** Total de bytes que o corpo DEVE entregar; null = desconhecido. */
+      expectedBytes: number | null;
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Valida o enquadramento (status/CL/CR/CE) de um MP4 upstream ANTES de
+ * comprometer os headers com o cliente. Repassar CL/CR crus é a origem
+ * clássica do ERR_CONTENT_LENGTH_MISMATCH:
+ * - 206 com Content-Length = tamanho TOTAL (CDN quebrada) e corpo só do
+ *   range: navegador espera o total, recebe o pedaço;
+ * - Content-Encoding gzip/br: o fetch (undici) DESCOMPRIME o corpo mas
+ *   mantém CL/CE/CR da representação comprimida — repassar o CL promete
+ *   menos bytes do que os escritos (provado com servidor local);
+ * - 206 sem Content-Range, ou começando em offset diferente do pedido:
+ *   o <video> monta metadados/seek sobre offset errado.
+ * Quem chama deve pedir `Accept-Encoding: identity` ao upstream; se
+ * mesmo assim vier codificado, 206 é rejeitado (range é sobre a
+ * representação codificada, offsets do corpo descomprimido são
+ * desconhecidos) e 200 segue chunked sem CL/CR. Mesmo contrato que o
+ * proxy do MixDrop já aplicava (metadata() em mixdropProxy.ts).
+ */
+export function proxyMediaFraming(input: {
+  status: number;
+  contentLength?: string | null;
+  contentRange?: string | null;
+  contentEncoding?: string | null;
+  requestedRange?: string | null;
+}): ProxyMediaFraming {
+  const { status } = input;
+  if (status !== 200 && status !== 206) {
+    return { ok: false, reason: `status ${status} não é mídia progressiva` };
+  }
+  const encoding = String(input.contentEncoding || "").trim().toLowerCase();
+  const encoded = encoding !== "" && encoding !== "identity";
+  if (encoded && status === 206) {
+    return { ok: false, reason: `206 com content-encoding ${encoding}` };
+  }
+  const rawLength = String(input.contentLength ?? "").trim();
+  const parsedLength = /^\d+$/.test(rawLength) ? Number(rawLength) : null;
+  const contentLength =
+    parsedLength !== null && Number.isSafeInteger(parsedLength) ? parsedLength : null;
+
+  if (status === 200) {
+    if (contentLength === 0) return { ok: false, reason: "200 com corpo vazio" };
+    // CR em 200 é lixo de CDN: descartar, nunca repassar. Codificado ou
+    // CL inválido/ausente: chunked (expectedBytes desconhecido).
+    const safeLength = encoded ? null : contentLength;
+    return { ok: true, status, contentLength: safeLength, contentRange: null, expectedBytes: safeLength };
+  }
+
+  const match = String(input.contentRange || "").trim()
+    .match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/);
+  if (!match) return { ok: false, reason: "206 sem content-range válido" };
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === "*" ? null : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      (total !== null && !Number.isSafeInteger(total)) ||
+      end < start || (total !== null && end >= total)) {
+    return { ok: false, reason: "content-range fora do arquivo" };
+  }
+  const span = end - start + 1;
+  if (contentLength !== null && contentLength !== span) {
+    return { ok: false, reason: `content-length ${contentLength} != span do range ${span}` };
+  }
+  const requested = String(input.requestedRange || "").trim();
+  const explicit = requested.match(/^bytes=(\d+)-(\d*)$/);
+  const suffix = requested.match(/^bytes=-(\d+)$/);
+  if (explicit) {
+    if (start !== Number(explicit[1])) {
+      return { ok: false, reason: "206 começa em offset diferente do pedido" };
+    }
+    if (explicit[2] && end > Number(explicit[2])) {
+      return { ok: false, reason: "206 termina além do pedido" };
+    }
+  } else if (suffix) {
+    const suffixLen = Number(suffix[1]);
+    if (total === null || end !== total - 1 ||
+        start !== Math.max(0, total - suffixLen)) {
+      return { ok: false, reason: "206 não é o suffix-range pedido" };
+    }
+  } else if (start !== 0) {
+    // Sem Range pedido (ou multi-range, que o <video> não usa), 206 do
+    // meio do arquivo não tem como virar metadado/seek coerente.
+    return { ok: false, reason: "206 parcial sem range correspondente" };
+  }
+  return {
+    ok: true,
+    status,
+    contentLength: span,
+    contentRange: `bytes ${start}-${end}/${total === null ? "*" : total}`,
+    expectedBytes: span,
+  };
 }
 
 interface PipeTarget {
@@ -159,6 +273,18 @@ export function pipeUpstreamToResponse(
     return !clientGone && !res.writableEnded && !res.destroyed;
   };
 
+  const expectedBytes =
+    options.expectedBytes !== null && options.expectedBytes !== undefined &&
+    Number.isSafeInteger(options.expectedBytes) && options.expectedBytes >= 0
+      ? options.expectedBytes
+      : null;
+  let sentBytes = 0;
+  const noteIncomplete = () => {
+    if (expectedBytes !== null && sentBytes < expectedBytes) {
+      try { options.onIncomplete?.(sentBytes, expectedBytes); } catch {}
+    }
+  };
+
   const pump = async (): Promise<void> => {
     try {
       const iterator = toAsyncIterator(stream);
@@ -167,6 +293,7 @@ export function pipeUpstreamToResponse(
         const next = await nextWithIdle(iterator);
         if (next.kind === "timeout") {
           try { options.onTimeout?.(); } catch {}
+          noteIncomplete();
           try { stream.destroy(); } catch {}
           try { void iterator.return?.(); } catch {}
           destroyResponse();
@@ -174,12 +301,32 @@ export function pipeUpstreamToResponse(
         }
         if (next.result.done) break;
         if (clientGone) return;
-        const chunk = next.result.value;
+        let chunk = next.result.value;
         if (chunk === undefined || chunk === null || chunk.length === 0) continue;
+        if (expectedBytes !== null) {
+          const remaining = expectedBytes - sentBytes;
+          if (remaining <= 0) break;
+          // Excedente além do Content-Length prometido derruba a
+          // resposta no Node/navegador: corta no prometido e encerra.
+          if (chunk.length > remaining) {
+            chunk = typeof chunk.subarray === "function"
+              ? chunk.subarray(0, remaining)
+              : Buffer.from(chunk).subarray(0, remaining);
+          }
+        }
+        sentBytes += chunk.length;
         if (!(await writeChunk(chunk))) {
           try { stream.destroy(); } catch {}
           return;
         }
+        if (expectedBytes !== null && sentBytes >= expectedBytes) break;
+      }
+      if (expectedBytes !== null && sentBytes < expectedBytes && !clientGone) {
+        // Corpo truncado: destroy (não end) + aviso — quem chamou marca
+        // a fonte falha pra próxima tentativa não repetir o mesmo pin.
+        noteIncomplete();
+        destroyResponse();
+        return;
       }
       // Fim normal: encerra e espera drenar/fechar antes de resolver,
       // para quem aguarda (ex.: pool do Byse) não liberar cedo demais.
@@ -205,7 +352,11 @@ export function pipeUpstreamToResponse(
       // cliente: se o cliente já foi, só limpa; senão encerra a
       // resposta sem pendurar.
       if (!clientGone) {
-        if (options.endOnError && !res.writableEnded && !res.destroyed) {
+        noteIncomplete();
+        const incompletePromised =
+          expectedBytes !== null && sentBytes < expectedBytes;
+        if (options.endOnError && !incompletePromised &&
+            !res.writableEnded && !res.destroyed) {
           try { res.end?.(); } catch { destroyResponse(); }
         } else {
           destroyResponse();

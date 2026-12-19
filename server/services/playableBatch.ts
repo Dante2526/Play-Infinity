@@ -87,7 +87,7 @@ export function audioFromPriority(priority: number | undefined): BatchAudio {
 /** Rótulo de áudio do catálogo ("Dublado"/"Legendado"/...) -> dub/sub/null. */
 export function audioFromLabel(label: unknown): BatchAudio {
   const text = String(label || "");
-  if (/dublad|nacional|portugu|pt[-_ ]?br/i.test(text)) return "dub";
+  if (/dublad/i.test(text)) return "dub"; // português/pt-br/nacional genérico não prova dublagem
   // Sub só com evidência explícita de legenda: "original"/"inglês"
   // descreve a faixa, não prova legenda PT — virar Legendado era selo inventado.
   if (/legendad|^leg$|^sub$/i.test(text.trim())) return "sub";

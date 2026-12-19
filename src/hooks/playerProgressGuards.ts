@@ -74,7 +74,15 @@ export function isCompletedPosition(
   const credits = options?.creditsStartSeconds;
   if (credits !== undefined && credits !== null) {
     const marker = Number(credits);
-    if (Number.isFinite(marker) && marker > 0 && marker <= durationSec && timeSec >= marker) return true;
+    // Sanidade no CONSUMO (mesmos limites relaxados da validação do
+    // marcador): marcador de outro conteúdo/corte vazado p/ este —
+    // ex.: créditos de episódio (~25min) ainda armados ao abrir um
+    // filme — marcava o filme como concluído ao cruzar aquele ponto
+    // e o Continue Assistindo apagava o progresso com tombstone.
+    // Créditos reais começam na reta final (>=50% da duração; sem
+    // teto de restante — créditos longos reais passam de 600s).
+    if (Number.isFinite(marker) && marker >= durationSec * 0.5 &&
+        marker <= durationSec && timeSec >= marker) return true;
   }
   const progress = timeSec / durationSec;
   if (progress >= COMPLETED_RATIO) return true;

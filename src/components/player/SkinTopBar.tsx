@@ -167,11 +167,11 @@ export const SkinTopBar = React.memo(function SkinTopBar({
         <button
           onClick={(e) => {
             e.stopPropagation();
-            if (voiceAwake) {
-              toggleContinuousMode();
-            } else {
-              triggerPushToTalk();
-            }
+            // Clique sempre (re)aciona a escuta: clicar de novo com o
+            // assistente acordado desligava tudo (e persistia desligado),
+            // aí chamar "Infinity" não respondia nem mostrava overlay.
+            // Ligar/desligar é o menu de contexto / toque longo abaixo.
+            triggerPushToTalk();
           }}
           onContextMenu={(e) => {
             e.preventDefault();

@@ -84,6 +84,62 @@ export function pickMixdrop(d: any): { mixdrop: string; streamtape?: string | nu
   return { ...merged, audio: anyDub ? "Dublado" : "Legendado", server_audio };
 }
 
+export interface CatalogLookupEntryLike {
+  audio?: string;
+  server_audio?: Record<string, string>;
+  servers?: Record<string, string>;
+}
+
+/** Provedores de arquivo do catálogo, na ordem de preferência do lookup. */
+export const CATALOG_LOOKUP_PROVIDERS = ["mixdrop", "streamtape", "byse", "doodstream"] as const;
+
+/** Entrada tem alguma fonte real (não só MixDrop: StreamTape/BYSE sozinhos tocam). */
+export function catalogEntryHasSource(entry: CatalogLookupEntryLike | null | undefined): boolean {
+  return !!entry && CATALOG_LOOKUP_PROVIDERS.some(
+    (provider) => !!cleanCatalogFileId(entry.servers?.[provider]),
+  );
+}
+
+/**
+ * Rank de áudio da fonte principal da entrada: dublado 0, desconhecido 1,
+ * legendado 2. Sem rótulo NÃO vira "Dublado" — desconhecido fica no meio
+ * e nunca passa na frente de dublado provado do outro catálogo.
+ */
+export function catalogEntryAudioRank(entry: CatalogLookupEntryLike | null | undefined): number {
+  if (!entry) return 1;
+  const primary = CATALOG_LOOKUP_PROVIDERS.find(
+    (provider) => !!cleanCatalogFileId(entry.servers?.[provider]),
+  );
+  const label = String(
+    (primary && entry.server_audio?.[primary]) || entry.audio || "",
+  ).toLowerCase();
+  if (label.includes("dublad")) return 0;
+  if (label.includes("legendad")) return 2;
+  return 1;
+}
+
+/**
+ * Escolhe entre Encontrei e Vizer p/ o lookup: qualquer fonte real entra
+ * (antes só MixDrop — episódio só-StreamTape/BYSE era descartado e o
+ * lookup caía no live/erro), dublado provado vence, empate fica com o
+ * Encontrei (links HD, preferência histórica).
+ */
+export function chooseCatalogLookupEntry<T extends CatalogLookupEntryLike>(
+  encontrei: T | null | undefined,
+  vizer: T | null | undefined,
+): { entry: T; source: "encontrei" | "vizer" } | null {
+  const encOk = catalogEntryHasSource(encontrei);
+  const vizOk = catalogEntryHasSource(vizer);
+  if (encOk && vizOk) {
+    return catalogEntryAudioRank(vizer) < catalogEntryAudioRank(encontrei)
+      ? { entry: vizer!, source: "vizer" }
+      : { entry: encontrei!, source: "encontrei" };
+  }
+  if (encOk) return { entry: encontrei!, source: "encontrei" };
+  if (vizOk) return { entry: vizer!, source: "vizer" };
+  return null;
+}
+
 /** Detecta o interstitial "Entre no nosso Discord" (wcchallenge) do encontrei.me sem confundir com cookie expirado do AJAX. */
 export function isEncontreiHtmlChallenge(html: string): boolean {
   const s = String(html || "");

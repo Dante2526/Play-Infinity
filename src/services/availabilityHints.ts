@@ -31,7 +31,8 @@ export function normalizeAudioHint(value: unknown): AudioHint | null {
   }
   if (typeof value !== 'string') return null;
   const v = value.trim().toLowerCase();
-  if (v === 'dub' || v === 'dublado' || v === 'dublada' || v === 'pt-br' || v === 'ptbr') return 'dub';
+  // 'pt-br'/'português' genérico não prova dublagem (pode ser legenda): sem selo.
+  if (v === 'dub' || v === 'dublado' || v === 'dublada') return 'dub';
   if (v === 'sub' || v === 'leg' || v === 'legendado' || v === 'legendada') return 'sub';
   return null;
 }

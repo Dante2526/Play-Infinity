@@ -91,11 +91,9 @@ test('play kids passa pelos detalhes nas superfícies diretas', () => {
   assert.match(read('src/components/ReleaseCalendarPage.tsx'), /if \(kidsProfile\) \{ handleSeriesClick\(ep\); return; \}/);
   assert.match(read('src/components/NotificationModal.tsx'), /if \(kidsProfile\) \{[\s\S]*?onNavigateToSeries\(notif\.seriesId/);
   const search = read('src/pages/GlobalSearchPage.tsx');
-  // Duas superfícies de play direto na busca, ambas desviando kids p/
-  // detalhes: sugestões (kidsProfile puro) e card de resultado
-  // (kidsProfile ou lançamento futuro).
-  assert.match(search, /if \(kidsProfile\) \{ onItemClick\(item\.id, item\); return; \}/);
-  assert.match(search, /if \(kidsProfile \|\| \(item\.releaseDate[\s\S]{0,120}?\) \{ onItemClick\(item\.id, item\); return; \}/);
+  // Duas superfícies de play direto na busca, ambas desviando kids e
+  // lançamento futuro p/ detalhes: sugestões e card de resultado.
+  assert.equal((search.match(/if \(kidsProfile \|\| \(item\.releaseDate[\s\S]{0,120}?\) \{ onItemClick\(item\.id, item\); return; \}/g) || []).length, 2);
 });
 
 test('calendário vazio não sugere catálogo adulto no kids; fileira vazia some', () => {

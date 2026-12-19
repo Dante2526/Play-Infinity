@@ -45,7 +45,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";
+import { CatalogItem, isCamForItem, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";
 import { 
   searchMulti, 
   getDetails, 
@@ -177,6 +177,7 @@ export function UserProfilePage({
   const [favoriteIds, setFavoriteIds] = useState<number[]>(getFavoriteIds());
   const [userReferralCode, setUserReferralCode] = useState<string>("");
   const [referredFriendsCount, setReferredFriendsCount] = useState<number>(0);
+  const [referralDiscountSummary, setReferralDiscountSummary] = useState<any>(null);
   const [isCopiedRef, setIsCopiedRef] = useState<boolean>(false);
   const [userName, setUserName] = useState<string>(() => {
     return auth.currentUser?.displayName || (auth.currentUser?.email ? auth.currentUser.email.split('@')[0] : "Naylan Moreira");
@@ -455,6 +456,7 @@ export function UserProfilePage({
           // Sincroniza código de indicação
           const myRef = data.referralCode || generateReferralCode(data.nome || data.displayName, user.email, user.uid);
           setUserReferralCode(myRef);
+          setReferralDiscountSummary(data.referralDiscountSummary || null);
           if (!data.referralCode) {
             try { updateDoc(doc(db, "usuarios", user.uid), { referralCode: myRef }).catch(() => {}); } catch(e){}
           }
@@ -796,8 +798,16 @@ export function UserProfilePage({
                   )}
                 </div>
                 <p className="text-neutral-400 text-xs sm:text-sm leading-relaxed max-w-2xl break-words">
-                  Compartilhe seu link exclusivo. Quando seu amigo acessar, poderá criar uma conta, testar 30 minutos grátis e você verá sua rede crescendo!
+                  Compartilhe seu link exclusivo. Quando seu amigo se cadastrar por ele e pagar a primeira mensalidade, você ganha <strong className="text-emerald-300">R$ 2,00 de desconto</strong> na sua próxima mensalidade — automático.
                 </p>
+
+                {referralDiscountSummary && (referralDiscountSummary.applied > 0 || referralDiscountSummary.pending > 0) && (
+                  <p className="mt-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 px-3.5 py-2.5 text-sm font-semibold text-emerald-300 max-w-xl">
+                    {referralDiscountSummary.applied > 0
+                      ? "Seu desconto de R$ 2 já está aplicado na sua próxima mensalidade. 🎉"
+                      : `Você tem ${referralDiscountSummary.pending} desconto(s) de R$ 2 aguardando a próxima mensalidade.`}
+                  </p>
+                )}
 
                 {/* Caixa do Link e Ações Mobile-First */}
                 <div className="mt-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 max-w-xl w-full min-w-0">
@@ -912,7 +922,7 @@ export function UserProfilePage({
                           1, 
                           1, 
                           item.quality, 
-                          checkIsCam(item.title, item.quality),
+                          isCamForItem(item),
                           undefined,
                           false,
                           item.imageUrl,

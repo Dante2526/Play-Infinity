@@ -1,6 +1,13 @@
 import availableTmdbIdsData from "../../data/available-tmdb-ids.json";
 import { getApiBaseUrl } from "./apiBaseUrl";
 import {
+  CamEvidence,
+  classifySourceQuality,
+  classifyTmdbReleaseEvidence,
+  isCamCandidate,
+  resolveCamEvidence,
+} from "./camQuality";
+import {
   AudioHint,
   BATCH_NEGATIVE_TTL_MS,
   BATCH_POSITIVE_TTL_MS,
@@ -33,6 +40,8 @@ export type CatalogItem = {
   match?: number;
   playerUrl?: string;
   quality?: 'CAM' | 'TS' | 'HD' | '4K' | 'FULL HD';
+  /** Evidência CAM resolvida (fonte/TMDB); normal vence rótulo velho. */
+  camEvidence?: CamEvidence;
   provider?: string;
   isAnime?: boolean;
   isDorama?: boolean;
@@ -300,16 +309,194 @@ export function normalizeGenres(genres: any): string[] {
   return genres.map(getGenreName).filter(Boolean);
 }
 
-/** Verifica se um item possui qualidade CAM (gravação de cinema) */
-export function checkIsCam(title?: string, quality?: string): boolean {
-  if (quality === 'CAM' || quality === 'TS') return true;
-  if (!title) return false;
-  const upper = title.toUpperCase();
-  // Fronteira de palavra: substring crua marcava "O Caminho", "Cats" e
-  // "Cinema Paradiso" como CAM. Só o marcador de release isolado conta.
-  if (/(^|[^A-Z0-9])(CAM|HDCAM|HDTS|TS|TELESYNC)(?=$|[^A-Z0-9])/.test(upper)) return true;
-  if (upper.includes('HOMEM-ARANHA: UM NOVO DIA') || upper.includes('HOMEM-ARANHA 4')) return true;
-  return false;
+// ============================================================================
+// EVIDÊNCIA CAM (imagem de cinema) — mesma régua em capa/detalhes/modal.
+// Registro global por tipo:id alimentado pelos detalhes TMDB
+// (release_dates + watch/providers) e pela verificação preguiçosa de
+// candidatos (marcado CAM ou filme recente). Normal (digital/streaming)
+// vence rótulo CAM velho; transitório não apaga nem inventa; desconhecido
+// = sem tag. Sem hardcode por título (Homem-Aranha ficava CAM pra sempre).
+// ============================================================================
+export type { CamEvidence };
+const CAM_EVIDENCE_CACHE_KEY = "playinfinity:cam-evidence:v1";
+const CAM_EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
+const camEvidenceByKey = new Map<string, { evidence: CamEvidence; expiresAt: number }>();
+const camEvidenceInflight = new Set<string>();
+const camEvidenceListeners = new Set<() => void>();
+let camEvidenceVersion = 0;
+
+export function subscribeCamEvidence(listener: () => void): () => void {
+  camEvidenceListeners.add(listener);
+  return () => { camEvidenceListeners.delete(listener); };
+}
+
+export function getCamEvidenceVersion(): number { return camEvidenceVersion; }
+let camEvidenceCacheLoaded = false;
+
+function loadCamEvidenceCache(): void {
+  if (camEvidenceCacheLoaded) return;
+  camEvidenceCacheLoaded = true;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(CAM_EVIDENCE_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [key, value] of Object.entries(parsed as Record<string, any>)) {
+      const evidence = value?.evidence;
+      const expiresAt = Number(value?.expiresAt);
+      if ((evidence === 'cam' || evidence === 'normal') && expiresAt > Date.now()) {
+        camEvidenceByKey.set(key, { evidence, expiresAt });
+      }
+    }
+  } catch { /* cache ilegível: segue sem evidência */ }
+}
+
+function persistCamEvidenceCache(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const out: Record<string, { evidence: CamEvidence; expiresAt: number }> = {};
+    for (const [key, value] of camEvidenceByKey) {
+      if (value.expiresAt > Date.now()) out[key] = value;
+    }
+    localStorage.setItem(CAM_EVIDENCE_CACHE_KEY, JSON.stringify(out));
+  } catch { /* quota/privacidade */ }
+}
+
+function notifyBadgeListeners(): void {
+  camEvidenceVersion += 1;
+  for (const listener of [...camEvidenceListeners]) {
+    try { listener(); } catch { /* assinante quebrado não derruba os demais */ }
+  }
+  audioHintVersion += 1;
+  for (const listener of [...audioHintListeners]) {
+    try { listener(); } catch { /* assinante quebrado não derruba os demais */ }
+  }
+}
+
+export function rememberCamEvidence(
+  type: MediaKind | 'series' | string | null | undefined,
+  id: number | null | undefined,
+  evidence: CamEvidence | null | undefined,
+): void {
+  if (!id || (evidence !== 'cam' && evidence !== 'normal')) return;
+  const kind: MediaKind = type === 'tv' || type === 'series' ? 'tv' : 'movie';
+  loadCamEvidenceCache();
+  const key = hintKey(kind, Number(id));
+  const previous = camEvidenceByKey.get(key);
+  // Normal é fato de lançamento: não volta a CAM por rótulo velho.
+  if (previous?.evidence === 'normal' && evidence === 'cam' && previous.expiresAt > Date.now()) return;
+  camEvidenceByKey.set(key, { evidence, expiresAt: Date.now() + CAM_EVIDENCE_TTL_MS });
+  persistCamEvidenceCache();
+  if (previous?.evidence !== evidence) notifyBadgeListeners();
+}
+
+export function getCamEvidence(
+  type: MediaKind | 'series' | string | null | undefined,
+  id: number | null | undefined,
+): CamEvidence {
+  if (!id) return 'unknown';
+  loadCamEvidenceCache();
+  const kind: MediaKind = type === 'tv' || type === 'series' ? 'tv' : 'movie';
+  const entry = camEvidenceByKey.get(hintKey(kind, Number(id)));
+  if (!entry) return 'unknown';
+  if (entry.expiresAt <= Date.now()) {
+    camEvidenceByKey.delete(hintKey(kind, Number(id)));
+    return 'unknown';
+  }
+  return entry.evidence;
+}
+
+/**
+ * Verificação preguiçosa de candidato CAM/recente via TMDB (proxy do
+ * servidor): release_dates + watch/providers decidem. Deduplicada,
+ * cacheada 12h, falha de rede = desconhecido (mantém o estado atual,
+ * sem inventar nem apagar). Nunca bloqueia renderização.
+ */
+export function ensureCamEvidence(item: {
+  id?: number; tmdbId?: number; type?: string; title?: string; name?: string;
+  quality?: string; releaseDate?: string; release_date?: string; year?: number;
+}): void {
+  if (typeof window === 'undefined') return;
+  const id = Number(item.tmdbId || item.id || 0);
+  if (!id) return;
+  const kind: MediaKind = item.type === 'series' || item.type === 'tv' ? 'tv' : 'movie';
+  if (getCamEvidence(kind, id) !== 'unknown') return;
+  if (!isCamCandidate({
+    type: kind, quality: item.quality, title: item.title || item.name,
+    releaseDate: item.releaseDate || item.release_date, year: item.year,
+  })) return;
+  const key = hintKey(kind, id);
+  if (camEvidenceInflight.has(key)) return;
+  camEvidenceInflight.add(key);
+  void (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const append = kind === 'movie' ? 'release_dates,watch/providers' : 'watch/providers';
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/tmdb/${kind}/${id}?language=pt-BR&append_to_response=${append}`,
+        { signal: controller.signal },
+      ).finally(() => clearTimeout(timer));
+      if (!res.ok) return; // transitório: desconhecido, tenta na próxima sessão
+      const details = await res.json();
+      if (!details || details.id !== id) return;
+      const evidence = classifyTmdbReleaseEvidence(details);
+      if (evidence !== 'unknown') rememberCamEvidence(kind, id, evidence);
+    } catch { /* offline/timeout: sem tag inventada */ }
+    finally { camEvidenceInflight.delete(key); }
+  })();
+}
+
+export interface CamCheckContext {
+  id?: number; tmdbId?: number; type?: string; mediaType?: string;
+  releaseDate?: string; release_date?: string; year?: number;
+  camEvidence?: CamEvidence | null;
+}
+
+/**
+ * CAM só com evidência: fonte explícita ou cinema-sem-digital no TMDB.
+ * Com contexto (id/tipo), a evidência registrada manda — digital/
+ * streaming lançado remove tag/popup mesmo com quality CAM velho no
+ * card/cache. Sem contexto, só marcador explícito de fonte conta.
+ */
+export function checkIsCam(title?: string, quality?: string, context?: CamCheckContext): boolean {
+  const source = classifySourceQuality(quality, title);
+  if (context) {
+    const id = Number(context.tmdbId || context.id || 0);
+    const kind = context.type || context.mediaType;
+    const stored = resolveCamEvidence({
+      stored: context.camEvidence,
+      tmdb: id ? getCamEvidence(kind, id) : 'unknown',
+    });
+    if (stored === 'normal') return false;
+    if (stored === 'cam') return true;
+    if (id) ensureCamEvidence({ ...context, id, title, quality });
+  }
+  return source === 'cam';
+}
+
+/** Atalho por item: capa, detalhes, modal e seletor leem o mesmo veredito. */
+export function isCamForItem(item: {
+  id?: number; tmdbId?: number; type?: string; mediaType?: string;
+  title?: string; name?: string; quality?: string;
+  releaseDate?: string; release_date?: string; year?: number;
+  camEvidence?: CamEvidence | null;
+} | null | undefined): boolean {
+  if (!item) return false;
+  return checkIsCam(item.title || item.name, item.quality, item);
+}
+
+/** Qualidade exibida honesta: evidência normal apaga CAM velho do selo. */
+export function effectiveQualityForItem(item: {
+  id?: number; tmdbId?: number; type?: string; mediaType?: string;
+  title?: string; name?: string; quality?: string;
+  releaseDate?: string; release_date?: string; year?: number;
+  camEvidence?: CamEvidence | null;
+} | null | undefined): string | undefined {
+  if (!item?.quality) return undefined;
+  if (classifySourceQuality(item.quality) === 'cam' && !isCamForItem(item)) return 'HD';
+  return item.quality;
 }
 
 /**

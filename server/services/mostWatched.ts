@@ -88,7 +88,7 @@ const INITIAL_MOST_WATCHED: WatchedItem[] = [
     type: "movie",
     imageUrl: "https://image.tmdb.org/t/p/w500/x0nvYzQpyJc5pdT9lMnkMuYAg0O.jpg",
     backdropUrl: "https://image.tmdb.org/t/p/original/qeQJx07rK2xm8SD2sJxFKhE7gs0.jpg",
-    quality: "CAM",
+    quality: "HD",
     playerUrl: "https://v1.watchplay.shop/movie/tt22084616",
     views: 147,
     lastWatched: new Date().toISOString()

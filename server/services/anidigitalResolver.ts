@@ -1079,7 +1079,9 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
     cleanYear,
     opts.type,
     opts.type === "tv" ? `s${opts.season || 1}e${opts.episode || 1}` : "",
-    opts.audio || "",
+    // Sem áudio = dublado (prioridade PT-BR, igual SQLite/rotas):
+    // a chave normaliza p/ não cachear o mesmo pedido em duas entradas.
+    opts.audio === "leg" ? "leg" : "dub",
   ].join("|");
 
   const cached = resolutionCache.get(key);
@@ -1102,7 +1104,7 @@ async function resolveAnidigitalLive(opts: AnidigitalResolveOptions): Promise<An
     const previous = resolutionCache.get(key);
     const stale = previous?.m3u8 && !isAnidigitalUrlDead(previous.m3u8) &&
       Date.now() - previous.resolvedAt < RESOLVE_TTL_OK ? previous : null;
-    const wantAudio: "dub" | "leg" = opts.audio === "dub" ? "dub" : "leg";
+    const wantAudio: "dub" | "leg" = opts.audio === "leg" ? "leg" : "dub";
     // Deadline TOTAL: slug probe + busca + páginas + episódio dividem o
     // mesmo orçamento, com abort propagado pra cada fetch.
     const controller = new AbortController();

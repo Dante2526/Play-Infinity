@@ -187,3 +187,48 @@ test('replaced catalogue files are refreshed once before provider fallback', asy
     const result = await response.json(); assert.equal(response.status, 200); assert.equal(result.fileId, 'replacement-file');
   } finally { global.fetch = nativeFetch; global.__tapeSources = []; delete global.__tapeSourcesRefreshed; }
 });
+
+test('selectDetailed distingue transitório (busy) de definitivo (cópias inválidas/sem cópia)', async () => {
+  const busyPool = pool({ resolve: async () => ({ busy: true }) });
+  assert.deepEqual(await busyPool.selectDetailed([source('busy-file')]), { selected: null, transient: true });
+  assert.equal(await busyPool.select([source('busy-file-2')]), null, 'select() mantém o contrato antigo');
+  const deadPool = pool({ resolve: async () => null });
+  assert.deepEqual(await deadPool.selectDetailed([source('dead-file')]), { selected: null, transient: false });
+  assert.deepEqual(await deadPool.selectDetailed([]), { selected: null, transient: false }, 'sem cópia no catálogo é definitivo');
+  const okPool = pool({});
+  const ok = await okPool.prepareDetailed('identity-x', [source('ok-file')]);
+  assert.equal(ok.transient, false); assert.equal(ok.selected.fileId, 'ok-file');
+  assert.equal(okPool.takePrepared('identity-x').fileId, 'ok-file', 'prepareDetailed guarda o ticket igual ao prepare');
+});
+
+test('iframe 502: seleção transitória não marca exhausted; definitiva marca exhaustedDefinitive', async () => {
+  // Definitivo: catálogo sem nenhuma cópia (nem após refresh).
+  global.__tapeSources = [];
+  try {
+    const response = await nativeFetch(base + '/api/streamtape-proxy-iframe?id=213375&s=9&e=1');
+    assert.equal(response.status, 502);
+    const html = await response.text();
+    assert.match(html, /streamtapeExhausted/);
+    assert.match(html, /exhaustedDefinitive/);
+    const resolve = await nativeFetch(base + '/api/streamtape-resolve?id=213375&s=9&e=1');
+    assert.equal(resolve.status, 502);
+    const body = await resolve.json();
+    assert.equal(body.transient, false);
+    assert.equal(body.diagnostic.code, 'no_verified_source');
+  } finally { global.__tapeSources = []; }
+  // Transitório: upstream 429 na resolução = busy, não ausência.
+  global.__tapeSources = [source('rate-limited-file')];
+  global.fetch = async () => new Response('rate limited', { status: 429 });
+  try {
+    const response = await nativeFetch(base + '/api/streamtape-proxy-iframe?id=213375&s=9&e=2');
+    assert.equal(response.status, 502);
+    const html = await response.text();
+    assert.match(html, /WATCHPLAY_ERROR/, 'fallback silencioso continua disparando');
+    assert.doesNotMatch(html, /streamtapeExhausted|exhaustedDefinitive/, 'transitório não é exhausted');
+    const resolve = await nativeFetch(base + '/api/streamtape-resolve?id=213375&s=9&e=2');
+    assert.equal(resolve.status, 502);
+    const body = await resolve.json();
+    assert.equal(body.transient, true);
+    assert.equal(body.diagnostic.code, 'selection_transient');
+  } finally { global.fetch = nativeFetch; global.__tapeSources = []; }
+});

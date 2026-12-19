@@ -41,7 +41,8 @@ function fakeDb(docs) {
 // --- Item 10a: paymentDate date-only no mesmo dia credita --------------------
 test('10a: cobrança nova date-only no mesmo dia do asaasPaymentDate ISO credita (e é idempotente)', async () => {
   const { applyConfirmedAsaasPayment } = loadProduction(
-    'server/routes/payments.ts', ['applyConfirmedAsaasPayment']);
+    'server/routes/payments.ts', ['applyConfirmedAsaasPayment'],
+    { markReferralDiscountUsedOnPayment: async () => {}, grantReferralCreditOnFirstPayment: async () => {} });
   const today = new Date().toISOString().split('T')[0];
   const expiry = new Date(Date.now() + 20 * DAY).toISOString();
   const docs = new Map([['usuarios/u1', {
@@ -67,7 +68,8 @@ test('10a: cobrança nova date-only no mesmo dia do asaasPaymentDate ISO credita
 
 test('10a: date-only de dia anterior ao último pagamento não credita', async () => {
   const { applyConfirmedAsaasPayment } = loadProduction(
-    'server/routes/payments.ts', ['applyConfirmedAsaasPayment']);
+    'server/routes/payments.ts', ['applyConfirmedAsaasPayment'],
+    { markReferralDiscountUsedOnPayment: async () => {}, grantReferralCreditOnFirstPayment: async () => {} });
   const today = new Date().toISOString().split('T')[0];
   const yesterday = new Date(Date.now() - DAY).toISOString().split('T')[0];
   const expiry = new Date(Date.now() + 20 * DAY).toISOString();

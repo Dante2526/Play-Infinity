@@ -106,7 +106,7 @@ export interface AvailableIdsSnapshot {
 /** Rótulo -> selo, só explícito: qualquer rótulo não vira Legendado. */
 export function audioHintFromLabel(label: unknown): "dub" | "sub" | null {
   const text = String(label || "").trim();
-  if (/dublad|nacional|portugu|pt[-_ ]?br/i.test(text)) return "dub";
+  if (/dublad/i.test(text)) return "dub"; // português/pt-br/nacional genérico não prova dublagem
   if (/legendad|^leg$|^sub$/i.test(text)) return "sub";
   return null;
 }

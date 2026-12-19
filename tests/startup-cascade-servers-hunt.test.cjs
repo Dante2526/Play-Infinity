@@ -125,7 +125,7 @@ test('A1: badge derivado da evidência, sem prova não afirma dublado', () => {
     'WatchPlayer Oficial');
   assert.match(serverBadgeForAudio('Vidara 1080p • Sem Anúncios', 'dub'), /Dublado PT-BR/);
   assert.doesNotMatch(read('src/services/playerServers.ts'), /badge:.*Dublado PT-BR/);
-  assert.match(read('src/components/player/AudioSubtitleModal.tsx'), /serverBadgeForAudio\(srv\.badge, srv\.audio\)/);
+  assert.doesNotMatch(read('src/components/player/AudioSubtitleModal.tsx'), /serverBadgeForAudio/, 'seletor só nome + áudio curto, sem badge descritivo');
 });
 
 // ---------- A2: miss de índice != ausência confirmada ----------
@@ -337,11 +337,11 @@ test('B4: hook distingue snapshot confirmado de nunca-chegou', () => {
   assert.match(hook, /return \{ isPremium, trial, isPlus, isVitalicio, loading, accessState, snapshotReceived \}/);
 });
 
-test('guest watch party: troca de servidor desabilitada com explicação, badges intactos', () => {
+test('guest watch party: troca de servidor desabilitada com explicação, lista intacta', () => {
   const modal = read('src/components/player/AudioSubtitleModal.tsx');
   assert.match(modal, /const serverChangeDisabled = watchPartyGuest \|\| !onServerChange/);
   assert.match(modal, /Você está como convidado — o anfitrião controla o servidor\./);
   assert.match(modal, /disabled=\{serverChangeDisabled\}/);
   assert.match(modal, /if \(!serverChangeDisabled\) onServerChange\?\.\(srv\.key\)/);
-  assert.match(modal, /serverBadgeForAudio\(srv\.badge, srv\.audio\)/, 'badge derivado continua');
+  assert.match(modal, /srv\.audio === 'dub' \? 'Dublado'/, 'áudio curto continua');
 });

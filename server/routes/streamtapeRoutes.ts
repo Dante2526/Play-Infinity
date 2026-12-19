@@ -53,32 +53,45 @@ function readIdentity(req: Request) {
 const identityKey = (identity: NonNullable<ReturnType<typeof readIdentity>>) =>
   `${identity.id}:${identity.season ?? '-'}:${identity.episode ?? '-'}`;
 
+type StreamtapeSelectOutcome = {
+  selected: { fileId: string; directUrl: string; source: string } | null;
+  /** Busy/timeout da seleção: NÃO prova ausência — o 502 é transitório
+   * e não pode marcar exhausted definitivo no modal (a retomada da
+   * fonte provada continua elegível). Definitivo = catálogo sem cópia
+   * ou todas as cópias medidas inválidas, já após o refresh. */
+  transient: boolean;
+};
 async function selectIdentitySource(
   identity: NonNullable<ReturnType<typeof readIdentity>>,
   exclude: string[] = [],
   mode: 'prepare' | 'consume' | 'plain' = 'plain',
-) {
+): Promise<StreamtapeSelectOutcome> {
   // Ticket preparado: o health chama /api/streamtape-resolve (prepare) e o
   // iframe consome a mesma seleção verificada sem resolver/probar de novo.
   if (mode === 'consume' && !exclude.length) {
     const ticket = sourcePool.takePrepared(identityKey(identity));
-    if (ticket) return ticket;
+    if (ticket) return { selected: ticket, transient: false };
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pick = (sources: Awaited<ReturnType<typeof getStreamtapeSources>>) =>
     mode === 'prepare' && !exclude.length
-      ? sourcePool.prepare(identityKey(identity), sources, exclude)
-      : sourcePool.select(sources, exclude);
-  const work = (async () => {
+      ? sourcePool.prepareDetailed(identityKey(identity), sources, exclude)
+      : sourcePool.selectDetailed(sources, exclude);
+  const work = (async (): Promise<StreamtapeSelectOutcome> => {
     const sources = await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name);
-    const selected = await pick(sources);
-    if (selected) return selected;
+    const first = await pick(sources);
+    if (first.selected) return first;
     // A removed/replaced file may still be present in a local snapshot. Refresh
     // both exact catalogue lookups once before leaving this provider.
+    // O veredito transitório/definitivo é o da 2ª passada (a que mediu
+    // com o catálogo fresco).
     return pick(await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name, true));
   })();
-  try { return await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 18000); })]); }
-  finally { clearTimeout(timer); }
+  try {
+    return await Promise.race([work, new Promise<StreamtapeSelectOutcome>(resolve => {
+      timer = setTimeout(() => resolve({ selected: null, transient: true }), 18000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 const safeScriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
 
@@ -121,8 +134,9 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
     if (identity) {
       const exclude = String(req.query.exclude || '').split(',').filter(Boolean).slice(0, 32);
       if (exclude.some(value => !/^[a-zA-Z0-9_-]{1,100}$/.test(value))) return res.status(400).json({ success: false, error: 'Arquivo inválido' });
-      const selected = await selectIdentitySource(identity, exclude, 'prepare');
-      if (!selected) return res.status(502).json({ success: false, error: 'Nenhuma fonte StreamTape verificada para este conteúdo.', diagnostic: { stage: 'sources', code: 'no_verified_source' } });
+      const outcome = await selectIdentitySource(identity, exclude, 'prepare');
+      const selected = outcome.selected;
+      if (!selected) return res.status(502).json({ success: false, transient: outcome.transient, error: 'Nenhuma fonte StreamTape verificada para este conteúdo.', diagnostic: { stage: 'sources', code: outcome.transient ? 'selection_transient' : 'no_verified_source' } });
       fileId = selected.fileId; directUrl = selected.directUrl; source = selected.source;
     } else {
       if (!fileId) return res.status(404).json({ success: false, error: 'File ID do StreamTape não encontrado para este conteúdo.' });
@@ -176,11 +190,13 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
     let fileId = String(req.query.fileId || '').trim();
     const initialTime = Math.max(0, Number(req.query.t) || 0);
     let directUrl: string | null = null;
+    let selectionTransient = false;
     if (identity) {
       // Do not trust a stale client fileId from the previous episode: candidates
       // must come from the exact current movie/season/episode in both catalogues.
-      const selected = await selectIdentitySource(identity, [], 'consume');
-      if (selected) { fileId = selected.fileId; directUrl = selected.directUrl; }
+      const outcome = await selectIdentitySource(identity, [], 'consume');
+      selectionTransient = outcome.transient;
+      if (outcome.selected) { fileId = outcome.selected.fileId; directUrl = outcome.selected.directUrl; }
     } else if (fileId) {
       directUrl = await resolveStreamTapeToken(fileId);
     }
@@ -189,10 +205,17 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       // Falha de resolução é sinal INTERNO (postMessage + fallback silencioso),
       // nunca UI visível: a página renderizada é preta e muda. O usuário vê o
       // spinner do modal enquanto o próximo servidor é acionado.
-      return res.status(502).send(buildSilentPlayerErrorPage({
-        reason: "StreamTape: Não foi possível iniciar este vídeo",
-        exhaustedKey: "streamtapeExhausted",
-      }));
+      // Transitório (busy/timeout da seleção de 18s) NÃO é exhausted:
+      // sem a flag, o modal só troca de servidor e a fonte continua
+      // elegível à retomada provada. Definitivo marca exhausted +
+      // exhaustedDefinitive (cópias distintas esgotadas de verdade).
+      return res.status(502).send(buildSilentPlayerErrorPage(selectionTransient
+        ? { reason: "StreamTape: seleção temporariamente indisponível" }
+        : {
+            reason: "StreamTape: Não foi possível iniciar este vídeo",
+            exhaustedKey: "streamtapeExhausted",
+            extra: { exhaustedDefinitive: true },
+          }));
     }
 
     // Stream URL usando nosso proxy que garante headers, CORS e renovação via Auto-Healer

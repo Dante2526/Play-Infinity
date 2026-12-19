@@ -325,7 +325,7 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   assert.match(skin, /nextEpisodePromptSuppressed\?: boolean/, 'prop opcional, contrato preservado');
   assert.match(modal, /shouldAttemptPrepare\(/, 'renovação com cooldown no wiring');
   assert.match(modal, /preparedAgeMs:/, 'decisão enxerga idade do plano');
-  assert.match(modal, /creditsStartSec=\{creditsStartSec\}/, 'marcador chega à skin p/ card');
+  assert.match(modal, /creditsStartSec=\{isSeries \? creditsStartSec : null\}/, 'marcador chega à skin p/ card (só série: filme não herda créditos de episódio)');
   assert.match(skin, /shouldShowNextEpisodePrompt\(/, 'card discreto na janela nova');
   assert.match(skin, /case "next-episode": handlePlayNextRef\.current/, 'tecla N usa o mesmo caminho (plano preparado)');
   assert.match(skin, /case 'NEXT_EPISODE':[\s\S]{0,120}handlePlayNextRef\.current\(\)/, 'voz próximo episódio usa o plano preparado');

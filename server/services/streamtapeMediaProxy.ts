@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { once } from 'node:events';
+import { proxyMediaFraming } from '../utils/proxyStream';
 
 /** Status que provam token/arquivo morto: invalidar cache e renovar 1x. */
 export function isStreamtapeMediaTokenInvalidStatus(status: number | undefined | null): boolean {
@@ -62,7 +63,26 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
       const rejectedMedia = upstream?.ok && /text\/html|application\/json/i.test(upstream.headers.get('content-type') || '');
       const tokenInvalid = !!upstream && (isStreamtapeMediaTokenInvalidStatus(upstream.status) || rejectedMedia);
       if (tokenInvalid && options.fileId) options.invalidate?.(options.fileId, url, upstream!.status);
-      const retryable = !upstream || rejectedMedia || isStreamtapeMediaTokenInvalidStatus(upstream.status) ||
+      // Framing (CL/CR/CE) validado ANTES de comprometer headers, mesmo
+      // contrato do Saimo MP4: 206 com CL total, gzip descomprimido pelo
+      // fetch com CL codificado, 206 sem CR ou em offset errado são o
+      // ERR_CONTENT_LENGTH_MISMATCH do <video>. Inválido (ou 2xx sem
+      // corpo) é retryable pré-headers: invalida a URL, observa falha e
+      // renova 1x com token fresco; repetindo, 502 sem header de mídia.
+      // Não-ok (ex.: 416 de Range além do EOF) segue passthrough com
+      // CL/CR crus — framing só governa corpo de mídia 200/206, e 200
+      // codificado segue chunked sem CL/CR.
+      const framing = upstream?.ok && !rejectedMedia ? proxyMediaFraming({
+        status: upstream.status,
+        contentLength: upstream.headers.get('content-length'),
+        contentRange: upstream.headers.get('content-range'),
+        contentEncoding: upstream.headers.get('content-encoding'),
+        requestedRange: req.headers.range ? String(req.headers.range) : null,
+      }) : null;
+      const framingInvalid = !!upstream && upstream.ok && !rejectedMedia &&
+        (!framing?.ok || !upstream.body);
+      if (framingInvalid && options.fileId) options.invalidate?.(options.fileId, url, upstream.status);
+      const retryable = !upstream || rejectedMedia || framingInvalid || isStreamtapeMediaTokenInvalidStatus(upstream.status) ||
         [429, 500, 502, 503, 504].includes(upstream.status);
       if (retryable) options.observe?.(false);
       else if (upstream?.ok) options.observe?.(true, Date.now() - started);
@@ -75,21 +95,46 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         if (fresh && allowedMediaUrl(fresh)) { url = fresh; continue; }
         res.status(502).end('StreamTape temporariamente indisponível.'); return;
       }
-      if (!upstream || rejectedMedia) { res.status(502).end('Falha ao conectar ao vídeo do StreamTape.'); return; }
-      res.status(upstream.status);
+      if (!upstream || rejectedMedia || framingInvalid) { res.status(502).end('Falha ao conectar ao vídeo do StreamTape.'); return; }
+      res.status(framing?.ok ? framing.status : upstream.status);
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('X-Accel-Buffering', 'no');
-      for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      for (const key of ['content-type', 'accept-ranges']) {
         const value = upstream.headers.get(key);
         if (value !== null) res.setHeader(key, value);
       }
-      if (!upstream.body) { res.end(); return; }
+      if (framing?.ok) {
+        // Só CL/CR validados (CL sintetizado do span quando o 206 vem
+        // sem CL); chunked não promete byte nenhum.
+        if (framing.contentLength !== null) res.setHeader('content-length', String(framing.contentLength));
+        if (framing.contentRange) res.setHeader('content-range', framing.contentRange);
+      } else {
+        // Passthrough não-ok (416 etc.): CL/CR do upstream são a resposta.
+        for (const key of ['content-length', 'content-range']) {
+          const value = upstream.headers.get(key);
+          if (value !== null) res.setHeader(key, value);
+        }
+      }
+      if (!upstream.body) { res.removeHeader('content-length'); res.end(); return; }
+      // Commit explícito: sem flush, um corpo que já nasce truncado
+      // (chunk curto + EOF no mesmo tick) destrói o socket antes dos
+      // headers saírem e o cliente vê reset sem status/CL em vez do
+      // 200/206 prometido que não foi entregue.
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
       // Idle-timeout só enquanto espera bytes do upstream (reader.read),
       // nunca enquanto espera o drain de um cliente lento — mesmo padrão do
       // MixDrop. Com pipe()+timer por 'data', backpressure do celular
       // pausava a origem e o timer matava um stream saudável.
       const reader = upstream.body.getReader();
+      // Contagem contra o CL prometido (expectedBytes do framing):
+      // excedente é cortado e encerra limpo; EOF curto é truncado —
+      // destroy (nunca end fingindo corpo completo), observa falha e
+      // invalida a URL pra próxima tentativa não repetir a mesma cópia
+      // (headers já foram: sem retry/renovação neste request).
+      const expectedBytes = framing?.ok ? framing.expectedBytes : null;
+      const upstreamStatus = upstream.status;
+      let sentBytes = 0;
       try {
         while (!disconnected) {
           let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -105,12 +150,34 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
               }),
             ]);
           } finally { clearTimeout(idleTimer); }
-          if (chunk.done) { res.end(); return; }
+          if (chunk.done) {
+            if (expectedBytes !== null && sentBytes < expectedBytes && !disconnected) {
+              options.observe?.(false);
+              if (options.fileId) options.invalidate?.(options.fileId, url, upstreamStatus);
+              controller?.abort();
+              res.destroy();
+              return;
+            }
+            if (!disconnected) res.end();
+            return;
+          }
           if (!chunk.value.byteLength) continue;
-          if (!res.write(chunk.value)) await once(res, 'drain', { signal: client.signal });
+          let value = chunk.value;
+          if (expectedBytes !== null) {
+            const remaining = expectedBytes - sentBytes;
+            if (remaining <= 0) { res.end(); return; }
+            if (value.byteLength > remaining) value = value.subarray(0, remaining);
+          }
+          sentBytes += value.byteLength;
+          if (!res.write(value)) await once(res, 'drain', { signal: client.signal });
+          if (expectedBytes !== null && sentBytes >= expectedBytes) { res.end(); return; }
         }
       } catch {
         options.observe?.(false);
+        // Erro/stall com CL prometido não entregue também é truncado.
+        if (!disconnected && expectedBytes !== null && sentBytes < expectedBytes && options.fileId) {
+          options.invalidate?.(options.fileId, url, upstreamStatus);
+        }
         controller?.abort();
         if (!disconnected) res.destroy();
       } finally {

@@ -12,7 +12,6 @@ import type { useSubtitleCues } from "../../hooks/useSubtitleCues";
 import { SubtitleAppearanceControls } from "./SubtitleAppearanceControls";
 import type { SubtitleAppearance } from "../../utils/subtitleAppearance";
 import type { SubtitleScaleMode } from "../../utils/subtitleSync";
-import { serverBadgeForAudio } from "../../services/playerServers";
 
 // Modal de áudio (servidores) e legendas, com sincronia.
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
@@ -86,7 +85,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
 }: AudioSubtitleModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   // Sem onServerChange (guest: a skin zera o handler) a lista continua
-  // visível com badges, mas a troca fica desabilitada com explicação —
+  // visível, mas a troca fica desabilitada com explicação —
   // clique no-op silencioso parecia botão quebrado.
   const serverChangeDisabled = watchPartyGuest || !onServerChange;
   // Escape/Voltar TV fecha só este modal (trap gerenciado), nunca o player.
@@ -156,10 +155,9 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                     <div
                       key={i}
                       aria-hidden="true"
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 animate-pulse motion-reduce:animate-none flex flex-col justify-center gap-1.5"
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 animate-pulse motion-reduce:animate-none flex items-center"
                     >
                       <div className="h-3 w-2/3 bg-white/10 rounded-md" />
-                      <div className="h-2 w-1/2 bg-white/10 rounded-md" />
                     </div>
                   ))}
                   <p role="status" aria-live="polite" className="text-[11px] text-neutral-400 px-0.5 pt-0.5">Verificando servidores…</p>
@@ -170,14 +168,18 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                 </p>
               ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
-                // Badge derivado do áudio conhecido deste título
-                // (health/hints via knownServerAudio do modal): sem
-                // prova não afirma dublado (A1).
-                const badge = serverBadgeForAudio(srv.badge, srv.audio);
-                // Reserva inconclusiva aparece junto marcada (mesma
-                // evidência da cascata): badge âmbar, nunca como provada.
+                // Pedido do Near (18/12/2026): item só com o nome do
+                // servidor, sem linha descritiva (MP4/HD/Skin Netflix/
+                // Sem Anúncios). O áudio provado entra curto na mesma
+                // linha pra escolha continuar compreensível; reserva
+                // inconclusiva segue marcada, nunca como provada.
                 const unconfirmed = (srv as { contentEvidence?: string }).contentEvidence === 'inconclusive'
                   || /não confirmado/i.test(srv.badge || '');
+                const audioLabel = [
+                  srv.audio === 'dub' ? 'Dublado' : srv.audio === 'leg' ? 'Legendado' : null,
+                  unconfirmed ? 'Não confirmado' : null,
+                ].filter(Boolean).join(' • ') || null;
+                const serverName = srv.label || srv.name || srv.key;
                 return (
                   <button
                     key={srv.key}
@@ -185,23 +187,23 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                     disabled={serverChangeDisabled}
                     aria-disabled={serverChangeDisabled || undefined}
                     aria-checked={isSelected}
-                    aria-label={`Servidor ${srv.label || srv.name || srv.key}${badge ? `, ${badge}` : ""}${isSelected ? ", selecionado" : ""}`}
+                    aria-label={`Servidor ${serverName}${audioLabel ? `, ${audioLabel}` : ""}${isSelected ? ", selecionado" : ""}`}
                     ref={isSelected ? selectedServerBtnRef : null}
                     onClick={() => { if (!serverChangeDisabled) onServerChange?.(srv.key); }}
-                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${serverChangeDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"} ${
+                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-300 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${serverChangeDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"} ${
                       isSelected
-                        ? "bg-white text-black font-bold border-white shadow-lg shadow-white/20"
+                        ? "bg-yellow-400 text-black font-bold border-yellow-300 shadow-lg shadow-yellow-400/20"
                         : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
                     }`}
                   >
-                    <div className="flex flex-col pr-2 min-w-0">
-                      <span className="font-medium truncate">{srv.label || srv.name || srv.key}</span>
-                      {badge && (
-                        <span className={`text-[10px] line-clamp-1 ${isSelected ? "text-neutral-700" : unconfirmed ? "text-amber-400/90" : "text-neutral-400"}`}>
-                          {badge}
+                    <span className="font-medium truncate pr-2 min-w-0">
+                      {serverName}
+                      {audioLabel && (
+                        <span className={`font-normal ${isSelected ? "text-black/70" : unconfirmed ? "text-amber-400/90" : "text-neutral-400"}`}>
+                          {` • ${audioLabel}`}
                         </span>
                       )}
-                    </div>
+                    </span>
                     {isSelected && <Check className="w-4 h-4 text-black shrink-0" />}
                   </button>
                 );

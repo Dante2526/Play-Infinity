@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { Users, Tv, Activity, ShieldAlert, LogOut, Loader2, X, CheckCircle2, AlertTriangle, Server, Ban, Bug, Bell } from "lucide-react";
+import { Users, Tv, Activity, ShieldAlert, LogOut, Loader2, X, CheckCircle2, AlertTriangle, Server, Ban, Bug, Bell, Megaphone } from "lucide-react";
 import { buildReferralLink, generateReferralCode } from "../services/referralService";
 import {
   createSubscriptionHistoryEntry,
@@ -24,6 +24,7 @@ import { AdminLastClientCard, type LastCreatedUser } from "../components/admin/A
 import { AdminCreateUserForm } from "../components/admin/AdminCreateUserForm";
 import { AdminEditUserModal, useAdminEditUser } from "../components/admin/AdminEditUserModal";
 import { AdminUsersList } from "../components/admin/AdminUsersList";
+import { AdminPopupsReferrals } from "../components/admin/AdminPopupsReferrals";
 import type { ClientUser } from "../types/admin";
 import {
   getClientExpirationStatus,
@@ -47,11 +48,11 @@ interface AdminPageProps {
 export function AdminPage({ onBack }: AdminPageProps) {
   const [isAdmin, setIsAdmin] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(!!sessionStorage.getItem("adminSessionToken"));
-  const [adminSection, setAdminSection] = useState<"users" | "deploy" | "blocks" | "health" | "bugs" | "push" | "channels">(() => {
+  const [adminSection, setAdminSection] = useState<"users" | "deploy" | "blocks" | "health" | "bugs" | "push" | "channels" | "popups">(() => {
     if (typeof window !== "undefined") {
       const p = new URLSearchParams(window.location.search);
       const t = p.get("tab") || p.get("section");
-      if (t && ["users", "deploy", "blocks", "health", "bugs", "push", "channels"].includes(t)) {
+      if (t && ["users", "deploy", "blocks", "health", "bugs", "push", "channels", "popups"].includes(t)) {
         return t as any;
       }
     }
@@ -522,7 +523,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
         {adminSection !== "health" && <EncontreiCookieAlert />}
 
         {/* Navegação entre Abas do Painel */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 sm:gap-3 mb-8 border-b border-white/10 pb-4 w-full">
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2 sm:gap-3 mb-8 border-b border-white/10 pb-4 w-full">
           <button
             type="button"
             onClick={() => setAdminSection("users")}
@@ -629,6 +630,21 @@ export function AdminPage({ onBack }: AdminPageProps) {
               Push
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setAdminSection("popups")}
+            className={`flex items-center justify-center gap-1.5 sm:gap-2.5 px-2 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm transition-all cursor-pointer relative w-full ${
+              adminSection === "popups"
+                ? "bg-orange-600 text-white shadow-lg shadow-orange-600/30 pi-admin-tab-pop"
+                : "bg-white/5 hover:bg-white/10 text-white/60 hover:text-white"
+            }`}
+          >
+            <Megaphone className="w-4 h-4 text-orange-400 shrink-0" />
+            <span className="truncate">
+              Pop-ups<span className="hidden sm:inline"> & Indicações</span>
+            </span>
+          </button>
         </div>
 
         <div key={adminSection} className="pi-admin-section-in">
@@ -644,6 +660,8 @@ export function AdminPage({ onBack }: AdminPageProps) {
           <AdminBugReports />
         ) : adminSection === "push" ? (
           <AdminPushNotifications />
+        ) : adminSection === "popups" ? (
+          <AdminPopupsReferrals usersList={usersList} />
         ) : (
           <>
         <AdminUsersDashboard stats={stats} loadingUsers={loadingUsers} onWatchingNowClick={() => setShowActiveViewersModal(true)} />

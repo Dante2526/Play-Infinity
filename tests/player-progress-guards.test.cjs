@@ -114,6 +114,29 @@ test('concluído unificado: >=95% ou restam <60s', () => {
   assert.equal(g.completedSaveTime(300, 600), 300);
 });
 
+test('marcador de créditos vazado de episódio não conclui filme no meio', () => {
+  // Regressão: créditos de episódio (~25min) armados ao abrir filme de
+  // 100min marcavam concluído aos 30min e o título sumia do Continue.
+  assert.equal(
+    g.isCompletedPosition(1800, 6000, { creditsStartSeconds: 1500 }),
+    false, 'marcador fora da reta final é ignorado');
+  assert.equal(
+    g.completedSaveTime(1800, 6000, { creditsStartSeconds: 1500 }),
+    1800, 'save grava a posição real, não a duração cheia');
+  // Créditos reais na reta final seguem concluindo (longos inclusive).
+  assert.equal(
+    g.isCompletedPosition(5450, 6000, { creditsStartSeconds: 5400 }),
+    true, 'créditos a 10min do fim concluem');
+  assert.equal(
+    g.isCompletedPosition(2650, 2700, { creditsStartSeconds: 2600 }),
+    true, 'créditos de episódio concluem');
+  // Wiring: modal reseta marcadores na abertura e só passa p/ série.
+  const modal = read('src/components/VideoPlayerModal.tsx');
+  assert.match(modal, /creditsStartSec=\{isSeries \? creditsStartSec : null\}/);
+  const skin = read('src/components/NetflixPlayerSkin.tsx');
+  assert.match(skin, /creditsStartSec: isSeries \? creditsStartSec : null/);
+});
+
 // ── 8 parcial. Corte diferente proporcional + clamp ───────────────────
 
 test('corte diferente: proporcional se duração diverge >4%, clamp nunca zera', () => {

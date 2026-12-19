@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence } from "motion/react";
 import {
   Play,
@@ -41,6 +42,9 @@ import { isSeasonEpisodeReleased, formatEpisodeAirDate } from "../utils/playerIn
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 import { getAvailableEpisodes, getAvailableSeasonsState } from "../services/episodeAvailability";
+import { audioBadgeLabel } from "../services/availabilityHints";
+import { classifyTmdbReleaseEvidence } from "../utils/camQuality";
+import { CamQualityNotice } from "../components/CamQualityNotice";
 import { resolveSeasonsDisplay } from "../utils/episodeSourceGate";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { 
@@ -51,13 +55,14 @@ import {
   DownloadAvailability 
 } from "../services/downloadService";
 
-import { CatalogItem, checkIsCam, checkLiveAvailabilityBatch, classifyAnimeDorama, quickAvailabilityCheck, WATCHPLAY_ANIME_IDS, WATCHPLAY_DORAMA_IDS, isKidsSafe, normalizeCatalogItem, normalizeCatalogRating, normalizeGenres } from "../utils/mediaUtils";
+import { CatalogItem, isCamForItem, rememberCamEvidence, effectiveQualityForItem, checkLiveAvailabilityBatch, classifyAnimeDorama, quickAvailabilityCheck, WATCHPLAY_ANIME_IDS, WATCHPLAY_DORAMA_IDS, isKidsSafe, normalizeCatalogItem, normalizeCatalogRating, normalizeGenres, getAudioHint } from "../utils/mediaUtils";
 import { 
   resolveCardIdentity,
   getSeasonDetails, 
   formatImageUrl,
   formatResponsiveBackdropUrl,
   rankAndFormatTrailerVideos,
+  hasPortugueseTrailer,
   getGenreNames, 
   getProviderSeries,
   getProviderMovies,
@@ -641,6 +646,7 @@ export function DetailsPage({
             isAnime: undefined,
             isDorama: undefined,
             quality: undefined,
+            camEvidence: undefined,
             provider: undefined,
             audioHint: undefined,
             playerUrl: identity.type === 'movie'
@@ -658,6 +664,19 @@ export function DetailsPage({
 
         if (isMounted && hasUsableDetails) {
           setTmdbDetails(details);
+          // Evidência CAM: cinema-sem-digital marca; digital/streaming
+          // lançado apaga tag/popup mesmo com quality CAM velho no card.
+          const camEvidence = classifyTmdbReleaseEvidence(details as any);
+          if (camEvidence !== 'unknown') {
+            rememberCamEvidence(identity.type, identity.id, camEvidence);
+            setItem(prev => ({
+              ...prev,
+              camEvidence,
+              quality: camEvidence === 'normal' && (prev.quality === 'CAM' || prev.quality === 'TS')
+                ? 'HD' as const
+                : prev.quality,
+            }));
+          }
           // Enriquecer item se faltar sinopse ou imagens
           const detailGenres = normalizeGenres(details.genres);
           const detailGenreIds = (details.genres || []).map((g: any) => g?.id).filter((id: any) => Number.isInteger(id));
@@ -716,9 +735,15 @@ export function DetailsPage({
             : null;
 
           const [t, r] = await Promise.all([
-            appendedVideos && appendedVideos.length > 0
+            // Prioridade PT-BR: append só com inglês NÃO encerra a busca —
+            // confirma no endpoint dedicado de vídeos (pt-BR + en) antes de
+            // aceitar inglês. Se a busca dedicada não achar português,
+            // mantém o append (pode ter trailer sem idioma que ela não vê).
+            appendedVideos && appendedVideos.length > 0 && hasPortugueseTrailer(appendedVideos)
               ? Promise.resolve(appendedVideos)
-              : getTrailerList(identity.id, identity.type).catch(() => []),
+              : getTrailerList(identity.id, identity.type)
+                  .then(list => (list.length > 0 && (hasPortugueseTrailer(list) || !appendedVideos?.length) ? list : (appendedVideos || list)))
+                  .catch(() => appendedVideos || []),
             appendedRecs
               ? Promise.resolve(appendedRecs)
               : getSimilarRecommendations(identity.id, identity.type).catch(() => null)
@@ -1312,8 +1337,8 @@ export function DetailsPage({
         item.imdbId,
         resumeTarget.season,
         resumeTarget.episode,
-        item.quality,
-        checkIsCam(item.title, item.quality),
+        effectiveQualityForItem(item),
+        isCamForItem(item),
         // undefined = openPlayer resolve posição/recuo; 0 = próximo episódio.
         resumeTarget.kind === 'next-episode' ? 0 : undefined,
         false,
@@ -1336,8 +1361,8 @@ export function DetailsPage({
       // explícito do T1E1. Filme: sem S/E, posição do histórico.
       isSeries ? (seriesFinished ? 1 : selectedSeason) : undefined,
       isSeries ? (seriesFinished ? 1 : undefined) : undefined,
-      item.quality,
-      checkIsCam(item.title, item.quality),
+      effectiveQualityForItem(item),
+      isCamForItem(item),
       seriesFinished ? 0 : undefined,
       false,
       item.imageUrl || displayPoster,
@@ -1362,8 +1387,8 @@ export function DetailsPage({
       item.imdbId,
       isSeries ? 1 : undefined,
       isSeries ? 1 : undefined,
-      item.quality,
-      checkIsCam(item.title, item.quality),
+      effectiveQualityForItem(item),
+      isCamForItem(item),
       0,
       false,
       item.imageUrl || displayPoster,
@@ -1464,8 +1489,8 @@ export function DetailsPage({
       item.imdbId,
       selectedSeason,
       epNum,
-      item.quality,
-      checkIsCam(item.title, item.quality),
+      effectiveQualityForItem(item),
+      isCamForItem(item),
       // Episódio clicado na grade é escolha explícita: com progresso dele,
       // retoma; sem, abre do início dele (0 explícito impede o openPlayer
       // de desviar p/ o episódio salvo de outra posição).
@@ -1666,7 +1691,7 @@ export function DetailsPage({
                   Em breve{releaseDateLabel ? ` • ${releaseDateLabel}` : ''}
                 </span>
               )}
-              {checkIsCam(item.title, item.quality) && (
+              {isCamForItem(item) && (
                 <span className="px-3 py-1 bg-amber-500/25 text-amber-300 border border-amber-500/50 rounded-full text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-[0_0_12px_rgba(245,158,11,0.3)]">
                   <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
                   CAM • Imagem de Cinema
@@ -2272,6 +2297,11 @@ export function DetailsPage({
                     loading="lazy" 
                     onError={(e) => handlePosterError(e, sim.backdropUrl)}
                   />
+                  {audioBadgeLabel(getAudioHint(sim.id, sim.type === 'series' ? 'tv' : 'movie')) && (
+                    <span className={`absolute top-2 left-2 z-10 px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md pointer-events-none ${audioBadgeLabel(getAudioHint(sim.id, sim.type === 'series' ? 'tv' : 'movie')) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                      {audioBadgeLabel(getAudioHint(sim.id, sim.type === 'series' ? 'tv' : 'movie'))}
+                    </span>
+                  )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent"></div>
                   
                   {/* Play Overlay */}
@@ -2292,9 +2322,12 @@ export function DetailsPage({
 
       </div>
 
-      {/* Modal Cinematográfico de Trailer Oficial */}
-      {isTrailerModalOpen && (
-        <div 
+      {/* Modal Cinematográfico de Trailer Oficial.
+          Portal no body: ancestral animado (animate-in da raiz) vira
+          bloco contêiner do fixed e o painel centra no documento
+          inteiro, fora da tela — áudio tocando, só backdrop visível. */}
+      {isTrailerModalOpen && createPortal(
+        <div
           className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-xl animate-in fade-in duration-200"
           onClick={() => setIsTrailerModalOpen(false)}
         >
@@ -2362,7 +2395,16 @@ export function DetailsPage({
               );
             })()}
           </div>
-        </div>
+        </div>,
+        document.body,
+      )}
+
+      {isCamForItem(item) && kidsGate === "allowed" && (
+        <CamQualityNotice
+          title={item.title}
+          mediaType={item.type}
+          tmdbId={Number(effectiveTmdbId) || item.tmdbId || item.id}
+        />
       )}
 
       {castUrl && (

@@ -4,6 +4,17 @@ import { getAdminDb } from "../firebaseAdmin";
 import { verifyFirebaseUserToken } from "../middlewares/requireAdminAuth";
 import { timingSafeCompare } from "../utils/helpers";
 import { readTextWithCap } from "../utils/httpSecurity";
+import {
+  adjustedRecurringValue,
+  attachReferralDiscountToSubscription,
+  computeDiscountedValue,
+  grantReferralCreditOnFirstPayment,
+  markReferralDiscountUsedOnPayment,
+  peekReferralDiscountForCheckout,
+  refreshReferralDiscountSummary,
+  revokeReferralCreditForRefundedPayment,
+  syncReferralDiscountBilling,
+} from "../services/referralDiscount";
 
 const router = Router();
 
@@ -110,6 +121,9 @@ export async function applyConfirmedAsaasPayment(
   const paidDateOnly = typeof rawPaidDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawPaidDate.trim());
   const paymentRef = userRef.collection("asaasPayments").doc(realPayment.id);
   let credited = false;
+  let firstSubscription = false;
+  let payerData: any = null;
+  let payerId = "";
   // Transação garante aplicação única mesmo com entregas simultâneas ou após restart.
   await db.runTransaction(async (transaction: any) => {
     const [userSnap, processedSnap] = await Promise.all([
@@ -268,6 +282,9 @@ export async function applyConfirmedAsaasPayment(
         ultimoAcesso: new Date().toISOString()
       }, { merge: true });
       credited = true;
+      firstSubscription = historyType === "first_subscription";
+      payerData = user;
+      payerId = userRef.id || String(userRef.path || "").split("/").pop() || "";
     }
     // Idempotência SÓ quando o efeito foi aplicado: cobrança antiga
     // (paidDate < asaasPaymentDate vigente) não credita agora, mas
@@ -277,6 +294,15 @@ export async function applyConfirmedAsaasPayment(
       transaction.set(paymentRef, { paidApplied: true, status: currentStatus }, { merge: true });
     }
   });
+  if (credited && payerId) {
+    // Desconto de indicação: fatura com desconto paga consome o crédito e
+    // a recorrência volta ao cheio; 1ª assinatura de indicado concede
+    // R$ 2 ao indicador. Best-effort: nunca desfaz o pagamento creditado.
+    await markReferralDiscountUsedOnPayment(db, payerId, realPayment).catch(() => {});
+    if (firstSubscription) {
+      await grantReferralCreditOnFirstPayment(db, payerId, payerData, realPayment).catch(() => {});
+    }
+  }
   return { credited };
 }
 
@@ -474,9 +500,11 @@ export async function syncPlusUpgradeBillingState(
 
   const isCard = current.billingType === "CREDIT_CARD";
   const fromListValue = parseFeeValue(user.plusUpgradeFromListValue) ?? STANDARD_MONTHLY_PRICE;
-  const targetValue = revert
+  const fullTargetValue = revert
     ? roundMoney(fromListValue - (isCard ? CREDIT_CARD_DISCOUNT : 0))
     : plusMonthlyValue(current.billingType);
+  // Desconto de indicação aplicado neste ciclo sobrevive ao PUT do upgrade.
+  const targetValue = await adjustedRecurringValue(db, userId, fullTargetValue);
   const targetReference = revert ? userId : `${userId}|PLUS`;
   if (current.value === targetValue && current.externalReference === targetReference) {
     return clearFlags();
@@ -922,6 +950,25 @@ const paymentActionLimiter = rateLimit({
 // paymentActionLimiter como nos irmãos reconcile/cancel: sem ele, o
 // endpoint que cria cliente/assinatura/cobrança no Asaas era o único
 // de pagamento sem teto por IP (spam de assinaturas/cobranças).
+// Retry da sincronização do desconto de indicação na entrada do app:
+// aplica crédito pendente / restaura valor cheio se um PUT anterior falhou.
+router.post("/api/referral/sync", paymentActionLimiter, async (req, res) => {
+  try {
+    const authenticated = await authenticatePaymentUser(req);
+    if (!authenticated) {
+      return res.status(401).json({ success: false, error: "Acesso não autorizado: Você precisa estar logado." });
+    }
+    const db = getAdminDb();
+    if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
+    await syncReferralDiscountBilling(db, authenticated.userId).catch(() => {});
+    const summary = await refreshReferralDiscountSummary(db, authenticated.userId).catch(() => null);
+    return res.json({ success: true, summary });
+  } catch (err: any) {
+    console.error("[ReferralDiscount] Erro na sincronização:", err);
+    return res.status(500).json({ success: false, error: "Não foi possível sincronizar o desconto agora." });
+  }
+});
+
 router.post("/api/create-subscription", paymentActionLimiter, async (req, res) => {
   try {
     // 1. Autenticação mandatória: extrai e valida o token do usuário
@@ -1024,8 +1071,18 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
     // Desconto fidelidade de R$ 1,00 exclusivo para assinatura recorrente no Cartão de Crédito
     const isCreditCard = billingType === "CREDIT_CARD";
     const appliedDiscount = isCreditCard ? CREDIT_CARD_DISCOUNT : 0;
-    const finalPrice = Number(Math.max(1, basePrice - appliedDiscount).toFixed(2));
-    const description = `Play Infinity ${isPlusPlan ? "Plus" : "Premium"}${isCreditCard ? " (Cartão - Desconto Fidelidade)" : ""} (R$ ${finalPrice.toFixed(2).replace('.', ',')})`;
+    // Desconto de indicação (R$ 2 em uma mensalidade): crédito pendente ou
+    // já aplicado entra neste checkout; o mês seguinte volta ao cheio no
+    // pagamento desta fatura (markReferralDiscountUsedOnPayment).
+    const referralDb = getAdminDb();
+    const referralCredit = referralDb
+      ? await peekReferralDiscountForCheckout(referralDb, userId, currentUserData).catch(() => null)
+      : null;
+    const fullPrice = Number(Math.max(1, basePrice - appliedDiscount).toFixed(2));
+    const finalPrice = referralCredit
+      ? computeDiscountedValue(fullPrice).discountedValue
+      : fullPrice;
+    const description = `Play Infinity ${isPlusPlan ? "Plus" : "Premium"}${isCreditCard ? " (Cartão - Desconto Fidelidade)" : ""}${referralCredit ? " (Desconto de Indicação)" : ""} (R$ ${finalPrice.toFixed(2).replace('.', ',')})`;
 
     // 2. Busca ou cria cliente no Asaas
     const customerId = await resolveAsaasCustomer(email, name, cpfCnpj);
@@ -1145,6 +1202,12 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
       } catch (persistErr) {
         console.warn("[Asaas] Falha ao persistir subscriptionId:", persistErr);
       }
+      if (referralCredit && referralDb && subData.id) {
+        await attachReferralDiscountToSubscription(
+          referralDb, userId, referralCredit.id, subData.id,
+          fullPrice, finalPrice, billingType, isPlusPlan ? "plus" : "standard"
+        ).catch(() => {});
+      }
       if (grantPlusNow) {
         // Plus já pago neste ciclo (downgrade desfeito); a cobrança no
         // valor Plus só ocorre no próximo vencimento.
@@ -1165,6 +1228,13 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
       } catch (persistErr) {
         console.warn("[Asaas] Falha ao limpar marca de cancelamento:", persistErr);
       }
+    }
+
+    if (reusedSubscription && referralCredit && referralDb && subData.id) {
+      await attachReferralDiscountToSubscription(
+        referralDb, userId, referralCredit.id, subData.id,
+        fullPrice, finalPrice, billingType, isPlusPlan ? "plus" : "standard"
+      ).catch(() => {});
     }
 
     // 3. Cartão: criar/atualizar a assinatura NÃO é pagamento
@@ -1530,6 +1600,11 @@ router.post("/api/webhook/asaas", async (req, res) => {
           transaction.set(paymentRef, { revoked: true, status: currentStatus }, { merge: true });
         }
       });
+      // Estorno/chargeback da 1ª fatura do indicado revoga o crédito de
+      // indicação ainda não usado e restaura a recorrência do indicador.
+      if (event !== "PAYMENT_OVERDUE") {
+        await revokeReferralCreditForRefundedPayment(db, reference[1], payment.id, event).catch(() => {});
+      }
     }
 
     res.json({ received: true });
@@ -1663,6 +1738,7 @@ async function reconcileUserSubscription(userId: string): Promise<any> {
   // Recorrência sobe/desce conforme upgrade pago/estornado (retry do PUT
   // que pode ter falhado no webhook) — nunca cobra nada aqui.
   await syncPlusUpgradeBillingState(db, userRef, userId);
+  await syncReferralDiscountBilling(db, userId).catch(() => {});
   const afterSnap = await userRef.get();
   const after = afterSnap.exists ? afterSnap.data() : null;
   return {
@@ -1805,6 +1881,9 @@ router.post("/api/cancel-subscription", paymentActionLimiter, async (req, res) =
         updatedAt: nowIso,
       }, { merge: true });
     });
+    // Desconto aplicado na fatura que não vai mais existir volta a
+    // pendente p/ a próxima assinatura — não é consumido pelo cancelamento.
+    await syncReferralDiscountBilling(db, userId).catch(() => {});
     return res.json({ success: true, cancelled: true, alreadyCancelled: false, accessUntil });
   } catch (err: any) {
     console.error("[Asaas] Erro ao cancelar assinatura:", err);

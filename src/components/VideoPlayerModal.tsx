@@ -40,7 +40,8 @@ import { useWatchParty } from "../hooks/useWatchParty";
 import { canFollowServer, extrapolatedPosition } from "../services/watchPartyLogic";
 export type { NextMovieInfo } from "./NetflixPlayerSkin";
 import { CastModal } from "./CastModal";
-import { checkIsCam } from "../utils/mediaUtils";
+import { checkIsCam, getCamEvidence, effectiveQualityForItem, subscribeCamEvidence, getCamEvidenceVersion } from "../utils/mediaUtils";
+import { CamQualityNotice } from "./CamQualityNotice";
 import { detectConnectionQuality } from "../services/networkQuality";
 import { isExternalIframePlayer, preferredPlaybackServer, preferredServerStorageKey, normalizeVisibleServerKey, filterServersWithContent, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
@@ -142,7 +143,15 @@ export function VideoPlayerModal({
   initialPartyCode,
   onPlayMovie,
 }: VideoPlayerModalProps) {
-  const isCamMovie = isCam || checkIsCam(title, quality);
+  // Evidência manda: digital/streaming lançado apaga CAM velho vindo
+  // de card/cache/histórico; sem evidência, fonte explícita conta e a
+  // verificação TMDB roda em background (checkIsCam com contexto).
+  React.useSyncExternalStore(subscribeCamEvidence, getCamEvidenceVersion, getCamEvidenceVersion);
+  const camEvidence = getCamEvidence(mediaType === 'series' ? 'tv' : 'movie', tmdbId);
+  const isCamMovie = camEvidence === 'normal'
+    ? false
+    : camEvidence === 'cam' || isCam || checkIsCam(title, quality, { id: tmdbId, tmdbId, type: mediaType });
+  const effectiveQuality = effectiveQualityForItem({ id: tmdbId, tmdbId, type: mediaType, title, quality });
   const [showCastModal, setShowCastModal] = useState(false);
   const [seriesDetails, setSeriesDetails] = useState<TMDBDetails | null>(null);
   const isAnimeMedia = Boolean(
@@ -371,6 +380,12 @@ export function VideoPlayerModal({
     if (!isOpen) playTelemetryRef.current.noteClosed();
   }, [isOpen]);
   const metadataStartedRef = useRef(false);
+  // Wrapper renovando a fonte por dentro (status renewing do BYSE):
+  // janela limitada (status fresco + teto de 65s por episódio de
+  // renovação) em que o watchdog de startup segura em vez de matar o
+  // frame no meio do resolve fresco — ver shouldHoldStartupWatchdog.
+  const renewingUntilRef = useRef(0);
+  const renewingSinceRef = useRef(0);
   const healthPlaybackStartedRef = useRef(false);
   const serverSelectionEpochRef = useRef(0);
   const mixdropRoutingRef = useRef(createMixdropSourceRouting());
@@ -2147,6 +2162,7 @@ export function VideoPlayerModal({
       // escolhido falhasse (erro fatal com fonte confirmada disponível).
       startupExpandedRef.current=false;
       fallbackAttemptsRef.current.clear();
+      exhaustedDefinitiveRef.current={identity:'',keys:new Set()};
       // Escolha manual do servidor: orçamento de reload recomeça.
       reloadBudgetRef.current = createReloadBudget();
       const persistableKey = normalizeVisibleServerKey(serverKey, servers);
@@ -2235,6 +2251,10 @@ export function VideoPlayerModal({
   const forceRetrySameServerRef = useRef<boolean>(false);
   // Retomada única da fonte provada por identity (ver provenSourceRetryKey).
   const provenRetryRef = useRef<{identity:string;keys:Set<string>}>({identity:'',keys:new Set()});
+  // Servidores que o iframe declarou exhausted DEFINITIVO nesta identity
+  // (cópias distintas esgotadas sem transitório — hoje o StreamTape
+  // distingue; busy/timeout não marca). Fora da retomada provada.
+  const exhaustedDefinitiveRef = useRef<{identity:string;keys:Set<string>}>({identity:'',keys:new Set()});
   const hasPlayedRef = useRef<boolean>(false);
   const pausedAtRef = useRef<number | null>(null);
 
@@ -2289,7 +2309,8 @@ export function VideoPlayerModal({
       // aparelho não apaga a prova — T7E25 só tinha Saimo provado).
       if(provenRetryRef.current.identity!==plan.identity)provenRetryRef.current={identity:plan.identity,keys:new Set()};
       const provenHealth=healthRef.current.identity===plan.identity?healthRef.current.servers:health;
-      const provenKey=provenSourceRetryKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,provenHealth,provenRetryRef.current.keys,plan.hints);
+      const exhaustedKeys=exhaustedDefinitiveRef.current.identity===plan.identity?exhaustedDefinitiveRef.current.keys:undefined;
+      const provenKey=provenSourceRetryKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,provenHealth,provenRetryRef.current.keys,plan.hints,exhaustedKeys);
       if(provenKey){
         provenRetryRef.current.keys.add(provenKey);
         fallbackAttemptsRef.current.delete(provenKey);
@@ -2866,9 +2887,17 @@ export function VideoPlayerModal({
     const isWatchplay = selectedServerKey === 'srv_watchplay' || activeIframeUrl.includes('watchplay');
     const isMixdrop = selectedServerKey === 'srv_mixdrop' || activeIframeUrl.includes('md-stream') || activeIframeUrl.includes('mixdrop') || activeIframeUrl.includes('mxdrop');
     // Allow bounded source selection, token renewal and one alternate file (and 1.3MB–3.1MB faststart moov headers on 1h episodes).
-    const providerTimeout = selectedServerKey === "srv_byse" ? 14500 : selectedServerKey === "srv_streamtape" ? 14000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
+    // StreamTape/MixDrop: o iframe É a seleção fria server-side (teto
+    // 18s) quando não há ticket preparado — 14s/11,5s matava a seleção
+    // antes da resposta (502 num frame já descartado). 21s = seleção +
+    // metadados; 502 definitivo/transitório chega antes pelo
+    // postMessage e o fallback não espera o teto.
+    const providerTimeout = selectedServerKey === "srv_byse" ? 14500 : (selectedServerKey === "srv_streamtape" || selectedServerKey === "srv_mixdrop") ? 21000 : (isWatchplay ? 10000 : (isMixdrop ? 11500 : 10500));
     const plan=startupPlanRef.current;
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
+    // Frio = sem URL preparada e health não confirmou (ticket do probe
+    // só existe com available). Com ticket, seleção já fechou no health.
+    const coldSelect=(selectedServerKey==="srv_streamtape"||selectedServerKey==="srv_mixdrop")&&!plan?.urls[selectedServerKey]&&health[selectedServerKey]?.state!=="available";
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
     // Única provada/listada: reserva unknown não é alternativa real —
     // teto maior pra seleção+primeiro frame no aparelho (T7E26).
@@ -2876,54 +2905,68 @@ export function VideoPlayerModal({
       (health[selectedServerKey]?.state==='available'||plan.hints?.[selectedServerKey]?.listed===true)&&
       !plan.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&
         (health[key]?.state==='available'||plan.hints?.[key]?.listed===true));
-    const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven);
+    const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven,coldSelect);
     const frameClockKey=`${activeIframeUrl}:${transitionEpochRef.current}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
       ? startupClockRef.current.remaining(frameClockKey,limit)
       : watchdogClockRef.current.remaining(frameClockKey,providerTimeout);
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
-      // Aguardando gesto (autoplay bloqueado): fonte saudável, só falta o
-      // toque — não pune com fallback. O gesto arma o prazo de graça.
-      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
+    const rearmTimers: Array<ReturnType<typeof setTimeout>> = [];
+    // Segura aguardando gesto/pausa intencional (sem rearmar: o gesto
+    // arma o prazo de graça) e durante renovação interna do wrapper
+    // (rearmando a checagem a cada 5s: a janela renewing é limitada e
+    // frame que morre renovando volta a cair no fallback, sem spinner
+    // eterno nem morte no meio do resolve fresco).
+    const holdWatchdog = (rearm: () => void) => {
+      const renewing = Date.now() < renewingUntilRef.current;
+      if (!shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause(), renewing })) return false;
+      if (renewing) rearmTimers.push(setTimeout(rearm, 5000));
+      return true;
+    };
+    const fireMainWatchdog = () => {
+      if (holdWatchdog(fireMainWatchdog)) return;
       if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
         // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
         if (metadataStartedRef.current) {
           console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
-          graceTimer = setTimeout(() => {
-            if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
+          const fireGrace = () => {
+            if (holdWatchdog(fireGrace)) return;
             if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
               silentFallbackRef.current();
             }
-          }, 6000);
+          };
+          graceTimer = setTimeout(fireGrace, 6000);
           return;
         }
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${timeoutDuration / 1000}s sem iniciar. Tentando fallback automático.`);
         silentFallbackRef.current();
       }
-    }, timeoutDuration);
+    };
+    const timer = setTimeout(fireMainWatchdog, timeoutDuration);
     // Sem metadados: prazo encurta quando há alternativa já verificada
     // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
     const coldByse = selectedServerKey === 'srv_byse' && !plan?.urls[selectedServerKey] && !plan?.hints?.srv_byse?.warm;
     const noMetaLimit = (alternative || soleProven)
-      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, hints: plan?.hints })
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, coldSelect, hints: plan?.hints })
       : coldByse ? 14500 : 10500;
     // Prazo sem-metadados contado do nascimento do frame (relógio por
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
-    const fastMetaTimer = (alternative || soleProven) && timeoutDuration > noMetaRemaining ? setTimeout(() => {
-      if (shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause() })) return;
+    const fireFastMeta = () => {
+      if (holdWatchdog(fireFastMeta)) return;
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
         silentFallbackRef.current();
       }
-    }, noMetaRemaining) : undefined;
+    };
+    const fastMetaTimer = (alternative || soleProven) && timeoutDuration > noMetaRemaining ? setTimeout(fireFastMeta, noMetaRemaining) : undefined;
     return () => {
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       if (fastMetaTimer) clearTimeout(fastMetaTimer);
+      for (const rearmTimer of rearmTimers) clearTimeout(rearmTimer);
     };
   }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia, hasIntentionalPause]);
 
@@ -2933,6 +2976,8 @@ export function VideoPlayerModal({
   useEffect(() => {
     activeIframeUrlRef.current = activeIframeUrl;
     frameFatalRef.current = false;
+    renewingSinceRef.current = 0;
+    renewingUntilRef.current = 0;
   }, [activeIframeUrl]);
 
   // Watchdog de segurança do Overlay de Carregamento e Iframe:
@@ -2968,6 +3013,18 @@ export function VideoPlayerModal({
         type: isSeries ? "series" : "movie",
         profileId: sessionProfileIdRef.current,
       });
+      // Marcadores são do conteúdo anterior até provar o contrário:
+      // sem reset na abertura, créditos/intro de um episódio vazavam
+      // p/ o próximo título (filme nunca busca marcador e herdava o
+      // do episódio — ao cruzar aquele ponto o save marcava o filme
+      // concluído e ele sumia do Continue Assistindo). Série re-busca
+      // pela chave nova no tick de perto-do-fim.
+      creditsMarkerRef.current = { key: "", startSec: null, requested: false };
+      setCreditsStartSec(null);
+      setMarkerSkipSegments([]);
+      setProviderIntro(null);
+      introMarkerRef.current = null;
+      setIsIntroActive(false);
       const parsed = parseMediaFromUrl(defaultUrl || "");
       const targetSeason = initialSeason || parsed.season || 1;
       const targetEpisode = initialEpisode || parsed.episode || 1;
@@ -3440,11 +3497,19 @@ export function VideoPlayerModal({
           lastPlaybackRateRef.current = data.playbackRate;
         }
         if (typeof data.buffering === "boolean") lastBufferingRef.current = data.buffering;
-        if (data.renewing === true && resumeRef.current.intentAt) {
-          resumeRef.current.renewingUntil = Math.min(
-            resumeRef.current.intentAt + 50_000,
-            Date.now() + 10_000,
-          );
+        if (data.renewing === true) {
+          const nowMs = Date.now();
+          if (!renewingSinceRef.current) renewingSinceRef.current = nowMs;
+          renewingUntilRef.current = Math.min(renewingSinceRef.current + 65_000, nowMs + 10_000);
+          if (resumeRef.current.intentAt) {
+            resumeRef.current.renewingUntil = Math.min(
+              resumeRef.current.intentAt + 50_000,
+              nowMs + 10_000,
+            );
+          }
+        } else if (renewingSinceRef.current) {
+          renewingSinceRef.current = 0;
+          renewingUntilRef.current = 0;
         }
         if (data.buffering === true) clearAutoplayCandidate();
         // Autoplay bloqueado: pronto (duration/readyState) e pausado antes
@@ -3969,6 +4034,16 @@ export function VideoPlayerModal({
           // that same cycle again before moving to another approved provider.
           retrySameServerRef.current = true;
           forceRetrySameServerRef.current = false;
+          // Exhausted DEFINITIVO (sem transitório na seleção): fora da
+          // retomada da fonte provada nesta identity. Só registra com a
+          // flag do servidor SELECIONADO — reenvio de frame antigo após
+          // a troca não marca o servidor novo.
+          if (event.data.exhaustedDefinitive === true) {
+            if (exhaustedDefinitiveRef.current.identity !== healthIdentityRef.current) {
+              exhaustedDefinitiveRef.current = { identity: healthIdentityRef.current, keys: new Set() };
+            }
+            exhaustedDefinitiveRef.current.keys.add(selectedServerKey);
+          }
         }
 
         // Erro logo após PLAY de pausa longa: mesmo com a renovação interna
@@ -4210,6 +4285,7 @@ export function VideoPlayerModal({
       if (!key) return;
       console.log(`[VideoPlayerModal] Conexão restaurada. Reconectando em ${key} na posição ${Math.floor(lastKnownTimeRef.current)}s...`);
       fallbackAttemptsRef.current.clear();
+      exhaustedDefinitiveRef.current = { identity: '', keys: new Set() };
       startupExpandedRef.current = false;
       setSlow(false);
       setError(null);
@@ -5363,6 +5439,7 @@ export function VideoPlayerModal({
                       fallbackAttemptsRef.current.clear();
                       startupExpandedRef.current = false;
                       provenRetryRef.current = { identity: '', keys: new Set() };
+                      exhaustedDefinitiveRef.current = { identity: '', keys: new Set() };
                       setError(null);
                       setIsLoading(true);
                       // Erro de download local: tentar de novo é remontar
@@ -5451,7 +5528,7 @@ export function VideoPlayerModal({
                 imageUrl={imageUrl}
                 backdropUrl={backdropUrl}
                 posterUrl={posterUrl}
-                quality={quality}
+                quality={effectiveQuality}
                 isCam={isCamMovie}
                 topBarExtra={!isMiniPlayer && !isNativePiP ? <WatchPartyTopButton party={watchParty} ui={watchPartyUi} /> : undefined}
                 isAnime={isAnimeMedia}
@@ -5497,7 +5574,7 @@ export function VideoPlayerModal({
                   setAutoplayCountdown(null);
                 }}
                 resumeGuard={resumeGuard ?? undefined}
-                creditsStartSec={creditsStartSec}
+                creditsStartSec={isSeries ? creditsStartSec : null}
                 skipSegments={effectiveSkipSegments}
                 autoSkipIntro={playerPrefs.autoSkipIntro}
                 onAutoSkipIntroChange={(enabled) => updatePrefs({ autoSkipIntro: enabled })}
@@ -5510,6 +5587,9 @@ export function VideoPlayerModal({
             </div>
           </div>
         </div>
+        {isCamMovie && !isMiniPlayer && !isNativePiP && (
+          <CamQualityNotice title={title} mediaType={mediaType} tmdbId={tmdbId} />
+        )}
         {/* CastModal removido do VideoPlayerModal, agora reside apenas na DetailsPage */}
       </div>
     </div>

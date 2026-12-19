@@ -8,8 +8,8 @@ const read = f => fs.readFileSync(path.join(root, f), 'utf8');
 
 test('WatchPlayer: episódio >50 só força T1 sem temporada >1 pedida', () => {
   const src = read('src/services/playerServers.ts');
-  assert.match(src, /const season = ep > 50 && \(s \|\| 1\) <= 1 \? 1 : \(s \|\| 1\);/);
-  assert.doesNotMatch(src, /const season = ep > 50 \? 1/);
+  assert.match(src, /const watchSeason = ep > 50 && requestedSeason <= 1 \? 1 : requestedSeason;/);
+  assert.doesNotMatch(src, /const watchSeason = ep > 50 \? 1/);
 });
 
 test('cast: tv normaliza pra series e rota só devolve fonte direta ou erro honesto', () => {

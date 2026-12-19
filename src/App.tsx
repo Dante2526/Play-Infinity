@@ -69,6 +69,7 @@ import { fetchLiveCatalogue } from "./services/liveCatalogue";
 import { GlobalErrorModal } from "./components/GlobalErrorModal";
 const AuthModal = lazyWithRetry(() => import("./components/AuthModal").then(m => ({ default: m.AuthModal })));
 const PaywallModal = lazyWithRetry(() => import("./components/PaywallModal").then(m => ({ default: m.PaywallModal })));
+const AppPopup = lazyWithRetry(() => import("./components/AppPopup").then(m => ({ default: m.AppPopup })));
 import { useSubscription } from "./hooks/useSubscription";
 import { canStartPlayback, playbackCutDecision, type PlaybackAccessState } from "./utils/subscriptionStatus";
 import { reconcileSubscription } from "./services/subscriptionReconcile";
@@ -2403,6 +2404,16 @@ export default function App() {
         </React.Suspense>
       )}
       <GlobalErrorModal />
+      {/* Pop-ups do admin (indicação etc.): ao entrar, fechar some na sessão.
+          Fora do perfil kids, do admin e enquanto paywall/player estão abertos. */}
+      {currentUser && viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+        <React.Suspense fallback={null}>
+          <AppPopup
+            uid={currentUser.uid}
+            enabled={activeProfile.kind !== "kids" && !isPaywallOpen && !playerModal.isOpen && !activeLiveChannel}
+          />
+        </React.Suspense>
+      )}
       {trialWarning && (
         <div
           role="status"

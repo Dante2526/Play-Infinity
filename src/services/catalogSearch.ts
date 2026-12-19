@@ -110,18 +110,51 @@ export async function searchCatalog(
   const normalized = normalizeCatalogSearch(query);
   if (!normalized || signal.aborted) return { incomplete: false };
   const queryTokens = normalized.split(' ').filter(Boolean);
+  // Ano no fim ("Avatar 2009", "Avatar (2009)"): é filtro de ano, não
+  // palavra do título — sem isso o match local morria (nenhuma palavra
+  // "2009" no título) e o TMDB recebia o ano colado na consulta. Título
+  // que contém o ano ("Blade Runner 2049", ano 2017) continua casando
+  // pelo caminho completo e ganha o desempate de ano abaixo. Ano
+  // sozinho ("1917") é título, não filtro.
+  const lastToken = queryTokens[queryTokens.length - 1];
+  const queryYear = queryTokens.length > 1 && /^(19|20)\d{2}$/.test(lastToken)
+    ? Number(lastToken) : null;
+  const titleQuery = queryYear ? queryTokens.slice(0, -1).join(' ') : normalized;
+  const titleTokens = queryYear ? queryTokens.slice(0, -1) : queryTokens;
+  const itemYear = (item: CatalogItem) => {
+    const year = Number((item as any).year) || Number(String(item.releaseDate || '').slice(0, 4));
+    return Number.isInteger(year) && year > 0 ? year : null;
+  };
+  // 0 = ano bate (ou título contém o ano); 1 = ano desconhecido;
+  // 2 = ano diferente (homônimo/remake fica, só atrás).
+  const yearRank = (item: CatalogItem) => {
+    if (!queryYear) return 0;
+    if (itemYear(item) === queryYear) return 0;
+    const titles = [item.title, item.originalTitle]
+      .map(value => normalizeCatalogSearch(value || ''));
+    if (titles.some(title => title.split(' ').includes(String(queryYear)))) return 0;
+    return itemYear(item) === null ? 1 : 2;
+  };
 
   // Match local por prefixo de palavra (título e título original):
   // substring crua casava "arte" dentro de "Quarteto" e escondia o
   // título pelo nome original ("Spirited Away").
-  const titleMatches = (value?: string | null) => {
+  const matchesQuery = (value: string | null | undefined, wanted: string, tokens: string[]) => {
     if (!value) return false;
     const title = normalizeCatalogSearch(value);
     if (!title) return false;
-    if (title === normalized || title.startsWith(normalized)) return true;
+    if (title === wanted || title.startsWith(wanted)) return true;
     const words = title.split(' ');
-    return queryTokens.every(token => words.some(word => word.startsWith(token)));
+    return tokens.every(token => words.some(word => word.startsWith(token)));
   };
+  const titleMatches = (item: CatalogItem) =>
+    matchesQuery(item.title, normalized, queryTokens)
+    || matchesQuery(item.originalTitle, normalized, queryTokens)
+    // Homônimo de outro ano entra atrás (yearRank), igual ao candidato
+    // TMDB — filtrar só o local escondia o remake do snapshot.
+    || (queryYear !== null
+      && (matchesQuery(item.title, titleQuery, titleTokens)
+        || matchesQuery(item.originalTitle, titleQuery, titleTokens)));
   const relevanceOf = (title?: string | null) => {
     if (!title) return 3;
     const value = normalizeCatalogSearch(title);
@@ -131,6 +164,13 @@ export async function searchCatalog(
     // Consulta com espaço nunca é prefixo de uma palavra só: exige cada
     // token como prefixo de alguma palavra do título.
     if (queryTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
+    // Sem o ano: "Avatar" exato p/ "Avatar 2009" é match de título
+    // cheio; o ano desempata via yearRank, não rebaixa a relevância.
+    if (queryYear) {
+      if (value === titleQuery) return 0;
+      if (value.startsWith(titleQuery)) return 1;
+      if (titleTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
+    }
     return 3;
   };
   const relevance = (item: CatalogItem) =>
@@ -138,15 +178,24 @@ export async function searchCatalog(
 
   const localMatches = local.filter(item =>
     !isMediaConfirmedDead(item) &&
-    (titleMatches(item.title) || titleMatches(item.originalTitle)) &&
+    titleMatches(item) &&
     (!predicate || predicate(item)),
   );
 
   // Estado mutável da busca: itens correntes + chaves confirmadas.
+  // Dedupe tipado já na publicação local: duplicata do snapshot comia
+  // vaga do teto e aparecia duas vezes até o TMDB responder.
+  const seenLocalKeys = new Set<string>();
   let items: CatalogItem[] = [...localMatches]
-    .map((item, index) => ({ item, index, score: relevance(item) }))
-    .sort((a, b) => a.score - b.score || a.index - b.index)
+    .map((item, index) => ({ item, index, score: relevance(item), year: yearRank(item) }))
+    .sort((a, b) => a.score - b.score || a.year - b.year || a.index - b.index)
     .map(entry => entry.item)
+    .filter(item => {
+      const key = catalogSearchKey(item);
+      if (seenLocalKeys.has(key)) return false;
+      seenLocalKeys.add(key);
+      return true;
+    })
     .slice(0, 60);
   const available = new Set(localMatches.map(catalogSearchKey));
 
@@ -183,6 +232,12 @@ export async function searchCatalog(
     finally { clearTimeout(phaseTimer); controller.signal.removeEventListener('abort', stop); }
   };
 
+  // Falha transitória de confirmação/enriquecimento por chave: candidato
+  // que segue sem fonte/classificação por causa dela é inconclusivo
+  // (incomplete), nunca "nenhum título". Resposta 200 negativa não entra.
+  const confirmationFailedKeys = new Set<string>();
+  const enrichFailedKeys = new Set<string>();
+
   // Enriquecimento kids: classificação dos detalhes TMDB (release_dates
   // p/ filme, content_ratings p/ série), só de candidato já confirmado,
   // concorrência 2 e cache com TTL. Falha de rede não cacheia negativo.
@@ -204,7 +259,15 @@ export async function searchCatalog(
         const type = item.type === 'movie' ? 'movie' : 'tv';
         const append = type === 'movie' ? 'release_dates' : 'content_ratings';
         const details = await request(`/api/tmdb/${type}/${item.id}?language=pt-BR&append_to_response=${append}`);
-        if (!details || controller.signal.aborted) continue;
+        if (!details) {
+          // Sem resposta não é "sem classificação": marca inconclusivo
+          // (abort do usuário/deadline também cai aqui, mas aí a UI já
+          // trocou de busca ou o timedOut marca incomplete).
+          if (!signal.aborted) enrichFailedKeys.add(key);
+          continue;
+        }
+        enrichFailedKeys.delete(key);
+        if (controller.signal.aborted) continue;
         const certification = extractTmdbCertification(details);
         if (certification) item.certification = certification;
         if (!item.original_language && details.original_language) item.original_language = details.original_language;
@@ -229,7 +292,8 @@ export async function searchCatalog(
     try {
       // Três páginas do TMDB: só a primeira escondia título confirmado
       // em busca genérica (20 resultados crus, parte pessoa/sem fonte).
-      const pages = await Promise.all([1, 2, 3].map(page => searchMultiOutcome(query, page)));
+      const pages = await Promise.all([1, 2, 3].map(page =>
+        searchMultiOutcome(queryYear ? titleQuery : query, page)));
       metadata = pages.flatMap(page => page.response.results || []);
       // Falha TMDB não é "nenhum título": incomplete avisa a UI.
       metadataFailed = pages.some(page => !page.ok);
@@ -274,10 +338,10 @@ export async function searchCatalog(
     // Empate mantém a ordem original (local primeiro, depois TMDB).
     items = [...candidates.values()]
       .map((item, index) => ({
-        item, index,
+        item, index, year: yearRank(item),
         score: knownForKeys.has(catalogSearchKey(item)) && relevance(item) === 3 ? 2.5 : relevance(item),
       }))
-      .sort((a, b) => a.score - b.score || a.index - b.index)
+      .sort((a, b) => a.score - b.score || a.year - b.year || a.index - b.index)
       .map(entry => entry.item)
       // Teto de grade/confirmação: termo de 1-2 letras casava centenas de
       // locais e renderizava a grade inteira de uma vez.
@@ -318,6 +382,11 @@ export async function searchCatalog(
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ items: chunk.map(item => ({ id: item.id, type: item.type === 'movie' ? 'movie' : 'tv' })) }),
           });
+          // Batch fora do ar (null) não é negativo: quem não confirmar
+          // pelo lookup fica inconclusivo, não "não existe".
+          if (!batch && !signal.aborted) {
+            for (const item of chunk) confirmationFailedKeys.add(catalogSearchKey(item));
+          }
           const parsed = parsePlayableBatch(batch, chunk.map(item => ({
             id: item.id, type: item.type === 'movie' ? 'movie' as const : 'tv' as const,
           })));
@@ -343,6 +412,9 @@ export async function searchCatalog(
               let season = 1;
               let episode = 1;
               const details = await request(`/api/tmdb/tv/${item.id}?language=pt-BR`);
+              // Detalhes fora: sondar S1E1 pode perder a série cuja
+              // fonte é a temporada recente — inconclusivo se não achar.
+              if (!details && !signal.aborted) confirmationFailedKeys.add(catalogSearchKey(item));
               const target = recentSeasonTarget(details, Date.now())
                 || (details?.last_episode_to_air?.season_number
                   ? { season: details.last_episode_to_air.season_number, episode: details.last_episode_to_air.episode_number || 1 }
@@ -352,6 +424,7 @@ export async function searchCatalog(
               params.set('episode', String(episode));
             }
             const data = await request('/api/encontrei-lookup?' + params);
+            if (!data && !signal.aborted) confirmationFailedKeys.add(catalogSearchKey(item));
             // Qualquer servidor homologado confirma (Saimo/Vidara/VIP/Watch/
             // AniDigital incluídos) — a lista curta anterior escondia título
             // que só existia fora dos hosters de arquivo.
@@ -362,13 +435,20 @@ export async function searchCatalog(
             }
           }
         }));
-        // Deadline com pendente: inconclusivo, não "não existe".
-        incomplete = metadataFailed || (timedOut && remaining.some(item => !available.has(catalogSearchKey(item))));
+        // Deadline/falha transitória com pendente: inconclusivo, não
+        // "não existe". Negativo 200 do batch+lookup segue definitivo.
+        incomplete = metadataFailed || remaining.some(item =>
+          !available.has(catalogSearchKey(item))
+          && (timedOut || confirmationFailedKeys.has(catalogSearchKey(item))));
+      } else {
+        incomplete = metadataFailed;
       }
       // Confirmados de cache/local que ainda esperam classificação.
       await enrichCertifications(items);
-      if (timedOut && kidsProfile && items.some(item =>
-        available.has(catalogSearchKey(item)) && knownKidsCertificationAge(item as any) === null)) {
+      if (kidsProfile && items.some(item =>
+        available.has(catalogSearchKey(item))
+        && knownKidsCertificationAge(item as any) === null
+        && (timedOut || enrichFailedKeys.has(catalogSearchKey(item))))) {
         incomplete = true;
       }
       publish();

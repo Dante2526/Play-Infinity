@@ -2,12 +2,12 @@ import { createByseSourcePool } from '../services/byse/sources';
 import { Router } from 'express';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
-import { resolveByseStream, invalidateByseStream, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
+import { resolveByseStream, invalidateByseStream, isByseTokenInvalidStatus, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
-import { pipeUpstreamToResponse } from '../utils/proxyStream';
+import { pipeUpstreamToResponse, proxyMediaFraming } from '../utils/proxyStream';
 export function createByseRouter(deps = { resolve: resolveByseStream, sources: getByseSources, tickets: getByseTickets, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }) {
   const router = Router();
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
@@ -39,7 +39,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     // tentou); bloqueio de servidor foi tratado acima.
     const exclude = String(query.exclude || '').split(',').filter(Boolean);
     const name = String(query.name || '').slice(0,160);
-    let sources = id ? await deps.sources(id, season, episode, name) : [{ fileId: String(query.fileId || ''), audio: 'Dublado', source: 'direct' as const }];
+    let sources = id ? await deps.sources(id, season, episode, name) : [{ fileId: String(query.fileId || ''), audio: '', source: 'direct' as const }];
     // Sem nenhuma fonte já na 1ª passada: a discovery acabou de scrapear
     // os catálogos ao vivo (encontrei+vizer+streamberry) — a 2ª passada
     // com refresh repetia o mesmo scrape pra confirmar o vazio e dobrava
@@ -51,14 +51,32 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       throw error;
     }
     const tried = new Set<string>();
+    const firstSources = sources;
+    // Refresh uma vez só (antes era por passada: report(false) dobrado
+    // punia a cópia duas vezes pela mesma renovação) e também sem id:
+    // iframe aberto só por fileId renovava com refresh+exclude da
+    // própria cópia e o select vazio garantia 502 sem nem re-resolver.
+    const refreshTarget = query.refresh==='1' ? String(query.fileId||'') : '';
+    if(refreshTarget)pool.refresh(refreshTarget);
     for (let pass=0;pass<(id?2:1);pass++) {
-      if(query.refresh==='1' && id)pool.refresh(String(query.fileId||''));
       let selected=await pool.select(sources,exclude);
-      // Exclude é definitivo nesta chamada: nunca re-selecionar cópia
-      // excluída (morta) nem servidor bloqueado pelo admin.
       if(selected)return {...selected,m3u8:selected.directUrl,expiresAt:Date.now()+600000};
       for(const source of sources)tried.add(source.fileId);
       if(id&&pass===0)sources=(await deps.sources(id,season,episode,name,true)).filter(source=>!tried.has(source.fileId));
+    }
+    // Último recurso da renovação: token expirado ≠ arquivo morto. O
+    // wrapper exclui a cópia atual no fatal, mas se ela é a única (ou
+    // as outras falharam), re-resolver a MESMA cópia fresca — o
+    // pool.refresh acima já forçou token novo e o probe valida o
+    // manifesto antes de entregar — é a diferença entre tocar e 502
+    // garantido. Só depois de todas as outras cópias/camadas, e só a
+    // cópia do refresh volta; os demais excludes seguem definitivos.
+    if(refreshTarget && exclude.includes(refreshTarget)){
+      const lastResort=[...firstSources,...sources].filter(source=>source.fileId===refreshTarget).slice(0,1);
+      if(lastResort.length){
+        const selected=await pool.select(lastResort,[]);
+        if(selected)return {...selected,m3u8:selected.directUrl,expiresAt:Date.now()+600000};
+      }
     }
     throw new Error('No available BYSE source');
   };
@@ -152,6 +170,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     try { const media=deps.tickets().openMedia(String(req.query.ticket || '')); url=media.url;fileId=media.fileId; if (!allowedByseMediaUrl(url)) throw new Error('host'); }
     catch { return res.status(400).end('Recurso BYSE inválido.'); }
     const isScrub=req.query.__pi_scrub==='1';
+    const ticketUrl=url;
     const done=isScrub?()=>{}:pool.begin(fileId);
     const ctl = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
     let clientDisconnected = false;
@@ -164,19 +183,30 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       let upstream: globalThis.Response | undefined;
       const range = req.headers.range;
       if (range && !/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) return res.status(416).end();
-      arm(/\.m3u8(?:\?|$)/i.test(url) ? 15000 : 8000);
+      // 15s também pro 1º byte do segmento (era 8s, o mais apertado
+      // dos proxies irmãos — Saimo/Watch/anime usam 15s de idle):
+      // CDN lenta-mas-viva estourava o arm, virava 502 pro hls.js e
+      // cada retry punia a cópia no pool até o fatal/renovação.
+      arm(15000);
       // Range só pra segmento: em manifesto (.m3u8) probe bytes=0-0
       // devolvia 206 "#" e a fonte saudável era reportada morta.
+      // Morte provada (token inválido, playlist falsa, redirect fora
+      // da allowlist) pune a cópia no pool; transitório (429/5xx,
+      // timeout do nosso arm, reset de rede) NÃO — o probe do pool já
+      // trata 429/5xx como busy sem punir, mas o stream reportava
+      // false pra qualquer falha: 3 retries do hls.js = failures+3,
+      // cooldown e cache de medição apagado por soluço da CDN.
+      const dead = (msg: string) => Object.assign(new Error(msg), { provenDead: true });
       const fetchHops = async (includeRange: boolean) => {
         let current = url;
         for (let hop=0;hop<4;hop++) {
-          if (!allowedByseMediaUrl(current)) throw new Error('redirect');
+          if (!allowedByseMediaUrl(current)) throw dead('redirect');
           const sendRange = includeRange && range && !/\.m3u8(?:\?|$)/i.test(current);
           const response = await deps.fetch(current,{redirect:'manual',signal:ctl.signal,headers:{'User-Agent':BYSE_USER_AGENT,'Accept-Encoding':'identity',...(sendRange?{Range:range}:{})}});
           if (response.status<300 || response.status>=400) { url = current; return response; }
-          const location=response.headers.get('location');await response.body?.cancel();if(!location||hop===3)throw new Error('redirect');current=new URL(location,current).href;
+          const location=response.headers.get('location');await response.body?.cancel();if(!location||hop===3)throw dead('redirect');current=new URL(location,current).href;
         }
-        throw new Error('redirect');
+        throw dead('redirect');
       };
       upstream = await fetchHops(true);
       // Manifesto que mesmo assim veio 206 (redirect pra .m3u8 honrando
@@ -189,26 +219,64 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       if (!upstream?.ok || !upstream.body || /text\/html|application\/json/i.test(upstream.headers.get('content-type')||'')) {
         // Token morto provado pelo upstream: invalida a resolução cacheada
         // para a próxima tentativa re-resolver em vez de repetir o m3u8 morto.
-        if (upstream && upstream.status !== 206) invalidateByseStream(fileId, undefined, upstream.status);
-        throw new Error('upstream');
+        // Com o m3u8 do ticket como guarda: segmento/manifesto velho
+        // falhando tarde não apaga token novo já cacheado por uma
+        // renovação concorrente (segmento não casa com o master
+        // cacheado e segue invalidando — limitação conhecida).
+        if (upstream && upstream.status !== 206) invalidateByseStream(fileId, /\.m3u8(?:\?|$)/i.test(ticketUrl) ? ticketUrl : undefined, upstream.status);
+        const provenDead = !!upstream && upstream.status !== 206 &&
+          (isByseTokenInvalidStatus(upstream.status) || (upstream.ok && /text\/html|application\/json/i.test(upstream.headers.get('content-type')||'')));
+        throw Object.assign(new Error('upstream'), { provenDead });
       }
       res.setHeader('Cache-Control','no-store');res.setHeader('X-Accel-Buffering','no');
       if (/\.m3u8(?:\?|$)/i.test(url) || /mpegurl/i.test(upstream.headers.get('content-type')||'')) {
         const reader=upstream.body.getReader();const chunks:Uint8Array[]=[];let size=0;
-        try {while(true){const part=await reader.read();if(part.done)break;size+=part.value.length;if(size>512*1024)throw new Error('size');chunks.push(part.value);arm(15000)}}finally{await reader.cancel().catch(()=>{})}
-        const body=Buffer.concat(chunks).toString();if(!body.trimStart().startsWith('#EXTM3U')){if(upstream.status===206)saw206Playlist=true;throw new Error('playlist');}
+        try {while(true){const part=await reader.read();if(part.done)break;size+=part.value.length;if(size>512*1024)throw dead('size');chunks.push(part.value);arm(15000)}}finally{await reader.cancel().catch(()=>{})}
+        const body=Buffer.concat(chunks).toString();if(!body.trimStart().startsWith('#EXTM3U')){if(upstream.status===206)saw206Playlist=true;throw dead('playlist');}
         return res.type('application/vnd.apple.mpegurl').send(rewriteM3u8(body,url,target=>proxy(target,fileId)));
       }
-      res.status(upstream.status);
-      for(const field of ['content-type','content-length','content-range','accept-ranges']){const value=upstream.headers.get(field);if(value)res.setHeader(field,value)}
+      // Segmento/init: framing (CL/CR/CE) validado ANTES de comprometer
+      // headers — repassar cru era o ERR_CONTENT_LENGTH_MISMATCH do
+      // Saimo MP4 (206 com CL total, gzip descomprimido pelo fetch com
+      // CL da representação codificada, 206 sem CR ou em offset errado).
+      // Inválido é determinístico pra esta cópia/segmento (retry do
+      // hls.js repetiria o mismatch): morte provada, pune no pool e
+      // 502 sem header de mídia — transitório (429/5xx/stall/reset
+      // pré-headers) segue sem punir, como acima. 200 codificado segue
+      // chunked sem CL/CR (corpo já descomprimido pelo fetch).
+      const framing=proxyMediaFraming({
+        status:upstream.status,
+        contentLength:upstream.headers.get('content-length'),
+        contentRange:upstream.headers.get('content-range'),
+        contentEncoding:upstream.headers.get('content-encoding'),
+        requestedRange:range??null,
+      });
+      if(!framing.ok){await upstream.body?.cancel().catch(()=>{});throw dead('framing');}
+      res.status(framing.status);
+      for(const field of ['content-type','accept-ranges']){const value=upstream.headers.get(field);if(value)res.setHeader(field,value)}
+      if(framing.contentLength!==null)res.setHeader('content-length',String(framing.contentLength));
+      if(framing.contentRange)res.setHeader('content-range',framing.contentRange);
       const stream=Readable.fromWeb(upstream.body as any);
       // Idle só esperando byte do upstream (arm-on-data + pipe derrubava
-      // cliente pausado/buffer cheio em 8s); timeout aborta o fetch.
+      // cliente pausado/buffer cheio); 15s como os proxies irmãos.
+      // Timeout do pipe resolve sem rejeitar: resposta destruída pro
+      // hls.js retentar, sem punir a cópia por stall transitório — por
+      // isso onIncomplete ignora o timeout (onTimeout roda antes dele
+      // no pipe). Truncado de verdade (EOF/erro curto contra o CL
+      // prometido) marca a cópia falha no pool: medição apagada +
+      // cooldown, próxima seleção/renovação não repete a mesma cópia.
+      // Excedente além do CL é cortado no pipe e encerra limpo.
+      let pipeTimedOut=false;
       clearTimeout(timer);
-      await pipeUpstreamToResponse(stream,res,{idleMs:8000,onTimeout:()=>ctl.abort()});
-    } catch {
+      await pipeUpstreamToResponse(stream,res,{
+        idleMs:15000,
+        expectedBytes:framing.expectedBytes,
+        onTimeout:()=>{pipeTimedOut=true;ctl.abort();},
+        onIncomplete:()=>{if(!pipeTimedOut&&!isScrub&&!clientDisconnected)pool.report(fileId,false);},
+      });
+    } catch (error) {
       const isClientCancellation = clientDisconnected || req.destroyed || res.destroyed || res.writableEnded;
-      if (!isClientCancellation && !isScrub && !saw206Playlist) {
+      if (!isClientCancellation && !isScrub && !saw206Playlist && (error as any)?.provenDead) {
         pool.report(fileId,false);
       }
       if (res.headersSent) {

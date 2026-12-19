@@ -1130,7 +1130,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     posterUrl,
     quality,
     isAnime,
-    creditsStartSec,
+    // Marcador de créditos é de episódio: filme nunca conclui por
+    // marcador (defesa contra marcador vazado de conteúdo anterior).
+    creditsStartSec: isSeries ? creditsStartSec : null,
     profileId: sessionProfileIdRef.current,
   });
   // Grava posição já resolvida (honesta): valida NaN/time>duration,
@@ -3517,7 +3519,6 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       <SkinVerticalSliders
         isFullscreen={isFullscreen}
         isEffectiveExternal={isEffectiveExternal}
-        isTouchDevice={isTouchDevice}
         controlsVisible={controlsVisible}
         isLocked={isLocked}
         brightness={brightness}

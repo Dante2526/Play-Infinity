@@ -10,6 +10,9 @@ import type { useVerticalSlider } from "../../hooks/useVerticalSlider";
 import type { usePlayerGestures } from "../../hooks/usePlayerGestures";
 
 // Controles verticais de brilho (esquerda) e som (direita) em tela cheia.
+// Mouse (PC) e toque (celular) arrastam igual: sem gate de touch —
+// PC sem tela touch ficava sem brilho/volume em qualquer servidor.
+// Externo sem controle real segue escondido (isEffectiveExternal).
 // Extraído de NetflixPlayerSkin.tsx (Fase 3 da refatoração, JSX verbatim,
 // sem mudança de comportamento/visual). Presentacional: estado e lógica
 // (playerStatus/sendCommand/handleMessage) continuam na skin.
@@ -17,7 +20,6 @@ import type { usePlayerGestures } from "../../hooks/usePlayerGestures";
 interface SkinVerticalSlidersProps {
   isFullscreen: boolean;
   isEffectiveExternal: boolean;
-  isTouchDevice: boolean;
   controlsVisible: boolean;
   isLocked: boolean;
   brightness: number;
@@ -44,7 +46,6 @@ interface SkinVerticalSlidersProps {
 export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
   isFullscreen,
   isEffectiveExternal,
-  isTouchDevice,
   controlsVisible,
   isLocked,
   brightness,
@@ -81,7 +82,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
       2. CONTROLE VERTICAL DE BRILHO DA NETFLIX (SOL À ESQUERDA)
       Exibido apenas quando estiver em TELA CHEIA (isFullscreen)
       ======================================================== */}
-  {isFullscreen && !isEffectiveExternal && isTouchDevice && (
+  {isFullscreen && !isEffectiveExternal && (
     <div
       ref={brightnessBarRef}
       onMouseDown={handleBrightnessMouseDown}
@@ -134,7 +135,7 @@ export const SkinVerticalSliders = React.memo(function SkinVerticalSliders({
       2.1 CONTROLE VERTICAL DE SOM DA NETFLIX (LADO OPOSTO - DIREITA)
       Exibido apenas quando estiver em TELA CHEIA (isFullscreen), idêntico ao Brilho
       ======================================================== */}
-  {isFullscreen && !isEffectiveExternal && isTouchDevice && (
+  {isFullscreen && !isEffectiveExternal && (
     <div
       ref={volumeBarRef}
       onMouseDown={handleVolumeMouseDown}

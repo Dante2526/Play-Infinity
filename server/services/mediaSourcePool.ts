@@ -5,6 +5,12 @@ export type CatalogueMediaSource = { fileId: string; source: 'encontrei' | 'vize
 export type PoolBusy = { busy: true };
 export type PoolResolveResult = string | null | PoolBusy;
 export type PoolProbeResult = boolean | PoolBusy;
+/** Resultado detalhado da seleção: `transient=true` = busy/orçamento/
+ * teto com cópia ainda desconhecida (não prova ausência — retry mede
+ * o resto, pois as inválidas são penalizadas na ordenação);
+ * `selected=null, transient=false` = todas as cópias medidas ou já
+ * conhecidas inválidas, ou nenhuma cópia no catálogo (definitivo). */
+export type PoolSelectOutcome<T> = { selected: T | null; transient: boolean };
 export const isPoolBusy = (value: unknown): value is PoolBusy =>
   !!value && typeof value === 'object' && (value as PoolBusy).busy === true;
 
@@ -63,8 +69,10 @@ export function createMediaSourcePool(options: {
    * (melhor score prévio primeiro). Não se aplica ao caminho
    * serial-cold do Byse. */
   maxCandidates?: number;
-  /** Teto total de cópias medidas por camada antes de descer de áudio
-   * (ondas de maxCandidates). Padrão 24. */
+  /** Teto de cópias medidas por chamada numa camada (ondas de
+   * maxCandidates). Atingido com cópia desconhecida restante, a
+   * seleção é transitória (não desce de áudio); o retry mede o resto
+   * e só desce com todas medidas/conhecidas inválidas. Padrão 24. */
   maxCandidatesTotal?: number;
   /** Orçamento de tempo p/ iniciar novas ondas na mesma camada.
    * Estourado com cópias ainda não medidas = transitório (null/retry),
@@ -250,7 +258,7 @@ export function createMediaSourcePool(options: {
     }).finally(() => { clearTimeout(timer); controller.abort(); });
     return { request, done };
   }
-  async function select(sources: CatalogueMediaSource[], exclude: string[] = []): Promise<Selected | null> {
+  async function selectDetailed(sources: CatalogueMediaSource[], exclude: string[] = []): Promise<PoolSelectOutcome<Selected>> {
     const unique = new Map<string, CatalogueMediaSource>();
     for (const source of sources) {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(source.fileId) || exclude.includes(source.fileId)) continue;
@@ -290,6 +298,12 @@ export function createMediaSourcePool(options: {
       const cached = cache.get(id);
       return !!cached && now() - cached.checkedAt < (cached.valid ? (options.ttlMs ?? 30000) : 5000);
     };
+    // Negativo fresco em cache é cópia já medida inválida (mesma
+    // evidência de um cache hit dentro da onda), não desconhecida.
+    const isKnownInvalid = (id: string) => {
+      const cached = cache.get(id);
+      return !!cached && !cached.valid && !cached.busy && now() - cached.checkedAt < 5000;
+    };
     for (const priority of [0, 1, 2]) {
       const candidates = [...unique.values()].filter(source => audioPriority(source.audio) === priority);
       if (!candidates.length) continue;
@@ -301,7 +315,7 @@ export function createMediaSourcePool(options: {
         // Ondas na MESMA camada: o teto de 6 descartava cópias dubladas
         // sem medir e descia p/ legendado com cópia boa na 7ª posição.
         // Mede em ondas até achar válida, busy (transitório) ou o teto
-        // total; orçamento de tempo estourado com cópia não medida é
+        // por chamada; orçamento/teto com cópia desconhecida é
         // transitório (null), não autorização p/ descer de áudio.
         const batchSize = Math.max(1, options.maxCandidates ?? 6);
         const maxMeasured = Math.max(batchSize, options.maxCandidatesTotal ?? 24);
@@ -311,13 +325,11 @@ export function createMediaSourcePool(options: {
         const tierStartedAt = now();
         let sawBusy = false;
         let measuredCount = 0;
-        let budgetExhausted = false;
         let working: Array<{ source: CatalogueMediaSource; measurement: Measurement }> = [];
         while (measuredCount < Math.min(sortedCandidates.length, maxMeasured)) {
-          if (measuredCount > 0 && now() - tierStartedAt > tierBudgetMs) {
-            budgetExhausted = true;
-            break;
-          }
+          // Orçamento estourado: para de abrir ondas; o veredito
+          // (transitório vs descer) sai do hasUnknown abaixo.
+          if (measuredCount > 0 && now() - tierStartedAt > tierBudgetMs) break;
           const batch = sortedCandidates.slice(measuredCount, measuredCount + batchSize);
           measuredCount += batch.length;
           working = await new Promise<Array<{ source: CatalogueMediaSource; measurement: Measurement }>>(resolve => {
@@ -351,11 +363,18 @@ export function createMediaSourcePool(options: {
           });
           if (working.length || sawBusy) break;
         }
-        // Admissão cheia/orçamento nesta camada ≠ camada inválida: erro
-        // transitório (null → 502/retry do chamador), nunca descer pra
-        // áudio errado com cópia da camada certa ainda não medida.
+        // Admissão cheia/orçamento/teto nesta camada ≠ camada inválida:
+        // erro transitório (null → 502/retry do chamador), nunca descer
+        // pra áudio errado com cópia da camada certa ainda desconhecida.
+        // Cópia fora da onda mas já conhecida inválida (negativo fresco
+        // de chamada anterior) conta como medida: sem isso, camada com
+        // mais cópias que o teto ficava transitória pra sempre — nunca
+        // descia p/ legendado nem virava exhausted definitivo, mesmo
+        // depois de o retry medir todas as restantes.
         if (!working.length) {
-          if (sawBusy || budgetExhausted) return null;
+          const hasUnknown = sortedCandidates.slice(measuredCount)
+            .some(source => !isKnownInvalid(source.fileId));
+          if (sawBusy || hasUnknown) return { selected: null, transient: true };
           continue;
         }
         // Rotate close scores to distribute simultaneous starts rather than
@@ -364,7 +383,7 @@ export function createMediaSourcePool(options: {
         const rotated = [...working.slice(offset), ...working.slice(0, offset)];
         rotated.sort((a, b) => score(a.source.fileId) - score(b.source.fileId));
         const selected = rotated[0];
-        return { ...selected.source, directUrl: selected.measurement.directUrl! };
+        return { selected: { ...selected.source, directUrl: selected.measurement.directUrl! }, transient: false };
       }
       const warm = candidates.filter(source => isWarm(source.fileId));
       const cold = candidates.filter(source => !isWarm(source.fileId))
@@ -382,7 +401,7 @@ export function createMediaSourcePool(options: {
       const exploreCold = cold.length > 0 && (!bestWarm ||
         ((warmStats!.active > 0 || warmStats!.failures > 0) && score(cold[0].fileId) < score(bestWarm.source.fileId)));
       if (bestWarm && !exploreCold) {
-        return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
+        return { selected: { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! }, transient: false };
       }
       // Serial cold resolution: one PoW at a time, stop at first valid.
       for (const source of cold) {
@@ -390,14 +409,29 @@ export function createMediaSourcePool(options: {
         if (measurement.busy) { sawBusy = true; break; }
         if (!measurement.valid || !measurement.directUrl) continue;
         if (bestWarm && score(bestWarm.source.fileId) <= score(source.fileId)) {
-          return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
+          return { selected: { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! }, transient: false };
         }
-        return { ...source, directUrl: measurement.directUrl };
+        return { selected: { ...source, directUrl: measurement.directUrl }, transient: false };
       }
-      if (bestWarm) return { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! };
-      if (sawBusy) return null; // transitório: não troca de camada de áudio
+      if (bestWarm) return { selected: { ...bestWarm.source, directUrl: bestWarm.measurement.directUrl! }, transient: false };
+      if (sawBusy) return { selected: null, transient: true }; // transitório: não troca de camada de áudio
     }
-    return null;
+    return { selected: null, transient: false };
+  }
+  async function select(sources: CatalogueMediaSource[], exclude: string[] = []): Promise<Selected | null> {
+    return (await selectDetailed(sources, exclude)).selected;
+  }
+  async function prepareDetailed(key: string, sources: CatalogueMediaSource[], exclude: string[] = []) {
+    const outcome = await selectDetailed(sources, exclude);
+    const selected = outcome.selected;
+    if (selected && key) {
+      if (prepared.size >= 500) prepared.delete(prepared.keys().next().value!);
+      prepared.set(key, { selected, expiresAt: now() + (options.preparedTtlMs ?? 90000) });
+    }
+    return outcome;
+  }
+  async function prepare(key: string, sources: CatalogueMediaSource[], exclude: string[] = []) {
+    return (await prepareDetailed(key, sources, exclude)).selected;
   }
   return {
     report,
@@ -408,6 +442,7 @@ export function createMediaSourcePool(options: {
       return () => { if (!done) { done = true; value.active = Math.max(0, value.active - 1); } };
     },
     select,
+    selectDetailed,
     /**
      * Ticket preparado health/resolve → iframe: seleciona (hedged) e guarda
      * o resultado sob `key` (identidade do conteúdo) por TTL curto. A rota
@@ -416,14 +451,8 @@ export function createMediaSourcePool(options: {
      * normal — que por sua vez reusa o cache de resolução compartilhado
      * entre workers, então também não paga scrape novo.
      */
-    async prepare(key: string, sources: CatalogueMediaSource[], exclude: string[] = []) {
-      const selected = await select(sources, exclude);
-      if (selected && key) {
-        if (prepared.size >= 500) prepared.delete(prepared.keys().next().value!);
-        prepared.set(key, { selected, expiresAt: now() + (options.preparedTtlMs ?? 90000) });
-      }
-      return selected;
-    },
+    prepare,
+    prepareDetailed,
     /** Espia o ticket sem consumir (conferir antes de gastar o uso único). */
     peekPrepared(key: string): Selected | null {
       const ticket = prepared.get(key);

@@ -455,6 +455,11 @@ html.pi-high-contrast *:focus-visible {
    (não transform) pra compor com o -translate-x-1/2 de centralização
    dos toasts sem sobrescrevê-lo; WebView antiga sem suporte a essas
    propriedades degrada pra fade puro, sem quebrar layout.
+   Fill "backwards", nunca "both": reter translate/scale (mesmo 0/1)
+   pra sempre transforma o elemento em bloco contêiner de descendentes
+   fixed — modal dentro de página animada centra no documento inteiro,
+   fora da tela, com só o backdrop embaçando a página (trailer GUERRA,
+   18/12/2026). Entrada termina no estado natural; saída mantém "both".
    ========================================================================== */
 @keyframes pi-enter {
   from {
@@ -480,13 +485,13 @@ html.pi-high-contrast *:focus-visible {
 }
 
 .animate-in {
-  animation: pi-enter var(--pi-enter-duration, 200ms) ease-out both;
+  animation: pi-enter var(--pi-enter-duration, 200ms) ease-out backwards;
 }
 .animate-fade-in {
-  animation: pi-fade-in 200ms ease-out both;
+  animation: pi-fade-in 200ms ease-out backwards;
 }
 .animate-scale-up {
-  animation: pi-scale-up 200ms ease-out both;
+  animation: pi-scale-up 200ms ease-out backwards;
 }
 
 /* duration-* do Tailwind só mexe em transition-duration; aqui a mesma
@@ -547,7 +552,7 @@ html.pi-high-contrast *:focus-visible {
   from { opacity: 0; translate: 0 14px; scale: 0.985; }
   to { opacity: 1; translate: 0 0; scale: 1; }
 }
-.pi-admin-row-in { animation: pi-admin-row-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.pi-admin-row-in { animation: pi-admin-row-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 
 /* Revogar: desliza pra direita com brilho vermelho, murcha e colapsa. */
 @keyframes pi-admin-revoke-exit {
@@ -639,7 +644,7 @@ html.pi-high-contrast *:focus-visible {
   from { opacity: 0; translate: 56px 0; scale: 0.96; }
   to { opacity: 1; translate: 0 0; scale: 1; }
 }
-.pi-admin-toast-in { animation: pi-admin-toast-in 0.38s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.pi-admin-toast-in { animation: pi-admin-toast-in 0.38s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 .pi-admin-toast-error {
   animation:
     pi-admin-toast-in 0.3s ease-out both,
@@ -651,14 +656,14 @@ html.pi-high-contrast *:focus-visible {
   from { opacity: 0; translate: 0 26px; scale: 0.96; }
   to { opacity: 1; translate: 0 0; scale: 1; }
 }
-.pi-admin-modal-in { animation: pi-admin-modal-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.pi-admin-modal-in { animation: pi-admin-modal-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 
 /* Troca de aba/seção: conteúdo entra deslizando de leve. */
 @keyframes pi-admin-section-in {
   from { opacity: 0; translate: 18px 0; }
   to { opacity: 1; translate: 0 0; }
 }
-.pi-admin-section-in { animation: pi-admin-section-in 0.34s ease-out both; }
+.pi-admin-section-in { animation: pi-admin-section-in 0.34s ease-out backwards; }
 
 /* Filtro/chip selecionado: pop curto no toque. */
 @keyframes pi-admin-chip-pop {
@@ -673,7 +678,7 @@ html.pi-high-contrast *:focus-visible {
   from { opacity: 0; translate: 0 -10px; scale: 0.99; }
   to { opacity: 1; translate: 0 0; scale: 1; }
 }
-.pi-admin-expand-in { animation: pi-admin-expand-in 0.3s ease-out both; transform-origin: top center; }
+.pi-admin-expand-in { animation: pi-admin-expand-in 0.3s ease-out backwards; transform-origin: top center; }
 
 /* Skeleton com shimmer (carregando de verdade, não enfeite). */
 @keyframes pi-admin-shimmer {
@@ -744,7 +749,7 @@ html.pi-high-contrast *:focus-visible {
   60% { opacity: 1; translate: 0 -4px; scale: 1.005; }
   100% { opacity: 1; translate: 0 0; scale: 1; }
 }
-.pi-admin-created-in { animation: pi-admin-created-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.pi-admin-created-in { animation: pi-admin-created-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 
 /* Aba ativa: botão assenta com pop e o ícone dá um salto curto. */
 @keyframes pi-admin-tab-pop {
@@ -786,7 +791,7 @@ html.pi-high-contrast *:focus-visible {
   from { opacity: 0; translate: 0 10px; }
   to { opacity: 1; translate: 0 0; }
 }
-.pi-admin-empty-in { animation: pi-admin-empty-in 0.36s ease-out both; }
+.pi-admin-empty-in { animation: pi-admin-empty-in 0.36s ease-out backwards; }
 
 /* Painel do mascote fechando: encolhe em direção ao botão flutuante. */
 @keyframes pi-admin-panel-out {
@@ -842,17 +847,17 @@ html.pi-high-contrast *:focus-visible {
    Stagger via --pi-delay inline com teto no componente.
    ========================================================================== */
 @keyframes pi-site-page-in { from { opacity: 0; translate: 0 12px; } to { opacity: 1; translate: 0 0; } }
-.pi-site-page-in { animation: pi-site-page-in 0.32s ease-out both; }
+.pi-site-page-in { animation: pi-site-page-in 0.32s ease-out backwards; }
 @keyframes pi-site-row-in { from { opacity: 0; translate: 24px 0; } to { opacity: 1; translate: 0 0; } }
-.pi-site-row-in { animation: pi-site-row-in 0.42s cubic-bezier(0.22,1,0.36,1) both; animation-delay: var(--pi-delay, 0ms); }
+.pi-site-row-in { animation: pi-site-row-in 0.42s cubic-bezier(0.22,1,0.36,1) backwards; animation-delay: var(--pi-delay, 0ms); }
 @keyframes pi-site-card-in { from { opacity: 0; translate: 0 16px; scale: 0.97; } to { opacity: 1; translate: 0 0; scale: 1; } }
-.pi-site-card-in { animation: pi-site-card-in 0.4s cubic-bezier(0.22,1,0.36,1) both; animation-delay: var(--pi-delay, 0ms); }
+.pi-site-card-in { animation: pi-site-card-in 0.4s cubic-bezier(0.22,1,0.36,1) backwards; animation-delay: var(--pi-delay, 0ms); }
 @keyframes pi-site-hero-in { from { opacity: 0; translate: 0 18px; } to { opacity: 1; translate: 0 0; } }
-.pi-site-hero-in { animation: pi-site-hero-in 0.45s ease-out both; }
+.pi-site-hero-in { animation: pi-site-hero-in 0.45s ease-out backwards; }
 @keyframes pi-site-content-in { from { opacity: 0; } to { opacity: 1; } }
-.pi-site-content-in { animation: pi-site-content-in 0.3s ease-out both; }
+.pi-site-content-in { animation: pi-site-content-in 0.3s ease-out backwards; }
 @keyframes pi-site-empty-in { from { opacity: 0; translate: 0 12px; scale: 0.99; } to { opacity: 1; translate: 0 0; scale: 1; } }
-.pi-site-empty-in { animation: pi-site-empty-in 0.38s ease-out both; }
+.pi-site-empty-in { animation: pi-site-empty-in 0.38s ease-out backwards; }
 @keyframes pi-site-remove-exit { 0% { opacity: 1; scale: 1; } 45% { opacity: 0.7; scale: 0.94; } 100% { opacity: 0; scale: 0.86; translate: 0 10px; } }
 .pi-site-remove-exit { animation: pi-site-remove-exit 0.34s ease-in both; pointer-events: none; }
 @keyframes pi-site-check-pop { 0% { scale: 0.3; rotate: -30deg; opacity: 0; } 55% { scale: 1.4; rotate: 8deg; opacity: 1; } 100% { scale: 1; rotate: 0deg; opacity: 1; } }
@@ -864,7 +869,7 @@ html.pi-high-contrast *:focus-visible {
 @keyframes pi-site-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .pi-site-skeleton { background-image: linear-gradient(100deg, rgba(255,255,255,0.04) 40%, rgba(255,255,255,0.13) 50%, rgba(255,255,255,0.04) 60%); background-size: 200% 100%; animation: pi-site-shimmer 1.3s linear infinite; }
 @keyframes pi-site-drawer-in { from { opacity: 0; translate: 0 28px; } to { opacity: 1; translate: 0 0; } }
-.pi-site-drawer-in { animation: pi-site-drawer-in 0.34s cubic-bezier(0.22,1,0.36,1) both; }
+.pi-site-drawer-in { animation: pi-site-drawer-in 0.34s cubic-bezier(0.22,1,0.36,1) backwards; }
 @keyframes pi-site-modal-out { from { opacity: 1; translate: 0 0; scale: 1; } to { opacity: 0; translate: 0 16px; scale: 0.97; } }
 .pi-site-modal-out { animation: pi-site-modal-out 0.18s ease-in both; pointer-events: none; }
 @keyframes pi-site-toast-out { from { opacity: 1; translate: 0 0; } to { opacity: 0; translate: 0 14px; scale: 0.97; } }

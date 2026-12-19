@@ -130,7 +130,7 @@ export function buildPlayerServers({
           // em disco).
           const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
           const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-          return `/api/vip-proxy-iframe?id=${id}&s=${s || 1}&e=${e || 1}${nameParam}`;
+          return `/api/vip-proxy-iframe?id=${id}&s=${s ?? season ?? 1}&e=${e ?? episode ?? 1}${nameParam}`;
         },
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
         name: "VIP Player"
@@ -368,11 +368,12 @@ export function buildPlayerServers({
     // da VPS (/api/watch-hls, mesmo egress de quem assinou).
     buildUrl: (id: string, s?: number, e?: number) => {
       if (isSeries) {
-        const ep = e || 1;
+        const ep = e ?? episode ?? 1;
+        const requestedSeason = s ?? season ?? 1;
         // Episódio absoluto (>50) só vira T1 sem temporada >1 pedida
         // (mesma regra de playerRedirects): S3E60 é real da T3.
-        const season = ep > 50 && (s || 1) <= 1 ? 1 : (s || 1);
-        return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${season}/${ep}`)}`;
+        const watchSeason = ep > 50 && requestedSeason <= 1 ? 1 : requestedSeason;
+        return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/tvshow/${id}/${watchSeason}/${ep}`)}`;
       }
       return `/api/watchplayer-stream?url=${encodeURIComponent(`https://v2.watchplay.shop/movie/${imdbId || effectiveMovieId || id}`)}`;
     },

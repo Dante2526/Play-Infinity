@@ -9,7 +9,7 @@ export const featured = {
   year: "2026",
   duration: "2h 23min",
   rating: 4.9,
-  quality: "CAM" as const,
+  quality: "HD" as const,
   genres: ["Ação", "Aventura", "Ficção científica"],
   description:
     "Peter Parker enfrenta um novo capítulo em sua vida após os eventos mundiais. Sem suas antigas memórias com seus entes queridos, uma nova ameaça surge em Nova York, forçando o herói a equilibrar o fardo de sua responsabilidade com novos aliados e perigos inimagináveis.",
@@ -130,7 +130,7 @@ export const top10 = [
     type: "movie" as const,
     imdbId: "tt22084616",
     title: "HOMEM-ARANHA: UM NOVO DIA",
-    quality: "CAM" as const,
+    quality: "HD" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/x0nvYzQpyJc5pdT9lMnkMuYAg0O.jpg",
     playerUrl: "https://mxdrop.top/f/36nggdmqspmlg4",
@@ -187,7 +187,7 @@ export const releases = [
     tmdbId: 969681,
     type: "movie" as const,
     title: "HOMEM-ARANHA: UM NOVO DIA",
-    quality: "CAM" as const,
+    quality: "HD" as const,
     imageUrl:
       "https://image.tmdb.org/t/p/w500/x0nvYzQpyJc5pdT9lMnkMuYAg0O.jpg",
     playerUrl: "https://mxdrop.top/f/36nggdmqspmlg4",
@@ -782,7 +782,7 @@ export const mostWatched = [
       "https://image.tmdb.org/t/p/w500/x0nvYzQpyJc5pdT9lMnkMuYAg0O.jpg",
     backdropUrl:
       "https://image.tmdb.org/t/p/original/qeQJx07rK2xm8SD2sJxFKhE7gs0.jpg",
-    quality: "CAM" as const,
+    quality: "HD" as const,
     playerUrl: "https://mxdrop.top/f/36nggdmqspmlg4",
   },
   {
@@ -1067,7 +1067,7 @@ export const providerCatalogs: Record<string, CatalogItem[]> = {
       tmdbId: 969681,
       imdbId: "tt22084616",
       title: "HOMEM-ARANHA: UM NOVO DIA",
-      quality: "CAM" as const,
+      quality: "HD" as const,
       imageUrl: "https://image.tmdb.org/t/p/w500/x0nvYzQpyJc5pdT9lMnkMuYAg0O.jpg",
       backdropUrl: "https://image.tmdb.org/t/p/original/qeQJx07rK2xm8SD2sJxFKhE7gs0.jpg",
       type: "movie",

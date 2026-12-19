@@ -274,6 +274,42 @@ test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:true}}),'srv_saimo_mp4','listado no catálogo retoma mesmo com probe unknown');
 });
 
+test('retomada provada é UMA total: 4 listados falhando não viram 2ª cascata',()=>{
+ // Log 2026-12-18: byse/saimo/mixdrop sem metadados, streamtape 502 e
+ // depois byse/saimo de novo — cada listado ganhava a própria retomada.
+ const cand=['srv_byse','srv_saimo_mp4','srv_mixdrop','srv_streamtape'];
+ const hints=Object.fromEntries(cand.map(k=>[k,{listed:true,warm:true,audioPriority:0}]));
+ const attempted=new Set(cand);
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(),hints),'srv_byse','melhor da ordem ganha a única retomada');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(['srv_byse']),hints),undefined,'retomada gasta não passa pro próximo listado');
+ // Exhausted definitivo e unavailable confirmado ficam fora; a única
+ // retomada vai pra próxima fonte provada elegível.
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(),hints,new Set(['srv_byse'])),'srv_saimo_mp4','exhausted definitivo não rouba a retomada');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_byse:{state:'unavailable'}},new Set(),hints),'srv_saimo_mp4','unavailable confirmado não retoma');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(),hints,new Set(cand)),undefined,'todos exhausted definitivos: erro final sem revisita');
+});
+
+test('StreamTape/MixDrop frios: prazo cobre a seleção server-side de 18s',()=>{
+ const cand=['srv_byse','srv_saimo_mp4','srv_mixdrop','srv_streamtape'];
+ const hints=Object.fromEntries(cand.map(k=>[k,{listed:true,warm:true,audioPriority:0}]));
+ // Último listado restante (byse/saimo/mixdrop já tentados): era 15s
+ // sem metadados contra seleção de 18s — matava antes do 502/HTML.
+ const attempted=new Set(['srv_byse','srv_saimo_mp4','srv_mixdrop']);
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,attempted,{},{hints}),15000,'sem coldSelect mantém o histórico');
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,attempted,{},{hints,coldSelect:true}),19000,'frio cobre seleção 18s + metadados');
+ assert.equal(api.startupNoMetadataLimit('srv_mixdrop',cand,new Set(['srv_byse']),{},{hints,coldSelect:true}),19000,'MixDrop frio idem (mesmo teto de seleção)');
+ // Alternativa VERIFICADA continua cortando rápido, frio ou não.
+ const verified={srv_byse:{state:'available'}};
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,new Set(),verified,{hints,coldSelect:true}),6000,'alternativa verificada corta o frio em 6s');
+ // Teto de mídia acompanha: sem ele o timer principal matava em 14/12s.
+ assert.equal(api.startupMediaLimit('srv_streamtape',true,false,false,true),21000);
+ assert.equal(api.startupMediaLimit('srv_mixdrop',true,false,false,true),21000);
+ assert.equal(api.startupMediaLimit('srv_streamtape',true,false,true,true),21000,'única listada fria também');
+ assert.equal(api.startupMediaLimit('srv_streamtape',true,true,false,true),14000,'preparado (ticket) volta ao teto rápido');
+ assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,false,false,true),12000,'coldSelect não vaza pra outros provedores');
+ assert.equal(api.COLD_POOL_SELECT_BUDGET_MS,18000,'contrato com o teto das rotas streamtape/md-stream');
+});
+
 // --- Seletor × cascata: mesma evidência (caso Near: 3 no seletor, VIP no fallback) ---
 
 test('caso Near: seletor com 3 confirmados não ganha Watch/VIP cegos na cascata',async()=>{

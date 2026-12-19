@@ -108,8 +108,17 @@ export function shouldHoldStartupWatchdog(input: {
    * fallback trocaria o servidor escolhido por cima da pausa. Antes
    * da confirmação o watchdog segue valendo (fonte morta não prende). */
   intentionalPausedReady?: boolean;
+  /** Wrapper renovando a fonte por dentro (BYSE: resolve fresco com
+   * deadline próprio de 45s + guarda de 15s e erro fatal ao fim):
+   * metadados são impossíveis até a renovação fechar, então o prazo
+   * sem-metadados (10,5s) matava o frame no meio da renovação e a
+   * cascata voltava pro mesmo servidor repetindo o ciclo. Quem chama
+   * limita a janela (status renewing fresco + teto total) e rearma a
+   * checagem — frame que morre renovando não segura pra sempre. */
+  renewing?: boolean;
 }): boolean {
   if (input.intentionalPausedReady) return true;
+  if (input.renewing) return true;
   return input.awaitingGesture && !input.playbackConfirmed;
 }
 

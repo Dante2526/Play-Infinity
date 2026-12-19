@@ -42,7 +42,7 @@ import {
 export { getEncontreiSeasonEpisodes } from "../services/catalogueStore";
 
 import { getSaimoStore } from "../services/saimoSqliteStore";
-import { cleanCatalogFileId } from "../utils/encontreiParsing";
+import { cleanCatalogFileId, chooseCatalogLookupEntry } from "../utils/encontreiParsing";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { readTextWithCap } from "../utils/httpSecurity";
 export { parseEpisodesListSeason, parseVideoboxSearchLinks, cleanCatalogFileId, pickMixdrop, isEncontreiHtmlChallenge, encNormTitle, encSlugMatchesTitle } from "../utils/encontreiParsing";
@@ -65,7 +65,7 @@ import {
   evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
   type BatchConfirmedItem, type BatchItemInput, type BatchType, type PresenceEvidence, type ProbeOutcome,
 } from "../services/playableBatch";
-import { applyCatalogOverlay, buildSnapshotVersion, getAvailableIdsSnapshot, readDeadSourceIds } from "../services/catalogueSync";
+import { applyCatalogOverlay, audioHintFromEntry, buildSnapshotVersion, getAvailableIdsSnapshot, readDeadSourceIds } from "../services/catalogueSync";
 export { getVizerCatalogStatus, getEncontreiCatalogStatus, getStreamtapeSources, getMixdropSources, getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 
 const router = Router();
@@ -632,8 +632,9 @@ router.get("/api/encontrei-lookup", async (req, res) => {
               season,
               episode,
               tmdb_id: tmdbId,
-              audio: liveEnc.audio || "Dublado",
-              servers: { mixdrop: liveEnc.mixdrop || "", streamtape: liveEnc.streamtape || "", doodstream: liveEnc.doodstream || "" },
+              audio: liveEnc.audio || "",
+              server_audio: (liveEnc as any).server_audio || {},
+              servers: { mixdrop: liveEnc.mixdrop || "", streamtape: liveEnc.streamtape || "", doodstream: liveEnc.doodstream || "", byse: (liveEnc as any).byse || "" },
               source: "encontrei-live",
               _fetchedAt: now,
             };
@@ -642,25 +643,11 @@ router.get("/api/encontrei-lookup", async (req, res) => {
         } catch (_) {}
       }
 
-      let bestEp = null;
-      let bestSource = "";
-
-      if (vizerEp && vizerEp.servers?.mixdrop && encontreiEp && encontreiEp.servers?.mixdrop) {
-        // Ambos têm o episódio no MixDrop. Priorizamos encontrei.me (links HD de alta velocidade)
-        if (encontreiEp.audio === "Dublado" || vizerEp.audio !== "Dublado") {
-          bestEp = encontreiEp;
-          bestSource = "encontrei";
-        } else {
-          bestEp = vizerEp;
-          bestSource = "vizer";
-        }
-      } else if (encontreiEp && encontreiEp.servers?.mixdrop) {
-        bestEp = encontreiEp;
-        bestSource = "encontrei";
-      } else if (vizerEp && vizerEp.servers?.mixdrop) {
-        bestEp = vizerEp;
-        bestSource = "vizer";
-      }
+      // Qualquer fonte real entra (StreamTape/BYSE sozinhos tocam);
+      // dublado provado vence, empate fica com o Encontrei (HD).
+      const chosenEp = chooseCatalogLookupEntry(encontreiEp, vizerEp);
+      const bestEp: any = chosenEp?.entry || null;
+      const bestSource = chosenEp?.source || "";
 
       if (bestEp) {
         const mixdrop = cleanCatalogFileId(bestEp.servers?.mixdrop) || "";
@@ -668,6 +655,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
         const mixdrop_vizer = cleanCatalogFileId(vizerEp?.servers?.mixdrop);
         const streamtape = cleanCatalogFileId(bestEp.servers?.streamtape) || cleanCatalogFileId(encontreiEp?.servers?.streamtape) || cleanCatalogFileId(vizerEp?.servers?.streamtape) || "";
         const doodstream = cleanCatalogFileId(bestEp.servers?.doodstream) || cleanCatalogFileId(encontreiEp?.servers?.doodstream) || cleanCatalogFileId(vizerEp?.servers?.doodstream) || "";
+        const byse = cleanCatalogFileId(bestEp.servers?.byse) || cleanCatalogFileId(encontreiEp?.servers?.byse) || cleanCatalogFileId(vizerEp?.servers?.byse) || "";
 
         result = {
           mixdrop,
@@ -675,8 +663,12 @@ router.get("/api/encontrei-lookup", async (req, res) => {
           mixdrop_vizer,
           streamtape,
           doodstream,
-          audio: bestEp.audio || "Dublado",
-          server_name: "MixDrop",
+          byse,
+          // Áudio desconhecido é "" (nunca "Dublado" inventado);
+          // server_audio diz o áudio de cada provedor presente.
+          audio: bestEp.audio || "",
+          server_audio: { ...(vizerEp?.server_audio || {}), ...(encontreiEp?.server_audio || {}), ...(bestEp.server_audio || {}) },
+          server_name: mixdrop ? "MixDrop" : streamtape ? "StreamTape" : byse ? "BYSE" : "DoodStream",
           season: bestEp.season,
           episode: bestEp.episode,
           source: bestSource,
@@ -713,8 +705,9 @@ router.get("/api/encontrei-lookup", async (req, res) => {
           if (liveEnc && (liveEnc.mixdrop || liveEnc.streamtape || liveEnc.doodstream)) {
             encontreiMovie = {
               tmdb_id: tmdbId,
-              audio: liveEnc.audio || "Dublado",
-              servers: { mixdrop: liveEnc.mixdrop || "", streamtape: liveEnc.streamtape || "", doodstream: liveEnc.doodstream || "" },
+              audio: liveEnc.audio || "",
+              server_audio: (liveEnc as any).server_audio || {},
+              servers: { mixdrop: liveEnc.mixdrop || "", streamtape: liveEnc.streamtape || "", doodstream: liveEnc.doodstream || "", byse: (liveEnc as any).byse || "" },
               source: "encontrei-live",
               _fetchedAt: now,
             };
@@ -723,25 +716,9 @@ router.get("/api/encontrei-lookup", async (req, res) => {
         } catch (_) {}
       }
 
-      let bestMovie = null;
-      let bestSource = "";
-
-      if (vizerMovie && vizerMovie.servers?.mixdrop && encontreiMovie && encontreiMovie.servers?.mixdrop) {
-        // Ambos têm o filme no MixDrop. Priorizamos encontrei.me (links HD de alta velocidade)
-        if (encontreiMovie.audio === "Dublado" || vizerMovie.audio !== "Dublado") {
-          bestMovie = encontreiMovie;
-          bestSource = "encontrei";
-        } else {
-          bestMovie = vizerMovie;
-          bestSource = "vizer";
-        }
-      } else if (encontreiMovie && encontreiMovie.servers?.mixdrop) {
-        bestMovie = encontreiMovie;
-        bestSource = "encontrei";
-      } else if (vizerMovie && vizerMovie.servers?.mixdrop) {
-        bestMovie = vizerMovie;
-        bestSource = "vizer";
-      }
+      const chosenMovie = chooseCatalogLookupEntry(encontreiMovie, vizerMovie);
+      const bestMovie: any = chosenMovie?.entry || null;
+      const bestSource = chosenMovie?.source || "";
 
       if (bestMovie) {
         // Retornar ambos os IDs de fallback (encontrei e vizer) para que o player
@@ -751,6 +728,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
         const mixdrop_vizer = cleanCatalogFileId(vizerMovie?.servers?.mixdrop);
         const streamtape = cleanCatalogFileId(bestMovie.servers?.streamtape) || cleanCatalogFileId(encontreiMovie?.servers?.streamtape) || cleanCatalogFileId(vizerMovie?.servers?.streamtape) || "";
         const doodstream = cleanCatalogFileId(bestMovie.servers?.doodstream) || cleanCatalogFileId(encontreiMovie?.servers?.doodstream) || cleanCatalogFileId(vizerMovie?.servers?.doodstream) || "";
+        const byse = cleanCatalogFileId(bestMovie.servers?.byse) || cleanCatalogFileId(encontreiMovie?.servers?.byse) || cleanCatalogFileId(vizerMovie?.servers?.byse) || "";
 
         result = {
           mixdrop,
@@ -758,8 +736,10 @@ router.get("/api/encontrei-lookup", async (req, res) => {
           mixdrop_vizer,
           streamtape,
           doodstream,
-          audio: bestMovie.audio || "Dublado",
-          server_name: "MixDrop",
+          byse,
+          audio: bestMovie.audio || "",
+          server_audio: { ...(vizerMovie?.server_audio || {}), ...(encontreiMovie?.server_audio || {}), ...(bestMovie.server_audio || {}) },
+          server_name: mixdrop ? "MixDrop" : streamtape ? "StreamTape" : byse ? "BYSE" : "DoodStream",
           source: bestSource,
         };
       } else {
@@ -789,6 +769,20 @@ router.get("/api/encontrei-lookup", async (req, res) => {
   }
 });
 
+/** Listagem: selo só com evidência explícita; desconhecido/genérico = "". */
+export function explicitCatalogAudioLabel(entry: any): "Dublado" | "Legendado" | "" {
+  const hint = audioHintFromEntry(entry);
+  return hint === "dub" ? "Dublado" : hint === "sub" ? "Legendado" : "";
+}
+
+/** Agrega evidência sem rebaixar: Dublado provado vence; Legendado só sem dub. */
+export function mergeCatalogAudioLabel(current: string, entry: any): "Dublado" | "Legendado" | "" {
+  const next = explicitCatalogAudioLabel(entry);
+  if (current === "Dublado" || next === "Dublado") return "Dublado";
+  if (current === "Legendado" || next === "Legendado") return "Legendado";
+  return "";
+}
+
 let _downloadsCatalogCache: {
   movieItems: Array<{ tmdbId: number; type: "movie"; mixdrop: string; audio: string }>;
   seriesItems: Array<{ tmdbId: number; type: "series"; totalEpisodes: number; seasons: number[]; audio: string }>;
@@ -813,23 +807,27 @@ router.get("/api/downloads-catalog", (req, res) => {
       // Vizer primeiro (SQLite se ativo, senão JSON bruto)
       if (getVizerSqliteStore()) {
         getVizerSqliteStore().movieIndex.forEachBaseWithMixdrop((m: any) => {
-          if (m.tmdb_id && m.servers?.mixdrop && !movieMap.has(m.tmdb_id)) {
-            movieMap.set(m.tmdb_id, {
+          if (m.tmdb_id && m.servers?.mixdrop) {
+            const existing = movieMap.get(m.tmdb_id);
+            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
+            else movieMap.set(m.tmdb_id, {
               tmdbId: m.tmdb_id,
               type: "movie" as const,
               mixdrop: m.servers.mixdrop,
-              audio: m.audio || "Dublado"
+              audio: explicitCatalogAudioLabel(m)
             });
           }
         });
       } else if (getVizerCatalog()) {
         for (const m of getVizerCatalog().movies || []) {
-          if (m.tmdb_id && m.servers?.mixdrop && !movieMap.has(m.tmdb_id)) {
-            movieMap.set(m.tmdb_id, {
+          if (m.tmdb_id && m.servers?.mixdrop) {
+            const existing = movieMap.get(m.tmdb_id);
+            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
+            else movieMap.set(m.tmdb_id, {
               tmdbId: m.tmdb_id,
               type: "movie" as const,
               mixdrop: m.servers.mixdrop,
-              audio: m.audio || "Dublado"
+              audio: explicitCatalogAudioLabel(m)
             });
           }
         }
@@ -837,12 +835,14 @@ router.get("/api/downloads-catalog", (req, res) => {
       // Encontrei como fallback
       if (getEncontreiCatalog()) {
         for (const m of getEncontreiCatalog().movies || []) {
-          if (m.tmdb_id && m.servers?.mixdrop && !movieMap.has(m.tmdb_id)) {
-            movieMap.set(m.tmdb_id, {
+          if (m.tmdb_id && m.servers?.mixdrop) {
+            const existing = movieMap.get(m.tmdb_id);
+            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
+            else movieMap.set(m.tmdb_id, {
               tmdbId: m.tmdb_id,
               type: "movie" as const,
               mixdrop: m.servers.mixdrop,
-              audio: m.audio || "Dublado"
+              audio: explicitCatalogAudioLabel(m)
             });
           }
         }
@@ -860,8 +860,9 @@ router.get("/api/downloads-catalog", (req, res) => {
               type: "series" as const,
               totalEpisodes: 0,
               seasons: [] as number[],
-              audio: ep.audio || "Dublado"
+              audio: explicitCatalogAudioLabel(ep)
             };
+            current.audio = mergeCatalogAudioLabel(current.audio, ep);
             current.totalEpisodes += 1;
             if (ep.season && !current.seasons.includes(ep.season)) {
               current.seasons.push(ep.season);
@@ -877,8 +878,9 @@ router.get("/api/downloads-catalog", (req, res) => {
               type: "series" as const,
               totalEpisodes: 0,
               seasons: [] as number[],
-              audio: ep.audio || "Dublado"
+              audio: explicitCatalogAudioLabel(ep)
             };
+            current.audio = mergeCatalogAudioLabel(current.audio, ep);
             current.totalEpisodes += 1;
             if (ep.season && !current.seasons.includes(ep.season)) {
               current.seasons.push(ep.season);
@@ -893,6 +895,7 @@ router.get("/api/downloads-catalog", (req, res) => {
           if (ep.tmdb_id && ep.servers?.mixdrop) {
             const existing = seriesMap.get(ep.tmdb_id);
             if (existing) {
+              existing.audio = mergeCatalogAudioLabel(existing.audio, ep);
               const key = `${ep.tmdb_id}:${ep.season}:${ep.episode}`;
               const inVizer = getVizerEpisodeIndex().has(key);
               if (!inVizer) {
@@ -907,7 +910,7 @@ router.get("/api/downloads-catalog", (req, res) => {
                 type: "series" as const,
                 totalEpisodes: 1,
                 seasons: ep.season ? [ep.season] : [],
-                audio: ep.audio || "Dublado"
+                audio: explicitCatalogAudioLabel(ep)
               });
             }
           }

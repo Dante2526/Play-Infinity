@@ -369,7 +369,7 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
   // exige resolução no resolver → warm=false; Byse é calculado na rota via
   // hasWarmByseStream(fileIds); store local (Saimo/AnimesDigital) e mídia já
   // verificada por probe são warm de verdade.
-  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:validEntries.length?Math.min(2,...validEntries.map(e=>/dublad|nacional|portugu|pt[-_ ]?br/i.test(e.server_audio?.[provider]||e.audio||'')?0:(e.server_audio?.[provider]||e.audio)?2:1)):1,listed:validEntries.length>0,warm:false,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
+  const result: Record<string, any> = Object.fromEntries(['byse','streamtape','mixdrop'].map(provider=>{const validEntries=entries.filter(e=>!!cleanCatalogFileId(e.servers?.[provider]));return ['srv_'+provider,{audioPriority:validEntries.length?Math.min(2,...validEntries.map(e=>/dublad/i.test(e.server_audio?.[provider]||e.audio||'')?0:/legendad/i.test(e.server_audio?.[provider]||e.audio||'')?2:1)):1,listed:validEntries.length>0,warm:false,fileIds:[...new Set(validEntries.map(e=>cleanCatalogFileId(e.servers?.[provider])!).filter(Boolean))]}];}));
   const saimoStore = getSaimoStore();
   const saimoItem = saimoStore ? (tv ? saimoStore.findEpisode(id, season, episode) : saimoStore.findMovie(id)) : null;
   if (saimoItem) {

@@ -50,7 +50,7 @@ import {
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 import { featured, featuredCarousel, providers, releases, newest, animes, doramas, continueWatching, kidsContent, lgbtContent, providerCatalogs } from "../data";;
 import { rankMostWatched } from "../services/mostWatchedLogic";
-import { CatalogItem, checkIsCam, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isMediaConfirmedDead, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, normalizeCatalogItem } from "../utils/mediaUtils";;
+import { CatalogItem, checkIsCam, isCamForItem, WATCHPLAY_DORAMA_IDS, WATCHPLAY_ANIME_IDS, UNAVAILABLE_TITLES_OR_IDS, isMediaAvailable, isMediaConfirmedDead, isKidsSafe, checkLiveAvailability, checkLiveAvailabilityBatch, quickAvailabilityCheck, getAudioHint, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, normalizeCatalogItem } from "../utils/mediaUtils";;
 import {
   buildDisplayedLgbtItems,
   getLgbtItemKey,
@@ -132,6 +132,7 @@ function releaseCards(items: TMDBItem[], type: 'movie' | 'tv') {
     certification: item.certification,
     rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
     year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
+    releaseDate: item.release_date || item.first_air_date || undefined,
     playerUrl: type === 'movie'
       ? `https://v1.watchplay.shop/movie/${item.id}`
       : `https://v1.watchplay.shop/tvshow/${item.id}/${item.releaseSeason || 1}/${item.releaseEpisode || 1}`,
@@ -318,6 +319,13 @@ export function HomePage({
   // não passam pelo filtro de disponibilidade do fetch.
   const catalogFilter = <T,>(list: T[]): T[] =>
     kidsFilter(list).filter((item: any) => item && !isMediaConfirmedDead(item));
+  // Fileiras de catálogo puro (placeholder estático/cache): só título
+  // com fonte confirmada — o estático mostrava título fora do snapshot
+  // (sem fonte) até o fetch dinâmico substituir, e pra sempre se ele
+  // falhasse. Hero/pessoais ficam no catalogFilter: hero confirma via
+  // live-check fora do snapshot e Continue é histórico do usuário.
+  const catalogRowFilter = <T,>(list: T[]): T[] =>
+    kidsFilter(list).filter((item: any) => item && isMediaAvailable(item));
   const visibleHeroItems = (kidsProfile
     ? (catalogFilter(heroItems).length > 0 ? catalogFilter(heroItems) : catalogFilter(kidsContent as any[]))
     : catalogFilter(heroItems)).map((item: any) => normalizeCatalogItem(item));
@@ -661,7 +669,7 @@ export function HomePage({
       season: effectiveSeason,
       episodeNumber: effectiveEpisode,
       quality: item.quality || catalogItem?.quality,
-      isCam: item.isCam || catalogItem?.quality === 'CAM',
+      isCam: isCamForItem({ ...catalogItem, id: item.tmdbId || catalogItem?.id, tmdbId: item.tmdbId, type: historyType, title: item.title, quality: item.quality || catalogItem?.quality }),
       isAnime: Boolean(item.isAnime || (catalogItem as any)?.isAnime || (catalogItem as any)?.category === 'animes'),
       genres: (catalogItem as any)?.genres,
       certification: (catalogItem as any)?.certification,
@@ -980,6 +988,7 @@ export function HomePage({
               original_language: item.original_language,
               rating: item.vote_average ? item.vote_average.toFixed(1) : undefined,
               year: (item.release_date || item.first_air_date || '').substring(0, 4) || undefined,
+              releaseDate: item.release_date || item.first_air_date || undefined,
               playerUrl: isSeries
                 ? `https://v1.watchplay.shop/tvshow/${item.id}/1/1`
                 : `https://v1.watchplay.shop/movie/${item.id}`,
@@ -1284,6 +1293,7 @@ export function HomePage({
               title: rawTitle.toUpperCase(),
               type: isSeries ? ('series' as const) : ('movie' as const),
               year,
+              releaseDate: item.release_date || item.first_air_date || undefined,
               duration: isSeries ? "Série" : "Filme",
               rating: item.vote_average ? `${item.vote_average.toFixed(1)} ★` : undefined,
               quality: checkIsCam(rawTitle) ? "CAM" : "HD",
@@ -1492,6 +1502,7 @@ export function HomePage({
               original_language: m.original_language,
               rating: m.vote_average ? m.vote_average.toFixed(1) : undefined,
               year: m.release_date ? m.release_date.substring(0, 4) : undefined,
+              releaseDate: m.release_date || undefined,
               playerUrl: `https://v2.watchplay.shop/movie/${m.id}`
             }));
 
@@ -1831,7 +1842,7 @@ export function HomePage({
             </h1>
 
             {/* Tag de Imagem de Cinema (CAM) */}
-            {checkIsCam(heroItem?.title, heroItem?.quality) && (
+            {isCamForItem(heroItem) && (
               <div className="mb-3 flex items-center">
                 <span className="px-3 py-1 bg-amber-500/25 text-amber-300 border border-amber-500/50 rounded-full text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-[0_0_15px_rgba(245,158,11,0.3)]">
                   <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
@@ -1891,7 +1902,7 @@ export function HomePage({
                     undefined,
                     undefined,
                     heroItem?.quality,
-                    checkIsCam(heroItem?.title, heroItem?.quality),
+                    isCamForItem(heroItem),
                     undefined,
                     false,
                     heroItem?.imageUrl,
@@ -2119,31 +2130,31 @@ export function HomePage({
           <ContentRow
             title="Animações & Família"
             entranceDelayMs={300}
-            items={catalogFilter(displayedKidsItems)}
+            items={catalogRowFilter(displayedKidsItems)}
             aspect="portait"
             onItemClick={onItemClick}
           />
         </div>
 
         {/* Lançamentos Filmes */}
-        <ContentRow title="Lançamentos Filmes" entranceDelayMs={300} items={catalogFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Filmes" entranceDelayMs={300} items={catalogRowFilter(movieReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Lançamentos Séries */}
-        <ContentRow title="Lançamentos Séries" entranceDelayMs={300} items={catalogFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
+        <ContentRow title="Lançamentos Séries" entranceDelayMs={300} items={catalogRowFilter(seriesReleases)} aspect="portait" onItemClick={onItemClick} />
 
         {/* Animes: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.anime = el; }}>
-          <ContentRow title="Animes" entranceDelayMs={300} items={catalogFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="Animes" entranceDelayMs={300} items={catalogRowFilter(animeReleases)} aspect="portait" onItemClick={onItemClick} />
         </div>
 
         {/* Doramas: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.dorama = el; }}>
-          <ContentRow title="Doramas" entranceDelayMs={300} items={catalogFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="Doramas" entranceDelayMs={300} items={catalogRowFilter(doramaReleases)} aspect="portait" onItemClick={onItemClick} />
         </div>
 
         {/* LGBT+: placeholder estático até o fetch dinâmico (observer) */}
         <div ref={(el) => { sectionRefs.current.lgbt = el; }}>
-          <ContentRow title="LGBT+" entranceDelayMs={300} items={catalogFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
+          <ContentRow title="LGBT+" entranceDelayMs={300} items={catalogRowFilter(displayedLgbtItems)} aspect="portait" onItemClick={onItemClick} />
         </div>
       </main>
     </>

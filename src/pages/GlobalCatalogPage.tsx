@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { ChevronLeft, ChevronRight, Film, Play, SlidersHorizontal } from "lucide-react";
 import { FilterChip } from '../components/FilterChip';
-import { CatalogItem, checkIsCam, ensureRuntimeSnapshot, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, isMediaAvailable, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
+import { CatalogItem, isCamForItem, ensureRuntimeSnapshot, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, isMediaAvailable, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { 
   discoverMovies,
@@ -394,7 +394,7 @@ export function GlobalCatalogPage({
                   
                   {/* Badge de nota e CAM */}
                   <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
-                    {checkIsCam(item.title, item.quality) ? (
+                    {isCamForItem(item) ? (
                       <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md">
                         CAM
                       </span>
@@ -426,7 +426,7 @@ export function GlobalCatalogPage({
                           1, 
                           1, 
                           item.quality, 
-                          checkIsCam(item.title, item.quality),
+                          isCamForItem(item),
                           undefined,
                           false,
                           item.imageUrl,

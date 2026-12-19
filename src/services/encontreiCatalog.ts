@@ -8,6 +8,9 @@ export interface EncontreiResult {
   mixdrop_vizer?: string | null;
   streamtape?: string | null;
   doodstream?: string | null;
+  byse?: string | null;
+  /** Áudio por provedor ("Dublado"/"Legendado"); ausente = desconhecido. */
+  server_audio?: Record<string, string>;
   audio: string;
   server_name: string;
   source?: string;
@@ -27,7 +30,7 @@ export const ENCONTREI_POSITIVE_TTL_MS = 10 * 60 * 1000;
 export function encontreiResultHasSource(result: EncontreiResult | null): boolean {
   return Boolean(result && (
     result.mixdrop || result.mixdrop_encontrei || result.mixdrop_vizer ||
-    result.streamtape || result.doodstream
+    result.streamtape || result.doodstream || result.byse
   ));
 }
 export function encontreiCacheTtlMs(result: EncontreiResult | null): number {
@@ -98,7 +101,10 @@ export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false
       mixdrop_vizer: data.mixdrop_vizer || null,
       streamtape: data.streamtape || null,
       doodstream: data.doodstream || null,
-      audio: data.audio || 'Dublado', server_name: 'MixDrop',
+      byse: data.byse || null,
+      server_audio: data.server_audio || undefined,
+      // Áudio desconhecido é "" — nunca "Dublado" inventado.
+      audio: data.audio || '', server_name: data.server_name || 'MixDrop',
       source: data.source || 'catálogo local',
     };
     cacheSet(cacheKey, result);
@@ -123,7 +129,10 @@ export async function findEpisode(tmdbId: number, season: number, episode: numbe
       mixdrop_vizer: data.mixdrop_vizer || null,
       streamtape: data.streamtape || null,
       doodstream: data.doodstream || null,
-      audio: data.audio || 'Dublado', server_name: 'MixDrop',
+      byse: data.byse || null,
+      server_audio: data.server_audio || undefined,
+      // Áudio desconhecido é "" — nunca "Dublado" inventado.
+      audio: data.audio || '', server_name: data.server_name || 'MixDrop',
       source: data.source || 'catálogo local',
       season: data.season, episode: data.episode,
     };

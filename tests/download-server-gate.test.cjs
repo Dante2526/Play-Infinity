@@ -42,7 +42,7 @@ const access = loadProduction(
     'verifyDownloadTicket',
     'bearerTokenOf',
   ],
-  { deriveStatus: sub.deriveStatus, signProxyUrl, verifyProxySignature },
+  { deriveStatus: sub.deriveStatus, isAdminEmail: sub.isAdminEmail, signProxyUrl, verifyProxySignature },
 );
 
 const future = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
@@ -70,10 +70,13 @@ test('decisão por doc: Plus ativo e vitalício baixam; base, vencido e sem doc 
   );
 });
 
-test('admin (dono) baixa mesmo sem doc/plano', () => {
+test('admin (dono) baixa mesmo sem doc/plano — só com e-mail verificado', () => {
   const adminEmail = sub.ADMIN_EMAILS[0];
-  assert.equal(access.decideDownloadAccess(null, adminEmail).allowed, true);
-  assert.equal(access.decideDownloadAccess(baseAtivo, adminEmail).allowed, true);
+  assert.equal(access.decideDownloadAccess(null, adminEmail, true).allowed, true);
+  assert.equal(access.decideDownloadAccess(baseAtivo, adminEmail, true).allowed, true);
+  // Conta com e-mail de admin sem provar posse não ganha download.
+  assert.equal(access.decideDownloadAccess(null, adminEmail, false).allowed, false);
+  assert.equal(access.decideDownloadAccess(baseAtivo, adminEmail).allowed, false);
 });
 
 test('ticket: válido p/ o arquivo, inválido p/ outro, vencido e forjado', () => {
@@ -117,6 +120,7 @@ function loadAuthorize({ users = {}, docs = {}, dbNull = false } = {}) {
     ],
     {
       deriveStatus: sub.deriveStatus,
+      isAdminEmail: sub.isAdminEmail,
       signProxyUrl,
       verifyProxySignature,
       verifyFirebaseUserToken: async (token) => users[token] || null,

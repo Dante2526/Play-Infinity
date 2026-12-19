@@ -139,9 +139,11 @@ test('VideoPlayerModal: erro do frame NOVO (playerFrameUrl === URL commitada) pa
 });
 
 test('VideoPlayerModal: URL commitada e flag de morte resetam a cada novo iframe', () => {
+  // Mesmo efeito também zera a janela renewing: frame novo não herda
+  // o hold de watchdog da renovação do frame anterior.
   assert.match(
     content,
-    /useEffect\(\(\) => \{\s*activeIframeUrlRef\.current = activeIframeUrl;\s*frameFatalRef\.current = false;\s*\}, \[activeIframeUrl\]\);/,
+    /useEffect\(\(\) => \{\s*activeIframeUrlRef\.current = activeIframeUrl;\s*frameFatalRef\.current = false;\s*renewingSinceRef\.current = 0;\s*renewingUntilRef\.current = 0;\s*\}, \[activeIframeUrl\]\);/,
     'frame anterior moribundo não contamina o frame novo',
   );
 });

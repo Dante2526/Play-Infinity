@@ -36,7 +36,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
+import { CatalogItem, isCamForItem, getAudioHint, isMediaConfirmedDead, WATCHPLAY_DORAMA_IDS } from "../utils/mediaUtils";;
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { 
   searchMulti, 
@@ -343,6 +343,13 @@ export function FavoritesPage({
                       <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-orange-400 font-bold text-[10px] uppercase border border-white/10">
                         {item.type === 'series' ? 'Série' : 'Filme'}
                       </span>
+                      {/* CAM na capa como home/provider/catálogo: favorito
+                          era a única grade sem o selo. */}
+                      {isCamForItem(item) && (
+                        <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[9px] uppercase tracking-wider shadow">
+                          CAM
+                        </span>
+                      )}
                       {isDead ? (
                         <span className="px-2 py-0.5 rounded bg-red-600/90 text-white font-black text-[9px] uppercase tracking-wider shadow">
                           Indisponível
@@ -383,7 +390,7 @@ export function FavoritesPage({
                           1, 
                           1, 
                           item.quality, 
-                          checkIsCam(item.title, item.quality),
+                          isCamForItem(item),
                           undefined,
                           false,
                           item.imageUrl,

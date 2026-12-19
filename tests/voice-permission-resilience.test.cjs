@@ -603,8 +603,8 @@ test('voicePermissionService requests echoCancellation, falls back to audio:true
   const topBarSource = fs.readFileSync(path.join(root, 'src/components/player/SkinTopBar.tsx'), 'utf8');
   assert.match(
     topBarSource,
-    /onClick=\{\(e\) => \{\s*e\.stopPropagation\(\);\s*if \(voiceAwake\) \{\s*toggleContinuousMode\(\);\s*\} else \{\s*triggerPushToTalk\(\);\s*\}\s*\}\}[\s\S]*?onContextMenu=\{\(e\) => \{\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);\s*toggleContinuousMode\(\);\s*\}\}[\s\S]*?min-h-\[44px\] min-w-\[44px\]/,
-    'Voice button must trigger awake listening on click, toggle on contextmenu/awake-click, and use 44x44px touch target'
+    /onClick=\{\(e\) => \{[\s\S]*?triggerPushToTalk\(\);[\s\S]*?\}\}\s*onContextMenu=\{\(e\) => \{\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);\s*toggleContinuousMode\(\);\s*\}\}[\s\S]*?min-h-\[44px\] min-w-\[44px\]/,
+    'Voice button must trigger awake listening on click (never disable while awake), toggle on contextmenu, and use 44x44px touch target'
   );
 });
 
@@ -1249,6 +1249,379 @@ test('Android mobile (APK/Chrome): uses zero-AudioFocus WebAudio engine, resumes
     for (let i = 0; i < 6; i++) await Promise.resolve();
     assert.equal(getUserMediaCalls, 3, 'Frozen onaudioprocess (>4s without frames) must auto-heal via watchdog');
     assert.equal(harness.instances.length, 0, 'Must never fall back to broken mobile SpeechRecognition');
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('wake word works many times in a row, across session recycle, and re-shows overlay while awake', async () => {
+  const commands = [];
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: {
+      isPlaying: true,
+      onCommand: (action) => commands.push(action)
+    }
+  });
+  try {
+    // 10 chamadas seguidas na mesma sessão cumulativa (desktop Chrome):
+    // nenhuma pode morrer por índice finalizado/dedupe/cooldown.
+    const items = [];
+    for (let i = 0; i < 10; i++) {
+      items.push({ text: i % 2 === 0 ? 'Infinity pausar' : 'Infinity aumentar volume', isFinal: true });
+      harness.instances[0].emitCumulativeResults([...items], i);
+      await Promise.resolve();
+      await harness.clock.advance(1600); // fora da janela de dedupe de 1,5s
+    }
+    assert.equal(commands.length, 10, `10 wake commands must execute, got ${commands.length}`);
+
+    // Chamar de novo já acordado re-mostro o overlay "Ouvindo comando".
+    const rec = harness.instances[harness.instances.length - 1];
+    // Não-entendi renova a janela awake (4,5s) mas o feedback de erro
+    // expira antes (3,4s): overlay fechado com assistente ainda acordado.
+    rec.emitResult('Infinity abre menu secreto', true, items.length);
+    await Promise.resolve();
+    assert.equal(harness.getHook().isAwake, true);
+    assert.equal(harness.getHook().feedback.visible, true);
+    await harness.clock.advance(3500);
+    assert.equal(harness.getHook().feedback.visible, false);
+    assert.equal(harness.getHook().isAwake, true);
+    rec.emitResult('Infinity', true, items.length + 1);
+    await Promise.resolve();
+    assert.equal(
+      harness.getHook().feedback.visible,
+      true,
+      'Calling Infinity again while awake must re-show the listening overlay'
+    );
+    assert.equal(harness.getHook().feedback.type, 'listening');
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('transient start failures never silence the assistant for 30s and notify the user', async () => {
+  const commands = [];
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    autoStart: false,
+    hookProps: { isPlaying: true, onCommand: (action) => commands.push(action) }
+  });
+  try {
+    // Sessão morre antes do onstart repetidamente (not-allowed transitório
+    // pós-abort/restart no Chrome): backoff não pode escalar até 30s mudo.
+    for (let round = 0; round < 5; round++) {
+      const rec = harness.instances[harness.instances.length - 1];
+      rec.emitError('not-allowed');
+      rec.emitEnd();
+      if (round === 2) {
+        await Promise.resolve();
+        assert.equal(harness.getHook().feedback.visible, true, '3rd failure must surface feedback, not silence');
+        assert.equal(harness.getHook().feedback.type, 'error');
+      }
+      await harness.clock.advance(2100);
+      assert.ok(
+        harness.instances.length >= round + 2,
+        `round ${round}: a new session must start within ~2s, instances=${harness.instances.length}`
+      );
+    }
+    // Recuperou: onstart + wake volta a funcionar na hora.
+    const rec = harness.instances[harness.instances.length - 1];
+    rec.onstart({});
+    await Promise.resolve();
+    rec.emitResult('Infinity pausar', true, 0);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['PAUSE']);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('desktop STT cooldown (401) after network switch falls back to native instead of dying silent', async () => {
+  const commands = [];
+  let activeProcessor = null;
+  class MockAudioContext {
+    constructor() {
+      this.sampleRate = 48000;
+      this.state = 'running';
+      this.destination = {};
+    }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() {
+      activeProcessor = { onaudioprocess: null, connect() {}, disconnect() {} };
+      return activeProcessor;
+    }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+    async close() { this.state = 'closed'; }
+  }
+  const harness = await createVoiceHookHarness({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    AudioContext: MockAudioContext,
+    fetch: async () => ({
+      ok: false,
+      status: 401,
+      headers: { get: () => null },
+      async json() { return { success: false, alternatives: [] }; }
+    }),
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: { isPlaying: true, onCommand: (action) => commands.push(action) }
+  });
+  try {
+    // 2 erros de rede sem resultado trocam pro motor WebAudio.
+    harness.instances[0].emitError('network');
+    harness.instances[0].emitEnd();
+    await harness.clock.advance(1100);
+    assert.equal(harness.instances.length, 2);
+    harness.instances[1].emitError('network');
+    harness.instances[1].emitEnd();
+    await harness.clock.advance(300);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    assert.ok(activeProcessor?.onaudioprocess, 'WebAudio engine must be active after 2 network errors');
+
+    // Fala uma utterance: STT responde 401 (cooldown). No desktop com Web
+    // Speech nativa, isso não pode prender o assistente no cooldown mudo.
+    const feed = (amp, count) => {
+      const buf = new Float32Array(4096);
+      buf.fill(amp);
+      for (let i = 0; i < count; i++) {
+        activeProcessor.onaudioprocess({ inputBuffer: { getChannelData: () => buf } });
+      }
+    };
+    feed(0.002, 3);
+    feed(0.08, 4);
+    feed(0.002, 5);
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+    await harness.clock.advance(600);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    assert.ok(
+      harness.instances.length >= 3,
+      `STT 401 cooldown must return to native SpeechRecognition, instances=${harness.instances.length}`
+    );
+    const rec = harness.instances[harness.instances.length - 1];
+    rec.emitResult('Infinity pausar', true, 0);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['PAUSE']);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('mic button click never disables the assistant while awake (context menu toggles)', () => {
+  const topBarSource = fs.readFileSync(path.join(root, 'src/components/player/SkinTopBar.tsx'), 'utf8');
+  const clickBlock = topBarSource.match(/onClick=\{\(e\) => \{([\s\S]*?)\}\}\s*onContextMenu/);
+  assert.ok(clickBlock, 'voice button onClick block must exist');
+  assert.match(clickBlock[1], /triggerPushToTalk\(\)/, 'click must (re)trigger listening');
+  assert.doesNotMatch(
+    clickBlock[1],
+    /toggleContinuousMode/,
+    'clicking the mic while awake must not turn the assistant off'
+  );
+  assert.match(
+    topBarSource,
+    /onContextMenu=\{\(e\) => \{[\s\S]*?toggleContinuousMode\(\);/,
+    'context menu / long-press remains the explicit on/off toggle'
+  );
+});
+
+test('rapid sequence 2/3/5x: push-to-talk, direct commands, wake during speech, overlay reopen, error recovery', async () => {
+  const commands = [];
+  let wakeCalls = 0;
+  let expiredCalls = 0;
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: {
+      isPlaying: true,
+      onWakeWordDetected: () => { wakeCalls++; },
+      onWakeExpired: () => { expiredCalls++; },
+      onCommand: (action) => commands.push(action)
+    }
+  });
+  try {
+    const rec = harness.instances[0];
+    // Acionamento rápido 5x seguidas (clique no mic): uma sessão só,
+    // overlay sempre visível, assistente nunca desliga nem trava.
+    for (let i = 0; i < 5; i++) {
+      await harness.getHook().triggerPushToTalk();
+      await Promise.resolve();
+      assert.equal(harness.getHook().isAwake, true, `trigger ${i + 1}: awake`);
+      assert.equal(harness.getHook().feedback.visible, true, `trigger ${i + 1}: overlay visible`);
+      assert.equal(harness.getHook().isContinuous, true, `trigger ${i + 1}: still continuous`);
+      await harness.clock.advance(300);
+    }
+    assert.equal(harness.instances.length, 1, 'rapid triggers must reuse the healthy session');
+
+    // Comando direto (sem wake, já acordado) 3x rápido, ações distintas.
+    rec.emitResult('pausar', true, 0);
+    await Promise.resolve();
+    await harness.getHook().triggerPushToTalk();
+    rec.emitResult('aumentar volume', true, 1);
+    await Promise.resolve();
+    await harness.getHook().triggerPushToTalk();
+    rec.emitResult('diminuir volume', true, 2);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['PAUSE', 'VOLUME_UP', 'VOLUME_DOWN']);
+    assert.equal(harness.getHook().feedback.visible, true);
+    const feedbackIdAfterDirect = harness.getHook().feedback.id;
+    assert.ok(feedbackIdAfterDirect > 1, 'each feedback must carry a new id so the animation remounts/replays');
+
+    // Timeout da janela awake: overlay fecha, onWakeExpired dispara.
+    await harness.getHook().triggerPushToTalk();
+    await harness.clock.advance(6500);
+    assert.equal(harness.getHook().isAwake, false, 'awake window must expire');
+    assert.equal(harness.getHook().feedback.visible, false, 'overlay closes after timeout');
+    assert.ok(expiredCalls >= 1, 'awake timeout must fire onWakeExpired');
+
+    // Wake durante a fala: interim acorda e mostra overlay, final executa.
+    rec.emitResult('Infinity', false, 3);
+    await Promise.resolve();
+    assert.equal(harness.getHook().isAwake, true);
+    assert.equal(harness.getHook().feedback.visible, true, 'overlay reopens on wake during speech');
+    assert.ok(harness.getHook().feedback.id > feedbackIdAfterDirect, 'reopened overlay is a fresh animation');
+    rec.emitResult('Infinity pausar', true, 3);
+    await Promise.resolve();
+    assert.equal(commands[commands.length - 1], 'PAUSE');
+
+    // Sequência rápida pós-PLAY: chamar Infinity logo depois de "continua"
+    // executa E mostra o overlay (cooldown anti-eco não pode comer a animação).
+    rec.emitResult('Infinity continua', true, 4);
+    await Promise.resolve();
+    assert.equal(commands[commands.length - 1], 'PLAY');
+    await harness.clock.advance(400); // dentro do cooldown pós-play de 2,2s
+    rec.emitResult('Infinity pausar', true, 5);
+    await Promise.resolve();
+    assert.equal(commands[commands.length - 1], 'PAUSE', 'rapid wake+command after PLAY must execute');
+    assert.equal(harness.getHook().feedback.visible, true, 'rapid wake after PLAY must show overlay/animation');
+
+    // Erro/timeout no meio da sequência: sessão renasce e wake volta.
+    rec.emitError('no-speech');
+    rec.emitEnd();
+    await harness.clock.advance(400);
+    const rec2 = harness.instances[harness.instances.length - 1];
+    assert.notEqual(rec2, rec, 'session must restart after error/end');
+    rec2.emitResult('Infinity aumentar volume', true, 0);
+    await Promise.resolve();
+    assert.equal(commands[commands.length - 1], 'VOLUME_UP');
+    assert.ok(wakeCalls >= 2);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('executed command overlay closes once: echo interim and session-restart re-emit do not reopen ghost listening', async () => {
+  const commands = [];
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: { isPlaying: true, onCommand: (action) => commands.push(action) }
+  });
+  try {
+    const rec = harness.instances[0];
+    rec.emitResult('Infinity aumentar volume', true, 0);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['VOLUME_UP']);
+    assert.equal(harness.getHook().isAwake, false);
+    assert.equal(harness.getHook().feedback.type, 'success');
+    const successId = harness.getHook().feedback.id;
+
+    // Eco/re-emissão interim da mesma fala logo depois: não reabre escuta.
+    await harness.clock.advance(800);
+    rec.emitResult('Infinity aumentar volume', false, 1);
+    await Promise.resolve();
+    assert.equal(harness.getHook().isAwake, false, 'echo interim must not reopen ghost listening');
+    assert.equal(harness.getHook().feedback.type, 'success', 'success overlay must not flip back to listening');
+    assert.equal(harness.getHook().feedback.id, successId, 'no new overlay animation for the echo');
+
+    // Overlay de sucesso fecha uma vez e fica fechado.
+    await harness.clock.advance(1600);
+    assert.equal(harness.getHook().feedback.visible, false, 'overlay must close after success');
+    await harness.clock.advance(6000);
+    assert.equal(harness.getHook().feedback.visible, false, 'overlay must stay closed');
+    assert.equal(harness.getHook().isAwake, false);
+    assert.deepEqual(commands, ['VOLUME_UP'], 'echo must not execute the command again');
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('continuous restart re-emitting last command is echo; intentional repeat later still works', async () => {
+  const commands = [];
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: { isPlaying: true, onCommand: (action) => commands.push(action) }
+  });
+  try {
+    const rec = harness.instances[0];
+    rec.emitResult('Infinity aumentar volume', true, 0);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['VOLUME_UP']);
+
+    // Sessão contínua reinicia (onend -> nova sessão) e re-emite a mesma
+    // frase final: é eco do restart, não comando novo.
+    await harness.clock.advance(2000);
+    rec.emitEnd();
+    await harness.clock.advance(400);
+    const rec2 = harness.instances[harness.instances.length - 1];
+    assert.notEqual(rec2, rec);
+    rec2.emitResult('Infinity aumentar volume', true, 0);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['VOLUME_UP'], 'restart echo must not execute again');
+    assert.equal(harness.getHook().isAwake, false, 'restart echo must not reopen listening');
+
+    // Repetição intencional depois da janela de eco funciona normal.
+    await harness.clock.advance(4000);
+    rec2.emitResult('Infinity aumentar volume', true, 1);
+    await Promise.resolve();
+    assert.deepEqual(commands, ['VOLUME_UP', 'VOLUME_UP']);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test('film dialogue interim cannot renew awake window forever: overlay eventually closes', async () => {
+  let expiredCalls = 0;
+  const harness = await createVoiceHookHarness({
+    initialStorage: {
+      playinfinity_mic_permission: 'granted',
+      playinfinity_voice_continuous: 'true'
+    },
+    hookProps: {
+      isPlaying: true,
+      onWakeExpired: () => { expiredCalls++; },
+      onCommand: () => {}
+    }
+  });
+  try {
+    const rec = harness.instances[0];
+    rec.emitResult('Infinity', false, 0);
+    await Promise.resolve();
+    assert.equal(harness.getHook().isAwake, true);
+    // Diálogo do filme gerando interim contínuo sem comando: a janela
+    // awake não pode renovar para sempre com a animação na tela.
+    for (let i = 1; i <= 16; i++) {
+      await harness.clock.advance(1000);
+      rec.emitResult(`dialogo do filme parte ${i}`, false, i);
+      await Promise.resolve();
+    }
+    assert.equal(harness.getHook().isAwake, false, 'awake window must expire during dialogue, not renew forever');
+    await harness.clock.advance(6000);
+    assert.equal(harness.getHook().feedback.visible, false, 'listening overlay must disappear');
+    assert.ok(expiredCalls >= 1);
   } finally {
     harness.unmount();
   }

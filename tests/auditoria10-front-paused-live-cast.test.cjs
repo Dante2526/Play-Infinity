@@ -38,6 +38,9 @@ test('item 3: pausa intencional pronta não é autoplay bloqueado nem fallback',
   assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, intentionalPausedReady: true }), true);
   assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, intentionalPausedReady: false }), false);
   assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: true, playbackConfirmed: false }), true);
+  // Renovação interna do wrapper (BYSE) também segura; sem ela, não.
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, renewing: true }), true);
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, renewing: false }), false);
 });
 
 test('item 3: modal libera visibilidade no pausado-pronto sem fingir playback', () => {
@@ -51,8 +54,18 @@ test('item 3: modal libera visibilidade no pausado-pronto sem fingir playback', 
   // Overlay e skin enxergam o pausado-pronto (clique liberado).
   assert.match(modal, /\(\(!playbackConfirmedRef\.current && !pausedReady\) \|\| !iframeVisible\)/);
   assert.match(modal, /!iframeVisible \|\| \(!playbackConfirmedRef\.current && !pausedReady\)/);
-  // Watchdog segura só com pausa intencional confirmada pronta.
-  assert.equal((modal.match(/intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\)/g) || []).length, 3);
+  // Watchdog segura só com pausa intencional confirmada pronta (ou
+  // renovação interna): os 3 timers (principal, graça +6s e
+  // sem-metadados) passam pelo MESMO helper holdWatchdog — uma única
+  // definição do critério, três pontos de guarda. Rearme de 5s só
+  // durante renewing (janela limitada; gesto/pausa não rearmam) e o
+  // cleanup do efeito cancela os rearmes pendentes.
+  assert.equal((modal.match(/intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\)/g) || []).length, 1);
+  assert.match(modal, /const holdWatchdog = \(rearm: \(\) => void\) => \{\s*\n\s*const renewing = Date\.now\(\) < renewingUntilRef\.current;\s*\n\s*if \(!shouldHoldStartupWatchdog\(\{ awaitingGesture: awaitingGestureRef\.current, playbackConfirmed: playbackConfirmedRef\.current, intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\), renewing \}\)\) return false;\s*\n\s*if \(renewing\) rearmTimers\.push\(setTimeout\(rearm, 5000\)\);\s*\n\s*return true;\s*\n\s*\};/);
+  for (const timer of ['fireMainWatchdog', 'fireGrace', 'fireFastMeta']) {
+    assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) return;`), `${timer} guardado pelo holdWatchdog`);
+  }
+  assert.match(modal, /for \(const rearmTimer of rearmTimers\) clearTimeout\(rearmTimer\);/);
   // Metadata não autoplaya com pausa intencional; gesto suprimido.
   assert.match(modal, /if \(intentionalPause\) \{\s*\n\s*const target = isOfflineMediaRef\.current \? window/);
   assert.match(modal, /intentionalPause: intentionalPause \|\| pausedReadyRef\.current/);

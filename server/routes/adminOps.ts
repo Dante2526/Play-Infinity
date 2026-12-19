@@ -12,6 +12,7 @@ import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalS
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
+import { listAllReferralCredits, revokeReferralCreditById } from "../services/referralDiscount";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
 import { readTextWithCap } from "../utils/httpSecurity";
@@ -1964,5 +1965,47 @@ adminOpsRouter.post("/sentinel/test-push", async (_req: Request, res: Response) 
     res.json({ success: true, sentCount: count });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/**
+ * Descontos de indicação: quem ganhou R$ 2, de qual indicado, vigência e
+ * estado (pendente/aplicado/usado/revogado). Protegido por requireAdminAuth
+ * (app.use("/api/admin", requireAdminAuth) no server.ts).
+ */
+adminOpsRouter.get("/referral-credits", async (_req: Request, res: Response) => {
+  try {
+    const db = getAdminDb();
+    if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
+    const credits = await listAllReferralCredits(db, 500);
+    const summary = {
+      total: credits.length,
+      pending: credits.filter((c) => c.status === "pending").length,
+      applied: credits.filter((c) => c.status === "applied").length,
+      used: credits.filter((c) => c.status === "used").length,
+      revoked: credits.filter((c) => c.status === "revoked").length,
+      notApplicable: credits.filter((c) => c.status === "not_applicable").length,
+    };
+    return res.json({ success: true, credits, summary });
+  } catch (err: any) {
+    console.error("[AdminOps] Erro ao listar créditos de indicação:", err);
+    return res.status(500).json({ success: false, error: "Não foi possível listar os descontos de indicação." });
+  }
+});
+
+adminOpsRouter.post("/referral-credits/:creditId/revoke", async (req: Request, res: Response) => {
+  try {
+    const db = getAdminDb();
+    if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
+    const creditId = String(req.params.creditId || "");
+    if (!/^[a-zA-Z0-9_-]+$/.test(creditId)) {
+      return res.status(400).json({ success: false, error: "Crédito inválido." });
+    }
+    const result = await revokeReferralCreditById(db, creditId);
+    if (!result.ok) return res.status(400).json({ success: false, error: result.error });
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.error("[AdminOps] Erro ao revogar crédito de indicação:", err);
+    return res.status(500).json({ success: false, error: "Não foi possível revogar o desconto agora." });
   }
 });

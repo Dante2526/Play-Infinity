@@ -2,6 +2,8 @@ import React, { useRef, useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2, Info } from "lucide-react";
 import { resizeTmdbImageUrl } from "../utils/tmdbImage";
+import { getAudioHint, getAudioHintVersion, subscribeAudioHints } from "../utils/mediaUtils";
+import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 
 // ---------------------------------------------------------------------------
 // Regras de retomada das superfícies (card/hero/detalhes/busca/
@@ -396,6 +398,8 @@ function ContinueWatchingRowInner({
 }: ContinueWatchingRowProps) {
   // Entrada animada só na primeira montagem com itens: sync/remoção
   // depois não refaz o stagger nos cards que sobraram (idx muda).
+  // Selo de áudio confirmado chega fora das props (snapshot/batch).
+  React.useSyncExternalStore(subscribeAudioHints, getAudioHintVersion, getAudioHintVersion);
   const [animateEntrance, setAnimateEntrance] = useState(true);
   const entranceStartedRef = useRef(false);
   const hasItems = items.length > 0;
@@ -827,6 +831,19 @@ function ContinueWatchingRowInner({
               onError={(e) => onPosterError(e, item.backdropUrl)}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent pointer-events-none" />
+
+            {/* CAM/áudio na capa como nas outras fileiras: retomar sem
+                saber que é CAM/legendado era surpresa no play. */}
+            <div className="absolute top-2 left-2 z-20 flex flex-col items-start gap-1 pointer-events-none">
+              {item.isCam && (
+                <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[9px] tracking-wider uppercase shadow-md">CAM</span>
+              )}
+              {audioBadgeLabel(resolveAudioHint(getAudioHint(Number(item.tmdbId || item.id), item.mediaType || (item as any).type), (item as any).audioHint, (item as any).audioHintAt)) && (
+                <span className={`px-2 py-0.5 rounded font-black text-[9px] tracking-wider uppercase shadow-md ${audioBadgeLabel(resolveAudioHint(getAudioHint(Number(item.tmdbId || item.id), item.mediaType || (item as any).type), (item as any).audioHint, (item as any).audioHintAt)) === 'Dublado' ? 'bg-emerald-500/95 text-black' : 'bg-black/85 text-neutral-200 border border-white/10'}`}>
+                  {audioBadgeLabel(resolveAudioHint(getAudioHint(Number(item.tmdbId || item.id), item.mediaType || (item as any).type), (item as any).audioHint, (item as any).audioHintAt))}
+                </span>
+              )}
+            </div>
 
             {/* Menu do card (hitbox >= 44x44px): reassistir/marcar/remover */}
             <button

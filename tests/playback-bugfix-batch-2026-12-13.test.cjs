@@ -53,10 +53,26 @@ test('pool: orçamento estourado com cópia não medida não desce de camada', a
   assert.equal(await p.select(sources), null);
 });
 
-test('pool: teto total de cópias medidas atingido permite descer', async () => {
+test('pool: teto por chamada com cópia desconhecida é transitório; retry mede o resto e desce', async () => {
+  // Contrato novo (selectDetailed): teto atingido com dublada ainda
+  // desconhecida NÃO desce pra legendado — transitório, e o retry
+  // (inválidas penalizadas na ordenação) mede as restantes. Só com
+  // todas medidas/conhecidas inválidas desce — nunca transitório
+  // eterno com todas já medidas entre chamadas.
   const sources = [...dubbed(8), { fileId: 'leg1', source: 'vizer', audio: 'Legendado', _valid: true }];
-  const selected = await makePool(sources, { maxCandidatesTotal: 6 }).select(sources);
-  assert.equal(selected.fileId, 'leg1');
+  const p = makePool(sources, { maxCandidatesTotal: 6 });
+  assert.deepEqual(await p.selectDetailed(sources), { selected: null, transient: true });
+  assert.equal((await p.select(sources)).fileId, 'leg1');
+  // Dublada válida além do teto vence o legendado no retry.
+  const withValid = [...dubbed(8, 8), { fileId: 'leg1', source: 'vizer', audio: 'Legendado', _valid: true }];
+  const p2 = makePool(withValid, { maxCandidatesTotal: 6 });
+  assert.deepEqual(await p2.selectDetailed(withValid), { selected: null, transient: true });
+  assert.equal((await p2.select(withValid)).fileId, 'dub8');
+  // Sem camada abaixo: definitivo só depois de medir todas.
+  const deadOnly = dubbed(8);
+  const p3 = makePool(deadOnly, { maxCandidatesTotal: 6 });
+  assert.deepEqual(await p3.selectDetailed(deadOnly), { selected: null, transient: true });
+  assert.deepEqual(await p3.selectDetailed(deadOnly), { selected: null, transient: false });
 });
 
 // ── 12. Marcadores: parcial não vira cache definitivo ────────────────

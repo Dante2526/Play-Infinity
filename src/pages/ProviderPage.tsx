@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { useVoiceSearch } from "../hooks/useVoiceSearch";
 
-import { CatalogItem, checkIsCam, isMediaAvailable, WATCHPLAY_DORAMA_IDS, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAudioHint, subscribeAudioHints, getAudioHintVersion } from "../utils/mediaUtils";
+import { CatalogItem, isCamForItem, isMediaAvailable, WATCHPLAY_DORAMA_IDS, ensureRuntimeSnapshot, subscribeAvailabilitySnapshot, getAvailabilitySnapshotVersion, getAudioHint, subscribeAudioHints, getAudioHintVersion } from "../utils/mediaUtils";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { 
   searchMulti, 
@@ -68,6 +68,7 @@ import {
   normalizeGenreForType,
   hasGenreName,
   enrichItemsCertification,
+  localDateString,
   getTrailer,
   TrailerVideo
 } from "../services/tmdb";
@@ -207,7 +208,7 @@ export function ProviderPage({
       if (sortBy !== 'first_air_date.desc') setSortBy('first_air_date.desc');
       if (filterType !== 'series') setFilterType('series');
     }
-    const today = new Date().toISOString().split('T')[0];
+    const today = localDateString();
     const isReleases = effectiveSort === 'first_air_date.desc';
     const moviesSortBy = isReleases ? 'primary_release_date.desc' : effectiveSort;
     const genreId = effectiveGenre !== 'all' ? getGenreIdByName(effectiveGenre) : undefined;
@@ -267,7 +268,7 @@ export function ProviderPage({
         const items = await applyKidsGate((res.results || [])
           .filter((s: TMDBItem) => hasTmdbArtwork(s) && (s.name || s.title) && isMediaAvailable({ id: s.id, title: s.name || s.title, type: 'series' }))
           .map((s: TMDBItem) => mapProviderTmdbItem(s, 'series')));
-        return { items, totalPages: res.total_pages, totalResults: res.total_results, failed: !res.total_pages };
+        return { items, totalPages: res.total_pages, totalResults: res.total_results, failed: res.failed || !res.total_pages };
       }
       // Todos: Romance não existe em TV — só filmes contribuem, em vez
       // de série filtrada por gênero impossível (grade só de filme
@@ -290,7 +291,7 @@ export function ProviderPage({
         items,
         totalPages: Math.max(seriesRes?.total_pages || 0, moviesRes.total_pages || 0),
         totalResults: (seriesRes?.total_results || 0) + (moviesRes.total_results || 0),
-        failed: (!seriesRes?.total_pages && !romanceOnlyMovies) || !moviesRes.total_pages,
+        failed: seriesRes?.failed || (!seriesRes?.total_pages && !romanceOnlyMovies) || !moviesRes.total_pages,
       };
     };
 
@@ -528,7 +529,7 @@ export function ProviderPage({
                   {/* Badge nota, CAM e Tipo */}
                   <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
                     <div className="flex items-center gap-1.5">
-                      {checkIsCam(item.title, item.quality) && (
+                      {isCamForItem(item) && (
                         <span className="px-2 py-0.5 rounded bg-amber-500 text-black font-black text-[10px] tracking-wider uppercase shadow-md">
                           CAM
                         </span>
@@ -564,7 +565,7 @@ export function ProviderPage({
                           1, 
                           1, 
                           item.quality, 
-                          checkIsCam(item.title, item.quality),
+                          isCamForItem(item),
                           undefined,
                           false,
                           item.imageUrl,
