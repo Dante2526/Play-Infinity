@@ -77,7 +77,41 @@ export function downloadRetryDelayMs(attempt: number): number {
  *  arquivo inválido, sem espaço: esses encerram com estado honesto). */
 export function isRetryableDownloadError(err: unknown): boolean {
   const name = (err as any)?.name;
-  return name === "DownloadStallError" || name === "AbortError" || name === "TypeError";
+  const status = Number((err as any)?.status) || 0;
+  return name === "DownloadStallError" || name === "AbortError" || name === "TypeError" ||
+    name === "DownloadHttpError" && (status === 408 || status === 425 || status === 429 || status >= 500);
+}
+
+/** Rótulo da retomada só afirma o que a evidência prova: "rede lenta"
+ *  apenas após stall sem bytes; queda/servidor têm nome próprio. */
+export function downloadRetryLabel(err: unknown): string {
+  const name = (err as any)?.name;
+  const status = Number((err as any)?.status) || 0;
+  if (name === "DownloadStallError") return "Rede lenta — aguardando para retomar…";
+  if (name === "AbortError") return "Servidor não respondeu — aguardando para retomar…";
+  if (name === "DownloadHttpError") return `Servidor respondeu ${status || "erro"} — aguardando para retomar…`;
+  return "Conexão interrompida — aguardando para retomar…";
+}
+
+export type ActiveDownloadStatus = "queued" | "starting" | "downloading" | "external" | "completed" | "error";
+
+/** Transferência/fila viva: navegar, fechar aviso ou clicar de novo
+ *  nunca reinicia nem apaga este estado. */
+export function isDownloadInFlight(status: ActiveDownloadStatus | undefined): boolean {
+  return status === "queued" || status === "starting" || status === "downloading" || status === "external";
+}
+
+export function shouldReuseActiveDownload(
+  status: ActiveDownloadStatus | undefined,
+  internalRetry = false,
+): boolean {
+  return !internalRetry && isDownloadInFlight(status);
+}
+
+/** Card flutuante é só aviso fora da página de downloads; dentro dela
+ *  quem mostra o estado é o card do item (um card só). */
+export function shouldShowFloatingDownload(viewType: string, dismissed: boolean): boolean {
+  return !dismissed && viewType !== "downloads" && viewType !== "admin" && viewType !== "privacy";
 }
 
 /** Id canônico do download de um título/episódio (mesmo formato do histórico). */
@@ -542,7 +576,7 @@ export function removeDownloadFromHistory(
       activeCtrl.abort();
       activeDownloadControllers.delete(id);
     }
-    dismissActiveDownload(id);
+    removeActiveDownload(id);
     // Exclusão manual é lembrada: smart/viagem automáticos não rebaixam.
     // Remoção automática (assistido/expirado) passa manual:false.
     if (options?.manual !== false) rememberDownloadExclusion(id);
@@ -577,6 +611,7 @@ export function clearDownloadHistory(): void {
     }
     activeDownloadControllers.clear();
     activeDownloads.clear();
+    dismissedFloatingDownloads.clear();
     publishActiveDownloads();
     safeLocalStorage.removeItem(DOWNLOAD_HISTORY_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: [] }));
@@ -752,17 +787,25 @@ export interface ActiveDownload {
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
   progress: number;
+  /** false quando o servidor não declarou tamanho: barra indeterminada,
+   *  nunca 0% fingido com bytes já chegando. */
+  progressKnown?: boolean;
+  bytesReceived?: number;
+  totalBytes?: number;
   speed: string;
   /** queued = esperando slot do limitador (progresso 0, honesto);
    *  external = download do navegador/SO (sem progresso conhecido,
    *  nunca "concluído" fingido). */
-  status: "queued" | "starting" | "downloading" | "external" | "completed" | "error";
+  status: ActiveDownloadStatus;
 }
 
 // Vários downloads coexistem: o segundo não apaga o progresso do
 // primeiro nem finge andamento enquanto espera o slot.
 const activeDownloads = new Map<string, ActiveDownload>();
 let currentActiveDownload: ActiveDownload | null = null;
+// Fechar o aviso flutuante ≠ cancelar/apagar o download: só esconde o
+// widget. O estado ativo segue vivo p/ página/reconciliação/retry.
+const dismissedFloatingDownloads = new Set<string>();
 const activeDownloadControllers = new Map<string, AbortController>();
 // Geração por id: cada trigger/remove/clear incrementa. Só a geração
 // vigente pode gravar metadados, marcar pronto ou apagar o blob — uma
@@ -805,7 +848,7 @@ function publishActiveDownloads(): void {
     null;
   try {
     window.dispatchEvent(new CustomEvent("playinfinity:active_download_update", {
-      detail: currentActiveDownload,
+      detail: getFloatingActiveDownload(),
     }));
   } catch {}
 }
@@ -818,14 +861,27 @@ export function getActiveDownloads(): ActiveDownload[] {
   return [...activeDownloads.values()];
 }
 
+/** O que o widget flutuante pode mostrar (respeita o X do aviso). */
+export function getFloatingActiveDownload(): ActiveDownload | null {
+  const all = [...activeDownloads.values()].filter((d) => !dismissedFloatingDownloads.has(d.id));
+  return all.find((d) => d.status === "downloading" || d.status === "starting") ||
+    all.find((d) => d.status === "queued" || d.status === "external") ||
+    all[0] ||
+    null;
+}
+
+/** Fecha só o aviso flutuante. Download, fila, retry e card da página
+ *  continuam exatamente como estavam. */
 export function dismissActiveDownload(id?: string): void {
-  if (id) {
-    activeDownloads.delete(id);
-  } else if (currentActiveDownload) {
-    activeDownloads.delete(currentActiveDownload.id);
-  } else {
-    activeDownloads.clear();
-  }
+  const targetId = id || getFloatingActiveDownload()?.id;
+  if (targetId) dismissedFloatingDownloads.add(targetId);
+  publishActiveDownloads();
+}
+
+/** Remove o estado ativo de verdade (cancelar/remover/concluir o aviso). */
+function removeActiveDownload(id: string): void {
+  activeDownloads.delete(id);
+  dismissedFloatingDownloads.delete(id);
   publishActiveDownloads();
 }
 
@@ -844,10 +900,15 @@ function updateActiveDownload(id: string, patch: Partial<ActiveDownload>): void 
 export function startActiveDownloadProgress(
   item: Omit<ActiveDownload, "progress" | "speed" | "status">,
   initialStatus: "queued" | "external" = "queued",
+  options?: { preserveDismissed?: boolean },
 ) {
+  if (!options?.preserveDismissed) dismissedFloatingDownloads.delete(item.id);
   activeDownloads.set(item.id, {
     ...item,
     progress: 0,
+    progressKnown: false,
+    bytesReceived: 0,
+    totalBytes: 0,
     speed: initialStatus === "external"
       ? "Download iniciado no navegador"
       : "Aguardando na fila…",
@@ -859,7 +920,7 @@ export function startActiveDownloadProgress(
     // ter afirmado 100%.
     setTimeout(() => {
       if (activeDownloads.get(item.id)?.status === "external") {
-        dismissActiveDownload(item.id);
+        removeActiveDownload(item.id);
       }
     }, 8000);
   }
@@ -881,7 +942,7 @@ export function cancelActiveDownload(id: string): boolean {
     activeDownloadControllers.delete(id);
   }
   activeDownloadBytes.delete(id);
-  dismissActiveDownload(id);
+  removeActiveDownload(id);
   const history = getDownloadHistory();
   const idx = history.findIndex((h) => h.id === id);
   if (idx >= 0 && !history[idx].hasOfflineBlob) {
@@ -1104,6 +1165,18 @@ export function triggerDirectDownload(
       || readActiveProfileId()
     : undefined;
 
+  // Clique repetido/retomar com transferência viva reaproveita o mesmo
+  // download: nunca aborta a geração atual nem duplica card/estado.
+  // A retomada interna pós-stall é a única exceção (ela É a continuação).
+  if (meta) {
+    const existingId = meta.type === "movie"
+      ? `movie:${meta.tmdbId}`
+      : `tv:${meta.tmdbId}:${meta.season || 1}:${meta.episode || 1}`;
+    if (shouldReuseActiveDownload(activeDownloads.get(existingId)?.status, (meta.stallRetryAttempt || 0) > 0)) {
+      return true;
+    }
+  }
+
   if (!isNative) {
     // 🌐 AMBIENTE WEB / NAVEGADOR (inclui TV): download real do .mp4
     // p/ o SO. O <a> não manda header, então primeiro pede o ticket
@@ -1222,7 +1295,7 @@ export function triggerDirectDownload(
       profileId: ownerProfileId,
       isAnime: meta.isAnime,
       audio: meta.audio
-    }, "queued");
+    }, "queued", { preserveDismissed: (meta.stallRetryAttempt || 0) > 0 });
 
     // Cancela eventual download anterior do mesmo item e abre uma
     // geração nova: só ela pode gravar/marcar/apagar este id daqui em
@@ -1242,7 +1315,7 @@ export function triggerDirectDownload(
       if (downloadGenerations.get(id) !== generation) return;
       updateActiveDownload(id, { status: "error", speed: reasonLabel, progress: 0 });
       setTimeout(() => {
-        if (activeDownloads.get(id)?.status === "error") dismissActiveDownload(id);
+        if (activeDownloads.get(id)?.status === "error") removeActiveDownload(id);
       }, 8000);
       // Remove registro quebrado que nunca concluiu blob offline para não
       // ficar preso em "Preparando offline...". Se já havia offline válido
@@ -1260,6 +1333,22 @@ export function triggerDirectDownload(
           window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: filtered }));
         }
       }
+    };
+
+    // Retomada automática única p/ stall/queda/servidor transitório:
+    // mantém registro+card, agenda com backoff e nunca ressuscita após
+    // cancelar/remover (geração muda) nem após fechar o aviso flutuante.
+    const scheduleRetry = (err: unknown): boolean => {
+      const attempt = meta.stallRetryAttempt || 0;
+      if (!isRetryableDownloadError(err) || attempt >= DOWNLOAD_STALL_MAX_RETRIES) return false;
+      updateActiveDownload(id, { status: "queued", speed: downloadRetryLabel(err) });
+      setTimeout(() => {
+        if (downloadGenerations.get(id) !== generation) return;
+        const active = activeDownloads.get(id);
+        if (!active || active.status === "completed" || active.status === "error") return;
+        triggerDirectDownload(url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
+      }, downloadRetryDelayMs(attempt));
+      return true;
     };
 
     // fetch + save blob no IndexedDB/Filesystem pra reprodução offline
@@ -1284,6 +1373,9 @@ export function triggerDirectDownload(
         if (!isCurrent()) return;
         if (authorized.ok === false) {
           console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
+          // Sem conexão p/ confirmar plano não é falha definitiva nem
+          // "rede lenta": aguarda e retoma sozinho.
+          if (authorized.code === "NETWORK" && scheduleRetry({ name: "TypeError" })) return;
           markDownloadFailed(downloadAuthorizationErrorLabel(authorized.code));
           return;
         }
@@ -1302,6 +1394,11 @@ export function triggerDirectDownload(
         if (!isCurrent()) return;
         if (!response.ok) {
           console.warn(`[downloadService] Fetch do blob falhou: HTTP ${response.status}`);
+          const httpError = Object.assign(new Error(`HTTP ${response.status}`), {
+            name: "DownloadHttpError",
+            status: response.status,
+          });
+          if (scheduleRetry(httpError)) return;
           markDownloadFailed(`Erro HTTP ${response.status}`);
           return;
         }
@@ -1313,6 +1410,10 @@ export function triggerDirectDownload(
           : parseInt(response.headers.get("Content-Length") || "0", 10);
         const contentType = response.headers.get("Content-Type");
         const targetFileName = fileName || `${meta.title}.mp4`;
+        updateActiveDownload(id, {
+          totalBytes: contentLength,
+          progressKnown: contentLength > 0,
+        });
         console.log(`[downloadService] Tamanho total: ${contentLength > 0 ? (contentLength / 1024 / 1024).toFixed(1) + "MB" : "desconhecido"}`);
 
         // Pré-checagens ANTES de ler chunks: espaço livre conhecido e
@@ -1396,9 +1497,9 @@ export function triggerDirectDownload(
           if (!committed || !isCurrent()) return;
           console.log(`[downloadService] Blob offline salvo: ${(blob.size / 1024 / 1024).toFixed(1)}MB pra id=${id}`);
           markOfflineBlobReady(id, blob.size, generation);
-          updateActiveDownload(id, { progress: 100, status: "completed", speed: "Concluído" });
+          updateActiveDownload(id, { progress: 100, progressKnown: true, bytesReceived: blob.size, totalBytes: blob.size, status: "completed", speed: "Concluído" });
           setTimeout(() => {
-            if (activeDownloads.get(id)?.status === "completed") dismissActiveDownload(id);
+            if (activeDownloads.get(id)?.status === "completed") removeActiveDownload(id);
           }, 4500);
           // VTT PT-BR junto (best-effort, nunca derruba o vídeo).
           void saveOfflineSubtitleFor(meta, id, generation, isCurrent);
@@ -1484,6 +1585,9 @@ export function triggerDirectDownload(
             if (isCurrent()) {
               updateActiveDownload(id, {
                 progress,
+                progressKnown: contentLength > 0,
+                bytesReceived: receivedLength,
+                totalBytes: contentLength,
                 speed: contentLength > 0 ? `${speedStr} • ${eta}` : `${speedStr} • ${(receivedLength / 1024 / 1024).toFixed(1)}MB`,
                 status: "downloading",
               });
@@ -1505,20 +1609,7 @@ export function triggerDirectDownload(
         // com a geração vigente = timeout de headers (cancelamento do
         // usuário bumpa a geração antes e cai no return acima; cancelar
         // durante a espera também bumpa e o timer não ressuscita).
-        const attempt = meta.stallRetryAttempt || 0;
-        if (isRetryableDownloadError(err) && attempt < DOWNLOAD_STALL_MAX_RETRIES) {
-          updateActiveDownload(id, {
-            status: "queued",
-            speed: "Rede lenta — aguardando para retomar…",
-          });
-          setTimeout(() => {
-            if (downloadGenerations.get(id) !== generation) return;
-            const active = activeDownloads.get(id);
-            if (!active || active.status === "completed" || active.status === "error") return;
-            triggerDirectDownload(url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
-          }, downloadRetryDelayMs(attempt));
-          return;
-        }
+        if (scheduleRetry(err)) return;
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
         markDownloadFailed(isRetryableDownloadError(err) ? "Conexão travou" : "Erro no download");
       } finally {

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { ArrowDownToLine, X, ExternalLink, CheckCircle2, Zap } from "lucide-react";
-import { getActiveDownload, dismissActiveDownload, ActiveDownload } from "../services/downloadService";
+import { getFloatingActiveDownload, dismissActiveDownload, ActiveDownload } from "../services/downloadService";
 import { BidirectionalProgressBar } from "./BidirectionalProgressBar";
 import { useKidsProfile } from "../hooks/useKidsProfile";
 import { isDownloadVisibleToProfile, readActiveProfileId } from "../services/profileScope";
@@ -11,7 +11,7 @@ interface FloatingDownloadWidgetProps {
 
 export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownloadWidgetProps) {
   const kidsProfile = useKidsProfile();
-  const [activeDownload, setActiveDownload] = useState<ActiveDownload | null>(() => getActiveDownload());
+  const [activeDownload, setActiveDownload] = useState<ActiveDownload | null>(() => getFloatingActiveDownload());
 
   useEffect(() => {
     const handleUpdate = (e: any) => {
@@ -93,14 +93,21 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
             segments={4}
             height="h-5"
             colorScheme="orange"
-            showPercentage={true}
+            showPercentage={activeDownload.progressKnown !== false || isCompleted}
             statusText={
               isError
                 ? "Falha ao baixar — tente novamente"
                 : isCompleted
                   ? "Download concluído"
-                  : "Iniciando transferência direta..."
+                  : activeDownload.status === "queued"
+                    ? activeDownload.speed
+                    : activeDownload.status === "starting"
+                      ? "Conectando…"
+                      : activeDownload.status === "external"
+                        ? "Download iniciado no navegador"
+                        : "Baixando…"
             }
+            indeterminate={!isCompleted && activeDownload.progressKnown === false && activeDownload.status === "downloading"}
           />
         </div>
 
@@ -109,8 +116,9 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
           <div className="mt-3 pt-2.5 border-t border-white/5 flex items-center justify-between">
             <button
               onClick={() => {
+                // Só navega: o download segue vivo e o card da página
+                // assume o estado (widget some na página de downloads).
                 onNavigateToDownloads();
-                dismissActiveDownload();
               }}
               className="text-xs text-orange-400 hover:text-orange-300 font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
             >
@@ -118,7 +126,7 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
             <span className="text-[10px] text-neutral-500 font-medium">
-              MixDrop Direct
+              Continua ao navegar
             </span>
           </div>
         )}

@@ -220,6 +220,11 @@ export function DownloadsPage({
     });
   }, [visibleHistory, typeFilter, searchQuery]);
 
+  // Um card só por download: ativo com item visível mora no card do
+  // item; o banner do topo é só p/ ativo fora do filtro/busca atual.
+  const filteredHistoryIds = new Set(filteredHistory.map(item => item.id));
+  const orphanActiveDownloads = visibleActiveDownloads.filter(d => !filteredHistoryIds.has(d.id));
+
   // Contagens para os badges
   const movieCount = useMemo(() => visibleHistory.filter(i => i.type === "movie").length, [visibleHistory]);
   const seriesCount = useMemo(() => visibleHistory.filter(i => i.type === "series").length, [visibleHistory]);
@@ -425,7 +430,7 @@ export function DownloadsPage({
         </div>
 
         {/* BANNER DE DOWNLOAD ATIVO COM A BARRA BIDIRECIONAL MULTISSEGMENTADA */}
-        {visibleActiveDownloads.map((visibleActiveDownload) => (
+        {orphanActiveDownloads.map((visibleActiveDownload) => (
           <div key={visibleActiveDownload.id} className="mb-8 p-5 sm:p-6 rounded-3xl bg-[#141414] border-2 border-orange-500/60 shadow-[0_10px_35px_rgba(249,115,22,0.2)] animate-in fade-in slide-in-from-top-4 duration-300">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
               <div className="flex items-center gap-3.5">
@@ -519,7 +524,8 @@ export function DownloadsPage({
               segments={4}
               height="h-7"
               colorScheme="orange"
-              showPercentage={false}
+              showPercentage={visibleActiveDownload.progressKnown !== false}
+              indeterminate={visibleActiveDownload.progressKnown === false && visibleActiveDownload.status === "downloading"}
               statusText={activeDownloadLabel(visibleActiveDownload)}
             />
           </div>
@@ -805,8 +811,8 @@ export function DownloadsPage({
 
                       {/* Detalhes do item */}
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/30 text-[9px] font-black uppercase">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <span className="px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/30 text-[9px] font-black uppercase shrink-0">
                             {item.type === "movie" ? "Filme" : `S${String(item.season || 1).padStart(2, "0")}E${String(item.episode || 1).padStart(2, "0")}`}
                           </span>
                           <span className="text-[11px] text-neutral-400 flex items-center gap-1">
@@ -827,7 +833,7 @@ export function DownloadsPage({
                           ) : isCurrentlyDownloading ? (
                             <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[9px] font-bold flex items-center gap-0.5 motion-safe:animate-pulse">
                               <Clock className="w-2.5 h-2.5" />
-                              Preparando offline...
+                              {itemActiveDownload ? activeDownloadLabel(itemActiveDownload) : "Preparando offline..."}
                             </span>
                           ) : (
                             <span className="px-1.5 py-0.5 rounded-full bg-red-500/10 text-red-300 border border-red-500/25 text-[9px] font-bold flex items-center gap-0.5">
@@ -860,11 +866,11 @@ export function DownloadsPage({
                     </div>
 
                     {/* Ações */}
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+                    <div className="grid grid-cols-2 gap-2 w-full min-w-0 sm:flex sm:flex-wrap sm:items-center sm:w-auto sm:shrink-0">
                       {/* Reproduzir direto (abre VideoPlayerModal com mixdrop do backend) */}
                       <button
                         onClick={() => handlePlay(item)}
-                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shadow-lg shadow-emerald-600/20"
+                        className="min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shadow-lg shadow-emerald-600/20"
                         title="Reproduzir agora"
                       >
                         <Play className="w-3.5 h-3.5" />
@@ -874,7 +880,7 @@ export function DownloadsPage({
                       {/* Modo viagem (7): fila offline com validade */}
                       <button
                         onClick={() => handleToggleTravel(item)}
-                        className={`px-4 py-2 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                        className={`min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 ${
                           visibleTravelQueue.some(q => q.id === item.id)
                             ? "bg-sky-600/25 text-sky-300 border-sky-500/40"
                             : "bg-white/5 hover:bg-sky-600/20 text-neutral-300 hover:text-sky-300 border-white/10"
@@ -890,7 +896,7 @@ export function DownloadsPage({
                         <button
                           onClick={() => void handleRetrySubtitle(item)}
                           disabled={retryingSubtitleId === item.id}
-                          className="px-4 py-2 rounded-xl bg-amber-600/15 hover:bg-amber-600/25 text-amber-300 border border-amber-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-60"
+                          className="min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl bg-amber-600/15 hover:bg-amber-600/25 text-amber-300 border border-amber-500/30 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-60"
                           title="Buscar só a legenda offline (sem re-baixar o vídeo)"
                         >
                           {retryingSubtitleId === item.id ? (
@@ -906,7 +912,7 @@ export function DownloadsPage({
                       <button
                         onClick={() => handleRedownload(item)}
                         disabled={isCurrentlyDownloading}
-                        className="px-4 py-2 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 hover:text-orange-300 border border-orange-500/30 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+                        className="min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-400 hover:text-orange-300 border border-orange-500/30 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
                         title={isNativeApp ? "Baixar novamente dentro do app (offline)" : "Baixar novamente o arquivo .mp4 no seu aparelho"}
                       >
                         {isCurrentlyDownloading ? (
@@ -926,7 +932,7 @@ export function DownloadsPage({
                       {/* Remover do Histórico */}
                       <button
                         onClick={() => handleRemoveDownload(item.id)}
-                        className="p-2 rounded-xl bg-white/5 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-white/5 hover:border-red-500/30 transition-all cursor-pointer"
+                        className="min-w-0 px-3 py-2.5 sm:p-2 rounded-xl bg-white/5 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-white/5 hover:border-red-500/30 transition-all cursor-pointer flex items-center justify-center"
                         title="Remover da lista"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -937,12 +943,32 @@ export function DownloadsPage({
                   {/* BARRA BIDIRECIONAL DENTRO DO CARD DO ITEM SE ELE ESTIVER BAIXANDO */}
                   {itemActiveDownload && (
                     <div className="pt-2 border-t border-white/5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <span className="text-[11px] text-neutral-400 flex items-center gap-1 min-w-0">
+                          <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="truncate">{itemActiveDownload.speed}</span>
+                        </span>
+                        {(itemActiveDownload.status === "queued" ||
+                          itemActiveDownload.status === "starting" ||
+                          itemActiveDownload.status === "downloading") && (
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            {itemActiveDownload.status === "queued" && (
+                              <>
+                                <button type="button" onClick={() => reorderQueuedDownload(itemActiveDownload.id, -1)} className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-neutral-300 border border-white/10 cursor-pointer" title="Subir na fila" aria-label={`Subir ${item.title} na fila`}><ArrowUp className="w-3.5 h-3.5" /></button>
+                                <button type="button" onClick={() => reorderQueuedDownload(itemActiveDownload.id, 1)} className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-neutral-300 border border-white/10 cursor-pointer" title="Descer na fila" aria-label={`Descer ${item.title} na fila`}><ArrowDown className="w-3.5 h-3.5" /></button>
+                              </>
+                            )}
+                            <button type="button" onClick={() => cancelActiveDownload(itemActiveDownload.id)} className="px-3 py-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/25 text-xs font-bold flex items-center gap-1 cursor-pointer" title="Cancelar download (o card fica para baixar de novo)"><X className="w-3.5 h-3.5" />Cancelar</button>
+                          </span>
+                        )}
+                      </div>
                       <BidirectionalProgressBar
                         progress={itemActiveDownload.progress}
                         segments={4}
                         height="h-5"
                         colorScheme="orange"
-                        showPercentage={itemActiveDownload.status === "downloading" || itemActiveDownload.status === "completed"}
+                        showPercentage={itemActiveDownload.progressKnown !== false && (itemActiveDownload.status === "downloading" || itemActiveDownload.status === "completed")}
+                        indeterminate={itemActiveDownload.progressKnown === false && itemActiveDownload.status === "downloading"}
                         statusText={activeDownloadLabel(itemActiveDownload)}
                       />
                     </div>

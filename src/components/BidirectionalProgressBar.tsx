@@ -30,6 +30,8 @@ interface BidirectionalProgressBarProps {
    * Estilo do contêiner: "orange" (fiel ao desenho do usuário) | "blue" | "emerald"
    */
   colorScheme?: "orange" | "blue" | "emerald";
+  /** Tamanho total desconhecido: movimento sem % inventado. */
+  indeterminate?: boolean;
 }
 
 /**
@@ -47,7 +49,8 @@ export function BidirectionalProgressBar({
   className = "",
   showPercentage = true,
   statusText,
-  colorScheme = "orange"
+  colorScheme = "orange",
+  indeterminate = false
 }: BidirectionalProgressBarProps) {
   // Limita o progresso entre 0 e 100
   const clampedProgress = Math.min(100, Math.max(0, progress));
@@ -95,7 +98,7 @@ export function BidirectionalProgressBar({
             ) : (
               <span className="text-neutral-300 flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
-                <span>{statusText || "Baixando em paralelo (alta velocidade)..."}</span>
+                <span>{statusText || "Baixando…"}</span>
               </span>
             )}
           </div>
@@ -133,11 +136,12 @@ export function BidirectionalProgressBar({
               <div
                 className={`h-full rounded-sm transition-all duration-150 ease-out ${schemeStyles.barBg} ${
                   isCompleted ? "rounded-none" : ""
-                }`}
+                } ${indeterminate ? "motion-safe:animate-pulse" : ""}`}
                 style={{
-                  // Se for 0%, exibe uma linha fina de 3.5px visível (o pausinho inicial do desenho)
-                  width: isZero ? "3.5px" : `${Math.max(widthPercent, 3)}%`,
-                  minWidth: isZero ? "3.5px" : undefined
+                  // 0% real = pausinho inicial; indeterminado = movimento
+                  // honesto sem fingir percentual.
+                  width: indeterminate ? "45%" : isZero ? "3.5px" : `${Math.max(widthPercent, 3)}%`,
+                  minWidth: !indeterminate && isZero ? "3.5px" : undefined
                 }}
               />
             </div>
@@ -154,10 +158,10 @@ export function BidirectionalProgressBar({
       <div className="flex items-center justify-between text-[10px] text-neutral-400 mt-1.5 px-1">
         <span className="flex items-center gap-1">
           <Sparkles className="w-3 h-3 text-orange-400" />
-          <span>{segments} pontos de download simultâneo (MixDrop Turbo)</span>
+          <span>Progresso real da transferência</span>
         </span>
         <span className="font-mono text-neutral-400">
-          {isCompleted ? "Download pronto" : "Expansão bidirecional ativa"}
+          {isCompleted ? "Download pronto" : indeterminate ? "Tamanho total não informado" : "Baixando no aparelho"}
         </span>
       </div>
     </div>

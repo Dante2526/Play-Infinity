@@ -2447,10 +2447,14 @@ export default function App() {
           <React.Suspense fallback={null}>
             <WhatsNewModal />
           </React.Suspense>
-          <React.Suspense fallback={null}>
-            <FloatingDownloadWidget onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
-            <TravelExpiryBanner onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
-          </React.Suspense>
+          {/* Na página de downloads o card do item é o único estado:
+              nada de popup flutuante duplicado sobre ele. */}
+          {viewState.type !== 'downloads' && (
+            <React.Suspense fallback={null}>
+              <FloatingDownloadWidget onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+              <TravelExpiryBanner onNavigateToDownloads={() => navigateTo({ type: 'downloads' })} />
+            </React.Suspense>
+          )}
         </>
       )}
 
