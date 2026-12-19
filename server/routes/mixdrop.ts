@@ -1289,10 +1289,22 @@ const router = Router();
   // Compartilhado entre emissão de ticket e o GET — mesma validação.
   const parseDownloadTarget = (
     rawUrl: string,
-  ): { fileId: string; host: string } | { error: string } => {
+  ): { provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; host: string; claimId: string } | { error: string } => {
     if (!rawUrl) return { error: "Parâmetro 'url' é obrigatório." };
+    // StreamTape é o servidor alternativo do download: alvo namespaced
+    // e ticket amarrado a `streamtape:<id>` (ticket MixDrop do mesmo
+    // id cru não vale p/ ele). Quem serve é a rota do StreamTape.
+    // Saimo Turbo (MP4 progressivo) também baixa: alvo namespaced,
+    // ticket amarrado ao alvo inteiro; quem serve é a rota do Saimo.
+    if (/^saimo:\d{1,10}:(?:movie:(?:dub|leg)|tv:\d{1,3}:\d{1,4}:(?:dub|leg))$/.test(rawUrl)) {
+      return { provider: "saimo", fileId: rawUrl, host: "saimo", claimId: rawUrl };
+    }
+    const streamtapeMatch = /^streamtape:([a-zA-Z0-9_-]{5,100})$/.exec(rawUrl);
+    if (streamtapeMatch) {
+      return { provider: "streamtape", fileId: streamtapeMatch[1], host: "streamtape.com", claimId: rawUrl };
+    }
     if (/^[a-zA-Z0-9_-]{5,40}$/.test(rawUrl) && !rawUrl.includes("/") && !rawUrl.includes(":")) {
-      return { fileId: rawUrl, host: "mxdrop.top" };
+      return { provider: "mixdrop", fileId: rawUrl, host: "mxdrop.top", claimId: rawUrl };
     }
     const safeCheck = validateSafeUrl(rawUrl);
     if (!safeCheck.valid || !safeCheck.parsedUrl) {
@@ -1306,7 +1318,7 @@ const router = Router();
     if (!fileMatch) {
       return { error: "ID de arquivo do MixDrop não encontrado na URL." };
     }
-    return { fileId: fileMatch[1], host: parsedHost };
+    return { provider: "mixdrop", fileId: fileMatch[1], host: parsedHost, claimId: fileMatch[1] };
   };
 
   // POST /api/download-ticket — trava do download NO SERVIDOR.
@@ -1327,7 +1339,7 @@ const router = Router();
       if ("error" in target) {
         return res.status(400).json({ success: false, code: "DOWNLOAD_TARGET_INVALID", error: target.error });
       }
-      const { ticket, expiresAt } = issueDownloadTicket(auth.uid, target.fileId);
+      const { ticket, expiresAt } = issueDownloadTicket(auth.uid, target.claimId);
       const downloadUrl =
         `/api/download?url=${encodeURIComponent(rawUrl)}` +
         `&filename=${encodeURIComponent(filename)}` +
@@ -1346,7 +1358,7 @@ const router = Router();
   // Mesmo IP que gerou o token da CDN mxcontent.net, evita 403 no navegador.
   // FECHADO: exige ticket válido p/ este arquivo ou Bearer de Plus
   // ativo/vitalício (downloadAccess) — fileId sozinho não baixa mais.
-  router.get("/api/download", async (req, res) => {
+  router.get("/api/download", async (req, res, next) => {
     try {
       const rawUrl = String(req.query.url || "").trim();
       const filename = String(req.query.filename || "video.mp4").trim();
@@ -1355,9 +1367,11 @@ const router = Router();
       if ("error" in target) {
         return res.status(400).send(target.error);
       }
-      const { fileId, host } = target;
+      const { fileId, host, claimId } = target;
+      // Alvo StreamTape é servido pela rota dele (mesmo ticket Plus).
+      if (target.provider === "streamtape") return next();
 
-      const auth = await authorizeDownloadRequest(req, fileId);
+      const auth = await authorizeDownloadRequest(req, claimId);
       if (auth.ok === false) {
         res.setHeader("Cache-Control", "no-store");
         return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
@@ -1376,7 +1390,9 @@ const router = Router();
       if (cached && cached.expiresAt > Date.now() + 60000) {
         videoUrl = cached.videoUrl;
       } else {
-        const fresh = (await resolveFreshMixdropToken(fileId, host)).token;
+        const fresh = (host === "mxdrop.top"
+          ? await resolveMixdropToken(fileId)
+          : await resolveFreshMixdropToken(fileId, host)).token;
         if (!fresh) {
           return res.status(502).send("Não foi possível desembalar os dados do player do MixDrop. Arquivo possivelmente deletado.");
         }
@@ -1416,17 +1432,30 @@ const router = Router();
       });
 
       try {
-        let upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
-
-        // Token pode ter nascido morto ou expirado na CDN: renova 1x antes de
-        // desistir (mesmo padrão do /api/md-proxy; sem isto um 403 devolvia 502
-        // direto, sem nenhuma chance de recuperação).
-        if (upstream.status === 401 || [403, 404, 410].includes(upstream.status)) {
-          void upstream.body?.cancel().catch(() => {});
+        // Token morto/expirado OU CDN transitória (429/5xx, reset):
+        // renova 1x com token fresco antes de devolver 502 — antes só
+        // 401/403/404/410 renovava e um 502 da CDN ia direto pro
+        // cliente, que repetia a mesma cópia em loop de retry.
+        const renewOnce = async (): Promise<boolean> => {
           if (mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) mixdropMemoryCache.delete(fileId);
-          const fresh = (await resolveFreshMixdropToken(fileId, host)).token;
-          if (fresh) {
-            videoUrl = fresh.videoUrl;
+          const fresh = (host === "mxdrop.top"
+            ? await resolveMixdropToken(fileId, true)
+            : await resolveFreshMixdropToken(fileId, host)).token;
+          if (!fresh) return false;
+          videoUrl = fresh.videoUrl;
+          return true;
+        };
+        let upstream: Response;
+        try {
+          upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+        } catch (fetchErr) {
+          if (res.writableEnded || controller.signal.aborted) throw fetchErr;
+          if (!(await renewOnce())) throw fetchErr;
+          upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+        }
+        if ([401, 403, 404, 410, 429, 500, 502, 503, 504].includes(upstream.status)) {
+          void upstream.body?.cancel().catch(() => {});
+          if (await renewOnce()) {
             upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
           }
         }

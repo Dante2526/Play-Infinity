@@ -197,6 +197,29 @@ test('CDN 403 persistente após renewal falha com 502 explícito (não fica pres
   assert.equal(cdnRequests.length, 2);
 });
 
+test('CDN 502 renova o token 1x e entrega do token novo (não devolve 502 direto)', async () => {
+  const renewedMediaUrl = 'https://video.mxcontent.net/v2/download-after-502.mp4?fixture=3';
+  let first = true;
+  global.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'mxdrop.top') {
+      embedRequests.push(String(url));
+      return new Response(packerFor(first ? mediaUrl : renewedMediaUrl));
+    }
+    if (parsed.hostname === 'video.mxcontent.net') {
+      cdnRequests.push(String(url));
+      if (parsed.pathname.includes('download-object')) { first = false; return new Response('bad gateway', { status: 502 }); }
+      return cdnResponse(media, 200, { 'content-length': String(media.length) });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const response = await nativeFetch(downloadUrl('dlCdn5028'));
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), media.toString());
+  assert.equal(embedRequests.length, 2, 'scrape inicial + renewal após o 502 da CDN');
+  assert.equal(cdnRequests.length, 2);
+});
+
 test('cache compartilhado: 2 downloads seguidos fazem 1 único scrape (TTL canônico de 10 min)', async () => {
   const first = await nativeFetch(downloadUrl('dlCacheShare7'));
   assert.equal(first.status, 200);

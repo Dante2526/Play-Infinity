@@ -11,6 +11,7 @@ import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, re
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { authorizeDownloadRequest } from "../services/downloadAccess";
 
 export const saimoRouter = Router();
 
@@ -1154,7 +1155,7 @@ saimoRouter.get("/api/saimo-proxy-iframe", handleSaimoProxyIframe);
  * cai naturalmente na outra família (o iframe tem a escada de retry que
  * troca o protocolo do lado do player quando isso acontece).
  */
-export async function handleSaimoStream(req: Request, res: Response): Promise<void | Response> {
+export async function handleSaimoStream(req: Request, res: Response, opts?: { mp4Only?: boolean }): Promise<void | Response> {
   const rawId = req.query.id;
   const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
   if (!params.ok) {
@@ -1191,10 +1192,14 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     ? legCandidates.filter((url) => !candidates.includes(url))
     : [];
 
-  const allowedCandidates = candidates.filter(isSaimoUrlAllowed);
-  const allowedLegFallback = legFallbackCandidates.filter(isSaimoUrlAllowed);
+  // Download: só MP4 progressivo vira arquivo; manifesto HLS servido
+  // como .mp4 seria arquivo quebrado. Sem MP4 = 502 honesto e o
+  // cliente rotaciona p/ outra fonte (MixDrop/StreamTape).
+  const downloadable = (url: string) => isSaimoUrlAllowed(url) && (!opts?.mp4Only || !isHlsSourceUrl(url));
+  const allowedCandidates = candidates.filter(downloadable);
+  const allowedLegFallback = legFallbackCandidates.filter(downloadable);
   if (!allowedCandidates.length) {
-    return res.status(404).send("No stream sources available");
+    return res.status(opts?.mp4Only ? 502 : 404).send(opts?.mp4Only ? "Saimo sem MP4 baixável para este título" : "No stream sources available");
   }
 
   // (a) HLS antes de MP4 por padrão: ABR + multi-áudio + legendas dos
@@ -1714,4 +1719,39 @@ export async function handleSaimoStream(req: Request, res: Response): Promise<vo
     }
   }
 }
-saimoRouter.get("/api/saimo-stream", handleSaimoStream);
+saimoRouter.get("/api/saimo-stream", (req, res) => handleSaimoStream(req, res));
+
+/** Alvo de download Saimo: `saimo:<tmdbId>:movie:<dub|leg>` ou
+ * `saimo:<tmdbId>:tv:<s>:<e>:<dub|leg>`. O Saimo Turbo já entrega MP4
+ * progressivo com Range pelo mesmo proxy — é arquivo direto baixável,
+ * atrás do mesmo ticket Plus (claim = alvo inteiro). */
+export function parseSaimoDownloadTarget(raw: string) {
+  const m = /^saimo:(\d{1,10}):(movie|tv)(?::(\d{1,3}):(\d{1,4}))?:(dub|leg)$/.exec(String(raw || "").trim());
+  if (!m) return null;
+  const [, id, type, s, e, audio] = m;
+  if (type === "tv" && (!s || !e)) return null;
+  if (type === "movie" && (s || e)) return null;
+  return { id, type, season: s, episode: e, audio };
+}
+
+saimoRouter.get("/api/download", async (req: Request, res: Response, next) => {
+  const rawUrl = String(req.query.url || "").trim();
+  if (!rawUrl.startsWith("saimo:")) return next();
+  const target = parseSaimoDownloadTarget(rawUrl);
+  if (!target) return res.status(400).send("Alvo de download Saimo inválido.");
+  const auth = await authorizeDownloadRequest(req, rawUrl);
+  if (auth.ok === false) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
+  }
+  const filename = String(req.query.filename || "video.mp4").trim() || "video.mp4";
+  const safeFilename = filename.replace(/[^\w\.\- ]/g, "_").substring(0, 200);
+  res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+  // Sessão estável por alvo: pin do mesmo encode entre Ranges/retomada.
+  req.query = {
+    id: target.id, type: target.type, audio: target.audio, prefer: "mp4",
+    ...(target.season ? { s: target.season, e: target.episode } : {}),
+    session: `dl-${rawUrl}`.slice(0, 64),
+  } as Request["query"];
+  return handleSaimoStream(req, res, { mp4Only: true });
+});

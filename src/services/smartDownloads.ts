@@ -410,6 +410,7 @@ async function startDownloadFor(input: {
     profileId: input.profileId,
     isAnime: input.isAnime,
     audio: input.audio,
+    downloadUrls: info.downloadUrls,
   });
   return true;
 }

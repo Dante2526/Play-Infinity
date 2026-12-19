@@ -1542,6 +1542,7 @@ export function DetailsPage({
           posterUrl: item.posterUrl || item.imageUrl,
           backdropUrl: item.backdropUrl,
           quality: "HD",
+          downloadUrls: info.downloadUrls,
           intentProfileId: intent.profileId,
           intentProfileKind: intent.profileKind
         });
@@ -1805,6 +1806,7 @@ export function DetailsPage({
                           posterUrl: item.posterUrl || item.imageUrl,
                           backdropUrl: item.backdropUrl,
                           quality: item.quality || "HD",
+                          downloadUrls: movieDownloadInfo.downloadUrls,
                           intentProfileId: intent.profileId,
                           intentProfileKind: intent.profileKind
                         });

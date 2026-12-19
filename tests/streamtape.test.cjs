@@ -15,6 +15,13 @@ before(async () => {
     plugins: [{ name: 'catalog-fixture', setup(build) {
       build.onResolve({ filter: /catalogueSources$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `export const getStreamtapeSources = async()=>[]; export const resolveEncontreiEpisode = async()=>null; export const resolveVizerEpisode=resolveEncontreiEpisode; export const resolveEncontreiMovie=resolveEncontreiEpisode; export const resolveVizerMovie=resolveEncontreiEpisode;` }));
+      build.onResolve({ filter: /downloadAccess$/ }, args => ({ path: args.path, namespace: 'download-access-fixture' }));
+      build.onLoad({ filter: /.*/, namespace: 'download-access-fixture' }, () => ({ contents: `
+        export const authorizeDownloadRequest = async (req, claimId) =>
+          req.query.ticket === 'test-ticket' && claimId === String(req.query.url || '')
+            ? { ok:true, uid:'fixture', via:'ticket', reason:'ticket' }
+            : { ok:false, status:401, code:'AUTH_REQUIRED', error:'login' };
+      ` }));
     } }],
   });
   const filename = path.join(root, 'tests/virtual-streamtape.cjs');
@@ -235,5 +242,28 @@ test('resolver HTTP errors expose a safe stage diagnostic without caching a prov
     assert.deepEqual(body.diagnostic, { stage: 'embed', code: 'upstream_http', status: 403 });
     assert.equal(body.success, false);
     assert.doesNotMatch(JSON.stringify(body), /secret|private upstream/);
+  } finally { global.fetch = nativeFetch; }
+});
+
+test('download StreamTape: sem ticket não baixa; com ticket entrega anexo com Content-Length', async () => {
+  global.fetch = async (url, options) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'streamtape.com' || parsed.hostname.endsWith('.streamtape.com')) {
+      if (options?.method === 'HEAD') return new Response(null, { status: 302, headers: { location: 'https://video.tapecontent.net/download-fixture.mp4' } });
+      return new Response(`document.getElementById('robotlink').innerHTML = '//streamtape.com/get_video?id=dltape1';`);
+    }
+    if (parsed.hostname === 'video.tapecontent.net') {
+      return new Response('tape-media', { headers: { 'content-type': 'video/mp4', 'content-length': '10' } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    const denied = await nativeFetch(base + '/api/download?url=' + encodeURIComponent('streamtape:dltape1') + '&filename=f.mp4');
+    assert.equal(denied.status, 401);
+    const ok = await nativeFetch(base + '/api/download?url=' + encodeURIComponent('streamtape:dltape1') + '&filename=Fantasmas.S02E01.mp4&ticket=test-ticket');
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-disposition') || '', /attachment; filename="Fantasmas\.S02E01\.mp4"/);
+    assert.equal(ok.headers.get('content-length'), '10');
+    assert.equal(await ok.text(), 'tape-media');
   } finally { global.fetch = nativeFetch; }
 });

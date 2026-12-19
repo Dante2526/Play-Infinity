@@ -136,7 +136,7 @@ test('offline: nome único entre reinícios, commit IDB e despejo rastreado', ()
   assert.doesNotMatch(service, /blobTimer/);
   assert.match(service, /const blob = await response\.blob\(\);/);
   assert.match(service, /readChunkWithStallTimeout\(\s*reader,\s*DOWNLOAD_STALL_TIMEOUT_MS,/);
-  assert.match(service, /const scheduleRetry = \(err: unknown\)[\s\S]{0,300}isRetryableDownloadError\(err\) \|\| attempt >= DOWNLOAD_STALL_MAX_RETRIES/);
+  assert.match(service, /const scheduleRetry = \(err: unknown\)[\s\S]{0,300}planDownloadRetry\(\{/); assert.match(service, /attempt >= DOWNLOAD_STALL_MAX_RETRIES/);
   // Head acumulado entre chunks minúsculos.
   assert.match(service, /head\.length < 16/);
 });

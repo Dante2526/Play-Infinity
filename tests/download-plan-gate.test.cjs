@@ -82,7 +82,7 @@ test('guarda de fonte: todos os gatilhos passam pela trava', () => {
   assert.match(details, /\{downloadGateModal\}/);
 
   const downloads = read('src/pages/DownloadsPage.tsx');
-  assert.match(downloads, /guardDownload\(\(\) => \{ triggerDirectDownload/); // re-download
+  assert.match(downloads, /guardDownload\(async \(\) => \{[\s\S]{0,600}triggerDirectDownload/); // re-download
   assert.match(downloads, /guardDownload\(\(\) => \{ void downloadTravelItemNow/);
   assert.match(downloads, /status === "expired"\) guardDownload\(renew\)/);
   // Reproduzir o já baixado NÃO é travado.

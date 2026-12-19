@@ -11,6 +11,7 @@ export interface EncontreiResult {
   byse?: string | null;
   /** Áudio por provedor ("Dublado"/"Legendado"); ausente = desconhecido. */
   server_audio?: Record<string, string>;
+  download_sources?: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; source: string; audio: string }>;
   audio: string;
   server_name: string;
   source?: string;
@@ -103,6 +104,7 @@ export async function findMovieByTmdbId(tmdbId: number, refresh: boolean = false
       doodstream: data.doodstream || null,
       byse: data.byse || null,
       server_audio: data.server_audio || undefined,
+      download_sources: Array.isArray(data.download_sources) ? data.download_sources : undefined,
       // Áudio desconhecido é "" — nunca "Dublado" inventado.
       audio: data.audio || '', server_name: data.server_name || 'MixDrop',
       source: data.source || 'catálogo local',
@@ -131,6 +133,7 @@ export async function findEpisode(tmdbId: number, season: number, episode: numbe
       doodstream: data.doodstream || null,
       byse: data.byse || null,
       server_audio: data.server_audio || undefined,
+      download_sources: Array.isArray(data.download_sources) ? data.download_sources : undefined,
       // Áudio desconhecido é "" — nunca "Dublado" inventado.
       audio: data.audio || '', server_name: data.server_name || 'MixDrop',
       source: data.source || 'catálogo local',

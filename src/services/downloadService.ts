@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { findMovieByTmdbId, findEpisode } from "./encontreiCatalog";
+import { findMovieByTmdbId, findEpisode, type EncontreiResult } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
 import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate } from "./offlineStorage";
 import { canPlayDownloadOffline, offlineEpisodeIndexForSeries, readActiveProfileId, readActiveProfileKind } from "./profileScope";
@@ -13,6 +13,9 @@ export interface DownloadAvailability {
   available: boolean;
   mixdropUrl?: string;
   directDownloadUrl?: string;
+  /** Cópias/servidores alternativos p/ rotacionar num 502 (ordem já
+   * respeita áudio: dublado antes de desconhecido antes de legendado). */
+  downloadUrls?: string[];
   fileName?: string;
 }
 
@@ -91,6 +94,65 @@ export function downloadRetryLabel(err: unknown): string {
   if (name === "AbortError") return "Servidor não respondeu — aguardando para retomar…";
   if (name === "DownloadHttpError") return `Servidor respondeu ${status || "erro"} — aguardando para retomar…`;
   return "Conexão interrompida — aguardando para retomar…";
+}
+
+/** HTTP transitório (502/429/5xx) NÃO é rede lenta do aparelho: repetir
+ * a MESMA cópia 20x com backoff até 60s prendia o card em "fila" por
+ * ~17min (Fantasmas S02E01). Rotaciona p/ outra cópia/servidor em ~1s
+ * e encerra honesto em poucas tentativas; stall/queda de rede mantém
+ * a espera longa (decisão do dono: aguardar a rede voltar). */
+export const DOWNLOAD_HTTP_MAX_RETRIES = 4;
+
+export interface DownloadRetryPlan {
+  url: string;
+  delayMs: number;
+  label: string;
+  rotated: boolean;
+}
+
+export function planDownloadRetry(input: {
+  err: unknown;
+  attempt: number;
+  currentUrl: string;
+  candidateUrls?: string[];
+}): DownloadRetryPlan | null {
+  const attempt = Number.isFinite(input.attempt) ? Math.max(0, Math.floor(input.attempt)) : 0;
+  if (!isRetryableDownloadError(input.err)) return null;
+  const listed = [...new Set((input.candidateUrls || []).filter(Boolean))];
+  const candidates = listed.includes(input.currentUrl) ? listed : [input.currentUrl, ...listed];
+  const name = (input.err as any)?.name;
+  const status = Number((input.err as any)?.status) || 0;
+  const isHttp = name === "DownloadHttpError";
+  if (!isHttp) {
+    if (attempt >= DOWNLOAD_STALL_MAX_RETRIES) return null;
+    return {
+      url: input.currentUrl,
+      delayMs: downloadRetryDelayMs(attempt),
+      label: downloadRetryLabel(input.err),
+      rotated: false,
+    };
+  }
+  // Teto curto: cada cópia 1x + 1 repetição da primeira, no máximo 5
+  // tentativas no total. 429 ganha o mesmo teto (servidor pedindo
+  // pausa não vira fila eterna; o card encerra e dá p/ baixar de novo).
+  const maxRetries = Math.min(
+    DOWNLOAD_HTTP_MAX_RETRIES,
+    Math.max(2, candidates.length),
+  );
+  if (attempt >= maxRetries) return null;
+  const currentIndex = Math.max(0, candidates.indexOf(input.currentUrl));
+  const nextUrl = candidates[(currentIndex + 1) % candidates.length] || input.currentUrl;
+  const rotated = nextUrl !== input.currentUrl;
+  return {
+    url: nextUrl,
+    // Outra cópia pode estar viva agora: troca rápida. Repetir a mesma
+    // (fonte única ou volta da rotação) espera o upstream respirar.
+    delayMs: rotated ? 1000 : Math.min(30_000, 5_000 * 2 ** attempt),
+    label: rotated
+      ? `Servidor respondeu ${status || "erro"} — tentando outra fonte…`
+      : downloadRetryLabel(input.err),
+    rotated,
+  };
 }
 
 export type ActiveDownloadStatus = "queued" | "starting" | "downloading" | "external" | "completed" | "error";
@@ -716,8 +778,82 @@ export function sanitizeDownloadFileName(
   return `${cleanTitle}${quality}${audio}.mp4`;
 }
 
+/** Áudio da cópia p/ ordenação: dublado 0, desconhecido 1, legendado 2. */
+export function downloadAudioRank(audio: string | undefined | null): number {
+  const value = String(audio || "").toLowerCase();
+  if (/dublad|dub/.test(value)) return 0;
+  if (/legendad|leg|sub/.test(value)) return 2;
+  return 1;
+}
+
 /**
- * Verifica se um filme possui link MixDrop para download
+ * URLs de download de TODAS as cópias baixáveis (MixDrop Encontrei/
+ * Vizer + StreamTape), ordenadas por áudio e provedor. Sem
+ * download_sources (lookup live/legado), monta dos campos soltos.
+ * StreamTape vai como `streamtape:<fileId>` — a rota /api/download
+ * dele exige o mesmo ticket Plus (nada de stream aberto).
+ */
+export function buildDownloadCandidateUrls(
+  data: EncontreiResult | null | undefined,
+  fileName: string,
+  apiBase: string,
+): string[] {
+  if (!data) return [];
+  const raw: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; audio: string; order: number }> = [];
+  const push = (provider: "mixdrop" | "streamtape" | "saimo", fileId: string | null | undefined, audio: string | undefined) => {
+    const clean = String(fileId || "").trim();
+    // Saimo: fileId é o alvo namespaced inteiro (saimo:<tmdb>:...:<audio>).
+    const valid = provider === "saimo"
+      ? /^saimo:\d{1,10}:(?:movie:(?:dub|leg)|tv:\d{1,3}:\d{1,4}:(?:dub|leg))$/.test(clean)
+      : /^[a-zA-Z0-9_-]{5,100}$/.test(clean);
+    if (!valid) return;
+    raw.push({ provider, fileId: clean, audio: audio || "", order: raw.length });
+  };
+  if (data.download_sources?.length) {
+    for (const source of data.download_sources) push(source.provider, source.fileId, source.audio);
+  } else {
+    push("mixdrop", data.mixdrop, data.server_audio?.mixdrop || data.audio);
+    push("mixdrop", data.mixdrop_encontrei, data.server_audio?.mixdrop || data.audio);
+    push("mixdrop", data.mixdrop_vizer, data.server_audio?.mixdrop || data.audio);
+    push("streamtape", data.streamtape, data.server_audio?.streamtape || data.audio);
+  }
+  const seen = new Set<string>();
+  return raw
+    .filter((c) => {
+      const key = `${c.provider}:${c.fileId}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) =>
+      downloadAudioRank(a.audio) - downloadAudioRank(b.audio) ||
+      // MixDrop > StreamTape > Saimo (Saimo baixa pela banda da VPS).
+      ({ mixdrop: 0, streamtape: 1, saimo: 2 }[a.provider] - { mixdrop: 0, streamtape: 1, saimo: 2 }[b.provider]) ||
+      a.order - b.order)
+    .map((c) => {
+      const target = c.provider === "streamtape" ? `streamtape:${c.fileId}` : c.fileId;
+      return `${apiBase}/api/download?url=${encodeURIComponent(target)}&filename=${encodeURIComponent(fileName)}`;
+    });
+}
+
+function availabilityFromLookup(
+  data: EncontreiResult | null,
+  fileName: string,
+): DownloadAvailability {
+  const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
+  const downloadUrls = buildDownloadCandidateUrls(data, fileName, apiBase);
+  if (!downloadUrls.length) return { available: false };
+  return {
+    available: true,
+    mixdropUrl: data?.mixdrop || undefined,
+    directDownloadUrl: downloadUrls[0],
+    downloadUrls,
+    fileName,
+  };
+}
+
+/**
+ * Verifica se um filme possui cópia baixável (MixDrop/StreamTape)
  */
 export async function checkMovieDownloadAvailability(
   tmdbId: number,
@@ -726,17 +862,7 @@ export async function checkMovieDownloadAvailability(
 ): Promise<DownloadAvailability> {
   try {
     const data = await findMovieByTmdbId(tmdbId);
-    if (data && data.mixdrop) {
-      const fileName = sanitizeDownloadFileName(title, undefined, undefined, opts);
-      const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
-      const directDownloadUrl = `${apiBase}/api/download?url=${encodeURIComponent(data.mixdrop)}&filename=${encodeURIComponent(fileName)}`;
-      return {
-        available: true,
-        mixdropUrl: data.mixdrop,
-        directDownloadUrl,
-        fileName
-      };
-    }
+    return availabilityFromLookup(data, sanitizeDownloadFileName(title, undefined, undefined, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de filme:", err);
   }
@@ -744,7 +870,7 @@ export async function checkMovieDownloadAvailability(
 }
 
 /**
- * Verifica se um episódio de série possui link MixDrop para download
+ * Verifica se um episódio possui cópia baixável (MixDrop/StreamTape)
  */
 export async function checkEpisodeDownloadAvailability(
   tmdbId: number,
@@ -755,17 +881,7 @@ export async function checkEpisodeDownloadAvailability(
 ): Promise<DownloadAvailability> {
   try {
     const data = await findEpisode(tmdbId, season, episode);
-    if (data && data.mixdrop) {
-      const fileName = sanitizeDownloadFileName(seriesTitle, season, episode, opts);
-      const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
-      const directDownloadUrl = `${apiBase}/api/download?url=${encodeURIComponent(data.mixdrop)}&filename=${encodeURIComponent(fileName)}`;
-      return {
-        available: true,
-        mixdropUrl: data.mixdrop,
-        directDownloadUrl,
-        fileName
-      };
-    }
+    return availabilityFromLookup(data, sanitizeDownloadFileName(seriesTitle, season, episode, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de episódio:", err);
   }
@@ -1140,6 +1256,8 @@ export function triggerDirectDownload(
     intentProfileKind?: "adult" | "kids";
     /** Interno: tentativa de retomada após stall (backoff/teto). */
     stallRetryAttempt?: number;
+    /** Cópias/servidores alternativos p/ rotacionar num 502. */
+    downloadUrls?: string[];
   }
 ): boolean {
   const intentValidNow = () => downloadIntentStillValid(
@@ -1340,14 +1458,20 @@ export function triggerDirectDownload(
     // cancelar/remover (geração muda) nem após fechar o aviso flutuante.
     const scheduleRetry = (err: unknown): boolean => {
       const attempt = meta.stallRetryAttempt || 0;
-      if (!isRetryableDownloadError(err) || attempt >= DOWNLOAD_STALL_MAX_RETRIES) return false;
-      updateActiveDownload(id, { status: "queued", speed: downloadRetryLabel(err) });
+      const plan = planDownloadRetry({
+        err,
+        attempt,
+        currentUrl: url,
+        candidateUrls: meta.downloadUrls,
+      });
+      if (!plan) return false;
+      updateActiveDownload(id, { status: "queued", speed: plan.label });
       setTimeout(() => {
         if (downloadGenerations.get(id) !== generation) return;
         const active = activeDownloads.get(id);
         if (!active || active.status === "completed" || active.status === "error") return;
-        triggerDirectDownload(url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
-      }, downloadRetryDelayMs(attempt));
+        triggerDirectDownload(plan.url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
+      }, plan.delayMs);
       return true;
     };
 
@@ -1376,6 +1500,8 @@ export function triggerDirectDownload(
           // Sem conexão p/ confirmar plano não é falha definitiva nem
           // "rede lenta": aguarda e retoma sozinho.
           if (authorized.code === "NETWORK" && scheduleRetry({ name: "TypeError" })) return;
+          if (authorized.code === "DOWNLOAD_AUTH_UNAVAILABLE" &&
+              scheduleRetry({ name: "DownloadHttpError", status: 503 })) return;
           markDownloadFailed(downloadAuthorizationErrorLabel(authorized.code));
           return;
         }
@@ -1399,7 +1525,10 @@ export function triggerDirectDownload(
             status: response.status,
           });
           if (scheduleRetry(httpError)) return;
-          markDownloadFailed(`Erro HTTP ${response.status}`);
+          markDownloadFailed(
+            `Servidor respondeu ${response.status} — tente baixar novamente`,
+            "interrupted",
+          );
           return;
         }
 
@@ -1611,7 +1740,10 @@ export function triggerDirectDownload(
         // durante a espera também bumpa e o timer não ressuscita).
         if (scheduleRetry(err)) return;
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
-        markDownloadFailed(isRetryableDownloadError(err) ? "Conexão travou" : "Erro no download");
+        markDownloadFailed(
+          isRetryableDownloadError(err) ? "Conexão travou — tente baixar novamente" : "Erro no download",
+          isRetryableDownloadError(err) ? "interrupted" : undefined,
+        );
       } finally {
         activeDownloadBytes.delete(id);
         if (releaseHeavySlot) releaseHeavySlot();

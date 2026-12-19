@@ -7,6 +7,7 @@ import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getStreamtapeSources } from "../services/catalogueSources";
+import { authorizeDownloadRequest } from "../services/downloadAccess";
 
 export const streamtapeRouter = Router();
 
@@ -113,6 +114,11 @@ export async function resolveStreamTapeToken(fileId: string, refresh = false): P
   return (await resolveStreamTapeDetails(fileId, refresh)).directUrl;
 }
 
+export function invalidateStreamTapeToken(fileId: string, deadUrl: string, status: number): void {
+  tokenResolver.invalidate(fileId, deadUrl, status);
+  if (directUrlToFileId.get(deadUrl) === fileId) directUrlToFileId.delete(deadUrl);
+}
+
 /**
  * GET /api/streamtape-resolve
  * Resolve a URL final do MP4 do StreamTape
@@ -156,6 +162,37 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
   } catch (err: any) {
     res.status(err?.message === 'invalid_identity' ? 400 : 500).json({ success: false, error: 'Não foi possível consultar este conteúdo.' });
   }
+});
+
+/**
+ * GET /api/download?url=streamtape:<fileId>&filename=...&ticket=...
+ * Servidor alternativo do download (rotação quando o MixDrop dá 502):
+ * mesmo ticket Plus amarrado a `streamtape:<id>` — sem ticket/Bearer
+ * de Plus não baixa. Alvo que não é StreamTape segue p/ rota MixDrop.
+ */
+streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) => {
+  const rawUrl = String(req.query.url || "").trim();
+  const match = /^streamtape:([a-zA-Z0-9_-]{5,100})$/.exec(rawUrl);
+  if (!match) return next();
+  const fileId = match[1];
+  const auth = await authorizeDownloadRequest(req, rawUrl);
+  if (auth.ok === false) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
+  }
+  const directUrl = await resolveStreamTapeToken(fileId);
+  if (!directUrl) {
+    return res.status(502).send("Não foi possível resolver o vídeo do StreamTape.");
+  }
+  const filename = String(req.query.filename || "video.mp4").trim() || "video.mp4";
+  const safeFilename = filename.replace(/[^\w\.\- ]/g, "_").substring(0, 200);
+  res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+  await proxyStreamtapeMedia(req, res, {
+    url: directUrl,
+    fileId,
+    refresh: (id) => resolveStreamTapeToken(id, true),
+    invalidate: invalidateStreamTapeToken,
+  });
 });
 
 /**

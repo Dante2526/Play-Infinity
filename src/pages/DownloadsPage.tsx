@@ -29,6 +29,8 @@ import {
   clearDownloadHistory,
   getOfflineBlob,
   triggerDirectDownload,
+  checkMovieDownloadAvailability,
+  checkEpisodeDownloadAvailability,
   getActiveDownloads,
   reconcileInterruptedDownloads,
   cancelActiveDownload,
@@ -233,21 +235,29 @@ export function DownloadsPage({
     if (!visibleToMe(historyItem.profileId)) return;
     const intentProfileId = readActiveProfileId();
     const intentProfileKind = readActiveProfileKind();
-    guardDownload(() => { triggerDirectDownload(historyItem.directDownloadUrl, historyItem.fileName, {
-      tmdbId: historyItem.tmdbId,
-      title: historyItem.title,
-      type: historyItem.type,
-      season: historyItem.season,
-      episode: historyItem.episode,
-      posterUrl: historyItem.posterUrl,
-      backdropUrl: historyItem.backdropUrl,
-      quality: historyItem.quality,
-      profileId: historyItem.profileId,
-      isAnime: historyItem.isAnime,
-      audio: historyItem.audio,
-      intentProfileId,
-      intentProfileKind
-    }); });
+    guardDownload(async () => {
+      // Re-download busca as cópias atuais (a URL guardada pode ser a
+      // cópia morta do 502); sem lookup, cai na guardada.
+      const info = historyItem.type === "movie"
+        ? await checkMovieDownloadAvailability(historyItem.tmdbId, historyItem.title, { audio: historyItem.audio, quality: historyItem.quality })
+        : await checkEpisodeDownloadAvailability(historyItem.tmdbId, historyItem.season || 1, historyItem.episode || 1, historyItem.title, { audio: historyItem.audio, quality: historyItem.quality });
+      triggerDirectDownload(info.directDownloadUrl || historyItem.directDownloadUrl, historyItem.fileName, {
+        tmdbId: historyItem.tmdbId,
+        title: historyItem.title,
+        type: historyItem.type,
+        season: historyItem.season,
+        episode: historyItem.episode,
+        posterUrl: historyItem.posterUrl,
+        backdropUrl: historyItem.backdropUrl,
+        quality: historyItem.quality,
+        profileId: historyItem.profileId,
+        isAnime: historyItem.isAnime,
+        audio: historyItem.audio,
+        downloadUrls: info.downloadUrls,
+        intentProfileId,
+        intentProfileKind
+      });
+    });
   };
 
   const handleItemClick = (item: DownloadHistoryItem) => {

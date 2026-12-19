@@ -70,6 +70,47 @@ export { getVizerCatalogStatus, getEncontreiCatalogStatus, getStreamtapeSources,
 
 const router = Router();
 
+/** Cópias baixáveis (MixDrop/StreamTape) dos dois catálogos, com o
+ * áudio de CADA cópia: o download rotaciona de fonte num 502 sem
+ * descer de dublado p/ legendado no escuro. */
+export function buildDownloadSources(encontreiEntry: any, vizerEntry: any, saimoEntry?: any, saimoTarget?: { tmdbId: number; type: "movie" | "tv"; season?: number; episode?: number }) {
+  const sources: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; source: "encontrei" | "vizer" | "saimo"; audio: string }> = [];
+  for (const [source, entry] of [["encontrei", encontreiEntry], ["vizer", vizerEntry]] as const) {
+    for (const provider of ["mixdrop", "streamtape"] as const) {
+      const fileId = cleanCatalogFileId(entry?.servers?.[provider]);
+      if (!fileId) continue;
+      sources.push({
+        provider,
+        fileId,
+        source,
+        audio: entry?.server_audio?.[provider] || entry?.audio || "",
+      });
+    }
+  }
+  // Saimo Turbo: MP4 progressivo baixável quando o catálogo Saimo tem
+  // cópia não-HLS (manifesto .m3u8/.txt/embedplayer2 não vira arquivo).
+  // Áudio provado pela lista (saimo_dub/saimo_leg), uma fonte por áudio.
+  if (saimoEntry && saimoTarget) {
+    const isMp4 = (u: any) => typeof u === "string" && u && !/(\.m3u8|\.txt)(\?|$)/i.test(u) && !u.includes("embedplayer2.xyz") && !u.includes("desativado.invalid");
+    for (const [audio, list] of [["dub", saimoEntry.servers?.saimo_dub], ["leg", saimoEntry.servers?.saimo_leg]] as const) {
+      if (!Array.isArray(list) || !list.some(isMp4)) continue;
+      const base = saimoTarget.type === "tv"
+        ? `saimo:${saimoTarget.tmdbId}:tv:${saimoTarget.season}:${saimoTarget.episode}`
+        : `saimo:${saimoTarget.tmdbId}:movie`;
+      sources.push({ provider: "saimo", fileId: `${base}:${audio}`, source: "saimo", audio: audio === "dub" ? "Dublado" : "Legendado" });
+    }
+  }
+  return sources;
+}
+
+function saimoDownloadEntry(tmdbId: number, type: "movie" | "tv", season: number, episode: number) {
+  try {
+    const store = getSaimoStore();
+    if (!store) return undefined;
+    return (type === "tv" ? store.findEpisode(tmdbId, season, episode) : store.findMovie(tmdbId)) || undefined;
+  } catch { return undefined; }
+}
+
 // Check VIP de EPISÓDIO EXATO (tri-state): o check de temporada sonda o
 // E1 e não prova outro episódio — modo estrito (notificação) e o probe
 // E2 de temporada precisam da sonda no episódio alvo. Mesmo caminho
@@ -669,6 +710,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
           audio: bestEp.audio || "",
           server_audio: { ...(vizerEp?.server_audio || {}), ...(encontreiEp?.server_audio || {}), ...(bestEp.server_audio || {}) },
           server_name: mixdrop ? "MixDrop" : streamtape ? "StreamTape" : byse ? "BYSE" : "DoodStream",
+          download_sources: buildDownloadSources(encontreiEp, vizerEp, saimoDownloadEntry(tmdbId, "tv", season, episode), { tmdbId, type: "tv", season, episode }),
           season: bestEp.season,
           episode: bestEp.episode,
           source: bestSource,
@@ -740,6 +782,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
           audio: bestMovie.audio || "",
           server_audio: { ...(vizerMovie?.server_audio || {}), ...(encontreiMovie?.server_audio || {}), ...(bestMovie.server_audio || {}) },
           server_name: mixdrop ? "MixDrop" : streamtape ? "StreamTape" : byse ? "BYSE" : "DoodStream",
+          download_sources: buildDownloadSources(encontreiMovie, vizerMovie, saimoDownloadEntry(tmdbId, "movie", season, episode), { tmdbId, type: "movie" }),
           source: bestSource,
         };
       } else {
@@ -752,9 +795,19 @@ router.get("/api/encontrei-lookup", async (req, res) => {
       }
     }
     
+    const saimoSources = buildDownloadSources(null, null,
+      saimoDownloadEntry(tmdbId, type === "tv" || type === "series" ? "tv" : "movie", season, episode),
+      { tmdbId, type: type === "tv" || type === "series" ? "tv" : "movie", season, episode });
+    if (result && saimoSources.length && !(result.download_sources || []).some((x: any) => x.provider === "saimo")) {
+      result.download_sources = [...(result.download_sources || []), ...saimoSources];
+    }
     if (!result) {
       const byse = (await getByseSources(tmdbId, type === 'tv' || type === 'series' ? season : undefined, type === 'tv' || type === 'series' ? episode : undefined, lookupName))[0];
-      if(byse) result={byse:byse.fileId,audio:byse.audio,source:byse.source};
+      if(byse) result={byse:byse.fileId,audio:byse.audio,source:byse.source,download_sources:saimoSources};
+    }
+    // Título só no Saimo (sem MixDrop/StreamTape): download existe.
+    if (!result && saimoSources.length) {
+      result = { mixdrop: null, streamtape: null, audio: saimoSources[0].audio, server_name: "Saimo", download_sources: saimoSources, source: "saimo" };
     }
     if (!result) {
       res.setHeader("Cache-Control", "no-store");
