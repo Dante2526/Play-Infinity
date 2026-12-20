@@ -297,6 +297,22 @@ export async function searchCatalog(
       metadata = pages.flatMap(page => page.response.results || []);
       // Falha TMDB não é "nenhum título": incomplete avisa a UI.
       metadataFailed = pages.some(page => !page.ok);
+      // Busca funda: termo genérico enche as 3 páginas de pessoa/sem
+      // fonte e o título confirmado fica na 4-6. Só aprofunda quando
+      // há mais páginas E poucos candidatos de obra casando o título —
+      // busca precisa não paga o custo.
+      const totalPages = Math.max(0, ...pages.map(page => page.response.total_pages || 0));
+      const titleCandidates = metadata.filter(item =>
+        (item.media_type === 'movie' || item.media_type === 'tv') &&
+        relevance({ title: item.title || item.name, originalTitle: item.original_title || item.original_name } as CatalogItem) < 3
+      ).length;
+      if (!controller.signal.aborted && totalPages > 3 && titleCandidates < 20) {
+        const deep = await Promise.all([4, 5, 6]
+          .filter(page => page <= totalPages)
+          .map(page => searchMultiOutcome(queryYear ? titleQuery : query, page)));
+        metadata = [...metadata, ...deep.flatMap(page => page.response.results || [])];
+        if (deep.some(page => !page.ok)) metadataFailed = true;
+      }
     } catch { metadataFailed = true; /* Keep local matches. */ }
     if (signal.aborted) { await localEnrichment.catch(() => {}); return { incomplete: false }; }
 

@@ -1406,6 +1406,8 @@ const router = Router();
       res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
       res.setHeader("Content-Type", "video/mp4");
       res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Accel-Buffering", "no");
 
       // Headers de request pro upstream (CDN mxcontent.net) — inclui Range se veio do cliente
       const upstreamHeaders: Record<string, string> = {
@@ -1483,7 +1485,10 @@ const router = Router();
         // Coerência HTTP: se o upstream respondeu 206 (cliente pediu Range), o
         // cliente também deve receber 206 + content-range — não 200 com headers
         // parciais, que é ambíguo pra qualquer downloader externo.
-        if (upstream.status === 206) res.status(206);
+        if (upstream.status === 206) {
+          res.status(206);
+          res.setHeader("Accept-Ranges", "bytes");
+        }
         for (const [key, value] of upstream.headers.entries()) {
           if (["content-length", "content-range", "accept-ranges", "content-type"].includes(key.toLowerCase())) {
             if (key.toLowerCase() === "content-type") {

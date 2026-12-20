@@ -57,6 +57,7 @@ export interface SentinelStatusData {
     failureRate: number;
     worstServer: { label: string; failureRate: number } | null;
     avgStartSec: number | null;
+    servers?: Array<{ label: string; attempts: number; failureRate: number; stalls: number; avgStartSec: number | null }>;
     lastSmoke: { ok: boolean; at: number } | null;
     transitions?: {
       total: number;
@@ -599,6 +600,13 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                     {status.playHealth.avgStartSec !== null
                       ? ` · início médio ~${status.playHealth.avgStartSec}s`
                       : ""}
+                  </span>
+                ) : null}
+                {status?.playHealth?.servers && status.playHealth.servers.length > 0 ? (
+                  <span className="text-[10px] text-white/40 block mt-1">
+                    Por servidor: {status.playHealth.servers.map((s) =>
+                      `${s.label} ${s.attempts} tent. · falha ${s.failureRate}% · ${s.stalls} stalls${s.avgStartSec !== null ? ` · ~${s.avgStartSec}s` : ""}`
+                    ).join(" | ")}
                   </span>
                 ) : null}
                 {status?.playHealth?.transitions && status.playHealth.transitions.total > 0 ? (

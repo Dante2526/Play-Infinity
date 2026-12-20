@@ -63,6 +63,14 @@ export interface DownloadHistoryItem {
 const DOWNLOAD_HISTORY_STORAGE_KEY = "playinfinity_download_history";
 const DOWNLOAD_EXCLUSIONS_STORAGE_KEY = "playinfinity_download_exclusions";
 export const MAX_CONCURRENT_DOWNLOADS = 2;
+/** Conexões Range por título (app nativo). Quatro vencem o teto por
+ * conexão típico de CDN sem martelar a VPS; um teto global abaixo
+ * impede 2 títulos de virarem 8 fluxos simultâneos. */
+export const DOWNLOAD_PARALLEL_CONNECTIONS = 4;
+export const DOWNLOAD_GLOBAL_CONNECTIONS = 6;
+export const DOWNLOAD_SEGMENT_BYTES = 8 * 1024 * 1024;
+export const DOWNLOAD_PARALLEL_MIN_BYTES = 32 * 1024 * 1024;
+const DOWNLOAD_PROVIDER_SPEED_KEY = "playinfinity_download_provider_speed_v1";
 /** Sem NENHUM byte por este prazo = rede morta (não velocidade baixa:
  *  chunk chegando, por lento que seja, nunca cancela — decisão do
  *  dono 2026-12-16: sem piso de velocidade, aguarda e retoma). */
@@ -489,6 +497,526 @@ export async function readChunkWithStallTimeout(
   }
 }
 
+
+export interface DownloadSegmentRange { index: number; start: number; end: number }
+
+export function planDownloadSegments(
+  totalBytes: number,
+  segmentBytes: number = DOWNLOAD_SEGMENT_BYTES,
+): DownloadSegmentRange[] {
+  const total = Math.floor(Number(totalBytes) || 0);
+  const size = Math.max(1, Math.floor(Number(segmentBytes) || DOWNLOAD_SEGMENT_BYTES));
+  if (total <= 0) return [];
+  const out: DownloadSegmentRange[] = [];
+  for (let start = 0, index = 0; start < total; start += size, index++) {
+    out.push({ index, start, end: Math.min(total - 1, start + size - 1) });
+  }
+  return out;
+}
+
+/** Paralelismo só onde ele paga: arquivo pequeno/rede economizando
+ * dados não ganha conexões extras; desconhecido fica sequencial. */
+export function decideDownloadConnections(
+  totalBytes: number,
+  opts?: { effectiveType?: string; saveData?: boolean },
+): number {
+  const total = Number(totalBytes) || 0;
+  if (opts?.saveData || opts?.effectiveType === "slow-2g" || opts?.effectiveType === "2g") return 1;
+  if (total < 16 * 1024 * 1024) return 1;
+  if (opts?.effectiveType === "3g") return 2;
+  if (total < DOWNLOAD_PARALLEL_MIN_BYTES) return 2;
+  return DOWNLOAD_PARALLEL_CONNECTIONS;
+}
+
+export function parseDownloadContentRange(
+  header: string | null | undefined,
+): { start: number; end: number; total: number | null } | null {
+  const match = String(header || "").trim().match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === "*" ? null : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start ||
+      (total !== null && (!Number.isSafeInteger(total) || end >= total))) return null;
+  return { start, end, total };
+}
+
+/** Velocidade exibida sem serrilhar a cada chunk: EWMA da amostra. */
+export function smoothDownloadSpeed(previous: number, sample: number): number {
+  const prev = Number(previous) || 0;
+  const next = Number(sample) || 0;
+  if (next <= 0) return prev;
+  if (prev <= 0) return next;
+  return prev * 0.65 + next * 0.35;
+}
+
+export function formatDownloadSpeedEta(
+  receivedBytes: number,
+  totalBytes: number,
+  speedBytesPerSec: number,
+): string {
+  const speed = Number(speedBytesPerSec) || 0;
+  const speedStr = speed >= 1024 * 1024
+    ? `${(speed / 1024 / 1024).toFixed(1)} MB/s`
+    : `${Math.max(0, Math.round(speed / 1024))} KB/s`;
+  if (totalBytes > 0 && speed > 0) {
+    const etaSec = Math.max(0, totalBytes - receivedBytes) / speed;
+    const eta = etaSec < 60
+      ? `~${Math.ceil(etaSec)}s restantes`
+      : `~${(etaSec / 60).toFixed(1)}min restantes`;
+    return `${speedStr} • ${eta}`;
+  }
+  return `${speedStr} • ${(Math.max(0, receivedBytes) / 1024 / 1024).toFixed(1)}MB`;
+}
+
+export type DownloadProvider = "mixdrop" | "streamtape" | "saimo";
+export type DownloadProviderSpeeds = Partial<Record<DownloadProvider, number>>;
+
+export function downloadProviderFromUrl(url: string): DownloadProvider {
+  try {
+    const target = new URL(url, "https://play-infinity.stream").searchParams.get("url") || "";
+    if (target.startsWith("streamtape:")) return "streamtape";
+    if (target.startsWith("saimo:")) return "saimo";
+  } catch {}
+  return "mixdrop";
+}
+
+/** Amostra só vira reputação se mediu transferência de verdade. */
+export function updateDownloadProviderSpeed(
+  previous: number | undefined,
+  sampleBytes: number,
+  elapsedMs: number,
+): number | undefined {
+  if (sampleBytes < 8 * 1024 * 1024 || elapsedMs < 2000) return previous;
+  const sample = sampleBytes / (elapsedMs / 1000);
+  if (!Number.isFinite(sample) || sample <= 0) return previous;
+  const capped = Math.min(sample, 200 * 1024 * 1024);
+  return previous && previous > 0 ? previous * 0.65 + capped * 0.35 : capped;
+}
+
+export function readDownloadProviderSpeeds(): DownloadProviderSpeeds {
+  try {
+    const parsed = JSON.parse(safeLocalStorage.getItem(DOWNLOAD_PROVIDER_SPEED_KEY) || "{}");
+    const out: DownloadProviderSpeeds = {};
+    for (const provider of ["mixdrop", "streamtape", "saimo"] as const) {
+      const value = Number(parsed?.[provider]);
+      if (Number.isFinite(value) && value > 0) out[provider] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordDownloadProviderSpeed(
+  provider: DownloadProvider,
+  sampleBytes: number,
+  elapsedMs: number,
+): void {
+  try {
+    const speeds = readDownloadProviderSpeeds();
+    const next = updateDownloadProviderSpeed(speeds[provider], sampleBytes, elapsedMs);
+    if (!next || next === speeds[provider]) return;
+    speeds[provider] = next;
+    safeLocalStorage.setItem(DOWNLOAD_PROVIDER_SPEED_KEY, JSON.stringify(speeds));
+  } catch {}
+}
+
+export interface PartialDownloadSegment {
+  chunks: Uint8Array[];
+  bytes: number;
+  complete: boolean;
+}
+
+/** Parcial em RAM p/ retomada da MESMA cópia após stall/retry. Não é
+ * persistido: fechar o app perde (arquivo incremental nativo segue
+ * deferido estrutural), mas retry na sessão não recomeça do zero. */
+export interface PartialDownloadCache {
+  url: string;
+  totalBytes: number;
+  segmentBytes: number;
+  segments: Map<number, PartialDownloadSegment>;
+  updatedAt: number;
+}
+
+const partialDownloadCaches = new Map<string, PartialDownloadCache>();
+const downloadConnectionLimiter = createDownloadLimiter(DOWNLOAD_GLOBAL_CONNECTIONS);
+const PARTIAL_DOWNLOAD_TTL_MS = 30 * 60 * 1000;
+
+export function getPartialDownloadCache(id: string): PartialDownloadCache | null {
+  const cache = partialDownloadCaches.get(id) || null;
+  if (cache && Date.now() - cache.updatedAt > PARTIAL_DOWNLOAD_TTL_MS) {
+    partialDownloadCaches.delete(id);
+    return null;
+  }
+  return cache;
+}
+
+export function clearPartialDownloadCache(id: string): void {
+  partialDownloadCaches.delete(id);
+}
+
+function rememberPartialDownloadCache(id: string, cache: PartialDownloadCache): void {
+  // Um parcial por vez: reter vários filmes em RAM derrubaria o WebView.
+  for (const key of [...partialDownloadCaches.keys()]) {
+    if (key !== id) partialDownloadCaches.delete(key);
+  }
+  cache.updatedAt = Date.now();
+  partialDownloadCaches.set(id, cache);
+}
+
+export interface DownloadTransferResult {
+  chunks: Uint8Array[];
+  totalBytes: number;
+  contentType: string | null;
+  head: Uint8Array | null;
+  newBytes: number;
+  elapsedMs: number;
+  connections: number;
+  rangeSupported: boolean;
+  reusedBytes: number;
+}
+
+function headFromChunks(chunks: Uint8Array[]): Uint8Array | null {
+  let head: Uint8Array | null = null;
+  for (const chunk of chunks) {
+    if (head && head.length >= 16) break;
+    const merged = new Uint8Array(Math.min(16, (head?.length || 0) + chunk.length));
+    if (head) merged.set(head, 0);
+    merged.set(chunk.slice(0, merged.length - (head?.length || 0)), head?.length || 0);
+    head = merged;
+  }
+  return head;
+}
+
+function downloadHttpError(status: number): Error {
+  return Object.assign(new Error(`HTTP ${status}`), {
+    name: "DownloadHttpError",
+    status,
+  });
+}
+
+function linkedAbortController(parent: AbortSignal): {
+  controller: AbortController;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (parent.aborted) controller.abort();
+  else parent.addEventListener("abort", onAbort, { once: true });
+  return {
+    controller,
+    dispose: () => parent.removeEventListener("abort", onAbort),
+  };
+}
+
+async function fetchDownloadRange(input: {
+  fetchFn: typeof fetch;
+  url: string;
+  signal: AbortSignal;
+  range?: string;
+}): Promise<Response> {
+  const linked = linkedAbortController(input.signal);
+  const timer = setTimeout(() => linked.controller.abort(), DOWNLOAD_STALL_TIMEOUT_MS);
+  try {
+    return await input.fetchFn(input.url, {
+      signal: linked.controller.signal,
+      headers: input.range ? { Range: input.range } : undefined,
+    });
+  } finally {
+    clearTimeout(timer);
+    linked.dispose();
+  }
+}
+
+async function readDownloadBody(input: {
+  response: Response;
+  signal: AbortSignal;
+  expectedBytes: number | null;
+  onChunk: (chunk: Uint8Array) => void;
+}): Promise<number> {
+  const reader = input.response.body?.getReader();
+  if (!reader) {
+    const blob = await input.response.blob();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (input.expectedBytes !== null && bytes.length !== input.expectedBytes) {
+      throw Object.assign(new Error("download truncated"), { name: "DownloadStallError" });
+    }
+    if (bytes.length) input.onChunk(bytes);
+    return bytes.length;
+  }
+  let received = 0;
+  while (true) {
+    if (input.signal.aborted) {
+      try { await reader.cancel(); } catch {}
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    }
+    const { done, value } = await readChunkWithStallTimeout(reader, DOWNLOAD_STALL_TIMEOUT_MS);
+    if (done) break;
+    if (!value?.length) continue;
+    if (input.expectedBytes !== null && received + value.length > input.expectedBytes) {
+      try { await reader.cancel(); } catch {}
+      throw downloadHttpError(502);
+    }
+    received += value.length;
+    input.onChunk(value);
+  }
+  if (input.expectedBytes !== null && received !== input.expectedBytes) {
+    throw Object.assign(new Error("download truncated"), { name: "DownloadStallError" });
+  }
+  return received;
+}
+
+/**
+ * Transferência nativa: sonda Range de 1 byte; se a fonte prova 206 +
+ * total, baixa segmentos de 8 MiB em fila dinâmica (conexão lenta não
+ * segura 1/4 do filme) e cada segmento retoma do byte onde parou.
+ * Sem Range, consome a resposta 200 da sonda — nenhum byte é pedido
+ * duas vezes à toa. `beforeBody` roda após os headers (espaço/RAM/
+ * fila pesada) e pode vetar antes de gastar a transferência.
+ */
+export async function fetchDownloadBody(input: {
+  id: string;
+  url: string;
+  signal: AbortSignal;
+  fetchFn?: typeof fetch;
+  effectiveType?: string;
+  saveData?: boolean;
+  beforeBody?: (info: { totalBytes: number; contentType: string | null }) => Promise<boolean>;
+  onProgress?: (receivedBytes: number, totalBytes: number) => void;
+}): Promise<DownloadTransferResult | null> {
+  const fetchFn = input.fetchFn || fetch;
+  const startedAt = Date.now();
+  let newBytes = 0;
+  const probe = await fetchDownloadRange({
+    fetchFn,
+    url: input.url,
+    signal: input.signal,
+    range: "bytes=0-0",
+  });
+  if (!probe.ok && probe.status !== 206) {
+    try { await probe.body?.cancel(); } catch {}
+    throw downloadHttpError(probe.status);
+  }
+  const contentType = probe.headers.get("Content-Type");
+  const encoded = Boolean(probe.headers.get("Content-Encoding"));
+
+  if (probe.status !== 206) {
+    const totalBytes = encoded ? 0 : parseInt(probe.headers.get("Content-Length") || "0", 10) || 0;
+    if (input.beforeBody && !(await input.beforeBody({ totalBytes, contentType }))) {
+      try { await probe.body?.cancel(); } catch {}
+      return null;
+    }
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    await readDownloadBody({
+      response: probe,
+      signal: input.signal,
+      expectedBytes: totalBytes > 0 ? totalBytes : null,
+      onChunk: (chunk) => {
+        chunks.push(chunk);
+        received += chunk.length;
+        newBytes += chunk.length;
+        input.onProgress?.(received, totalBytes);
+      },
+    });
+    return {
+      chunks,
+      totalBytes: totalBytes || received,
+      contentType,
+      head: headFromChunks(chunks),
+      newBytes,
+      elapsedMs: Date.now() - startedAt,
+      connections: 1,
+      rangeSupported: false,
+      reusedBytes: 0,
+    };
+  }
+
+  const probeRange = parseDownloadContentRange(probe.headers.get("Content-Range"));
+  try { await probe.body?.cancel(); } catch {}
+  if (!probeRange || probeRange.start !== 0 || encoded) throw downloadHttpError(502);
+
+  // 206 sem total: segmentos sequenciais até vir curto/416. Paralelo
+  // sem saber onde o arquivo termina montaria buraco, não velocidade.
+  if (probeRange.total === null) {
+    if (input.beforeBody && !(await input.beforeBody({ totalBytes: 0, contentType }))) return null;
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    for (let start = 0; ; start += DOWNLOAD_SEGMENT_BYTES) {
+      const end = start + DOWNLOAD_SEGMENT_BYTES - 1;
+      const response = await fetchDownloadRange({
+        fetchFn, url: input.url, signal: input.signal, range: `bytes=${start}-${end}`,
+      });
+      if (response.status === 416 && start > 0) break;
+      if (response.status !== 206) {
+        try { await response.body?.cancel(); } catch {}
+        throw downloadHttpError(response.status || 502);
+      }
+      const range = parseDownloadContentRange(response.headers.get("Content-Range"));
+      if (!range || range.start !== start || range.end > end) {
+        try { await response.body?.cancel(); } catch {}
+        throw downloadHttpError(502);
+      }
+      const span = range.end - range.start + 1;
+      await readDownloadBody({
+        response,
+        signal: input.signal,
+        expectedBytes: span,
+        onChunk: (chunk) => {
+          chunks.push(chunk);
+          received += chunk.length;
+          newBytes += chunk.length;
+          input.onProgress?.(received, 0);
+        },
+      });
+      if (span < DOWNLOAD_SEGMENT_BYTES) break;
+    }
+    return {
+      chunks,
+      totalBytes: received,
+      contentType,
+      head: headFromChunks(chunks),
+      newBytes,
+      elapsedMs: Date.now() - startedAt,
+      connections: 1,
+      rangeSupported: true,
+      reusedBytes: 0,
+    };
+  }
+
+  const totalBytes = probeRange.total;
+  if (input.beforeBody && !(await input.beforeBody({ totalBytes, contentType }))) return null;
+  const segments = planDownloadSegments(totalBytes);
+  let cache = getPartialDownloadCache(input.id);
+  if (!cache || cache.url !== input.url || cache.totalBytes !== totalBytes ||
+      cache.segmentBytes !== DOWNLOAD_SEGMENT_BYTES) {
+    cache = {
+      url: input.url,
+      totalBytes,
+      segmentBytes: DOWNLOAD_SEGMENT_BYTES,
+      segments: new Map(),
+      updatedAt: Date.now(),
+    };
+  }
+  rememberPartialDownloadCache(input.id, cache);
+  const reusedBytes = [...cache.segments.values()].reduce((sum, s) => sum + s.bytes, 0);
+  const receivedNow = () => [...cache!.segments.values()].reduce((sum, s) => sum + s.bytes, 0);
+  input.onProgress?.(receivedNow(), totalBytes);
+
+  const connections = Math.min(
+    decideDownloadConnections(totalBytes, {
+      effectiveType: input.effectiveType,
+      saveData: input.saveData,
+    }),
+    segments.length,
+  );
+  let nextSegment = 0;
+  let failure: unknown = null;
+  const failureController = new AbortController();
+  const onParentAbort = () => failureController.abort();
+  if (input.signal.aborted) failureController.abort();
+  else input.signal.addEventListener("abort", onParentAbort, { once: true });
+
+  const downloadSegment = async (segment: DownloadSegmentRange): Promise<void> => {
+    const span = segment.end - segment.start + 1;
+    let state = cache!.segments.get(segment.index);
+    if (!state) {
+      state = { chunks: [], bytes: 0, complete: false };
+      cache!.segments.set(segment.index, state);
+    }
+    if (state.complete && state.bytes === span) return;
+    if (state.bytes > span) {
+      state.chunks = [];
+      state.bytes = 0;
+      state.complete = false;
+    }
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 4 && state.bytes < span; attempt++) {
+      if (failureController.signal.aborted) throw lastError || Object.assign(new Error("aborted"), { name: "AbortError" });
+      let release: (() => void) | null = null;
+      try {
+        release = await downloadConnectionLimiter.acquire(failureController.signal);
+        const start = segment.start + state.bytes;
+        const response = await fetchDownloadRange({
+          fetchFn,
+          url: input.url,
+          signal: failureController.signal,
+          range: `bytes=${start}-${segment.end}`,
+        });
+        if (response.status !== 206) {
+          try { await response.body?.cancel(); } catch {}
+          throw downloadHttpError(response.status || 502);
+        }
+        const range = parseDownloadContentRange(response.headers.get("Content-Range"));
+        const declared = parseInt(response.headers.get("Content-Length") || "0", 10) || 0;
+        if (!range || range.start !== start || range.end !== segment.end ||
+            range.total !== totalBytes || response.headers.get("Content-Encoding") ||
+            (declared > 0 && declared !== segment.end - start + 1)) {
+          try { await response.body?.cancel(); } catch {}
+          throw downloadHttpError(502);
+        }
+        await readDownloadBody({
+          response,
+          signal: failureController.signal,
+          expectedBytes: segment.end - start + 1,
+          onChunk: (chunk) => {
+            state!.chunks.push(chunk);
+            state!.bytes += chunk.length;
+            newBytes += chunk.length;
+            cache!.updatedAt = Date.now();
+            input.onProgress?.(receivedNow(), totalBytes);
+          },
+        });
+      } catch (err) {
+        lastError = err;
+        if (input.signal.aborted || failureController.signal.aborted ||
+            !isRetryableDownloadError(err) || attempt >= 3) throw err;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(4000, 500 * 2 ** attempt)));
+      } finally {
+        release?.();
+      }
+    }
+    if (state.bytes !== span) throw lastError || Object.assign(new Error("download truncated"), { name: "DownloadStallError" });
+    state.complete = true;
+    cache!.updatedAt = Date.now();
+  };
+
+  const worker = async (): Promise<void> => {
+    while (!failure) {
+      const segment = segments[nextSegment++];
+      if (!segment) return;
+      try {
+        await downloadSegment(segment);
+      } catch (err) {
+        if (!failure) {
+          failure = err;
+          failureController.abort();
+        }
+        return;
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: connections }, () => worker()));
+  } finally {
+    input.signal.removeEventListener("abort", onParentAbort);
+  }
+  if (failure) throw failure;
+  const chunks = segments.flatMap((segment) => cache!.segments.get(segment.index)?.chunks || []);
+  return {
+    chunks,
+    totalBytes,
+    contentType,
+    head: headFromChunks(chunks),
+    newBytes,
+    elapsedMs: Date.now() - startedAt,
+    connections,
+    rangeSupported: true,
+    reusedBytes,
+  };
+}
+
 // ── Exclusões manuais: o automático não rebaixa o que o usuário apagou ──
 export function getDownloadExclusions(): Record<string, number> {
   try {
@@ -633,6 +1161,7 @@ export function removeDownloadFromHistory(
     // Geração nova invalida qualquer download/save em voo deste id:
     // ele não pode ressuscitar registro nem apagar um arquivo mais novo.
     bumpDownloadGeneration(id);
+    clearPartialDownloadCache(id);
     const activeCtrl = activeDownloadControllers.get(id);
     if (activeCtrl) {
       activeCtrl.abort();
@@ -672,6 +1201,7 @@ export function clearDownloadHistory(): void {
       ctrl.abort();
     }
     activeDownloadControllers.clear();
+    partialDownloadCaches.clear();
     activeDownloads.clear();
     dismissedFloatingDownloads.clear();
     publishActiveDownloads();
@@ -797,6 +1327,7 @@ export function buildDownloadCandidateUrls(
   data: EncontreiResult | null | undefined,
   fileName: string,
   apiBase: string,
+  speedByProvider?: DownloadProviderSpeeds,
 ): string[] {
   if (!data) return [];
   const raw: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; audio: string; order: number }> = [];
@@ -818,6 +1349,11 @@ export function buildDownloadCandidateUrls(
     push("streamtape", data.streamtape, data.server_audio?.streamtape || data.audio);
   }
   const seen = new Set<string>();
+  const speeds = speedByProvider ||
+    (typeof readDownloadProviderSpeeds === "function" ? readDownloadProviderSpeeds() : {});
+  // Desconhecido entra com prior mediano: fonte medida lenta perde p/
+  // uma ainda não medida, e fonte medida rápida vence o prior.
+  const speedScore = (provider: DownloadProvider) => speeds[provider] || 4 * 1024 * 1024;
   return raw
     .filter((c) => {
       const key = `${c.provider}:${c.fileId}`;
@@ -827,8 +1363,12 @@ export function buildDownloadCandidateUrls(
     })
     .sort((a, b) =>
       downloadAudioRank(a.audio) - downloadAudioRank(b.audio) ||
-      // MixDrop > StreamTape > Saimo (Saimo baixa pela banda da VPS).
-      ({ mixdrop: 0, streamtape: 1, saimo: 2 }[a.provider] - { mixdrop: 0, streamtape: 1, saimo: 2 }[b.provider]) ||
+      // Saimo por último dentro do mesmo áudio (banda da VPS); entre
+      // MixDrop/StreamTape manda a velocidade medida neste aparelho.
+      Number(a.provider === "saimo") - Number(b.provider === "saimo") ||
+      speedScore(b.provider) - speedScore(a.provider) ||
+      ({ mixdrop: 0, streamtape: 1, saimo: 2 }[a.provider] -
+        { mixdrop: 0, streamtape: 1, saimo: 2 }[b.provider]) ||
       a.order - b.order)
     .map((c) => {
       const target = c.provider === "streamtape" ? `streamtape:${c.fileId}` : c.fileId;
@@ -1052,6 +1592,7 @@ export function cancelActiveDownload(id: string): boolean {
   const active = activeDownloads.get(id);
   if (!active || active.status === "completed" || active.status === "error" || active.status === "external") return false;
   bumpDownloadGeneration(id);
+  clearPartialDownloadCache(id);
   const ctrl = activeDownloadControllers.get(id);
   if (ctrl) {
     ctrl.abort();
@@ -1486,14 +2027,15 @@ export function triggerDirectDownload(
         // para a deleção não varrer o arquivo novo.
         await awaitPendingBlobDeletes(id);
         if (!isCurrent()) return;
+        // Ticket em paralelo com a fila: quando o slot abre, a
+        // transferência começa sem somar o RTT da autorização. Ticket
+        // vale 4h e continua amarrado a este arquivo/usuário.
+        const authorizedPromise = authorizeDownloadUrl(url);
         releaseSlot = await downloadLimiter.acquire(abortController.signal, id);
         if (!isCurrent()) return;
         updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
 
-        // Ticket do servidor só agora (depois da fila): Plus/vitalício
-        // confirmado no doc; sem direito, falha honesta + card do Plus
-        // pelo evento — nunca fetch sem autorização.
-        const authorized = await authorizeDownloadUrl(url);
+        const authorized = await authorizedPromise;
         if (!isCurrent()) return;
         if (authorized.ok === false) {
           console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
@@ -1508,71 +2050,32 @@ export function triggerDirectDownload(
 
         console.log(`[downloadService] Baixando blob offline pra "${meta.title}" (id=${id})`);
         const resolvedUrl = authorized.url;
-        // Headers também têm prazo: servidor que aceita e nunca responde
-        // não pode segurar o slot para sempre.
-        const headerTimer = setTimeout(() => abortController.abort(), DOWNLOAD_STALL_TIMEOUT_MS);
-        let response: Response;
-        try {
-          response = await fetch(resolvedUrl, { signal: abortController.signal });
-        } finally {
-          clearTimeout(headerTimer);
-        }
-        if (!isCurrent()) return;
-        if (!response.ok) {
-          console.warn(`[downloadService] Fetch do blob falhou: HTTP ${response.status}`);
-          const httpError = Object.assign(new Error(`HTTP ${response.status}`), {
-            name: "DownloadHttpError",
-            status: response.status,
-          });
-          if (scheduleRetry(httpError)) return;
-          markDownloadFailed(
-            `Servidor respondeu ${response.status} — tente baixar novamente`,
-            "interrupted",
-          );
-          return;
-        }
-
-        // Com Content-Encoding o fetch descomprime e o Content-Length
-        // (comprimido) não é comparável ao recebido: trata como ausente.
-        const contentLength = response.headers.get("Content-Encoding")
-          ? 0
-          : parseInt(response.headers.get("Content-Length") || "0", 10);
-        const contentType = response.headers.get("Content-Type");
         const targetFileName = fileName || `${meta.title}.mp4`;
-        updateActiveDownload(id, {
-          totalBytes: contentLength,
-          progressKnown: contentLength > 0,
-        });
-        console.log(`[downloadService] Tamanho total: ${contentLength > 0 ? (contentLength / 1024 / 1024).toFixed(1) + "MB" : "desconhecido"}`);
+        let contentLength = 0;
+        let contentType: string | null = null;
+        let transferTooLarge = false;
+        let speedRecorded = false;
+        let progressBaseline: number | null = null;
+        let latestReceived = 0;
+        let lastProgressAt = Date.now();
+        let lastProgressReceived = 0;
+        let lastUiAt = 0;
+        let smoothedSpeed = 0;
+        const transferStartedAt = Date.now();
+        const recordSpeedOnce = () => {
+          if (speedRecorded || progressBaseline === null) return;
+          speedRecorded = true;
+          recordDownloadProviderSpeed(
+            downloadProviderFromUrl(url),
+            Math.max(0, latestReceived - progressBaseline),
+            Date.now() - transferStartedAt,
+          );
+        };
 
-        // Pré-checagens ANTES de ler chunks: espaço livre conhecido e
-        // teto de memória. Erro específico, sem gastar transferência.
-        const memoryDecision = decideDownloadMemory(contentLength);
-        if (memoryDecision.tooLarge) {
-          try { await response.body?.cancel(); } catch {}
-          markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
-          return;
-        }
-        if (contentLength > 0) {
-          let freeBytes: number | null = null;
-          try {
-            const estimate = await getStorageEstimate();
-            if (estimate.quota > 0) freeBytes = Math.max(0, estimate.quota - estimate.usage);
-          } catch { /* estimativa indisponível não bloqueia */ }
-          if (!isCurrent()) return;
-          if (!decideStorageFit(contentLength, freeBytes).ok) {
-            try { await response.body?.cancel(); } catch {}
-            markDownloadFailed("Sem espaço livre suficiente neste aparelho", "no-space");
-            return;
-          }
-        }
-        if (memoryDecision.heavy) {
-          updateActiveDownload(id, { status: "starting", speed: "Aguardando vez (arquivo grande)…", progress: 0 });
-          releaseHeavySlot = await heavyDownloadLimiter.acquire(abortController.signal, id);
-          if (!isCurrent()) return;
-        }
-
-        const commitBlob = async (blob: Blob, head: Uint8Array | null) => {
+        const commitBlob = async (
+          blob: Blob,
+          head: Uint8Array | null,
+        ): Promise<"committed" | "invalid" | "failed"> => {
           const verdict = validateDownloadedBody({
             receivedBytes: blob.size,
             contentLength,
@@ -1583,29 +2086,22 @@ export function triggerDirectDownload(
           if (!verdict.ok) {
             console.warn(`[downloadService] Corpo rejeitado (${verdict.reason}, ${blob.size}B)`);
             markDownloadFailed("Arquivo inválido");
-            return;
+            return "invalid";
           }
-          if (!isCurrent()) return;
-          // Perfil trocou (ex.: p/ criança) durante a transferência:
-          // intenção cancelada antes de gravar, dono nunca errado.
+          if (!isCurrent()) return "failed";
           if ((meta.intentProfileId || meta.intentProfileKind) && !intentValidNow()) {
             markDownloadFailed("Download cancelado: o perfil trocou", "interrupted");
-            return;
+            return "failed";
           }
           if (decideDownloadMemory(blob.size).tooLarge) {
             markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
-            return;
+            return "invalid";
           }
-          // Reproduzibilidade provada no motor local antes de virar
-          // "offline pronto": contêiner conhecido com codec que o
-          // aparelho não decodifica vira incompatível honesto. Probe
-          // inconclusivo (timeout) não quebra formato que toca.
           const probe = await probeDownloadPlayable(blob);
-          if (!isCurrent()) return;
+          if (!isCurrent()) return "failed";
           if (!decideDownloadPlayability(probe).ok) {
             const existing = getDownloadHistory().find(h => h.id === id);
             if (existing?.hasOfflineBlob && existing.downloadState !== "incompatible") {
-              // Re-download incompatível não derruba o offline válido.
               markDownloadFailed("Esta cópia não reproduz neste aparelho; mantida a anterior");
             } else {
               markDownloadFailed(
@@ -1613,123 +2109,114 @@ export function triggerDirectDownload(
                 "incompatible",
               );
             }
-            return;
+            return "invalid";
           }
-          // saveBlob grava em arquivo próprio da geração e só troca os
-          // metadados se esta geração ainda for a vigente; supersedido/
-          // removido no meio, ele limpa o próprio arquivo e devolve false
-          // sem tocar no offline válido anterior nem no arquivo novo.
           const committed = await saveBlob(id, blob, targetFileName, {
             generation,
             isCurrent,
           });
-          if (!committed || !isCurrent()) return;
+          if (!committed || !isCurrent()) return "failed";
           console.log(`[downloadService] Blob offline salvo: ${(blob.size / 1024 / 1024).toFixed(1)}MB pra id=${id}`);
           markOfflineBlobReady(id, blob.size, generation);
           updateActiveDownload(id, { progress: 100, progressKnown: true, bytesReceived: blob.size, totalBytes: blob.size, status: "completed", speed: "Concluído" });
           setTimeout(() => {
             if (activeDownloads.get(id)?.status === "completed") removeActiveDownload(id);
           }, 4500);
-          // VTT PT-BR junto (best-effort, nunca derruba o vídeo).
           void saveOfflineSubtitleFor(meta, id, generation, isCurrent);
+          return "committed";
         };
 
-        const reader = response.body?.getReader();
-        if (!reader) {
-          // Fallback sem reader: response.blob() direto (sem progress).
-          // Sem prazo total: corpo lento mas fluindo não cancela por
-          // velocidade (decisão do dono 2026-12-16); sem reader não há
-          // como distinguir stall de lentidão, então aguarda.
-          const blob = await response.blob();
-          if (!isCurrent()) return;
-          const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-          await commitBlob(blob, head);
-          return;
-        }
-
-        const chunks: Uint8Array[] = [];
-        let receivedLength = 0;
-        let head: Uint8Array | null = null;
-        let lastUpdateAt = Date.now();
-        let lastReceivedAt = Date.now();
-        let lastReceivedLength = 0;
-
         updateActiveDownload(id, { status: "downloading", speed: "Conectando…", progress: 0 });
-
-        while (true) {
-          if (!isCurrent()) {
-            try { await reader.cancel(); } catch {}
-            return;
-          }
-          const { done, value } = await readChunkWithStallTimeout(
-            reader,
-            DOWNLOAD_STALL_TIMEOUT_MS,
-          );
-          if (done) break;
-          if (!isCurrent()) {
-            try { await reader.cancel(); } catch {}
-            return;
-          }
-          if (!value || value.length === 0) continue;
-          // Head acumulado: primeiro chunk minúsculo (<16B) não pode
-          // reprovar a assinatura de um arquivo válido.
-          if (!head || head.length < 16) {
-            const merged = new Uint8Array(Math.min(16, (head?.length || 0) + value.length));
-            if (head) merged.set(head, 0);
-            merged.set(value.slice(0, merged.length - (head?.length || 0)), head?.length || 0);
-            head = merged;
-          }
-          chunks.push(value);
-          receivedLength += value.length;
-          activeDownloadBytes.set(id, receivedLength);
-          const totalInMemory = [...activeDownloadBytes.values()].reduce((sum, n) => sum + n, 0);
-          if (decideDownloadMemory(receivedLength).tooLarge || totalInMemory > 2560 * 1024 * 1024) {
-            try { await reader.cancel(); } catch {}
+        let transfer: DownloadTransferResult | null;
+        try {
+          const connection = (navigator as any)?.connection;
+          transfer = await fetchDownloadBody({
+            id,
+            url: resolvedUrl,
+            signal: abortController.signal,
+            effectiveType: connection?.effectiveType,
+            saveData: Boolean(connection?.saveData),
+            beforeBody: async (info) => {
+              contentLength = info.totalBytes;
+              contentType = info.contentType;
+              updateActiveDownload(id, {
+                totalBytes: contentLength,
+                progressKnown: contentLength > 0,
+              });
+              console.log(`[downloadService] Tamanho total: ${contentLength > 0 ? (contentLength / 1024 / 1024).toFixed(1) + "MB" : "desconhecido"}`);
+              const memoryDecision = decideDownloadMemory(contentLength);
+              if (memoryDecision.tooLarge) {
+                markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
+                return false;
+              }
+              if (contentLength > 0) {
+                let freeBytes: number | null = null;
+                try {
+                  const estimate = await getStorageEstimate();
+                  if (estimate.quota > 0) freeBytes = Math.max(0, estimate.quota - estimate.usage);
+                } catch { /* estimativa indisponível não bloqueia */ }
+                if (!isCurrent()) return false;
+                if (!decideStorageFit(contentLength, freeBytes).ok) {
+                  markDownloadFailed("Sem espaço livre suficiente neste aparelho", "no-space");
+                  return false;
+                }
+              }
+              if (memoryDecision.heavy) {
+                updateActiveDownload(id, { status: "starting", speed: "Aguardando vez (arquivo grande)…", progress: 0 });
+                releaseHeavySlot = await heavyDownloadLimiter.acquire(abortController.signal, id);
+                if (!isCurrent()) return false;
+                updateActiveDownload(id, { status: "downloading", speed: "Conectando…" });
+              }
+              return true;
+            },
+            onProgress: (receivedLength, totalBytes) => {
+              if (progressBaseline === null) {
+                progressBaseline = receivedLength;
+                lastProgressReceived = receivedLength;
+                lastProgressAt = Date.now();
+              }
+              latestReceived = receivedLength;
+              activeDownloadBytes.set(id, receivedLength);
+              const totalInMemory = [...activeDownloadBytes.values()].reduce((sum, n) => sum + n, 0);
+              if (decideDownloadMemory(receivedLength).tooLarge || totalInMemory > 2560 * 1024 * 1024) {
+                transferTooLarge = true;
+                abortController.abort();
+                return;
+              }
+              const now = Date.now();
+              if (now - lastUiAt < 250 || !isCurrent()) return;
+              const dtSec = (now - lastProgressAt) / 1000;
+              const sample = dtSec > 0 ? (receivedLength - lastProgressReceived) / dtSec : 0;
+              smoothedSpeed = smoothDownloadSpeed(smoothedSpeed, sample);
+              updateActiveDownload(id, {
+                progress: totalBytes > 0 ? Math.min(99, (receivedLength / totalBytes) * 100) : 0,
+                progressKnown: totalBytes > 0,
+                bytesReceived: receivedLength,
+                totalBytes,
+                speed: formatDownloadSpeedEta(receivedLength, totalBytes, smoothedSpeed),
+                status: "downloading",
+              });
+              lastUiAt = now;
+              lastProgressAt = now;
+              lastProgressReceived = receivedLength;
+            },
+          });
+        } catch (transferErr) {
+          recordSpeedOnce();
+          if (transferTooLarge) {
+            clearPartialDownloadCache(id);
             markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
             return;
           }
-          // Content-Length mentiroso para menos: corpo maior que o
-          // declarado não é o arquivo prometido.
-          if (contentLength > 0 && receivedLength > contentLength) {
-            try { await reader.cancel(); } catch {}
-            markDownloadFailed("Arquivo inválido");
-            return;
-          }
-
-          const now = Date.now();
-          if (now - lastUpdateAt > 200) {
-            const progress = contentLength > 0 ? Math.min(99, (receivedLength / contentLength) * 100) : 0;
-            const dtSec = (now - lastReceivedAt) / 1000;
-            const dBytes = receivedLength - lastReceivedLength;
-            const speedBytesPerSec = dtSec > 0 ? dBytes / dtSec : 0;
-            const speedMB = speedBytesPerSec / (1024 * 1024);
-            const speedStr = speedMB >= 1 ? `${speedMB.toFixed(1)} MB/s` : `${(speedBytesPerSec / 1024).toFixed(0)} KB/s`;
-            let eta = "";
-            if (contentLength > 0 && speedBytesPerSec > 0) {
-              const remainingBytes = contentLength - receivedLength;
-              const etaSec = remainingBytes / speedBytesPerSec;
-              if (etaSec < 60) eta = `~${etaSec.toFixed(0)}s restantes`;
-              else eta = `~${(etaSec / 60).toFixed(1)}min restantes`;
-            }
-            if (isCurrent()) {
-              updateActiveDownload(id, {
-                progress,
-                progressKnown: contentLength > 0,
-                bytesReceived: receivedLength,
-                totalBytes: contentLength,
-                speed: contentLength > 0 ? `${speedStr} • ${eta}` : `${speedStr} • ${(receivedLength / 1024 / 1024).toFixed(1)}MB`,
-                status: "downloading",
-              });
-            }
-            lastUpdateAt = now;
-            lastReceivedAt = now;
-            lastReceivedLength = receivedLength;
-          }
+          throw transferErr;
         }
-
-        if (!isCurrent()) return;
-        const blob = new Blob(chunks as BlobPart[], { type: "video/mp4" });
-        await commitBlob(blob, head);
+        recordSpeedOnce();
+        if (!transfer || !isCurrent()) return;
+        contentLength = transfer.totalBytes;
+        contentType = transfer.contentType;
+        const blob = new Blob(transfer.chunks as BlobPart[], { type: "video/mp4" });
+        const outcome = await commitBlob(blob, transfer.head);
+        if (outcome === "committed" || outcome === "invalid") clearPartialDownloadCache(id);
       } catch (err: any) {
         if (downloadGenerations.get(id) !== generation) return;
         // Stall/rede morta NÃO cancela de vez (decisão do dono
@@ -1739,6 +2226,13 @@ export function triggerDirectDownload(
         // usuário bumpa a geração antes e cai no return acima; cancelar
         // durante a espera também bumpa e o timer não ressuscita).
         if (scheduleRetry(err)) return;
+        if (err?.name === "DownloadHttpError") {
+          markDownloadFailed(
+            `Servidor respondeu ${err.status || "erro"} — tente baixar novamente`,
+            "interrupted",
+          );
+          return;
+        }
         console.warn(`[downloadService] Não foi possível salvar blob offline:`, err?.message || err);
         markDownloadFailed(
           isRetryableDownloadError(err) ? "Conexão travou — tente baixar novamente" : "Erro no download",

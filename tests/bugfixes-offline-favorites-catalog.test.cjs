@@ -17,7 +17,7 @@ test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e 
   assert.match(dl, /activeCtrl\.abort\(\)/);
   assert.match(dl, /trackPendingBlobDelete\(id, deleteBlob\(id\)\)/);
   assert.match(dl, /trackPendingBlobDelete\("\*", clearAllBlobs\(\)\)/);
-  assert.match(dl, /fetch\(resolvedUrl,\s*\{\s*signal:\s*abortController\.signal\s*\}\)/);
+  assert.match(dl, /fetchDownloadBody\(\{[\s\S]{0,160}url: resolvedUrl,[\s\S]{0,80}signal: abortController\.signal,/);
   assert.match(dl, /status:\s*"error"/);
 
   const page = read('src/pages/DownloadsPage.tsx');

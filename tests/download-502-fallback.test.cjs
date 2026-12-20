@@ -89,7 +89,7 @@ test('fiação: chamadores passam candidatos; re-download busca cópias atuais',
   assert.match(svc, /planDownloadRetry\(\{[\s\S]{0,200}candidateUrls: meta\.downloadUrls/);
   assert.match(svc, /triggerDirectDownload\(plan\.url/);
   // Esgotado vira interrompido visível (baixar de novo), não some nem fila eterna.
-  assert.match(svc, /Servidor respondeu \$\{response\.status\} — tente baixar novamente`,\s*\n?\s*"interrupted"/);
+  assert.match(svc, /Servidor respondeu \$\{err\.status \|\| "erro"\} — tente baixar novamente`,\s*\n?\s*"interrupted"/);
 });
 
 test('servidor: StreamTape atrás do ticket e MixDrop renova em 429/5xx', () => {

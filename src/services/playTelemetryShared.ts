@@ -50,7 +50,7 @@ export function playStartBucketForMs(ms: number): PlayStartBucket {
 }
 
 export interface PlayTelemetryEvent {
-  outcome: "ok" | "fail";
+  outcome: "ok" | "fail" | "stall";
   server: string;
   bucket?: PlayStartBucket;
   terminal?: boolean;
@@ -110,7 +110,7 @@ export function normalizeTransitionTelemetryEvent(raw: any): TransitionTelemetry
 export function normalizePlayTelemetryEvent(raw: any): PlayTelemetryEvent | null {
   if (!raw || typeof raw !== "object") return null;
   const outcome = raw.outcome;
-  if (outcome !== "ok" && outcome !== "fail") return null;
+  if (outcome !== "ok" && outcome !== "fail" && outcome !== "stall") return null;
   const server = typeof raw.server === "string" ? raw.server : "";
   if (!Object.prototype.hasOwnProperty.call(PLAY_TELEMETRY_SERVERS, server)) return null;
   if (outcome === "ok") {
@@ -118,6 +118,7 @@ export function normalizePlayTelemetryEvent(raw: any): PlayTelemetryEvent | null
     // Sucesso sem faixa válida ainda conta como play; só não entra na média.
     return bucket ? { outcome, server, bucket } : { outcome, server };
   }
+  if (outcome === "stall") return { outcome, server };
   return { outcome, server, terminal: raw.terminal === true };
 }
 
@@ -128,7 +129,7 @@ export interface PlayDayAggregate {
   /** Sessões que morreram sem tocar (falha terminal). */
   terminalFail: number;
   /** Tentativas por servidor (fallback incluso) — base do "mais falho". */
-  servers: Record<string, { ok: number; fail: number }>;
+  servers: Record<string, { ok: number; fail: number; stalls?: number; buckets?: Record<string, number> }>;
   /** Sucessos por faixa de tempo até tocar. */
   buckets: Record<string, number>;
   /** Último evento agregado (ms) — alerta só com atividade recente. */
@@ -176,7 +177,15 @@ export function sanitizePlayDayAggregate(raw: any): PlayDayAggregate {
       if (entry && typeof entry === "object") {
         const ok = nonNegInt(entry.ok);
         const fail = nonNegInt(entry.fail);
-        if (ok > 0 || fail > 0) agg.servers[key] = { ok, fail };
+        const stalls = nonNegInt(entry.stalls);
+        const buckets: Record<string, number> = {};
+        if (entry.buckets && typeof entry.buckets === "object") {
+          for (const bucket of PLAY_START_BUCKETS) {
+            const count = nonNegInt(entry.buckets[bucket]);
+            if (count > 0) buckets[bucket] = count;
+          }
+        }
+        if (ok > 0 || fail > 0 || stalls > 0) agg.servers[key] = { ok, fail, stalls, buckets };
       }
     }
   }
@@ -252,10 +261,16 @@ export function applyPlayTelemetryEvent(
   }
   event = event as PlayTelemetryEvent;
   const server = agg.servers[event.server] || (agg.servers[event.server] = { ok: 0, fail: 0 });
-  if (event.outcome === "ok") {
+  if (event.outcome === "stall") {
+    server.stalls = (server.stalls || 0) + 1;
+  } else if (event.outcome === "ok") {
     agg.ok++;
     server.ok++;
-    if (event.bucket) agg.buckets[event.bucket] = (agg.buckets[event.bucket] || 0) + 1;
+    if (event.bucket) {
+      agg.buckets[event.bucket] = (agg.buckets[event.bucket] || 0) + 1;
+      server.buckets = server.buckets || {};
+      server.buckets[event.bucket] = (server.buckets[event.bucket] || 0) + 1;
+    }
   } else {
     server.fail++;
     if (event.terminal) agg.terminalFail++;
@@ -273,9 +288,14 @@ export function mergePlayDayAggregates(
   out.terminalFail += extra.terminalFail;
   out.lastEventAt = Math.max(out.lastEventAt, extra.lastEventAt);
   for (const [key, entry] of Object.entries(extra.servers)) {
-    const target = out.servers[key] || (out.servers[key] = { ok: 0, fail: 0 });
+    const target = out.servers[key] || (out.servers[key] = { ok: 0, fail: 0, stalls: 0, buckets: {} });
     target.ok += entry.ok;
     target.fail += entry.fail;
+    target.stalls = (target.stalls || 0) + (entry.stalls || 0);
+    target.buckets = target.buckets || {};
+    for (const [bucket, count] of Object.entries(entry.buckets || {})) {
+      target.buckets[bucket] = (target.buckets[bucket] || 0) + count;
+    }
   }
   for (const [bucket, count] of Object.entries(extra.buckets)) {
     out.buckets[bucket] = (out.buckets[bucket] || 0) + count;
@@ -333,6 +353,11 @@ export interface PlayHealthSummary {
   avgStartSec: number | null;
   buckets: Record<string, number>;
   lastEventAt: number;
+  /** Saúde por servidor hoje: tentativas, falha, stalls e início médio. */
+  servers: Array<{
+    key: string; label: string; attempts: number; ok: number; fail: number;
+    failureRate: number; stalls: number; avgStartSec: number | null;
+  }>;
   /** Trocas de episódio hoje: total, % preparadas, média estimada e por servidor. */
   transitions: TransitionHealthSummary;
 }
@@ -431,6 +456,20 @@ export function summarizePlayDay(agg: PlayDayAggregate, day: string): PlayHealth
     avgStartSec: bucketTotal > 0 ? Math.round((bucketWeightedSec / bucketTotal) * 10) / 10 : null,
     buckets: { ...agg.buckets },
     lastEventAt: agg.lastEventAt,
+    servers: Object.entries(agg.servers).map(([key, entry]) => {
+      const attempts = entry.ok + entry.fail;
+      let bt = 0, bw = 0;
+      for (const bucket of PLAY_START_BUCKETS) {
+        const c = entry.buckets?.[bucket] || 0; bt += c; bw += c * PLAY_BUCKET_MIDPOINT_SEC[bucket];
+      }
+      return {
+        key, label: PLAY_TELEMETRY_SERVERS[key] || key, attempts,
+        ok: entry.ok, fail: entry.fail,
+        failureRate: attempts > 0 ? Math.round((entry.fail / attempts) * 1000) / 10 : 0,
+        stalls: entry.stalls || 0,
+        avgStartSec: bt > 0 ? Math.round((bw / bt) * 10) / 10 : null,
+      };
+    }).sort((a, b) => b.attempts - a.attempts),
     transitions: summarizeTransitions(agg.transitions || emptyTransitionDayAggregate()),
   };
 }
@@ -476,6 +515,16 @@ export function evaluatePlayDegradation(
       };
     }
   }
+  const sick = (summary.servers || []).find(
+    (s) => s.attempts >= 20 && s.failureRate >= 50
+  );
+  if (sick) {
+    return {
+      kind: "failure_rate",
+      level: "warning",
+      message: `Servidor ${sick.label} falhando em ${sick.failureRate}% das tentativas hoje (${sick.fail} de ${sick.attempts}). Vale conferir/rebaixar essa fonte.`,
+    };
+  }
   if (
     summary.ok >= PLAY_DEGRADATION_MIN_OK_FOR_SLOW &&
     summary.avgStartSec !== null &&
@@ -506,6 +555,8 @@ export interface PlayTelemetrySession {
   noteSuccess(server: string): void;
   /** Erro final na tela (nenhuma fonte tocou). */
   noteTerminalFailure(): void;
+  /** Stall sustentado já confirmado tocando (aviso conexão lenta). */
+  noteStall(server: string): void;
   /** Modal fechou: tentativa pendente é abandono, não falha. */
   noteClosed(): void;
 }
@@ -516,6 +567,7 @@ export function createPlayTelemetrySession(
 ): PlayTelemetrySession {
   let current: { identity: string; server: string; startedAt: number; confirmed: boolean } | null =
     null;
+  let lastStallAt = -Infinity;
   const emit = (event: PlayTelemetryEvent) => {
     try {
       send(event);
@@ -555,6 +607,13 @@ export function createPlayTelemetrySession(
       const server = current.server;
       current = null;
       emit({ outcome: "fail", server, terminal: true });
+    },
+    noteStall(server) {
+      if (!current || !current.confirmed || current.server !== server) return;
+      const now = nowFn();
+      if (now - lastStallAt < 60_000) return; // 1 stall/min por sessão
+      lastStallAt = now;
+      emit({ outcome: "stall", server });
     },
     noteClosed() {
       current = null;

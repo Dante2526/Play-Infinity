@@ -198,13 +198,23 @@ async function saveBlobNative(
     let offset = 0;
     let isFirstChunk = true;
 
+    // Pipeline de 1 chunk: converte o próximo p/ base64 enquanto o
+    // atual grava na bridge — CPU e IO sobrepostos, ordem intacta.
+    let nextChunkBase64: Promise<string> | null = blobToBase64(
+      blob.slice(0, CHUNK_SIZE),
+    );
     while (offset < blob.size || isFirstChunk) {
       if (options?.isCurrent && !options.isCurrent()) {
         await deleteNativeFile(filePath);
         return false;
       }
-      const slice = blob.slice(offset, offset + CHUNK_SIZE);
-      const chunkBase64 = await blobToBase64(slice);
+      const chunkBase64 = await nextChunkBase64!;
+      const nextOffset = offset + CHUNK_SIZE;
+      nextChunkBase64 = nextOffset < blob.size
+        ? blobToBase64(blob.slice(nextOffset, nextOffset + CHUNK_SIZE))
+        : null;
+      // Falha do prefetch só importa quando ele virar o chunk atual.
+      nextChunkBase64?.catch(() => {});
 
       if (isFirstChunk) {
         await Filesystem.writeFile({

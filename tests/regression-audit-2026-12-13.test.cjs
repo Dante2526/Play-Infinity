@@ -134,11 +134,11 @@ test('offline: nome único entre reinícios, commit IDB e despejo rastreado', ()
   // stall de verdade é detectado no caminho com reader e retoma com
   // backoff (isRetryableDownloadError), sem cancelar de vez.
   assert.doesNotMatch(service, /blobTimer/);
-  assert.match(service, /const blob = await response\.blob\(\);/);
-  assert.match(service, /readChunkWithStallTimeout\(\s*reader,\s*DOWNLOAD_STALL_TIMEOUT_MS,/);
+  assert.match(service, /const blob = await input\.response\.blob\(\);/);
+  assert.match(service, /readChunkWithStallTimeout\(reader, DOWNLOAD_STALL_TIMEOUT_MS\)/);
   assert.match(service, /const scheduleRetry = \(err: unknown\)[\s\S]{0,300}planDownloadRetry\(\{/); assert.match(service, /attempt >= DOWNLOAD_STALL_MAX_RETRIES/);
   // Head acumulado entre chunks minúsculos.
-  assert.match(service, /head\.length < 16/);
+  assert.match(service, /headFromChunks\(chunks\)/);
 });
 
 test('STT: corpo json também dentro do prazo nos dois motores', () => {

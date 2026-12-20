@@ -376,6 +376,14 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (error) playTelemetryRef.current.noteTerminalFailure();
   }, [error]);
+  // Stall sustentado provado (mesmo sinal do aviso "conexão lenta"):
+  // telemetria agregada por servidor, sem título/usuário.
+  useEffect(() => {
+    if (slowConnection && isOpen) {
+      playTelemetryRef.current.noteStall(selectedServerKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slowConnection, isOpen, selectedServerKey]);
   useEffect(() => {
     if (!isOpen) playTelemetryRef.current.noteClosed();
   }, [isOpen]);

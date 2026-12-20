@@ -93,14 +93,14 @@ test('rede lenta só com stall provado; queda/servidor têm rótulo próprio e r
   const svc = read('src/services/downloadService.ts');
   // Autorização sem conexão e HTTP transitório retomam, não morrem.
   assert.match(svc, /authorized\.code === "NETWORK" && scheduleRetry/);
-  assert.match(svc, /if \(scheduleRetry\(httpError\)\) return;/);
+  assert.match(svc, /if \(scheduleRetry\(err\)\) return;/);
   // Retry preserva o aviso fechado (não ressuscita popup).
   assert.match(svc, /preserveDismissed: \(meta\.stallRetryAttempt \|\| 0\) > 0/);
 });
 
 test('progresso honesto: sem tamanho declarado não é 0% fingido nem Turbo inventado', () => {
   const svc = read('src/services/downloadService.ts');
-  assert.match(svc, /progressKnown: contentLength > 0/);
+  assert.match(svc, /progressKnown: totalBytes > 0/);
   assert.match(svc, /bytesReceived: receivedLength/);
   const bar = read('src/components/BidirectionalProgressBar.tsx');
   assert.doesNotMatch(bar, /MixDrop Turbo|pontos de download simultâneo|Expansão bidirecional ativa/);

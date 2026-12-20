@@ -113,7 +113,8 @@ test('backend: lookups leves fora do bucket compartilhado de scraping', () => {
   const prefixes = src.slice(src.indexOf('const scrapingPrefixes'), src.indexOf('app.use("/api"'));
   assert.doesNotMatch(prefixes, /encontrei-lookup|catalog-season|check-season/);
   assert.match(prefixes, /"\/md-stream"/);
-  assert.match(prefixes, /"\/download"/);
+  assert.doesNotMatch(prefixes, /"\/download"/, 'download segmentado tem bucket próprio de streaming');
+  assert.match(src, /req\.path === "\/download" \|\|[\s\S]{0,400}return liveStreamLimiter/);
 });
 
 test('boundedCache: pageCache WatchPlayer tem orçamento em bytes', async () => {

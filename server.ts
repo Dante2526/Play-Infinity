@@ -475,8 +475,7 @@ process.on("uncaughtException", (err) => {
     "/native-player",
     "/anime-stream",
     "/vixsrc-stream",
-    "/embed-probe",
-    "/download"
+    "/embed-probe"
   ];
 
   app.use("/api", (req, res, next) => {
@@ -496,6 +495,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/md-proxy") ||
       req.path.startsWith("/byse-stream") ||
       req.path.startsWith("/byse-hls.js") ||
+      req.path === "/download" ||
       req.path.startsWith("/streamtape-stream") ||
       req.path.startsWith("/watch-hls") ||
       req.path.startsWith("/streamtape-proxy-iframe")

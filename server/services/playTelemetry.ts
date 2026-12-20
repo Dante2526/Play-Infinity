@@ -131,6 +131,12 @@ function incrementPayload(agg: PlayDayAggregate, increment: (n: number) => any):
     const server: any = {};
     if (entry.ok > 0) server.ok = increment(entry.ok);
     if (entry.fail > 0) server.fail = increment(entry.fail);
+    if ((entry.stalls || 0) > 0) server.stalls = increment(entry.stalls || 0);
+    const sBuckets: any = {};
+    for (const [bucket, count] of Object.entries(entry.buckets || {})) {
+      if (count > 0) sBuckets[bucket] = increment(count);
+    }
+    if (Object.keys(sBuckets).length > 0) server.buckets = sBuckets;
     if (Object.keys(server).length > 0) servers[key] = server;
   }
   if (Object.keys(servers).length > 0) day.servers = servers;
@@ -214,7 +220,13 @@ export async function flushPlayTelemetry(): Promise<boolean> {
         if (!target) continue;
         target.ok = Math.max(0, target.ok - entry.ok);
         target.fail = Math.max(0, target.fail - entry.fail);
-        if (target.ok === 0 && target.fail === 0) delete current.servers[key];
+        target.stalls = Math.max(0, (target.stalls || 0) - (entry.stalls || 0));
+        target.buckets = target.buckets || {};
+        for (const [bucket, count] of Object.entries(entry.buckets || {})) {
+          const left = (target.buckets[bucket] || 0) - count;
+          if (left > 0) target.buckets[bucket] = left; else delete target.buckets[bucket];
+        }
+        if (target.ok === 0 && target.fail === 0 && !target.stalls) delete current.servers[key];
       }
       for (const [bucket, count] of Object.entries(sent.buckets)) {
         const left = (current.buckets[bucket] || 0) - count;
