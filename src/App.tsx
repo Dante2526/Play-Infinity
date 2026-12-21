@@ -436,6 +436,8 @@ export default function App() {
     // oficiais); sem como provar os oficiais, não abre.
     const effectiveChannel = kidsLiveRef.current ? resolveKidsLiveChannel(channel) : channel;
     if (!effectiveChannel) return false;
+    // Re-resolvido se trocar p/ Kids durante o acquire (abaixo).
+    let channelToOpen = effectiveChannel;
     // Sem premium/trial (e fora do loading da assinatura): não reproduz,
     // abre o mesmo paywall do VOD. A página Live continua navegável
     // (visível-mas-bloqueado); só a reprodução é travada.
@@ -457,7 +459,7 @@ export default function App() {
         releasePlaybackLease("cast");
         endCastSessionBestEffort();
       }
-      setActiveLiveChannel(effectiveChannel);
+      setActiveLiveChannel(channelToOpen);
     };
     // Sessão já concedida (zap/reabrir/mini): só heartbeat, abre já.
     if (hasPlaybackLeaseSession("live") && !leaseOpts?.takeover) {
@@ -474,13 +476,25 @@ export default function App() {
       onRevoked: (active, reason) => handleLeaseRevoked("live", active, reason),
     }).then((lease) => {
       if (liveOpenTokenRef.current !== token) return;
+      // Trocou p/ Kids durante o acquire: canal adulto não abre com
+      // a versão pré-troca (o efeito Kids só fecha canal JÁ aberto);
+      // canal infantil re-resolve p/ versão filtrada. Sem versão
+      // segura, libera o lease recém-adquirido e não abre.
+      if (kidsLiveRef.current) {
+        const resolved = resolveKidsLiveChannel(channel);
+        if (!resolved) {
+          releasePlaybackLease("live");
+          return;
+        }
+        channelToOpen = resolved;
+      }
       if (lease.status === "blocked") {
         screenLimitPendingRef.current = async () =>
           openLiveChannelRef.current?.(channel, allChannels, { takeover: true }) === true;
         setScreenLimitPrompt({
           variant: "blocked",
           slot: "live",
-          title: effectiveChannel.name,
+          title: channelToOpen.name,
           active: lease.active,
           reason: lease.reason,
         });
@@ -548,6 +562,11 @@ export default function App() {
     if (activeProfile.kind !== "kids" || !activeLiveChannel) return;
     const resolved = resolveKidsLiveChannel(activeLiveChannel);
     if (!resolved) {
+      // Libera a tela do Live na hora, sem depender só do efeito de
+      // transição aberto→fechado (ordem de efeitos/reabertura rápida
+      // não pode segurar o lease do canal adulto fechado).
+      liveOpenTokenRef.current++;
+      releasePlaybackLease("live");
       setActiveLiveChannel(null);
       liveChannelsBaseRef.current = [];
       setLiveChannelsList([]);
@@ -1866,6 +1885,33 @@ export default function App() {
     }
   }, [screenLimitPrompt, screenLimitBusy, handleLeaseRevoked, resumeLocalPlayback]);
 
+  // Offline→online dentro do player (drawer/autoplay): acquire novo
+  // barrado mostra o mesmo overlay da abertura; "Assistir aqui"
+  // toma a vaga e repete a navegação p/ o episódio streaming.
+  const handlePlayerLeaseBlocked = useCallback((
+    active: ActiveScreenInfo[],
+    reason: PlaybackLeaseBlockReason | null,
+    retry: () => Promise<void>,
+  ) => {
+    screenLimitPendingRef.current = async () => {
+      const lease = await acquirePlaybackLease("vod", "vod", {
+        takeover: true,
+        onRevoked: (a, r) => handleLeaseRevoked("vod", a, r),
+      });
+      if (lease.status === "blocked") return false;
+      await retry();
+      return true;
+    };
+    setScreenLimitPrompt({
+      variant: "blocked",
+      slot: "vod",
+      title: playerModalRef.current.title,
+      backdropUrl: playerModalRef.current.backdropUrl || playerModalRef.current.posterUrl || playerModalRef.current.imageUrl,
+      active,
+      reason,
+    });
+  }, [handleLeaseRevoked]);
+
   const handleScreenLimitDismiss = useCallback(() => {
     const prompt = screenLimitPrompt;
     if (!prompt) return;
@@ -2482,6 +2528,8 @@ export default function App() {
             initialServerKey={playerModal.serverKey}
             initialPartyCode={playerModal.partyCode}
             onPlayMovie={openPlayer}
+            onLeaseRevoked={(active, reason) => handleLeaseRevoked("vod", active, reason)}
+            onLeaseBlocked={handlePlayerLeaseBlocked}
           /></React.Suspense>
         )}
 

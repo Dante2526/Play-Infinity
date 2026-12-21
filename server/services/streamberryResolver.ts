@@ -157,11 +157,57 @@ const streamCache = {
 };
 const streamInFlight = new Map<string, Promise<StreamberryStreamResolution>>();
 const streamberryBreaker = createProviderCircuitBreaker();
+// Identidade por m3u8 PERSISTENTE e separada do cache de resolução
+// (mesmo modelo do AniDigital): o wrapper guarda o streamUrl assinado
+// da abertura e o reusa em TODA pausa longa. Se a identidade vivesse só
+// no streamCache, um segmento .ts 403 invalidava a resolução e o
+// manifesto seguinte (mesma URL antiga) achava identities=[] -> 502,
+// e a 2ª pausa repetia o streamUrl morto sem ponte pra re-resolver.
+// Invalidar a resolução NUNCA apaga esta ponte; ela expira sozinha
+// (6h, TTL do catálogo — cobre sessão/pausas além dos 2h do stream).
+const identityByUrlShared = createSharedFileCache<StreamberryIdentity>({
+  name: "streamberry-identity-by-url.json",
+  maxEntries: MAX_CACHE_ENTRIES,
+  validate: (value): value is StreamberryIdentity => {
+    const v = value as StreamberryIdentity | null;
+    return !!v && typeof v === "object" && typeof v.name === "string" &&
+      (v.provider === "vidara" || v.provider === "lulu") &&
+      (v.type === "movie" || v.type === "tv");
+  },
+});
+
+function recordStreamberryIdentity(
+  m3u8: string | undefined,
+  identity: StreamberryIdentity | undefined,
+): void {
+  if (!m3u8 || !identity?.name) return;
+  try {
+    // Hit de cache chama isto toda vez: só grava (persist em disco)
+    // quando a ponte ainda não existe ou mudou de identidade.
+    const existing = identityByUrlShared.get(m3u8);
+    if (existing && existing.provider === identity.provider &&
+        existing.name === identity.name && existing.id === identity.id &&
+        existing.season === identity.season && existing.episode === identity.episode) return;
+    identityByUrlShared.set(m3u8, identity, Date.now() + CATALOG_TTL_OK);
+  } catch { /* mapa é best-effort */ }
+}
+
+/** URL de mídia pertence à pasta do m3u8 conhecido (variante/segmento)? */
+function streamberryMediaUrlMatchesM3u8(m3u8: string, target: string, targetUrl: URL): boolean {
+  if (m3u8 === target) return true;
+  try {
+    const knownUrl = new URL(m3u8);
+    const dir = knownUrl.pathname.slice(0, knownUrl.pathname.lastIndexOf("/") + 1);
+    return knownUrl.origin === targetUrl.origin && dir.length > 1 &&
+      targetUrl.pathname.startsWith(dir);
+  } catch { return false; }
+}
 
 export function clearStreamberryCache(): void {
   catalogCache.clear();
   catalogInFlight.clear();
   streamCache.clear();
+  identityByUrlShared.clear();
   streamInFlight.clear();
   streamberryBreaker.reset();
   vidaraSessions.clear();
@@ -185,21 +231,32 @@ export function invalidateStreamberryIdentitiesByMediaUrl(mediaUrl: string): { i
   let targetUrl: URL | null = null;
   try { targetUrl = new URL(target); } catch { return { identities: [], removed: 0 }; }
   const identities: StreamberryIdentity[] = [];
+  const seen = new Set<string>();
+  const pushIdentity = (identity: StreamberryIdentity | undefined) => {
+    if (!identity?.name) return;
+    const key = `${identity.provider}:${identity.id || ""}:${identity.type}:` +
+      `${identity.season || 0}:${identity.episode || 0}:${identity.name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    identities.push(identity);
+  };
+  // Ponte persistente primeiro (exata ou pela pasta do segmento morto):
+  // sobrevive à invalidação, então manifesto/2ª pausa com a URL antiga
+  // ainda re-resolve mesmo depois do .ts 403 ter derrubado o cache.
+  for (const knownM3u8 of [...identityByUrlShared.keys()]) {
+    if (streamberryMediaUrlMatchesM3u8(knownM3u8, target, targetUrl)) {
+      pushIdentity(identityByUrlShared.get(knownM3u8));
+    }
+  }
   let removed = 0;
   for (const key of [...streamCache.keys()]) {
     const cached = streamCache.get(key);
     if (!cached?.m3u8) continue;
-    let match = cached.m3u8 === target;
-    if (!match) {
-      try {
-        const cachedUrl = new URL(cached.m3u8);
-        const dir = cachedUrl.pathname.slice(0, cachedUrl.pathname.lastIndexOf("/") + 1);
-        match = cachedUrl.origin === targetUrl.origin && dir.length > 1 &&
-          targetUrl.pathname.startsWith(dir);
-      } catch { match = false; }
-    }
-    if (match) {
-      if (cached.identity) identities.push(cached.identity);
+    if (streamberryMediaUrlMatchesM3u8(cached.m3u8, target, targetUrl)) {
+      // Resolução antiga sem ponte (persistida antes do mapa): grava a
+      // identidade antes de derrubar, pra próxima pausa não ficar órfã.
+      recordStreamberryIdentity(cached.m3u8, cached.identity);
+      pushIdentity(cached.identity);
       streamCache.delete(key);
       removed += 1;
     }
@@ -1053,7 +1110,11 @@ export async function resolveStreamberryProviderStream(opts: {
     const cached = streamCache.get(key);
     if (cached) {
       const ttl = cached.available ? STREAM_TTL_OK : (cached.negativeTtlMs ?? STREAM_TTL_FAIL);
-      if (Date.now() - cached.resolvedAt < ttl) return cached;
+      if (Date.now() - cached.resolvedAt < ttl) {
+        // Hit antigo sem ponte persistente: registra antes de servir.
+        if (cached.available) recordStreamberryIdentity(cached.m3u8, cached.identity);
+        return cached;
+      }
     }
   }
 
@@ -1181,6 +1242,7 @@ export async function resolveStreamberryProviderStream(opts: {
             },
           };
           setBounded(streamCache, key, result);
+          recordStreamberryIdentity(result.m3u8, result.identity);
           return result;
         }
       }

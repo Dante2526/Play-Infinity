@@ -98,12 +98,54 @@ test('trailer: teaser PT vence trailer EN; clip/short PT não rouba de trailer E
   assert.equal(hasPortugueseTrailer(ranked), false);
 });
 
-test('trailer: busca pede pt e en/null explicitamente; detalhes sem PT no append confirma no endpoint dedicado', () => {
+test('trailer: título localizado + Trailer oficial vence inglês mesmo com iso errado no TMDB', async () => {
+  const { rankAndFormatTrailerVideos, hasBrazilianTrailer, hasPortugueseTrailer } = await loadTmdb();
+  // Caso Em Nome de Outro: o vídeo PT-BR não diz "dublado" no título.
+  // Se o TMDB o registrar com iso es/en, o título localizado distinto
+  // do original + "Trailer oficial" ainda é evidência de português.
+  const ranked = rankAndFormatTrailerVideos([
+    V('drVqSxPSa6w', 'PROXIES | Official Trailer | Netflix', 'en'),
+    V('AUjuS7oBlh8', 'Em Nome de Outro | Trailer oficial | Netflix', 'es'),
+  ], { localizedTitle: 'Em Nome de Outro', originalTitle: 'En nombre de otro' });
+  assert.equal(ranked[0].key, 'AUjuS7oBlh8');
+  assert.equal(ranked[0].locale, 'pt');
+  assert.equal(ranked[0].isDubbed, false, 'sem marcador, não promete dublado');
+  assert.equal(hasPortugueseTrailer(ranked), true);
+  assert.equal(hasBrazilianTrailer(ranked), false, 'região não provada não encerra a busca PT-BR');
+
+  // Clip/teaser PT-BR não encerra: trailer PT-BR oficial ainda é buscado.
+  const teaserOnly = rankAndFormatTrailerVideos([
+    V('ptteas1', 'Teaser Dublado', 'pt', { type: 'Teaser', iso_3166_1: 'BR' }),
+    V('ptclip1', 'Clipe Dublado', 'pt', { type: 'Clip', iso_3166_1: 'BR' }),
+  ]);
+  assert.equal(hasBrazilianTrailer(teaserOnly), false);
+  assert.equal(hasPortugueseTrailer(teaserOnly), true, 'teaser PT conta como português');
+  const clipOnly = rankAndFormatTrailerVideos([
+    V('ptclip1', 'Clipe Dublado', 'pt', { type: 'Clip', iso_3166_1: 'BR' }),
+  ]);
+  assert.equal(hasPortugueseTrailer(clipOnly), false, 'clip não é trailer');
+});
+
+test('trailer: PT-BR > português sem região > PT-PT > inglês, com locale na saída', async () => {
+  const { rankAndFormatTrailerVideos } = await loadTmdb();
+  const ranked = rankAndFormatTrailerVideos([
+    V('enoff01', 'Official Trailer', 'en'),
+    V('ptpt001', 'Trailer Oficial', 'pt', { iso_3166_1: 'PT' }),
+    V('ptunk01', 'Trailer Legendado', null),
+    V('ptbr001', 'Trailer Oficial', 'pt', { iso_3166_1: 'BR' }),
+  ]);
+  assert.deepEqual(ranked.map(v => v.key), ['ptbr001', 'ptunk01', 'ptpt001', 'enoff01']);
+  assert.deepEqual(ranked.map(v => v.locale), ['pt-BR', 'pt', 'pt-PT', 'en']);
+});
+
+test('trailer: busca pede pt e en/null; sem PT-BR no TMDB chama reserva oficial do YouTube', () => {
   const tmdb = fs.readFileSync(path.join(ROOT, 'src/services/tmdb.ts'), 'utf8');
   assert.match(tmdb, /include_video_language=pt,en,null/);
   assert.match(tmdb, /\/videos\?language=pt-BR&include_video_language=pt/);
   assert.match(tmdb, /\/videos\?language=en-US&include_video_language=en,null/);
+  assert.match(tmdb, /\/api\/trailer-youtube-pt\?id=/);
+  assert.match(tmdb, /hasBrazilianTrailer\(ranked\)/);
   const details = fs.readFileSync(path.join(ROOT, 'src/pages/DetailsPage.tsx'), 'utf8');
-  assert.match(details, /hasPortugueseTrailer\(appendedVideos\)/);
-  assert.match(details, /getTrailerList\(identity\.id, identity\.type\)/);
+  assert.match(details, /hasBrazilianTrailer\(appendedVideos\)/);
+  assert.match(details, /getTrailerList\(identity\.id, identity\.type, \{ \.\.\.trailerContext, appendedRawVideos \}\)/);
 });

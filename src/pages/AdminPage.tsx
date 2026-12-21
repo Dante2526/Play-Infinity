@@ -410,7 +410,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
         date: nowIso,
         expirationDate: targetDate.toISOString(),
         plan: newType,
-        amount: newType === "mensal" ? (client.monthlyFee || "13,00") : newType === "anual" ? (Number(String(client.monthlyFee || "13,00").replace(",", ".")) * 12).toFixed(2).replace(".", ",") : undefined,
+        amount: newType === "mensal" ? (client.monthlyFee || "12,99") : newType === "anual" ? (Number(String(client.monthlyFee || "12,99").replace(",", ".")) * 12).toFixed(2).replace(".", ",") : undefined,
         paymentMethod: "Renovação Manual (Admin)",
         note:
           eventType === "reactivation"

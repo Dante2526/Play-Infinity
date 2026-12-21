@@ -35,9 +35,9 @@ test('migração de expirado: ordem e condições idênticas (histórico antes d
 
 test('migração de mensalidade legada: valores, corte e guarda preservados', () => {
   assert.match(service, /new Date\("2026-09-19T00:00:00-03:00"\)/);
-  assert.match(service, /const assignedNum = data\.plano === "plus" \? 17\.00 : isLegacy \? 9\.90 : 13\.00;/);
+  assert.match(service, /const assignedNum = data\.plano === "plus" \? 17\.00 : isLegacy \? 9\.90 : 12\.99;/);
   assert.match(service, /if \(!migratedFeeIds\.has\(docSnap\.id\)\) \{[\s\S]*?updateDoc\(doc\(db, "usuarios", docSnap\.id\), \{\s*valorMensalidade: assignedNum,\s*valor: assignedTxt/);
-  assert.match(service, /feeFormatted = rawFee === 17 \? "17,00" : rawFee === 13 \? "13,00" : "9,90";/);
+  assert.match(service, /feeFormatted = rawFee === 17 \? "17,00" : rawFee === 12\.99 \? "12,99" : rawFee === 13 \? "13,00" : "9,90";/);
 });
 
 test('ordem das escritas dentro do loop: expirado antes de mensalidade, lista depois', () => {

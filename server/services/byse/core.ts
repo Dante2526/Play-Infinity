@@ -2012,6 +2012,11 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
     var pausedAt = null, pausedPosition = initialSeek, renewing = false, desiredPaused = false, hasStartedPlayback = false, startupPauseRetries = 0, lastPlayCmdAt = 0;
+    /* Alvo/velocidade DURANTE a renovação (fetch+PoW pode levar dezenas
+       de segundos): seek/rate do usuário nesse intervalo vencem a
+       posição congelada pré-renovação — sem isto o onMeta sobrescrevia
+       o seek e o startHls resetava a velocidade p/ 1x. */
+    var renewalPosition = null, renewalRate = null;
 
 
 
@@ -2133,7 +2138,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
       if (!v) return;
-      if (renewing) { try { window.parent.postMessage({ type: "WATCHPLAY_STATUS", renewing: true, paused: false, currentTime: pausedPosition || v.currentTime || 0, duration: v.duration || 0, buffering:true, readyState: v.readyState || 0 }, "*"); } catch (e) {} return; }
+      if (renewing) { try { window.parent.postMessage({ type: "WATCHPLAY_STATUS", renewing: true, paused: !!desiredPaused, currentTime: renewalPosition !== null ? renewalPosition : (pausedPosition || v.currentTime || 0), duration: v.duration || 0, buffering:true, readyState: v.readyState || 0, playbackRate: renewalRate || v.playbackRate || 1, muted: !!v.muted, volume: typeof v.volume === "number" ? v.volume : 1 }, "*"); } catch (e) {} return; }
 
 
 
@@ -2360,6 +2365,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
       if (d.type === "SEEK" && v && typeof d.targetTime === "number" && isFinite(d.targetTime)) { d = Object.assign({}, d, { targetTime: Math.max(0, Math.min(d.targetTime, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
 
         if (!desiredPaused) pausedAt = null; pausedPosition = d.targetTime;
+        if (renewing) renewalPosition = d.targetTime;
 
         if (v.readyState >= 1) v.currentTime = d.targetTime; else { initialSeek = d.targetTime; appliedInitial = false; }
 
@@ -2370,6 +2376,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
       if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number" && isFinite(d.time)) { d = Object.assign({}, d, { time: Math.max(0, Math.min(d.time, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
 
         if (!desiredPaused) pausedAt = null; pausedPosition = d.time;
+        if (renewing) renewalPosition = d.time;
 
         if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
 
@@ -2377,7 +2384,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { if (!desiredPaused) pausedAt = null; var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; }
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { if (!desiredPaused) pausedAt = null; var relBase = renewing && renewalPosition !== null ? renewalPosition : (v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0)); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; if (renewing) renewalPosition = relTarget; }
 
 
 
@@ -2397,13 +2404,14 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
            sobrescrito pelo applySeek da retomada. */
 
-        var introBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
+        var introBase = renewing && renewalPosition !== null ? renewalPosition : (v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0));
 
         var introTarget = Math.max(0, Math.min(introBase + secIntro, isFinite(v.duration) && v.duration > 0 ? v.duration - 5 : Infinity));
 
         if (v.readyState >= 1) v.currentTime = introTarget; else { initialSeek = introTarget; appliedInitial = false; }
 
         pausedPosition = introTarget;
+        if (renewing) renewalPosition = introTarget;
 
 
 
@@ -2431,7 +2439,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; sendStatus(); }
+      if (d.type === "SET_PLAYBACK_RATE" && v && typeof d.rate === "number") { v.playbackRate = d.rate; if (renewing) renewalRate = d.rate; sendStatus(); }
       if (d.type === "REQUEST_STATUS") sendStatus();
 
 

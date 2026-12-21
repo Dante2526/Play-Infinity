@@ -144,6 +144,11 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
       params.set("provider", serverKey === "srv_vidara" ? "vidara" : "lulu");
       params.set("type", identity.type);
       if (name) params.set("name", name);
+      // refresh=1 obrigatório: sem ele o lookup devolve o cache de 2h
+      // (available=true) mesmo com o token morto — renewedOk falso que
+      // encurtava o watchdog de 7s pra 5s sobre uma fonte expirada.
+      // Com refresh, available=true prova extração fresca de verdade.
+      params.set("refresh", "1");
       return `/api/streamberry-lookup?${params}`;
     case "srv_anidigital": {
       const ani = new URLSearchParams({
@@ -151,6 +156,9 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
         type: identity.type,
         tmdb_id: String(identity.id),
         audio: identity.audio === "leg" ? "leg" : "dub",
+        // Mesmo buraco do Streamberry: cache/catálogo de 6h afirmava
+        // available sem re-resolver; refresh prova fonte fresca.
+        refresh: "1",
       });
       if (tv) {
         ani.set("s", String(identity.season || 1));

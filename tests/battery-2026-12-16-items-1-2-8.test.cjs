@@ -35,7 +35,7 @@ test('1: restauração automática manda SET_VOLUME com preserveMuted', () => {
     assert.ok(line.includes('preserveMuted: true'), line.trim());
   }
   // Ponte offline obedece o mesmo contrato.
-  assert.match(modal, /cmd\.volume > 0 && !cmd\.preserveMuted\) video\.muted = false/);
+  assert.match(modal, /if \(!cmd\.preserveMuted\) video\.muted = clamped === 0;/);
 });
 
 test('1: todo wrapper só mexe no muted em SET_VOLUME sem preserveMuted (muted = vol===0)', () => {

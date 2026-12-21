@@ -236,3 +236,26 @@ export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; ti
   if (startTime > 0) request.currentTime = startTime;
   return request;
 }
+
+/**
+ * Evento do plugin nativo de cast significa fim/desconexão?
+ * Payload de estado genérico só encerra com marca explícita de
+ * fim/desconexão; mídia pausada/buffering NÃO encerra (pausado
+ * segura a tela) e IDLE só conta com idleReason de término
+ * (FINISHED/CANCELLED/ERROR), nunca sozinho.
+ */
+export function isNativeCastEndEvent(eventName: string, payload: any): boolean {
+  const endName = /session(Ended|Ending|Disconnected)|cast(Ended|Disconnected)|disconnected/i;
+  if (endName.test(eventName)) return true;
+  const state = String(
+    payload?.state || payload?.sessionState || payload?.status || payload?.playerState || '',
+  );
+  const idleReason = String(payload?.idleReason || payload?.reason || '');
+  const finished = /finished|cancelled|canceled|error|interrupted/i.test(idleReason);
+  const isIdle = /^idle$/i.test(state);
+  if (isIdle) return finished;
+  const endedState = /ended|ending|disconnected|no_?session/i.test(state);
+  if (endedState) return true;
+  const finishedReason = /finished|cancelled|canceled/i.test(String(payload?.idleReason || ''));
+  return finishedReason;
+}

@@ -62,7 +62,7 @@ import {
   formatImageUrl,
   formatResponsiveBackdropUrl,
   rankAndFormatTrailerVideos,
-  hasPortugueseTrailer,
+  hasBrazilianTrailer,
   getGenreNames, 
   getProviderSeries,
   getProviderMovies,
@@ -469,6 +469,45 @@ export function DetailsPage({
     details?: { mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number };
   } | null>(null);
 
+  // Fim/desconexão do cast (TV/botão do Chrome/plugin nativo/App
+  // encerrando p/ abrir VOD/Live): reseta o started e libera a tela
+  // na hora. Sem isto castStartedRef ficava true p/ sempre — o
+  // heartbeat segurava o lease de TV morta e fechar o seletor de um
+  // cast seguinte nunca liberava. Seletor aberto sem cast iniciado
+  // NÃO libera aqui (castStarted false): quem libera é o onClose.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void import("../components/CastModal").then((m) => {
+      if (cancelled) return;
+      unsubscribe = m.subscribeCastSession((session) => {
+        if (!session.active && castStartedRef.current) {
+          castStartedRef.current = false;
+          releasePlaybackLease("cast");
+        }
+      });
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  // Sair dos Detalhes (desmontar) com cast tocando ou seletor aberto:
+  // encerra a TV e libera a tela. Sem isto o checker do heartbeat
+  // apontava p/ ref de componente morto e o lease renovava p/
+  // sempre; seletor aberto sem iniciar idem (stillActive null).
+  useEffect(() => () => {
+    const wasStarted = castStartedRef.current;
+    castStartedRef.current = false;
+    releasePlaybackLease("cast");
+    if (wasStarted) {
+      void import("../components/CastModal")
+        .then((m) => m.endCastSession())
+        .catch(() => {});
+    }
+  }, []);
+
   // Sincronizar item e dados quando itemId ou initialItem mudarem
   useEffect(() => {
     if (initialItem) {
@@ -727,22 +766,31 @@ export function DetailsPage({
         let formattedRecs: CatalogItem[] = [];
         if (identity.corrected || identity.detailsOk) {
           const similarType = identity.type;
-          const appendedVideos = Array.isArray(details?.videos?.results)
-            ? rankAndFormatTrailerVideos(details!.videos!.results!)
+          const trailerContext = {
+            localizedTitle: details?.title || details?.name || item.title,
+            originalTitle: details?.original_title || details?.original_name || item.originalTitle,
+          };
+          const appendedRawVideos = Array.isArray(details?.videos?.results)
+            ? details!.videos!.results!
+            : [];
+          const appendedVideos = appendedRawVideos.length > 0
+            ? rankAndFormatTrailerVideos(appendedRawVideos, trailerContext)
             : null;
           const appendedRecs = details?.recommendations && Array.isArray(details.recommendations.results)
             ? details.recommendations
             : null;
 
           const [t, r] = await Promise.all([
-            // Prioridade PT-BR: append só com inglês NÃO encerra a busca —
-            // confirma no endpoint dedicado de vídeos (pt-BR + en) antes de
-            // aceitar inglês. Se a busca dedicada não achar português,
-            // mantém o append (pode ter trailer sem idioma que ela não vê).
-            appendedVideos && appendedVideos.length > 0 && hasPortugueseTrailer(appendedVideos)
+            // Prioridade PT-BR: append só encerra a busca com trailer
+            // PT-BR de verdade. Inglês, PT-PT, teaser ou clip em
+            // português confirma no endpoint dedicado e, sem PT-BR no
+            // TMDB, na reserva oficial do YouTube antes de aceitar
+            // inglês. O append entra na mescla (trailer sem idioma que
+            // a busca dedicada não vê não se perde).
+            appendedVideos && hasBrazilianTrailer(appendedVideos)
               ? Promise.resolve(appendedVideos)
-              : getTrailerList(identity.id, identity.type)
-                  .then(list => (list.length > 0 && (hasPortugueseTrailer(list) || !appendedVideos?.length) ? list : (appendedVideos || list)))
+              : getTrailerList(identity.id, identity.type, { ...trailerContext, appendedRawVideos })
+                  .then(list => (list.length > 0 ? list : (appendedVideos || list)))
                   .catch(() => appendedVideos || []),
             appendedRecs
               ? Promise.resolve(appendedRecs)
@@ -1876,6 +1924,10 @@ export function DetailsPage({
                           <span className="px-1.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30 text-[9px] font-black uppercase">
                             Leg
                           </span>
+                        ) : activeTrailer?.locale?.startsWith('pt') ? (
+                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase">
+                            {activeTrailer.locale === 'pt' ? 'PT' : activeTrailer.locale}
+                          </span>
                         ) : null}
                       </button>
                     );
@@ -2232,11 +2284,15 @@ export function DetailsPage({
                       {activeTrailer.isDubbed ? (
                         <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                          Dublado PT-BR
+                          {activeTrailer.locale === 'pt-PT' ? 'Dublado PT-PT' : 'Dublado PT-BR'}
                         </span>
                       ) : activeTrailer.isSubtitled ? (
                         <span className="px-2.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30 text-[10px] font-black uppercase tracking-wider">
-                          Legendado (PT-BR)
+                          {activeTrailer.locale === 'pt-PT' ? 'Legendado (PT-PT)' : activeTrailer.locale === 'pt-BR' ? 'Legendado (PT-BR)' : 'Legendado'}
+                        </span>
+                      ) : activeTrailer.locale?.startsWith('pt') ? (
+                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black uppercase tracking-wider">
+                          {activeTrailer.locale === 'pt' ? 'Português' : activeTrailer.locale}
                         </span>
                       ) : (
                         <span className="px-2.5 py-0.5 rounded-full bg-white/10 text-neutral-300 border border-white/10 text-[10px] font-semibold">
@@ -2360,6 +2416,10 @@ export function DetailsPage({
                             <span className="px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30 text-[10px] font-bold uppercase shrink-0">
                               Legendado
                             </span>
+                          ) : activeTrailer?.locale?.startsWith('pt') ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold uppercase shrink-0">
+                              {activeTrailer.locale === 'pt' ? 'Português' : activeTrailer.locale}
+                            </span>
                           ) : null}
                         </div>
                       </div>
@@ -2447,6 +2507,7 @@ export function DetailsPage({
           }}
           onDismiss={() => {
             setCastScreenPrompt(null);
+            castStartedRef.current = false;
             releasePlaybackLease("cast");
           }}
         />

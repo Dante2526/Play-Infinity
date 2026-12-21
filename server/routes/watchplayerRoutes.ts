@@ -9,7 +9,7 @@ import { isWatchPlayerUnavailablePage } from "../services/playbackChecks";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
 import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
-import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import { isWatchLegendadoHtml, selectWatchPlayerChoice } from "../services/playbackHealth";
 export { isWatchLegendadoHtml, selectWatchPlayerChoice };
 import {
@@ -2240,10 +2240,12 @@ const router = Router();
     // não é morto por deadline total. Range do cliente só vai pra
     // segmento/chave — em playlist truncava o manifesto e envenenava
     // o cache com o pedaço.
+    let lastForwardedRange: string | undefined;
     const fetchUpstream = async (url: string, opts: { noRange?: boolean } = {}): Promise<Response> => {
       const range = opts.noRange
         ? undefined
         : watchProxyRangeHeader(url, typeof req.headers.range === "string" ? req.headers.range : undefined);
+      lastForwardedRange = range;
       // Deadline de headers próprio, limpo assim que os headers chegam:
       // o timeoutMs do helper continuaria armado durante o corpo e
       // mataria pipe de segmento que está progredindo. Corpo só tem
@@ -2257,6 +2259,9 @@ const router = Router();
           headers: {
             Referer: referer,
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            // Sem identity o fetch descomprime gzip/br mantendo CL/CE
+            // codificados: repassar o CL = ERR_CONTENT_LENGTH_MISMATCH.
+            "Accept-Encoding": "identity",
             ...(range ? { Range: range } : {}),
           },
           signal: headersController.signal,
@@ -2436,23 +2441,37 @@ const router = Router();
         releaseSlot();
         return res.status(502).send("Upstream retornou HTML em vez de mídia");
       }
-      res.status(upstream.status);
+      // Framing validado ANTES dos headers (mesmo contrato Saimo/Byse):
+      // CL/CR crus com gzip/br descomprimido, 206 com CL total ou sem
+      // CR são o ERR_CONTENT_LENGTH_MISMATCH. 200 codificado segue
+      // chunked sem CL; 206 inválido é 502 honesto.
+      const framing = proxyMediaFraming({
+        status: upstream.status,
+        contentLength: upstream.headers.get("content-length"),
+        contentRange: upstream.headers.get("content-range"),
+        contentEncoding: upstream.headers.get("content-encoding"),
+        requestedRange: lastForwardedRange ?? null,
+      });
+      if (!framing.ok || !upstream.body) {
+        try { await upstream.body?.cancel(); } catch {}
+        releaseSlot();
+        return res.status(502).send("Segmento com enquadramento inválido");
+      }
+      res.status(framing.status);
       res.setHeader("Content-Type", contentType || "video/MP2T");
       res.setHeader("Cache-Control", "private, max-age=600");
       res.setHeader("X-Accel-Buffering", "no");
-      for (const header of ["content-length", "content-range", "accept-ranges"]) {
-        const value = upstream.headers.get(header);
-        if (value) res.setHeader(header, value);
+      res.setHeader("accept-ranges", "bytes");
+      if (framing.contentLength !== null) {
+        res.setHeader("content-length", String(framing.contentLength));
       }
-      if (!upstream.body) {
-        releaseSlot();
-        return res.end();
-      }
+      if (framing.contentRange) res.setHeader("content-range", framing.contentRange);
       const bodyAny = upstream.body as any;
       const nodeStream = typeof bodyAny.pipe === "function" ? bodyAny : Readable.fromWeb(upstream.body as any);
       // Idle só esperando byte do upstream, nunca no drain do cliente.
       void pipeUpstreamToResponse(nodeStream, res, {
         idleMs: 15000,
+        expectedBytes: framing.expectedBytes,
         onTimeout: () => controller.abort(),
       }).finally(releaseSlot);
       return;

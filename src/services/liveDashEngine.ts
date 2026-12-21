@@ -289,8 +289,12 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       setIsBuffering(false);
       applyUserVolume(video);
       if (userPausedRef?.current) return;
-      video.play().catch(() => {
+      video.play().catch((err) => {
         if (!isActive) return;
+        // Só NotAllowedError é autoplay bloqueado: AbortError (pausa/
+        // load durante o play pendente) não muta nem dá play por cima
+        // da pausa intencional que chegou durante o load do manifesto.
+        if (userPausedRef?.current || err?.name !== 'NotAllowedError') return;
         video.muted = true;
         setIsMuted(true);
         video.play().catch(() => {});

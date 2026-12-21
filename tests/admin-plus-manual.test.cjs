@@ -39,7 +39,7 @@ before(async () => {
 
 test('cadastro manual oferece Plus 17 e grava plano', () => {
   const src = read('src/components/admin/AdminCreateUserForm.tsx');
-  assert.match(src, /useState<"9\.90" \| "13\.00" \| "17\.00">/);
+  assert.match(src, /useState<"9\.90" \| "12\.99" \| "17\.00">/);
   assert.match(src, /setMonthlyPrice\("17\.00"\)/);
   assert.match(src, /R\$ 17,00 \(Plus\)/);
   assert.match(src, /plano: monthlyPrice === "17\.00" \? "plus" : "standard"/);

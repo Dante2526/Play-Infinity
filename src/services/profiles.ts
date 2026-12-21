@@ -52,7 +52,7 @@ export interface ProfilesStore {
 
 /**
  * Limite de perfis por plano (decisão do dono 2026-12-17):
- * base/legado/teste (R$ 13) = 1 perfil normal + 1 Kids
+ * base/legado/teste (R$ 12,99) = 1 perfil normal + 1 Kids
  * (2 no total, contando o Principal); Plus (R$ 17) = 2 perfis
  * normais + 1 Kids (3 no total). Vitalício/admin = quantos
  * quiser, sem teto. Conta que já tem mais que o teto não perde

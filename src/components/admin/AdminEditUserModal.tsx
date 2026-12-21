@@ -48,7 +48,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
   const [editEmail, setEditEmail] = useState("");
   const [editName, setEditName] = useState("");
   const [editPassword, setEditPassword] = useState("");
-  const [editMonthlyPrice, setEditMonthlyPrice] = useState<"9.90" | "13.00" | "17.00">("13.00");
+  const [editMonthlyPrice, setEditMonthlyPrice] = useState<"9.90" | "12.99" | "13.00" | "17.00">("12.99");
   const [editAccessType, setEditAccessType] = useState<"mensal" | "anual" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias">("mensal");
   const [editExpirationDate, setEditExpirationDate] = useState("");
   const [editLoading, setEditLoading] = useState(false);
@@ -66,12 +66,13 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
     setEditEmail(user.email || "");
     setEditPassword(user.initialPassword || "");
     setEditAccessType(user.accessType || "mensal");
-    // Plus (17) precisa sobreviver à edição: antes caía em 13 e salvar
-    // qualquer campo rebaixava o plano/download do cliente em silêncio.
+    // Plus (17) e base antigo (13) precisam sobreviver à edição: salvar
+    // qualquer campo não pode rebaixar plano nem mudar a tarifa sozinho.
     setEditMonthlyPrice(
       user.plano === "plus" || user.monthlyFee?.includes("17") ? "17.00"
       : user.monthlyFee?.includes("9,90") || user.monthlyFee?.includes("9.90") ? "9.90"
-      : "13.00"
+      : user.monthlyFee?.includes("13") ? "13.00"
+      : "12.99"
     );
     setEditExpirationDate(formatIsoToLocalInput(user.expirationDate));
     setEditNotes(user.notes || "");
@@ -310,11 +311,11 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
       if (editAccessType === "mensal" || editAccessType === "anual") {
         // Anual (+1Ano) também tem mensalidade-base e plano: antes a
         // seção sumia e salvar qualquer campo apagava o valor.
-        updates.valorMensalidade = editMonthlyPrice === "17.00" ? 17.00 : editMonthlyPrice === "13.00" ? 13.00 : 9.90;
-        updates.valor = editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90";
+        updates.valorMensalidade = Number(editMonthlyPrice);
+        updates.valor = editMonthlyPrice.replace(".", ",");
         // plano acompanha o valor nos dois sentidos: transferir pro
         // 17 grava "plus" (libera download/telas Plus) e voltar pro
-        // 13/9,90 grava "standard" (não fica Plus de graça).
+        // 12,99/13/9,90 grava "standard" (não fica Plus de graça).
         updates.plano = editMonthlyPrice === "17.00" ? "plus" : "standard";
       } else {
         updates.valorMensalidade = null;
@@ -332,7 +333,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
             : wasExpiredBeforeEdit
               ? "reactivation"
               : "renewal";
-        const feeTxt = editAccessType === "mensal" || editAccessType === "anual" ? (editMonthlyPrice === "17.00" ? "17,00" : editMonthlyPrice === "13.00" ? "13,00" : "9,90") : undefined;
+        const feeTxt = editAccessType === "mensal" || editAccessType === "anual" ? editMonthlyPrice.replace(".", ",") : undefined;
         const prevHistory: SubscriptionHistoryEntry[] = Array.isArray(editingUser.subscriptionHistory)
           ? [...editingUser.subscriptionHistory]
           : [];
@@ -787,7 +788,18 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                         <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
                         Valor da Mensalidade
                       </label>
-                      <div className="flex gap-1.5">
+                      <div className="flex flex-wrap justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditMonthlyPrice("12.99")}
+                          className={`py-1 px-2.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
+                            editMonthlyPrice === "12.99"
+                              ? "pi-admin-plan-flip bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
+                              : "bg-white/5 text-white/60 hover:text-white"
+                          }`}
+                        >
+                          R$ 12,99 (Padrão)
+                        </button>
                         <button
                           type="button"
                           onClick={() => setEditMonthlyPrice("13.00")}
@@ -797,7 +809,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
                               : "bg-white/5 text-white/60 hover:text-white"
                           }`}
                         >
-                          R$ 13,00 (Padrão)
+                          R$ 13,00 (Antigo)
                         </button>
                         <button
                           type="button"

@@ -256,6 +256,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     manualServerIndexRef.current = null;
     pendingServerSwitchRef.current = null;
     userPausedRef.current = false;
+    // Canal novo (inclusive embed->embed externo com mini aberto) nunca
+    // herda a suspensão do anterior: o ajuste em fase de render limpa o
+    // state, aqui limpam ref/timestamp p/ nenhum caminho (status do
+    // efeito do player, resume longo) ler suspensão velha.
+    embedSuspendedRef.current = false;
+    embedSuspendedAtRef.current = 0;
+    setEmbedSuspended(false);
     if (singleServerReloadTimerRef.current) {
       clearTimeout(singleServerReloadTimerRef.current);
       singleServerReloadTimerRef.current = null;
@@ -852,6 +859,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     const preferNativeAppleHls =
       isIosDevice && Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
     let hasConfirmedDecodableAudio = false;
+    // Segmento em download: startLoad() do recovery de waiting aborta
+    // o fragmento lento em voo e transforma stall curto em maior
+    // (mesma razão do não-startLoad nos erros não-fatais abaixo).
+    let fragInFlight = false;
 
     const startHls = () => {
 
@@ -1071,11 +1082,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
                 if (!video.paused) setIsPlaying(true);
                 clearLoadingState();
               }
-            }).catch(() => {
+            }).catch((err) => {
               // Pausa do usuário com play() pendente também rejeita:
               // retry mudo desfaria a pausa dele. Só autoplay bloqueado
-              // (sem pausa intencional) cai no mudo.
-              if (userPausedRef.current) { clearLoadingState(); return; }
+              // (NotAllowedError, sem pausa intencional) cai no mudo —
+              // AbortError (load/pause/seek interrompeu) e
+              // NotSupportedError não podem mutar o canal p/ sempre.
+              if (userPausedRef.current || err?.name !== 'NotAllowedError') { clearLoadingState(); return; }
               // Se o navegador bloquear autoplay com som (política Chrome/Mobile), inicia em mudo
               video.muted = true;
               setIsMuted(true);
@@ -1103,10 +1116,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         let mediaErrorCount = 0;
 
         hls.on(Hls.Events.FRAG_LOADING, () => {
+          fragInFlight = true;
           if (!isMounted) return;
         });
 
         hls.on(Hls.Events.FRAG_LOADED, () => {
+          fragInFlight = false;
           if (!isMounted) return;
           clearRecoveryTimeout();
           recoveryTimeout = setTimeout(() => {
@@ -1120,6 +1135,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         });
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          fragInFlight = false;
           if (!isMounted) return;
           // Somente agora temos vídeo real adicionado ao buffer de reprodução
           noteStableLivePlayback(true);
@@ -1136,6 +1152,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         });
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
+          // Erro encerra o download em voo (retry interno rearma via
+          // FRAG_LOADING): sem isto o recovery de waiting nunca mais
+          // chamaria startLoad neste servidor.
+          fragInFlight = false;
           if (!isMounted) return;
           // Cast ativo: erro da instância local parada não religa o
           // download nem troca o servidor da TV.
@@ -1231,8 +1251,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           if (userPausedRef.current) return;
           const playPromise = video.play();
           if (playPromise !== undefined) {
-            playPromise.catch(() => {
-              if (userPausedRef.current) return; // pausa dele, não autoplay bloqueado
+            playPromise.catch((err) => {
+              if (userPausedRef.current || err?.name !== 'NotAllowedError') return; // pausa dele/AbortError, não autoplay bloqueado
               video.muted = true;
               setIsMuted(true);
               video.play().catch(() => {});
@@ -1276,10 +1296,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         }
         if (v.paused && !userPausedRef.current && (hlsRef.current || preferNativeAppleHls)) {
           console.log('[LivePlayer] Disparando playback pelo watchdog inicial...');
-          v.play().catch(() => {
+          v.play().catch((err) => {
             // Pausa do usuário durante o play() pendente rejeita a
-            // promessa: retry mudo aqui desfaria a pausa dele.
-            if (userPausedRef.current) return;
+            // promessa: retry mudo aqui desfaria a pausa dele. Idem
+            // AbortError/NotSupportedError: só NotAllowedError muta.
+            if (userPausedRef.current || err?.name !== 'NotAllowedError') return;
             v.muted = true;
             setIsMuted(true);
             v.play().catch(() => {});
@@ -1328,12 +1349,21 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (bufferStallTimer) clearTimeout(bufferStallTimer);
       if (recoveryAttemptTimer) clearTimeout(recoveryAttemptTimer);
 
-      // Tentativa de recarga suave aos 4 segundos para destravar a fila de rede
-      recoveryAttemptTimer = setTimeout(() => {
+      // Tentativa de recarga suave aos 4 segundos para destravar a fila
+      // de rede — SÓ sem segmento em voo: startLoad() com fragmento
+      // lento baixando aborta o download e recomeça do zero (stall de
+      // 4s virava stall maior, em loop a cada waiting). Com voo, só
+      // reavalia em 4s; o timeout/retry do hls.js e o teto de 35s
+      // abaixo decidem o fragmento pendurado de verdade.
+      const attemptWaitingRecovery = () => {
         if (!isMounted || !videoRef.current) return;
         // Cast ativo: startLoad local voltaria a baixar em paralelo
         // com a TV. Pausa do usuário mantém o preload (comentário abaixo).
         if (castActiveRef.current) return;
+        if (fragInFlight) {
+          recoveryAttemptTimer = setTimeout(attemptWaitingRecovery, 4000);
+          return;
+        }
         const v = videoRef.current;
         if (hlsRef.current) {
           hlsRef.current.startLoad();
@@ -1343,7 +1373,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         if (v.paused && !userPausedRef.current) {
           v.play().catch(() => {});
         }
-      }, 4000);
+      };
+      recoveryAttemptTimer = setTimeout(attemptWaitingRecovery, 4000);
 
       // Se ficar congelado no buffering por mais de 35s seguidos, alterna para o próximo servidor se houver.
       // Pausa do usuário/cast durante o buffering adia a decisão: só

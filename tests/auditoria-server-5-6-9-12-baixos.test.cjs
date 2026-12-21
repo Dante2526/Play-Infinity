@@ -99,7 +99,7 @@ function loadUpgrade(fetchImpl) {
     resolveAsaasCustomer: async () => 'cus_1',
     fetchPixQrCode: async () => null,
     roundMoney: (v) => Number(v.toFixed(2)),
-    PLUS_MONTHLY_PRICE: 17, CREDIT_CARD_DISCOUNT: 1, STANDARD_MONTHLY_PRICE: 13,
+    PLUS_MONTHLY_PRICE: 17, CREDIT_CARD_DISCOUNT: 1, STANDARD_MONTHLY_PRICE: 12.99,
     fetch: fetchImpl,
   }).handlePlusUpgradeDifference;
 }

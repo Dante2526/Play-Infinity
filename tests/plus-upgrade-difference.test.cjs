@@ -271,6 +271,24 @@ test('cartão base R$12 vigente: diferença R$4 confirmada ativa Plus e recorrê
   assert.equal(sub.externalReference, 'test-user|PLUS');
 });
 
+test('base novo R$12,99/R$11,99: diferença R$4,01 nos dois métodos', async () => {
+  setActiveBase({ valorMensalidade: 12.99, valor: '12,99' });
+  sub = { ...sub, value: 12.99, billingType: 'PIX' };
+  let res = await post('/api/create-subscription', pixBody);
+  assert.equal(res.body.upgradeDifference, 4.01);
+  assert.equal(createdPayments[0].payload.value, 4.01);
+
+  documents.clear(); payments.clear(); createdPayments = [];
+  setActiveBase({ valorMensalidade: 12.99, valor: '12,99' });
+  sub = { id: 'sub_test', status: 'ACTIVE', deleted: false, value: 11.99, billingType: 'CREDIT_CARD', externalReference: 'test-user' };
+  createPaymentBehavior = 'CONFIRMED';
+  res = await post('/api/create-subscription', cardBody);
+  assert.equal(res.body.upgradeDifference, 4.01);
+  assert.equal(createdPayments[0].payload.value, 4.01);
+  assert.equal(user().plano, 'plus');
+  assert.equal(sub.value, 16);
+});
+
 test('legado R$9,90: diferença proporcional de R$7,10 no Pix e no cartão (R$8,90→R$16)', async () => {
   setActiveBase({ valorMensalidade: 9.9, valor: '9,90' });
   sub = { ...sub, value: 9.9, billingType: 'PIX' };

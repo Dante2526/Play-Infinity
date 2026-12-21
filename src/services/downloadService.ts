@@ -628,11 +628,58 @@ export interface PartialDownloadSegment {
   complete: boolean;
 }
 
+/**
+ * Identidade da CÓPIA p/ o parcial em RAM — nunca a URL de fetch:
+ * cada tentativa pede ticket novo a authorizeDownloadUrl e a URL
+ * resolvida muda (ticket efêmero), então chavear por ela descartava
+ * todos os segmentos já baixados no retry. A fonte canônica é o
+ * alvo cru (`url=` de /api/download: fileId MixDrop, streamtape:<id>
+ * ou saimo:...:<áudio>); ticket/filename/origem não identificam
+ * cópia. Áudio conhecido entra na chave (mesmo alvo relabelado
+ * dublado↔legendado não reusa parcial da outra cópia); "unknown"/
+ * ausente é curinga no casamento (caller sem áudio, Detalhes,
+ * retoma o parcial de caller com áudio, Downloads, e vice-versa —
+ * a fonte já amarra os bytes), sem lavar a chave: ver matcher.
+ */
+export function downloadPartialCacheKey(url: string, audio?: string | null): string {
+  const audioKey = audio && audio !== "unknown" ? `|audio:${audio}` : "";
+  try {
+    const parsed = new URL(url, "https://play-infinity.stream");
+    if (parsed.pathname.endsWith("/api/download")) {
+      const raw = parsed.searchParams.get("url") || "";
+      if (raw) return `download-source:${raw}${audioKey}`;
+    }
+    for (const param of ["ticket", "token", "sig", "signature", "exp", "expires", "expiresAt", "nonce", "filename"]) {
+      parsed.searchParams.delete(param);
+    }
+    parsed.searchParams.sort();
+    const query = parsed.searchParams.toString();
+    return `download-url:${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${audioKey}`;
+  } catch {
+    return `download-url:${url}${audioKey}`;
+  }
+}
+
+/**
+ * Casamento de chaves do parcial: fonte tem que ser a mesma; áudio
+ * só veta quando os DOIS lados conhecem e divergem (dub≠leg).
+ * Um lado sem áudio casa com qualquer um — mas quem chama preserva/
+ * adota a chave conhecida, senão dub→unknown→leg lavaria o parcial
+ * dublado p/ uma cópia legendada reusar.
+ */
+export function downloadPartialCacheKeysMatch(cachedKey: string, nextKey: string): boolean {
+  const [cachedSource, cachedAudio] = cachedKey.split("|audio:");
+  const [nextSource, nextAudio] = nextKey.split("|audio:");
+  if (cachedSource !== nextSource) return false;
+  return !cachedAudio || !nextAudio || cachedAudio === nextAudio;
+}
+
 /** Parcial em RAM p/ retomada da MESMA cópia após stall/retry. Não é
  * persistido: fechar o app perde (arquivo incremental nativo segue
  * deferido estrutural), mas retry na sessão não recomeça do zero. */
 export interface PartialDownloadCache {
-  url: string;
+  /** downloadPartialCacheKey(fonte canônica, áudio) — sem ticket. */
+  cacheKey: string;
   totalBytes: number;
   segmentBytes: number;
   segments: Map<number, PartialDownloadSegment>;
@@ -777,7 +824,13 @@ async function readDownloadBody(input: {
  */
 export async function fetchDownloadBody(input: {
   id: string;
+  /** URL de fetch desta tentativa (com ticket efêmero). */
   url: string;
+  /** URL canônica da fonte, SEM ticket: identidade do parcial entre
+   *  retries. Ausente, deriva da própria url removendo o ticket. */
+  cacheKeyUrl?: string;
+  /** Áudio da cópia: entra na chave do parcial (ver helper). */
+  audio?: "dub" | "leg" | "unknown";
   signal: AbortSignal;
   fetchFn?: typeof fetch;
   effectiveType?: string;
@@ -888,16 +941,26 @@ export async function fetchDownloadBody(input: {
   const totalBytes = probeRange.total;
   if (input.beforeBody && !(await input.beforeBody({ totalBytes, contentType }))) return null;
   const segments = planDownloadSegments(totalBytes);
+  // Parcial só reusa com MESMA fonte+áudio (chave canônica, sem o
+  // ticket que muda a cada retry), mesmo tamanho total e mesmo
+  // tamanho de segmento — qualquer divergência é outra cópia e os
+  // segmentos antigos são descartados, nunca misturados.
+  const cacheKey = downloadPartialCacheKey(input.cacheKeyUrl || input.url, input.audio);
   let cache = getPartialDownloadCache(input.id);
-  if (!cache || cache.url !== input.url || cache.totalBytes !== totalBytes ||
+  if (!cache || !downloadPartialCacheKeysMatch(cache.cacheKey, cacheKey) ||
+      cache.totalBytes !== totalBytes ||
       cache.segmentBytes !== DOWNLOAD_SEGMENT_BYTES) {
     cache = {
-      url: input.url,
+      cacheKey,
       totalBytes,
       segmentBytes: DOWNLOAD_SEGMENT_BYTES,
       segments: new Map(),
       updatedAt: Date.now(),
     };
+  } else if (!cache.cacheKey.includes("|audio:") && cacheKey.includes("|audio:")) {
+    // Parcial nasceu sem áudio e agora a cópia foi identificada:
+    // adota o áudio p/ um retry da outra cópia não reusar via curinga.
+    cache.cacheKey = cacheKey;
   }
   rememberPartialDownloadCache(input.id, cache);
   const reusedBytes = [...cache.segments.values()].reduce((sum, s) => sum + s.bytes, 0);
@@ -2134,6 +2197,12 @@ export function triggerDirectDownload(
             id,
             url: resolvedUrl,
             signal: abortController.signal,
+            // Identidade do parcial é a fonte canônica (`url`, sem
+            // ticket): o retry pede ticket novo e resolvedUrl muda,
+            // mas os segmentos já baixados desta cópia são reusados.
+            // Rotação p/ outra fonte muda `url` e descarta o parcial.
+            cacheKeyUrl: url,
+            audio: meta.audio,
             effectiveType: connection?.effectiveType,
             saveData: Boolean(connection?.saveData),
             beforeBody: async (info) => {

@@ -16,7 +16,7 @@ import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker
 import { unpackDeanEdwards } from "../utils/packer";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
-import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import {
   authorizeDownloadRequest,
   authorizeDownloadTicketIssue,
@@ -1479,30 +1479,29 @@ const router = Router();
         // ou 206 parcial). A política "chunked sempre" do /api/md-proxy existe
         // para abort de player em streaming; num download, falha explícita
         // (conexão fechada antes do total prometido) é a semântica correta.
-        const keepLength =
-          !!upstream.body &&
-          !upstream.headers.get("content-encoding");
-        // Coerência HTTP: se o upstream respondeu 206 (cliente pediu Range), o
-        // cliente também deve receber 206 + content-range — não 200 com headers
-        // parciais, que é ambíguo pra qualquer downloader externo.
-        if (upstream.status === 206) {
-          res.status(206);
-          res.setHeader("Accept-Ranges", "bytes");
+        // Framing validado (mesmo contrato Saimo/Byse): só CL/CR
+        // coerentes com status/Range/CE são repassados — 206 com CL
+        // total ou CR inválido corrompia a retomada do download, e
+        // gzip/br descomprimido pelo fetch mantinha o CL codificado.
+        // 200 codificado segue chunked (sem progresso, sem mismatch);
+        // 206 inválido é 502 (cliente re-tenta com token fresco).
+        const framing = proxyMediaFraming({
+          status: upstream.status,
+          contentLength: upstream.headers.get("content-length"),
+          contentRange: upstream.headers.get("content-range"),
+          contentEncoding: upstream.headers.get("content-encoding"),
+          requestedRange: typeof req.headers.range === "string" ? req.headers.range : null,
+        });
+        if (!framing.ok || !upstream.body) {
+          try { await upstream.body?.cancel(); } catch {}
+          return res.status(502).send("CDN retornou enquadramento inválido");
         }
-        for (const [key, value] of upstream.headers.entries()) {
-          if (["content-length", "content-range", "accept-ranges", "content-type"].includes(key.toLowerCase())) {
-            if (key.toLowerCase() === "content-type") {
-              // Sempre video/mp4 — não confia no CDN
-              continue;
-            }
-            if (key.toLowerCase() === "content-length" && !keepLength) continue;
-            res.setHeader(key, value);
-          }
+        res.status(framing.status);
+        res.setHeader("Accept-Ranges", "bytes");
+        if (framing.contentLength !== null) {
+          res.setHeader("Content-Length", String(framing.contentLength));
         }
-
-        if (!upstream.body) {
-          return res.end();
-        }
+        if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
 
         const { Readable } = await import("stream");
         // @ts-ignore
@@ -1517,6 +1516,7 @@ const router = Router();
         // 200 encerra com end() mesmo sem os bytes prometidos.
         pipeUpstreamToResponse(sourceReadable, res, {
           idleMs: 30000,
+          expectedBytes: framing.expectedBytes,
           onTimeout: () => controller.abort(),
           endOnError: upstream.status !== 206,
         });

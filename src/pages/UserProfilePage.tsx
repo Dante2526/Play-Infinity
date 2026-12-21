@@ -196,7 +196,8 @@ export function UserProfilePage({
     periodActive: boolean;
     isPlus: boolean;
     isLegacyFee: boolean;
-  }>({ subscriptionId: null, cancelled: false, accessUntil: null, periodActive: false, isPlus: false, isLegacyFee: false });
+    listFee: number;
+  }>({ subscriptionId: null, cancelled: false, accessUntil: null, periodActive: false, isPlus: false, isLegacyFee: false, listFee: 12.99 });
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState("");
@@ -493,6 +494,11 @@ export function UserProfilePage({
             periodActive: Number.isFinite(expMsInfo) && expMsInfo > Date.now(),
             isPlus: data.plano === "plus",
             isLegacyFee: rawFeeInfo === 9.90 || rawFeeInfo === "9,90" || rawFeeInfo === "9.90",
+            listFee: (() => {
+              const parsed = typeof rawFeeInfo === "number" ? rawFeeInfo
+                : typeof rawFeeInfo === "string" ? Number(rawFeeInfo.replace(".", "").replace(",", ".")) : NaN;
+              return Number.isFinite(parsed) && parsed > 0 && parsed < 17 ? parsed : 12.99;
+            })(),
           });
 
           if (vitalicio) {
@@ -716,7 +722,7 @@ export function UserProfilePage({
             )}
 
             {/* Upgrade Plus no meio do ciclo: período base vigente paga só
-                a diferença (R$ 4,00 / legado R$ 7,10), vencimento mantido,
+                a diferença (R$ 4,01 base novo / R$ 4,00 base antigo / legado R$ 7,10), vencimento mantido,
                 Plus só após o pagamento confirmar. */}
             {!kidsProfile && !isVitalicio && !subscriptionInfo.isPlus
               && !subscriptionInfo.cancelled && subscriptionInfo.periodActive && (
@@ -727,7 +733,7 @@ export function UserProfilePage({
                   {subscriptionInfo.accessUntil
                     ? <> até <strong>{new Date(subscriptionInfo.accessUntil).toLocaleDateString("pt-BR")}</strong></>
                     : ""}.
-                  Pague só a diferença de <strong>R$ {subscriptionInfo.isLegacyFee ? "7,10" : "4,00"}</strong> agora
+                  Pague só a diferença de <strong>R$ {(17 - subscriptionInfo.listFee).toFixed(2).replace(".", ",")}</strong> agora
                   e libere um 2º perfil, downloads offline e 2 telas ao mesmo tempo em perfis diferentes, sem mudar seu vencimento.
                   Depois, o Plus custa R$ 17,00/mês no Pix ou R$ 16,00/mês no cartão.
                 </p>

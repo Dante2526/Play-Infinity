@@ -8,6 +8,13 @@ import type { PlayerServerItem } from "../services/playerServers";
 import type { PreparedNextStartup } from "../services/nextEpisodeTransition";
 import type { CatalogueHint } from "../services/playbackStartup";
 import { resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "../services/downloadService";
+import {
+  acquirePlaybackLease,
+  hasPlaybackLeaseSession,
+  releasePlaybackLease,
+  type ActiveScreenInfo,
+  type PlaybackLeaseBlockReason,
+} from "../services/playbackLease";
 
 // Navegação de episódio/temporada + skip intro do player VOD.
 // Extraído de VideoPlayerModal.tsx (Fase 4 da refatoração, sem mudança de
@@ -85,6 +92,15 @@ interface UseEpisodeNavigationOptions {
    *  verificada/fonte Download (sem skeleton eterno nem servidor
    *  fictício no seletor). */
   onOfflineEpisode?: (targetSeason: number, targetEpisode: number) => void;
+  /** Offline→online na navegação (drawer/autoplay): acquire novo pode
+   *  ser revogado depois / barrado na hora — App mostra o overlay
+   *  de telas (takeover repete a navegação via retry). */
+  onLeaseRevoked?: (active: ActiveScreenInfo[], reason: PlaybackLeaseBlockReason | null) => void;
+  onLeaseBlocked?: (
+    active: ActiveScreenInfo[],
+    reason: PlaybackLeaseBlockReason | null,
+    retry: () => Promise<void>,
+  ) => void;
   /** Guest de watch party: navegar não marca assistido no perfil
    *  dele (título/posição são do host). */
   suppressWatchedMarking?: boolean;
@@ -154,6 +170,8 @@ export function useEpisodeNavigation({
   resolveEpisodeResumeTime,
   applyResumeTimeParam,
   onOfflineEpisode,
+  onLeaseRevoked,
+  onLeaseBlocked,
   suppressWatchedMarking,
   sessionProfileIdRef,
   creditsStartSecRef,
@@ -231,6 +249,10 @@ const tryOfflineEpisode = async (
     setOfflinePlaybackInUse(null);
     return false;
   }
+  // Online→offline: arquivo local é isento, libera a tela do VOD
+  // (antes o lease seguia renovando por episódio baixado). Só após
+  // o epoch conferir: navegação velha não libera lease da nova.
+  releasePlaybackLease("vod");
   startupPlanRef.current = null;
   setOfflinePlaybackInUse(offline.id);
   // Fonte honesta: Download, não MixDrop fictício.
@@ -239,6 +261,33 @@ const tryOfflineEpisode = async (
   setUrlInput(offline.url);
   setActiveIframeUrl(offline.url);
   setExtractedSource(offline.url);
+  return true;
+};
+
+// Offline→online (drawer/autoplay/próxima temporada): a abertura
+// offline liberou o lease no App, então episódio streaming precisa
+// adquirir ANTES de montar — sem isto tocava fora do limite de
+// telas. Sessão já concedida (online→online) só renova, sem fricção.
+// Barrado (409): não monta stream; App oferece "Assistir aqui" e o
+// retry repete a navegação já com a vaga tomada.
+const acquireOnlineLease = async (
+  selectionEpoch: number,
+  retry: () => Promise<void>,
+): Promise<boolean> => {
+  // Online->online com sessão viva (granted ou fail-open registrando
+  // no heartbeat): não posta acquire de novo nem atrasa a transição
+  // Netflix se o servidor de lease estiver fora.
+  if (hasPlaybackLeaseSession("vod")) return true;
+  const lease = await acquirePlaybackLease("vod", "vod", {
+    onRevoked: (active, reason) => onLeaseRevoked?.(active, reason),
+  });
+  if (selectionEpoch !== serverSelectionEpochRef.current) return false;
+  if (lease.status === "blocked") {
+    setError("Sua conta já está assistindo em outro aparelho.");
+    setIsLoading(false);
+    onLeaseBlocked?.(lease.active, lease.reason, retry);
+    return false;
+  }
   return true;
 };
 
@@ -324,6 +373,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
   startupExpandedRef.current=false;
 
   if (await tryOfflineEpisode(season, newEpisode, selectionEpoch)) return;
+  if (!(await acquireOnlineLease(selectionEpoch, () => handleEpisodeChange(newEpisode)))) return;
   let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
   // Continuidade é preferência fraca (userPreferred=false, M5): servidor
   // do episódio anterior ordena dentro do grupo de áudio, mas dublado
@@ -401,6 +451,7 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
   startupExpandedRef.current=false;
 
   if (await tryOfflineEpisode(newSeason, targetEpisode, selectionEpoch)) return;
+  if (!(await acquireOnlineLease(selectionEpoch, () => handleSeasonChange(newSeason, targetEpisode)))) return;
   let targetKey=selectedServerKey === "srv_download" ? "srv_mixdrop" : selectedServerKey;
   const preparedSeason=consumePreparedStartup?.(newSeason,targetEpisode) ?? null;
   if(preparedSeason){startupPlanRef.current={identity:preparedSeason.identity,candidates:preparedSeason.candidates,urls:preparedSeason.urls,hints:preparedSeason.hints};targetKey=preparedSeason.selected;}

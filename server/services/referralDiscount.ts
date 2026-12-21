@@ -106,12 +106,13 @@ export function isVitalicioUser(user: any): boolean {
 
 /**
  * Valor cheio da mensalidade no método: Plus R$ 17 (R$ 16 cartão), base
- * R$ 13 (R$ 12 cartão), legado/tarifa manual pelo valor gravado no doc.
+ * R$ 12,99 (R$ 11,99 cartão); quem já estava em R$ 13/R$ 12 e legado/tarifa
+ * manual seguem pelo valor gravado no doc até reassinar.
  * A referência da recorrência manda no plano (downgrade agendado etc.).
  */
 export function fullMonthlyValue(user: any, externalReference: string, billingType: string): number {
   const isPlus = externalReference.endsWith("|PLUS") || user?.plano === "plus";
-  const list = isPlus ? 17.0 : (parseFee(user?.valorMensalidade ?? user?.valor) ?? 13.0);
+  const list = isPlus ? 17.0 : (parseFee(user?.valorMensalidade ?? user?.valor) ?? 12.99);
   return roundMoney(list - (billingType === "CREDIT_CARD" ? CREDIT_CARD_DISCOUNT : 0));
 }
 

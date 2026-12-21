@@ -218,7 +218,7 @@ test('standard ignores arbitrary fees and client signup dates; explicit legacy f
   for (const fee of [16.99, 0.01, '113', null]) {
     documents.set(userPath, { valorMensalidade: fee, criadoEm: '2000-01-01' });
     assert.equal((await subscribe({ plan: 'standard', description: 'plus', externalReference: 'another-user' })).status, 200);
-    assert.equal(subscriptionCalls.at(-1).payload.value, 13);
+    assert.equal(subscriptionCalls.at(-1).payload.value, 12.99);
     assert.equal(subscriptionCalls.at(-1).payload.externalReference, 'test-user');
   }
   documents.set(userPath, { valorMensalidade: 9.9 });
@@ -364,12 +364,12 @@ test('credit card loyalty discount subtracts R$ 1,00 on standard, legacy and plu
     creditCardHolderInfo: { name: 'TESTE', email: 'test@example.invalid', cpfCnpj: '12345678901', postalCode: '01001000', addressNumber: '10', mobilePhone: '11999999999' },
   };
 
-  // Standard: 13 -> 12 no Cartão, 13 no PIX
+  // Standard novo/reassinar: 12,99 no PIX -> 11,99 no Cartão (doc antigo 13 não segura checkout novo)
   documents.set(userPath, { valorMensalidade: 13 });
   assert.equal((await subscribe({ plan: 'standard', ...cardFields })).status, 200);
-  assert.equal(subscriptionCalls.at(-1).payload.value, 12);
+  assert.equal(subscriptionCalls.at(-1).payload.value, 11.99);
   assert.equal((await subscribe({ plan: 'standard', billingType: 'PIX' })).status, 200);
-  assert.equal(subscriptionCalls.at(-1).payload.value, 13);
+  assert.equal(subscriptionCalls.at(-1).payload.value, 12.99);
 
   // Legacy: 9.90 -> 8.90 no Cartão, 9.90 no PIX
   documents.set(userPath, { valorMensalidade: 9.9 });
@@ -385,12 +385,12 @@ test('credit card loyalty discount subtracts R$ 1,00 on standard, legacy and plu
   assert.equal((await subscribe({ plan: 'plus', billingType: 'PIX' })).status, 200);
   assert.equal(subscriptionCalls.at(-1).payload.value, 17);
 
-  // Novo usuário sem valorMensalidade definido entra direto no pacote de R$ 13,00 (nunca 9,90)
+  // Novo usuário sem valorMensalidade definido entra direto no pacote de R$ 12,99 (nunca 9,90)
   documents.set(userPath, { assinatura: 'INATIVA', criadoEm: '2026-11-22T10:00:00.000Z' });
   assert.equal((await subscribe({ plan: 'standard', ...cardFields })).status, 200);
-  assert.equal(subscriptionCalls.at(-1).payload.value, 12);
+  assert.equal(subscriptionCalls.at(-1).payload.value, 11.99);
   assert.equal((await subscribe({ plan: 'standard', billingType: 'PIX' })).status, 200);
-  assert.equal(subscriptionCalls.at(-1).payload.value, 13);
+  assert.equal(subscriptionCalls.at(-1).payload.value, 12.99);
 
   // Não permite desconto de cartão sem enviar os dados do cartão
   assert.equal((await subscribe({ plan: 'standard', billingType: 'CREDIT_CARD' })).status, 500);
@@ -401,17 +401,17 @@ test('new users and visitors never see 9,90 pricing anywhere in client checkout 
   const paywallSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/PaywallModal.tsx'), 'utf8');
   const authSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/AuthModal.tsx'), 'utf8');
 
-  // Cadastro de novos usuários entra direto no valor de R$ 13,00
-  assert.match(authSrc, /valorMensalidade:\s*13\.00/);
-  assert.match(authSrc, /valor:\s*"13,00"/);
+  // Cadastro de novos usuários entra direto no valor de R$ 12,99
+  assert.match(authSrc, /valorMensalidade:\s*12\.99/);
+  assert.match(authSrc, /valor:\s*"12,99"/);
 
   // PaywallModal isola o 9,90 estritamente ao UID legado confirmado no Firestore e nunca renderiza 9,90 fixo na UI
   // Modo Plus fixa 17,00; fora dele o 9,90 segue isolado ao UID legado.
-  assert.match(paywallSrc, /const baseFee = isPlusPlan \? 17\.00 : \(currentUid && legacyFeeUid === currentUid \? 9\.90 : 13\.00\);/);
+  assert.match(paywallSrc, /const baseFee = isPlusPlan \? 17\.00 : \(currentUid && legacyFeeUid === currentUid \? 9\.90 : 12\.99\);/);
   const paywallJsx = paywallSrc.slice(paywallSrc.indexOf('return ('));
   assert.ok(paywallJsx.length > 0, 'JSX section should exist in PaywallModal.tsx');
   assert.doesNotMatch(paywallJsx, /9[,.]90|8[,.]90/);
-  // Card de desconto fidelidade no cartão aparece para todos (novos em 13->12 e legados em 9,90->8,90)
+  // Card de desconto fidelidade no cartão aparece para todos (novos em 12,99->11,99 e legados em 9,90->8,90)
   assert.match(paywallJsx, /Desconto Fidelidade/);
 });
 
@@ -424,7 +424,11 @@ test('round7b: same active plan reuses subscription, never creates a parallel on
   assert.equal(result.body.alreadyActive, false);
   assert.equal(result.body.paymentConfirmed, false);
   assert.equal(result.body.paymentStatus, 'PENDING');
-  assert.equal(subscriptionCalls.length, 0);
+  // Assinante antigo (R$13) que volta ao checkout: PUT na MESMA assinatura
+  // p/ o preço novo R$12,99 — nunca uma segunda recorrência paralela.
+  assert.equal(subscriptionCalls.length, 1);
+  assert.equal(subscriptionCalls[0].method, 'PUT');
+  assert.equal(subscriptionCalls[0].payload.value, 12.99);
   // QR/invoice come from the PENDING payment, not the old paid one.
   assert.equal(result.body.invoiceUrl, 'https://example.invalid/invoice');
   assert.ok(result.body.pixQrCode);
@@ -438,7 +442,7 @@ test('round7b: downgrade Plus to base updates the same subscription via PUT', as
   assert.equal(result.status, 200);
   assert.equal(subscriptionCalls.length, 1);
   assert.equal(subscriptionCalls[0].method, 'PUT');
-  assert.equal(subscriptionCalls[0].payload.value, 13);
+  assert.equal(subscriptionCalls[0].payload.value, 12.99);
   assert.equal(subscriptionCalls[0].payload.externalReference, 'test-user');
 });
 

@@ -27,7 +27,7 @@ export const getAsaasHeaders = () => ({
 export const getAsaasBaseUrl = () => process.env.ASAAS_ENVIRONMENT === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3";
 
 export const CREDIT_CARD_DISCOUNT = 1.00;
-export const STANDARD_MONTHLY_PRICE = 13.00;
+export const STANDARD_MONTHLY_PRICE = 12.99;
 export const PLUS_MONTHLY_PRICE = 17.00;
 export const LEGACY_MONTHLY_PRICE = 9.90;
 
@@ -224,9 +224,9 @@ export async function applyConfirmedAsaasPayment(
             ? "17,00"
             : typeof user.valor === "string"
               ? user.valor
-              : user.valorMensalidade === 9.9
-                ? "9,90"
-                : "13,00";
+              : typeof user.valorMensalidade === "number" && user.valorMensalidade > 0
+                ? user.valorMensalidade.toFixed(2).replace(".", ",")
+                : "12,99";
       // Upgrade Plus pago cuja subida da recorrência ainda não sincronizou
       // (PUT falhou): a renovação pode cair no valor base uma vez — o
       // cliente já pagou a diferença e não perde o Plus por falha nossa;
@@ -308,8 +308,9 @@ export async function applyConfirmedAsaasPayment(
 
 // ---------------------------------------------------------------------------
 // Upgrade Plus no meio do ciclo (decisão do dono, 2026-12-16): quem já pagou
-// o ciclo base paga SÓ a diferença p/ o Plus — base R$ 13→Plus R$ 17 = R$ 4
-// no Pix; cartão R$ 12→R$ 16 = R$ 4; legado R$ 9,90→R$ 17 = R$ 7,10 (cartão
+// o ciclo base paga SÓ a diferença p/ o Plus — base novo R$ 12,99→Plus
+// R$ 17 = R$ 4,01 no Pix; cartão R$ 11,99→R$ 16 = R$ 4,01. Quem já estava
+// em R$ 13/R$ 12 mantém diferença de R$ 4 até reassinar; legado R$ 9,90→R$ 17 = R$ 7,10 (cartão
 // R$ 8,90→R$ 16 = R$ 7,10). Desenho:
 //  - cobrança AVULSA no Asaas (POST /payments, externalReference
 //    `${uid}|PLUS_UPGRADE`), no MESMO método da assinatura atual — trocar de
@@ -1006,7 +1007,7 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
       return res.status(400).json({ success: false, error: "Plano inválido." });
     }
     const isPlusPlan = requestedPlan === "plus";
-    let basePrice = isPlusPlan ? 17.00 : 13.00;
+    let basePrice = isPlusPlan ? PLUS_MONTHLY_PRICE : STANDARD_MONTHLY_PRICE;
     const externalReference = isPlusPlan ? `${userId}|PLUS` : userId;
 
     // A assinatura mensal sempre cobra o plano completo. Valores arbitrários e
@@ -1048,7 +1049,7 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
     }
 
     // Upgrade Plus no meio do ciclo: período base vigente e ainda não é
-    // Plus → cobra SÓ a diferença (R$ 4 base / R$ 7,10 legado), Plus só
+    // Plus → cobra SÓ a diferença (R$ 4,01 base novo / R$ 4 base antigo / R$ 7,10 legado), Plus só
     // após confirmar, vencimento intacto. Sem período vigente segue o
     // fluxo normal abaixo (assinatura Plus cheia). Quem já é Plus com
     // downgrade agendado também segue abaixo: o PUT de volta não cobra

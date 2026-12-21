@@ -153,7 +153,7 @@ test('1 wrappers perto do fim nunca zeram', () => {
 
 test('6/7 skin congela stall offline e reancora sync-stale', () => {
   const skin = read('src/components/NetflixPlayerSkin.tsx');
-  assert.match(skin, /stall\.startedAt \+= 1000/);
+  assert.match(skin, /stall\.startedAt \+= tickDeltaMs/);
   assert.match(skin, /offline: typeof navigator/);
 });
 
@@ -214,7 +214,7 @@ test('C Blogger PAUSE desmonta; G VIP re-extrai; H lease timeout/pagehide', () =
   assert.match(vip, /vipReextractAfterLongPause/);
   const lease = read('src/services/playbackLease.ts');
   assert.match(lease, /getIdToken timeout/);
-  assert.match(lease, /stopHeartbeat\(session\);\n      if \(session\.state === "blocked"/);
+  assert.match(lease, /stopHeartbeat\(session\);\n      session\.generation \+= 1;\n      if \(session\.state === "blocked"/);
 });
 
 test('D/J/K modal: lastRenewAt só sucesso, pré-play, PLAY força fria', () => {

@@ -24,7 +24,7 @@ interface PaywallModalProps {
   isOpen: boolean;
   onClose: () => void;
   /**
-   * 'standard' (padrão): assinatura Premium R$ 13 (legado R$ 9,90).
+   * 'standard' (padrão): assinatura Premium R$ 12,99 (legado R$ 9,90).
    * 'plus': upgrade p/ o Plano Plus R$ 17 — download offline. Reaproveita
    * o mesmo checkout Asaas; o servidor atualiza a recorrência existente
    * (sem segunda cobrança paralela) quando já há assinatura.
@@ -44,14 +44,14 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   const [activeTab, setActiveTab] = useState<'CREDIT_CARD' | 'PIX'>('CREDIT_CARD');
   const [loading, setLoading] = useState(false);
   // Guarda apenas o UID explicitamente vinculado ao pacote legado de R$ 9,90 no Firestore.
-  // Visitantes e novos usuários SEMPRE ficam em R$ 13,00 e nunca veem menção a R$ 9,90.
+  // Visitantes e novos usuários SEMPRE ficam em R$ 12,99 e nunca veem menção a R$ 9,90.
   const [legacyFeeUid, setLegacyFeeUid] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [pixData, setPixData] = useState<{ encodedImage: string, payload: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [trialLoading, setTrialLoading] = useState(false);
   // Upgrade Plus no meio do ciclo: período base vigente → paga só a
-  // diferença (R$ 4,00 base / R$ 7,10 legado, igual no Pix e no cartão),
+  // diferença (R$ 4,01 base novo / R$ 4,00 base antigo / R$ 7,10 legado, igual no Pix e no cartão),
   // vencimento mantido; Plus só ativa após o pagamento confirmar.
   const [midCycleUpgrade, setMidCycleUpgrade] = useState<{
     difference: number;
@@ -82,7 +82,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
   const currentUid = auth.currentUser?.uid ?? null;
   // Trial não libera download: no modo Plus a oferta é só o upgrade.
   const canUseTrial = !isPlusPlan && !allowResubscribe && trial.canUseTrial && !!currentUid;
-  const baseFee = isPlusPlan ? 17.00 : (currentUid && legacyFeeUid === currentUid ? 9.90 : 13.00);
+  const baseFee = isPlusPlan ? 17.00 : (currentUid && legacyFeeUid === currentUid ? 9.90 : 12.99);
   const monthlyFeeText = formatBrl(baseFee);
   const cardFee = Number(Math.max(1, baseFee - CREDIT_CARD_DISCOUNT).toFixed(2));
   const cardFeeText = formatBrl(cardFee);
@@ -125,7 +125,7 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
       }));
 
       // Verifica no Firestore se o cliente autenticado pertence ao pacote legado (9,90).
-      // Novos usuários (13,00 ou sem registro legado) permanecem estritamente em R$ 13,00.
+      // Novos usuários (12,99 ou sem registro legado) permanecem estritamente em R$ 12,99.
       getDoc(doc(db, "usuarios", user.uid)).then((docSnap) => {
         if (!docSnap.exists()) {
           return getDoc(doc(db, "users", user.uid));
@@ -150,8 +150,12 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
             const currentMethod = lastMethod.includes("PIX")
               ? 'PIX' as const
               : lastMethod.includes("Cartão") ? 'CREDIT_CARD' as const : null;
+            const parsedFee = typeof rawVal === "number" ? rawVal
+              : typeof rawVal === "string" ? Number(rawVal.replace(".", "").replace(",", ".")) : NaN;
+            const currentListFee = isLegacyFee ? 9.90
+              : Number.isFinite(parsedFee) && parsedFee > 0 && parsedFee < 17 ? parsedFee : 12.99;
             setMidCycleUpgrade({
-              difference: Number((17.00 - (isLegacyFee ? 9.90 : 13.00)).toFixed(2)),
+              difference: Number((17.00 - currentListFee).toFixed(2)),
               accessUntil: data.dataExpiracao || data.expirationDate || null,
               renewalCancelled: !!data.subscriptionCancelledAt,
               currentMethod,

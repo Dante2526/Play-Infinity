@@ -30,7 +30,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
   const [newPassword, setNewPassword] = useState("");
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [accessType, setAccessType] = useState<"mensal" | "teste" | "vitalicio" | "4horas" | "1dia" | "30min" | "7dias">("mensal");
-  const [monthlyPrice, setMonthlyPrice] = useState<"9.90" | "13.00" | "17.00">("13.00");
+  const [monthlyPrice, setMonthlyPrice] = useState<"9.90" | "12.99" | "17.00">("12.99");
   const [createLoading, setCreateLoading] = useState(false);
   const [createSuccess, setCreateSuccess] = useState("");
   const [createError, setCreateError] = useState("");
@@ -158,8 +158,8 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
       }
 
       // 4. Salva no banco de dados na coleção 'usuarios' com campos limpos em português
-      const valorNum = monthlyPrice === "17.00" ? 17.00 : monthlyPrice === "13.00" ? 13.00 : 9.90;
-      const valorTxt = monthlyPrice === "17.00" ? "17,00" : monthlyPrice === "13.00" ? "13,00" : "9,90";
+      const valorNum = monthlyPrice === "17.00" ? 17.00 : monthlyPrice === "12.99" ? 12.99 : 9.90;
+      const valorTxt = monthlyPrice === "17.00" ? "17,00" : monthlyPrice === "12.99" ? "12,99" : "9,90";
       const createdNowIso = new Date().toISOString();
       const isTrialCreate = isShortTrialPlan(accessType);
       const initialHistory: SubscriptionHistoryEntry[] = [
@@ -226,7 +226,7 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
       setNewName("");
       setNewEmail("");
       setNewPassword("");
-      setMonthlyPrice("13.00");
+      setMonthlyPrice("12.99");
       await onCreated(createdUser);
     } catch (err: any) {
       setCreateError(getFriendlyErrorMessage(err, "Não foi possível criar o acesso do cliente."));
@@ -414,14 +414,14 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setMonthlyPrice("13.00")}
+                  onClick={() => setMonthlyPrice("12.99")}
                   className={`flex-1 h-[42px] sm:h-[46px] rounded-xl sm:rounded-[20px] font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${
-                    monthlyPrice === "13.00"
+                    monthlyPrice === "12.99"
                       ? "pi-admin-chip-pop bg-orange-500 text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/50"
                       : "bg-white/5 text-white/60 hover:bg-white/10 hover:text-white"
                   }`}
                 >
-                  <span>R$ 13,00 (Padrão)</span>
+                  <span>R$ 12,99 (Padrão)</span>
                 </button>
                 <button
                   type="button"

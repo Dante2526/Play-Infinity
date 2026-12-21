@@ -1449,14 +1449,28 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
               contentType = "application/vnd.apple.mpegurl";
             }
           } else {
+            // Peek bufferizado também passa pelo framing: CL era o
+            // tamanho real, mas o CR cru podia prometer span maior que
+            // o corpo (gzip/CL mentiroso) — 206 incoerente pro <video>.
+            const peekFraming = proxyMediaFraming({
+              status: upstreamRes.status,
+              contentLength: upstreamRes.headers.get("content-length"),
+              contentRange: upstreamRes.headers.get("content-range"),
+              contentEncoding: upstreamRes.headers.get("content-encoding"),
+              requestedRange: typeof req.headers.range === "string" ? req.headers.range : null,
+            });
+            if (!peekFraming.ok || peekFraming.expectedBytes !== peekBuf.length) {
+              clientAborted.signal.removeEventListener("abort", onAbort);
+              markSourceFailed(streamUrl);
+              continue;
+            }
             clientAborted.signal.removeEventListener("abort", onAbort);
             markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
             res.status(206);
             res.setHeader("Content-Type", contentType || "video/mp4");
             res.setHeader("Accept-Ranges", "bytes");
             res.setHeader("Content-Length", String(peekBuf.length));
-            const cr = upstreamRes.headers.get("content-range");
-            if (cr) res.setHeader("Content-Range", cr);
+            if (peekFraming.contentRange) res.setHeader("Content-Range", peekFraming.contentRange);
             res.setHeader("Access-Control-Allow-Origin", "*");
             if (legFallbackSet.has(streamUrl)) res.setHeader("X-PlayInfinity-Saimo-Audio", "leg");
             res.setHeader("Cache-Control", "no-store");

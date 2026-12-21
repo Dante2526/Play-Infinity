@@ -229,8 +229,8 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
               // o servidor guarda criptografada no cofre, logo abaixo.
               assinatura: "INATIVA",
               tipoAcesso: "mensal",
-              valorMensalidade: 13.00,
-              valor: "13,00",
+              valorMensalidade: 12.99,
+              valor: "12,99",
               criadoEm: new Date().toISOString(),
               referralCode: myReferralCode,
               referredBy: lineage.referredBy,

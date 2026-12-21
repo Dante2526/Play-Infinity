@@ -240,5 +240,5 @@ test('guarda de fonte: renewal 403/404/410 presente no bloco do download', () =>
   const source = fs.readFileSync(path.join(root, 'server/routes/mixdrop.ts'), 'utf8');
   const downloadBlock = source.slice(source.indexOf('router.get("/api/download"'));
   assert.ok(downloadBlock.includes('[403, 404, 410]'), 'renewal de token no download');
-  assert.ok(downloadBlock.includes('res.status(206)'), 'status 206 repassado ao cliente com Range');
+  assert.ok(downloadBlock.includes('res.status(framing.status)'), 'status validado (206 com Range) repassado ao cliente');
 });

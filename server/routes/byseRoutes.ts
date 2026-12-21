@@ -125,17 +125,27 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
           renewalCount++; renewalAttempted = true; lastRenewalAt = Date.now();
           var position=resume ? pausedPosition : (v.currentTime||pausedPosition||initialSeek||0);
           desiredPaused = resume ? false : v.paused; renewing=true;
+          renewalPosition=position; renewalRate=v.playbackRate||1;
           var ctl=new AbortController();var deadline=setTimeout(function(){ctl.abort()},45000);
           var guardCleanup=null;
           fetch(${JSON.stringify(renewal)}+'&refresh=1&fileId='+encodeURIComponent(currentFileId)+(resume?'':'&exclude='+encodeURIComponent(currentFileId)),{signal:ctl.signal,cache:'no-store'}).then(function(r){if(!r.ok)throw Error('resolve');return r.json()}).then(function(data){
             if(!data.proxyUrl)throw Error('source'); streamUrl=data.proxyUrl;window.__PI_SCRUB_SOURCE__={url:streamUrl,kind:'hls'};if(data.fileId)currentFileId=data.fileId;
-            initialSeek=position;appliedInitial=false;
+            initialSeek=(renewalPosition!==null?renewalPosition:position);appliedInitial=false;
             var settled=false;
             var onMeta=function(){
               if(settled)return; settled=true;
               if(renewalGuardTimer){clearTimeout(renewalGuardTimer);renewalGuardTimer=null;}
               lastRenewalAt=Date.now();
-              v.currentTime=position;renewing=false;pausedAt=null;
+              var target=(renewalPosition!==null?renewalPosition:position);
+              /* applySeek (loadedmetadata/MANIFEST_PARSED) já seekou p/
+                 initialSeek=target: seek incondicional aqui era o 2º
+                 seek, abortando o segmento recém-pedido. Só corrige
+                 se ainda estiver longe do alvo. */
+              if(Math.abs((v.currentTime||0)-target)>1){try{v.currentTime=target;}catch(e){}}
+              pausedPosition=target;
+              try{v.playbackRate=renewalRate||v.playbackRate||1;}catch(e){}
+              renewalPosition=null;renewalRate=null;
+              renewing=false;pausedAt=null;
               if(!desiredPaused)playOrMutedFallback();else v.pause();
             };
             guardCleanup=function(){
@@ -144,12 +154,12 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
             };
             renewalGuardTimer=setTimeout(function(){
-              if(settled)return; settled=true; renewalGuardTimer=null; renewing=false;
+              if(settled)return; settled=true; renewalGuardTimer=null; renewing=false; renewalPosition=null; renewalRate=null;
               if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
               renewalFailedFatal=true; reportFatal(reason, resume);
             },15000);
             v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
-          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; playOrMutedFallback(); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; renewalPosition=null; renewalRate=null; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; playOrMutedFallback(); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);

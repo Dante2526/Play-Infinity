@@ -348,7 +348,18 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 nudgeMaxRetry: 8,
                 fragLoadingTimeOut: 30000,
                 manifestLoadingTimeOut: 20000,
-                fragLoadingMaxRetry: 8
+                /* Orçamento total de segmento: retry interno do hls.js
+                   MULTIPLICA pelos ciclos startLoad do handler fatal
+                   abaixo (até 3 tocando). 8 retries x 4 ciclos = ~32
+                   tentativas no mesmo segmento expirado antes do
+                   fallback. 2 retries (irmãos: Saimo 1, Byse 4) com
+                   teto de espera mantém transitório coberto sem
+                   prender o fallback por minutos. */
+                fragLoadingMaxRetry: 2,
+                fragLoadingRetryDelay: 500,
+                fragLoadingMaxRetryTimeout: 8000,
+                manifestLoadingMaxRetry: 2,
+                levelLoadingMaxRetry: 2
               });
               hls.loadSource(url);
               hls.attachMedia(video);
@@ -381,6 +392,19 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                       // destruía o HLS em segundos mesmo com minutos
                       // de buffer. Erro real (online) segue o teto abaixo.
                       if (navigator.onLine === false) break;
+                      /* Segmento expirado/inexistente (401/403/404/410)
+                         é determinístico p/ esta URL assinada: ciclo
+                         startLoad repete a mesma URL morta. Fallback
+                         já (modal preserva posição); transitório
+                         (429/5xx/timeout) segue os ciclos abaixo. */
+                      var _httpCode = data.response && data.response.code;
+                      if (_httpCode === 401 || _httpCode === 403 || _httpCode === 404 || _httpCode === 410) {
+                        hls.destroy();
+                        try {
+                          window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "vip_hls_segment_expired", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
+                        } catch(e) {}
+                        break;
+                      }
                       _fatalNetworkRetries++;
                       var v = art.video || document.querySelector("video");
                       var isPlaying = v && v.currentTime > 0 && !v.paused;

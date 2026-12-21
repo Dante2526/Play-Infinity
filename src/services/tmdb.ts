@@ -1554,6 +1554,8 @@ export const getLgbtSeries = async (page: number = 1): Promise<TMDBResponse> => 
 };
 
 
+export type TrailerLocale = 'pt-BR' | 'pt-PT' | 'pt' | 'en' | '';
+
 export interface TrailerVideo {
   id: string;
   key: string; // ID do YouTube
@@ -1563,10 +1565,30 @@ export interface TrailerVideo {
   isDubbed: boolean;
   isSubtitled: boolean;
   language: string;
+  /** Locale provado: PT-BR e PT-PT não são a mesma promessa na UI. */
+  locale?: TrailerLocale;
   official?: boolean;
 }
 
-export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
+export interface TrailerTitleContext {
+  localizedTitle?: string;
+  originalTitle?: string;
+}
+
+function normalizeTrailerTitle(value: unknown): string {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function rankAndFormatTrailerVideos(
+  rawVideos: any[],
+  context: TrailerTitleContext = {}
+): TrailerVideo[] {
   if (!Array.isArray(rawVideos) || rawVideos.length === 0) return [];
 
   // Filtra estritamente vídeos do YouTube com chave válida
@@ -1578,25 +1600,55 @@ export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
 
   // Classificação de idioma do trailer (regra do dono: PT-BR primeiro,
   // inglês SÓ na falta de português):
-  //  4 = PT-BR (iso pt sem país PT, país BR, ou nome com marcador
-  //      dublado/legendado/pt-br — TMDB às vezes registra trailer em
-  //      português com iso 'en'/null, e o nome é a evidência real);
-  //  3 = português de Portugal (iso pt + país PT);
+  //  4 = PT-BR; 3,5 = português sem região provada; 3 = PT-PT;
   //  2 = inglês; 1 = sem idioma; 0 = outro idioma.
+  // TMDB às vezes registra trailer em português com iso 'en'/'es'/null:
+  // nome com dublado/legendado, ou título localizado distinto do
+  // original + "trailer oficial", é a evidência real.
   // Fronteira de palavra: 'dub' casava "Dublin", 'leg' casava "Legend".
+  const localizedTitle = normalizeTrailerTitle(context.localizedTitle);
+  const originalTitle = normalizeTrailerTitle(context.originalTitle);
   const classify = (v: any) => {
     const lowerName = (v.name || '').toLowerCase();
-    const isDubName = /\b(dublado|dublada)\b/.test(lowerName) || lowerName.includes('áudio br') || lowerName.includes('audio br');
-    const isLegName = /\b(legendado|legendada)\b/.test(lowerName);
-    const isPtName = isDubName || isLegName || /\bpt-?br\b/.test(lowerName) || lowerName.includes('português') || lowerName.includes('portugues');
+    const normalizedName = normalizeTrailerTitle(v.name);
+    const isDubBrName = /\b(dublado|dublada)\b/.test(lowerName) || lowerName.includes('áudio br') || lowerName.includes('audio br');
+    const isDubPtName = /\b(dobrado|dobrada)\b/.test(lowerName);
+    const isDubName = isDubBrName || isDubPtName || v.isDubbed === true;
+    const isLegName = /\b(legendado|legendada)\b/.test(lowerName) || v.isSubtitled === true;
     const iso = typeof v.iso_639_1 === 'string' ? v.iso_639_1.toLowerCase() : '';
     const country = typeof v.iso_3166_1 === 'string' ? v.iso_3166_1.toUpperCase() : '';
+    const explicitLocale = typeof v.locale === 'string' ? v.locale : '';
+    const localizedPortugueseName = Boolean(
+      localizedTitle && localizedTitle !== originalTitle &&
+      normalizedName.includes(localizedTitle) &&
+      /\b(trailer|teaser) oficial\b/.test(normalizedName)
+    );
+
+    let locale: TrailerLocale = '';
     let langTier: number;
-    if (isPtName || country === 'BR' || (iso === 'pt' && country !== 'PT')) langTier = 4;
-    else if (iso === 'pt') langTier = 3;
-    else if (iso === 'en') langTier = 2;
-    else if (!iso) langTier = 1;
-    else langTier = 0;
+    if (explicitLocale === 'pt-BR' || isDubBrName || country === 'BR' ||
+        /\bpt-?br\b/.test(lowerName) || lowerName.includes('português brasil') ||
+        lowerName.includes('portugues brasil')) {
+      locale = 'pt-BR'; langTier = 4;
+    } else if (explicitLocale === 'pt-PT' || isDubPtName || country === 'PT' ||
+        /\bpt-?pt\b/.test(lowerName) || lowerName.includes('português portugal') ||
+        lowerName.includes('portugues portugal') || (iso === 'pt' && country === 'PT')) {
+      locale = 'pt-PT'; langTier = 3;
+    } else if (explicitLocale === 'pt' || localizedPortugueseName ||
+        isLegName || lowerName.includes('português') ||
+        lowerName.includes('portugues')) {
+      // "Legendado" sozinho não prova região; iso pt sem país vindo da
+      // consulta pt-BR é tratado abaixo como PT-BR.
+      locale = 'pt'; langTier = 3.5;
+    } else if (iso === 'pt') {
+      locale = 'pt-BR'; langTier = 4;
+    } else if (iso === 'en') {
+      locale = 'en'; langTier = 2;
+    } else if (!iso) {
+      langTier = 1;
+    } else {
+      langTier = 0;
+    }
     const isShort = lowerName.includes('#shorts') || /\bshorts?\b/.test(lowerName);
     const isBts = lowerName.includes('behind the scenes') || lowerName.includes('bastidores') || lowerName.includes('making of');
     // Pool: trailer/teaser de verdade primeiro. Short vertical, bastidores
@@ -1604,7 +1656,7 @@ export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
     // trailer/teaser em idioma nenhum (aí o português volta a mandar).
     const isTrailerType = v.type === 'Trailer' || v.type === 'Teaser';
     const pool = isTrailerType && !isShort && !isBts ? 2 : isTrailerType || v.type === 'Clip' ? 1 : 0;
-    return { lowerName, isDubName, isLegName, langTier, pool, isShort, isBts };
+    return { lowerName, isDubName, isLegName, langTier, locale, pool, isShort, isBts };
   };
 
   // Deduplica por chave do YouTube, mantendo a entrada de maior evidência
@@ -1657,26 +1709,58 @@ export function rankAndFormatTrailerVideos(rawVideos: any[]): TrailerVideo[] {
       isDubbed,
       isSubtitled,
       language: c.langTier >= 3 ? 'pt' : (typeof v.iso_639_1 === 'string' ? v.iso_639_1 : ''),
+      locale: c.locale,
       official: Boolean(v.official)
     };
   });
 }
 
-/** Há trailer/teaser em português (PT-BR ou PT) nesta lista já ranqueada? */
+function isRealTrailer(v: TrailerVideo): boolean {
+  const name = (v?.name || '').toLowerCase();
+  return (v?.type === 'Trailer' || v?.type === 'Teaser') &&
+    !name.includes('#shorts') && !/\bshorts?\b/.test(name) &&
+    !name.includes('behind the scenes') && !name.includes('bastidores') &&
+    !name.includes('making of');
+}
+
+/** Há trailer/teaser em português (PT-BR, PT ou PT-PT) nesta lista? */
 export function hasPortugueseTrailer(list: TrailerVideo[]): boolean {
-  return Array.isArray(list) && list.some(v => v.language === 'pt' || v.isDubbed || v.isSubtitled);
+  return Array.isArray(list) && list.some(v =>
+    isRealTrailer(v) && (v.locale?.startsWith('pt') || v.language === 'pt' || v.isDubbed || v.isSubtitled));
+}
+
+/** Há trailer PT-BR de verdade (teaser/clip não encerra a busca)? */
+export function hasBrazilianTrailer(list: TrailerVideo[]): boolean {
+  return Array.isArray(list) && list.some(v =>
+    isRealTrailer(v) && v.type === 'Trailer' && v.locale === 'pt-BR');
 }
 
 /**
- * Busca todos os trailers e teasers oficiais disponíveis para um filme ou série no TMDB,
- * consultando simultaneamente as trilhas em Português (PT-BR) e Global,
- * priorizando versões dubladas em português (PT-BR) e legendadas.
+ * Busca trailers do filme/série: TMDB primeiro (pt + en/null) e, se
+ * não houver trailer PT-BR de verdade, a reserva oficial do YouTube
+ * no servidor. O TMDB frequentemente só cadastra o trailer em inglês
+ * mesmo com a versão PT-BR já publicada pelo canal oficial brasileiro
+ * (ex.: Netflix Brasil) — sem a reserva, o inglês vencia por ausência
+ * de cadastro, não por ausência de trailer em português.
  */
-export const getTrailerList = async (id: number, type: 'movie' | 'tv'): Promise<TrailerVideo[]> => {
+const trailerListCache = new Map<string, { list: TrailerVideo[]; expiresAt: number }>();
+const trailerListInflight = new Map<string, Promise<TrailerVideo[]>>();
+
+export const getTrailerList = async (
+  id: number,
+  type: 'movie' | 'tv',
+  context: TrailerTitleContext & { appendedRawVideos?: any[] } = {}
+): Promise<TrailerVideo[]> => {
   if (!id || isNaN(Number(id))) return [];
 
-  try {
-    // 1. Busca em paralelo vídeos em Português do Brasil (pt-BR) e no catálogo global (en-US / all)
+  const cacheKey = `${type}:${id}:${normalizeTrailerTitle(context.localizedTitle)}`;
+  const cached = trailerListCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.list;
+  if (cached) trailerListCache.delete(cacheKey);
+  const inflight = trailerListInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const promise = (async (): Promise<TrailerVideo[]> => {
     const ptUrl = `${BASE_URL}/${type}/${id}/videos?language=pt-BR&include_video_language=pt`;
     const allUrl = `${BASE_URL}/${type}/${id}/videos?language=en-US&include_video_language=en,null`;
 
@@ -1685,30 +1769,70 @@ export const getTrailerList = async (id: number, type: 'movie' | 'tv'): Promise<
       fetch(allUrl, options).catch(() => null)
     ]);
 
-    let rawVideos: any[] = [];
-
-    if (ptRes && ptRes.ok) {
+    const rawVideos: any[] = Array.isArray(context.appendedRawVideos)
+      ? [...context.appendedRawVideos]
+      : [];
+    for (const response of [ptRes, allRes]) {
+      if (!response?.ok) continue;
       try {
-        const ptData = await ptRes.json();
-        if (Array.isArray(ptData?.results)) {
-          rawVideos.push(...ptData.results);
-        }
-      } catch(e){console.warn("Silenced error:", e);}
+        const data = await response.json();
+        if (Array.isArray(data?.results)) rawVideos.push(...data.results);
+      } catch (e) { console.warn("Silenced error:", e); }
     }
 
-    if (allRes && allRes.ok) {
+    let ranked = rankAndFormatTrailerVideos(rawVideos, context);
+
+    // Sem trailer PT-BR no TMDB (só inglês, só PT-PT ou só teaser),
+    // procura no canal oficial do YouTube antes de aceitar o inglês.
+    if (!hasBrazilianTrailer(ranked)) {
       try {
-        const allData = await allRes.json();
-        if (Array.isArray(allData?.results)) {
-          rawVideos.push(...allData.results);
+        const youtubeRes = await fetch(
+          `${getApiBaseUrl()}/api/trailer-youtube-pt?id=${encodeURIComponent(id)}&type=${type}`,
+          options
+        ).catch(() => null);
+        if (youtubeRes?.ok) {
+          const data = await youtubeRes.json().catch(() => null);
+          const results = Array.isArray(data?.results) ? data.results : [];
+          const youtubeRaw = results
+            .filter((v: any) => v && typeof v.key === 'string' && v.official === true)
+            .map((v: any) => ({
+              id: `youtube:${v.key}`,
+              key: v.key,
+              site: 'YouTube',
+              type: v.type === 'Teaser' ? 'Teaser' : 'Trailer',
+              name: v.name,
+              iso_639_1: 'pt',
+              iso_3166_1: v.locale === 'pt-BR' ? 'BR' : v.locale === 'pt-PT' ? 'PT' : '',
+              locale: v.locale,
+              isDubbed: v.isDubbed === true,
+              isSubtitled: v.isSubtitled === true,
+              official: true,
+            }));
+          if (youtubeRaw.length > 0) {
+            ranked = rankAndFormatTrailerVideos([...rawVideos, ...youtubeRaw], context);
+          }
         }
-      } catch(e){console.warn("Silenced error:", e);}
+      } catch (e) { console.warn("Silenced error:", e); }
     }
 
-    return rankAndFormatTrailerVideos(rawVideos);
+    // Positivo PT dura 24h na sessão; sem PT, 30min (trailer PT pode
+    // ser publicado/cadastrado depois; transitório não vira ausência).
+    const ttl = hasPortugueseTrailer(ranked) ? 24 * 60 * 60 * 1000 : 30 * 60 * 1000;
+    if (trailerListCache.size >= 300 && !trailerListCache.has(cacheKey)) {
+      trailerListCache.delete(trailerListCache.keys().next().value!);
+    }
+    trailerListCache.set(cacheKey, { list: ranked, expiresAt: Date.now() + ttl });
+    return ranked;
+  })();
+
+  trailerListInflight.set(cacheKey, promise);
+  try {
+    return await promise;
   } catch (err) {
     console.warn(`[getTrailerList] Erro ao buscar trailers para ${type}/${id}:`, err);
-    return [];
+    return rankAndFormatTrailerVideos(context.appendedRawVideos || [], context);
+  } finally {
+    if (trailerListInflight.get(cacheKey) === promise) trailerListInflight.delete(cacheKey);
   }
 };
 

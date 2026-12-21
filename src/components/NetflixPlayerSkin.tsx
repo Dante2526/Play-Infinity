@@ -2660,8 +2660,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // online, nudge aos 45s e fallback aos 60s pelo mesmo caminho do
   // sync-stale (modal preserva posição/áudio, com orçamento próprio).
   // Guest/externo/pausado/offline nunca contam (transporte do host).
-  const bufferingStallRef = useRef<{ key: string; startedAt: number; startPosition: number; actionsTaken: number }>(
-    { key: "", startedAt: 0, startPosition: 0, actionsTaken: 0 },
+  const bufferingStallRef = useRef<{ key: string; startedAt: number; startPosition: number; actionsTaken: number; lastTickAt: number }>(
+    { key: "", startedAt: 0, startPosition: 0, actionsTaken: 0, lastTickAt: 0 },
   );
   useEffect(() => {
     const active = Boolean(playerStatus.buffering) && !playerStatus.paused &&
@@ -2669,26 +2669,32 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       !watchPartyGuest && !resumeCover && !seekCover &&
       activeServerKey !== "srv_download";
     if (!active) {
-      bufferingStallRef.current = { key: "", startedAt: 0, startPosition: 0, actionsTaken: 0 };
+      bufferingStallRef.current = { key: "", startedAt: 0, startPosition: 0, actionsTaken: 0, lastTickAt: 0 };
       return;
     }
     const key = `${currentIdentity}:${activeServerKey}`;
     if (bufferingStallRef.current.key !== key) {
-      bufferingStallRef.current = { key, startedAt: Date.now(), startPosition: currentTimeRef.current, actionsTaken: 0 };
+      bufferingStallRef.current = { key, startedAt: Date.now(), startPosition: currentTimeRef.current, actionsTaken: 0, lastTickAt: Date.now() };
     }
     const id = setInterval(() => {
       const stall = bufferingStallRef.current;
       if (stall.key !== key) return;
-      // Offline congela o relógio do stall: sem isto o tempo sem rede
-      // envelhecia o episódio e o retorno online caía direto no
-      // fallback (troca de servidor) sem chance de retomar a fonte.
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        stall.startedAt += 1000;
+      const now = Date.now();
+      const tickDeltaMs = stall.lastTickAt ? now - stall.lastTickAt : 1000;
+      stall.lastTickAt = now;
+      // Offline E background oculto congelam o relógio do stall pelo
+      // delta REAL do tick (timer estrangulado em background dispara
+      // 1x/min: somar 1000 fixos envelhecia o episódio e a volta p/
+      // frente caía direto no nudge/fallback — troca de servidor
+      // indevida sobre fonte que nem teve chance de retomar).
+      const documentHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (documentHidden || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+        stall.startedAt += tickDeltaMs;
         return;
       }
       // Avanço real de posição encerra o episódio de stall.
       if (currentTimeRef.current > stall.startPosition + 0.5) {
-        bufferingStallRef.current = { key, startedAt: Date.now(), startPosition: currentTimeRef.current, actionsTaken: 0 };
+        bufferingStallRef.current = { key, startedAt: Date.now(), startPosition: currentTimeRef.current, actionsTaken: 0, lastTickAt: Date.now() };
         return;
       }
       const action = decideBufferingStallAction({
@@ -2698,6 +2704,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         online: typeof navigator === "undefined" || navigator.onLine !== false,
         guest: watchPartyGuestRef.current,
         externalPlayer: isEffectiveExternal,
+        documentHidden,
       });
       if (!action) return;
       stall.actionsTaken += 1;

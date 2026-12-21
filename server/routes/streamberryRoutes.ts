@@ -12,6 +12,7 @@ import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { proxyMediaFraming } from "../utils/proxyStream";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
@@ -65,9 +66,10 @@ function invalidateStreamberryDeadMedia(status: number, mediaUrl: string): void 
  * antes só invalidava e o heartbeat seguinte devolvia a mesma URL
  * morta do cache 2h/6h (renovação ilusória). Uma tentativa só.
  */
-async function reResolveStreamberryManifest(
+export async function reResolveStreamberryManifest(
   status: number,
   mediaUrl: string,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<{ text: string; finalUrl: string; referer: string } | null> {
   if (status === 206 || !shouldInvalidateStreamberryCache(status)) return null;
   if (!/\.m3u8?(\?|$)/i.test(mediaUrl)) {
@@ -77,22 +79,39 @@ async function reResolveStreamberryManifest(
   const identities = invalidateStreamberryIdentitiesByMediaUrl(mediaUrl);
   const identity = identities.identities[0];
   if (!identity) return null;
+  // Deadline TOTAL da re-resolução (extração + manifesto novo): sem
+  // timeout/signal o fetch do manifesto novo pendurava pra sempre —
+  // o timer da rota abortava um controller que este fetch não ouvia.
+  const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 12000;
+  const deadlineAt = Date.now() + timeoutMs;
   try {
-    const resolved = await resolveStreamberryProviderStream({ ...identity, force: true });
+    const resolved = await resolveStreamberryProviderStream({
+      ...identity,
+      force: true,
+      deadlineMs: Math.max(1, deadlineAt - Date.now()),
+    });
     if (!resolved.available || !resolved.m3u8 || resolved.m3u8 === mediaUrl) return null;
     if (!isSafeStreamberryMediaUrl(resolved.m3u8)) return null;
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return null;
     const upstream = await fetchWithValidatedRedirects(resolved.m3u8, {
       headers: {
         "User-Agent": STREAM_USER_AGENT,
         "Accept-Language": "pt-BR,pt;q=0.9",
+        "Accept-Encoding": "identity",
         ...(resolved.referer ? { Referer: resolved.referer } : {}),
       },
+      signal: opts.signal,
+      timeoutMs: remainingMs,
       maxRedirects: 4,
       checkPrivateHost: isPrivateOrLocalHost,
       validateUrl: (u) => isSafeStreamberryMediaUrl(u.toString()),
     });
     if (!upstream.ok) { try { await upstream.body?.cancel(); } catch {} return null; }
-    const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
+    const { text, exceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024, {
+      timeoutMs: Math.max(1, deadlineAt - Date.now()),
+      idleTimeoutMs: 5000,
+    });
     if (exceeded || !isStreamberryManifestText(text)) return null;
     return { text, finalUrl: upstream.url || resolved.m3u8, referer: resolved.referer || "" };
   } catch {
@@ -339,6 +358,9 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     const headers: Record<string, string> = {
       "User-Agent": STREAM_USER_AGENT,
       "Accept-Language": "pt-BR,pt;q=0.9",
+      // Sem identity o fetch descomprime gzip/br mas mantém CL/CE da
+      // representação codificada: repassar o CL = CONTENT_LENGTH_MISMATCH.
+      "Accept-Encoding": "identity",
     };
     if (referer) {
       headers.Referer = referer;
@@ -370,7 +392,13 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     if (!upstream.ok && upstream.status !== 206) {
       const status = upstream.status;
       try { await upstream.body?.cancel(); } catch {}
-      const renewed = await reResolveStreamberryManifest(status, targetUrl);
+      // Re-resolução com deadline próprio + signal da rota (cliente
+      // fechou aborta extração/manifesto novo, não pendura o worker).
+      arm(12000);
+      const renewed = await reResolveStreamberryManifest(status, targetUrl, {
+        signal: controller.signal,
+        timeoutMs: 12000,
+      });
       if (timer) clearTimeout(timer);
       if (renewed) {
         const rewritten = rewriteStreamberryPlaylist(renewed.text, renewed.finalUrl, (absUrl) =>
@@ -534,28 +562,66 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       return res.send(rewritten);
     }
 
-    res.status(upstream.status);
+    // Framing validado ANTES dos headers (mesmo contrato Saimo/Byse):
+    // CL/CR crus com gzip/br descomprimido pelo fetch, 206 com CL total
+    // ou sem CR são o ERR_CONTENT_LENGTH_MISMATCH. 200 codificado segue
+    // chunked sem CL; 206 inválido é 502 honesto (hls.js recria/fallback).
+    const framing = proxyMediaFraming({
+      status: upstream.status,
+      contentLength: upstream.headers.get("content-length"),
+      contentRange: upstream.headers.get("content-range"),
+      contentEncoding: upstream.headers.get("content-encoding"),
+      requestedRange: streamberryUpstreamRangeHeader(targetUrl, clientRange) ?? null,
+    });
+    if (!framing.ok) {
+      stall();
+      return res.status(502).send("Segmento com enquadramento inválido");
+    }
+    res.status(framing.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("Accept-Ranges", "bytes");
     // CDN mascara TS como text/css ou image/* (vira mp2t), mas .m4s/.aac/
     // .vtt mantêm o tipo real pela extensão.
     res.setHeader("Content-Type", resolveStreamberrySegmentContentType(finalUrl, ct));
-    const cl = upstream.headers.get("content-length");
-    if (cl) res.setHeader("Content-Length", cl);
-    const cr = upstream.headers.get("content-range");
-    if (cr) res.setHeader("Content-Range", cr);
+    if (framing.contentLength !== null) {
+      res.setHeader("Content-Length", String(framing.contentLength));
+    }
+    if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
 
-    if (firstChunk && !(await writeChunkRespectingBackpressure(res, firstChunk))) {
+    // Contagem contra o prometido: excedente corta, EOF curto destrói
+    // (nunca end() fingindo corpo completo) e derruba a resolução
+    // cacheada — a identidade persistente mantém a re-resolução viva.
+    const expectedBytes = framing.expectedBytes;
+    let sentBytes = 0;
+    const writeCounted = async (chunk: Buffer): Promise<boolean> => {
+      let buf = chunk;
+      if (expectedBytes !== null) {
+        const remaining = expectedBytes - sentBytes;
+        if (remaining <= 0) return true;
+        if (buf.byteLength > remaining) buf = buf.subarray(0, remaining);
+      }
+      sentBytes += buf.byteLength;
+      return writeChunkRespectingBackpressure(res, buf);
+    };
+    if (firstChunk && !(await writeCounted(firstChunk))) {
       stall();
       return;
     }
     for (;;) {
+      if (expectedBytes !== null && sentBytes >= expectedBytes) break;
       const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
       if (next.done) break;
-      if (!(await writeChunkRespectingBackpressure(res, Buffer.from(next.value as any)))) {
+      if (!(await writeCounted(Buffer.from(next.value as any)))) {
         stall();
         return;
       }
+    }
+    if (expectedBytes !== null && sentBytes < expectedBytes) {
+      invalidateStreamberryDeadMedia(404, targetUrl);
+      stall();
+      if (!res.writableEnded) res.destroy();
+      return;
     }
     return res.end();
   } catch (err: any) {

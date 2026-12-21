@@ -211,7 +211,7 @@ test('item9: isPlaying só com vídeo tocando; retry mudo respeita a pausa', () 
   assert.ok(src.includes('setIsPlaying(!v.paused);'), 'watchdog inicial');
   assert.ok(src.includes('if (!video.paused) setIsPlaying(true);'),
     'timeupdate/playing/play() resolvido');
-  const guards = src.match(/if \(userPausedRef\.current\) (?:return|\{ clearLoadingState\(\); return; \})/g) || [];
+  const guards = src.match(/if \(userPausedRef\.current(?: \|\| err\?\.name !== 'NotAllowedError')?\) (?:return|\{ clearLoadingState\(\); return; \})/g) || [];
   assert.ok(guards.length >= 3,
     `retry mudo guardado nos 3 caminhos (manifesto/nativo/watchdog), achados: ${guards.length}`);
 });

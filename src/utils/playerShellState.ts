@@ -106,8 +106,11 @@ export function decideBufferingStallAction(input: {
   online?: boolean;
   guest?: boolean;
   externalPlayer?: boolean;
+  /** Aba/app oculto: timers e status estrangulados, posição congelada
+   * não prova stall — mesmo guarda do sync-stale. */
+  documentHidden?: boolean;
 }): "nudge" | "fallback" | null {
-  if (input.paused || input.online === false || input.guest || input.externalPlayer) return null;
+  if (input.paused || input.online === false || input.guest || input.externalPlayer || input.documentHidden) return null;
   if (!Number.isFinite(input.bufferingMs)) return null;
   if (input.actionsTaken <= 0 && input.bufferingMs >= BUFFERING_STALL_NUDGE_MS) return "nudge";
   if (input.actionsTaken === 1 && input.bufferingMs >= BUFFERING_STALL_FALLBACK_MS) return "fallback";

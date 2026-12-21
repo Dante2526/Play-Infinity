@@ -220,9 +220,14 @@ test('autoindicação, vitalício e indicador inexistente não geram desconto ut
 test('valores cheios por plano/método e teto mínimo da cobrança', () => {
   assert.equal(RD.fullMonthlyValue({ plano: 'standard', valorMensalidade: 13 }, 'u', 'PIX'), 13);
   assert.equal(RD.fullMonthlyValue({ plano: 'standard', valorMensalidade: 13 }, 'u', 'CREDIT_CARD'), 12);
+  assert.equal(RD.fullMonthlyValue({ plano: 'standard', valorMensalidade: 12.99 }, 'u', 'PIX'), 12.99);
+  assert.equal(RD.fullMonthlyValue({ plano: 'standard', valorMensalidade: 12.99 }, 'u', 'CREDIT_CARD'), 11.99);
+  assert.equal(RD.fullMonthlyValue({ plano: 'standard' }, 'u', 'PIX'), 12.99);
   assert.equal(RD.fullMonthlyValue({ plano: 'plus', valorMensalidade: 17 }, 'u|PLUS', 'CREDIT_CARD'), 16);
   assert.equal(RD.fullMonthlyValue({ plano: 'standard', valorMensalidade: 9.9 }, 'u', 'CREDIT_CARD'), 8.9);
   assert.deepEqual(RD.computeDiscountedValue(13), { discountedValue: 11, discount: 2 });
+  assert.deepEqual(RD.computeDiscountedValue(12.99), { discountedValue: 10.99, discount: 2 });
+  assert.deepEqual(RD.computeDiscountedValue(11.99), { discountedValue: 9.99, discount: 2 });
   assert.deepEqual(RD.computeDiscountedValue(2.5), { discountedValue: 1, discount: 1.5 });
 });
 

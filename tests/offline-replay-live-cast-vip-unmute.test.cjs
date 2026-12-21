@@ -47,7 +47,7 @@ test('6: Assistir de novo limpa handledEndedKey e irmãos do estado de fim', () 
 
 test('7: troca automática Live barrada com cast ativo (manual/zap fora dela)', () => {
   const src = read('src/components/LivePlayerModal.tsx');
-  const sw = src.slice(src.indexOf('const switchToNextServer ='));
+  const sw = src.slice(src.indexOf('const switchToNextServer = useCallback'));
   assert.match(sw.slice(0, 2000), /if \(castActiveRef\.current\) return;/);
   assert.match(src, /if \(userPausedRef\.current \|\| castActiveRef\.current\) return;/); // online
 });
@@ -59,7 +59,7 @@ test('7: timers de sintonia/stall adiam em pausa/cast em vez de trocar', () => {
   const stall = src.slice(src.indexOf('checkBufferStall'));
   assert.match(stall.slice(0, 500), /if \(userPausedRef\.current \|\| castActiveRef\.current\) \{\s*bufferStallTimer = setTimeout\(checkBufferStall, 5000\);/);
   // recovery não religa download local durante cast
-  const recovery = src.slice(src.indexOf('recoveryAttemptTimer = setTimeout'));
+  const recovery = src.slice(src.indexOf('const attemptWaitingRecovery'));
   assert.match(recovery.slice(0, 500), /if \(castActiveRef\.current\) return;/);
 });
 

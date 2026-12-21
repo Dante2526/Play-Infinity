@@ -101,6 +101,10 @@ interface VideoPlayerModalProps {
   /** Watch party: código da sala vindo do link ?party= (opcional;
    *  ausente = player solo, comportamento histórico). */
   initialPartyCode?: string;
+  /** Offline→online dentro do player: lease novo revogado/barrado
+   *  volta p/ o App (overlay de telas + takeover com retry). */
+  onLeaseRevoked?: (active: any[], reason: any) => void;
+  onLeaseBlocked?: (active: any[], reason: any, retry: () => Promise<void>) => void;
   onPlayMovie?: (
     title: string,
     url?: string,
@@ -142,6 +146,8 @@ export function VideoPlayerModal({
   initialServerKey,
   initialPartyCode,
   onPlayMovie,
+  onLeaseRevoked,
+  onLeaseBlocked,
 }: VideoPlayerModalProps) {
   // Evidência manda: digital/streaming lançado apaga CAM velho vindo
   // de card/cache/histórico; sem evidência, fonte explícita conta e a
@@ -4157,8 +4163,11 @@ export function VideoPlayerModal({
           case "PLAY":
             if (offlineResumeSeekPendingRef.current) {
               offlinePlayAfterSeekRef.current = true;
+              sendLocalStatus();
             } else {
-              video.play().catch(() => {});
+              // Status só quando o play pousa/recusa: imediato
+              // reportaria paused=true e a skin desfazia o otimista.
+              Promise.resolve(video.play()).then(sendLocalStatus, sendLocalStatus);
             }
             break;
           case "PAUSE":
@@ -4166,50 +4175,87 @@ export function VideoPlayerModal({
             // de retomada (senão 'seeked'/teto de 3s tocava por cima).
             offlinePlayAfterSeekRef.current = false;
             video.pause();
+            sendLocalStatus();
             break;
           case "TOGGLE_PLAY":
             if (offlineResumeSeekPendingRef.current) {
-              offlinePlayAfterSeekRef.current = true;
+              // Alterna a intenção agendada (mesmo contrato do player
+              // nativo remoto): forçar true fazia o toque p/ pausar
+              // durante a retomada tocar mesmo assim no 'seeked'.
+              offlinePlayAfterSeekRef.current = !offlinePlayAfterSeekRef.current;
+              if (!offlinePlayAfterSeekRef.current) video.pause();
+              sendLocalStatus();
             } else if (video.paused) {
-              video.play().catch(() => {});
+              Promise.resolve(video.play()).then(sendLocalStatus, sendLocalStatus);
             } else {
               video.pause();
+              sendLocalStatus();
             }
             break;
           case "SEEK":
           case "SEEK_ABSOLUTE":
           case "SEEK_RELATIVE": {
-            let t = typeof cmd.time === "number" ? cmd.time : cmd.targetTime;
-            if (typeof t !== "number" && typeof cmd.seconds === "number") {
+            let t = [cmd.time, cmd.targetTime].find(
+              (v) => typeof v === "number" && isFinite(v),
+            );
+            if (t === undefined && typeof cmd.seconds === "number" && isFinite(cmd.seconds)) {
               t = video.currentTime + cmd.seconds;
             }
-            if (typeof t === "number" && isFinite(t) && t >= 0) {
-              video.currentTime = Math.min(t, (video.duration || 99999));
+            if (typeof t === "number" && isFinite(t)) {
+              // Clamp, não descarte: voltar -10s com menos de 10s
+              // tocados vai p/ 0 (antes t<0 era ignorado e nada
+              // acontecia). Teto só com duração real conhecida.
+              const dur = video.duration;
+              video.currentTime = Math.min(
+                Math.max(0, t),
+                isFinite(dur) && dur > 0 ? dur : Number.POSITIVE_INFINITY,
+              );
+              // Mesmo contrato dos wrappers remotos: seek que era p/
+              // seguir tocando retoma se estava pausado; durante a
+              // retomada, agenda p/ depois do seek pousar.
+              if (cmd.resumePlay === true) {
+                if (offlineResumeSeekPendingRef.current) {
+                  offlinePlayAfterSeekRef.current = true;
+                } else if (video.paused) {
+                  Promise.resolve(video.play()).then(sendLocalStatus, sendLocalStatus);
+                }
+              }
               sendLocalStatus();
             }
             break;
           }
           case "SKIP_INTRO": {
-            const sec = typeof cmd.seconds === "number" ? cmd.seconds : 40;
-            video.currentTime = Math.max(0, Math.min(video.currentTime + sec, (video.duration || 99999) - 5));
+            const sec = typeof cmd.seconds === "number" && isFinite(cmd.seconds) ? cmd.seconds : 40;
+            const dur = video.duration;
+            video.currentTime = Math.max(0, Math.min(
+              video.currentTime + sec,
+              isFinite(dur) && dur > 0 ? dur - 5 : Number.POSITIVE_INFINITY,
+            ));
             sendLocalStatus();
             break;
           }
           case "SET_PLAYBACK_RATE": {
-            if (typeof cmd.rate === "number" && cmd.rate > 0) {
+            if (typeof cmd.rate === "number" && isFinite(cmd.rate) && cmd.rate > 0) {
               video.playbackRate = normalizePlaybackRate(cmd.rate);
               sendLocalStatus();
             }
             break;
           }
           case "SET_VOLUME":
-            if (typeof cmd.volume === "number") {
-              video.volume = Math.min(1, Math.max(0, cmd.volume));
-              if (cmd.volume > 0 && !cmd.preserveMuted) video.muted = false;
+            if (typeof cmd.volume === "number" && isFinite(cmd.volume)) {
+              const clamped = Math.min(1, Math.max(0, cmd.volume));
+              video.volume = clamped;
+              // Volume 0 é mudo de verdade (skin já marca muted):
+              // sem isto o status seguinte desmarcava e o ícone
+              // voltava a "com som" com volume zerado. preserveMuted
+              // (restaurar prefs) não mexe no mudo em nenhum sentido.
+              if (!cmd.preserveMuted) video.muted = clamped === 0;
+              sendLocalStatus();
             }
             break;
           case "SET_MUTED":
             video.muted = !!cmd.muted;
+            sendLocalStatus();
             break;
           case "REQUEST_STATUS":
             sendLocalStatus();
@@ -4373,6 +4419,8 @@ export function VideoPlayerModal({
       resolveStreamIframeUrl,
       beginEpisodeTransition, consumePreparedStartup, resolveEpisodeResumeTime,
       applyResumeTimeParam: withResumeTimeParam,
+      onLeaseRevoked,
+      onLeaseBlocked,
       suppressWatchedMarking: watchPartyRoleRef.current === "guest",
       sessionProfileIdRef,
       creditsStartSecRef: creditsMarkerRef,

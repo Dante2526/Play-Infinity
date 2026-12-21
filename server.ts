@@ -49,6 +49,7 @@ import playbackHealthRouter from "./server/routes/playbackHealth";
 import playTelemetryRouter from "./server/routes/playTelemetry";
 import castRouter from "./server/routes/cast";
 import tmdbProxyRouter from "./server/routes/tmdbProxy";
+import trailerRouter from "./server/routes/trailerRoutes";
 import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
 import { startSaimoLiveTokenWatcher } from "./server/services/saimoLiveTokenWatcher";
@@ -475,7 +476,10 @@ process.on("uncaughtException", (err) => {
     "/native-player",
     "/anime-stream",
     "/vixsrc-stream",
-    "/embed-probe"
+    "/embed-probe",
+    // Busca oficial no YouTube quando o TMDB só tem trailer em inglês
+    // (cache positivo de 7 dias no servidor; scraping é só no miss).
+    "/trailer-youtube-pt"
   ];
 
   app.use("/api", (req, res, next) => {
@@ -604,6 +608,7 @@ app.use(castRouter);
 // TMDB Proxy com cache LRU de 15 min + dedup de requests inflight — substitui a
 // rota antiga inline (sem cache) que ficava no fim deste arquivo.
 app.use(tmdbProxyRouter);
+app.use(trailerRouter);
 // Canais externos "Saimo-style": catálogo texto populado pelo scraper
 // (canais-saimo.pages.dev) + resolução com fallback de fontes + redirect 302
 // (proxy assinado para http:// / referer — Mixed Content).

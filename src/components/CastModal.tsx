@@ -8,7 +8,7 @@ import { registerPlugin } from '@capacitor/core';
 const RokuDiscovery = registerPlugin<any>('RokuDiscovery');
 
 import { findMovieByTmdbId, findEpisode, buildMixdropStreamUrl } from '../services/encontreiCatalog';
-import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType, resolveCastStartTime } from '../services/webCastSdk';
+import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType, resolveCastStartTime, isNativeCastEndEvent } from '../services/webCastSdk';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export interface CastMediaDetails {
@@ -75,14 +75,42 @@ function bindWebCastDisconnect(): void {
   webCastDisconnectBound = true;
   ctx.addEventListener(eventType, (event: any) => {
     const state = String(event?.sessionState || '');
-    if (/SESSION_ENDED|NO_SESSION/.test(state) && castSessionState.active) {
+    if (/SESSION_ENDING|SESSION_ENDED|NO_SESSION/.test(state) && castSessionState.active) {
       publishCastSession({ active: false, isLive: false, url: null, title: null, startedAtMs: null });
     }
   });
 }
 
+// Fim/desconexão do cast NATIVO (Android/Capacitor): o plugin não
+// tem contrato de evento documentado no repo, então escuta os nomes
+// de fim conhecidos de forma defensiva — nome que o plugin não
+// emite só nunca dispara, sem quebrar nada.
+let nativeCastDisconnectBound = false;
+function bindNativeCastDisconnect(): void {
+  if (nativeCastDisconnectBound || !Capacitor.isNativePlatform()) return;
+  const anyCast = Chromecast as any;
+  if (typeof anyCast.addListener !== 'function') return;
+  nativeCastDisconnectBound = true;
+  const endIfActive = (eventName: string) => (payload: any) => {
+    if (castSessionState.active && isNativeCastEndEvent(eventName, payload)) {
+      publishCastSession({ active: false, isLive: false, url: null, title: null, startedAtMs: null });
+    }
+  };
+  for (const eventName of [
+    'sessionEnded', 'sessionEnding', 'sessionDisconnected',
+    'castEnded', 'castDisconnected', 'disconnected',
+    'sessionStateChanged', 'mediaStatusChanged', 'playerStateChanged',
+  ]) {
+    try {
+      const handle = anyCast.addListener(eventName, endIfActive(eventName));
+      if (handle && typeof handle.catch === 'function') handle.catch(() => {});
+    } catch { /* plugin sem esse evento: segue sem ele */ }
+  }
+}
+
 function markCastStarted(input: { url: string; title?: string; isLive: boolean }): void {
   bindWebCastDisconnect();
+  bindNativeCastDisconnect();
   publishCastSession({
     active: true,
     isLive: input.isLive,

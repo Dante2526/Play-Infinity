@@ -199,7 +199,7 @@ function ProfileForm({
 function ProfileManager({ onSwitched }: { onSwitched?: () => void }) {
   const { profiles, active } = useViewerProfiles();
   // Limite de perfis (decisão do dono 2026-12-17): base/legado/
-  // teste (R$ 13) = 1 perfil normal + 1 Kids; Plus (R$ 17) =
+  // teste (R$ 12,99) = 1 perfil normal + 1 Kids; Plus (R$ 17) =
   // 2 perfis normais + 1 Kids (3 no total);
   // vitalício/admin = quantos quiser. Botão aparece pra todos; no
   // teto, o clique mostra a mensagem honesta do limite. Perfis já

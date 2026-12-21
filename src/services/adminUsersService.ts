@@ -138,17 +138,17 @@ export async function loadAdminUsers(
     let feeFormatted: string | undefined = undefined;
     if (rawFee !== undefined && rawFee !== null && rawFee !== "") {
       if (typeof rawFee === "number") {
-        feeFormatted = rawFee === 17 ? "17,00" : rawFee === 13 ? "13,00" : "9,90";
+        feeFormatted = rawFee === 17 ? "17,00" : rawFee === 12.99 ? "12,99" : rawFee === 13 ? "13,00" : "9,90";
       } else {
         const str = String(rawFee);
-        feeFormatted = str.includes("17") ? "17,00" : str.includes("13") ? "13,00" : "9,90";
+        feeFormatted = str.includes("17") ? "17,00" : str.includes("12,99") || str.includes("12.99") ? "12,99" : str.includes("13") ? "13,00" : "9,90";
       }
     } else if ((data.tipoAcesso || data.accessType || "mensal") === "mensal") {
       const createdDate = data.criadoEm || data.createdAt;
       const isLegacy = !createdDate || new Date(createdDate) < new Date("2026-09-19T00:00:00-03:00");
-      // Plus sem valor gravado não pode ser "migrado" pra 13/9,90.
-      const assignedNum = data.plano === "plus" ? 17.00 : isLegacy ? 9.90 : 13.00;
-      const assignedTxt = data.plano === "plus" ? "17,00" : isLegacy ? "9,90" : "13,00";
+      // Plus sem valor gravado não pode ser "migrado" pra 12,99/9,90.
+      const assignedNum = data.plano === "plus" ? 17.00 : isLegacy ? 9.90 : 12.99;
+      const assignedTxt = data.plano === "plus" ? "17,00" : isLegacy ? "9,90" : "12,99";
       feeFormatted = assignedTxt;
       
       // Grava automaticamente o campo no documento do cliente no Firestore (uma vez por sessão/doc)

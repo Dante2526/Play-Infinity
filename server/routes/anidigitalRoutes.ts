@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { proxyMediaFraming } from "../utils/proxyStream";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
@@ -215,6 +216,7 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     const upstream = await fetchWithValidatedRedirects(targetUrl, {
       headers: {
         "User-Agent": STREAM_USER_AGENT,
+        "Accept-Encoding": "identity",
         Origin: "https://api.anivideo.net",
         Referer: "https://api.anivideo.net/",
       },
@@ -241,6 +243,7 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
               const retry = await fetchWithValidatedRedirects(resolved.m3u8, {
                 headers: {
                   "User-Agent": STREAM_USER_AGENT,
+                  "Accept-Encoding": "identity",
                   Origin: "https://api.anivideo.net",
                   Referer: "https://api.anivideo.net/",
                 },
@@ -351,6 +354,9 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
   try {
     const upstreamHeaders: Record<string, string> = {
       "User-Agent": STREAM_USER_AGENT,
+      // Sem identity o fetch descomprime gzip/br mantendo CL/CE
+      // codificados: repassar o CL = ERR_CONTENT_LENGTH_MISMATCH.
+      "Accept-Encoding": "identity",
       Origin: "https://api.anivideo.net",
       Referer: "https://api.anivideo.net/",
     };
@@ -483,29 +489,67 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
       return res.send(rewriteAnidigitalForProxy(text, upstream.url || targetUrl));
     }
 
-    res.status(upstream.status);
+    // Framing validado ANTES dos headers (mesmo contrato Saimo/Byse):
+    // CL/CR crus com gzip/br descomprimido pelo fetch, 206 com CL total
+    // ou sem CR são o ERR_CONTENT_LENGTH_MISMATCH. 200 codificado segue
+    // chunked sem CL; 206 inválido é 502 honesto (hls.js recria/fallback).
+    const framing = proxyMediaFraming({
+      status: upstream.status,
+      contentLength: upstream.headers.get("content-length"),
+      contentRange: upstream.headers.get("content-range"),
+      contentEncoding: upstream.headers.get("content-encoding"),
+      requestedRange: anidigitalUpstreamRangeHeader(targetUrl, clientRange) ?? null,
+    });
+    if (!framing.ok) {
+      stall();
+      return res.status(502).send("Segmento com enquadramento inválido");
+    }
+    res.status(framing.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("Accept-Ranges", "bytes");
     res.setHeader(
       "Content-Type",
       resolveAnidigitalSegmentContentType(upstream.url || targetUrl, upstream.headers.get("content-type"))
     );
-    const cl = upstream.headers.get("content-length");
-    if (cl) res.setHeader("Content-Length", cl);
-    const cr = upstream.headers.get("content-range");
-    if (cr) res.setHeader("Content-Range", cr);
+    if (framing.contentLength !== null) {
+      res.setHeader("Content-Length", String(framing.contentLength));
+    }
+    if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
 
-    if (firstChunk && !(await writeChunkRespectingBackpressure(res, firstChunk))) {
+    // Contagem contra o prometido: excedente corta, EOF curto destrói
+    // (nunca end() fingindo corpo completo) e derruba a resolução
+    // cacheada — a identidade persistente mantém a re-resolução viva.
+    const expectedBytes = framing.expectedBytes;
+    let sentBytes = 0;
+    const writeCounted = async (chunk: Buffer): Promise<boolean> => {
+      let buf = chunk;
+      if (expectedBytes !== null) {
+        const remaining = expectedBytes - sentBytes;
+        if (remaining <= 0) return true;
+        if (buf.byteLength > remaining) buf = buf.subarray(0, remaining);
+      }
+      sentBytes += buf.byteLength;
+      return writeChunkRespectingBackpressure(res, buf);
+    };
+    if (firstChunk && !(await writeCounted(firstChunk))) {
       stall();
       return;
     }
     for (;;) {
+      if (expectedBytes !== null && sentBytes >= expectedBytes) break;
       const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
       if (next.done) break;
-      if (!(await writeChunkRespectingBackpressure(res, Buffer.from(next.value as any)))) {
+      if (!(await writeCounted(Buffer.from(next.value as any)))) {
         stall();
         return;
       }
+    }
+    if (expectedBytes !== null && sentBytes < expectedBytes) {
+      invalidateAnidigitalByMediaUrl(targetUrl, 404);
+      stall();
+      if (!res.writableEnded) res.destroy();
+      return;
     }
     return res.end();
   } catch (err: any) {

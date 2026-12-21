@@ -2,7 +2,7 @@
  * downloadPlanGate.ts — trava do download por plano (decisão do dono):
  *
  * O botão de baixar aparece para todos, mas só baixa de verdade quem
- * está no Plano Plus (R$ 17/mês) ou é vitalício. Base (R$ 13), legado
+ * está no Plano Plus (R$ 17/mês) ou é vitalício. Base (R$ 12,99), legado
  * (R$ 9,90) e trial clicam e veem o card oferecendo o Plus.
  * Downloads já feitos continuam tocando (nada é confiscado).
  *

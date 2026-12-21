@@ -5,7 +5,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
-import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import { classifyLiveHlsUriTag, resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 
 // Rotas de anime extraídas de videoScrapers.ts (refatoração Fase 2, sem
@@ -25,6 +25,27 @@ const resumeTimeQuery = (raw: unknown): string => {
   const t = parseResumeTimeParam(raw);
   return t > 0 ? `&t=${t}` : "";
 };
+
+/**
+ * Range do cliente só vai pra segmento/init/chave: fMP4 com
+ * EXT-X-BYTERANGE pede fatia do arquivo (hls.js manda Range na URL
+ * reescrita com is_segment=true) e ignorar devolvia o arquivo inteiro
+ * como se fosse a fatia. Em manifesto (.m3u8 ou variante extensionless
+ * sem is_segment) Range truncaria a playlist (probe bytes=0-0 -> "#").
+ */
+export function animeUpstreamRangeHeader(
+  url: string,
+  range: string | undefined,
+  isSegmentFlag: boolean,
+): string | undefined {
+  if (!range) return undefined;
+  let pathname = "";
+  try { pathname = new URL(url).pathname.toLowerCase(); }
+  catch { pathname = String(url || "").toLowerCase().split(/[?#]/)[0]; }
+  if (/\.m3u8?$/.test(pathname)) return undefined;
+  if (isSegmentFlag) return range;
+  return /\.(ts|m2ts|m4s|mp4|m4v|aac|mp3|vtt|bin|key)$/.test(pathname) ? range : undefined;
+}
 
   router.get("/api/anime/hls-proxy", async (req, res) => {
     try {
@@ -69,12 +90,29 @@ const resumeTimeQuery = (raw: unknown): string => {
       const timeoutMs = isSegment ? 15000 : 8000;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const clientRange = typeof req.headers.range === "string" && req.headers.range
+        ? req.headers.range
+        : undefined;
+      const upstreamRange = animeUpstreamRangeHeader(
+        rawUrl,
+        clientRange,
+        req.query.is_segment === "true",
+      );
+      // Stream do corpo upstream (preenchido no peek): fechar o cliente
+      // destrói ELE, não só aborta o signal — o pipe destrói o gerador
+      // embrulho, mas o iterator.next() pendente no corpo real nunca
+      // era cancelado e a CDN seguia mandando segmento pra ninguém.
+      let upstreamNodeStream: Readable | null = null;
+      const abortUpstream = () => {
+        controller.abort();
+        try { upstreamNodeStream?.destroy(); } catch {}
+      };
 
       // Se o cliente (navegador/player) cancelar ou fechar a conexão, aborta o upstream imediatamente
       res.once("close", () => {
         if (!res.writableEnded) {
           clearTimeout(timeoutId);
-          controller.abort();
+          abortUpstream();
         }
       });
 
@@ -84,7 +122,11 @@ const resumeTimeQuery = (raw: unknown): string => {
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Referer": referer,
-            "Origin": originHeader
+            "Origin": originHeader,
+            // Sem identity o fetch descomprime gzip/br mantendo CL/CE
+            // codificados: repassar o CL = ERR_CONTENT_LENGTH_MISMATCH.
+            "Accept-Encoding": "identity",
+            ...(upstreamRange ? { Range: upstreamRange } : {}),
           },
           signal: controller.signal
         });
@@ -92,7 +134,17 @@ const resumeTimeQuery = (raw: unknown): string => {
         clearTimeout(timeoutId);
       }
 
+      if (upstreamRes.status === 416) {
+        // BYTERANGE além do EOF: 416 + Content-Range bytes */total é a
+        // resposta que o hls.js entende; texto genérico quebrava o retry.
+        const cr = upstreamRes.headers.get("content-range") || "";
+        try { await upstreamRes.body?.cancel(); } catch {}
+        if (/^bytes \*\/\d+$/.test(cr.trim())) res.setHeader("Content-Range", cr.trim());
+        res.setHeader("Accept-Ranges", "bytes");
+        return res.status(416).end();
+      }
       if (!upstreamRes.ok) {
+        try { await upstreamRes.body?.cancel(); } catch {}
         return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
       }
 
@@ -151,6 +203,7 @@ const resumeTimeQuery = (raw: unknown): string => {
       // isM3U8 acima; se o conteúdo é #EXTM3U é manifesto, não segmento
       // MP2T. Peek mínimo: "#EXTM3U" pode vir partido entre chunks.
       const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      upstreamNodeStream = nodeStream;
       const iterator = nodeStream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
       const nextWithIdle = async (idleMs: number): Promise<IteratorResult<Buffer> | null> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -183,7 +236,9 @@ const resumeTimeQuery = (raw: unknown): string => {
       }
       const firstChunk: Buffer | null = peekBytes > 0 ? Buffer.concat(peekChunks) : null;
 
-      if (firstChunk && firstChunk.toString("utf-8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+      // 206 é fatia pedida por Range (BYTERANGE): nunca é manifesto
+      // inteiro pra reescrever, mesmo se a fatia começa com #EXTM3U.
+      if (upstreamRes.status !== 206 && firstChunk && firstChunk.toString("utf-8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
         const chunks: Buffer[] = [firstChunk];
         let total = firstChunk.byteLength;
         const deadline = Date.now() + 8000;
@@ -209,28 +264,60 @@ const resumeTimeQuery = (raw: unknown): string => {
         return res.send(rewritePlaylist(Buffer.concat(chunks).toString("utf-8")));
       }
 
+      // Framing validado ANTES dos headers (mesmo contrato Saimo/Byse):
+      // 206 BYTERANGE com CL total/sem CR/offset errado ou gzip/br
+      // descomprimido com CL codificado são o CONTENT_LENGTH_MISMATCH
+      // (e fatia errada no MSE). 200 codificado segue chunked sem CL.
+      const framing = proxyMediaFraming({
+        status: upstreamRes.status,
+        contentLength: upstreamRes.headers.get("content-length"),
+        contentRange: upstreamRes.headers.get("content-range"),
+        contentEncoding: upstreamRes.headers.get("content-encoding"),
+        requestedRange: upstreamRange ?? null,
+      });
+      if (!framing.ok) {
+        abortUpstream();
+        return res.status(502).send("Segmento com enquadramento inválido");
+      }
+      res.status(framing.status);
       // Content-Type pela extensão/upstream plausível: forçar video/MP2T
       // em init fMP4 (.mp4/.m4s), AAC ou legenda .vtt quebra player
       // nativo/Safari; segmento TS disfarçado continua caindo em MP2T.
       res.setHeader("Content-Type", resolveLiveSegmentContentType(rawUrl, contentType));
       res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Accept-Ranges", "bytes");
+      if (framing.contentLength !== null) {
+        res.setHeader("Content-Length", String(framing.contentLength));
+      }
+      if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
 
       async function* restOfBody(): AsyncGenerator<Buffer> {
-        if (firstChunk && firstChunk.byteLength > 0) yield firstChunk;
-        for (;;) {
-          const part = await iterator.next();
-          if (part.done) break;
-          yield Buffer.from(part.value as any);
+        try {
+          if (firstChunk && firstChunk.byteLength > 0) yield firstChunk;
+          for (;;) {
+            const part = await iterator.next();
+            if (part.done) break;
+            yield Buffer.from(part.value as any);
+          }
+        } finally {
+          // Cliente fechou/timeout/excedente: o corpo upstream morre
+          // junto (destroy do gerador sozinho não alcançava o iterator).
+          try { nodeStream.destroy(); } catch {}
         }
       }
       // Stream direto com idle-timeout/erro/cliente-fechou: pipe()
       // puro pendurava em stall e erro da origem virava uncaught.
+      // expectedBytes corta excedente e destrói EOF curto prometido.
       pipeUpstreamToResponse(Readable.from(restOfBody()), res, {
         idleMs: 15000,
-        onTimeout: () => controller.abort(),
+        expectedBytes: framing.expectedBytes,
+        onTimeout: abortUpstream,
       });
       return;
     } catch (err: any) {
+      // Cliente fechou no meio do peek: abort/destroy do upstream cai
+      // aqui — resposta já morta não recebe 504/500 nem log de erro.
+      if (res.destroyed || res.writableEnded) return;
       if (err.name === "AbortError") {
         if (!res.headersSent) {
           return res.status(504).send("Gateway Timeout: CDN upstream demorou para responder");
