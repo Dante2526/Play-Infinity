@@ -8,6 +8,7 @@ import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
 import { pipeUpstreamToResponse, proxyMediaFraming } from '../utils/proxyStream';
+import { resolveLiveSegmentContentType } from '../utils/liveHlsPlaylist';
 export function createByseRouter(deps = { resolve: resolveByseStream, sources: getByseSources, tickets: getByseTickets, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }) {
   const router = Router();
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
@@ -263,7 +264,10 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       });
       if(!framing.ok){await upstream.body?.cancel().catch(()=>{});throw dead('framing');}
       res.status(framing.status);
-      for(const field of ['content-type','accept-ranges']){const value=upstream.headers.get(field);if(value)res.setHeader(field,value)}
+      // Segmento mascarado (image/png/text/css) sob nosniff quebra HLS
+      // nativo: normaliza pela extensão, preservando .m4s/.aac/.vtt/.key.
+      res.setHeader('content-type',resolveLiveSegmentContentType(url,upstream.headers.get('content-type')||''));
+      {const value=upstream.headers.get('accept-ranges');if(value)res.setHeader('accept-ranges',value)}
       if(framing.contentLength!==null)res.setHeader('content-length',String(framing.contentLength));
       if(framing.contentRange)res.setHeader('content-range',framing.contentRange);
       const stream=Readable.fromWeb(upstream.body as any);

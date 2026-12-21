@@ -1,11 +1,11 @@
 import { Router } from "express";
 import { isPrivateOrLocalHost, isAllowedLiveStreamingDomain, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { readTextWithCap } from "../utils/httpSecurity";
-import { pipeUpstreamToResponse } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import { liveChunkCache, liveVariantRefreshCache } from "../utils/caches";
 import { Readable } from "stream";
 import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
-import { filterLivePlaylistLines, extractLiveMasterVariantUrl, resolveLiveSegmentContentType, classifyLiveHlsUriTag } from "../utils/liveHlsPlaylist";
+import { filterLivePlaylistLines, extractLiveMasterVariantUrl, resolveLiveSegmentContentType, classifyLiveHlsUriTag, liveUpstreamRangeHeader } from "../utils/liveHlsPlaylist";
 
 // Proxy HLS de TV ao vivo extraído de videoScrapers.ts (refatoração Fase 2,
 // sem mudança de comportamento): GET /api/live-stream-proxy. Estado somente
@@ -234,6 +234,25 @@ export function continuousTsSegmentChunks(
         headers["Referer"] = req.query.referer as string;
       }
 
+      // Range só pra segmento explícito (init fMP4/partial/BYTERANGE):
+      // ignorar devolvia o arquivo inteiro como se fosse a fatia e o
+      // player nativo/hls.js montava o fragmento errado. Manifesto e
+      // TS contínuo sintético nunca levam Range (truncaria a playlist /
+      // a fatia não tem offset estável). Identity junto: sem ela o
+      // fetch descomprime gzip/br mantendo CL/CE codificados e o
+      // framing do 206 vira mismatch.
+      const upstreamRange = req.query.continuous_ts === "1"
+        ? undefined
+        : liveUpstreamRangeHeader(
+            typeof req.headers.range === "string" ? req.headers.range : undefined,
+            isExplicitSegment,
+            currentUrl,
+          );
+      if (upstreamRange) {
+        headers["Range"] = upstreamRange;
+        headers["Accept-Encoding"] = "identity";
+      }
+
       let upstreamRes: Response | undefined;
       let redirects = 0;
       const MAX_REDIRECTS = 5;
@@ -243,10 +262,15 @@ export function continuousTsSegmentChunks(
       // continue abaixo repetir pra sempre, sem incrementar redirects.
       let variantRefreshAttempted = false;
       let upstreamText: string | null = null;
+      // Controller do hop que entregou o corpo final: o idle-timeout do
+      // pipe precisa abortar o fetch subjacente no stall, não só
+      // destruir o stream local (a CDN seguia mandando pra ninguém).
+      let activeFetchController: AbortController | null = null;
 
       while (redirects < MAX_REDIRECTS) {
         if (clientController.signal.aborted) return;
         const fetchController = new AbortController();
+        activeFetchController = fetchController;
         if (clientController.signal.aborted) fetchController.abort();
         else clientController.signal.addEventListener("abort", () => fetchController.abort(), { once: true });
         const fetchTimeout = setTimeout(() => fetchController.abort(), 12000);
@@ -305,6 +329,12 @@ export function continuousTsSegmentChunks(
                     try { await upstreamRes.body?.cancel(); } catch {}
                     currentUrl = newVariant;
                     upstreamText = null; // limpa para o novo fetch
+                    // Variante nova = cadeia nova: sem resetar, os
+                    // redirects da URL expirada somavam com os da
+                    // renovada e estouravam o MAX (502 "muitos
+                    // redirecionamentos") mesmo com a variante viva.
+                    // A guarda variantRefreshAttempted impede loop.
+                    redirects = 0;
                     continue; // Tenta o fetch novamente no while
                  }
                }
@@ -358,6 +388,16 @@ export function continuousTsSegmentChunks(
       }
 
       if (!upstreamRes.ok) {
+        if (upstreamRes.status === 416 && upstreamRange) {
+          // BYTERANGE além do EOF: 416 + Content-Range bytes */total é
+          // a resposta que o player entende; texto genérico quebrava
+          // o retry (mesmo contrato do anime hls-proxy).
+          const cr = upstreamRes.headers.get("content-range") || "";
+          try { await upstreamRes.body?.cancel(); } catch {}
+          if (/^bytes \*\/\d+$/.test(cr.trim())) res.setHeader("Content-Range", cr.trim());
+          res.setHeader("Accept-Ranges", "bytes");
+          return res.status(416).end();
+        }
         if (upstreamRes.status === 404 && (currentUrl.includes("s25-cloudfront-net.lat") || currentUrl.includes("error.txt"))) {
           forceTokenRefresh().catch(() => {});
         }
@@ -629,11 +669,47 @@ export function continuousTsSegmentChunks(
         isExplicitSegment &&
         req.query.continuous_ts === "1" &&
         !(upstreamContentLength > 0 && upstreamContentLength <= CONTINUOUS_TS_MAX_BYTES);
+      // Segmento explícito: framing (status/CL/CR/CE) validado ANTES
+      // dos headers — com Range repassado, devolver 200 chunked com a
+      // fatia (ou CL/CR crus de 206 com CL total/gzip) quebrava
+      // BYTERANGE/fMP4 no player nativo e virava CONTENT_LENGTH_
+      // MISMATCH. 206 inválido é 502 honesto; 200 codificado segue
+      // chunked sem CL. TS contínuo sintético fica fora (corte finito,
+      // sem CL prometido).
+      let segmentFraming: ReturnType<typeof proxyMediaFraming> | null = null;
+      if (isExplicitSegment && !isContinuousTsSegment && upstreamText === null) {
+        segmentFraming = proxyMediaFraming({
+          status: upstreamRes.status,
+          contentLength: upstreamRes.headers.get("content-length"),
+          contentRange: upstreamRes.headers.get("content-range"),
+          contentEncoding: upstreamRes.headers.get("content-encoding"),
+          requestedRange: upstreamRange ?? null,
+        });
+        if (!segmentFraming.ok) {
+          try { await upstreamRes.body?.cancel(); } catch {}
+          return res.status(502).send("Segmento com enquadramento inválido");
+        }
+        res.status(segmentFraming.status);
+        res.setHeader("Accept-Ranges", "bytes");
+        if (segmentFraming.contentLength !== null) {
+          res.setHeader("Content-Length", String(segmentFraming.contentLength));
+        }
+        if (segmentFraming.contentRange) {
+          res.setHeader("Content-Range", segmentFraming.contentRange);
+        }
+      }
       res.setHeader("Content-Type", finalContentType);
       res.setHeader(
         "Cache-Control",
-        isContinuousTsSegment ? "no-cache, no-store, must-revalidate" : "public, max-age=60, immutable",
+        isContinuousTsSegment
+          ? "no-cache, no-store, must-revalidate"
+          : upstreamRange
+            // Fatia BYTERANGE: cache compartilhado sem Vary serviria a
+            // fatia errada pra outro Range da mesma URL.
+            ? "private, max-age=60"
+            : "public, max-age=60, immutable",
       );
+      if (upstreamRange) res.setHeader("Vary", "Range");
 
       if (upstreamText !== null) {
         return res.send(Buffer.from(upstreamText, "utf-8"));
@@ -643,8 +719,14 @@ export function continuousTsSegmentChunks(
           ? Readable.from(continuousTsSegmentChunks(upstreamStream as AsyncIterable<Buffer> & { destroy?: () => void }))
           : upstreamStream;
         // Idle-timeout + erro da origem + fechamento do cliente:
-        // pipe() puro pendurava resposta/socket em stall/reset.
-        pipeUpstreamToResponse(stream, res, { idleMs: 15000 });
+        // pipe() puro pendurava resposta/socket em stall/reset. No
+        // stall, onTimeout aborta o fetch upstream além de destruir o
+        // stream (sem isso a CDN seguia ocupando socket/banda).
+        pipeUpstreamToResponse(stream, res, {
+          idleMs: 15000,
+          expectedBytes: segmentFraming?.ok ? segmentFraming.expectedBytes : null,
+          onTimeout: () => { try { activeFetchController?.abort(); } catch {} },
+        });
         return;
       } else {
         return res.end();

@@ -22,9 +22,27 @@ const NEGATIVE_TTL_MS = 60 * 60 * 1000;
 const TRANSIENT_TTL_MS = 60 * 1000;
 const CACHE_MAX = 500;
 
+type TrailerCacheKind = "positive" | "negative" | "transient";
+
 interface CacheEntry {
   results: OfficialPortugueseTrailer[];
   expiresAt: number;
+  kind: TrailerCacheKind;
+}
+
+/**
+ * Cache HTTP coerente com o cache do servidor. Antes era
+ * "public, max-age=3600" p/ tudo: vazio transitório (TTL de 60s no
+ * servidor) ficava preso 1h no navegador, escondendo o trailer que
+ * a tentativa seguinte acharia. Transitório = no-store; positivo e
+ * ausência confirmada mantêm até 1h, sem passar do tempo que resta
+ * da entrada no servidor.
+ */
+export function trailerCacheControl(entry: CacheEntry, nowMs: number = Date.now()): string {
+  if (entry.kind === "transient") return "no-store";
+  const remainingSec = Math.floor((entry.expiresAt - nowMs) / 1000);
+  const maxAge = Math.max(0, Math.min(3600, remainingSec));
+  return `public, max-age=${maxAge}`;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -105,13 +123,14 @@ router.get("/api/trailer-youtube-pt", async (req, res) => {
   const id = Number(req.query.id);
   const type = req.query.type === "tv" ? "tv" : req.query.type === "movie" ? "movie" : null;
   if (!Number.isInteger(id) || id <= 0 || !type) {
+    res.setHeader("Cache-Control", "no-store");
     return res.status(400).json({ results: [], error: "id/tipo inválidos." });
   }
 
   const cacheKey = `${type}:${id}`;
   const cached = cache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", trailerCacheControl(cached));
     return res.json({ results: cached.results, source: "youtube-official", cached: true });
   }
   if (cached) cache.delete(cacheKey);
@@ -122,18 +141,24 @@ router.get("/api/trailer-youtube-pt", async (req, res) => {
       try {
         const { identity, status } = await fetchTmdbIdentity(id, type);
         if (!identity || !identity.localizedTitle) {
-          const ttl = status === 404 ? NEGATIVE_TTL_MS : TRANSIENT_TTL_MS;
-          return { results: [], expiresAt: Date.now() + ttl };
+          const kind: TrailerCacheKind = status === 404 ? "negative" : "transient";
+          const ttl = kind === "negative" ? NEGATIVE_TTL_MS : TRANSIENT_TTL_MS;
+          return { results: [], expiresAt: Date.now() + ttl, kind };
         }
         const { results, transientFailure } = await fetchOfficialPortugueseTrailers(identity);
-        const ttl = results.length > 0
-          ? POSITIVE_TTL_MS
+        const kind: TrailerCacheKind = results.length > 0
+          ? "positive"
           : transientFailure
+            ? "transient"
+            : "negative";
+        const ttl = kind === "positive"
+          ? POSITIVE_TTL_MS
+          : kind === "transient"
             ? TRANSIENT_TTL_MS
             : NEGATIVE_TTL_MS;
-        return { results, expiresAt: Date.now() + ttl };
+        return { results, expiresAt: Date.now() + ttl, kind };
       } catch {
-        return { results: [], expiresAt: Date.now() + TRANSIENT_TTL_MS };
+        return { results: [], expiresAt: Date.now() + TRANSIENT_TTL_MS, kind: "transient" as const };
       }
     })();
     inflight.set(cacheKey, promise);
@@ -142,7 +167,7 @@ router.get("/api/trailer-youtube-pt", async (req, res) => {
   try {
     const entry = await promise;
     setCache(cacheKey, entry);
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", trailerCacheControl(entry));
     return res.json({ results: entry.results, source: "youtube-official" });
   } finally {
     if (inflight.get(cacheKey) === promise) inflight.delete(cacheKey);

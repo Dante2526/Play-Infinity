@@ -55,8 +55,23 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
         return false;
       }
     }
+    function resumeContext() {
+      // Só resume o contexto: nunca desmuta nem dá play no <video>
+      // (autoplay mudo continua mudo até o gesto do usuário).
+      try {
+        if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed" && typeof audioCtx.resume === "function") {
+          var p = audioCtx.resume();
+          if (p && typeof p.catch === "function") p.catch(function () {});
+        }
+      } catch (e) {}
+    }
     function attachBoost() {
-      if (attached) return;
+      // Já conectado: createMediaElementSource desconectou o áudio
+      // nativo, então contexto suspended/interrupted (bloqueio,
+      // ligação, troca de app) = vídeo sem som até resumir. O return
+      // seco aqui era o bug: play/playing/toque chamavam attachBoost
+      // e nada resumava (só volumechange resumava).
+      if (attached) { resumeContext(); return; }
       var el = getVideoEl();
       if (!el || el.__piAudioBoosted || !isSafeSameOriginSrc(el)) return;
       var AC = window.AudioContext || window.webkitAudioContext;
@@ -68,6 +83,17 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
         // de atraso A/V — com fone Bluetooth vira lip-sync visível e
         // legenda adiantada em relação à fala ouvida.
         try { audioCtx = new AC({ latencyHint: "interactive" }); } catch (e) { audioCtx = new AC(); }
+        // Interrupção do sistema (ligação/alarme) pode suspender o
+        // contexto sem novo play/playing ao voltar: se o vídeo está
+        // tocando de verdade, resume na hora. Pausado não resume
+        // (quem resume é o próximo play/toque/foco).
+        try {
+          audioCtx.onstatechange = function () {
+            if (!attached) return;
+            var el2 = getVideoEl();
+            if (el2 && !el2.paused && !el2.ended) resumeContext();
+          };
+        } catch (e) {}
       }
         if (audioCtx.state === "closed") return;
         var connectGraph = function () {
@@ -115,11 +141,7 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
       el.__piAudioBound = true;
       el.addEventListener("play", attachBoost);
       el.addEventListener("playing", attachBoost);
-      el.addEventListener("volumechange", function () {
-        if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed" && typeof audioCtx.resume === "function") {
-          audioCtx.resume().catch(function () {});
-        }
-      });
+      el.addEventListener("volumechange", resumeContext);
     };
     bindVideo();
     if (typeof window.setTimeout === "function") {
@@ -129,9 +151,20 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
       window.addEventListener("pointerdown", attachBoost, { passive: true });
       window.addEventListener("touchstart", attachBoost, { passive: true });
       window.addEventListener("click", attachBoost, { passive: true });
-      window.addEventListener("pagehide", function () {
-        try { if (audioCtx && audioCtx.state !== "closed") audioCtx.close(); } catch (e) {}
-      });
+      // Volta de bloqueio/troca de app: resume (ou anexa, se ainda não
+      // anexou — sem gesto o resume falha e nada é capturado).
+      window.addEventListener("pageshow", attachBoost);
+      window.addEventListener("focus", attachBoost);
+      if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", function () {
+          if (!document.hidden) attachBoost();
+        });
+      }
+      // SEM close() no pagehide: pagehide também dispara ao entrar no
+      // bfcache, e contexto fechado não reabre nem permite novo
+      // createMediaElementSource no mesmo <video> — a volta ficaria
+      // muda pra sempre. No unload real o navegador destrói o
+      // documento e o contexto junto.
     }
   } catch (e) {}
 })();

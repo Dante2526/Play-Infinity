@@ -51,6 +51,7 @@ test('recovery sob MSE: erro/stall força nativo via onMseFailure, sem duplicar'
     .replace(/let controller: AbortController \| undefined;/, 'let controller;')
     .replace(/async function recover\(alternate = false\)/, 'async function recover(alternate)')
     .replace(/let data: any;/, 'let data;')
+    .replace(/let pendingRecover: boolean \| null = null;/, 'let pendingRecover = null;')
     .replace(/setPaused\(paused: boolean\)/, 'setPaused(paused)')
     .replace(/seek\(time: number\)/, 'seek(time)')
     .replace(/new Set<string>\(\)/g, 'new Set()')

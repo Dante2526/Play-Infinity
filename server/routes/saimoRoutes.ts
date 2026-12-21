@@ -11,6 +11,7 @@ import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, re
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { authorizeDownloadRequest } from "../services/downloadAccess";
 
 export const saimoRouter = Router();
@@ -518,10 +519,18 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
         const rewritten = rewriteHlsPlaylist(text, effectiveUrl, referer);
         return res.send(rewritten);
       }
-      // Não é playlist (página de erro, binário com CT textual...) — serve
+      // HTML de erro nunca vira segmento (mesmo contrato do caminho
+      // binário abaixo): demuxer descartaria e travaria sem erro.
+      if (contentType.toLowerCase().includes("text/html") || /^<(?:!doctype\s+html|html[\s>])/i.test(head)) {
+        clearTimeout(timer);
+        return res.status(502).send("Upstream returned HTML instead of media segment");
+      }
+      // Não é playlist (binário com CT textual...) — serve
       // os bytes EXATOS do buffer: nunca cai no pipe com body já consumido.
+      // CT normalizado pela extensão: segmento .ts mascarado de
+      // text/plain/image/* sob nosniff quebra o HLS nativo.
       res.status(upstream.status);
-      res.setHeader("Content-Type", contentType || "application/octet-stream");
+      res.setHeader("Content-Type", resolveLiveSegmentContentType(upstream.url || targetUrl, contentType));
       res.setHeader("Access-Control-Allow-Origin", "*");
       return res.end(buf);
     }
@@ -534,7 +543,9 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       return res.status(502).send("Upstream returned HTML instead of media segment");
     }
     res.status(upstream.status);
-    res.setHeader("Content-Type", contentType || "video/MP2T");
+    // Segmento mascarado (image/png/text/css) sob nosniff quebra HLS
+    // nativo: normaliza pela extensão, preservando .m4s/.aac/.vtt/.key.
+    res.setHeader("Content-Type", resolveLiveSegmentContentType(upstream.url || targetUrl, contentType));
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=3600");
     res.setHeader("X-Accel-Buffering", "no");

@@ -132,10 +132,14 @@ test('Details: fim/desconexão do cast reseta castStartedRef e libera; seletor s
   assert.match(details, /onRevoked: \(active, reason\) => \{\n        castStartedRef\.current = false;/);
 });
 
-test('Details: sair (desmontar) encerra cast/seletor e libera a tela', () => {
+test('Details: sair (desmontar) só libera seletor sem cast; cast tocando segue na TV', () => {
   const details = read('src/pages/DetailsPage.tsx');
-  assert.match(details, /useEffect\(\(\) => \(\) => \{\n    const wasStarted = castStartedRef\.current;\n    castStartedRef\.current = false;\n    releasePlaybackLease\("cast"\);\n    if \(wasStarted\) \{/);
-  assert.match(details, /\.then\(\(m\) => m\.endCastSession\(\)\)/);
+  // Regressão v1.5.106: desmontar encerrava a TV (endCastSession) ao
+  // navegar com o filme tocando. Agora só o seletor sem cast libera.
+  assert.match(details, /useEffect\(\(\) => \(\) => \{\n    if \(!castStartedRef\.current\) releasePlaybackLease\("cast"\);\n  \}, \[\]\);/);
+  const unmount = details.slice(details.indexOf('Sair dos Detalhes (desmontar)'));
+  assert.ok(!unmount.slice(0, 900).includes('endCastSession'),
+    'desmonte nunca encerra cast iniciado');
 });
 
 test('sequência cast: iniciar -> TV desconecta -> seletor seguinte fecha sem transmitir libera', () => {
@@ -204,7 +208,7 @@ test('navegação: episódio offline libera vod; episódio online adquire antes 
   assert.match(nav, /if \(await tryOfflineEpisode\(season, newEpisode, selectionEpoch\)\) return;\n  if \(!\(await acquireOnlineLease\(selectionEpoch, \(\) => handleEpisodeChange\(newEpisode\)\)\)\) return;/);
   assert.match(nav, /if \(await tryOfflineEpisode\(newSeason, targetEpisode, selectionEpoch\)\) return;\n  if \(!\(await acquireOnlineLease\(selectionEpoch, \(\) => handleSeasonChange\(newSeason, targetEpisode\)\)\)\) return;/);
   // Barrado não monta stream e devolve retry p/ o overlay.
-  assert.match(nav, /if \(lease\.status === "blocked"\) \{\n    setError\("Sua conta já está assistindo em outro aparelho\."\);\n    setIsLoading\(false\);\n    onLeaseBlocked\?\.\(lease\.active, lease\.reason, retry\);\n    return false;/);
+  assert.match(nav, /if \(lease\.status === "blocked"\) \{[\s\S]*?if \(!onLeaseBlocked\) setError\("Sua conta já está assistindo em outro aparelho\."\);\n    setIsLoading\(false\);\n    onLeaseBlocked\?\.\(lease\.active, lease\.reason, retry\);\n    return false;/);
   assert.match(nav, /onRevoked: \(active, reason\) => onLeaseRevoked\?\.\(active, reason\)/);
   assert.match(nav, /if \(hasPlaybackLeaseSession\("vod"\)\) return true;/,
     'online->online com sessão viva não atrasa a transição');

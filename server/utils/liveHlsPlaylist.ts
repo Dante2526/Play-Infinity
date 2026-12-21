@@ -123,6 +123,9 @@ export function resolveLiveSegmentContentType(url: string, upstreamContentType: 
   if (/\.mp3$/.test(pathname)) return "audio/mpeg";
   if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
   if (/\.(ts|m2ts)$/.test(pathname)) return "video/MP2T";
+  // Chave AES/init binário mascarado não é TS: octet-stream é o tipo
+  // honesto p/ EXT-X-KEY (mp2t fazia o player nativo tentar demuxar).
+  if (/\.(key|bin)$/.test(pathname)) return "application/octet-stream";
   const ct = String(upstreamContentType || "").toLowerCase();
   if (
     ct.includes("mp4") || ct.includes("aac") || ct.includes("octet-stream") ||
@@ -167,4 +170,70 @@ export function classifyLiveHlsUriTag(tagLine: string, uri: string): "manifest" 
   } catch {
     return "segment";
   }
+}
+
+/**
+ * Retry do cliente live pedindo renovação de token/fonte: o player
+ * acrescenta `&_cb=<nonce>` ao recarregar (liveDashEngine no DASH,
+ * liveStreamUrl nas rotas internas) e `refresh=1` é a forma explícita.
+ * Sem honrar isto, o backend devolvia o objeto/cache antigo e o retry
+ * repetia o token expirado até o TTL vencer sozinho.
+ */
+export function isLiveRetryRefreshQuery(query: Record<string, unknown> | null | undefined): boolean {
+  if (!query) return false;
+  const cb = query._cb;
+  if ((typeof cb === "string" && cb.trim() !== "") || (typeof cb === "number" && Number.isFinite(cb))) {
+    return true;
+  }
+  const refresh = query.refresh;
+  return refresh === "1" || refresh === "true" || refresh === 1 || refresh === true;
+}
+
+/**
+ * Cooldown por chave p/ refresh forçado por retry: `_cb` arbitrário não
+ * pode virar vetor de martelar o upstream (cada valor novo bypassava o
+ * cache). Retorna true (e registra) só se a última renovação da chave
+ * foi há pelo menos `cooldownMs`; dentro da janela o chamador serve o
+ * resultado da renovação recente, que já é o fresco. Map com teto:
+ * enumeração de canais não cresce sem limite.
+ */
+export function claimLiveRefreshCooldown(
+  lastRefreshAt: Map<string, number>,
+  key: string,
+  now: number,
+  cooldownMs: number,
+  maxEntries = 200,
+): boolean {
+  const last = lastRefreshAt.get(key);
+  if (last !== undefined && now - last < cooldownMs) return false;
+  lastRefreshAt.delete(key);
+  while (lastRefreshAt.size >= Math.max(1, maxEntries)) {
+    const oldest = lastRefreshAt.keys().next().value as string;
+    lastRefreshAt.delete(oldest);
+  }
+  lastRefreshAt.set(key, now);
+  return true;
+}
+
+/**
+ * Range do cliente só vai pra segmento explícito (init fMP4/partial/
+ * BYTERANGE): em manifesto truncaria a playlist (probe bytes=0-0) e em
+ * TS contínuo sintético a fatia não tem offset estável. Só range único
+ * bem-formado atravessa — multi-range/lixo não vira header upstream.
+ */
+export function liveUpstreamRangeHeader(
+  range: string | undefined,
+  isSegment: boolean,
+  url: string,
+): string | undefined {
+  if (!range || !isSegment) return undefined;
+  if (!/^bytes=(?:\d+-\d*|-\d+)$/.test(range.trim())) return undefined;
+  let pathname = "";
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
+  }
+  if (/\.m3u8?$/.test(pathname)) return undefined;
+  return range.trim();
 }

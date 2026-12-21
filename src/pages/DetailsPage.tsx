@@ -46,6 +46,13 @@ import { audioBadgeLabel } from "../services/availabilityHints";
 import { classifyTmdbReleaseEvidence } from "../utils/camQuality";
 import { CamQualityNotice } from "../components/CamQualityNotice";
 import { resolveSeasonsDisplay } from "../utils/episodeSourceGate";
+import {
+  pauseLocalMiniPlayers,
+  parseYoutubePlayerMessage,
+  isYoutubePlayingMessage,
+  isYoutubeEmbedBlockedError,
+  nextTrailerIndexAfterError,
+} from "../utils/trailerPlayback";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { 
   checkMovieDownloadAvailability, 
@@ -493,19 +500,17 @@ export function DetailsPage({
     };
   }, []);
 
-  // Sair dos Detalhes (desmontar) com cast tocando ou seletor aberto:
-  // encerra a TV e libera a tela. Sem isto o checker do heartbeat
-  // apontava p/ ref de componente morto e o lease renovava p/
-  // sempre; seletor aberto sem iniciar idem (stillActive null).
+  // Sair dos Detalhes (desmontar): seletor aberto SEM cast iniciado
+  // libera a tela (stillActive null renovaria p/ sempre). Cast já
+  // tocando na TV NÃO encerra nem libera ao navegar (Voltar p/
+  // procurar outro título com o filme na TV): o checker do
+  // heartbeat aponta p/ o estado de módulo do CastModal
+  // (markCastStarted), que sobrevive ao desmonte e cai em
+  // SESSION_ENDED/desconexão — aí o heartbeat libera sozinho, sem
+  // lease preso. Encerrar de verdade segue nos caminhos próprios:
+  // abrir VOD/Live (2 telas), logout/troca de conta e revogação.
   useEffect(() => () => {
-    const wasStarted = castStartedRef.current;
-    castStartedRef.current = false;
-    releasePlaybackLease("cast");
-    if (wasStarted) {
-      void import("../components/CastModal")
-        .then((m) => m.endCastSession())
-        .catch(() => {});
-    }
+    if (!castStartedRef.current) releasePlaybackLease("cast");
   }, []);
 
   // Sincronizar item e dados quando itemId ou initialItem mudarem
@@ -545,6 +550,11 @@ export function DetailsPage({
   const [selectedTrailerIndex, setSelectedTrailerIndex] = useState<number>(0);
   const [isTrailerModalOpen, setIsTrailerModalOpen] = useState<boolean>(false);
   const [loadingTrailer, setLoadingTrailer] = useState<boolean>(false);
+  // Trailers cujo embed o YouTube bloqueou (onError 100/101/150):
+  // fora da seleção, o próximo candidato assume (TMDB incluso).
+  const [failedTrailerKeys, setFailedTrailerKeys] = useState<string[]>([]);
+  const inlineTrailerIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const modalTrailerIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [movieDownloadInfo, setMovieDownloadInfo] = useState<DownloadAvailability | null>(null);
   const [isCheckingDownload, setIsCheckingDownload] = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
@@ -567,6 +577,8 @@ export function DetailsPage({
     setSynopsisEn(null);
     setTrailerVideo(null);
     setTrailerVideosList([]);
+    setFailedTrailerKeys([]);
+    setSelectedTrailerIndex(0);
   }, [itemId, item.tmdbId]);
 
   // Garante que a página de detalhes sempre abra exatamente no topo absoluto (0, 0)
@@ -921,6 +933,7 @@ export function DetailsPage({
             setTrailerVideosList(trailers);
             setTrailerVideo(trailers[0]);
             setSelectedTrailerIndex(0);
+            setFailedTrailerKeys([]);
           } else {
             setTrailerVideosList([]);
             setTrailerVideo(null);
@@ -1629,16 +1642,14 @@ export function DetailsPage({
       return false;
     }
     // Seletor aberto ainda não é cast tocando: o checker de "cast
-    // acabou" só entra no onCastStarted (senão o heartbeat liberaria
-    // a vaga com o seletor aberto após uma revogação).
-    setPlaybackLeaseStillActive("cast", null);
+    // acabou" só entra quando o cast inicia (markCastStarted no
+    // CastModal; senão o heartbeat liberaria a vaga com o seletor
+    // aberto após uma revogação). Com cast anterior ainda tocando,
+    // mantém o checker de módulo: zerar aqui prendia o lease se a
+    // TV desconectasse depois de navegar p/ fora dos Detalhes.
+    if (!castStartedRef.current) setPlaybackLeaseStillActive("cast", null);
     // TV vai tocar: pausa VOD/Live locais deste aparelho (mini).
-    try {
-      window.dispatchEvent(new CustomEvent("playinfinity:screen-limit-pause"));
-      window.dispatchEvent(new CustomEvent("pipControlAction", {
-        detail: { action: "pause", source: "live" },
-      }));
-    } catch { /* sem player local aberto */ }
+    pauseLocalMiniPlayers();
     setCastScreenPrompt(null);
     setCastUrl(url);
     setCastMediaDetails(details);
@@ -1688,6 +1699,90 @@ export function DetailsPage({
     document.body.scrollTop = 0;
     onItemClick(sim.id, sim);
   };
+
+  // Trailer ativo = selecionado que ainda não falhou no embed; se o
+  // selecionado bloqueou, o primeiro candidato são assume. Todos
+  // bloqueados => activeTrailer null (botão/seção somem, modal mostra
+  // "indisponível" em vez de iframe quebrado).
+  const trailerCandidates = trailerVideosList.length > 0
+    ? trailerVideosList
+    : trailerVideo ? [trailerVideo] : [];
+  const failedTrailerKeySet = new Set(failedTrailerKeys);
+  const activeTrailerIndex = trailerCandidates[selectedTrailerIndex] &&
+      !failedTrailerKeySet.has(trailerCandidates[selectedTrailerIndex].key)
+    ? selectedTrailerIndex
+    : trailerCandidates.findIndex((t) => !failedTrailerKeySet.has(t.key));
+  const activeTrailer = activeTrailerIndex >= 0 ? trailerCandidates[activeTrailerIndex] : null;
+  const trailerPlaybackRef = useRef({ candidates: trailerCandidates, activeIndex: activeTrailerIndex, failedKeys: failedTrailerKeys });
+  trailerPlaybackRef.current = { candidates: trailerCandidates, activeIndex: activeTrailerIndex, failedKeys: failedTrailerKeys };
+
+  // Handshake da API do YouTube: sem "listening" o iframe com
+  // enablejsapi=1 não emite onStateChange/onError p/ a página.
+  const registerTrailerIframe = React.useCallback((frame: HTMLIFrameElement | null) => {
+    const send = () => {
+      try {
+        frame?.contentWindow?.postMessage(
+          JSON.stringify({ event: "listening", id: "play-infinity-trailer", channel: "widget" }),
+          "https://www.youtube.com",
+        );
+      } catch { /* iframe trocando */ }
+    };
+    send();
+    // O player pode ainda não estar escutando no onLoad: repete.
+    window.setTimeout(send, 500);
+    window.setTimeout(send, 1500);
+  }, []);
+
+  const pauseInlineTrailer = React.useCallback(() => {
+    try {
+      inlineTrailerIframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({ event: "command", func: "pauseVideo", args: [] }),
+        "https://www.youtube.com",
+      );
+    } catch { /* iframe trocando */ }
+  }, []);
+
+  // Abrir o trailer pausa mini VOD + mini Live (mesmos eventos do
+  // cast) e o trailer inline, senão os áudios se sobrepõem. Fechar
+  // NÃO retoma sozinho: padrão do app (cast não retoma; screen-limit
+  // só retoma no "Continuar aqui") e retomar despausaria mini que o
+  // próprio usuário tinha pausado — ele retoma no mini, visível.
+  const openTrailerModal = React.useCallback(() => {
+    pauseLocalMiniPlayers();
+    pauseInlineTrailer();
+    setIsTrailerModalOpen(true);
+  }, [pauseInlineTrailer]);
+
+  useEffect(() => {
+    const onYoutubeMessage = (event: MessageEvent) => {
+      if (event.origin !== "https://www.youtube.com") return;
+      const frames = [inlineTrailerIframeRef.current, modalTrailerIframeRef.current];
+      if (!frames.some((frame) => frame?.contentWindow && frame.contentWindow === event.source)) return;
+      const message = parseYoutubePlayerMessage(event.data);
+      // Trailer inline tocando (play manual) também cala os minis.
+      if (isYoutubePlayingMessage(message)) {
+        pauseLocalMiniPlayers();
+        return;
+      }
+      // Embed bloqueado/removido: marca e pula p/ o próximo
+      // candidato ranqueado (cobre reserva oficial e trailer TMDB).
+      if (isYoutubeEmbedBlockedError(message)) {
+        const { candidates, activeIndex, failedKeys } = trailerPlaybackRef.current;
+        const current = candidates[activeIndex];
+        if (!current) return;
+        const failed = new Set([...failedKeys, current.key]);
+        setFailedTrailerKeys([...failed]);
+        const next = nextTrailerIndexAfterError({
+          keys: candidates.map((t) => t.key),
+          currentIndex: activeIndex,
+          failedKeys: failed,
+        });
+        if (next !== null) setSelectedTrailerIndex(next);
+      }
+    };
+    window.addEventListener("message", onYoutubeMessage);
+    return () => window.removeEventListener("message", onYoutubeMessage);
+  }, []);
 
   return (
     <div className="flex-1 w-full flex flex-col z-20 relative min-h-screen bg-[#0a0a0a] animate-in fade-in duration-500">
@@ -1903,14 +1998,13 @@ export function DetailsPage({
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Trailer...</span>
                   </button>
-                ) : (trailerVideosList.length > 0 || trailerVideo) ? (
+                ) : activeTrailer ? (
                   (() => {
-                    const activeTrailer = trailerVideosList[selectedTrailerIndex] || trailerVideo;
                     return (
                       <button 
                         tabIndex={0} 
                         role="button" 
-                        onClick={() => setIsTrailerModalOpen(true)}
+                        onClick={openTrailerModal}
                         className="flex items-center justify-center gap-2 bg-white/10 hover:bg-white/20 text-white font-bold py-3.5 px-6 rounded-full transition-all text-sm border border-white/20 hover:border-white/40 cursor-pointer backdrop-blur-md hover:scale-105 active:scale-95 shadow-lg group"
                         title="Assistir trailer oficial"
                       >
@@ -2269,8 +2363,7 @@ export function DetailsPage({
           )}
 
           {/* Seção Dedicada: Trailer Oficial */}
-          {kidsGate === "allowed" && (trailerVideosList.length > 0 || trailerVideo) && (() => {
-            const activeTrailer = trailerVideosList[selectedTrailerIndex] || trailerVideo;
+          {kidsGate === "allowed" && activeTrailer && (() => {
             if (!activeTrailer) return null;
             return (
               <div id="trailer-section" className="pi-site-content-in space-y-4 pt-2">
@@ -2306,8 +2399,10 @@ export function DetailsPage({
                 {/* Player 16:9 Cinematográfico do YouTube */}
                 <div className="relative aspect-video w-full rounded-2xl overflow-hidden bg-black border border-neutral-800 shadow-2xl group hover:border-orange-500/40 transition-all">
                   <iframe
+                    ref={inlineTrailerIframeRef}
+                    onLoad={(e) => registerTrailerIframe(e.currentTarget)}
                     key={`yt-iframe-${activeTrailer.key}`}
-                    src={`https://www.youtube.com/embed/${activeTrailer.key}?autoplay=0&rel=0&modestbranding=1&playsinline=1&enablejsapi=1`}
+                    src={`https://www.youtube.com/embed/${activeTrailer.key}?autoplay=0&rel=0&modestbranding=1&playsinline=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`}
                     title={activeTrailer.name || "Trailer Oficial"}
                     className="w-full h-full border-0"
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
@@ -2395,7 +2490,6 @@ export function DetailsPage({
           >
             {/* Modal Header */}
             {(() => {
-              const activeTrailer = trailerVideosList[selectedTrailerIndex] || trailerVideo;
               return (
                 <>
                   <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 border-b border-neutral-800 bg-neutral-950/60 backdrop-blur-md">
@@ -2440,8 +2534,10 @@ export function DetailsPage({
                   {activeTrailer ? (
                     <div className="relative aspect-video w-full bg-black">
                       <iframe
+                        ref={modalTrailerIframeRef}
+                        onLoad={(e) => registerTrailerIframe(e.currentTarget)}
                         key={`modal-yt-${activeTrailer.key}`}
-                        src={`https://www.youtube.com/embed/${activeTrailer.key}?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1`}
+                        src={`https://www.youtube.com/embed/${activeTrailer.key}?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`}
                         title={activeTrailer.name || "Trailer"}
                         className="w-full h-full border-0"
                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
@@ -2481,7 +2577,10 @@ export function DetailsPage({
             }}
             onCastStarted={() => {
               castStartedRef.current = true;
-              setPlaybackLeaseStillActive("cast", () => castStartedRef.current);
+              // Checker do heartbeat NÃO aponta p/ este ref: navegar
+              // (desmontar) com a TV tocando mataria o checker/lease.
+              // Quem registra é markCastStarted, no estado de módulo
+              // do CastModal (getCastSessionState().active).
             }}
             streamUrl={castUrl}
             title={item.title}

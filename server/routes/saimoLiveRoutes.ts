@@ -8,6 +8,7 @@
 import { Router, Request, Response } from "express";
 import { getSaimoLiveHlsSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 import { signProxyUrl } from "../utils/helpers";
+import { isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
 
 const router = Router();
 
@@ -59,11 +60,21 @@ router.get("/api/saimo-source", async (req: Request, res: Response) => {
 
   res.setHeader("Cache-Control", "no-store");
 
+  // Retry do cliente (`&_cb=` do liveStreamUrl / `refresh=1`): a fonte
+  // presente mas com token expirado também renova — antes só fonte
+  // AUSENTE disparava o re-sync e o retry repetia a URL morta. O
+  // forceTokenRefresh já tem debounce de 30s + dedup de chamadas
+  // concorrentes, então `_cb` arbitrário não martela o catálogo.
+  const refreshRequested = isLiveRetryRefreshQuery(req.query as Record<string, unknown>);
+  if (refreshRequested) {
+    await forceTokenRefresh(channel);
+  }
+
   // 1. Tenta obter do cache em memória (apenas fontes HLS vivas, ignorando DASH/hosts mortos)
   let source = getSaimoLiveHlsSource(channel, sourceIndex);
 
   // 2. Se não encontrou, tenta re-sync rápido
-  if (!source) {
+  if (!source && !refreshRequested) {
     await forceTokenRefresh(channel);
     source = getSaimoLiveHlsSource(channel, sourceIndex);
   }

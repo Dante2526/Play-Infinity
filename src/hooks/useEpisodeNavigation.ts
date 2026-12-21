@@ -283,7 +283,10 @@ const acquireOnlineLease = async (
   });
   if (selectionEpoch !== serverSelectionEpochRef.current) return false;
   if (lease.status === "blocked") {
-    setError("Sua conta já está assistindo em outro aparelho.");
+    // Com overlay de telas (onLeaseBlocked), ele é a UI do bloqueio:
+    // setError aqui duplicava a mensagem atrás do overlay e sobrava
+    // como 2ª tela de erro ao fechar. Sem handler, erro no modal.
+    if (!onLeaseBlocked) setError("Sua conta já está assistindo em outro aparelho.");
     setIsLoading(false);
     onLeaseBlocked?.(lease.active, lease.reason, retry);
     return false;

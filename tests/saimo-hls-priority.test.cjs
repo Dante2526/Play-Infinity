@@ -405,7 +405,7 @@ test('saimo-hls-segment: segmento em CDN dinâmico com assinatura válida é ace
   const segUrl = 'https://cincloud1.xyz/p/qJm_xCYOFa1KS2tXg7ySNe1h-IE62.js';
   await routes.handleSaimoHlsSegment(mockReq(segQuery(segUrl)), res);
   assert.equal(res._status, 206, 'segmento assinado em CDN dinâmico deve passar');
-  assert.equal(res._headers['content-type'], 'application/javascript');
+  assert.equal(res._headers['content-type'], 'video/MP2T', 'segmento .js mascarado normaliza p/ MP2T sob nosniff');
 });
 
 test('saimo-hls-segment: URL SEM assinatura → 403 (proxy aberto fechado)', async () => {
@@ -431,7 +431,7 @@ test('saimo-hls-segment: assinatura forjada → 403', async () => {
   assert.equal(fetchCalls.length, 0, 'nenhum fetch feito');
 });
 
-test('saimo-hls-segment: body text/plain NÃO-playlist é servido byte a byte (sem pipe vazio)', async () => {
+test('saimo-hls-segment: body HTML text/plain NÃO-playlist vira 502 (nunca segmento)', async () => {
   const errBody = '<html><body>404 Not Found</body></html>';
   installFetch(() => ({
     ok: true, status: 200,
@@ -440,8 +440,8 @@ test('saimo-hls-segment: body text/plain NÃO-playlist é servido byte a byte (s
   }));
   const res = mockRes();
   await routes.handleSaimoHlsSegment(mockReq(segQuery('https://embedplayer2.xyz/m3/deadbeef')), res);
-  assert.equal(String(res._sent), errBody, 'corpo servido íntegro (não vazio)');
-  assert.equal(res._headers['content-type'], 'text/plain');
+  assert.equal(res._status, 502, 'HTML de erro com CT text/plain nunca vira segmento');
+  assert.notEqual(String(res._sent), errBody);
 });
 
 test('saimo-hls-segment: segmento binário retornando 200 OK text/html (página de erro em CDN de áudio) → 502', async () => {

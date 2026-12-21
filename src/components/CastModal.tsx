@@ -10,6 +10,18 @@ const RokuDiscovery = registerPlugin<any>('RokuDiscovery');
 import { findMovieByTmdbId, findEpisode, buildMixdropStreamUrl } from '../services/encontreiCatalog';
 import { loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel, isDirectCastUrl, castContentType, resolveCastStartTime, isNativeCastEndEvent } from '../services/webCastSdk';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
+import { setPlaybackLeaseStillActive } from '../services/playbackLease';
+
+/**
+ * Origem p/ absolutizar URL que a TV/app externo vai buscar: no
+ * nativo (bundle local capacitor://localhost) window.location.origin
+ * não existe fora do aparelho — a base pública da API é quem resolve
+ * /api/... e links relativos. Na web getApiBaseUrl() é '' e a origem
+ * da página já é a pública.
+ */
+function castBaseOrigin(): string {
+  return getApiBaseUrl() || window.location.origin;
+}
 
 export interface CastMediaDetails {
   mediaType: 'movie' | 'series';
@@ -118,6 +130,14 @@ function markCastStarted(input: { url: string; title?: string; isLive: boolean }
     title: input.title || null,
     startedAtMs: Date.now(),
   });
+  // Checker do heartbeat do lease "cast" apontando p/ o estado de
+  // MÓDULO (sobrevive ao desmonte dos Detalhes ao navegar com a TV
+  // tocando; cai em SESSION_ENDED/desconexão/endCastSession e o
+  // heartbeat libera a tela sozinho, sem lease preso). Registrado
+  // aqui, síncrono e antes do onCastStarted do pai, p/ nenhum
+  // checker de ref de componente sobrescrever. Sem sessão "cast"
+  // (cast do Live usa o slot "live") é no-op.
+  setPlaybackLeaseStillActive("cast", () => castSessionState.active);
 }
 
 /**
@@ -244,7 +264,14 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     timersRef.current.push(t);
   };
 
-  const currentUrl = typeof window !== 'undefined' ? window.location.href : '';
+  // Link p/ TV (QR/copiar): no nativo local o href é
+  // capacitor://localhost/... e não abre em TV nenhuma — troca a
+  // origem pela base pública mantendo caminho/query/hash.
+  const currentUrl = typeof window !== 'undefined'
+    ? (getApiBaseUrl()
+      ? `${getApiBaseUrl()}${window.location.pathname}${window.location.search}${window.location.hash}`
+      : window.location.href)
+    : '';
 
   const handleCopyLink = async () => {
     // Clipboard API só existe em contexto seguro; em TV/http o clique
@@ -332,7 +359,9 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         let gotMixdrop = false;
         if (baseMixdrop) {
           try {
-            const jsonRes = await fetchWithTimeout(`${baseMixdrop}&format=json`);
+            // baseMixdrop é relativo (/api/md-stream?...): no nativo
+            // fetch relativo bate no bundle local e morre.
+            const jsonRes = await fetchWithTimeout(`${getApiBaseUrl()}${baseMixdrop}&format=json`);
             if (jsonRes.ok) {
               const data = await jsonRes.json();
               if (data.videoUrl && isDirectCastUrl(data.videoUrl)) {
@@ -349,7 +378,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         if (!gotMixdrop) {
           try {
             const qs = `tmdbId=${mediaDetails.tmdbId}&imdbId=${mediaDetails.imdbId || ''}&mediaType=${mediaDetails.mediaType}&season=${mediaDetails.season || ''}&episode=${mediaDetails.episode || ''}&name=${encodeURIComponent(title || '')}`;
-            const serverRes = await fetchWithTimeout(`/api/find-cast-source?${qs}`, 25000);
+            const serverRes = await fetchWithTimeout(`${getApiBaseUrl()}/api/find-cast-source?${qs}`, 25000);
             if (serverRes.ok) {
               const data = await serverRes.json();
               if (data.success && data.url && isDirectCastUrl(data.url)) {
@@ -415,7 +444,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     setStatusMsg("Buscando link direto do vídeo...");
     try {
       const finalUrl = await resolveCastStreamUrl();
-      const absoluteUrl = new URL(finalUrl, window.location.origin).href;
+      const absoluteUrl = new URL(finalUrl, castBaseOrigin()).href;
 
       // Sem link direto (resolução falhou e sobrou a página embed), o
       // app externo só mostraria erro na TV. Erro honesto aqui.
@@ -473,7 +502,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     // directUrl vem da resolução externa: inválido não pode estourar
     // fora de try (modal morto sem mensagem) — cai no erro honesto abaixo.
     let absoluteDirectUrl = "";
-    try { absoluteDirectUrl = new URL(directUrl, window.location.origin).href; } catch { absoluteDirectUrl = ""; }
+    try { absoluteDirectUrl = new URL(directUrl, castBaseOrigin()).href; } catch { absoluteDirectUrl = ""; }
     if (!absoluteDirectUrl || (!isLive && !isDirectCastUrl(absoluteDirectUrl))) {
       setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
       return true;
@@ -501,7 +530,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
 
     setStatusMsg("Iniciando transmissão na TV...");
     try {
-      const absoluteUrl = new URL(directUrl, window.location.origin).href;
+      const absoluteUrl = new URL(directUrl, castBaseOrigin()).href;
       const startAt = await resolveStartTimeSec();
       const loadRequest = buildWebCastLoadRequest({ url: absoluteUrl, isLive, title, autoplay: !(videoElement && videoElement.paused) });
       if (startAt > 0) loadRequest.currentTime = startAt;
@@ -530,8 +559,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         if (!isLive) {
           setStatusMsg("Preparando vídeo para a TV...");
           const directUrl = await resolveCastStreamUrl();
-          const baseOrigin = getApiBaseUrl() || window.location.origin;
-          preResolvedUrl = directUrl ? new URL(directUrl, baseOrigin).href : null;
+          preResolvedUrl = directUrl ? new URL(directUrl, castBaseOrigin()).href : null;
           if (!preResolvedUrl || !isDirectCastUrl(preResolvedUrl)) {
             setStatusMsg("Não foi possível obter um link direto deste título para a TV agora — sem ele, nem o Chromecast nem o App Externo conseguem reproduzir. Tente de novo em instantes ou use o Código QR para abrir na TV.");
             return;

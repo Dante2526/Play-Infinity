@@ -79,7 +79,7 @@ test('9: new URL externo protegido (Live JSX, VideoPlayerModal, CastModal)', () 
   assert.match(modal, /let currentIframeOrigin: string \| null = null;\s*try \{\s*currentIframeOrigin = iframeRef\.current\?\.src\s*\? new URL\(iframeRef\.current\.src, window\.location\.origin\)\.origin/);
 
   const cast = read('src/components/CastModal.tsx');
-  assert.match(cast, /let absoluteDirectUrl = "";\s*try \{ absoluteDirectUrl = new URL\(directUrl, window\.location\.origin\)\.href; \} catch \{ absoluteDirectUrl = ""; \}/);
+  assert.match(cast, /let absoluteDirectUrl = "";\s*try \{ absoluteDirectUrl = new URL\(directUrl, castBaseOrigin\(\)\)\.href; \} catch \{ absoluteDirectUrl = ""; \}/);
   assert.match(cast, /if \(!absoluteDirectUrl \|\| \(!isLive && !isDirectCastUrl\(absoluteDirectUrl\)\)\)/);
 });
 

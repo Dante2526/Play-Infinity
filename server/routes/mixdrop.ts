@@ -447,6 +447,57 @@ const router = Router();
               // inicial/fallback cedo), e startPaused só cobre a abertura.
               var userPauseIntent = startPaused;
               var playbackEverStarted = false;
+              // Seek pedido antes do loadedmetadata (readyState 0 ou
+              // duration 0/NaN): diferir e aplicar no loadedmetadata/
+              // canplay/durationchange, como BYSE/Saimo/StreamTape.
+              // Antes o clamp com duration=0 zerava o alvo e o
+              // currentTime em readyState 0 se perdia.
+              var pendingSeekTarget = null;
+              var pendingSeekEndMargin = 0;
+              var pendingSeekResumePlay = false;
+              function clampMixdropSeekTarget(t, duration, endMargin) {
+                var upper = isFinite(duration) && duration > 0
+                  ? Math.max(0, duration - (endMargin || 0))
+                  : Infinity;
+                return Math.max(0, Math.min(t, upper));
+              }
+              function applyPendingSeek() {
+                if (pendingSeekTarget === null) return false;
+                var v = (typeof art !== "undefined" && art && art.video) || document.querySelector("video");
+                if (!v || v.readyState < 1 || !(v.duration > 0 || v.duration === Infinity)) return false;
+                var t = clampMixdropSeekTarget(pendingSeekTarget, v.duration, pendingSeekEndMargin);
+                var resumePlay = pendingSeekResumePlay;
+                pendingSeekTarget = null;
+                pendingSeekEndMargin = 0;
+                pendingSeekResumePlay = false;
+                initialResumeAt = t;
+                if (typeof bufferRecovery !== "undefined" && bufferRecovery && bufferRecovery.command) {
+                  try { bufferRecovery.command("SEEK"); } catch (e) {}
+                }
+                try {
+                  if (typeof art !== "undefined" && art) art.currentTime = t;
+                  else v.currentTime = t;
+                } catch (e) { try { v.currentTime = t; } catch (e2) {} }
+                if (resumePlay && v.paused && !userPauseIntent) {
+                  userPauseIntent = false;
+                  try { var pp = v.play(); if (pp && pp.catch) pp.catch(function () {}); } catch (e) {}
+                }
+                return true;
+              }
+              function requestSeek(t, endMargin, resumePlay) {
+                pendingSeekTarget = Math.max(0, t);
+                pendingSeekEndMargin = endMargin || 0;
+                pendingSeekResumePlay = !!resumePlay;
+                initialResumeAt = pendingSeekTarget;
+                applyPendingSeek();
+              }
+              function bindPendingSeek(v) {
+                if (!v || v.__piPendingSeekBound || typeof v.addEventListener !== "function") return;
+                v.__piPendingSeekBound = true;
+                v.addEventListener("loadedmetadata", applyPendingSeek);
+                v.addEventListener("canplay", applyPendingSeek);
+                v.addEventListener("durationchange", applyPendingSeek);
+              }
 
               // Opção A: transmuxing MP4 → fMP4 via MSE — baixa o vídeo em janelas
               // de ~6s (fetch Range) e alimenta o MediaSource com buffer controlado.
@@ -471,7 +522,15 @@ const router = Router();
                 // dava play sozinho.
                 var recoveryHolding = typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.holding;
                 var wasPaused = startPaused || userPauseIntent || (!!el.paused && playbackEverStarted && !recoveryHolding);
-                var pos = (el && el.currentTime) || initialResumeAt || 0;
+                // Seek diferido pendente vence a posição atual (que
+                // ainda é a antiga/0 antes do metadata).
+                var pos = pendingSeekTarget !== null ? pendingSeekTarget : ((el && el.currentTime) || initialResumeAt || 0);
+                var posEndMargin = pendingSeekEndMargin;
+                var posResumePlay = pendingSeekResumePlay;
+                pendingSeekTarget = null;
+                pendingSeekEndMargin = 0;
+                pendingSeekResumePlay = false;
+                if (posResumePlay) { wasPaused = false; userPauseIntent = false; }
                 // load() reseta playbackRate p/ 1: preserva velocidade/volume.
                 var savedRate = (el && el.playbackRate) || 1;
                 var savedVolume = el && typeof el.volume === 'number' ? el.volume : 1;
@@ -487,7 +546,7 @@ const router = Router();
                       if (typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.command) {
                         try { bufferRecovery.command('SEEK'); } catch (e) {}
                       }
-                      try { el.currentTime = pos; } catch (e) {}
+                      try { el.currentTime = clampMixdropSeekTarget(pos, el.duration, posEndMargin); } catch (e) {}
                     }
                     try { el.playbackRate = savedRate; el.volume = savedVolume; el.muted = savedMuted; } catch (e) {}
                     // userPauseIntent relido aqui: pausa pedida entre o
@@ -574,6 +633,7 @@ const router = Router();
                 }
               });
               window.addEventListener("pagehide", function() { bufferRecovery.destroy(); });
+              bindPendingSeek(art.video || document.querySelector("video"));
 
               function sendStatus() {
                 var v = art.video || document.querySelector("video");
@@ -727,7 +787,9 @@ const router = Router();
               })();
 
               art.on("ready", function() {
-                if (initialResumeAt > 0 && (!window.__piMseEngine || window.__piMseNative)) { try { art.currentTime = initialResumeAt; } catch(e) {} }
+                // Resume inicial também difere se metadata ainda não
+                // chegou; seek do usuário já pendente vence o resume.
+                if (initialResumeAt > 0 && pendingSeekTarget === null && (!window.__piMseEngine || window.__piMseNative)) { requestSeek(initialResumeAt, 0, false); }
                 notifyReady();
                 var v = art.video || document.querySelector("video");
                 if (v) {
@@ -1171,29 +1233,33 @@ const router = Router();
                     // e.data.time com o alvo otimista acumulado; usar só
                     // currentTime+seconds perdia os toques em sequência
                     // (seek ainda não pousou). time vence quando presente.
+                    // Base do relativo antes do metadata: seek pendente
+                    // / resume inicial, não o currentTime ainda em 0.
+                    var relBase = v && v.readyState >= 1
+                      ? (v.currentTime || 0)
+                      : (pendingSeekTarget !== null ? pendingSeekTarget : (initialResumeAt || (v ? v.currentTime : 0) || 0));
                     var t = e.data.type === "SEEK_RELATIVE" && typeof e.data.time === "number" && isFinite(e.data.time)
                       ? e.data.time
                       : e.data.type === "SEEK_RELATIVE" && typeof e.data.seconds === "number"
-                      ? (v.currentTime || 0) + e.data.seconds
+                      ? relBase + e.data.seconds
                       : (typeof e.data.time === "number" ? e.data.time : e.data.targetTime);
                     if (typeof t === "number" && isFinite(t)) {
-                      t = Math.max(0, Math.min(t, isFinite(v.duration) ? v.duration : t));
-                      if (art) art.currentTime = t;
-                      else if (v) v.currentTime = t;
-                      if (e.data.resumePlay && v && v.paused) {
-                        userPauseIntent = false;
-                        try { v.play().catch(function() {}); } catch(err) {}
-                      }
+                      // Clamp só com duration > 0 (duration 0 zerava o
+                      // alvo) e aplicação diferida sem metadata; o
+                      // resumePlay espera o seek pousar.
+                      if (e.data.resumePlay) userPauseIntent = false;
+                      requestSeek(t, 0, !!(e.data.resumePlay && v && v.paused));
                       sendStatus();
                     }
                     break;
                   case "SKIP_INTRO":
                     var sec = Number(e.data.seconds) || 40;
-                    var cur = (v ? v.currentTime : 0) || 0;
-                    var maxD = (v && v.duration > 0 ? v.duration : 99999);
-                    var target = Math.max(0, Math.min(cur + sec, maxD - 5));
-                    if (art) art.currentTime = target;
-                    else if (v) v.currentTime = target;
+                    var cur = v && v.readyState >= 1
+                      ? (v.currentTime || 0)
+                      : (pendingSeekTarget !== null ? pendingSeekTarget : (initialResumeAt || (v ? v.currentTime : 0) || 0));
+                    // Margem de 5s do fim aplicada no clamp final
+                    // (duration pode só existir no loadedmetadata).
+                    requestSeek(cur + sec, 5, false);
                     sendStatus();
                     break;
                   case "SET_VOLUME":

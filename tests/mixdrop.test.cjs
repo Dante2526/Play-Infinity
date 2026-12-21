@@ -474,6 +474,7 @@ test('actual iframe HTML reports persistent dry-buffer duration and applies rela
   assert.equal(b.messages.filter(m => m.type === 'WATCHPLAY_ERROR').length, 0);
   assert.equal(b.loads, 1);
   assert.match(b.video.src, /refresh=1/);
+  b.video.readyState = 2; // loadedmetadata real implica readyState >= 1
   b.video.emit('loadedmetadata');
   b.command('SEEK_RELATIVE', { seconds: 0.01 });
   assert.equal(b.video.currentTime, 619.01);

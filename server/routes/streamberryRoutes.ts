@@ -13,6 +13,7 @@ import { Readable } from "node:stream";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
 import { proxyMediaFraming } from "../utils/proxyStream";
+import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
@@ -139,27 +140,15 @@ export function isStreamberryManifestPeek(text: string): boolean {
 }
 
 /**
- * Content-Type de segmento streamberry. Alguns CDNs mascaram TS como
- * text/css ou image/* (vira video/mp2t), mas .m4s/.aac/.vtt/.mp4 não
- * podem ser forçados a mp2t — a extensão decide nesses casos.
+ * Content-Type de segmento streamberry: delega ao helper canônico
+ * (TS mascarado de text/css/image/* vira video/MP2T; .m4s/.aac/.vtt/
+ * .key preservados pela extensão) p/ não divergir dos proxies irmãos.
  */
 export function resolveStreamberrySegmentContentType(
   url: string,
   upstreamContentType: string
 ): string {
-  let pathname = "";
-  try {
-    pathname = new URL(url).pathname.toLowerCase();
-  } catch {
-    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
-  }
-  if (/\.(m4s|mp4|m4v)$/.test(pathname)) return "video/mp4";
-  if (/\.aac$/.test(pathname)) return "audio/aac";
-  if (/\.mp3$/.test(pathname)) return "audio/mpeg";
-  if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
-  if (/\.(ts|m2ts)$/.test(pathname)) return "video/mp2t";
-  const ct = String(upstreamContentType || "").toLowerCase();
-  return /^(?:video\/|audio\/|application\/octet-stream)/.test(ct) ? ct : "video/mp2t";
+  return resolveLiveSegmentContentType(url, upstreamContentType);
 }
 
 const SEGMENT_IDLE_TIMEOUT_MS = 12000;

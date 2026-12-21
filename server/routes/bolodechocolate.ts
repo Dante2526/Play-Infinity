@@ -12,9 +12,10 @@
  */
 import { Router } from "express";
 import { Readable } from "stream";
-import { getSaimoDashSource } from "../services/externalCatalog";
+import { clearExternalCatalogCache, getSaimoDashSource } from "../services/externalCatalog";
 import { getSaimoLiveDashSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 import { setBoundedMapEntry } from "../utils/boundedCache";
+import { claimLiveRefreshCooldown, isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
 import { readTextWithCap } from "../utils/httpSecurity";
 
 const router = Router();
@@ -62,6 +63,19 @@ export function boloChannelSlug(name: string): string {
 // Cache em memória indexado por canal (5 min de TTL)
 const boloCacheMap = new Map<string, { url: string; ck_id: string; ck_key: string; expires: number }>();
 
+/**
+ * Cooldown do refresh forçado por retry (`&_cb=`/`refresh=1`), alinhado
+ * ao debounce de 30s do forceTokenRefresh: sem ele, `_cb` arbitrário
+ * bypassava o cache de 5 min e martelava bolodechocolate.fit/catálogo
+ * a cada request. Dentro da janela serve-se o resultado da renovação
+ * recente (já fresco); a próxima renovação real sai após 30s/canal.
+ */
+export const BOLO_FORCE_REFRESH_COOLDOWN_MS = 30 * 1000;
+const boloForceRefreshAt = new Map<string, number>();
+/** Refresh em voo por canal: retry concorrente aguarda o mesmo em vez
+ *  de servir o token velho enquanto o primeiro ainda busca o novo. */
+const boloForceRefreshInflight = new Map<string, Promise<void>>();
+
 function decodeDCI(html: string): { url: string; ck_id: string; ck_key: string } | null {
   // Extrai o array DCI
   const match = html.match(/var DCI = \[([\s\S]*?)\]/);
@@ -101,7 +115,17 @@ function decodeDCI(html: string): { url: string; ck_id: string; ck_key: string }
 router.get("/api/bolodechocolate", async (req, res) => {
   try {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Cache-Control", "public, max-age=60");
+    // Retry do cliente (`&_cb=` do liveDashEngine / `refresh=1`): token
+    // expirado não pode voltar de cache público nem do objeto antigo em
+    // memória. Antes o backend ignorava o `_cb`, getSaimoDashSource
+    // devolvia a URL velha (cache de arquivo de 5 min sombreando o
+    // watcher), forceTokenRefresh nunca rodava com fonte presente e o
+    // boloCacheMap segurava a URL expirada pelo TTL inteiro.
+    const refreshRequested = isLiveRetryRefreshQuery(req.query as Record<string, unknown>);
+    res.setHeader(
+      "Cache-Control",
+      refreshRequested ? "no-store, no-cache, must-revalidate" : "public, max-age=60",
+    );
 
     // Nome real do canal (com espaço/acento), validado sem caracteres
     // de path: é este nome que getSaimoDashSource/getSaimoLiveDashSource
@@ -111,26 +135,62 @@ router.get("/api/bolodechocolate", async (req, res) => {
       return res.status(400).json({ error: "canal obrigatorio" });
     }
 
-    // 1. Prioridade: fonte DASH ClearKey oficial (ex.: aiv-cdn.net) direto do catálogo Saimo
-    let saimoDash = getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
-    if (!saimoDash) {
+    // Chave pelo nome normalizado, não pelo slug: "Canal +1" e
+    // "Canal 1" têm o mesmo slug mas são canais distintos e não podem
+    // compartilhar entrada (cache nem cooldown).
+    const cacheKey = canal.toLowerCase();
+    let forceRefresh = false;
+    if (refreshRequested) {
+      const inflight = boloForceRefreshInflight.get(cacheKey);
+      if (inflight) {
+        await inflight;
+        forceRefresh = true;
+      } else if (claimLiveRefreshCooldown(
+        boloForceRefreshAt, cacheKey, Date.now(), BOLO_FORCE_REFRESH_COOLDOWN_MS,
+      )) {
+        forceRefresh = true;
+        const refreshWork = (async () => {
+          boloCacheMap.delete(cacheKey);
+          await forceTokenRefresh(canal);
+          // O catálogo em arquivo (getSaimoDashSource) tem cache
+          // próprio de 5 min: sem invalidar, ele sombreava o watcher
+          // recém-renovado.
+          clearExternalCatalogCache();
+        })();
+        boloForceRefreshInflight.set(cacheKey, refreshWork);
+        try {
+          await refreshWork;
+        } finally {
+          if (boloForceRefreshInflight.get(cacheKey) === refreshWork) {
+            boloForceRefreshInflight.delete(cacheKey);
+          }
+        }
+      }
+    }
+
+    // 1. Prioridade: fonte DASH ClearKey oficial (ex.: aiv-cdn.net) direto do catálogo Saimo.
+    // Após refresh forçado o watcher (catálogo de 20 min recém-buscado)
+    // é mais fresco que o arquivo (sync de 6h) e vem primeiro.
+    let saimoDash = forceRefresh
+      ? getSaimoLiveDashSource(canal) || getSaimoDashSource(canal)
+      : getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
+    if (!saimoDash && !forceRefresh) {
       await forceTokenRefresh(canal);
-      saimoDash = getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
+      saimoDash = getSaimoLiveDashSource(canal) || getSaimoDashSource(canal);
     }
     if (saimoDash) {
       return res.json({
         mpd_url: saimoDash.url,
         ck_id: saimoDash.ckId,
         ck_key: saimoDash.ckKey,
-        cached: true,
+        cached: !forceRefresh,
         source: "saimo",
       });
     }
 
-    // Cache check por canal (5 min). Chave pelo nome normalizado, não
-    // pelo slug: "Canal +1" e "Canal 1" têm o mesmo slug mas são
-    // canais distintos e não podem compartilhar entrada.
-    const cacheKey = canal.toLowerCase();
+    // Cache check por canal (5 min). No refresh efetivo a entrada já
+    // foi invalidada acima; retry dentro do cooldown cai aqui e serve
+    // o resultado da renovação recente.
     const cached = boloCacheMap.get(cacheKey);
     if (cached && cached.expires > Date.now()) {
       return res.json({ mpd_url: cached.url, ck_id: cached.ck_id, ck_key: cached.ck_key, cached: true });

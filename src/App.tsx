@@ -373,6 +373,12 @@ export default function App() {
     backdropUrl?: string;
     active: ActiveScreenInfo[];
     reason?: PlaybackLeaseBlockReason | null;
+    // Bloqueio com o player JÁ aberto (offline->online na troca de
+    // episódio): fechar o overlay também fecha o modal, senão sobra
+    // a 2ª tela de erro/estado morto atrás. Bloqueio na abertura
+    // (modal fechado ou mini de outro título) NÃO marca: dismiss só
+    // limpa a sessão barrada.
+    closePlayerOnDismiss?: boolean;
   } | null>(null);
   const [screenLimitBusy, setScreenLimitBusy] = useState(false);
   const screenLimitPendingRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -1909,6 +1915,7 @@ export default function App() {
       backdropUrl: playerModalRef.current.backdropUrl || playerModalRef.current.posterUrl || playerModalRef.current.imageUrl,
       active,
       reason,
+      closePlayerOnDismiss: true,
     });
   }, [handleLeaseRevoked]);
 
@@ -1920,6 +1927,10 @@ export default function App() {
     if (prompt.variant === "blocked") {
       // Não tocou: limpa a sessão barrada p/ próxima tentativa nascer nova.
       releasePlaybackLease(prompt.slot);
+      // Offline->online dentro do player: o modal já trocou de
+      // episódio e ficou sem stream; fechar o overlay fecha o modal
+      // junto (sem 2ª tela de erro atrás). Takeover não passa aqui.
+      if (prompt.closePlayerOnDismiss && prompt.slot === "vod") closePlayerModal();
       return;
     }
     // Revogado e escolheu fechar: encerra o player pausado.

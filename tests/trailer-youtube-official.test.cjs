@@ -189,12 +189,13 @@ test('youtube oficial: fetch para no PT-BR e falha de rede é transitória', asy
       },
     }],
   };
-  let calls = 0;
-  const ok = await fetchOfficialPortugueseTrailers(identity, async () => {
-    calls += 1;
+  let searchCalls = 0;
+  const ok = await fetchOfficialPortugueseTrailers(identity, async (url) => {
+    if (String(url).includes('/oembed')) return new Response('{}', { status: 200 });
+    searchCalls += 1;
     return new Response(`<script>var ytInitialData = ${JSON.stringify(data)};</script>`, { status: 200 });
   });
-  assert.equal(calls, 1, 'PT-BR trailer na 1ª consulta não gasta as outras');
+  assert.equal(searchCalls, 1, 'PT-BR trailer na 1ª consulta não gasta as outras buscas');
   assert.equal(ok.results[0].locale, 'pt-BR');
   assert.equal(ok.transientFailure, false);
 

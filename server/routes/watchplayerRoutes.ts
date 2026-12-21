@@ -10,6 +10,7 @@ import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/wa
 import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isWatchLegendadoHtml, selectWatchPlayerChoice } from "../services/playbackHealth";
 export { isWatchLegendadoHtml, selectWatchPlayerChoice };
 import {
@@ -2458,7 +2459,15 @@ const router = Router();
         return res.status(502).send("Segmento com enquadramento inválido");
       }
       res.status(framing.status);
-      res.setHeader("Content-Type", contentType || "video/MP2T");
+      // Segmento mascarado (CDN devolvendo .ts como image/png/text/css)
+      // sob nosniff (helmet) quebra o HLS nativo Safari/iOS/TV se o
+      // Content-Type cru atravessar: normaliza pela extensão como
+      // streamberry/anime/live, preservando .m4s/.aac/.vtt/.key.
+      // URL efetiva pós-redirect/re-assinatura manda na extensão.
+      res.setHeader(
+        "Content-Type",
+        resolveLiveSegmentContentType(upstream.url || effectiveUrl, contentType),
+      );
       res.setHeader("Cache-Control", "private, max-age=600");
       res.setHeader("X-Accel-Buffering", "no");
       res.setHeader("accept-ranges", "bytes");

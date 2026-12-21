@@ -444,6 +444,74 @@ export function buildYoutubeTrailerQueries(identity: YoutubeTrailerIdentity): st
   return queries.slice(0, 3);
 }
 
+// --- Embed permitido? -------------------------------------------------
+// A busca HTML não diz se o dono desativou a reprodução incorporada
+// (playableInEmbed=false): o trailer entrava em 1º e o iframe mostrava
+// "Vídeo indisponível". O oEmbed responde 401 nesse caso (404 p/
+// removido/privado) e 200 quando o embed é permitido. Só 401/404
+// descartam: rede/timeout/403/5xx é "não confirmado" e o candidato
+// fica (transitório não é ausência) — o cliente ainda tem o fallback
+// onError do player p/ pular se estiver bloqueado de verdade.
+export type YoutubeEmbeddability = "embeddable" | "blocked" | "unknown";
+
+const EMBEDDABLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const BLOCKED_TTL_MS = 24 * 60 * 60 * 1000;
+const EMBED_CACHE_MAX = 1000;
+const embeddabilityCache = new Map<string, { value: YoutubeEmbeddability; expiresAt: number }>();
+
+export async function checkYoutubeEmbeddable(
+  key: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<YoutubeEmbeddability> {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(key)) return "blocked";
+  const cached = embeddabilityCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) embeddabilityCache.delete(key);
+
+  let value: YoutubeEmbeddability = "unknown";
+  try {
+    const url = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${key}`)}&format=json`;
+    const response = await fetchImpl(url, {
+      signal: AbortSignal.timeout(4000),
+      headers: { accept: "application/json" },
+    });
+    if (response.ok) value = "embeddable";
+    else if (response.status === 401 || response.status === 404) value = "blocked";
+    // 403/429/5xx: pode ser bloqueio transitório do YouTube — unknown.
+    try { await response.body?.cancel(); } catch { /* corpo já consumido */ }
+  } catch {
+    value = "unknown";
+  }
+
+  if (value !== "unknown") {
+    if (embeddabilityCache.size >= EMBED_CACHE_MAX && !embeddabilityCache.has(key)) {
+      embeddabilityCache.delete(embeddabilityCache.keys().next().value!);
+    }
+    embeddabilityCache.set(key, {
+      value,
+      expiresAt: Date.now() + (value === "embeddable" ? EMBEDDABLE_TTL_MS : BLOCKED_TTL_MS),
+    });
+  }
+  return value;
+}
+
+const EMBED_CHECK_LIMIT = 10;
+
+/**
+ * Remove só os comprovadamente bloqueados entre os primeiros
+ * candidatos (paralelo, com cache). Além do teto, o candidato segue
+ * sem validação — o fallback onError do cliente cobre.
+ */
+export async function filterEmbeddableTrailers(
+  trailers: OfficialPortugueseTrailer[],
+  fetchImpl: typeof fetch = fetch
+): Promise<OfficialPortugueseTrailer[]> {
+  const checked = trailers.slice(0, EMBED_CHECK_LIMIT);
+  const verdicts = await Promise.all(checked.map((t) => checkYoutubeEmbeddable(t.key, fetchImpl)));
+  const blocked = new Set(checked.filter((_, i) => verdicts[i] === "blocked").map((t) => t.key));
+  return trailers.filter((t) => !blocked.has(t.key));
+}
+
 export async function fetchOfficialPortugueseTrailers(
   identity: YoutubeTrailerIdentity,
   fetchImpl: typeof fetch = fetch
@@ -481,12 +549,23 @@ export async function fetchOfficialPortugueseTrailers(
 
     const selected = selectOfficialPortugueseTrailers(collected, identity);
     // PT-BR trailer achado encerra; PT-PT/teaser continua buscando
-    // nas outras consultas por um PT-BR melhor.
+    // nas outras consultas por um PT-BR melhor. A validação de embed
+    // entra ANTES de encerrar: PT-BR bloqueado não encerra a busca se
+    // outra consulta pode trazer um PT-BR incorporável (o bloqueado
+    // sai da lista; cache de embeddability evita revalidar).
     if (selected.some((t) => t.locale === "pt-BR" && t.type === "Trailer")) {
-      return { results: selected, transientFailure: false };
+      const embeddable = await filterEmbeddableTrailers(selected, fetchImpl);
+      if (embeddable.some((t) => t.locale === "pt-BR" && t.type === "Trailer")) {
+        return { results: embeddable, transientFailure: false };
+      }
     }
   }
 
-  const results = selectOfficialPortugueseTrailers(collected, identity);
+  const results = await filterEmbeddableTrailers(
+    selectOfficialPortugueseTrailers(collected, identity),
+    fetchImpl
+  );
+  // Vazio só porque todos estavam bloqueados = ausência confirmada
+  // (não transitório); vazio com falha de busca segue transitório.
   return { results, transientFailure: results.length === 0 && transientFailure };
 }

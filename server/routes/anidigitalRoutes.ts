@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
 import { proxyMediaFraming } from "../utils/proxyStream";
+import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import {
@@ -44,23 +45,13 @@ export function isAnidigitalManifestPeek(text: string): boolean {
 }
 
 /**
- * Content-Type de segmento anidigital. A CDN mascara TS como image/webp
- * (vira video/mp2t), mas .m4s/.aac/.vtt/.mp4 não podem ser forçados a
- * mp2t — a extensão decide nesses casos, mesmo com CT mascarado.
+ * Content-Type de segmento anidigital: delega ao helper canônico.
+ * A cópia local só normalizava image/webp — .ts mascarado de
+ * image/png/text/css atravessava cru e quebrava HLS nativo sob
+ * nosniff. Extensão decide (.m4s/.aac/.vtt/.key preservados).
  */
 export function resolveAnidigitalSegmentContentType(url: string, upstreamContentType: string | null): string {
-  let pathname = "";
-  try {
-    pathname = new URL(url).pathname.toLowerCase();
-  } catch {
-    pathname = String(url || "").toLowerCase().split(/[?#]/)[0];
-  }
-  if (/\.(m4s|mp4|m4v)$/.test(pathname)) return "video/mp4";
-  if (/\.aac$/.test(pathname)) return "audio/aac";
-  if (/\.mp3$/.test(pathname)) return "audio/mpeg";
-  if (/\.vtt$/.test(pathname)) return "text/vtt; charset=utf-8";
-  const ct = String(upstreamContentType || "");
-  return ct && !ct.toLowerCase().includes("image/webp") ? ct : "video/mp2t";
+  return resolveLiveSegmentContentType(url, upstreamContentType || "");
 }
 
 function rewriteAnidigitalForProxy(text: string, baseUrl: string): string {

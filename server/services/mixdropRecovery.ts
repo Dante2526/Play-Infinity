@@ -42,6 +42,9 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
     if (restore) video.removeEventListener("loadedmetadata", restore);
     restore = null;
   }
+  function isOffline() {
+    try { return typeof navigator !== "undefined" && navigator.onLine === false; } catch (e) { return false; }
+  }
   function isMseActive() {
     try {
       if (video && typeof video.src === 'string' && video.src.indexOf('blob:') === 0) return true;
@@ -145,6 +148,13 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
     // com o arranque nativo após o fallback.
     if (isMseActive()) return;
     if (!wantsPlay || fatalSent) return;
+    if (isOffline()) {
+      // Flap de rede não consome o reload único nem vira fatal:
+      // segura em holding e o timer retoma quando voltar online.
+      holding = true;
+      stalledAt = Date.now();
+      return;
+    }
     if (reloads >= 1) { fail("mixdrop_media_error"); return; }
     holding = true;
     if (!stalledAt) stalledAt = Date.now();
@@ -165,6 +175,12 @@ export function createMixdropRecovery(video: HTMLVideoElement, options: {
     }
     lastTime = current;
     if (!holding || !wantsPlay || fatalSent) return;
+    if (isOffline()) {
+      // Offline segura o relógio do stall: sem isto, corte breve
+      // estourava stallTimeout e emitia fatal/exhausted.
+      stalledAt = Date.now();
+      return;
+    }
     const duration = Date.now() - stalledAt;
     if (duration >= (options.stallTimeoutMs ?? 20000) && (!reloadedAt || Date.now() - reloadedAt >= (options.retryWindowMs ?? 20000))) {
       fail("mixdrop_buffer_unrecoverable"); return;

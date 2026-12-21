@@ -78,7 +78,7 @@ test('detalhes: episódios etiquetados por título+temporada e trailer no gate k
   assert.match(details, /seasonDataState\.season === selectedSeason/);
   assert.match(details, /seasonDataState\.id === Number\(effectiveTmdbId\)/);
   assert.match(details, /catalogSeasonsState\.id === Number\(effectiveTmdbId\)/);
-  assert.match(details, /kidsGate === "allowed" && \(trailerVideosList\.length > 0/);
+  assert.match(details, /kidsGate === "allowed" && activeTrailer/);
   assert.doesNotMatch(details, /year: new Date\(\)\.getFullYear\(\),\n\s+rating: '★'/);
   assert.match(details, /SERIES_EPISODE_SCHEDULE\[Number\(effectiveTmdbId\)\]/);
 });

@@ -30,7 +30,8 @@
  */
 import { Router } from "express";
 import { validateExternalChannelName, validateExternalFormatParam } from "../utils/externalValidation";
-import { resolveExternalChannel, externalCatalogStats, getExternalSourceDetails, getAllExternalSourceDetails, testExternalSource, probeAllSourcesForExternalChannel, recordExternalSelection, getPublicLiveChannels } from "../services/externalCatalog";
+import { clearExternalCatalogCache, resolveExternalChannel, externalCatalogStats, getExternalSourceDetails, getAllExternalSourceDetails, testExternalSource, probeAllSourcesForExternalChannel, recordExternalSelection, getPublicLiveChannels } from "../services/externalCatalog";
+import { claimLiveRefreshCooldown, isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
 import { handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { syncSaimoAllDeduped } from "../services/saimoCatalogScraper";
 import { signProxyUrl } from "../utils/helpers";
@@ -40,6 +41,10 @@ import { isLiveChannelBlocked, liveChannelIdentityKey } from "../../src/data/liv
 import { BLOCKED_EXTERNAL_CHANNELS } from "../services/blockedLiveChannels";
 
 const router = Router();
+
+/** Cooldown/canal da invalidação de caches no retry (ver rota abaixo). */
+const externalRetryRefreshAt = new Map<string, number>();
+const EXTERNAL_RETRY_REFRESH_COOLDOWN_MS = 30 * 1000;
 
 // ---------------------------------------------------------------------------
 // CORS espelhado do /api/live-stream-proxy (videoScrapers.ts): permite o app
@@ -92,6 +97,23 @@ router.get("/api/external-channel", async (req, res) => {
     }
     const retry = Number(retryRaw || 0);
     res.setHeader("Cache-Control", "no-store");
+
+    // Retry (`retry=N`/`&_cb=` do liveStreamUrl) já rotacionava entre
+    // fontes vivas, mas o probe positivo cacheado (3 min) e o catálogo
+    // em arquivo cacheado (5 min) faziam a rotação repetir a fonte de
+    // token expirado como "viva". Invalida os caches p/ re-sondar de
+    // verdade — com cooldown de 30s/canal p/ retry arbitrário não
+    // virar martelo de probe upstream (dentro da janela, rotação
+    // normal sobre o resultado da invalidação recente).
+    if ((retry > 0 || isLiveRetryRefreshQuery(req.query as Record<string, unknown>)) &&
+        claimLiveRefreshCooldown(
+          externalRetryRefreshAt,
+          nameValidation.value!.toLowerCase(),
+          Date.now(),
+          EXTERNAL_RETRY_REFRESH_COOLDOWN_MS,
+        )) {
+      clearExternalCatalogCache();
+    }
 
     // Deadline 4.5s (default do resolver é 7s): o orçamento do cliente precisa
     // cobrir a cadeia INTEIRA — resolver + redirect 302 + proxy re-buscando a
