@@ -89,7 +89,8 @@ export function downloadRetryDelayMs(attempt: number): number {
 export function isRetryableDownloadError(err: unknown): boolean {
   const name = (err as any)?.name;
   const status = Number((err as any)?.status) || 0;
-  return name === "DownloadStallError" || name === "AbortError" || name === "TypeError" ||
+  return name === "DownloadStallError" || name === "AbortError" ||
+    name === "DownloadNetworkError" || name === "TypeError" && Boolean((err as any)?.authorizationNetwork) ||
     name === "DownloadHttpError" && (status === 408 || status === 425 || status === 429 || status >= 500);
 }
 
@@ -101,6 +102,7 @@ export function downloadRetryLabel(err: unknown): string {
   if (name === "DownloadStallError") return "Rede lenta — aguardando para retomar…";
   if (name === "AbortError") return "Servidor não respondeu — aguardando para retomar…";
   if (name === "DownloadHttpError") return `Servidor respondeu ${status || "erro"} — aguardando para retomar…`;
+  if ((err as any)?.authorizationNetwork) return "Sem conexão para confirmar o plano — aguardando…";
   return "Conexão interrompida — aguardando para retomar…";
 }
 
@@ -123,8 +125,24 @@ export function planDownloadRetry(input: {
   attempt: number;
   currentUrl: string;
   candidateUrls?: string[];
+  /** Bytes já recebidos NESTA tentativa: stall com progresso mantém a
+   *  cópia (parcial reusável); stall/conexão morta no 0 pode ser a
+   *  fonte, não a rede do aparelho. */
+  bytesReceived?: number;
 }): DownloadRetryPlan | null {
   const attempt = Number.isFinite(input.attempt) ? Math.max(0, Math.floor(input.attempt)) : 0;
+  // Ticket vencido na fila/transferência longa: 401 na sonda/segmento
+  // re-autoriza 1x na mesma cópia (parcial reusável); 2º 401 é terminal
+  // e o próximo authorize expõe PLUS_REQUIRED se for plano.
+  if ((input.err as any)?.name === "DownloadHttpError" &&
+      Number((input.err as any)?.status) === 401 && attempt === 0) {
+    return {
+      url: input.currentUrl,
+      delayMs: 1000,
+      label: "Autorização vencida — renovando e retomando…",
+      rotated: false,
+    };
+  }
   if (!isRetryableDownloadError(input.err)) return null;
   const listed = [...new Set((input.candidateUrls || []).filter(Boolean))];
   const candidates = listed.includes(input.currentUrl) ? listed : [input.currentUrl, ...listed];
@@ -133,8 +151,39 @@ export function planDownloadRetry(input: {
   const isHttp = name === "DownloadHttpError";
   if (!isHttp) {
     if (attempt >= DOWNLOAD_STALL_MAX_RETRIES) return null;
+    // Conexão interrompida (TypeError: reset/mismatch do corpo),
+    // servidor mudo (AbortError do timeout de headers) e stall no
+    // byte 0 NÃO provam rede do aparelho caída: a cópia pode nascer
+    // morta (Dexter S02E08 preso em "conexão interrompida" repetindo
+    // a MESMA fonte 20x sem nunca tentar StreamTape/Saimo). Primeira
+    // volta pelas outras cópias em ~1s; esgotadas elas, aí sim espera
+    // longa na última (decisão do dono: aguardar a rede voltar).
+    // Falha de AUTORIZAÇÃO (ticket) é do endpoint comum a todas as
+    // fontes: rotacionar não muda nada, espera na mesma.
+    const authorizationNetwork = Boolean((input.err as any)?.authorizationNetwork);
+    const sourceSuspect = !authorizationNetwork &&
+      (name === "DownloadNetworkError" || name === "AbortError" ||
+        (name === "DownloadStallError" && !(Number(input.bytesReceived) > 0)));
+    if (sourceSuspect && candidates.length > 1 && attempt < candidates.length - 1) {
+      const currentIndex = Math.max(0, candidates.indexOf(input.currentUrl));
+      const nextUrl = candidates[(currentIndex + 1) % candidates.length];
+      if (nextUrl && nextUrl !== input.currentUrl) {
+        return {
+          url: nextUrl,
+          delayMs: 1000,
+          label: name === "AbortError"
+            ? "Servidor não respondeu — tentando outra fonte…"
+            : name === "DownloadStallError"
+              ? "Fonte não respondeu — tentando outra fonte…"
+              : "Conexão interrompida — tentando outra fonte…",
+          rotated: true,
+        };
+      }
+    }
     return {
       url: input.currentUrl,
+      // Volta de rotação já feita: o backoff não recomeça do 5s a
+      // cada fonte morta; cresce com a tentativa total.
       delayMs: downloadRetryDelayMs(attempt),
       label: downloadRetryLabel(input.err),
       rotated: false,
@@ -163,12 +212,12 @@ export function planDownloadRetry(input: {
   };
 }
 
-export type ActiveDownloadStatus = "queued" | "starting" | "downloading" | "external" | "completed" | "error";
+export type ActiveDownloadStatus = "queued" | "retrying" | "starting" | "downloading" | "external" | "completed" | "error";
 
 /** Transferência/fila viva: navegar, fechar aviso ou clicar de novo
  *  nunca reinicia nem apaga este estado. */
 export function isDownloadInFlight(status: ActiveDownloadStatus | undefined): boolean {
-  return status === "queued" || status === "starting" || status === "downloading" || status === "external";
+  return status === "queued" || status === "retrying" || status === "starting" || status === "downloading" || status === "external";
 }
 
 export function shouldReuseActiveDownload(
@@ -770,6 +819,14 @@ async function fetchDownloadRange(input: {
       signal: linked.controller.signal,
       headers: input.range ? { Range: input.range } : undefined,
     });
+  } catch (err) {
+    // Só rejeição de fetch/read é "conexão interrompida" retomável;
+    // TypeError de programação em outro estágio não entra aqui.
+    if ((err as any)?.name === "AbortError") throw err;
+    throw Object.assign(new Error("download network"), {
+      name: "DownloadNetworkError",
+      cause: err,
+    });
   } finally {
     clearTimeout(timer);
     linked.dispose();
@@ -798,7 +855,17 @@ async function readDownloadBody(input: {
       try { await reader.cancel(); } catch {}
       throw Object.assign(new Error("aborted"), { name: "AbortError" });
     }
-    const { done, value } = await readChunkWithStallTimeout(reader, DOWNLOAD_STALL_TIMEOUT_MS);
+    let chunk: { done: boolean; value?: Uint8Array };
+    try {
+      chunk = await readChunkWithStallTimeout(reader, DOWNLOAD_STALL_TIMEOUT_MS);
+    } catch (err) {
+      if ((err as any)?.name === "DownloadStallError" || (err as any)?.name === "AbortError") throw err;
+      throw Object.assign(new Error("download network"), {
+        name: "DownloadNetworkError",
+        cause: err,
+      });
+    }
+    const { done, value } = chunk;
     if (done) break;
     if (!value?.length) continue;
     if (input.expectedBytes !== null && received + value.length > input.expectedBytes) {
@@ -1033,8 +1100,16 @@ export async function fetchDownloadBody(input: {
         });
       } catch (err) {
         lastError = err;
+        // Reset/mismatch do corpo (TypeError) e servidor mudo
+        // (AbortError) são suspeita da FONTE: repetir o segmento na
+        // mesma cópia 4x só atrasa a rotação que resolve. Sobe já
+        // p/ o plano externo trocar de fonte. Stall/truncamento
+        // limpo e HTTP transitório retomam o segmento aqui dentro.
+        const sourceSuspect = (err as any)?.name === "DownloadNetworkError" ||
+          (err as any)?.name === "AbortError" ||
+          ((err as any)?.name === "DownloadHttpError" && (err as any)?.status === 401);
         if (input.signal.aborted || failureController.signal.aborted ||
-            !isRetryableDownloadError(err) || attempt >= 3) throw err;
+            sourceSuspect || !isRetryableDownloadError(err) || attempt >= 3) throw err;
         await new Promise((resolve) => setTimeout(resolve, Math.min(4000, 500 * 2 ** attempt)));
       } finally {
         release?.();
@@ -1331,7 +1406,7 @@ export function reconcileInterruptedDownloads(): DownloadHistoryItem[] {
   try {
     const history = getDownloadHistory();
     const activeIds = [...activeDownloads.values()]
-      .filter((d) => d.status === "queued" || d.status === "starting" || d.status === "downloading")
+      .filter((d) => d.status === "queued" || d.status === "retrying" || d.status === "starting" || d.status === "downloading")
       .map((d) => d.id);
     const reconciled = reconcileDownloadItems(history, activeIds, Capacitor.isNativePlatform());
     const changed = reconciled.some((item, i) => item !== history[i]);
@@ -1562,7 +1637,7 @@ function publishActiveDownloads(): void {
   // depois quem espera na fila; concluído/erro por último.
   currentActiveDownload =
     all.find((d) => d.status === "downloading" || d.status === "starting") ||
-    all.find((d) => d.status === "queued" || d.status === "external") ||
+    all.find((d) => d.status === "queued" || d.status === "retrying" || d.status === "external") ||
     all[0] ||
     null;
   try {
@@ -1584,7 +1659,7 @@ export function getActiveDownloads(): ActiveDownload[] {
 export function getFloatingActiveDownload(): ActiveDownload | null {
   const all = [...activeDownloads.values()].filter((d) => !dismissedFloatingDownloads.has(d.id));
   return all.find((d) => d.status === "downloading" || d.status === "starting") ||
-    all.find((d) => d.status === "queued" || d.status === "external") ||
+    all.find((d) => d.status === "queued" || d.status === "retrying" || d.status === "external") ||
     all[0] ||
     null;
 }
@@ -1619,18 +1694,24 @@ function updateActiveDownload(id: string, patch: Partial<ActiveDownload>): void 
 export function startActiveDownloadProgress(
   item: Omit<ActiveDownload, "progress" | "speed" | "status">,
   initialStatus: "queued" | "external" = "queued",
-  options?: { preserveDismissed?: boolean },
+  options?: { preserveDismissed?: boolean; preserveProgress?: boolean },
 ) {
   if (!options?.preserveDismissed) dismissedFloatingDownloads.delete(item.id);
+  // Retry da MESMA cópia: barra não volta a 0 fingindo recomeço — o
+  // parcial em RAM segue reusável e o onProgress confirma. Rotação
+  // p/ outra fonte descarta o parcial: aí 0 é o honesto.
+  const previous = options?.preserveProgress ? activeDownloads.get(item.id) : undefined;
   activeDownloads.set(item.id, {
     ...item,
-    progress: 0,
-    progressKnown: false,
-    bytesReceived: 0,
-    totalBytes: 0,
+    progress: previous?.progress || 0,
+    progressKnown: previous?.progressKnown || false,
+    bytesReceived: previous?.bytesReceived || 0,
+    totalBytes: previous?.totalBytes || 0,
     speed: initialStatus === "external"
       ? "Download iniciado no navegador"
-      : "Aguardando na fila…",
+      : previous
+        ? previous.speed
+        : "Aguardando na fila…",
     status: initialStatus,
   });
   publishActiveDownloads();
@@ -1860,6 +1941,8 @@ export function triggerDirectDownload(
     intentProfileKind?: "adult" | "kids";
     /** Interno: tentativa de retomada após stall (backoff/teto). */
     stallRetryAttempt?: number;
+    /** Interno: retry da mesma cópia preserva a barra (parcial reusável). */
+    preserveDownloadProgress?: boolean;
     /** Cópias/servidores alternativos p/ rotacionar num 502. */
     downloadUrls?: string[];
   }
@@ -2017,7 +2100,10 @@ export function triggerDirectDownload(
       profileId: ownerProfileId,
       isAnime: meta.isAnime,
       audio: meta.audio
-    }, "queued", { preserveDismissed: (meta.stallRetryAttempt || 0) > 0 });
+    }, "queued", {
+      preserveDismissed: (meta.stallRetryAttempt || 0) > 0,
+      preserveProgress: Boolean(meta.preserveDownloadProgress),
+    });
 
     // Cancela eventual download anterior do mesmo item e abre uma
     // geração nova: só ela pode gravar/marcar/apagar este id daqui em
@@ -2067,14 +2153,24 @@ export function triggerDirectDownload(
         attempt,
         currentUrl: url,
         candidateUrls: meta.downloadUrls,
+        bytesReceived: activeDownloadBytes.get(id) || activeDownloads.get(id)?.bytesReceived || 0,
       });
       if (!plan) return false;
-      updateActiveDownload(id, { status: "queued", speed: plan.label });
+      console.warn(
+        `[downloadService] Retomada ${attempt + 1} (${downloadProviderFromUrl(url)}, ` +
+        `${(err as any)?.name || "erro"}${(err as any)?.status ? ` ${(err as any).status}` : ""}, ` +
+        `rotaciona=${plan.rotated}, espera=${plan.delayMs}ms)`,
+      );
+      updateActiveDownload(id, { status: "retrying", speed: plan.label });
       setTimeout(() => {
         if (downloadGenerations.get(id) !== generation) return;
         const active = activeDownloads.get(id);
         if (!active || active.status === "completed" || active.status === "error") return;
-        triggerDirectDownload(plan.url, fileName, { ...meta, stallRetryAttempt: attempt + 1 });
+        triggerDirectDownload(plan.url, fileName, {
+          ...meta,
+          stallRetryAttempt: attempt + 1,
+          preserveDownloadProgress: !plan.rotated,
+        });
       }, plan.delayMs);
       return true;
     };
@@ -2104,7 +2200,8 @@ export function triggerDirectDownload(
           console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
           // Sem conexão p/ confirmar plano não é falha definitiva nem
           // "rede lenta": aguarda e retoma sozinho.
-          if (authorized.code === "NETWORK" && scheduleRetry({ name: "TypeError" })) return;
+          if (authorized.code === "NETWORK" &&
+              scheduleRetry({ name: "TypeError", authorizationNetwork: true })) return;
           if (authorized.code === "DOWNLOAD_AUTH_UNAVAILABLE" &&
               scheduleRetry({ name: "DownloadHttpError", status: 503 })) return;
           markDownloadFailed(downloadAuthorizationErrorLabel(authorized.code));
@@ -2439,7 +2536,7 @@ export async function retryOfflineSubtitle(id: string): Promise<boolean> {
   const item = getDownloadHistory().find((h) => h.id === id);
   if (!item?.hasOfflineBlob || item.downloadState === "incompatible") return false;
   const active = activeDownloads.get(id);
-  if (active && (active.status === "queued" || active.status === "starting" || active.status === "downloading")) {
+  if (active && (active.status === "queued" || active.status === "retrying" || active.status === "starting" || active.status === "downloading")) {
     return false;
   }
   const generation = bumpDownloadGeneration(id);

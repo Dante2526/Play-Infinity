@@ -32,6 +32,8 @@ interface BidirectionalProgressBarProps {
   colorScheme?: "orange" | "blue" | "emerald";
   /** Tamanho total desconhecido: movimento sem % inventado. */
   indeterminate?: boolean;
+  /** Esperando fila/retomada/conexão: nada transfere agora. */
+  waiting?: boolean;
 }
 
 /**
@@ -50,7 +52,8 @@ export function BidirectionalProgressBar({
   showPercentage = true,
   statusText,
   colorScheme = "orange",
-  indeterminate = false
+  indeterminate = false,
+  waiting = false
 }: BidirectionalProgressBarProps) {
   // Limita o progresso entre 0 e 100
   const clampedProgress = Math.min(100, Math.max(0, progress));
@@ -97,7 +100,7 @@ export function BidirectionalProgressBar({
               </span>
             ) : (
               <span className="text-neutral-300 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                <span className={`w-2 h-2 rounded-full ${waiting ? "bg-amber-400" : "bg-emerald-400 animate-ping"}`}></span>
                 <span>{statusText || "Baixando…"}</span>
               </span>
             )}
@@ -161,7 +164,7 @@ export function BidirectionalProgressBar({
           <span>Progresso real da transferência</span>
         </span>
         <span className="font-mono text-neutral-400">
-          {isCompleted ? "Download pronto" : indeterminate ? "Tamanho total não informado" : "Baixando no aparelho"}
+          {isCompleted ? "Download pronto" : waiting ? "Aguardando transferência" : indeterminate ? "Tamanho total não informado" : "Baixando no aparelho"}
         </span>
       </div>
     </div>

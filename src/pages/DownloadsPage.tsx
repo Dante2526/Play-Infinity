@@ -206,6 +206,7 @@ export function DownloadsPage({
   const activeDownloadLabel = (d: ActiveDownload) =>
     d.status === "completed" ? "Finalizado"
     : d.status === "queued" ? "Aguardando na fila"
+    : d.status === "retrying" ? d.speed
     : d.status === "external" ? "Download iniciado no navegador"
     : d.status === "error" ? "Não foi possível baixar"
     : d.status === "starting" ? "Conectando…"
@@ -484,6 +485,7 @@ export function DownloadsPage({
                   {activeDownloadLabel(visibleActiveDownload)}
                 </span>
                 {(visibleActiveDownload.status === "queued" ||
+                  visibleActiveDownload.status === "retrying" ||
                   visibleActiveDownload.status === "starting" ||
                   visibleActiveDownload.status === "downloading") && (
                   <span className="mt-2 flex items-center justify-end gap-1.5">
@@ -520,7 +522,7 @@ export function DownloadsPage({
                     </button>
                   </span>
                 )}
-                {visibleActiveDownload.status !== "external" && visibleActiveDownload.status !== "queued" && (
+                {visibleActiveDownload.status !== "external" && visibleActiveDownload.status !== "queued" && visibleActiveDownload.status !== "retrying" && (
                   <span className="font-mono font-black text-xl text-emerald-400">
                     {Math.round(visibleActiveDownload.progress)}%
                   </span>
@@ -536,6 +538,7 @@ export function DownloadsPage({
               colorScheme="orange"
               showPercentage={visibleActiveDownload.progressKnown !== false}
               indeterminate={visibleActiveDownload.progressKnown === false && visibleActiveDownload.status === "downloading"}
+              waiting={visibleActiveDownload.status === "queued" || visibleActiveDownload.status === "retrying" || visibleActiveDownload.status === "starting"}
               statusText={activeDownloadLabel(visibleActiveDownload)}
             />
           </div>
@@ -881,10 +884,10 @@ export function DownloadsPage({
                       <button
                         onClick={() => handlePlay(item)}
                         className="min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shadow-lg shadow-emerald-600/20"
-                        title="Reproduzir agora"
+                        title={item.hasOfflineBlob ? "Reproduzir offline" : "Assistir online (a cópia offline ainda não está pronta)"}
                       >
                         <Play className="w-3.5 h-3.5" />
-                        <span>Reproduzir</span>
+                        <span>{item.hasOfflineBlob ? "Reproduzir" : "Assistir online"}</span>
                       </button>
 
                       {/* Modo viagem (7): fila offline com validade */}
@@ -931,7 +934,11 @@ export function DownloadsPage({
                           <Download className="w-3.5 h-3.5" />
                         )}
                         <span>{isCurrentlyDownloading
-                          ? "Baixando..."
+                          ? itemActiveDownload?.status === "retrying"
+                            ? "Retomando..."
+                            : itemActiveDownload?.status === "queued"
+                              ? "Na fila..."
+                              : "Baixando..."
                           : item.downloadState === "interrupted" || item.downloadState === "no-space"
                             ? "Baixar novamente"
                             : item.downloadState === "incompatible"
@@ -959,6 +966,7 @@ export function DownloadsPage({
                           <span className="truncate">{itemActiveDownload.speed}</span>
                         </span>
                         {(itemActiveDownload.status === "queued" ||
+                          itemActiveDownload.status === "retrying" ||
                           itemActiveDownload.status === "starting" ||
                           itemActiveDownload.status === "downloading") && (
                           <span className="flex items-center gap-1.5 shrink-0">
@@ -979,6 +987,7 @@ export function DownloadsPage({
                         colorScheme="orange"
                         showPercentage={itemActiveDownload.progressKnown !== false && (itemActiveDownload.status === "downloading" || itemActiveDownload.status === "completed")}
                         indeterminate={itemActiveDownload.progressKnown === false && itemActiveDownload.status === "downloading"}
+                        waiting={itemActiveDownload.status === "queued" || itemActiveDownload.status === "retrying" || itemActiveDownload.status === "starting"}
                         statusText={activeDownloadLabel(itemActiveDownload)}
                       />
                     </div>

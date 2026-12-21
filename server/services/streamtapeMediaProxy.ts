@@ -96,6 +96,35 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         res.status(502).end('StreamTape temporariamente indisponível.'); return;
       }
       if (!upstream || rejectedMedia || framingInvalid) { res.status(502).end('Falha ao conectar ao vídeo do StreamTape.'); return; }
+      // Peek pré-commit (mesmo contrato Saimo/MixDrop download): corpo
+      // que nasce morto (headers ok, EOF/reset sem o 1º byte) vira
+      // renovação/502 HTTP, não TypeError de corpo no cliente.
+      let peekReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let peekFirst: Uint8Array | null = null;
+      if (framing?.ok && upstream.body) {
+        peekReader = upstream.body.getReader();
+        let peekTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const first = await Promise.race([
+            peekReader.read(),
+            new Promise<never>((_resolve, reject) => {
+              peekTimer = setTimeout(() => reject(new Error('peek timeout')), timeoutMs);
+            }),
+          ]);
+          if (!first.done && first.value?.byteLength) peekFirst = first.value;
+        } catch { /* morto no peek */ } finally { clearTimeout(peekTimer); }
+        if (!peekFirst) {
+          try { await peekReader.cancel(); } catch {}
+          options.observe?.(false);
+          if (options.fileId) options.invalidate?.(options.fileId, url, upstream.status);
+          if (attempt === 0 && options.fileId && !disconnected) {
+            const fresh = await options.refresh(options.fileId);
+            if (disconnected) return;
+            if (fresh && allowedMediaUrl(fresh)) { url = fresh; continue; }
+          }
+          res.status(502).end('StreamTape não entregou o arquivo.'); return;
+        }
+      }
       res.status(framing?.ok ? framing.status : upstream.status);
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -126,7 +155,7 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
       // nunca enquanto espera o drain de um cliente lento — mesmo padrão do
       // MixDrop. Com pipe()+timer por 'data', backpressure do celular
       // pausava a origem e o timer matava um stream saudável.
-      const reader = upstream.body.getReader();
+      const reader = peekReader || upstream.body.getReader();
       // Contagem contra o CL prometido (expectedBytes do framing):
       // excedente é cortado e encerra limpo; EOF curto é truncado —
       // destroy (nunca end fingindo corpo completo), observa falha e
@@ -135,8 +164,22 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
       const expectedBytes = framing?.ok ? framing.expectedBytes : null;
       const upstreamStatus = upstream.status;
       let sentBytes = 0;
+      let pendingFirst = peekFirst;
       try {
         while (!disconnected) {
+          if (pendingFirst) {
+            let value = pendingFirst;
+            pendingFirst = null;
+            if (expectedBytes !== null) {
+              const remaining = expectedBytes - sentBytes;
+              if (remaining <= 0) { res.end(); return; }
+              if (value.byteLength > remaining) value = value.subarray(0, remaining);
+            }
+            sentBytes += value.byteLength;
+            if (!res.write(value)) await once(res, 'drain', { signal: client.signal });
+            if (expectedBytes !== null && sentBytes >= expectedBytes) { res.end(); return; }
+            continue;
+          }
           let idleTimer: ReturnType<typeof setTimeout> | undefined;
           let chunk: ReadableStreamReadResult<Uint8Array>;
           try {

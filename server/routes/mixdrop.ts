@@ -1551,7 +1551,7 @@ const router = Router();
         // gzip/br descomprimido pelo fetch mantinha o CL codificado.
         // 200 codificado segue chunked (sem progresso, sem mismatch);
         // 206 inválido é 502 (cliente re-tenta com token fresco).
-        const framing = proxyMediaFraming({
+        let framing = proxyMediaFraming({
           status: upstream.status,
           contentLength: upstream.headers.get("content-length"),
           contentRange: upstream.headers.get("content-range"),
@@ -1562,6 +1562,63 @@ const router = Router();
           try { await upstream.body?.cancel(); } catch {}
           return res.status(502).send("CDN retornou enquadramento inválido");
         }
+        // Peek pré-commit (mesmo contrato Saimo/md-proxy): corpo que
+        // nasce morto (headers 206/CL e EOF/reset sem o 1º byte) NÃO
+        // pode virar destroy pré-headers = reset sem status no cliente
+        // ("conexão interrompida" no byte 0, retry na mesma cópia).
+        // Lê o 1º chunk antes de comprometer headers; morto no peek
+        // renova o token 1x e, persistindo, devolve 502 HTTP honesto
+        // (cliente rotaciona de fonte). Truncado DEPOIS do 1º byte
+        // segue destroy pós-commit, sem fingir corpo completo.
+        const peekFirstChunk = async (body: ReadableStream<Uint8Array>) => {
+          const reader = body.getReader();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const first = await Promise.race([
+              reader.read(),
+              new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error("peek timeout")), 15000);
+              }),
+            ]);
+            if (first.done || !first.value?.byteLength) {
+              try { await reader.cancel(); } catch {}
+              return null;
+            }
+            return { reader, first: first.value };
+          } catch {
+            try { await reader.cancel(); } catch {}
+            return null;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+        let peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>);
+        if (!peeked && !res.writableEnded && await renewOnce()) {
+          try {
+            const retryUpstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+            const retryFraming = retryUpstream.ok ? proxyMediaFraming({
+              status: retryUpstream.status,
+              contentLength: retryUpstream.headers.get("content-length"),
+              contentRange: retryUpstream.headers.get("content-range"),
+              contentEncoding: retryUpstream.headers.get("content-encoding"),
+              requestedRange: typeof req.headers.range === "string" ? req.headers.range : null,
+            }) : null;
+            if (retryFraming?.ok && retryUpstream.body) {
+              upstream = retryUpstream;
+              framing = retryFraming;
+              peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>);
+            } else {
+              try { await retryUpstream.body?.cancel(); } catch {}
+            }
+          } catch { /* cai no 502 abaixo */ }
+        }
+        if (!peeked) {
+          if (mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) mixdropMemoryCache.delete(fileId);
+          res.removeHeader("Content-Length");
+          res.removeHeader("Content-Range");
+          res.removeHeader("Content-Disposition");
+          return res.status(502).send("CDN não entregou o arquivo.");
+        }
         res.status(framing.status);
         res.setHeader("Accept-Ranges", "bytes");
         if (framing.contentLength !== null) {
@@ -1570,8 +1627,15 @@ const router = Router();
         if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
 
         const { Readable } = await import("stream");
-        // @ts-ignore
-        const sourceReadable = Readable.fromWeb(upstream.body);
+        const { reader: peekReader, first: firstChunk } = peeked;
+        const sourceReadable = Readable.from((async function* () {
+          yield Buffer.from(firstChunk);
+          for (;;) {
+            const next = await peekReader.read();
+            if (next.done) return;
+            if (next.value?.byteLength) yield Buffer.from(next.value);
+          }
+        })());
         // Idle-timeout do corpo: o teto de 60s cobre só os headers
         // (clearTimeout acima); CDN que para de mandar bytes sem fechar
         // segurava o download pra sempre. 30s sem chunk do UPSTREAM =
@@ -1580,6 +1644,11 @@ const router = Router();
         // arm-on-data anterior derrubava download saudável em 30s).
         // Erro da origem: 206 destrói (não fingir corpo completo),
         // 200 encerra com end() mesmo sem os bytes prometidos.
+        // Commit explícito (mesmo contrato StreamTape): sem flush,
+        // corpo que nasce truncado destrói o socket antes dos headers
+        // e o cliente vê reset sem status/CL ("conexão interrompida"
+        // no byte 0) em vez do 206 prometido não entregue.
+        if (typeof res.flushHeaders === "function") res.flushHeaders();
         pipeUpstreamToResponse(sourceReadable, res, {
           idleMs: 30000,
           expectedBytes: framing.expectedBytes,
@@ -1589,6 +1658,11 @@ const router = Router();
       } catch (proxyErr: any) {
         clearTimeout(timeoutId);
         console.error("[MixDrop Download Proxy Error]:", proxyErr);
+        // Throw pós-headers não pode virar send() em socket comprometido.
+        if (res.headersSent) { res.destroy(); return; }
+        res.removeHeader("Content-Length");
+        res.removeHeader("Content-Range");
+        res.removeHeader("Content-Disposition");
         return res.status(502).send("Erro no proxy do download.");
       }
     } catch (err: any) {

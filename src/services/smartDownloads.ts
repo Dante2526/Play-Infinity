@@ -319,7 +319,7 @@ async function storageFreeBytes(): Promise<number | null> {
 
 function downloadInProgress(): boolean {
   return getActiveDownloads().some(
-    (active) => active.status === "queued" || active.status === "starting" || active.status === "downloading",
+    (active) => active.status === "queued" || active.status === "retrying" || active.status === "starting" || active.status === "downloading",
   );
 }
 

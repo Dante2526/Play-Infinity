@@ -99,7 +99,7 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
                 ? "Falha ao baixar — tente novamente"
                 : isCompleted
                   ? "Download concluído"
-                  : activeDownload.status === "queued"
+                  : activeDownload.status === "queued" || activeDownload.status === "retrying"
                     ? activeDownload.speed
                     : activeDownload.status === "starting"
                       ? "Conectando…"
@@ -108,6 +108,7 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
                         : "Baixando…"
             }
             indeterminate={!isCompleted && activeDownload.progressKnown === false && activeDownload.status === "downloading"}
+            waiting={activeDownload.status === "queued" || activeDownload.status === "retrying" || activeDownload.status === "starting"}
           />
         </div>
 

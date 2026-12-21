@@ -49,7 +49,7 @@ test('simulação: fechar aviso e abrir downloads não apagam estado nem retry',
 });
 
 test('simulação: retomar/clicar de novo reaproveita; cancelar libera; retry interno continua', () => {
-  for (const status of ['queued', 'starting', 'downloading', 'external']) {
+  for (const status of ['queued', 'retrying', 'starting', 'downloading', 'external']) {
     assert.equal(dl.shouldReuseActiveDownload(status, false), true, status);
     assert.equal(dl.shouldReuseActiveDownload(status, true), false, `retry ${status}`);
   }
@@ -92,7 +92,7 @@ test('rede lenta só com stall provado; queda/servidor têm rótulo próprio e r
   assert.equal(dl.isRetryableDownloadError({ name: 'DownloadHttpError', status: 404 }), false);
   const svc = read('src/services/downloadService.ts');
   // Autorização sem conexão e HTTP transitório retomam, não morrem.
-  assert.match(svc, /authorized\.code === "NETWORK" && scheduleRetry/);
+  assert.match(svc, /authorized\.code === "NETWORK" &&\s*scheduleRetry\(\{ name: "TypeError", authorizationNetwork: true \}\)/);
   assert.match(svc, /if \(scheduleRetry\(err\)\) return;/);
   // Retry preserva o aviso fechado (não ressuscita popup).
   assert.match(svc, /preserveDismissed: \(meta\.stallRetryAttempt \|\| 0\) > 0/);
@@ -107,5 +107,5 @@ test('progresso honesto: sem tamanho declarado não é 0% fingido nem Turbo inve
   assert.match(bar, /indeterminate/);
   const widget = read('src/components/FloatingDownloadWidget.tsx');
   assert.doesNotMatch(widget, /Iniciando transferência direta/);
-  assert.match(widget, /activeDownload\.status === "queued"[\s\S]{0,80}activeDownload\.speed/);
+  assert.match(widget, /activeDownload\.status === "queued" \|\| activeDownload\.status === "retrying"[\s\S]{0,80}activeDownload\.speed/);
 });

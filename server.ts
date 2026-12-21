@@ -407,6 +407,24 @@ process.on("uncaughtException", (err) => {
     skip: isLoopback,
   });
 
+  // CORS do download: no app normal é same-origin, mas shell local
+  // (capacitor://localhost, offline.html) é cross-origin — sem
+  // preflight/ACAO o POST do ticket e o GET com Range morrem em
+  // TypeError antes de qualquer HTTP, e sem Expose-Headers o
+  // Content-Range da sonda é ilegível. Ticket continua exigindo
+  // Bearer+Plus; CORS não libera nada sozinho.
+  app.use(["/api/download", "/api/download-ticket"], (req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Range, Authorization, Content-Type");
+    res.setHeader(
+      "Access-Control-Expose-Headers",
+      "Content-Range, Content-Length, Accept-Ranges, Content-Disposition",
+    );
+    if (req.method === "OPTIONS") return res.status(204).end();
+    return next();
+  });
+
   // Aplica limitação global a todo o servidor
   app.use(globalLimiter);
 

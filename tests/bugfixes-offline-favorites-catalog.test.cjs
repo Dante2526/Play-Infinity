@@ -13,7 +13,7 @@ test('Bug 1 & 5: downloadService aborta downloads ativos, limpa blobs offline e 
   const dl = read('src/services/downloadService.ts');
   assert.match(dl, /activeDownloadControllers = new Map<string, AbortController>\(\)/);
   // União atual inclui fila ("queued") e download externo ("external").
-  assert.match(dl, /export type ActiveDownloadStatus = \"queued\" \| \"starting\" \| \"downloading\" \| \"external\" \| \"completed\" \| \"error\"/);
+  assert.match(dl, /export type ActiveDownloadStatus = \"queued\" \| \"retrying\" \| \"starting\" \| \"downloading\" \| \"external\" \| \"completed\" \| \"error\"/);
   assert.match(dl, /activeCtrl\.abort\(\)/);
   assert.match(dl, /trackPendingBlobDelete\(id, deleteBlob\(id\)\)/);
   assert.match(dl, /trackPendingBlobDelete\("\*", clearAllBlobs\(\)\)/);

@@ -201,7 +201,7 @@ test('download: nome honesto e VTT válido', () => {
 test('fiação download: sem progresso fake, queued/external, VTT junto', () => {
   const src = read('src/services/downloadService.ts');
   assert.doesNotMatch(src, /activeDownloadTimer|totalDuration = 4200|simulação acelerada/);
-  assert.match(src, /"queued" \| "starting" \| "downloading" \| "external"/);
+  assert.match(src, /"queued" \| "retrying" \| "starting" \| "downloading" \| "external"/);
   assert.match(src, /Aguardando na fila/);
   assert.match(src, /Download iniciado no navegador/);
   assert.match(src, /getActiveDownloads/);

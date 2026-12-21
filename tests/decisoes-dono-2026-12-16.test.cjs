@@ -104,7 +104,7 @@ const dl = loadProduction(
 test('8 download: stall/rede retoma com backoff; erro definitivo não', () => {
   assert.equal(dl.isRetryableDownloadError({ name: 'DownloadStallError' }), true);
   assert.equal(dl.isRetryableDownloadError({ name: 'AbortError' }), true);
-  assert.equal(dl.isRetryableDownloadError({ name: 'TypeError' }), true);
+  assert.equal(dl.isRetryableDownloadError({ name: 'DownloadNetworkError' }), true);
   assert.equal(dl.isRetryableDownloadError({ name: 'Error' }), false);
   assert.ok(dl.downloadRetryDelayMs(0) < dl.downloadRetryDelayMs(1));
   assert.equal(dl.downloadRetryDelayMs(99), 60000);
