@@ -153,7 +153,11 @@ export function saimoUpstreamRangeHeader(
   range: string | undefined,
 ): string | undefined {
   if (!range) return undefined;
-  return isHlsSourceUrl(url) ? undefined : range;
+  if (isHlsSourceUrl(url)) return undefined;
+  // Só range único bem-formado atravessa: multi-range/lixo fazia o
+  // upstream responder multipart/416 e o framing rejeitar mídia boa.
+  // Range inválido é ignorado (200 inteiro), nunca repassado cru.
+  return /^bytes=(\d+-\d*|-\d+)$/.test(range.trim()) ? range.trim() : undefined;
 }
 
 /** Peek é manifesto inteiro ou prefixo dele (probe truncado "#", "#EX"…)? */
@@ -456,18 +460,37 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     timer = setTimeout(() => controller.abort(), ms);
   };
   armTimer(12000);
+  // Stream binário em pipe: o close do cliente destrói a origem na hora,
+  // além de abortar o fetch — corpo legado/mock não ligado ao signal (ou
+  // pipe esperando drain) seguia baixando segmento pra ninguém.
+  let activeStream: { destroy?: () => void } | null = null;
   const onClientClose = () => {
     if (!res.writableEnded) {
       clearTimeout(timer);
       controller.abort();
+      try { activeStream?.destroy?.(); } catch {}
     }
   };
   res.once?.("close", onClientClose);
+  // Range do cliente (EXT-X-BYTERANGE/init segment do hls.js) só pra
+  // mídia: manifesto (.m3u8/.txt/embedplayer2) nunca leva Range — o
+  // helper já barra e só deixa range único bem-formado passar. Sem
+  // encaminhar, o upstream devolvia o arquivo inteiro pra um pedido de
+  // pedaço e o player montava o segmento no offset errado.
+  const requestedRange = saimoUpstreamRangeHeader(
+    targetUrl,
+    typeof req.headers.range === "string" ? req.headers.range : undefined,
+  );
 
   try {
     const headers: Record<string, string> = {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      // Sem identity o fetch anuncia gzip/br, o undici descomprime e
+      // CL/CR passam a descrever a representação codificada — framing
+      // abaixo rejeitaria 206 bom e o 200 sairia sem CL confiável.
+      "Accept-Encoding": "identity",
     };
+    if (requestedRange) headers["Range"] = requestedRange;
     if (referer) {
       headers["Referer"] = referer;
       try { headers["Origin"] = new URL(referer).origin; } catch {}
@@ -483,6 +506,14 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
 
     if (!upstream.ok) {
       clearTimeout(timer);
+      // 416 é resposta legítima ao Range (além do EOF): repassa o
+      // Content-Range bytes */total pro player saber o tamanho real.
+      const upstreamCr = upstream.headers.get("content-range") || "";
+      if (upstream.status === 416 && /^bytes \*\/\d+$/.test(upstreamCr.trim())) {
+        res.setHeader("Content-Range", upstreamCr.trim());
+      }
+      try { await upstream.body?.cancel(); } catch {}
+      controller.abort();
       return res.status(upstream.status).send(`Upstream HTTP ${upstream.status}`);
     }
 
@@ -512,6 +543,12 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       const buf = Buffer.from(cappedBytes);
       const head = buf.subarray(0, 512).toString("utf-8").trimStart();
       if (head.startsWith("#EXTM3U")) {
+        // 206 aqui é playlist PARCIAL (Range não vai pra manifesto, mas
+        // upstream quebrado pode fatiar sozinho): reescrever o pedaço
+        // entregaria manifesto truncado como se fosse inteiro.
+        if (upstream.status === 206) {
+          return res.status(502).send("Upstream returned partial playlist");
+        }
         const text = buf.toString("utf-8");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -529,9 +566,26 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       // os bytes EXATOS do buffer: nunca cai no pipe com body já consumido.
       // CT normalizado pela extensão: segmento .ts mascarado de
       // text/plain/image/* sob nosniff quebra o HLS nativo.
-      res.status(upstream.status);
+      // Framing validado igual ao pipe: 206 sem CR/coerência com o
+      // Range pedido (ou CL que o buffer não entregou) é 502, nunca
+      // segmento no offset errado; CL servido é o do buffer real.
+      const bufferedFraming = proxyMediaFraming({
+        status: upstream.status,
+        contentLength: upstream.headers.get("content-length"),
+        contentRange: upstream.headers.get("content-range"),
+        contentEncoding: upstream.headers.get("content-encoding"),
+        requestedRange: requestedRange ?? null,
+      });
+      if (!bufferedFraming.ok || buf.length === 0 ||
+          (bufferedFraming.expectedBytes !== null && bufferedFraming.expectedBytes !== buf.length)) {
+        return res.status(502).send("Upstream segment framing inválido");
+      }
+      res.status(bufferedFraming.status);
       res.setHeader("Content-Type", resolveLiveSegmentContentType(upstream.url || targetUrl, contentType));
       res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Length", String(buf.length));
+      if (bufferedFraming.contentRange) res.setHeader("Content-Range", bufferedFraming.contentRange);
       return res.end(buf);
     }
 
@@ -542,29 +596,56 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       try { if (upstream.body && typeof (upstream.body as any).cancel === "function") await (upstream.body as any).cancel(); } catch {}
       return res.status(502).send("Upstream returned HTML instead of media segment");
     }
-    res.status(upstream.status);
+    // Framing (status/CL/CR/CE) validado ANTES de comprometer headers,
+    // mesmo contrato do MP4 Saimo/MixDrop/StreamTape: 206 com CL total,
+    // sem CR ou em offset diferente do Range pedido é segmento montado
+    // no lugar errado; repassar CL cru de corpo codificado é
+    // ERR_CONTENT_LENGTH_MISMATCH. Inválido/sem corpo = 502 honesto
+    // (antes: status cru sem CL/CR, e body nulo pendurava a resposta).
+    const framing = proxyMediaFraming({
+      status: upstream.status,
+      contentLength: upstream.headers.get("content-length"),
+      contentRange: upstream.headers.get("content-range"),
+      contentEncoding: upstream.headers.get("content-encoding"),
+      requestedRange: requestedRange ?? null,
+    });
+    if (!framing.ok || !upstream.body) {
+      clearTimeout(timer);
+      try { await upstream.body?.cancel(); } catch {}
+      controller.abort();
+      return res.status(502).send("Upstream segment framing inválido");
+    }
+    res.status(framing.status);
     // Segmento mascarado (image/png/text/css) sob nosniff quebra HLS
     // nativo: normaliza pela extensão, preservando .m4s/.aac/.vtt/.key.
     res.setHeader("Content-Type", resolveLiveSegmentContentType(upstream.url || targetUrl, contentType));
     res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Accept-Ranges", "bytes");
+    if (framing.contentLength !== null) {
+      res.setHeader("Content-Length", String(framing.contentLength));
+    }
+    if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
     res.setHeader("Cache-Control", "public, max-age=3600");
     res.setHeader("X-Accel-Buffering", "no");
 
-    if (upstream.body) {
-      const bodyAny = upstream.body as any;
-      const nodeStream = typeof bodyAny.pipe === "function" ? bodyAny : Readable.fromWeb(upstream.body as any);
-      clearTimeout(timer);
-      // Idle só esperando byte do upstream, nunca no drain do cliente
-      // (arm-on-data derrubava segmento com cliente pausado/buffer cheio).
-      pipeUpstreamToResponse(nodeStream, res, {
-        idleMs: 15000,
-        onTimeout: () => controller.abort(),
-      });
-      return;
-    }
+    const bodyAny = upstream.body as any;
+    const nodeStream = typeof bodyAny.pipe === "function" ? bodyAny : Readable.fromWeb(upstream.body as any);
+    activeStream = nodeStream;
     clearTimeout(timer);
+    // Idle só esperando byte do upstream, nunca no drain do cliente
+    // (arm-on-data derrubava segmento com cliente pausado/buffer cheio).
+    // expectedBytes: excedente cortado no prometido, truncado destrói
+    // (nunca end() fingindo segmento completo).
+    pipeUpstreamToResponse(nodeStream, res, {
+      idleMs: 15000,
+      expectedBytes: framing.expectedBytes,
+      onTimeout: () => controller.abort(),
+    });
+    return;
   } catch (err: any) {
     clearTimeout(timer);
+    // Cliente já foi embora (close abortou o fetch): nada a responder.
+    if ((res as any).destroyed || res.writableEnded) return;
     if (err instanceof RedirectBlockedError) {
       if (!res.headersSent) {
         return res.status(err.statusCode).send(err.message);

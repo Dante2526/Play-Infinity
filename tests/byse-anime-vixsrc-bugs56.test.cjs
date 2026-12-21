@@ -20,6 +20,8 @@ const express = require('express');
 const root = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 const nativeFetch = global.fetch;
+// hls-proxy valida DNS (anti-rebinding): stub público p/ o CDN mockado.
+require('node:dns').promises.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
 
 let server;
 let base;

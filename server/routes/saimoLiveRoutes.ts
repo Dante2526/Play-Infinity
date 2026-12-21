@@ -7,7 +7,7 @@
  */
 import { Router, Request, Response } from "express";
 import { getSaimoLiveHlsSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
-import { signProxyUrl } from "../utils/helpers";
+import { createOpaqueProxyToken } from "../utils/helpers";
 import { isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
 
 const router = Router();
@@ -86,10 +86,10 @@ router.get("/api/saimo-source", async (req: Request, res: Response) => {
     });
   }
 
-  const sig = signProxyUrl(source.url);
   const params = new URLSearchParams();
-  params.set("url", source.url);
-  params.set("sig", sig);
+  // Token opaco cifrado: URL upstream com token/credencial fora do
+  // Location e do format=json.
+  params.set("tok", createOpaqueProxyToken(source.url));
   if (source.referer) params.set("referer", source.referer);
   if (source.agente) params.set("agente", source.agente);
 

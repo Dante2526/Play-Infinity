@@ -55,9 +55,9 @@ test('7: troca automática Live barrada com cast ativo (manual/zap fora dela)', 
 test('7: timers de sintonia/stall adiam em pausa/cast em vez de trocar', () => {
   const src = read('src/components/LivePlayerModal.tsx');
   const initial = src.slice(src.indexOf('checkInitialTimeout'));
-  assert.match(initial.slice(0, 500), /if \(userPausedRef\.current \|\| castActiveRef\.current\) \{\s*initialTimeoutServerSwitchTimer = setTimeout\(checkInitialTimeout, 5000\);/);
+  assert.match(initial.slice(0, 500), /if \(userPausedRef\.current \|\| castActiveRef\.current \|\| watchdogHeld\(\)\) \{\s*initialTimeoutServerSwitchTimer = setTimeout\(checkInitialTimeout, 5000\);/);
   const stall = src.slice(src.indexOf('checkBufferStall'));
-  assert.match(stall.slice(0, 500), /if \(userPausedRef\.current \|\| castActiveRef\.current\) \{\s*bufferStallTimer = setTimeout\(checkBufferStall, 5000\);/);
+  assert.match(stall.slice(0, 500), /if \(userPausedRef\.current \|\| castActiveRef\.current \|\| watchdogHeld\(\)\) \{\s*bufferStallTimer = setTimeout\(checkBufferStall, 5000\);/);
   // recovery não religa download local durante cast
   const recovery = src.slice(src.indexOf('const attemptWaitingRecovery'));
   assert.match(recovery.slice(0, 500), /if \(castActiveRef\.current\) return;/);
@@ -106,8 +106,8 @@ test('8: fallback HTML serve <base> da origem e legenda nossa absolutizada', () 
   // legenda /api/... não resolve contra o base do upstream: absolutiza
   // contra a NOSSA origem e só aceita http(s) same-origin (javascript:/
   // data:/origem externa de postMessage recusados) nos dois wrappers.
-  assert.ok((src.match(/new URL\(e\.data\.url, window\.location\.origin\)/g) || []).length >= 2);
-  assert.ok((src.match(/_subUrl\.origin !== window\.location\.origin/g) || []).length >= 2);
+  assert.ok((src.match(/new URL\(e\.data\.url, window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/g) || []).length >= 2);
+  assert.ok((src.match(/_subUrl\.origin !== \(window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/g) || []).length >= 2);
   assert.ok((src.match(/track\.src = _subUrl\.href/g) || []).length >= 2);
   assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });

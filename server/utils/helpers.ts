@@ -128,6 +128,44 @@ export function verifyProxySignature(targetUrl: string, sig: string): boolean {
   }
 }
 
+/**
+ * Token opaco de proxy: URL upstream CIFRADA (AES-256-GCM, chave derivada
+ * do PROXY_SECRET) com expiração embutida. Substitui `url=<credencial>&sig=`
+ * nas URLs que o servidor gera (redirect Xtream/external/saimo, playlist
+ * reescrita do live proxy): a credencial/token do upstream não aparece mais
+ * no Location, no corpo da playlist, no histórico nem em log de acesso.
+ * Stateless (vale entre workers do cluster, mesmo PROXY_SECRET) e à prova
+ * de adulteração (tag GCM). Quem tem o token ainda assiste até expirar —
+ * é capability, igual à assinatura antiga, mas com TTL.
+ */
+const OPAQUE_TOKEN_KEY = crypto.createHash("sha256").update(`pi-opaque-proxy-token:${PROXY_SECRET}`).digest();
+export const OPAQUE_PROXY_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+export function createOpaqueProxyToken(targetUrl: string, ttlMs = OPAQUE_PROXY_TOKEN_TTL_MS): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", OPAQUE_TOKEN_KEY, iv);
+  const plaintext = JSON.stringify({ u: targetUrl, exp: Date.now() + Math.max(1000, ttlMs) });
+  const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return `v1.${Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url")}`;
+}
+
+export function readOpaqueProxyToken(token: unknown): string | null {
+  if (typeof token !== "string" || !token.startsWith("v1.") || token.length > 8192) return null;
+  try {
+    const raw = Buffer.from(token.slice(3), "base64url");
+    if (raw.length < 12 + 16 + 2) return null;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", OPAQUE_TOKEN_KEY, raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    const parsed = JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8"));
+    if (!parsed || typeof parsed.u !== "string" || !Number.isFinite(parsed.exp) || parsed.exp < Date.now()) return null;
+    const u = new URL(parsed.u);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return parsed.u;
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedLiveStreamingDomain(hostname: string): boolean {
   if (!hostname || typeof hostname !== "string") return false;
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").trim();
@@ -255,48 +293,49 @@ async function isPrivateOrLocalHost(hostname: string): Promise<boolean> {
   const host = hostname.toLowerCase().replace(/^[\[\s]+|[\]\s]+$/g, "").trim();
 
   // 1. Verificações rápidas textuais de loopback e intranet
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0") return true;
-  if (!host.includes(".")) return true; // Nomes curtos de intranet sem TLD
-  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(host)) return true;
-  if (/^169\.254\./.test(host) || host.includes("metadata.google") || host.includes("metadata.aws") || host.includes("metadata.azure")) return true;
+  const bareHost = host.replace(/\.+$/, "");
+  if (bareHost === "localhost" || bareHost.endsWith(".localhost") || bareHost === "127.0.0.1" || bareHost === "::1" || bareHost === "0.0.0.0") return true;
+  if (!bareHost.includes(".")) return true; // Nomes curtos de intranet sem TLD
+  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(bareHost)) return true;
+  if (/^169\.254\./.test(bareHost) || bareHost.includes("metadata.google") || bareHost.includes("metadata.aws") || bareHost.includes("metadata.azure")) return true;
 
   // 2. Notações alternativas de IP (hexadecimal 0x7f.1, octal 0177.0.0.1, inteiro 2130706433)
-  if (/^0x[0-9a-f]+(\.[0-9a-f]+)*$/i.test(host) || /^[0-9]+$/.test(host) || /^0[0-7]+(\.[0-7]+)*$/.test(host)) {
+  if (/^0x[0-9a-f]+(\.[0-9a-f]+)*$/i.test(bareHost) || /^[0-9]+$/.test(bareHost) || /^0[0-7]+(\.[0-7]+)*$/.test(bareHost)) {
     return true;
   }
 
   // 3. Se for IP puro válido (IPv4 ou IPv6), valida sem precisar de DNS
-  if (net.isIP(host)) {
-    return isPrivateOrLocalIpAddress(host);
+  if (net.isIP(bareHost)) {
+    return isPrivateOrLocalIpAddress(bareHost);
   }
 
   // 4. Cache em memória de resolução DNS
-  const cached = dnsResolutionCache.get(host);
+  const cached = dnsResolutionCache.get(bareHost);
   if (cached && cached.expires > Date.now()) {
     return cached.isPrivate;
   }
 
   // 5. Resolução ativa de DNS (consulta tanto registros A quanto AAAA)
   try {
-    const addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
+    const addresses = await dns.promises.lookup(bareHost, { all: true, verbatim: true });
     if (!addresses || addresses.length === 0) {
-      setDnsCache(host, true);
+      setDnsCache(bareHost, true);
       return true;
     }
 
     for (const record of addresses) {
       if (isPrivateOrLocalIpAddress(record.address)) {
-        setDnsCache(host, true);
+        setDnsCache(bareHost, true);
         return true;
       }
     }
 
     // Todos os IPs resolvidos são públicos e válidos
-    setDnsCache(host, false);
+    setDnsCache(bareHost, false);
     return false;
   } catch (err) {
     // Domínio inexistente ou falha na resolução -> bloqueia
-    setDnsCache(host, true);
+    setDnsCache(bareHost, true);
     return true;
   }
 }
@@ -308,21 +347,22 @@ function isPrivateOrLocalIp(hostname: string): boolean {
   if (!hostname || typeof hostname !== "string") return true;
   const host = hostname.toLowerCase().replace(/^[\[\s]+|[\]\s]+$/g, "").trim();
 
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0") return true;
-  if (!host.includes(".")) return true;
-  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(host)) return true;
-  if (/^169\.254\./.test(host) || host.includes("metadata.google") || host.includes("metadata.aws") || host.includes("metadata.azure")) return true;
+  const bareHost = host.replace(/\.+$/, "");
+  if (bareHost === "localhost" || bareHost.endsWith(".localhost") || bareHost === "127.0.0.1" || bareHost === "::1" || bareHost === "0.0.0.0") return true;
+  if (!bareHost.includes(".")) return true;
+  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(bareHost)) return true;
+  if (/^169\.254\./.test(bareHost) || bareHost.includes("metadata.google") || bareHost.includes("metadata.aws") || bareHost.includes("metadata.azure")) return true;
 
   // Notações hex/octal/decimal
-  if (/^0x[0-9a-f]+(\.[0-9a-f]+)*$/i.test(host) || /^[0-9]+$/.test(host) || /^0[0-7]+(\.[0-7]+)*$/.test(host)) {
+  if (/^0x[0-9a-f]+(\.[0-9a-f]+)*$/i.test(bareHost) || /^[0-9]+$/.test(bareHost) || /^0[0-7]+(\.[0-7]+)*$/.test(bareHost)) {
     return true;
   }
 
-  if (net.isIP(host)) {
-    return isPrivateOrLocalIpAddress(host);
+  if (net.isIP(bareHost)) {
+    return isPrivateOrLocalIpAddress(bareHost);
   }
 
-  const cached = dnsResolutionCache.get(host);
+  const cached = dnsResolutionCache.get(bareHost);
   if (cached && cached.expires > Date.now()) {
     return cached.isPrivate;
   }
@@ -345,6 +385,9 @@ function validateSafeUrl(rawUrl: string, customAllowed = ALLOWED_STREAMING_DOMAI
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { valid: false, error: "Protocolo inválido. Apenas HTTP e HTTPS são permitidos." };
   }
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: "URL com credencial embutida não permitida." };
+  }
 
   const hostname = parsed.hostname.toLowerCase();
   if (isPrivateOrLocalIp(hostname)) {
@@ -358,7 +401,7 @@ function validateSafeUrl(rawUrl: string, customAllowed = ALLOWED_STREAMING_DOMAI
     });
 
     if (!isDomainAllowed) {
-      const isKnownVideoCdn = /\.(qzz\.io|akamaihd\.net|cloudfront\.net|fastly\.net|m3u8)$/i.test(hostname);
+      const isKnownVideoCdn = /\.(qzz\.io|akamaihd\.net|cloudfront\.net|fastly\.net)$/i.test(hostname);
       if (!isKnownVideoCdn) {
         return { valid: false, error: `Domínio '${hostname}' não autorizado na lista segura.` };
       }
@@ -386,6 +429,9 @@ async function validateSafeUrlAsync(rawUrl: string, customAllowed = ALLOWED_STRE
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { valid: false, error: "Protocolo inválido. Apenas HTTP e HTTPS são permitidos." };
   }
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: "URL com credencial embutida não permitida." };
+  }
 
   const hostname = parsed.hostname.toLowerCase();
   if (await isPrivateOrLocalHost(hostname)) {
@@ -399,7 +445,7 @@ async function validateSafeUrlAsync(rawUrl: string, customAllowed = ALLOWED_STRE
     });
 
     if (!isDomainAllowed) {
-      const isKnownVideoCdn = /\.(qzz\.io|akamaihd\.net|cloudfront\.net|fastly\.net|m3u8)$/i.test(hostname);
+      const isKnownVideoCdn = /\.(qzz\.io|akamaihd\.net|cloudfront\.net|fastly\.net)$/i.test(hostname);
       if (!isKnownVideoCdn) {
         return { valid: false, error: `Domínio '${hostname}' não autorizado na lista segura.` };
       }

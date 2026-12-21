@@ -241,7 +241,7 @@ test('9: SET_SUBTITLE_URL só aceita same-origin http(s) em todos os wrappers', 
   ]) {
     const src = read(rel);
     const handlers = (src.match(/type === 'SET_SUBTITLE_URL'/g) || []).length;
-    const validations = (src.match(/_subUrl\.origin !== window\.location\.origin/g) || []).length;
+    const validations = (src.match(/_subUrl\.origin !== \(window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)|_subUrl\.origin !== window\.location\.origin/g) || []).length;
     assert.ok(handlers >= 1 && validations >= handlers, `${rel}: ${validations}/${handlers} validados`);
     assert.ok(!src.includes('track.src = e.data.url'), `${rel}: src cru removido`);
   }

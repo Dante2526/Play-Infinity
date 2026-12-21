@@ -500,6 +500,17 @@ export function VideoPlayerModal({
   // audível espera o 'seeked' (sem piscar frame/áudio do 0:00).
   const offlineResumeSeekPendingRef = useRef<boolean>(false);
   const offlinePlayAfterSeekRef = useRef<boolean>(false);
+  // Seek do usuário (SEEK/SEEK_RELATIVE/SKIP_INTRO) recebido ANTES do
+  // loadedmetadata do <video> offline: aplicar currentTime na hora
+  // calculava o relativo a partir do 0:00 e o resumeTarget do
+  // loadedmetadata/status sobrescrevia o destino. Fica enfileirado
+  // (absoluto, ou delta sobre o alvo de retomada) e pousa no metadata,
+  // vencendo a retomada. Limpo na troca de fonte (cleanup da ponte).
+  const offlinePendingSeekRef = useRef<{
+    targetSec: number | null;
+    deltaSec: number;
+    skipIntro: boolean;
+  } | null>(null);
 
   // Fullscreen & Widescreen state tracking
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -2762,27 +2773,25 @@ export function VideoPlayerModal({
           expiresAtMs: null,
         };
       }
-      if (isOfflineMediaRef.current) return;
-      if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
-        const pausedMs = Date.now() - pausedAtRef.current;
-        armResumeWatchdogRef.current(pausedMs);
-        // PLAY de qualquer superfície (PiP/MediaSession/teclado/voz)
-        // com fonte fria força renovação já — não espera o tick.
-        if (isLongPause(resumeIdentityRef.current.selectedServerKey, pausedMs) &&
-            !resumeRef.current.renewedOk) {
-          void renewWhilePausedRef.current(true);
-        }
-      }
       // Seek pela skin: pending com origem = última confirmada (encadeado
       // mantém a origem); destino otimista não vira lastKnown. Seek p/
       // trás registra já p/ ended tardio do ponto antigo ser descartado.
-      if (type === "SEEK_ABSOLUTE" || type === "SEEK" || type === "SEEK_RELATIVE" || type === "SKIP_INTRO") {
-        const target = isFiniteSec(event.data.time) ? event.data.time
+      // Vale TAMBÉM offline: sem o registro, o ramo de metadata do status
+      // (target>2 exige !pendingSeek; target<=2 nem isso) postava a
+      // retomada por cima do seek do usuário feito antes do
+      // loadedmetadata. A retomada interna vai marcada
+      // (piInternalResume) e não se registra como seek do usuário.
+      if ((type === "SEEK_ABSOLUTE" || type === "SEEK" || type === "SEEK_RELATIVE" || type === "SKIP_INTRO")
+          && !event.data.piInternalResume) {
+        const rawTarget = isFiniteSec(event.data.time) ? event.data.time
           : isFiniteSec(event.data.targetTime) ? event.data.targetTime
           : isFiniteSec(event.data.seconds)
             ? (pendingSeekRef.current?.targetSec ?? lastKnownTimeRef.current) + event.data.seconds
             : null;
-        if (target !== null && target >= 0) {
+        // Clamp, não descarte: voltar -10s com menos de 10s tocados é
+        // seek p/ 0 (sem registro, a retomada sobrescrevia o 0).
+        const target = rawTarget === null ? null : Math.max(0, rawTarget);
+        if (target !== null) {
           pendingSeekRef.current = nextPendingSeek(pendingSeekRef.current, {
             originSec: lastKnownTimeRef.current,
             targetSec: target,
@@ -2795,6 +2804,17 @@ export function VideoPlayerModal({
             lastSeekBackRef.current = { at: Date.now(), remainingSec: Math.max(0, duration - target) };
             handledEndedKeyRef.current = "";
           }
+        }
+      }
+      if (isOfflineMediaRef.current) return;
+      if ((type === "PLAY" || type === "TOGGLE_PLAY") && pausedAtRef.current) {
+        const pausedMs = Date.now() - pausedAtRef.current;
+        armResumeWatchdogRef.current(pausedMs);
+        // PLAY de qualquer superfície (PiP/MediaSession/teclado/voz)
+        // com fonte fria força renovação já — não espera o tick.
+        if (isLongPause(resumeIdentityRef.current.selectedServerKey, pausedMs) &&
+            !resumeRef.current.renewedOk) {
+          void renewWhilePausedRef.current(true);
         }
       }
     };
@@ -3686,7 +3706,7 @@ export function VideoPlayerModal({
             hasSeekedInitialTimeRef.current = true;
             lastKnownTimeRef.current = target;
             if (isOfflineMediaRef.current) {
-              window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+              window.postMessage({ type: "SEEK_ABSOLUTE", time: target, piInternalResume: true }, "*");
               // Segurança: 'seeked' que nunca vem (seek p/ posição já
               // atual, arquivo estranho) não prende PLAY/TOGGLE_PLAY no
               // pending pra sempre — mesmo teto do onLoadedMetadata.
@@ -3716,7 +3736,7 @@ export function VideoPlayerModal({
             if (isOfflineMediaRef.current) {
               offlineResumeSeekPendingRef.current = false;
               offlinePlayAfterSeekRef.current = false;
-              window.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
+              window.postMessage({ type: "SEEK_ABSOLUTE", time: target, piInternalResume: true }, "*");
             } else if (!urlAlreadyCarriesTime) {
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: target }, "*");
               iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: target }, "*");
@@ -3855,7 +3875,7 @@ export function VideoPlayerModal({
                 selectedServerKey, activeIframeUrlRef.current, lastKnownTimeRef.current);
               try {
                 if (isOfflineMediaRef.current) {
-                  window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
+                  window.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current, piInternalResume: true }, "*");
                 } else if (!urlAlreadyCarriesTime) {
                   iframeRef.current?.contentWindow?.postMessage({ type: "SEEK", targetTime: lastKnownTimeRef.current }, "*");
                   iframeRef.current?.contentWindow?.postMessage({ type: "SEEK_ABSOLUTE", time: lastKnownTimeRef.current }, "*");
@@ -4110,6 +4130,80 @@ export function VideoPlayerModal({
     /^https?:\/\/localhost\/_capacitor_file_\//.test(activeIframeUrl)
   );
 
+  // Play pós-seek offline com o mesmo fallback do onLoadedMetadata:
+  // autoplay com som bloqueado vira mudo avisado; nem mudo, capa de
+  // gesto. AbortError de pause/seek não muta nem pede gesto.
+  const playOfflineVideo = (vid: HTMLVideoElement) => {
+    vid.play().catch((err) => {
+      if (err?.name !== "NotAllowedError") return;
+      vid.muted = true;
+      vid.play().then(() => {
+        try {
+          window.dispatchEvent(new MessageEvent("message", { data: { type: "WATCHPLAY_AUTOPLAY_MUTED" }, origin: window.location.origin, source: window }));
+        } catch {}
+      }).catch((err2) => {
+        if (err2?.name === "NotAllowedError") setAwaitingGesture(true);
+      });
+    });
+  };
+
+  // Aplica o seek enfileirado antes do loadedmetadata (ver
+  // offlinePendingSeekRef). Chamado pelos DOIS loadedmetadata (JSX e
+  // ponte) — quem chegar primeiro consome a fila; o outro vê null.
+  // Delta pousa sobre o alvo de retomada (fria recua/concluída zera/
+  // proporcional), nunca sobre o 0:00 cru. Retorna true se consumiu:
+  // o chamador não aplica resumeTarget nem autoplay por cima.
+  const applyOfflinePendingSeek = (vid: HTMLVideoElement | null): boolean => {
+    const queued = offlinePendingSeekRef.current;
+    if (!queued || !vid) return false;
+    const dur = vid.duration;
+    if (!isFinite(dur) || dur <= 0) return false;
+    offlinePendingSeekRef.current = null;
+    const resumePlan = resumePlanRef.current;
+    const { targetSec: resumeTarget } = resolveResumeTarget({
+      savedTimeSec: resumePlan ? resumePlan.savedTimeSec : lastKnownTimeRef.current,
+      savedDurationSec: resumePlan?.savedDurationSec ?? null,
+      actualDurationSec: dur,
+      cold: resumePlan?.cold ?? false,
+    });
+    let finalSec = queued.targetSec ?? resumeTarget + queued.deltaSec;
+    finalSec = Math.min(Math.max(0, finalSec), dur);
+    if (queued.skipIntro) finalSec = Math.min(finalSec, Math.max(0, dur - 5));
+    // Seek do usuário vence a retomada em todas as superfícies: o
+    // ramo de playback confirmado não re-seeka p/ lastKnown e o
+    // pendingSeek registrado no intent aponta p/ o destino real
+    // (o relativo foi estimado sem duração/alvo frio).
+    hasSeekedInitialTimeRef.current = true;
+    if (pendingSeekRef.current) {
+      pendingSeekRef.current = { ...pendingSeekRef.current, targetSec: finalSec };
+    }
+    if (Math.abs((vid.currentTime || 0) - finalSec) <= 0.5) {
+      // Já está no destino: sem seek, nenhum 'seeked' vem p/ liberar
+      // o pending — limpa e toca (respeitando pausa intencional).
+      offlineResumeSeekPendingRef.current = false;
+      offlinePlayAfterSeekRef.current = false;
+      if (vid.paused && !hasIntentionalPause()) playOfflineVideo(vid);
+      return true;
+    }
+    offlineResumeSeekPendingRef.current = true;
+    offlinePlayAfterSeekRef.current = !hasIntentionalPause();
+    try { vid.pause(); } catch {}
+    try { vid.currentTime = finalSec; } catch {}
+    // Segurança: 'seeked' que nunca vem não prende na capa (mesmo
+    // teto dos outros caminhos de seek offline).
+    const seekEpoch = transitionEpochRef.current;
+    window.setTimeout(() => {
+      if (transitionEpochRef.current !== seekEpoch) return;
+      if (!offlineResumeSeekPendingRef.current) return;
+      offlineResumeSeekPendingRef.current = false;
+      if (offlinePlayAfterSeekRef.current) {
+        offlinePlayAfterSeekRef.current = false;
+        playOfflineVideo(vid);
+      }
+    }, 3000);
+    return true;
+  };
+
   useEffect(() => {
     if (!isOfflineMediaUrl) {
       isOfflineMediaRef.current = false;
@@ -4161,7 +4255,7 @@ export function VideoPlayerModal({
       try {
         switch (cmd.type) {
           case "PLAY":
-            if (offlineResumeSeekPendingRef.current) {
+            if (offlineResumeSeekPendingRef.current || offlinePendingSeekRef.current) {
               offlinePlayAfterSeekRef.current = true;
               sendLocalStatus();
             } else {
@@ -4178,7 +4272,7 @@ export function VideoPlayerModal({
             sendLocalStatus();
             break;
           case "TOGGLE_PLAY":
-            if (offlineResumeSeekPendingRef.current) {
+            if (offlineResumeSeekPendingRef.current || offlinePendingSeekRef.current) {
               // Alterna a intenção agendada (mesmo contrato do player
               // nativo remoto): forçar true fazia o toque p/ pausar
               // durante a retomada tocar mesmo assim no 'seeked'.
@@ -4195,11 +4289,46 @@ export function VideoPlayerModal({
           case "SEEK":
           case "SEEK_ABSOLUTE":
           case "SEEK_RELATIVE": {
-            let t = [cmd.time, cmd.targetTime].find(
+            // Retomada interna não sobrescreve seek do usuário
+            // (enfileirado pré-metadata ou pendente de confirmação) e
+            // pré-metadata ela é redundante: o loadedmetadata aplica
+            // o resumeTarget. Sem isso, o ramo target<=2 do status
+            // seekava p/ 0 por cima do destino escolhido.
+            if (cmd.piInternalResume && (offlinePendingSeekRef.current
+                || pendingSeekRef.current || video.readyState < 1)) {
+              sendLocalStatus();
+              break;
+            }
+            const absolute = [cmd.time, cmd.targetTime].find(
               (v) => typeof v === "number" && isFinite(v),
             );
-            if (t === undefined && typeof cmd.seconds === "number" && isFinite(cmd.seconds)) {
-              t = video.currentTime + cmd.seconds;
+            const delta = absolute === undefined
+              && typeof cmd.seconds === "number" && isFinite(cmd.seconds)
+              ? cmd.seconds : null;
+            if (absolute === undefined && delta === null) break;
+            // Sem metadados (readyState/duração): enfileira. Aplicar
+            // agora calculava o relativo do 0:00 e o resumeTarget do
+            // loadedmetadata sobrescrevia o absoluto.
+            if (video.readyState < 1 || !isFinite(video.duration) || video.duration <= 0) {
+              const queued = offlinePendingSeekRef.current
+                ?? { targetSec: null, deltaSec: 0, skipIntro: false };
+              if (absolute !== undefined) {
+                queued.targetSec = Math.max(0, absolute);
+                queued.deltaSec = 0;
+                queued.skipIntro = false;
+              } else if (queued.targetSec !== null) {
+                queued.targetSec = Math.max(0, queued.targetSec + (delta ?? 0));
+              } else {
+                queued.deltaSec += delta ?? 0;
+              }
+              offlinePendingSeekRef.current = queued;
+              sendLocalStatus();
+              break;
+            }
+            offlinePendingSeekRef.current = null;
+            let t = absolute;
+            if (t === undefined && delta !== null) {
+              t = video.currentTime + delta;
             }
             if (typeof t === "number" && isFinite(t)) {
               // Clamp, não descarte: voltar -10s com menos de 10s
@@ -4226,6 +4355,20 @@ export function VideoPlayerModal({
           }
           case "SKIP_INTRO": {
             const sec = typeof cmd.seconds === "number" && isFinite(cmd.seconds) ? cmd.seconds : 40;
+            if (video.readyState < 1 || !isFinite(video.duration) || video.duration <= 0) {
+              const queued = offlinePendingSeekRef.current
+                ?? { targetSec: null, deltaSec: 0, skipIntro: false };
+              if (queued.targetSec !== null) {
+                queued.targetSec = Math.max(0, queued.targetSec + sec);
+              } else {
+                queued.deltaSec += sec;
+              }
+              queued.skipIntro = true;
+              offlinePendingSeekRef.current = queued;
+              sendLocalStatus();
+              break;
+            }
+            offlinePendingSeekRef.current = null;
             const dur = video.duration;
             video.currentTime = Math.max(0, Math.min(
               video.currentTime + sec,
@@ -4283,7 +4426,10 @@ export function VideoPlayerModal({
       }
       dispatchLocal({ type: "WATCHPLAY_ERROR", reason: "local_video_error" });
     };
-    const onLoadedMetadataEv = () => sendLocalStatus();
+    const onLoadedMetadataEv = () => {
+      applyOfflinePendingSeek(video);
+      sendLocalStatus();
+    };
 
     video.addEventListener("timeupdate", onTimeUpdate);
     video.addEventListener("play", onPlayEv);
@@ -4313,6 +4459,7 @@ export function VideoPlayerModal({
       clearInterval(statusInterval);
       offlineResumeSeekPendingRef.current = false;
       offlinePlayAfterSeekRef.current = false;
+      offlinePendingSeekRef.current = null;
     };
   }, [isOfflineMediaUrl, activeIframeUrl]);
 
@@ -5336,6 +5483,10 @@ export function VideoPlayerModal({
                   onLoadedMetadata={(e) => {
                     setPlayerSkinReady(true);
                     const vid = e.currentTarget;
+                    // Seek do usuário antes do metadata vence a
+                    // retomada: consome a fila e não seeka/toca por
+                    // cima (o 'seeked'/teto de 3s libera o play).
+                    if (applyOfflinePendingSeek(vid)) return;
                     // Seek de retomada ANTES de revelar/play audível:
                     // pausa, seeka sob a capa e só toca no 'seeked'.
                     // Alvo pelo MESMO resolveResumeTarget do status (não a
@@ -5423,6 +5574,20 @@ export function VideoPlayerModal({
                   }}
                 />
               ) : (
+                // Sem sandbox (validado 2026-12-21): watchplayer/myembed
+                // são HTML de terceiro servido same-origin e dependem
+                // disso — HOME_URL/API via window.location.origin
+                // (opaca viraria "null/api/..."), localStorage/
+                // sessionStorage (SecurityError em origem opaca),
+                // legenda recusada pelo check _subUrl.origin !==
+                // location.origin e HLS via XHR sem ACAO p/ origem
+                // opaca. postMessage sobreviveria (isTrustedPlayerEvent
+                // e a skin aceitam origin "null" + source === iframe),
+                // e autoplay/fullscreen/PiP já vão no allow abaixo
+                // (presentation entraria como allow-presentation), mas
+                // ligar sandbox sem allow-same-origin exige antes shim
+                // de storage + origem real nos wrappers do servidor
+                // (padrão do embed-player do Live) e teste em aparelho.
                 <iframe
                   key={`${activeIframeUrl}-${transitionEpochRef.current}`}
                   ref={iframeRef}

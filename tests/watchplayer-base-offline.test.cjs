@@ -135,10 +135,10 @@ test('1: rewrites de HOME_URL geram URL absoluta (código real da rota)', () => 
       + ' $.post(HOME_URL + "/api/extra", {});',
   });
   vm.runInContext(lines.join('\n'), context);
-  assert.ok(context.html.includes("var HOME_URL = window.location.origin + '/api/watchplay-proxy';"), context.html);
-  assert.ok(context.html.includes('${window.location.origin}/api/watchplay-proxy-api'), context.html);
-  assert.ok(context.html.includes("window.location.origin + '/api/watchplay-proxy-api'"), context.html);
-  assert.ok(context.html.includes('window.location.origin + "/api/watchplay-proxy-api/extra"'), context.html);
+  assert.ok(context.html.includes("var HOME_URL = (window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watchplay-proxy';"), context.html);
+  assert.ok(context.html.includes('${window.__PI_OWN_ORIGIN__ || window.location.origin}/api/watchplay-proxy-api'), context.html);
+  assert.ok(context.html.includes("(window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watchplay-proxy-api'"), context.html);
+  assert.ok(context.html.includes('(window.__PI_OWN_ORIGIN__ || window.location.origin) + "/api/watchplay-proxy-api/extra"'), context.html);
   assert.ok(!context.html.includes("HOME_URL = '/api/watchplay-proxy'"), context.html);
 });
 
@@ -165,12 +165,12 @@ test('1: token embutido no HTML final absoluto; ?u= injetado intacto', () => {
   const context = makeContext({
     requestOrigin: ORIGIN,
     html: 'url:"/api/watch-hls?tok=abc" src=\'/api/watch-hls?tok=def\''
-      + " x = window.location.origin + '/api/watch-hls?u=' + y;",
+      + " x = (window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watch-hls?u=' + y;",
   });
   vm.runInContext(line, context);
   assert.ok(context.html.includes(`url:"${ORIGIN}/api/watch-hls?tok=abc"`), context.html);
   assert.ok(context.html.includes(`src='${ORIGIN}/api/watch-hls?tok=def'`), context.html);
-  assert.ok(context.html.includes("window.location.origin + '/api/watch-hls?u='"), context.html);
+  assert.ok(context.html.includes("(window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watch-hls?u='"), context.html);
   assert.ok(!context.html.includes(`${ORIGIN}${ORIGIN}`), context.html);
 });
 
@@ -182,8 +182,8 @@ test('1: irmãos — guarda fetch/XHR, opção de player e legenda', () => {
   assert.match(src, /if \(resumeT > 2\) choiceTarget \+= '&t=' \+ resumeT;/);
   // Legenda relativa à raiz absolutiza contra a NOSSA origem e só
   // aceita http(s) same-origin (javascript:/data:/externa recusadas).
-  assert.match(src, /new URL\(e\.data\.url, window\.location\.origin\)/);
-  assert.match(src, /_subUrl\.protocol !== 'https:' && _subUrl\.protocol !== 'http:'\) \|\| _subUrl\.origin !== window\.location\.origin\) return;/);
+  assert.match(src, /new URL\(e\.data\.url, window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/);
+  assert.match(src, /_subUrl\.protocol !== 'https:' && _subUrl\.protocol !== 'http:'\) \|\| _subUrl\.origin !== \(window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)\) return;/);
   assert.match(src, /track\.src = _subUrl\.href;/);
   assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });

@@ -81,6 +81,7 @@ before(async () => {
           export const isPrivateOrLocalHost = async (h) => h === '127.0.0.1' || h === 'localhost';
           export const isPrivateOrLocalIp = () => false;
           export const validateSafeUrl = () => ({ valid: false });
+          export const validateSafeUrlAsync = async () => ({ valid: false });
           export const signProxyUrl = () => 'sig';
           export const verifyProxySignature = () => false;
           export const isSuperflixDetected = () => false;

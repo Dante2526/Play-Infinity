@@ -116,8 +116,11 @@ export async function requireAdminAuth(req: Request, res: Response, next: NextFu
   const masterAdmins = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
   const isMasterAdmin = decodedUser.email && masterAdmins.includes(decodedUser.email.toLowerCase());
 
-  // 3. Validar se o usuário possui email verificado e a claim de administrador
-  if (!isMasterAdmin && (!decodedUser.emailVerified || !decodedUser.isAdmin)) {
+  // 3. E-mail verificado é obrigatório p/ TODOS, inclusive master:
+  // conta criada com o e-mail de um admin sem provar posse não ganha
+  // admin (mesma regra de serverBlocks/downloadAccess/playbackLeases).
+  // Privilégio: master (allowlist) OU claim admin.
+  if (!decodedUser.emailVerified || (!isMasterAdmin && !decodedUser.isAdmin)) {
     res.status(403).json({
       success: false,
       error: "Acesso negado: Requer e-mail verificado e privilégios de administrador."

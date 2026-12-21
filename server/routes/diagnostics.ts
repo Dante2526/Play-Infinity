@@ -3,10 +3,10 @@ import axios from "axios";
 import os from "os";
 import * as cheerio from "cheerio";
 import rateLimit from "express-rate-limit";
-import { validateSafeUrl, isSuperflixDetected } from "../utils/helpers";
+import { validateSafeUrlAsync, isSuperflixDetected } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { animeDirectStreamCache, vixsrcStreamCache } from "../utils/caches";
-import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { readJsonWithCap, readTextWithCap, fetchWithValidatedRedirects } from "../utils/httpSecurity";
 import { classifyVipLang, selectPlayerflixOptions } from "../services/playbackHealth";
 
 const router = Router();
@@ -31,7 +31,7 @@ const speedtestLimiter = rateLimit({
   router.get("/api/extract-player", async (req, res) => {
     const targetUrl = req.query.url as string;
 
-    const validation = validateSafeUrl(targetUrl);
+    const validation = await validateSafeUrlAsync(targetUrl);
     if (!validation.valid) {
       return res.status(403).json({ success: false, error: validation.error });
     }
@@ -44,7 +44,8 @@ const speedtestLimiter = rateLimit({
       console.log(`[Extrator] Buscando player de: ${targetUrl}`);
       const extractDeadlineAt = Date.now() + EXTRACT_PLAYER_DEADLINE_MS;
 
-      const response = await fetch(targetUrl, { signal: AbortSignal.timeout(lookupStageTimeoutMs(extractDeadlineAt, 15000)),
+      const response = await fetchWithValidatedRedirects(targetUrl, { signal: AbortSignal.timeout(lookupStageTimeoutMs(extractDeadlineAt, 15000)),
+        validateUrl: async (u) => (await validateSafeUrlAsync(u.href)).valid && !isServerBlacklisted(u.href),
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -52,7 +53,6 @@ const speedtestLimiter = rateLimit({
           "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
           Referer: new URL(targetUrl).origin,
         },
-        redirect: "follow",
       });
 
       if (!response.ok) {
@@ -212,14 +212,15 @@ const speedtestLimiter = rateLimit({
   // API 2: Endpoint para receber novos episódios instantaneamente (Webhook Autenticado e Seguro)
   router.get("/api/player-diagnostics", async (req, res) => {
     const testUrl = (req.query.url as string) || "https://v2.watchplay.shop/tvshow/66732/1/1";
-    const validation = validateSafeUrl(testUrl);
+    const validation = await validateSafeUrlAsync(testUrl);
     if (!validation.valid) {
       return res.status(403).json({ success: false, url: testUrl, error: validation.error });
     }
 
     try {
       const startTime = Date.now();
-      const headRes = await fetch(testUrl, { signal: AbortSignal.timeout(15000),
+      const headRes = await fetchWithValidatedRedirects(testUrl, { signal: AbortSignal.timeout(15000),
+        validateUrl: async (u) => (await validateSafeUrlAsync(u.href)).valid,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           "Referer": new URL(testUrl).origin,

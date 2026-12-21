@@ -108,12 +108,21 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
           const first = await Promise.race([
             peekReader.read(),
             new Promise<never>((_resolve, reject) => {
-              peekTimer = setTimeout(() => reject(new Error('peek timeout')), timeoutMs);
+              peekTimer = setTimeout(() => {
+                // Aborta o FETCH, não só rejeita a corrida: sem abort o
+                // socket upstream ficava aberto pingando/segurando a
+                // conexão enquanto o retry abria outra (e o cancel do
+                // reader podia pendurar atrás do read travado). O
+                // controller é por tentativa — o retry cria um novo.
+                controller?.abort();
+                reject(new Error('peek timeout'));
+              }, timeoutMs);
             }),
           ]);
           if (!first.done && first.value?.byteLength) peekFirst = first.value;
         } catch { /* morto no peek */ } finally { clearTimeout(peekTimer); }
         if (!peekFirst) {
+          controller?.abort();
           try { await peekReader.cancel(); } catch {}
           options.observe?.(false);
           if (options.fileId) options.invalidate?.(options.fileId, url, upstream.status);

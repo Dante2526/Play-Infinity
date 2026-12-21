@@ -3,10 +3,15 @@ service cloud.firestore {
   match /databases/{database}/documents {
     
     function isAdmin() {
-      return request.auth != null && (
-        request.auth.token.email in ['naylanmoreira350@gmail.com', 'cbeth761@gmail.com'] ||
-        (request.auth.token.email_verified == true && exists(/databases/$(database)/documents/administradores/$(request.auth.uid)))
-      );
+      // E-mail verificado é obrigatório p/ TODOS, inclusive master:
+      // conta criada com o e-mail de um admin sem provar posse não
+      // ganha admin (mesma regra de serverBlocks/downloadAccess/lease).
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email in ['naylanmoreira350@gmail.com', 'cbeth761@gmail.com']
+          || exists(/databases/$(database)/documents/administradores/$(request.auth.uid))
+        );
     }
 
     match /administradores/{userId} {
@@ -39,8 +44,15 @@ service cloud.firestore {
       let assinaturaOk = !("assinatura" in request.resource.data) || request.resource.data.assinatura == "INATIVA";
       let tipoAcessoOk = !("tipoAcesso" in request.resource.data) || request.resource.data.tipoAcesso == "mensal";
       // O cadastro público só pode usar a tarifa padrão. Descontos são administrativos.
-      let priceOk = (!("valorMensalidade" in request.resource.data) || request.resource.data.valorMensalidade == 13)
-        && (!("valor" in request.resource.data) || request.resource.data.valor == "13,00");
+      // Tarifa atual R$ 12,99 (AuthModal grava 12.99/"12,99") e a anterior
+      // R$ 13 (13/"13,00", cliente antigo em cache) — pares consistentes:
+      // misturar 13 com "12,99" (ou vice-versa) continua negado.
+      let priceOk =
+        (!("valorMensalidade" in request.resource.data) && !("valor" in request.resource.data))
+        || (request.resource.data.get("valorMensalidade", 12.99) == 12.99
+            && request.resource.data.get("valor", "12,99") == "12,99")
+        || (request.resource.data.get("valorMensalidade", 13) == 13
+            && request.resource.data.get("valor", "13,00") == "13,00");
       // acquisitionSource: valor conhecido ou null (o cadastro grava null
       // quando não há canal — null não está na lista e negava o cadastro).
       let sourceOk = !("acquisitionSource" in request.resource.data)

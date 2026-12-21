@@ -1,7 +1,8 @@
 import type { Request, Response } from "express";
 import { getMinhaTelaEmbedHosts } from "./minhatelaCatalog";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
-import { readTextWithCap } from "../utils/httpSecurity";
+import { readTextWithCap, EMBED_HTML_SANDBOX_CSP } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost, isPrivateOrLocalIp } from "../utils/helpers";
 
 /**
  * Hosts mortos, que retornam erro (403/404/502), caem em telas brancas com anúncio
@@ -75,16 +76,22 @@ const BROWSER_UA =
 // Allowlist de hosts (entry URLs)
 // ---------------------------------------------------------------------------
 
-/** https público, sem hosts privados/loopback (defesa anti-SSRF). */
+/**
+ * https público, sem hosts privados/loopback (defesa anti-SSRF, síncrona).
+ * Reusa a classificação completa de helpers (CGNAT, benchmark, ULA/link-
+ * local IPv6, metadata, *.localhost, notação hex/octal) — a regex antiga
+ * deixava passar 100.64/10, 198.18/15, fd00::/8 etc. DNS que resolve pra
+ * privado é barrado na hora do fetch (isPrivateOrLocalHost em fetchHtml).
+ */
 export function isSafePublicHttpsUrl(raw: string): boolean {
   try {
     const u = new URL(raw);
     if (u.protocol !== "https:") return false;
-    const h = u.hostname.toLowerCase();
-    if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".invalid")) return false;
-    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
-    if (h === "::1" || h === "[::1]") return false;
-    if (!h.includes(".")) return false;
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== "443") return false;
+    const h = u.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!h.includes(".") && !h.includes(":")) return false;
+    if (isPrivateOrLocalIp(h)) return false;
     return true;
   } catch {
     return false;
@@ -678,6 +685,12 @@ async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult
         if (isDeadOrBrokenEmbedHost(host) || isServerBlacklisted(host)) {
           return { html: null, status: 403, finalUrl: currentUrl };
         }
+        // DNS rebinding: host allowlistado/descoberto que resolve pra
+        // IP privado/local/metadata não é buscado (checagem síncrona
+        // acima não vê resolução).
+        if (await isPrivateOrLocalHost(host)) {
+          return { html: null, status: 403, finalUrl: currentUrl };
+        }
       } catch { return { html: null, status: 403, finalUrl: currentUrl }; }
       res = await fetch(currentUrl, {
         redirect: "manual",
@@ -843,12 +856,28 @@ function buildDeniedHtml(): string {
 
 export async function handleEmbedPlayerRequest(req: Request, res: Response): Promise<void> {
   const raw = typeof req.query.url === "string" ? req.query.url : "";
+  // Navegação top-level (URL colada na aba) não é player: sem o iframe
+  // sandbox do LivePlayerModal, o HTML de terceiro rodaria same-origin.
+  // Sec-Fetch-Dest=document só vem em navegação de documento; iframe
+  // (inclusive filho reescrito) manda dest=iframe e cliente antigo sem
+  // Sec-Fetch segue protegido pelo CSP sandbox abaixo.
+  if (String(req.headers?.["sec-fetch-dest"] || "").toLowerCase() === "document") {
+    res.status(403)
+      .set("Content-Type", "text/html; charset=utf-8")
+      .set("Cache-Control", "no-store")
+      .set("Referrer-Policy", "no-referrer")
+      .set("X-Content-Type-Options", "nosniff")
+      .set("Content-Security-Policy", EMBED_HTML_SANDBOX_CSP)
+      .send(buildDeniedHtml());
+    return;
+  }
   if (!raw || !isAllowedEmbedUrl(raw)) {
     res.status(403)
       .set("Content-Type", "text/html; charset=utf-8")
       .set("Cache-Control", "no-store")
       .set("Referrer-Policy", "no-referrer")
       .set("X-Content-Type-Options", "nosniff")
+      .set("Content-Security-Policy", EMBED_HTML_SANDBOX_CSP)
       .send(buildDeniedHtml());
     return;
   }
@@ -859,6 +888,7 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
       .set("Cache-Control", embedCacheControl(fellBack))
       .set("Referrer-Policy", "no-referrer")
       .set("X-Content-Type-Options", "nosniff")
+      .set("Content-Security-Policy", EMBED_HTML_SANDBOX_CSP)
       .send(html);
   } catch {
     res.status(502)
@@ -866,6 +896,7 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
       .set("Cache-Control", "no-store")
       .set("Referrer-Policy", "no-referrer")
       .set("X-Content-Type-Options", "nosniff")
+      .set("Content-Security-Policy", EMBED_HTML_SANDBOX_CSP)
       .send(buildEmbedFallbackHtml(raw));
   }
 }

@@ -180,8 +180,8 @@ test('mp4-mse-engine: buildMime rejeita áudio não-mp4a (ex: ac-3) para fallbac
   const src = fs.readFileSync(path.join(ROOT, 'public/mp4-mse-engine.js'), 'utf8');
   assert.match(
     src,
-    /function tick\(\)\s*\{\s*if\s*\([^)]*\|\|\s*restoring\)\s*return;/,
-    'tick() deve aguardar restoring antes de chamar loadNextWindow()'
+    /if \(restoring && !\(pendingRestore !== null && nextWindowStart <= pendingRestore \+ 0\.25\)\) return;/,
+    'tick() aguarda restoring, exceto pra carregar a janela que cobre o pendingRestore (preFetch falhou)'
   );
   assert.match(
     src,

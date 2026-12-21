@@ -48,7 +48,7 @@ export function buildPlayerAudioNormalizerScript(videoExpr = "v"): string {
         if (src.charAt(0) === "/" && src.charAt(1) !== "/") return true;
         if (typeof URL === "function") {
           var parsed = new URL(src, window.location.href);
-          return parsed.origin === window.location.origin;
+          return parsed.origin === (window.__PI_OWN_ORIGIN__ || window.location.origin);
         }
         return false;
       } catch (e) {

@@ -166,6 +166,9 @@ before(async () => {
             export const isPrivateOrLocalHost = async () => false;
             export const isPrivateOrLocalIp = () => false;
             export const validateSafeUrl = (url) => ({ valid: true, parsedUrl: new URL(url) });
+            export const validateSafeUrlAsync = async (url) => ({ valid: true, parsedUrl: new URL(url) });
+            export const createOpaqueProxyToken = () => 'tok';
+            export const readOpaqueProxyToken = () => null;
             export const signProxyUrl = () => 'sig';
             export const verifyProxySignature = () => true;
           `,

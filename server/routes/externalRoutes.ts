@@ -34,7 +34,7 @@ import { clearExternalCatalogCache, resolveExternalChannel, externalCatalogStats
 import { claimLiveRefreshCooldown, isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
 import { handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { syncSaimoAllDeduped } from "../services/saimoCatalogScraper";
-import { signProxyUrl } from "../utils/helpers";
+import { createOpaqueProxyToken } from "../utils/helpers";
 import { getAdminDb } from "../firebaseAdmin";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
 import { isLiveChannelBlocked, liveChannelIdentityKey } from "../../src/data/liveChannels";
@@ -170,8 +170,9 @@ router.get("/api/external-channel", async (req, res) => {
       // detecção por header não era opção.) hls.js e fetch do Node seguem
       // redirects relativos nativamente.
       const params = new URLSearchParams();
-      params.set("url", resolved.url);
-      params.set("sig", signProxyUrl(resolved.url));
+      // Token opaco cifrado: a URL upstream (credencial Xtream/token)
+      // não aparece no Location nem no format=json.
+      params.set("tok", createOpaqueProxyToken(resolved.url));
       if (resolved.referer) params.set("referer", resolved.referer);
       if (resolved.agente) params.set("agente", resolved.agente);
       target = `/api/live-stream-proxy?${params.toString()}`;

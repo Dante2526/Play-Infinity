@@ -4,8 +4,8 @@ import path from "path";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
-import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
-import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost, createOpaqueProxyToken } from "../utils/helpers";
+import { readJsonWithCap, readTextWithCap, PROXY_HTML_SANDBOX_CSP, OPAQUE_ORIGIN_SHIM_TAG } from "../utils/httpSecurity";
 import {
   isManualPlayerflixBlock,
   resolveVipGetVideo,
@@ -49,6 +49,10 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 
   // Healthcheck
   router.get("/api/myembed-stream", async (req, res) => {
+    // HTML (nosso wrapper e o de terceiro do fallback) em origem opaca:
+    // CSP sandbox sem allow-same-origin em toda resposta da rota; a
+    // resposta final do fallback troca pelo CSP completo + sandbox.
+    res.setHeader("Content-Security-Policy", PROXY_HTML_SANDBOX_CSP);
     try {
       const rawId = (req.query.id as string) || (req.query.url as string) || "";
       // Sem id nunca tocar um título padrão embutido.
@@ -252,7 +256,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 );
                 if (!m3u8Source) continue;
 
-                const proxiedStreamUrl = `/api/live-stream-proxy?url=${encodeURIComponent(m3u8Source)}&referer=${encodeURIComponent(`https://${host}/`)}&sig=${signProxyUrl(m3u8Source)}`;
+                const proxiedStreamUrl = `/api/live-stream-proxy?tok=${createOpaqueProxyToken(m3u8Source)}&referer=${encodeURIComponent(`https://${host}/`)}`;
 
                 res.setHeader("Content-Type", "text/html; charset=utf-8");
                 res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -262,6 +266,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>VIP Player - ${String(ajaxData.data?.title || "Play Infinity").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</title>
+  ${OPAQUE_ORIGIN_SHIM_TAG}
   <style>
     html, body {
       margin: 0;
@@ -773,8 +778,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               // Legenda só same-origin http(s): javascript:/data:/
                               // origem externa vindos de postMessage são recusados.
                               var _subUrl = null;
-                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
-                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              try { _subUrl = new URL(e.data.url, window.__PI_OWN_ORIGIN__ || window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return;
                               track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
@@ -1126,7 +1131,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       playerHtml = playerHtml.replace(/<iframe(.*?)>/i, '<iframe$1 sandbox="allow-scripts allow-same-origin allow-presentation">');
 
       // Escudo Anti-Popup e Destruidor de 'Carregando'
-      const shieldScript = `
+      const shieldScript = OPAQUE_ORIGIN_SHIM_TAG + `
         <style>
           .vast-ad-container, .vast-blocker, [class*="vast"], [id*="vast"],
           [class*="popad"], [id*="popad"], .ad-overlay, .ad-banner, .advertisement,
@@ -1500,8 +1505,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                               // Legenda só same-origin http(s): javascript:/data:/
                               // origem externa vindos de postMessage são recusados.
                               var _subUrl = null;
-                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
-                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              try { _subUrl = new URL(e.data.url, window.__PI_OWN_ORIGIN__ || window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return;
                               track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
@@ -1620,6 +1625,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy",
+        PROXY_HTML_SANDBOX_CSP + "; " +
         "default-src 'self' https://playerflix.ink https://myembed.biz; " +
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://playerflix.ink https://myembed.biz; " +
         "style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; " +

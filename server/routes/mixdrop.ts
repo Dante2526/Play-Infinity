@@ -1489,15 +1489,27 @@ const router = Router();
         upstreamHeaders["Range"] = req.headers.range as string;
       }
 
-      // Faz proxy do stream do MP4 direto pro cliente
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s pra download grande
+      // Faz proxy do stream do MP4 direto pro cliente. Controller POR
+      // fetch (não um compartilhado): o peek precisa abortar o fetch
+      // travado sem envenenar o retry com signal já abortado, e cada
+      // tentativa — inclusive o retry pós-peek — ganha timeout de
+      // headers próprio (antes o timer era limpo após o 1º fetch e o
+      // retryUpstream podia pendurar pra sempre esperando headers).
+      let activeController: AbortController | null = null;
       res.once("close", () => {
-        if (!res.writableEnded) {
-          clearTimeout(timeoutId);
-          controller.abort();
-        }
+        if (!res.writableEnded) activeController?.abort();
       });
+      const fetchUpstream = async (): Promise<{ upstream: Response; controller: AbortController }> => {
+        const controller = new AbortController();
+        activeController = controller;
+        const headersTimer = setTimeout(() => controller.abort(), 60000); // 60s só pros headers
+        try {
+          const upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+          return { upstream, controller };
+        } finally {
+          clearTimeout(headersTimer);
+        }
+      };
 
       try {
         // Token morto/expirado OU CDN transitória (429/5xx, reset):
@@ -1514,20 +1526,23 @@ const router = Router();
           return true;
         };
         let upstream: Response;
+        let upstreamController: AbortController;
         try {
-          upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+          ({ upstream, controller: upstreamController } = await fetchUpstream());
         } catch (fetchErr) {
-          if (res.writableEnded || controller.signal.aborted) throw fetchErr;
+          // Cliente foi embora: não renova nem busca de novo. Timeout de
+          // headers/reset da CDN renova 1x (controller novo no retry).
+          if (res.writableEnded || (res as any).destroyed) throw fetchErr;
           if (!(await renewOnce())) throw fetchErr;
-          upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+          ({ upstream, controller: upstreamController } = await fetchUpstream());
         }
         if ([401, 403, 404, 410, 429, 500, 502, 503, 504].includes(upstream.status)) {
           void upstream.body?.cancel().catch(() => {});
+          upstreamController.abort();
           if (await renewOnce()) {
-            upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+            ({ upstream, controller: upstreamController } = await fetchUpstream());
           }
         }
-        clearTimeout(timeoutId);
 
         if (!upstream.ok) {
           // Token renovado também morto: não deixa a URL morta no cache.
@@ -1535,6 +1550,8 @@ const router = Router();
               mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) {
             mixdropMemoryCache.delete(fileId);
           }
+          try { await upstream.body?.cancel(); } catch {}
+          upstreamController.abort();
           return res.status(502).send(`CDN retornou status ${upstream.status}`);
         }
 
@@ -1560,6 +1577,7 @@ const router = Router();
         });
         if (!framing.ok || !upstream.body) {
           try { await upstream.body?.cancel(); } catch {}
+          upstreamController.abort();
           return res.status(502).send("CDN retornou enquadramento inválido");
         }
         // Peek pré-commit (mesmo contrato Saimo/md-proxy): corpo que
@@ -1570,32 +1588,44 @@ const router = Router();
         // renova o token 1x e, persistindo, devolve 502 HTTP honesto
         // (cliente rotaciona de fonte). Truncado DEPOIS do 1º byte
         // segue destroy pós-commit, sem fingir corpo completo.
-        const peekFirstChunk = async (body: ReadableStream<Uint8Array>) => {
+        const peekFirstChunk = async (body: ReadableStream<Uint8Array>, fetchController: AbortController) => {
           const reader = body.getReader();
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             const first = await Promise.race([
               reader.read(),
               new Promise<never>((_resolve, reject) => {
-                timer = setTimeout(() => reject(new Error("peek timeout")), 15000);
+                timer = setTimeout(() => {
+                  // Aborta o FETCH travado, não só rejeita a corrida:
+                  // sem abort o socket upstream ficava aberto enquanto
+                  // o retry abria outra conexão (e o cancel do reader
+                  // podia pendurar atrás do read travado).
+                  fetchController.abort();
+                  reject(new Error("peek timeout"));
+                }, 15000);
               }),
             ]);
             if (first.done || !first.value?.byteLength) {
+              fetchController.abort();
               try { await reader.cancel(); } catch {}
               return null;
             }
             return { reader, first: first.value };
           } catch {
+            fetchController.abort();
             try { await reader.cancel(); } catch {}
             return null;
           } finally {
             if (timer) clearTimeout(timer);
           }
         };
-        let peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>);
-        if (!peeked && !res.writableEnded && await renewOnce()) {
+        let peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>, upstreamController);
+        if (!peeked && !res.writableEnded && !(res as any).destroyed && await renewOnce()) {
           try {
-            const retryUpstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
+            // fetchUpstream: timeout de headers também no retry (antes
+            // herdava o signal sem timer e pendurava pra sempre).
+            const retry = await fetchUpstream();
+            const retryUpstream = retry.upstream;
             const retryFraming = retryUpstream.ok ? proxyMediaFraming({
               status: retryUpstream.status,
               contentLength: retryUpstream.headers.get("content-length"),
@@ -1605,10 +1635,12 @@ const router = Router();
             }) : null;
             if (retryFraming?.ok && retryUpstream.body) {
               upstream = retryUpstream;
+              upstreamController = retry.controller;
               framing = retryFraming;
-              peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>);
+              peeked = await peekFirstChunk(upstream.body as ReadableStream<Uint8Array>, upstreamController);
             } else {
               try { await retryUpstream.body?.cancel(); } catch {}
+              retry.controller.abort();
             }
           } catch { /* cai no 502 abaixo */ }
         }
@@ -1636,8 +1668,8 @@ const router = Router();
             if (next.value?.byteLength) yield Buffer.from(next.value);
           }
         })());
-        // Idle-timeout do corpo: o teto de 60s cobre só os headers
-        // (clearTimeout acima); CDN que para de mandar bytes sem fechar
+        // Idle-timeout do corpo: o teto de 60s cobre só os headers de
+        // cada fetch; CDN que para de mandar bytes sem fechar
         // segurava o download pra sempre. 30s sem chunk do UPSTREAM =
         // aborta — o relógio não corre esperando o cliente drenar
         // (download pausado/buffer cheio não é CDN travada; o
@@ -1652,11 +1684,11 @@ const router = Router();
         pipeUpstreamToResponse(sourceReadable, res, {
           idleMs: 30000,
           expectedBytes: framing.expectedBytes,
-          onTimeout: () => controller.abort(),
+          onTimeout: () => upstreamController.abort(),
           endOnError: upstream.status !== 206,
         });
       } catch (proxyErr: any) {
-        clearTimeout(timeoutId);
+        activeController?.abort();
         console.error("[MixDrop Download Proxy Error]:", proxyErr);
         // Throw pós-headers não pode virar send() em socket comprometido.
         if (res.headersSent) { res.destroy(); return; }

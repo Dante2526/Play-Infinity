@@ -136,7 +136,7 @@ test('#4 live: redirect nao dispara refresh de variante e refresh e tentativa un
   // Tentativa marcada antes do fetch do master (mesmo se ele falhar,
   // nao repete) e o continue do refresh continua existindo 1x.
   const mark = src.indexOf('variantRefreshAttempted = true;');
-  const masterFetch = src.indexOf('await fetch(masterUrl');
+  const masterFetch = src.indexOf('await fetchWithValidatedRedirects(masterUrl');
   assert.ok(mark !== -1 && mark < masterFetch, 'tentativa nao marcada antes do fetch do master');
   assert.equal((src.match(/variantRefreshAttempted = true;/g) || []).length, 1);
 

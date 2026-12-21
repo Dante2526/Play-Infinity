@@ -88,7 +88,7 @@ export const SCRUB_CAPTURE_SCRIPT = `
       if (!s || typeof s.url !== "string" || !s.url) return null;
       try {
         var u = new URL(s.url, window.location.href);
-        if (u.origin !== window.location.origin) return null;
+        if (u.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return null;
         if (u.protocol !== "http:" && u.protocol !== "https:") return null;
         // Marcador de scrub: proxies não penalizam/pinam a cópia
         // principal por stall/abort desta captura descartável.

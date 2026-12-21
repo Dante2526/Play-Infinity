@@ -30,7 +30,7 @@ test('myembed-stream vive em myembedRoutes.ts e saiu do videoScrapers', () => {
   assert.ok(myembed.includes('router.get("/api/myembed-stream"'));
   assert.ok(!scrapers.includes('router.get("/api/myembed-stream"'));
   // Handler verbatim: assinatura do proxy e erro 500 preservados
-  assert.ok(myembed.includes('&sig=${signProxyUrl(m3u8Source)}'));
+  assert.ok(myembed.includes('?tok=${createOpaqueProxyToken(m3u8Source)}'));
   assert.match(myembed, /Erro ao processar stream do MyEmbed/);
   assert.match(myembed, /export default router;/);
   // Fase 4: watchplayer vive em watchplayerRoutes; videoScrapers removido

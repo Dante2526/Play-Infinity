@@ -597,11 +597,19 @@ anidigitalRouter.get("/api/anidigital-proxy-iframe", async (req: Request, res: R
 
 // ── Harness de simulação (dev only) ──────────────────────────────────
 // Serve a build da skin Netflix real de scratch/anidigital-sim/ quando
-// presente (construída por scripts/build-anidigital-sim.cjs). Em
-// produção os arquivos não existem e as rotas respondem 404 — peso zero.
+// presente (construída por scripts/build-anidigital-sim.cjs). Trava
+// explícita de ambiente (não só "arquivo não existe em produção"):
+// fora de dev responde 404 mesmo se scratch/ for parar na VPS.
+// Dev local roda sem NODE_ENV (script dev) ou com development.
 const SIM_DIR = path.resolve(process.cwd(), "scratch/anidigital-sim");
 
+function simHarnessAllowed(): boolean {
+  const env = process.env.NODE_ENV;
+  return env === undefined || env === "" || env === "development";
+}
+
 anidigitalRouter.get("/sim/anidigital", (_req: Request, res: Response) => {
+  if (!simHarnessAllowed()) return res.status(404).send("Not found");
   const htmlPath = path.join(SIM_DIR, "index.html");
   if (!fs.existsSync(htmlPath)) {
     return res.status(404).send("Harness não construído — rode scripts/build-anidigital-sim.cjs");
@@ -612,6 +620,7 @@ anidigitalRouter.get("/sim/anidigital", (_req: Request, res: Response) => {
 });
 
 anidigitalRouter.get("/sim/anidigital/:file", (req: Request, res: Response) => {
+  if (!simHarnessAllowed()) return res.status(404).send("Not found");
   const filePath = path.join(SIM_DIR, path.basename(String(req.params.file)));
   if (!fs.existsSync(filePath)) {
     return res.status(404).send("Arquivo do harness não encontrado");

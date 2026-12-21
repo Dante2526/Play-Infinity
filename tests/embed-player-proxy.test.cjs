@@ -25,6 +25,10 @@ const Module = require('node:module');
 const esbuild = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
+// fetchHtml valida DNS (anti-rebinding): sem stub, o resolver do ambiente
+// de teste pode devolver IP privado/benchmark e barrar host legítimo.
+require('node:dns').promises.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
 const read = f => fs.readFileSync(path.join(root, f), 'utf-8');
 
 // Cache em disco isolado ANTES do load dos módulos (capturado no bundle).

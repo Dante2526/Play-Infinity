@@ -23,7 +23,7 @@ import {
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
 import { deriveLiveStreamUrl } from '../services/liveStreamUrl';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
-import { startLiveDashEngine, resetLiveDashPlayer } from '../services/liveDashEngine';
+import { startLiveDashEngine, resetLiveDashPlayer, shouldHoldLiveWatchdog } from '../services/liveDashEngine';
 import { Capacitor } from '@capacitor/core';
 import { LiveChannelDrawer } from './live/LiveChannelDrawer';
 import { LivePlayerControls } from './live/LivePlayerControls';
@@ -344,15 +344,26 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           const waitMs = Math.max(1000, 30000 * singleServerReloadsRef.current - (Date.now() - lastSingleServerReloadAtRef.current));
           console.log(`[LivePlayer] Servidor único falhou (${reason}). Novo reload em ${Math.round(waitMs / 1000)}s (backoff).`);
           setIsLoading(true);
-          singleServerReloadTimerRef.current = setTimeout(() => {
+          const fireSingleServerReload = () => {
             singleServerReloadTimerRef.current = null;
             // Cast entrou durante o backoff: reload local não roda
             // (ao encerrar o cast, a retomada remonta o player).
             if (castActiveRef.current) return;
+            // Offline/escondido (fora do PiP): reload não prova nada
+            // e consumiria o orçamento — rearma sem contar.
+            if (shouldHoldLiveWatchdog({
+              online: typeof navigator === 'undefined' || navigator.onLine !== false,
+              hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+              inPip: typeof document !== 'undefined' && Boolean((document as any).pictureInPictureElement),
+            })) {
+              singleServerReloadTimerRef.current = setTimeout(fireSingleServerReload, 5000);
+              return;
+            }
             singleServerReloadsRef.current += 1;
             lastSingleServerReloadAtRef.current = Date.now();
             setReloadNonce(prev => prev + 1);
-          }, waitMs);
+          };
+          singleServerReloadTimerRef.current = setTimeout(fireSingleServerReload, waitMs);
         }
         return;
       }
@@ -493,6 +504,17 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     prevCastActiveRef.current = castActive;
     if (castActive) {
       try { hlsRef.current?.stopLoad(); } catch {}
+      // Irmãos do HLS.js: DASH (Shaka segue baixando pausado) e HLS
+      // nativo Safari (sem hlsRef; src vivo baixa em paralelo com a
+      // TV) também param. Encerrar o cast remonta tudo via nonce +
+      // castActive nas deps do efeito do player.
+      const video = videoRef.current;
+      if (video) {
+        if ((video as any)._dashPlayer) resetLiveDashPlayer(video);
+        else if (!hlsRef.current && video.src) {
+          try { video.removeAttribute('src'); video.load(); } catch {}
+        }
+      }
       return;
     }
     if (wasCastActive) {
@@ -519,6 +541,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (!castActive) return;
     if (isEmbedStream || isDashStream || !streamUrl) {
       void endCastSession();
+      // Flip direto (não só via publish da sessão): sessão já morta
+      // fora daqui não publica nada e castActive ficava true p/
+      // sempre — iframe embed bloqueado/player local nunca remontava.
+      setCastActive(false);
       userPausedRef.current = false;
       setIsPlaying(true);
       return;
@@ -546,6 +572,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           castReloadInFlightRef.current.delete(absoluteUrl);
           if (!retryOk && castActiveRef.current) {
             void endCastSession();
+            setCastActive(false);
             userPausedRef.current = false;
             const video = videoRef.current;
             if (video) void video.play().then(() => setIsPlaying(true)).catch(() => {});
@@ -708,6 +735,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setQualityOptions([]);
     setCurrentQualityHeight(null);
 
+    // Watchdogs segurados offline/escondido (fora do PiP): sem rede
+    // ou com decode suspenso em background, freeze/timeout não prova
+    // servidor morto — agir queimava a lista inteira. Recheck nos
+    // timers e tick pulado nos intervalos reavaliam ao voltar.
+    const watchdogHeld = () => shouldHoldLiveWatchdog({
+      online: typeof navigator === 'undefined' || navigator.onLine !== false,
+      hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+      inPip: isNativePiPRef.current,
+    });
+
     // Embed primeiro: com iframe montado o elemento de vídeo não existe e o
     // retorno antecipado por video null deixava isLoading=true para
     // sempre ("Sintonizando..." eterno após pausar HLS e trocar p/ embed).
@@ -715,9 +752,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       setStreamHealth("online");
       setIsLoading(false);
       setIsBuffering(false);
-      // Suspenso (background/PiP pause): reloadNonce/online não pode
-      // marcar tocando com o iframe desmontado.
-      setIsPlaying(!embedSuspendedRef.current);
+      // Suspenso (background/PiP pause) ou cast ativo (iframe nem
+      // monta até o cast encerrar): não marcar tocando local.
+      setIsPlaying(!embedSuspendedRef.current && !castActiveRef.current);
       return;
     }
     const video = videoRef.current;
@@ -831,6 +868,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         hasAlternative: servers.length > 1,
         freezeReloadsRef,
         userPausedRef,
+        isInPipRef: isNativePiPRef,
         switchToNextServer,
         handleFreezeRecovery,
         noteStableLivePlayback,
@@ -1163,6 +1201,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           clearRecoveryTimeout();
           
           if (data.fatal) {
+            // Offline, erro de rede não prova servidor morto: contar/
+            // trocar aqui queimava a lista inteira sem rede. O handler
+            // 'online' remonta via nonce ao reconectar. Erro de mídia/
+            // parsing segue agindo (veredito do stream, não da rede).
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR
+              && typeof navigator !== 'undefined' && navigator.onLine === false) return;
             console.warn('[LivePlayer HLS Fatal Error]:', data.type, data.details);
             
             // Atalho para erros fatais que não recuperam com startLoad()/recoverMediaError():
@@ -1262,6 +1306,9 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
         const handleNativeError = () => {
           if (!isMounted) return;
+          // Offline idem HLS.js: não queima servidor sem rede; o
+          // handler 'online' remonta via nonce ao reconectar.
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
           switchToNextServer('erro nativo video');
         };
 
@@ -1314,7 +1361,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     let initialTimeoutServerSwitchTimer: ReturnType<typeof setTimeout>;
     const checkInitialTimeout = () => {
       if (!isMounted) return;
-      if (userPausedRef.current || castActiveRef.current) {
+      if (userPausedRef.current || castActiveRef.current || watchdogHeld()) {
         initialTimeoutServerSwitchTimer = setTimeout(checkInitialTimeout, 5000);
         return;
       }
@@ -1360,6 +1407,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         // Cast ativo: startLoad local voltaria a baixar em paralelo
         // com a TV. Pausa do usuário mantém o preload (comentário abaixo).
         if (castActiveRef.current) return;
+        // Offline: startLoad só gera erro de rede; reavalia em 4s
+        // (o 'online' também remonta via nonce ao reconectar).
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          recoveryAttemptTimer = setTimeout(attemptWaitingRecovery, 4000);
+          return;
+        }
         if (fragInFlight) {
           recoveryAttemptTimer = setTimeout(attemptWaitingRecovery, 4000);
           return;
@@ -1381,7 +1434,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // recupera quando ele retomar e o stall persistir (playing limpa).
       const checkBufferStall = () => {
         if (!isMounted) return;
-        if (userPausedRef.current || castActiveRef.current) {
+        if (userPausedRef.current || castActiveRef.current || watchdogHeld()) {
           bufferStallTimer = setTimeout(checkBufferStall, 5000);
           return;
         }
@@ -1496,6 +1549,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         frozenFrameTicks = 0;
         return;
       }
+      // Offline/escondido: tick não conta nem queima servidor;
+      // reancora p/ o período segurado não virar freeze ao voltar.
+      if (watchdogHeld()) {
+        frozenFrameTicks = 0;
+        stableTicks = 0;
+        lastObservedTime = v.currentTime;
+        return;
+      }
 
       if (v.currentTime > 0 && Math.abs(v.currentTime - lastObservedTime) < 0.05) {
         frozenFrameTicks += 1;
@@ -1542,11 +1603,25 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
 
       if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
+        if (castActiveRef.current) {
+          // Entrada no cast (castActive nas deps): para o download
+          // sem destruir o MSE — frame congelado + badge em vez de
+          // tela preta local; encerrar o cast remonta (deps + nonce)
+          // e o corpo do efeito destrói esta instância antes de criar
+          // a nova. Zap durante o cast nem passa por aqui (retorno
+          // cedo sem cleanup) e cai no mesmo caminho ao encerrar.
+          try { hlsRef.current.stopLoad(); } catch {}
+        } else {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
       }
     };
-  }, [streamUrl, channel.id, selectedServerIndex, reloadNonce, isDashStream]);
+    // castActive nas deps: iniciar cast desliga watchdogs/listeners
+    // locais (cleanup) e encerrar remonta o player local mesmo se o
+    // reloadNonce não mudar — zap durante o cast + encerrar não pode
+    // depender de um único caminho p/ sair da tela preta.
+  }, [streamUrl, channel.id, selectedServerIndex, reloadNonce, isDashStream, castActive]);
 
   // Embed (iframe cross-origin): play/pausa/mudo/volume NÃO são
   // controláveis daqui. Nada de no-op anunciando sucesso — avisa e
@@ -2032,6 +2107,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             <Play className="w-10 h-10 fill-current" />
             <span className="text-sm text-neutral-300">Transmissão pausada — toque para retomar</span>
           </button>
+        ) : currentServer?.isEmbed && castActive ? (
+          // Zap p/ embed com cast ativo: iframe NÃO monta (tocaria
+          // áudio/baixaria em paralelo com a TV). O efeito de cast
+          // encerra a sessão (embed não é transmissível) e o flip de
+          // castActive monta o iframe local na sequência.
+          <div className="w-full h-full bg-black" aria-hidden="true" />
         ) : currentServer?.isEmbed ? (
           <iframe
             // Embeds de terceiros (fontes MinhaTela) passam pelo proxy

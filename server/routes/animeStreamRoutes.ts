@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
-import { validateSafeUrl } from "../utils/helpers";
+import { validateSafeUrlAsync, isPrivateOrLocalHost } from "../utils/helpers";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
-import { readTextWithCap } from "../utils/httpSecurity";
+import { readTextWithCap, fetchWithValidatedRedirects, RedirectBlockedError } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
@@ -52,34 +52,39 @@ export function animeUpstreamRangeHeader(
       const rawUrl = req.query.url as string;
       if (!rawUrl) return res.status(400).send("URL ausente");
 
-      const validation = validateSafeUrl(rawUrl);
-      if (!validation.valid) {
-        let isAllowedException = false;
+      // Validação com DNS ativo (validateSafeUrlAsync): a síncrona não
+      // via host allowlistado/curinga CDN resolvendo pra IP privado
+      // (DNS rebinding, ex. subdomínio *.qzz.io). Mesma política vale
+      // pra cada salto de redirect abaixo.
+      const isAnimeExceptionHost = (host: string) =>
+        host === "hclod.qzz.io" || host.endsWith(".hclod.qzz.io") ||
+        host === "watchplay.shop" || host.endsWith(".watchplay.shop") ||
+        host === "vixsrc.to" || host.endsWith(".vixsrc.to") ||
+        host === "vixsrc.net" || host.endsWith(".vixsrc.net") ||
+        host === "vix-content.net" || host.endsWith(".vix-content.net");
+      const isAnimeProxyUrlAllowed = async (candidate: string): Promise<boolean> => {
+        if ((await validateSafeUrlAsync(candidate)).valid) return true;
         try {
-          const parsedHost = new URL(rawUrl).hostname.toLowerCase();
-          if (
-            parsedHost === "hclod.qzz.io" || parsedHost.endsWith(".hclod.qzz.io") ||
-            parsedHost === "watchplay.shop" || parsedHost.endsWith(".watchplay.shop") ||
-            parsedHost === "vixsrc.to" || parsedHost.endsWith(".vixsrc.to") ||
-            parsedHost === "vixsrc.net" || parsedHost.endsWith(".vixsrc.net") ||
-            parsedHost === "vix-content.net" || parsedHost.endsWith(".vix-content.net")
-          ) {
-            isAllowedException = true;
-          }
-        } catch (e) {
-          // hostname invalido
-        }
-
-        if (!isAllowedException) {
-          return res.status(403).send("URL não permitida");
-        }
+          const u = new URL(candidate);
+          return (u.protocol === "http:" || u.protocol === "https:") &&
+            !u.username && !u.password &&
+            isAnimeExceptionHost(u.hostname.toLowerCase()) &&
+            !(await isPrivateOrLocalHost(u.hostname));
+        } catch { return false; }
+      };
+      if (!(await isAnimeProxyUrlAllowed(rawUrl))) {
+        return res.status(403).send("URL não permitida");
       }
 
       if (req.method === "OPTIONS") {
         return res.status(204).end();
       }
 
-      const referer = (req.query.referer as string) || (rawUrl.includes("vixsrc") || rawUrl.includes("vix-content") ? "https://vixsrc.to/" : "https://v2.watchplay.shop/");
+      const refererRaw = typeof req.query.referer === "string" ? req.query.referer : "";
+      const referer = (() => {
+        try { const u = new URL(refererRaw); if (u.protocol === "http:" || u.protocol === "https:") return refererRaw; } catch {}
+        return rawUrl.includes("vixsrc") || rawUrl.includes("vix-content") ? "https://vixsrc.to/" : "https://v2.watchplay.shop/";
+      })();
       let originHeader = "https://v2.watchplay.shop";
       try {
         if (referer.startsWith("http")) originHeader = new URL(referer).origin;
@@ -118,7 +123,10 @@ export function animeUpstreamRangeHeader(
 
       let upstreamRes: Response;
       try {
-        upstreamRes = await fetch(rawUrl, {
+        // Redirect manual validado: follow cego levava host allowlistado
+        // pra IP privado/metadata via 302 (SSRF).
+        upstreamRes = await fetchWithValidatedRedirects(rawUrl, {
+          validateUrl: (u) => isAnimeProxyUrlAllowed(u.href),
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Referer": referer,
@@ -318,6 +326,10 @@ export function animeUpstreamRangeHeader(
       // Cliente fechou no meio do peek: abort/destroy do upstream cai
       // aqui — resposta já morta não recebe 504/500 nem log de erro.
       if (res.destroyed || res.writableEnded) return;
+      if (err instanceof RedirectBlockedError) {
+        if (!res.headersSent) return res.status(403).send("Redirecionamento não permitido");
+        return;
+      }
       if (err.name === "AbortError") {
         if (!res.headersSent) {
           return res.status(504).send("Gateway Timeout: CDN upstream demorou para responder");

@@ -28,7 +28,8 @@ globalThis.__MOCK_PRIVATE_HOSTS = new Set();
 before(async () => {
   const root = path.resolve(__dirname, '..');
   const privateHostsSrc = 'export async function isPrivateOrLocalHost(h) { return (globalThis.__MOCK_PRIVATE_HOSTS || new Set()).has(h); }\n'
-    + 'export function signProxyUrl(url) { return "/api/live-stream-proxy?url=" + encodeURIComponent(url); }';
+    + 'export function createOpaqueProxyToken() { return "tok"; }\n'
+    + 'export function isPrivateOrLocalIp() { return false; }';
   const out = await esbuild.build({
     stdin: {
       // Named re-export: com format=cjs o default viraria .default
@@ -44,7 +45,7 @@ before(async () => {
     plugins: [{
       name: 'helpers-fixture',
       setup(b) {
-        // Substitui ../utils/helpers por mock (iptv.ts usa isPrivateOrLocalHost + signProxyUrl)
+        // Substitui ../utils/helpers por mock (iptv.ts usa isPrivateOrLocalHost + createOpaqueProxyToken)
         b.onResolve({ filter: /utils\/helpers$/ }, a => ({
           path: a.path, namespace: 'helpers-fixture'
         }));

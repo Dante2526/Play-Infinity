@@ -58,7 +58,43 @@
   }
   function episodeTag(name) {
     var m = name.match(/S(\d+)E(\d+)/i);
-    return m ? "S" + m[1] + "E" + m[2] : "";
+    // Normaliza zeros à esquerda: S01E02 (nome do vídeo) casa com
+    // S1E2 (legado/legenda com tag no nome).
+    return m ? "S" + Number(m[1]) + "E" + Number(m[2]) : "";
+  }
+  // Identidade completa do arquivo no disco (offlineStorage):
+  // vídeo  tv_<tmdb>_<temp>_<ep>_<nome>.g<geração>.mp4
+  // legenda tv_<tmdb>_<temp>_<ep>_subtitle_<título>.pt-BR.g<geração>.vtt
+  // (filme: movie_<tmdb>_[subtitle_]<nome>). A legenda NÃO traz
+  // SxxExx no nome — casar só idPrefix+episodeTag nunca casava série
+  // (tag do vídeo "S1E2" vs "" da legenda) e a legenda sumia aqui.
+  function identityKey(name) {
+    var m = name.match(/^movie_(\d+)_(?:subtitle_)?/);
+    if (m) return "movie_" + m[1];
+    m = name.match(/^tv_(\d+)_(\d+)_(\d+)_(?:subtitle_)?/);
+    if (m) return "tv_" + m[1] + "_" + Number(m[2]) + "_" + Number(m[3]);
+    return "";
+  }
+  function subtitleMatches(sub, item) {
+    var subKey = identityKey(sub.name);
+    var itemKey = identityKey(item.name);
+    if (subKey || itemKey) return subKey !== "" && subKey === itemKey;
+    // Legado sem identidade no prefixo: só casa com tag de episódio
+    // dos dois lados (sem tag não dá p/ provar o episódio).
+    return idPrefix(sub.name) !== "" &&
+      idPrefix(sub.name) === idPrefix(item.name) &&
+      episodeTag(sub.name) !== "" &&
+      episodeTag(sub.name) === episodeTag(item.name);
+  }
+  // Gerações do mesmo título/episódio: vale a mais nova (re-download);
+  // empate de mtime, a maior (mais completa). Sem dedup, a legenda
+  // escolhida era a primeira do readdir — geração velha/truncada.
+  function keepNewest(map, key, entry) {
+    var previous = map[key];
+    if (!previous || entry.mtime > previous.mtime ||
+        (entry.mtime === previous.mtime && entry.size > previous.size)) {
+      map[key] = entry;
+    }
   }
 
   function fail(message) {
@@ -75,7 +111,7 @@
   fs.readdir({ path: "downloads", directory: "DATA" }).then(function (result) {
     var files = (result && result.files) || [];
     var videos = {};
-    var subtitles = [];
+    var subtitlesByKey = {};
     files.forEach(function (f) {
       var name = typeof f === "string" ? f : f.name;
       if (!name) return;
@@ -85,14 +121,19 @@
         mtime: typeof f === "object" ? Number(f.mtime) || 0 : 0,
         uri: typeof f === "object" ? f.uri : null,
       };
-      if (/\.vtt$/i.test(name)) { subtitles.push(entry); return; }
+      if (/\.vtt$/i.test(name)) {
+        if (entry.size > 0 && entry.size <= 20) return; // VTT inválido/placeholder
+        keepNewest(subtitlesByKey, identityKey(name) || generationKey(name), entry);
+        return;
+      }
       if (!/\.(mp4|mkv|webm|mov)$/i.test(name)) return;
       if (entry.size > 0 && entry.size <= 1024) return; // truncado/placeholder
-      var key = generationKey(name);
-      var previous = videos[key];
-      // Gerações do mesmo título: vale a mais nova (re-download).
-      if (!previous || entry.mtime >= previous.mtime) videos[key] = entry;
+      // Dedup por identidade (re-download com qualidade/áudio no nome
+      // diferente não duplica o episódio na lista); legado, por nome
+      // sem a geração.
+      keepNewest(videos, identityKey(name) || generationKey(name), entry);
     });
+    var subtitles = Object.keys(subtitlesByKey).map(function (k) { return subtitlesByKey[k]; });
 
     var items = Object.keys(videos).map(function (k) { return videos[k]; });
     items.sort(function (a, b) { return b.mtime - a.mtime; });
@@ -114,33 +155,56 @@
       label.appendChild(small);
       button.appendChild(label);
       button.addEventListener("click", function () {
-        var uri = item.uri;
-        var play = function (fileUri) {
+        var sub = subtitles.filter(function (s) { return subtitleMatches(s, item); })[0];
+        // readdir nem sempre traz uri (versão do plugin/entrada como
+        // string): resolve via getUri — p/ o vídeo E p/ a legenda
+        // (antes a legenda sem uri era descartada em silêncio).
+        var resolveUri = function (entry) {
+          if (entry.uri) return Promise.resolve(entry.uri);
+          return fs.getUri({ path: "downloads/" + entry.name, directory: "DATA" })
+            .then(function (r) { return r && r.uri; });
+        };
+        var play = function (fileUri, subUri) {
+          // Troca de título: desliga/remove tracks anteriores p/ a
+          // legenda do episódio anterior não vazar p/ este.
+          if (player.textTracks) {
+            for (var i = 0; i < player.textTracks.length; i++) {
+              player.textTracks[i].mode = "disabled";
+            }
+          }
           player.innerHTML = "";
-          player.src = cap.convertFileSrc(fileUri);
-          var sub = subtitles.filter(function (s) {
-            return idPrefix(s.name) === idPrefix(item.name) &&
-              episodeTag(s.name) === episodeTag(item.name) && s.uri;
-          })[0];
-          if (sub) {
-            var track = document.createElement("track");
+          var track = null;
+          if (subUri) {
+            track = document.createElement("track");
             track.kind = "subtitles";
             track.label = "Português";
             track.srclang = "pt-BR";
-            track.src = cap.convertFileSrc(sub.uri);
+            track.src = cap.convertFileSrc(subUri);
             track.default = true;
+            // default sozinho não garante exibição p/ track dinâmico
+            // (mode nasce "disabled"/"hidden" no WebView): força
+            // "showing" ao anexar, no load do VTT e no metadata.
+            var showTrack = function () {
+              if (track.track) track.track.mode = "showing";
+            };
+            track.addEventListener("load", showTrack);
+            player.addEventListener("loadedmetadata", showTrack, { once: true });
             player.appendChild(track);
+            showTrack();
           }
+          player.src = cap.convertFileSrc(fileUri);
           player.hidden = false;
           player.play().catch(function () {});
           player.scrollIntoView({ behavior: "smooth", block: "start" });
         };
-        if (uri) play(uri);
-        else {
-          fs.getUri({ path: "downloads/" + item.name, directory: "DATA" })
-            .then(function (r) { play(r.uri); })
-            .catch(function () { fail("Não foi possível abrir este arquivo."); });
-        }
+        // Legenda que falha ao resolver não trava o vídeo: toca sem.
+        Promise.all([
+          resolveUri(item),
+          sub ? resolveUri(sub).catch(function () { return null; }) : Promise.resolve(null),
+        ]).then(function (uris) {
+          if (!uris[0]) { fail("Não foi possível abrir este arquivo."); return; }
+          play(uris[0], uris[1]);
+        }).catch(function () { fail("Não foi possível abrir este arquivo."); });
       });
       listEl.appendChild(button);
     });

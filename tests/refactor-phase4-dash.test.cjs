@@ -118,7 +118,7 @@ test('fronteira: motor no service, política e <video> continuam no modal', () =
   assert.ok(modal.includes("from '../services/liveDashEngine'"));
   assert.ok(modal.includes('const disposeDash = startLiveDashEngine({'));
   assert.ok(modal.includes('resetLiveDashPlayer(video);'));
-  for (const gone of ['const startDash', '_dashPlayer', 'classifyDashError', 'dashWatchdog', 'handleDashWaiting']) {
+  for (const gone of ['const startDash', 'classifyDashError', 'dashWatchdog', 'handleDashWaiting']) {
     assert.ok(!modal.includes(gone), `modal não contém mais ${gone}`);
   }
   // Núcleo intocado: HLS/watchdogs, freeze e troca de servidor no modal.

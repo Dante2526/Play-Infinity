@@ -271,7 +271,7 @@ describe("Regressões de Contratos Estáticos (VideoScrapers, Server, LivePlayer
       !/case\s+"SEEK_ABSOLUTE":\s*case\s+"SEEK_RELATIVE":/m.test(src),
       "SEEK_RELATIVE não pode cair no handler de SEEK_ABSOLUTE"
     );
-    assert.ok(src.includes("&sig=${signProxyUrl(m3u8Source)}"), "MyEmbed precisa assinar a URL do proxy");
+    assert.ok(src.includes("?tok=${createOpaqueProxyToken(m3u8Source)}"), "MyEmbed precisa token opaco no proxy (sem url=/sig= com a fonte)");
     const liveSrc = fs.readFileSync(path.join(ROOT, "server/routes/liveStreamProxy.ts"), "utf-8");
     const liveProxySlice = liveSrc.slice(liveSrc.indexOf('"/api/live-stream-proxy"'));
     assert.ok(liveProxySlice.length > 100);

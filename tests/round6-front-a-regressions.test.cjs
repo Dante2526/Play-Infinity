@@ -124,7 +124,7 @@ test('embed Live suspenso: pausa intencional, resume pelos controles, sem isPlay
   // Suspender marca pausa intencional (online/auto-troca não dão play).
   assert.match(modal, /setEmbedSuspended\(true\);\s*setIsPlaying\(false\);[\s\S]{0,400}userPausedRef\.current = true;/);
   // Efeito do player não marca tocando com iframe desmontado.
-  assert.match(modal, /setIsPlaying\(!embedSuspendedRef\.current\)/);
+  assert.match(modal, /setIsPlaying\(!embedSuspendedRef\.current && !castActiveRef\.current\)/);
   // togglePlay (botão/teclado) e voz PLAY saem da suspensão.
   assert.match(modal, /if \(isEmbedStream && embedSuspended\) \{/);
   assert.match(modal, /!\(embedSuspended && \(cmd\.action === 'PLAY' \|\| cmd\.action === 'PAUSE'\)\)/);

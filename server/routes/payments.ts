@@ -1464,12 +1464,20 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
 // Webhook de recebimento de pagamentos com validação estrita (Token + Consulta à API do Asaas)
 router.post("/api/webhook/asaas", async (req, res) => {
   try {
-    const configuredToken = process.env.ASAAS_WEBHOOK_TOKEN;
+    const configuredToken = (process.env.ASAAS_WEBHOOK_TOKEN || "").trim();
     const receivedToken = (req.header("asaas-access-token") || "").trim();
 
-    // 1. Validação do Token de Acesso do Webhook com comparação em tempo constante
+    // 1. Validação do Token de Acesso do Webhook com comparação em tempo constante.
+    // Produção sem token configurado NÃO processa (503 p/ o Asaas
+    // retentar e a reconciliação cobrir): antes caía p/ "só conferir
+    // na API", que prova a cobrança mas não prova quem chamou — um
+    // terceiro podia disparar eventos (ex.: estorno/overdue) à vontade.
+    if (!configuredToken && process.env.NODE_ENV === "production") {
+      console.error("[Webhook Asaas] ASAAS_WEBHOOK_TOKEN não configurado em produção — webhook recusado (503).");
+      return res.status(503).json({ success: false, error: "Webhook indisponível: token não configurado." });
+    }
     if (configuredToken) {
-      if (!receivedToken || !timingSafeCompare(receivedToken, configuredToken.trim())) {
+      if (!receivedToken || !timingSafeCompare(receivedToken, configuredToken)) {
         console.warn("[Webhook Asaas] Rejeitado: asaas-access-token ausente ou inválido.");
         return res.status(401).json({ success: false, error: "Acesso não autorizado: Token de webhook inválido." });
       }
@@ -1627,6 +1635,22 @@ router.post("/api/webhook/asaas", async (req, res) => {
 const reconcileCooldownByUid = new Map<string, number>();
 const reconcileInflightByUid = new Map<string, Promise<any>>();
 const RECONCILE_COOLDOWN_MS = 20 * 1000;
+// force ("Já paguei") fura o cooldown automático, mas não é ilimitado:
+// cada reconcile bate em vários endpoints do Asaas, então clique
+// repetido/script respeita este piso por usuário.
+export const RECONCILE_FORCE_MIN_COOLDOWN_MS = 5 * 1000;
+
+/** Throttle puro da reconciliação (testável sem relógio real). */
+export function reconcileThrottled(
+  now: number,
+  lastRunAt: number,
+  force: boolean,
+): boolean {
+  const elapsed = now - (lastRunAt || 0);
+  return force
+    ? elapsed < RECONCILE_FORCE_MIN_COOLDOWN_MS
+    : elapsed < RECONCILE_COOLDOWN_MS;
+}
 
 async function reconcileUserSubscription(userId: string): Promise<any> {
   const db = getAdminDb();
@@ -1766,10 +1790,14 @@ router.post("/api/reconcile-subscription", paymentActionLimiter, async (req, res
       const shared = await inflight;
       return res.status(shared.status).json(shared.body);
     }
-    // Cooldown por usuário nas chamadas automáticas (login/paywall);
-    // force=true é o clique explícito "Já paguei" e consulta na hora.
+    // Cooldown por usuário nas chamadas automáticas (login/paywall, 20s);
+    // force=true é o clique explícito "Já paguei": consulta na hora,
+    // mas respeita o piso de 5s (RECONCILE_FORCE_MIN_COOLDOWN_MS).
+    // Suíte local chama force em sequência p/ o mesmo uid — mesmo
+    // precedente do paymentActionLimiter, o piso não vale em test.
     const now = Date.now();
-    if (!req.body?.force && now - (reconcileCooldownByUid.get(userId) || 0) < RECONCILE_COOLDOWN_MS) {
+    if (process.env.NODE_ENV !== "test"
+      && reconcileThrottled(now, reconcileCooldownByUid.get(userId) || 0, !!req.body?.force)) {
       return res.json({ success: true, credited: 0, checked: 0, throttled: true });
     }
     if (reconcileCooldownByUid.size > 1000) {

@@ -79,6 +79,10 @@ test('item3: bolodechocolate honra _cb com refresh, bypass e no-store', () => {
   const forceIdx = src.indexOf('await forceTokenRefresh(canal);');
   const lookupIdx = src.indexOf('getSaimoLiveDashSource(canal) || getSaimoDashSource(canal)');
   assert.ok(forceIdx > 0 && lookupIdx > forceIdx, 'forceTokenRefresh antes da busca pós-refresh');
+  // Watcher (20 min) primeiro SEMPRE: o disco (sync de 6h) nunca
+  // sombreia o watcher no caminho normal — é só fallback.
+  assert.ok(!src.includes('getSaimoDashSource(canal) || getSaimoLiveDashSource(canal)'),
+    'disco de 6h não vem antes do watcher de 20min em nenhum caminho');
 });
 
 test('item3 irmãos: saimo-source renova com fonte presente; external invalida caches no retry', () => {

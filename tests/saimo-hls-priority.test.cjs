@@ -398,14 +398,24 @@ test('saimo-hls-segment: sub-playlist /m3/<base64> CT text/plain é reescrita (d
 test('saimo-hls-segment: segmento em CDN dinâmico com assinatura válida é aceito', async () => {
   installFetch(() => ({
     ok: true, status: 206,
-    headers: { get: (h) => (h === 'content-type' ? 'application/javascript' : null) },
+    headers: { get: (h) => ({
+      'content-type': 'application/javascript',
+      'content-length': '100',
+      'content-range': 'bytes 0-99/1000',
+    }[h] ?? null) },
     body: { pipe() {}, on() {} },
   }));
   const res = mockRes();
   const segUrl = 'https://cincloud1.xyz/p/qJm_xCYOFa1KS2tXg7ySNe1h-IE62.js';
-  await routes.handleSaimoHlsSegment(mockReq(segQuery(segUrl)), res);
+  const req = mockReq(segQuery(segUrl));
+  req.headers = { range: 'bytes=0-99' };
+  await routes.handleSaimoHlsSegment(req, res);
   assert.equal(res._status, 206, 'segmento assinado em CDN dinâmico deve passar');
   assert.equal(res._headers['content-type'], 'video/MP2T', 'segmento .js mascarado normaliza p/ MP2T sob nosniff');
+  assert.equal(res._headers['content-range'], 'bytes 0-99/1000');
+  assert.equal(res._headers['content-length'], '100');
+  assert.equal(fetchCalls[0].headers.Range, 'bytes=0-99', 'Range de mídia encaminhado');
+  assert.equal(fetchCalls[0].headers['Accept-Encoding'], 'identity');
 });
 
 test('saimo-hls-segment: URL SEM assinatura → 403 (proxy aberto fechado)', async () => {
@@ -455,4 +465,65 @@ test('saimo-hls-segment: segmento binário retornando 200 OK text/html (página 
   await routes.handleSaimoHlsSegment(mockReq(segQuery('https://embedvip4.xyz/cdn/down/deadsegment')), res);
   assert.equal(res._status, 502, 'segmento binário com text/html deve retornar 502 para acionar fallback');
   assert.equal(cancelled, true, 'stream upstream deve ser cancelado');
+});
+
+test('saimo-hls-segment: 206 com framing inválido (CL total) vira 502, sem headers de mídia', async () => {
+  let cancelled = false;
+  installFetch(() => ({
+    ok: true, status: 206,
+    headers: { get: (h) => ({
+      'content-type': 'video/mp2t',
+      'content-length': '1000', // total, não o span do range
+      'content-range': 'bytes 0-99/1000',
+    }[h] ?? null) },
+    body: { pipe() {}, on() {}, cancel: async () => { cancelled = true; } },
+  }));
+  const res = mockRes();
+  const req = mockReq(segQuery('https://cincloud1.xyz/p/seg.ts'));
+  req.headers = { range: 'bytes=0-99' };
+  await routes.handleSaimoHlsSegment(req, res);
+  assert.equal(res._status, 502);
+  assert.equal(res._headers['content-length'], undefined, 'CL inválido nunca é prometido');
+  assert.equal(cancelled, true, 'corpo upstream cancelado');
+});
+
+test('saimo-hls-segment: Range do cliente NÃO vai pra sub-playlist; identity vai sempre', async () => {
+  installFetch(() => ({
+    ok: true, status: 200,
+    headers: { get: (h) => (h === 'content-type' ? 'text/plain;charset=UTF-8' : null) },
+    arrayBuffer: async () => new TextEncoder().encode(FIREPLAYER_MEDIA).buffer,
+  }));
+  const res = mockRes();
+  const req = mockReq(segQuery(MEDIA_URL));
+  req.headers = { range: 'bytes=0-99' };
+  await routes.handleSaimoHlsSegment(req, res);
+  assert.equal(fetchCalls[0].headers.Range, undefined, 'manifesto nunca leva Range');
+  assert.equal(fetchCalls[0].headers['Accept-Encoding'], 'identity');
+  assert.ok(String(res._sent).includes('/api/saimo-hls-segment?url='), 'playlist reescrita inteira');
+});
+
+test('saimo-hls-segment: close do cliente destrói o stream do segmento', async () => {
+  const { EventEmitter } = require('node:events');
+  let destroyed = false;
+  installFetch(() => ({
+    ok: true, status: 200,
+    headers: { get: (h) => ({
+      'content-type': 'video/mp2t',
+      'content-length': '1000',
+    }[h] ?? null) },
+    body: { pipe() {}, on() {}, destroy() { destroyed = true; } },
+  }));
+  const res = new EventEmitter();
+  res._status = 200; res._headers = {}; res.headersSent = false; res.writableEnded = false;
+  res.status = function (c) { this._status = c; return this; };
+  res.setHeader = function (k, v) { this._headers[k.toLowerCase()] = v; return this; };
+  res.write = function () { return true; };
+  res.end = function () { this.writableEnded = true; return this; };
+  res.destroy = function () { this.destroyed = true; };
+  const req = mockReq(segQuery('https://cincloud1.xyz/p/seg2.ts'));
+  await routes.handleSaimoHlsSegment(req, res);
+  assert.equal(res._status, 200);
+  assert.equal(res._headers['content-length'], '1000', 'CL validado repassado');
+  res.emit('close');
+  assert.equal(destroyed, true, 'close destrói a origem, não só aborta o fetch');
 });

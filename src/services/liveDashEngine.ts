@@ -9,11 +9,30 @@ export const DASH_SHAKA_SCRIPT_TIMEOUT_MS = 8000;
 export const DASH_INITIAL_FRAME_TIMEOUT_MS = 18000;
 
 /**
+ * Watchdog Live (HLS/DASH) segurado: offline ou aba/app escondido
+ * (fora do PiP, onde o vídeo segue visível) NÃO prova servidor morto
+ * — sem rede nenhum servidor responde e escondido o navegador pode
+ * suspender decode/timers com currentTime parado. Agir nesses
+ * estados queimava a lista inteira (failedServers) e deixava o erro
+ * "todos falharam" ao voltar. Segurar não marca como agido nem conta
+ * tick: ao voltar online/visível, o próximo tick reavalia do zero.
+ */
+export function shouldHoldLiveWatchdog(input: {
+  online: boolean;
+  hidden: boolean;
+  inPip?: boolean;
+}): boolean {
+  if (!input.online) return true;
+  return input.hidden && !input.inPip;
+}
+
+/**
  * Timeout inicial do DASH: independente de video.paused (autoplay
  * bloqueado nasce paused sem frame e o watchdog antigo retornava
  * antes de agir — sintonia eterna). Só a pausa EXPLÍCITA do usuário
  * segura a ação, e sem marcar como agido: ao retomar, se ainda não
- * há frame, o próximo tick age.
+ * há frame, o próximo tick age. Offline/escondido idem (ver
+ * shouldHoldLiveWatchdog): não queima o servidor sem prova.
  */
 export function shouldActOnDashInitialTimeout(input: {
   elapsedMs: number;
@@ -21,8 +40,15 @@ export function shouldActOnDashInitialTimeout(input: {
   readyState: number;
   userPaused: boolean;
   alreadyActed: boolean;
+  online?: boolean;
+  hidden?: boolean;
+  inPip?: boolean;
 }): boolean {
   if (input.alreadyActed || input.userPaused) return false;
+  // Mesma regra de shouldHoldLiveWatchdog, inline p/ a função seguir
+  // autocontida (extração de teste carrega só esta declaração).
+  if (input.online === false) return false;
+  if (input.hidden === true && input.inPip !== true) return false;
   if (input.elapsedMs <= DASH_INITIAL_FRAME_TIMEOUT_MS) return false;
   return input.currentTime === 0 && input.readyState < 2;
 }
@@ -50,6 +76,8 @@ export interface LiveDashEngineOptions {
   freezeReloadsRef: { current: number };
   /** Pausa intencional do usuário: load não dá play por cima dela. */
   userPausedRef?: { current: boolean };
+  /** PiP nativo: document hidden mas vídeo visível — watchdog segue. */
+  isInPipRef?: { current: boolean };
   switchToNextServer: (reason: string) => void;
   handleFreezeRecovery: (reason: string) => void;
   noteStableLivePlayback: (fragBufferedSignal?: boolean) => void;
@@ -85,6 +113,7 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     hasAlternative,
     freezeReloadsRef,
     userPausedRef,
+    isInPipRef,
     switchToNextServer,
     handleFreezeRecovery,
     noteStableLivePlayback,
@@ -100,6 +129,12 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   let dashFailed = false;
   const triggerDashError = (reason: string, fallbackMsg: string) => {
     if (!isActive || dashFailed) return;
+    // Offline, falha de rede/init não prova servidor morto: trocar
+    // aqui queimava a lista inteira sem rede. Não marca dashFailed —
+    // o handler 'online' do modal remonta via nonce ao reconectar.
+    // Veredito de aparelho (DRM/codec) é verdade mesmo offline e age.
+    const deviceVerdict = /drm|codec/i.test(reason);
+    if (!deviceVerdict && typeof navigator !== 'undefined' && navigator.onLine === false) return;
     dashFailed = true;
     if (hasAlternative) {
       switchToNextServer(reason);
@@ -341,6 +376,20 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     if (!isActive) return;
     const v = videoRef.current;
     if (!v) return;
+    // Offline/escondido (fora do PiP): não conta tick nem queima
+    // servidor; reancora o tempo p/ o período segurado não virar
+    // "freeze" no primeiro tick ao voltar.
+    const watchdogHeld = shouldHoldLiveWatchdog({
+      online: typeof navigator === 'undefined' || navigator.onLine !== false,
+      hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+      inPip: isInPipRef?.current === true,
+    });
+    if (watchdogHeld) {
+      dashFrozenTicks = 0;
+      dashStableTicks = 0;
+      dashLastTime = v.currentTime;
+      return;
+    }
     // Inicial ANTES do guard de paused: autoplay bloqueado/attach
     // pendurado nasce paused sem frame e nunca agia ("Sintonizando"
     // eterno). Pausa explícita do usuário segura (ver helper).
@@ -350,6 +399,9 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       readyState: v.readyState,
       userPaused: userPausedRef?.current === true,
       alreadyActed: dashInitialActed,
+      online: typeof navigator === 'undefined' || navigator.onLine !== false,
+      hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+      inPip: isInPipRef?.current === true,
     })) {
       dashInitialActed = true;
       if (hasAlternative) switchToNextServer('timeout de sintonia dash');

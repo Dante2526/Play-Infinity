@@ -169,11 +169,13 @@ router.get("/api/bolodechocolate", async (req, res) => {
     }
 
     // 1. Prioridade: fonte DASH ClearKey oficial (ex.: aiv-cdn.net) direto do catálogo Saimo.
-    // Após refresh forçado o watcher (catálogo de 20 min recém-buscado)
-    // é mais fresco que o arquivo (sync de 6h) e vem primeiro.
-    let saimoDash = forceRefresh
-      ? getSaimoLiveDashSource(canal) || getSaimoDashSource(canal)
-      : getSaimoDashSource(canal) || getSaimoLiveDashSource(canal);
+    // O watcher (catálogo renovado a cada 20 min) é SEMPRE mais fresco
+    // que o arquivo em disco (sync de 6h): ele vem primeiro também no
+    // caminho normal — antes o disco sombreava o watcher e servia token
+    // de até 6h mesmo com o watcher já tendo o novo, até o cliente
+    // falhar e pedir refresh. O disco é só fallback (watcher ainda sem
+    // o canal / processo recém-subido).
+    let saimoDash = getSaimoLiveDashSource(canal) || getSaimoDashSource(canal);
     if (!saimoDash && !forceRefresh) {
       await forceTokenRefresh(canal);
       saimoDash = getSaimoLiveDashSource(canal) || getSaimoDashSource(canal);

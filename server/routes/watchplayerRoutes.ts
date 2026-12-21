@@ -7,7 +7,7 @@ import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PR
 import { verifyWatchPlayerHtmlStreamVerdict } from "./encontreiLookup";
 import { isWatchPlayerUnavailablePage } from "../services/playbackChecks";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
-import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap, PROXY_HTML_SANDBOX_CSP, OPAQUE_ORIGIN_SHIM_TAG } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
@@ -53,6 +53,11 @@ const router = Router();
   router.get("/api/watchplayer-stream", async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      // HTML de terceiro same-origin: origem opaca via CSP sandbox
+      // (sem allow-same-origin) em TODA resposta HTML da rota, inclusive
+      // páginas de erro e navegação top-level. A resposta final troca
+      // pelo CSP completo, que inclui o mesmo sandbox.
+      res.setHeader("Content-Security-Policy", PROXY_HTML_SANDBOX_CSP);
       
       const deadlineAt = Date.now() + WATCH_PLAYER_DEADLINE_MS;
       const remainingMs = () => Math.max(0, deadlineAt - Date.now());
@@ -462,10 +467,10 @@ const router = Router();
       // fetch/XHR resolverem '/api/...' contra o host do Watch, não
       // contra a VPS. Absoluta com window.location.origin (a origem
       // real do iframe, sem depender de Host/forwarded no servidor).
-      html = html.replace(/(?:var|let|const)\s+HOME_URL\s*=\s*['"]https:\/\/v[12]\.watchplay\.shop\/?['"];?/g, "var HOME_URL = window.location.origin + '/api/watchplay-proxy';");
-      html = html.replace(/\$\{HOME_URL\}\/api/g, () => "${window.location.origin}/api/watchplay-proxy-api");
-      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api\//g, "window.location.origin$1/api/watchplay-proxy-api/");
-      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api(?=['"])/g, "window.location.origin$1/api/watchplay-proxy-api");
+      html = html.replace(/(?:var|let|const)\s+HOME_URL\s*=\s*['"]https:\/\/v[12]\.watchplay\.shop\/?['"];?/g, "var HOME_URL = (window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watchplay-proxy';");
+      html = html.replace(/\$\{HOME_URL\}\/api/g, () => "${window.__PI_OWN_ORIGIN__ || window.location.origin}/api/watchplay-proxy-api");
+      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api\//g, "(window.__PI_OWN_ORIGIN__ || window.location.origin)$1/api/watchplay-proxy-api/");
+      html = html.replace(/HOME_URL(\s*\+\s*['"])\/api(?=['"])/g, "(window.__PI_OWN_ORIGIN__ || window.location.origin)$1/api/watchplay-proxy-api");
       html = html.replace(/src=["']\/assets\//g, 'src="https://v2.watchplay.shop/assets/');
       html = html.replace(/href=["']\/assets\//g, 'href="https://v2.watchplay.shop/assets/');
 
@@ -771,9 +776,9 @@ const router = Router();
                   return parsed.pathname === p || parsed.pathname.indexOf(p + '/') === 0;
                 });
                 if (!isOwnPath) return url;
-                if (url.charAt(0) === '/' || parsed.origin === window.location.origin ||
+                if (url.charAt(0) === '/' || parsed.origin === (window.__PI_OWN_ORIGIN__ || window.location.origin) ||
                     parsed.hostname === 'watchplay.shop' || parsed.hostname.endsWith('.watchplay.shop')) {
-                  return window.location.origin + parsed.pathname + parsed.search;
+                  return (window.__PI_OWN_ORIGIN__ || window.location.origin) + parsed.pathname + parsed.search;
                 }
               } catch(e) {}
               return url;
@@ -828,7 +833,7 @@ const router = Router();
                 var isWatchCdn = host === 'hclod.qzz.io' || host.endsWith('.hclod.qzz.io') ||
                   host === 'watchplay.shop' || host.endsWith('.watchplay.shop');
                 if (parsed.protocol === 'https:' && isWatchCdn && /\\.m3u8($|\\?)/i.test(parsed.pathname + parsed.search)) {
-                  return window.location.origin + '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
+                  return (window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
                 }
               } catch(e) {}
               return url;
@@ -1210,7 +1215,7 @@ const router = Router();
                       var choiceTarget = null;
                       try {
                         if (optHref.indexOf('/api/') === 0) {
-                          choiceTarget = window.location.origin + optHref;
+                          choiceTarget = (window.__PI_OWN_ORIGIN__ || window.location.origin) + optHref;
                         } else {
                           var paramsNow = new URLSearchParams(window.location.search);
                           var embedTarget = paramsNow.get('url') || 'https://v2.watchplay.shop/';
@@ -1218,7 +1223,7 @@ const router = Router();
                           if (resolvedChoice.protocol === 'https:' &&
                               (resolvedChoice.hostname === 'watchplay.shop' ||
                                resolvedChoice.hostname.endsWith('.watchplay.shop'))) {
-                            choiceTarget = window.location.origin +
+                            choiceTarget = (window.__PI_OWN_ORIGIN__ || window.location.origin) +
                               '/api/watchplayer-stream?url=' + encodeURIComponent(resolvedChoice.toString());
                             var resumeT = parseInt(paramsNow.get('t') || '0', 10);
                             if (resumeT > 2) choiceTarget += '&t=' + resumeT;
@@ -1480,8 +1485,8 @@ const router = Router();
                               // Legenda só same-origin http(s): javascript:/data:/
                               // origem externa vindos de postMessage são recusados.
                               var _subUrl = null;
-                              try { _subUrl = new URL(e.data.url, window.location.origin); } catch(_subErr) {}
-                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== window.location.origin) return;
+                              try { _subUrl = new URL(e.data.url, window.__PI_OWN_ORIGIN__ || window.location.origin); } catch(_subErr) {}
+                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return;
                               track.src = _subUrl.href;
                               track.default = true;
                               vid.appendChild(track);
@@ -2099,9 +2104,10 @@ const router = Router();
 
       // HTML de terceiro servido same-origin: remove vetores que não são
       // o player (meta-refresh, form, object/embed, script externo fora
-      // do WatchPlay) e trava com CSP. Inline do player permanece —
-      // sandbox de origem opaca quebraria a API same-origin/localStorage
-      // e precisa de teste em aparelho antes de ligar.
+      // do WatchPlay) e trava com CSP + sandbox de origem opaca (sem
+      // allow-same-origin). O shim de storage/origem entra primeiro no
+      // <head> e as URLs nossas usam __PI_OWN_ORIGIN__ + CORS Origin:null
+      // nos proxies (watch-hls/watchplay-proxy-api) p/ não quebrar a API.
       html = html
         .replace(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*>/gi, "")
         .replace(/<\/?(?:form|object|embed|base)[^>]*>/gi, (tag) => tag.toLowerCase().includes("watchplay.shop") ? tag : "")
@@ -2122,9 +2128,14 @@ const router = Router();
       if (requestOrigin) {
         html = html.replace(/(^|["'=:(])\/api\/watch-hls\?tok=/gm, `$1${requestOrigin}/api/watch-hls?tok=`);
       }
+      // Shim ANTES de qualquer script deles (storage/origem opaca).
+      html = /<head[^>]*>/i.test(html)
+        ? html.replace(/<head[^>]*>/i, (tag) => tag + OPAQUE_ORIGIN_SHIM_TAG)
+        : OPAQUE_ORIGIN_SHIM_TAG + html;
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy",
+        PROXY_HTML_SANDBOX_CSP + "; " +
         "default-src 'self' https://v2.watchplay.shop https://v1.watchplay.shop; " +
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://v2.watchplay.shop https://v1.watchplay.shop; " +
         "style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; " +
@@ -2167,7 +2178,19 @@ const router = Router();
   // Segmento é pipe sem bufferizar (VPS 1 GB), idle só esperando byte
   // do upstream. Log só status/host — nunca URL assinada.
   // ==========================================================================
-  router.get("/api/watch-hls", async (req, res) => {
+  // Player em origem opaca (CSP sandbox) busca playlist/segmento com
+  // Origin: null — sem ACAO o hls.js morre em CORS. Token/allowlist
+  // continuam sendo a autorização; CORS não libera nada sozinho.
+  const watchHlsCors = (req: any, res: any, next: any) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Range");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+    if (req.method === "OPTIONS") return res.status(204).end();
+    return next();
+  };
+  router.options("/api/watch-hls", watchHlsCors);
+  router.get("/api/watch-hls", watchHlsCors, async (req, res) => {
     const forceResign = req.query.rs === "1";
     let upstreamUrl = "";
     let pageUrl: string | undefined;

@@ -156,7 +156,7 @@ test('Bug 5: ponte local de vídeo offline passa source: window, aplica resume s
   );
   assert.match(
     modal,
-    /if \(isOfflineMediaRef\.current\)\s*\{\s*window\.postMessage\(\{\s*type:\s*"SEEK_ABSOLUTE",\s*time:\s*target\s*\},\s*"\*"\);/
+    /if \(isOfflineMediaRef\.current\)\s*\{\s*window\.postMessage\(\{\s*type:\s*"SEEK_ABSOLUTE",\s*time:\s*target,\s*piInternalResume:\s*true\s*\},\s*"\*"\);/
   );
   const localVideoStart = modal.indexOf('ref={localVideoRef}');
   const localVideoEnd = modal.indexOf('<iframe', localVideoStart);

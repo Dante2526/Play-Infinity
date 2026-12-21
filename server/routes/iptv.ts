@@ -1,7 +1,7 @@
 import { isAllowedEmbedUrl, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
-import { isPrivateOrLocalHost, signProxyUrl } from "../utils/helpers";
+import { isPrivateOrLocalHost, createOpaqueProxyToken } from "../utils/helpers";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
 import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer, deriveWatchRequestOrigin } from "../services/watchHlsProxy";
 
@@ -76,16 +76,22 @@ export async function getFreshXtreamToken(): Promise<string> {
 router.get("/api/iptv/:channelId", async (req, res) => {
   try {
     const channelId = req.params.channelId;
+    // stream_id Xtream é numérico: qualquer outra coisa (../, query
+    // disfarçada, path extra) é injeção no path upstream com a nossa
+    // credencial — recusa antes de montar a URL.
+    if (!/^\d{1,12}$/.test(channelId)) {
+      return res.status(400).json({ success: false, error: "Canal inválido." });
+    }
     const base = await getFreshXtreamToken();
 
     // Constrói a URL fresca
     const streamUrl = `${base}/${channelId}.m3u8`;
 
-    // Location RELATIVO (mesmo fix do externalRoutes): absoluto com
-    // https forçado em produção quebrava cliente interno em HTTP puro
-    // (Sentinela em 127.0.0.1:3000 recebia TLS numa porta HTTP) e
-    // dependia do Host. Relativo resolve contra a origem já usada.
-    const params = new URLSearchParams({ url: streamUrl, sig: signProxyUrl(streamUrl) });
+    // Location RELATIVO (mesmo fix do externalRoutes) e OPACO: a URL
+    // com usuário/senha Xtream não vai mais no `url=` do redirect
+    // (histórico, log de acesso e qualquer um com o link liam a
+    // credencial). Token cifrado com TTL; o live proxy decifra.
+    const params = new URLSearchParams({ tok: createOpaqueProxyToken(streamUrl) });
     res.setHeader("Cache-Control", "no-store");
     res.redirect(302, `/api/live-stream-proxy?${params.toString()}`);
   } catch (e: any) {
@@ -170,7 +176,10 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
   try {
     let urlToProbe = targetUrl;
     if (targetUrl.startsWith("/api/iptv/")) {
-      const channelId = targetUrl.replace("/api/iptv/", "");
+      const channelId = targetUrl.replace("/api/iptv/", "").split(/[?#]/)[0];
+      if (!/^\d{1,12}$/.test(channelId)) {
+        return { online: false, statusCode: 0, error: "Canal Xtream inválido." };
+      }
       isXtreamPath = true;
       // getFreshXtreamToken faz fetch + .json() no player_api.php. Se o
       // provedor (up.kiwi) caiu e respondeu HTML (Cloudflare error page),
@@ -681,6 +690,14 @@ router.get("/api/admin/probe-channel", async (req, res) => {
   // API 4: Proxy WatchPlay API (para obter opções de episódio e player sem bloqueio de CORS)
   // Usa v2.watchplay.shop diretamente para evitar 301 em v1 que converte POST em GET e descarta o body.
   router.all(["/api/watchplay-proxy-api", "/api/watchplay-proxy-api/api", "/api/watchplay-proxy", "/api/watchplay-proxy/api"], async (req, res) => {
+    // Player Watch em origem opaca (CSP sandbox): Origin: null e
+    // preflight pelo X-Requested-With do $.ajax. Sem ACAO a API interna
+    // do player morria em CORS. Resposta já vem tokenizada; CORS não
+    // libera nada que um cliente não-browser já não pudesse pedir.
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With");
+    if (req.method === "OPTIONS") return res.status(204).end();
     try {
       // Página do player (referer do iframe carrega ?url=<página do
       // Watch>): vira referer upstream e página do token, pra

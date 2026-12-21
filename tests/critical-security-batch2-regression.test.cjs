@@ -17,9 +17,11 @@ test('Xtream: sem fallback hardcoded de host/usuário/senha', () => {
   assert.ok(!/XTREAM_(HOST|USER|PASS)\s*\|\|\s*["'][^"']+["']/.test(src), 'fallback hardcoded Xtream não deve existir');
   assert.match(src, /XtreamNotConfiguredError/);
   assert.match(src, /status\(503\)/);
-  // Redirect do canal vai para o proxy assinado, nunca direto ao upstream.
+  // Redirect do canal vai para o proxy com token opaco, nunca direto ao
+  // upstream nem com a credencial visível no url=.
   assert.match(src, /live-stream-proxy/);
-  assert.match(src, /signProxyUrl\(streamUrl\)/);
+  assert.match(src, /createOpaqueProxyToken\(streamUrl\)/);
+  assert.ok(!/url:\s*streamUrl/.test(src));
 });
 
 test('live: format=json não devolve URL upstream (directUrl/url crua)', () => {

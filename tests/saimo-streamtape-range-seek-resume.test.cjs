@@ -75,12 +75,20 @@ test('item 8: handler usa o helper, rebusca manifesto 206 sem Range e não enven
   assert.match(saimoSrc, /if \(upstreamRes\.status !== 206\) markSourceFailed\(streamUrl\);\n          continue;\n        \}\n        const trimmed/);
   // 416 (Range fora do arquivo) não envenena cache/breaker nem solta pin.
   assert.match(saimoSrc, /if \(upstreamRes\.status !== 416\) \{\n          markSourceFailed/);
-  // Irmão: proxy de segmento nunca encaminha Range do cliente pra
-  // sub-playlist (não há leitura de req.headers.range no handler).
+  // Irmão: proxy de segmento encaminha Range SÓ pra mídia (byterange/
+  // init segment) via o mesmo helper — manifesto/sub-playlist nunca
+  // leva Range, e range malformado/multi não atravessa.
   const segStart = saimoSrc.indexOf('export async function handleSaimoHlsSegment');
   const segEnd = saimoSrc.indexOf('saimoRouter.get("/api/saimo-hls-segment"');
   assert.ok(segStart >= 0 && segEnd > segStart);
-  assert.ok(!saimoSrc.slice(segStart, segEnd).includes('headers.range'));
+  const segBlock = saimoSrc.slice(segStart, segEnd);
+  assert.match(segBlock, /saimoUpstreamRangeHeader\(\s*targetUrl,/);
+  assert.ok(!segBlock.includes('headers["Range"] = req.headers.range'),
+    'Range do cliente nunca vai cru pro upstream');
+  assert.equal(saimo.saimoUpstreamRangeHeader('https://cdn.example/seg.ts', 'bytes=0-1,4-5'), undefined);
+  assert.equal(saimo.saimoUpstreamRangeHeader('https://cdn.example/seg.ts', 'bytes=abc'), undefined);
+  assert.equal(saimo.saimoUpstreamRangeHeader('https://embedplayer2.xyz/m3/abc', 'bytes=0-99'), undefined);
+  assert.equal(saimo.saimoUpstreamRangeHeader('https://cdn.example/seg.ts', 'bytes=100-199'), 'bytes=100-199');
 });
 
 test('item 10: clamp de seek [0, duration] nos dois players', () => {

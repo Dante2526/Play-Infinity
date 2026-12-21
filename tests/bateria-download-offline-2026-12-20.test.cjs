@@ -276,6 +276,7 @@ function makeBridge() {
   const video = {
     currentTime: 0,
     duration: 600,
+    readyState: 4,
     paused: true,
     muted: false,
     volume: 1,
@@ -291,6 +292,8 @@ function makeBridge() {
     video,
     offlineResumeSeekPendingRef: pendingRef,
     offlinePlayAfterSeekRef: playAfterRef,
+    offlinePendingSeekRef: { current: null },
+    pendingSeekRef: { current: null },
     sendLocalStatus: () => statuses.push({
       currentTime: video.currentTime,
       paused: video.paused,

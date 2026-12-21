@@ -6,17 +6,57 @@
  */
 import { Router } from "express";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
+import { validateSafeUrl } from "../utils/helpers";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
+import { ALLOWED_STREAMING_DOMAINS } from "../../src/data/streamingAllowlist";
 
 const router = Router();
+
+// Origens de mídia permitidas na CSP: a MESMA allowlist VOD da
+// validação (+ CDNs conhecidas que validateSafeUrl aceita),
+// p/ redirect de CDN homologado não morrer na CSP. Domínio banido
+// que consta na allowlist por legado (superflixapi.top, videasy.to)
+// fica FORA da CSP e é barrado antes, na validação.
+const NATIVE_PLAYER_MEDIA_SRC = [
+  "'self'",
+  "blob:",
+  ...ALLOWED_STREAMING_DOMAINS
+    .filter((d) => !isServerBlacklisted(d))
+    .flatMap((d) => [`https://${d}`, `https://*.${d}`]),
+  "https://*.qzz.io",
+  "https://*.akamaihd.net",
+  "https://*.cloudfront.net",
+  "https://*.fastly.net",
+].join(" ");
 
 // Página bridge genérica para tocar arquivos .mp4 cru e emitir eventos para a skin
 router.get("/api/native-player", async (req, res) => {
   const videoUrl = req.query.url as string;
-  if (!videoUrl) return res.status(400).send("Missing url parameter");
+  if (!videoUrl || typeof videoUrl !== "string" || videoUrl.length > 4096) {
+    return res.status(400).send("Missing url parameter");
+  }
   let parsedVideoUrl: URL;
   try { parsedVideoUrl = new URL(videoUrl); } catch { return res.status(400).send("Invalid url parameter"); }
-  if (parsedVideoUrl.protocol !== "https:" && parsedVideoUrl.protocol !== "http:") {
+  // https em produção (http é mixed-content na página https e só
+  // servia p/ downgrade); http só fora de produção (dev local).
+  const protocolOk = parsedVideoUrl.protocol === "https:"
+    || (parsedVideoUrl.protocol === "http:" && process.env.NODE_ENV !== "production");
+  if (!protocolOk || parsedVideoUrl.username || parsedVideoUrl.password) {
     return res.status(400).send("Invalid url parameter");
+  }
+  // Allowlist + host privado/local (textual) + blacklist: antes
+  // qualquer http(s) tocava aqui — inclusive provedor banido e host
+  // de intranet a partir do navegador do cliente. URL salva de CDN
+  // fora da allowlist passa a recusar (403) em vez de tocar. Sem
+  // resolução DNS: quem busca a mídia é o navegador (não é SSRF do
+  // servidor) e DNS de CDN homologado pode resolver p/ faixa
+  // benchmark/CGNAT em alguns resolvedores, bloqueando fonte boa.
+  if (isServerBlacklisted(parsedVideoUrl.hostname)) {
+    return res.status(403).send("Blocked url parameter");
+  }
+  const validation = validateSafeUrl(videoUrl);
+  if (!validation.valid) {
+    return res.status(403).send("Blocked url parameter");
   }
   // JSON.stringify + escape de <: encodeURIComponent NÃO escapa apóstrofo
   // e a URL era injetada entre aspas simples (XSS same-origin).
@@ -414,6 +454,19 @@ router.get("/api/native-player", async (req, res) => {
 </html>`;
 
   res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  // CSP própria (o helmet de /api/* desliga CSP p/ players de
+  // terceiro): aqui o HTML é nosso — inline mínimo, mídia/conexão
+  // só self + origem validada + allowlist, nada de frame/form/base.
+  res.setHeader("Content-Security-Policy",
+    "default-src 'self'; "
+    + "script-src 'unsafe-inline'; "
+    + "style-src 'unsafe-inline'; "
+    + `media-src ${NATIVE_PLAYER_MEDIA_SRC} ${parsedVideoUrl.origin}; `
+    + `connect-src 'self' ${parsedVideoUrl.origin}; `
+    + "img-src 'self' data: blob:; "
+    + "object-src 'none'; frame-src 'none'; frame-ancestors 'self'; "
+    + "base-uri 'none'; form-action 'none'");
   return res.send(html);
 });
 

@@ -18,7 +18,7 @@ import { getFirestore, doc, setDoc, getDoc } from "firebase/firestore";
 import { verifyFirebaseUserToken } from "./server/middlewares/requireAdminAuth";
 import { checkVipSeason, checkVizerSeason } from "./server/routes/encontreiLookup";
 import { configureServerLifecycle } from "./server/utils/serverLifecycle";
-import { readBytesWithCap, readJsonWithCap } from "./server/utils/httpSecurity";
+import { readBytesWithCap, readJsonWithCap, fetchWithValidatedRedirects } from "./server/utils/httpSecurity";
 import { startCatalogWatcher } from "./server/services/catalogWatcher";
 import { startAdminSentinel, reportDeadSourceDegradationToByte } from "./server/services/adminSentinel";
 import { startDeadSourceRevalidation } from "./server/services/deadSourceRevalidation";
@@ -163,7 +163,7 @@ process.on("uncaughtException", (err) => {
     const host = req.headers.host || '';
     if (host.includes('onrender.com')) {
       const canonicalHost = 'play-infinity.stream';
-      return res.redirect(301, `https://${canonicalHost}${req.originalUrl || '/'}`);
+      return res.redirect(301, `https://${canonicalHost}${(req.originalUrl || '/').replace(/^[/\\]{2,}/, '/')}`);
     }
     next();
   });
@@ -637,23 +637,48 @@ app.use(saimoLiveRouter);
   if (process.env.NODE_ENV === "production") {
     app.get("/assets/:file", async (req, res, next) => {
       const file = req.params.file;
-      if (file && (file.endsWith(".js") || file.endsWith(".css") || file.endsWith(".svg") || file.endsWith(".png"))) {
+      // Fallback de asset do Watch servido na NOSSA origem: nome estrito
+      // (sem ../, %2f, query disfarçada), MIME FORÇADO pela extensão
+      // (nunca o Content-Type do upstream — .js com text/html virava XSS
+      // same-origin), nosniff + CSP sandbox (SVG com script inerte até
+      // em navegação direta) e redirect só dentro do host do Watch.
+      const ASSET_MIME: Record<string, string> = {
+        ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+      };
+      const ext = file ? Object.keys(ASSET_MIME).find((e) => file.toLowerCase().endsWith(e)) : undefined;
+      if (file && ext && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(file) && !file.includes("..")) {
         try {
-          const upstreamRes = await fetch(`https://v2.watchplay.shop/assets/${file}`, {
-            signal: AbortSignal.timeout(8000),
-            headers: {
-              "Referer": "https://v2.watchplay.shop/",
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          const upstreamRes = await fetchWithValidatedRedirects(
+            `https://v2.watchplay.shop/assets/${encodeURIComponent(file)}`,
+            {
+              timeoutMs: 8000,
+              validateUrl: (u) => u.protocol === "https:" && u.hostname.toLowerCase() === "v2.watchplay.shop",
+              headers: {
+                "Referer": "https://v2.watchplay.shop/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              },
             },
-          });
+          );
           if (upstreamRes.ok) {
             const { bytes, exceeded } = await readBytesWithCap(upstreamRes, 8 * 1024 * 1024);
             if (!exceeded) {
-              const contentType = upstreamRes.headers.get("content-type") || (file.endsWith(".css") ? "text/css" : "text/javascript");
-              res.setHeader("Content-Type", contentType);
-              res.setHeader("Cache-Control", "public, max-age=86400");
-              return res.send(Buffer.from(bytes));
+              // Corpo HTML disfarçado de asset (página de erro/challenge
+              // do upstream com 200) não é servido na nossa origem.
+              const head = Buffer.from(bytes.subarray(0, 512)).toString("utf8").trimStart().toLowerCase();
+              const looksHtml = head.startsWith("<!doctype html") || head.startsWith("<html");
+              if (!looksHtml || ext === ".svg") {
+                res.setHeader("Content-Type", ASSET_MIME[ext]);
+                res.setHeader("X-Content-Type-Options", "nosniff");
+                res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+                res.setHeader("Cache-Control", "public, max-age=86400");
+                return res.send(Buffer.from(bytes));
+              }
             }
+          } else {
+            try { await upstreamRes.body?.cancel(); } catch {}
           }
         } catch (e) {}
       }

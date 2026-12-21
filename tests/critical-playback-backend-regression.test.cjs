@@ -158,6 +158,7 @@ test('live: rewrite real marca KEY/MAP como segmento e MEDIA como manifesto', ()
     refererParam: '',
     agenteParam: '',
     signProxyUrl: () => 'signature',
+    createOpaqueProxyToken: (u) => 'tok-' + encodeURIComponent(u),
     classifyLiveHlsUriTag: live.classifyLiveHlsUriTag,
     URL,
     encodeURIComponent,

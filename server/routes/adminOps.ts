@@ -1180,7 +1180,8 @@ adminOpsRouter.post("/vps-action", async (req: Request, res: Response) => {
  */
 adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
   const repo = (req.query.repo as string) || process.env.GITHUB_REPOSITORY || "Dante2526/Play-Infinity";
-  const token = (req.query.token as string) || process.env.GITHUB_TOKEN || "";
+  // Token SÓ do ambiente: query string vaza em log de proxy/histórico.
+  const token = process.env.GITHUB_TOKEN || "";
 
   // Sanitiza repo formato owner/repo
   const cleanRepo = repo.replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
@@ -1219,9 +1220,9 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
       } catch {}
 
       if (response.status === 404) {
-        errorMsg = `Repositório '${cleanRepo}' não encontrado ou é privado. Se for privado, informe um Token de Acesso Pessoal (PAT) do GitHub nas configurações.`;
+        errorMsg = `Repositório '${cleanRepo}' não encontrado ou é privado. Se for privado, configure GITHUB_TOKEN no ambiente do servidor.`;
       } else if (response.status === 401 || response.status === 403) {
-        errorMsg = `Acesso negado ou limite de requisições do GitHub atingido. Adicione um Token do GitHub nas configurações.`;
+        errorMsg = `Acesso negado ou limite de requisições do GitHub atingido. Configure GITHUB_TOKEN no ambiente do servidor.`;
       }
 
       return res.status(response.status).json({

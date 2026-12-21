@@ -468,3 +468,32 @@ export async function readJsonWithCap(res: Response, maxBytes = 2 * 1024 * 1024)
   if (exceeded || !text) return null;
   try { return JSON.parse(text); } catch { return null; }
 }
+
+/**
+ * HTML de player de terceiros servido same-origin (watchplayer/myembed/
+ * embed-player): CSP `sandbox` SEM allow-same-origin força origem opaca
+ * mesmo em navegação top-level (o atributo sandbox do iframe do cliente
+ * não cobre abrir a URL direto na aba). Script deles não lê DOM/cookies/
+ * storage do Play Infinity, não abre popup e não sequestra a aba.
+ * allow-presentation preserva Cast/presentation; fullscreen/PiP/autoplay
+ * são permissions-policy do iframe pai, não tokens de sandbox.
+ */
+export const PROXY_HTML_SANDBOX_CSP = "sandbox allow-scripts allow-presentation";
+export const EMBED_HTML_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-presentation";
+
+/**
+ * Shim p/ origem opaca, injetado ANTES de qualquer script do player:
+ * - localStorage/sessionStorage/document.cookie lançam SecurityError em
+ *   origem opaca; player que lê sem try/catch morria na abertura. Shim em
+ *   memória (mesma técnica do sanitizador do embed-player). Persistência
+ *   entre aberturas se perde (skip-duration/A-V sync viram sessão) — o
+ *   modal/skin guardam posição/volume do lado de cá via postMessage.
+ * - window.location.origin === "null" em origem opaca: código nosso usa
+ *   window.__PI_OWN_ORIGIN__ (derivado do href, que continua sendo a URL
+ *   real) em vez de location.origin.
+ */
+export const OPAQUE_ORIGIN_SHIM_JS = `(function(){try{window.__PI_OWN_ORIGIN__=new URL(window.location.href).origin;}catch(e){window.__PI_OWN_ORIGIN__="";}
+function shim(name){try{window[name].getItem("");}catch(e){var mem={};try{Object.defineProperty(window,name,{configurable:true,get:function(){return{getItem:function(k){return Object.prototype.hasOwnProperty.call(mem,k)?mem[k]:null;},setItem:function(k,v){mem[k]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){return Object.keys(mem)[i]||null;},get length(){return Object.keys(mem).length;}};}});}catch(e2){}}}
+shim("localStorage");shim("sessionStorage");
+try{document.cookie;}catch(e){try{Object.defineProperty(document,"cookie",{configurable:true,get:function(){return "";},set:function(){}});}catch(e2){}}})();`;
+export const OPAQUE_ORIGIN_SHIM_TAG = `<script>${OPAQUE_ORIGIN_SHIM_JS}</script>`;

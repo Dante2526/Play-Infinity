@@ -50,7 +50,7 @@ test('modal: alvo <=2 limpa o pending offline e seeka p/ o alvo antes do PLAY', 
   assert.ok(branch.length > 0, 'ramo alvo<=2 do metadata existe');
   assert.match(branch, /offlineResumeSeekPendingRef\.current = false;/);
   assert.match(branch, /offlinePlayAfterSeekRef\.current = false;/);
-  assert.match(branch, /window\.postMessage\(\{ type: "SEEK_ABSOLUTE", time: target \}, "\*"\);/);
+  assert.match(branch, /window\.postMessage\(\{ type: "SEEK_ABSOLUTE", time: target, piInternalResume: true \}, "\*"\);/);
   // O PLAY do metadata vem DEPOIS do ramo que limpa o pending.
   assert.ok(modal.indexOf('} else if (target <= 2') <
     modal.indexOf('window.postMessage({ type: "PLAY" }, "*");\n          } else if (isPaused !== false)'));
@@ -83,8 +83,8 @@ test('modal: teto de 3s nos dois caminhos de seek e PAUSE cancela play agendado'
   assert.equal((modal.match(/offlineResumeSeekPendingRef\.current = false;/g) || []).length >= 4, true);
   assert.match(modal, /case "PAUSE":[\s\S]{0,200}offlinePlayAfterSeekRef\.current = false;/);
   // PLAY/TOGGLE_PLAY continuam respeitando o pending (capa sem flash do 0).
-  assert.match(modal, /case "PLAY":\s*\n\s*if \(offlineResumeSeekPendingRef\.current\)/);
-  assert.match(modal, /case "TOGGLE_PLAY":\s*\n\s*if \(offlineResumeSeekPendingRef\.current\)/);
+  assert.match(modal, /case "PLAY":\s*\n\s*if \(offlineResumeSeekPendingRef\.current \|\| offlinePendingSeekRef\.current\)/);
+  assert.match(modal, /case "TOGGLE_PLAY":\s*\n\s*if \(offlineResumeSeekPendingRef\.current \|\| offlinePendingSeekRef\.current\)/);
 });
 
 // --- #2: cast ----------------------------------------------------------------

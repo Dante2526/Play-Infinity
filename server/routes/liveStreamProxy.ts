@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { isPrivateOrLocalHost, isAllowedLiveStreamingDomain, signProxyUrl, verifyProxySignature } from "../utils/helpers";
-import { readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost, isAllowedLiveStreamingDomain, createOpaqueProxyToken, readOpaqueProxyToken, verifyProxySignature } from "../utils/helpers";
+import { readTextWithCap, fetchWithValidatedRedirects } from "../utils/httpSecurity";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import { liveChunkCache, liveVariantRefreshCache } from "../utils/caches";
 import { Readable } from "stream";
@@ -116,6 +116,12 @@ export function continuousTsSegmentChunks(
   
   
 
+  router.options("/api/live-stream-proxy", (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "*");
+    return res.status(204).end();
+  });
   router.get("/api/live-stream-proxy", async (req, res) => {
     try {
       // 1. Controle de CORS estrito (impede que sites de terceiros usem nosso proxy para economizar banda)
@@ -128,7 +134,11 @@ export function continuousTsSegmentChunks(
 
         /^(https?:\/\/)?play-infinity-[a-zA-Z0-9-]+\.run\.app$/i.test(origin);
 
-      if (origin) {
+      if (origin === "null") {
+        // Player em origem opaca (CSP sandbox watch/myembed): sem ACAO
+        // o hls.js morre em CORS. Token/allowlist seguem autorizando.
+        res.setHeader("Access-Control-Allow-Origin", "*");
+      } else if (origin) {
         if (isAllowedOrigin) {
           res.setHeader("Access-Control-Allow-Origin", origin);
           res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -146,7 +156,12 @@ export function continuousTsSegmentChunks(
         return res.status(204).end();
       }
 
-      const rawUrl = req.query.url as string;
+      // tok= opaco cifrado (emitido por nós: Xtream/external/saimo/
+      // playlist reescrita) decifra pra URL upstream sem expô-la.
+      // url=+sig= legado continua aceito (URLs montadas no cliente).
+      const tokUrl = readOpaqueProxyToken(req.query.tok);
+      if (req.query.tok && !tokUrl) return res.status(403).send("Token inválido ou expirado.");
+      const rawUrl = tokUrl || (req.query.url as string);
       if (!rawUrl) return res.status(400).send("URL ausente");
 
       let parsed: URL;
@@ -166,7 +181,7 @@ export function continuousTsSegmentChunks(
       }
 
       const signature = req.query.sig as string;
-      const isSignatureValid = signature && verifyProxySignature(rawUrl, signature);
+      const isSignatureValid = Boolean(tokUrl) || Boolean(signature && verifyProxySignature(rawUrl, signature));
 
       if (!isSignatureValid && !isAllowedLiveStreamingDomain(parsed.hostname)) {
         return res.status(403).send("Domínio não autorizado para proxy de streaming.");
@@ -174,7 +189,12 @@ export function continuousTsSegmentChunks(
 
       // Verifica cache em memória apenas para manifestos/playlists (.m3u8), sem acumular vídeos pesados na RAM
       const isExplicitSegment = req.query.is_segment === "true";
-      const agente = typeof req.query.agente === "string" ? req.query.agente : "";
+      const agenteRaw = typeof req.query.agente === "string" ? req.query.agente : "";
+      const agente = agenteRaw.length <= 200 && !/[\r\n]/.test(agenteRaw) ? agenteRaw : "";
+      const safeReferer = (() => {
+        const r = typeof req.query.referer === "string" ? req.query.referer : "";
+        try { const u = new URL(r); return u.protocol === "http:" || u.protocol === "https:" ? r : ""; } catch { return ""; }
+      })();
       const agenteParam = agente ? `&agente=${encodeURIComponent(agente)}` : "";
       const cacheKey = JSON.stringify([rawUrl, agente, req.query.referer || "", isExplicitSegment]);
       
@@ -197,17 +217,28 @@ export function continuousTsSegmentChunks(
       // NOVO: Recuperação de Variante /auth/
       // Se estamos pedindo uma variante com ?master=... e ela não está no cache ou o request direto der 502,
       // nós podemos recarregar a URL mestre no backend para pegar a nova variante.
-      const masterUrl = req.query.master as string;
-      const vidx = req.query.vidx as string;
+      const mtokUrl = readOpaqueProxyToken(req.query.mtok);
+      const masterUrl = mtokUrl || (req.query.master as string);
+      const vidxRaw = req.query.vidx as string;
+      const vidx = /^\d{1,3}$/.test(vidxRaw || "") ? vidxRaw : "";
       const masterSig = req.query.msig as string;
-      
-      if (masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+      const masterAuthorized = Boolean(mtokUrl) || Boolean(masterUrl && masterSig && verifyProxySignature(masterUrl, masterSig));
+
+      if (masterUrl && vidx && masterAuthorized) {
         const variantKey = `${masterUrl}|${vidx}`;
         const freshVariantUrl = liveVariantRefreshCache.get(variantKey);
         // Se a gente já refrescou recentemente e tem o link novo, repassa pra url atual
         if (freshVariantUrl && freshVariantUrl !== rawUrl) {
-           req.query.url = freshVariantUrl; 
-           // continua com o novo rawUrl... (apenas reescreve localmente)
+           // Variante cacheada só entra revalidada (host privado ou fora
+           // da allowlist sem assinatura não vira fetch do servidor).
+           try {
+             const fv = new URL(freshVariantUrl);
+             if ((fv.protocol === "http:" || fv.protocol === "https:") &&
+                 !(await isPrivateOrLocalHost(fv.hostname)) &&
+                 (isSignatureValid || isAllowedLiveStreamingDomain(fv.hostname))) {
+               req.query.url = freshVariantUrl;
+             }
+           } catch {}
         }
       }
 
@@ -230,8 +261,8 @@ export function continuousTsSegmentChunks(
         "Accept": "*/*"
       };
 
-      if (req.query.referer) {
-        headers["Referer"] = req.query.referer as string;
+      if (safeReferer) {
+        headers["Referer"] = safeReferer;
       }
 
       // Range só pra segmento explícito (init fMP4/partial/BYTERANGE):
@@ -269,6 +300,14 @@ export function continuousTsSegmentChunks(
 
       while (redirects < MAX_REDIRECTS) {
         if (clientController.signal.aborted) return;
+        // currentUrl muda por redirect/refresh/cache: host privado
+        // nunca é buscado, venha de onde vier.
+        try {
+          const cur = new URL(currentUrl);
+          if ((cur.protocol !== "http:" && cur.protocol !== "https:") || await isPrivateOrLocalHost(cur.hostname)) {
+            return res.status(403).send("Host não permitido.");
+          }
+        } catch { return res.status(400).send("URL inválida"); }
         const fetchController = new AbortController();
         activeFetchController = fetchController;
         if (clientController.signal.aborted) fetchController.abort();
@@ -310,11 +349,17 @@ export function continuousTsSegmentChunks(
         const isRedirectStatus = [301, 302, 303, 307, 308].includes(upstreamRes.status);
 
         // NOVO: Tratamento especial para erro 502/404 em variante associada a um mestre (up.kiwi expire token)
-        if (!isRedirectStatus && (!upstreamRes.ok || isInvalidManifest) && !variantRefreshAttempted && masterUrl && vidx && masterSig && verifyProxySignature(masterUrl, masterSig)) {
+        if (!isRedirectStatus && (!upstreamRes.ok || isInvalidManifest) && !variantRefreshAttempted && masterUrl && vidx && masterAuthorized) {
            variantRefreshAttempted = true;
            // Tenta buscar o mestre de novo e extrair a nova URL da variante respectiva
            try {
-             const mRes = await fetch(masterUrl, { headers, redirect: "follow", signal: AbortSignal.any([clientController.signal, AbortSignal.timeout(8000)]) });
+             // Redirect do master validado salto a salto (follow cego
+             // era SSRF pra host privado via 302 do upstream).
+             const mRes = await fetchWithValidatedRedirects(masterUrl, {
+               headers,
+               signal: AbortSignal.any([clientController.signal, AbortSignal.timeout(8000)]),
+               validateUrl: (u) => isSignatureValid || isAllowedLiveStreamingDomain(u.hostname),
+             });
              if (mRes.ok) {
                const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
                if (!mExceeded && mTxt.includes("#EXTM3U")) {
@@ -322,8 +367,19 @@ export function continuousTsSegmentChunks(
                  // (variantes <480p removidas); contar no master cru
                  // desalinhava e renovava para a variante errada.
                  const newVariant = extractLiveMasterVariantUrl(mTxt, vidx, mRes.url || masterUrl);
-                 if (newVariant && newVariant !== currentUrl) {
-                    console.log(`[Proxy] Token renovado para a variante ${vidx}: ${newVariant.substring(0, 100)}...`);
+                 // Variante nova é URL do upstream: só vira fetch depois
+                 // de validar protocolo/host privado/allowlist.
+                 let newVariantOk = false;
+                 if (newVariant) {
+                   try {
+                     const nv = new URL(newVariant);
+                     newVariantOk = (nv.protocol === "http:" || nv.protocol === "https:") &&
+                       !(await isPrivateOrLocalHost(nv.hostname)) &&
+                       (isSignatureValid || isAllowedLiveStreamingDomain(nv.hostname));
+                   } catch {}
+                 }
+                 if (newVariant && newVariantOk && newVariant !== currentUrl) {
+                    console.log(`[Proxy] Token renovado para a variante ${vidx} (host ${new URL(newVariant).hostname}).`);
                     // Salva no cache para os próximos requests
                     liveVariantRefreshCache.set(`${masterUrl}|${vidx}`, newVariant);
                     try { await upstreamRes.body?.cancel(); } catch {}
@@ -541,7 +597,7 @@ export function continuousTsSegmentChunks(
         const lines = cleanText.split("\n");
         const filteredLines = filterLivePlaylistLines(lines);
 
-        let baseReferer = req.query.referer as string;
+        let baseReferer = safeReferer;
         if (!baseReferer) {
           try {
             baseReferer = new URL(finalUrl).origin + "/";
@@ -553,7 +609,7 @@ export function continuousTsSegmentChunks(
 
         // Se este for um M3U8 Master (contém sub-manifestos #EXT-X-STREAM-INF)
         const isMasterManifest = filteredLines.some(l => l.startsWith("#EXT-X-STREAM-INF"));
-        const masterParam = isMasterManifest ? `&master=${encodeURIComponent(finalUrl)}&msig=${signProxyUrl(finalUrl)}` : "";
+        const masterParam = isMasterManifest ? `&mtok=${createOpaqueProxyToken(finalUrl)}` : "";
 
         let lastTag = "";
         let variantIndex = 0;
@@ -576,7 +632,7 @@ export function continuousTsSegmentChunks(
                 const kindParam = classifyLiveHlsUriTag(trimmed, uri) === "manifest"
                   ? "is_manifest=true"
                   : "is_segment=true";
-                return `URI="/api/live-stream-proxy?url=${encodeURIComponent(fullUri)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullUri)}&${kindParam}"`;
+                return `URI="/api/live-stream-proxy?tok=${createOpaqueProxyToken(fullUri)}${refererParam}${agenteParam}&${kindParam}"`;
               } catch {
                 return `URI="${uri}"`;
               }
@@ -591,7 +647,7 @@ export function continuousTsSegmentChunks(
             const isStreamManifest = lastTag === "#EXT-X-STREAM-INF" || isMasterManifest;
             const segParam = isStreamManifest ? `&is_manifest=true${masterParam}&vidx=${variantIndex++}` : "&is_segment=true";
             
-            return `/api/live-stream-proxy?url=${encodeURIComponent(fullSegUrl)}${refererParam}${agenteParam}&sig=${signProxyUrl(fullSegUrl)}${segParam}`;
+            return `/api/live-stream-proxy?tok=${createOpaqueProxyToken(fullSegUrl)}${refererParam}${agenteParam}${segParam}`;
           } catch {
             return trimmed;
           }
@@ -645,7 +701,7 @@ export function continuousTsSegmentChunks(
           `#EXT-X-MEDIA-SEQUENCE:${seq}`,
           ...[seq, seq + 1].flatMap((segmentSeq) => [
             "#EXTINF:6.0,",
-            `/api/live-stream-proxy?url=${encodeURIComponent(finalUrl)}${agenteParam}${typeof req.query.referer === "string" ? `&referer=${encodeURIComponent(req.query.referer)}` : ""}&sig=${signProxyUrl(finalUrl)}&is_segment=true&continuous_ts=1&_ts=${segmentSeq}`,
+            `/api/live-stream-proxy?tok=${createOpaqueProxyToken(finalUrl)}${agenteParam}${safeReferer ? `&referer=${encodeURIComponent(safeReferer)}` : ""}&is_segment=true&continuous_ts=1&_ts=${segmentSeq}`,
           ]),
         ].join("\n");
         return res.send(manifest);
@@ -735,7 +791,7 @@ export function continuousTsSegmentChunks(
       // Abort por troca de canal/cliente fechou não é falha upstream:
       // sem 502 (resposta já fechada) e sem poluir o log.
       if (res.writableEnded || res.destroyed) return;
-      console.warn("[Live Stream Proxy Warning]:", err?.message || err, "URL:", req.query?.url);
+      console.warn("[Live Stream Proxy Warning]:", err?.message || err);
       return res.status(502).send("Upstream stream unavailable");
     }
   });
