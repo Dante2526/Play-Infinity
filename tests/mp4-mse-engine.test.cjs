@@ -75,6 +75,47 @@ test('planEvictionRanges: poda distante preservando atual e próximo imediato', 
     [[0, 36]]);
 });
 
+test('restoreSeekTarget/planRestoreTick: borda pendingRestore sem deadlock nem runaway', () => {
+  const plan = (over) => engine._planRestoreTick({
+    pendingRestore: 90, ranges: [], durationSec: 3600, updating: false,
+    queueLength: 0, windowsLoaded: 0, nextWindowStart: 95, segmentSeconds: 6, ...over,
+  });
+  // Deadlock original: preFetch falhou, restoreTime=keyframe anterior
+  // (90) e nextWindowStart=ponto cru (95) — offset de GOP >0.25
+  // bloqueava o tick até o escape de 6s. Agora carrega a janela.
+  assert.deepEqual(plan({}), { action: 'load', rewindTo: null });
+  // Janela do alvo já enfileirada/anexando: espera o updateend.
+  assert.equal(plan({ queueLength: 2 }).action, 'wait');
+  assert.equal(plan({ updating: true }).action, 'wait');
+  // Coberto: aplica no alvo exato.
+  assert.equal(plan({ ranges: [{ start: 90, end: 96 }] }).action, 'apply');
+  assert.equal(engine._restoreSeekTarget([{ start: 90, end: 96 }], 95, 3600), 95);
+  // Priming/reorder: 1º PTS 0.4s depois do alvo → clamp pro início.
+  assert.equal(engine._restoreSeekTarget([{ start: 90.4, end: 96 }], 90, 3600), 90.42);
+  // Fim do range aquém do planejado: alvo 0.2 além → clamp pro fim.
+  assert.equal(engine._restoreSeekTarget([{ start: 90, end: 95.8 }], 96, 3600), 95.75);
+  // Buraco grande não é clamp: carrega janela (sem runaway: teto 3).
+  assert.equal(engine._restoreSeekTarget([{ start: 93, end: 99 }], 90, 3600), null);
+  assert.equal(plan({ ranges: [{ start: 93, end: 99 }], windowsLoaded: 3, nextWindowStart: 99 }).action,
+    'best-effort');
+  // Scheduler correu à frente (escape/seek antigo): rebobina pro alvo.
+  assert.deepEqual(
+    plan({ ranges: [{ start: 200, end: 206 }], windowsLoaded: 1, nextWindowStart: 206 }),
+    { action: 'load', rewindTo: 90 });
+  // EOF: alvo no fim com buffer até o fim aplica; sem cobertura, best-effort.
+  assert.equal(plan({
+    pendingRestore: 3599.8, ranges: [{ start: 3594, end: 3599.9 }], nextWindowStart: 3600,
+  }).action, 'apply');
+  assert.equal(plan({ pendingRestore: 3599.8, ranges: [], nextWindowStart: 3600 }).action,
+    'best-effort');
+  // Guardas de fonte: escape com token, seek cancela restore, tick
+  // guiado por cobertura (sem a exceção por offset de GOP).
+  assert.match(engineSrc, /function armRestoringEscape\(\)/);
+  assert.match(engineSrc, /token !== restoringToken/);
+  assert.match(engineSrc, /function cancelPendingRestore\(\)/);
+  assert.doesNotMatch(engineSrc, /nextWindowStart <= pendingRestore \+ 0\.25\)\) return/);
+});
+
 test('pump: QuotaExceededError poda e retenta sem onFatal; teto vira fatal', () => {
   const src = engineSrc;
   const pumpStart = src.indexOf('function pump()');

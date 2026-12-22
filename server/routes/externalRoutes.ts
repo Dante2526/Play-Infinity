@@ -39,6 +39,7 @@ import { getAdminDb } from "../firebaseAdmin";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
 import { isLiveChannelBlocked, liveChannelIdentityKey } from "../../src/data/liveChannels";
 import { BLOCKED_EXTERNAL_CHANNELS } from "../services/blockedLiveChannels";
+import { applyViewerCors } from "../utils/viewerCors";
 
 const router = Router();
 
@@ -46,40 +47,20 @@ const router = Router();
 const externalRetryRefreshAt = new Map<string, number>();
 const EXTERNAL_RETRY_REFRESH_COOLDOWN_MS = 30 * 1000;
 
-// ---------------------------------------------------------------------------
-// CORS espelhado do /api/live-stream-proxy (videoScrapers.ts): permite o app
-// web (play-infinity.stream), o app Android (capacitor/ionic) e dev local.
-// ---------------------------------------------------------------------------
-function isAllowedViewerOrigin(origin: string): boolean {
-  return (
-    /^(https?:\/\/)?(localhost(:\d+)?|127\.0\.0\.1(:\d+)?)$/i.test(origin) ||
-    /^capacitor:\/\/localhost$/i.test(origin) ||
-    /^ionic:\/\/localhost$/i.test(origin) ||
-    /^(https?:\/\/)?([a-zA-Z0-9-]+\.)*play-infinity\.stream$/i.test(origin) ||
-    /^(https?:\/\/)?play-infinity-[a-zA-Z0-9-]+\.run\.app$/i.test(origin)
-  );
-}
-
-function applyViewerCors(req: { headers: { origin?: string } }, res: import("express").Response): void {
-  const origin = req.headers.origin as string | undefined;
-  if (origin) {
-    if (isAllowedViewerOrigin(origin)) {
-      res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Credentials", "true");
-    }
-  } else {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-  }
-  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "*");
-}
+// CORS compartilhado (server/utils/viewerCors): app web, Android, dev
+// local e o receiver do Chromecast (gstatic/cast.google.com), com ACAO
+// também no 302 — fetch/XHR valida CORS em cada hop do redirect.
 
 // ---------------------------------------------------------------------------
 // GET /api/external-channel?name=<canal>[&format=json]
 // ---------------------------------------------------------------------------
+router.options("/api/external-channel", (req, res) => {
+  applyViewerCors(req, res);
+  return res.status(204).end();
+});
+
 router.get("/api/external-channel", async (req, res) => {
   applyViewerCors(req, res);
-  if (req.method === "OPTIONS") return res.status(204).end();
 
   try {
     const nameValidation = validateExternalChannelName(req.query.name);

@@ -204,6 +204,7 @@ const { createByseRouter } = loadProduction('server/routes/byseRoutes.ts', ['cre
   getByseSources: async () => [],
   getBlockedServerKeysForTmdb: id => new Set(blockedById[id] || []),
   pipeUpstreamToResponse: async () => {},
+  setOwnWrapperHtmlHeaders: () => {},
 });
 
 function makeHandler() {

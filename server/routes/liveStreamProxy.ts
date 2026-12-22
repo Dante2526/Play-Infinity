@@ -6,6 +6,7 @@ import { liveChunkCache, liveVariantRefreshCache } from "../utils/caches";
 import { Readable } from "stream";
 import { forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 import { filterLivePlaylistLines, extractLiveMasterVariantUrl, resolveLiveSegmentContentType, classifyLiveHlsUriTag, liveUpstreamRangeHeader } from "../utils/liveHlsPlaylist";
+import { applyViewerCors } from "../utils/viewerCors";
 
 // Proxy HLS de TV ao vivo extraído de videoScrapers.ts (refatoração Fase 2,
 // sem mudança de comportamento): GET /api/live-stream-proxy. Estado somente
@@ -117,43 +118,18 @@ export function continuousTsSegmentChunks(
   
 
   router.options("/api/live-stream-proxy", (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "*");
+    applyViewerCors(req, res);
     return res.status(204).end();
   });
   router.get("/api/live-stream-proxy", async (req, res) => {
     try {
-      // 1. Controle de CORS estrito (impede que sites de terceiros usem nosso proxy para economizar banda)
-      const origin = req.headers.origin as string | undefined;
-      const isAllowedOrigin = !origin ||
-        /^(https?:\/\/)?(localhost(:\d+)?|127\.0\.0\.1(:\d+)?)$/i.test(origin) ||
-        /^capacitor:\/\/localhost$/i.test(origin) ||
-        /^ionic:\/\/localhost$/i.test(origin) ||
-        /^(https?:\/\/)?([a-zA-Z0-9-]+\.)*play-infinity\.stream$/i.test(origin) ||
-
-        /^(https?:\/\/)?play-infinity-[a-zA-Z0-9-]+\.run\.app$/i.test(origin);
-
-      if (origin === "null") {
-        // Player em origem opaca (CSP sandbox watch/myembed): sem ACAO
-        // o hls.js morre em CORS. Token/allowlist seguem autorizando.
-        res.setHeader("Access-Control-Allow-Origin", "*");
-      } else if (origin) {
-        if (isAllowedOrigin) {
-          res.setHeader("Access-Control-Allow-Origin", origin);
-          res.setHeader("Access-Control-Allow-Credentials", "true");
-        } else {
-          return res.status(403).send("Acesso negado: Origem não autorizada.");
-        }
-      } else {
-        res.setHeader("Access-Control-Allow-Origin", "*");
-      }
-
-      res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "*");
-
-      if (req.method === "OPTIONS") {
-        return res.status(204).end();
+      // 1. Controle de CORS estrito (impede que sites de terceiros usem
+      // nosso proxy para economizar banda). Inclui o receiver do
+      // Chromecast (gstatic/cast.google.com): sem ele o cast do Live
+      // tomava 403 aqui e a TV nunca tocava. Origem opaca ("null",
+      // sandbox) e sem Origin seguem com "*"; token/allowlist autorizam.
+      if (!applyViewerCors(req, res)) {
+        return res.status(403).send("Acesso negado: Origem não autorizada.");
       }
 
       // tok= opaco cifrado (emitido por nós: Xtream/external/saimo/
@@ -765,7 +741,7 @@ export function continuousTsSegmentChunks(
             ? "private, max-age=60"
             : "public, max-age=60, immutable",
       );
-      if (upstreamRange) res.setHeader("Vary", "Range");
+      if (upstreamRange) res.setHeader("Vary", "Origin, Range");
 
       if (upstreamText !== null) {
         return res.send(Buffer.from(upstreamText, "utf-8"));

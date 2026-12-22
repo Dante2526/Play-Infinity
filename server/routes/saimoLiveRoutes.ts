@@ -9,36 +9,19 @@ import { Router, Request, Response } from "express";
 import { getSaimoLiveHlsSource, forceTokenRefresh } from "../services/saimoLiveTokenWatcher";
 import { createOpaqueProxyToken } from "../utils/helpers";
 import { isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
+import { applyViewerCors } from "../utils/viewerCors";
 
 const router = Router();
 
-function isAllowedViewerOrigin(origin: string): boolean {
-  return (
-    /^(https?:\/\/)?(localhost(:\d+)?|127\.0\.0\.1(:\d+)?)$/i.test(origin) ||
-    /^capacitor:\/\/localhost$/i.test(origin) ||
-    /^ionic:\/\/localhost$/i.test(origin) ||
-    /^(https?:\/\/)?([a-zA-Z0-9-]+\.)*play-infinity\.stream$/i.test(origin) ||
-    /^(https?:\/\/)?play-infinity-[a-zA-Z0-9-]+\.run\.app$/i.test(origin)
-  );
-}
-
-function applyViewerCors(req: Request, res: Response): void {
-  const origin = req.headers.origin as string | undefined;
-  if (origin) {
-    if (isAllowedViewerOrigin(origin)) {
-      res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Credentials", "true");
-    }
-  } else {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-  }
-  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "*");
-}
+// Preflight + ACAO no 302 p/ o receiver do Chromecast seguir o redirect
+// até o live-stream-proxy (CORS é validado em cada hop).
+router.options("/api/saimo-source", (req: Request, res: Response) => {
+  applyViewerCors(req, res);
+  return res.status(204).end();
+});
 
 router.get("/api/saimo-source", async (req: Request, res: Response) => {
   applyViewerCors(req, res);
-  if (req.method === "OPTIONS") return res.status(204).end();
 
   const channelRaw = req.query.channel || req.query.name || req.query.id;
   if (!channelRaw || typeof channelRaw !== "string") {

@@ -111,7 +111,7 @@ test("watch: origin validado por allowlist, token absoluto no JSON", () => {
   assert.equal(derive('x";alert(1)', "https"), "");
   assert.equal(derive("", "https"), "");
   // callers passam origin
-  assert.match(read("server/routes/watchplayerRoutes.ts"), /deepRewriteWatchStreamUrls\(signData, \{ page: targetUrl, origin: requestOrigin \}\)/);
+  assert.match(read("server/routes/watchplayerRoutes.ts"), /deepRewriteWatchStreamUrls\(signData, \{ page: signPage, origin: requestOrigin \}\)/);
   assert.match(read("server/routes/iptv.ts"), /origin: deriveWatchRequestOrigin\(/);
   assert.match(read("server/services/watchHlsProxy.ts"), /watchHlsProxyUrl\(\{ u: clean, p: ctx\.page \}, ctx\.origin\)/);
 });

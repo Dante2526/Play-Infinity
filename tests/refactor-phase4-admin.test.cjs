@@ -51,7 +51,7 @@ test('ordem das escritas dentro do loop: expirado antes de mensalidade, lista de
 
 test('pai mantém timing: setUsersList, setStats, catch e finally do loading', () => {
   assert.match(adminPage, /const \{ list, stats: nextStats \} = await loadAdminUsers\(\s*migratedExpiredIdsRef\.current,\s*migratedFeeIdsRef\.current,\s*\);\s*setUsersList\(list\);\s*setStats\(nextStats\);/);
-  assert.match(adminPage, /catch \(err\) \{\s*console\.error\("Erro ao carregar estatísticas", err\);\s*\} finally \{\s*setLoadingUsers\(false\);/);
+  assert.match(adminPage, /catch \(err: any\) \{\s*console\.error\("Erro ao carregar estatísticas", err\);[\s\S]*?setUsersLoadError\([\s\S]*?\);\s*\} finally \{\s*setLoadingUsers\(false\);/);
   // Sets de migração continuam refs do pai (sessão), não estado do serviço.
   assert.match(adminPage, /const migratedExpiredIdsRef = useRef<Set<string>>\(new Set\(\)\);/);
   assert.match(adminPage, /const migratedFeeIdsRef = useRef<Set<string>>\(new Set\(\)\);/);

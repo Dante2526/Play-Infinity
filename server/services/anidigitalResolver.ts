@@ -1382,6 +1382,14 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   var hls = null;
   var pausedAtMs = null;
   var netRenewedOnce = false;
+  /* HLS nativo (Safari/iOS sem MSE): sem hls.js não há recreate —
+     renovação = reload do mesmo streamUrl (proxy re-assina) na
+     posição, 1 retry por episódio de falha. */
+  var nativeActive = false;
+  var nativeRenewedOnce = false;
+  var nativeReloadPos = 0;
+  var pendingNetRenewal = false;
+  function isOffline() { return typeof navigator !== "undefined" && navigator.onLine === false; }
   /* Recriar o HLS (destroy+attach) reseta rate/posição: captura
      antes, restaura no MANIFEST_PARSED. muted só reaplica se estava
      mudo (não atropelar fallback mudo do autoplay). */
@@ -1416,14 +1424,34 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     hls = null;
     startHls();
   }
-  /* true = recriou HLS: chamador não dá play síncrono (vídeo
-     desanexado pelo destroy; MANIFEST_PARSED dá play + restaura). */
+  /* Renovação nativa: reload na posição com prefs capturadas —
+     loadedmetadata/applySeek restaura posição+rate/volume/muted. */
+  function reloadNativeAtPosition() {
+    capturePlaybackPrefs();
+    var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
+    var dur = Number(v.duration) || 0;
+    if (dur > 10 && pos >= dur - 5) pos = Math.min(pos, dur - 1);
+    initialSeek = pos > 0 ? pos : 0;
+    appliedInitial = false;
+    nativeReloadPos = initialSeek;
+    try { v.src = streamUrl; v.load(); } catch(e) {}
+    autoPlay();
+  }
+  /* true = renovou: chamador não dá play síncrono. Offline não renova
+     nem destrói a fonte: mantém pausedAtMs p/ renovar no online ou no
+     próximo PLAY já online — o buffer ainda pode tocar. */
   function resumeAfterLongPause() {
     var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
+    if (longPause && isOffline()) return false;
     pausedAtMs = null;
     if (longPause && hls) {
       netRenewedOnce = false;
       recreateHlsAtPosition();
+      return true;
+    }
+    if (longPause && nativeActive) {
+      nativeRenewedOnce = false;
+      reloadNativeAtPosition();
       return true;
     }
     return false;
@@ -1478,6 +1506,8 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
   }
 
   function applySeek() {
+    /* Prefs no loadedmetadata (nativo não tem MANIFEST_PARSED). */
+    if (v && v.readyState >= 1) restorePlaybackPrefs();
     if (!appliedInitial && v && v.readyState >= 1 && initialSeek > 0) {
       appliedInitial = true;
       var dur = Number(v.duration) || 0;
@@ -1532,17 +1562,39 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     userPaused = true;
     try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
   });
+  v.addEventListener("timeupdate", function() {
+    if (nativeRenewedOnce && v.currentTime > nativeReloadPos + 2) nativeRenewedOnce = false;
+  });
   v.addEventListener("error", function() {
     /* hls.js acoplado ao MSE trata os proprios erros de midia */
     if (hls) return;
-    if (navigator.onLine === false) { v._piErrorWhileOffline = true; return; }
+    if (isOffline()) { v._piErrorWhileOffline = true; return; }
+    /* 1 retry nativo na posição; 2º erro seguido é fatal. */
+    if (nativeActive && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+      nativeRenewedOnce = true;
+      reloadNativeAtPosition();
+      return;
+    }
     reportFatal("AnimesDigital: erro de mídia no elemento de vídeo");
   });
   window.addEventListener("online", function() {
+    if (pendingNetRenewal && hls && !userPaused) {
+      pendingNetRenewal = false;
+      netRenewedOnce = false;
+      recreateHlsAtPosition();
+      return;
+    }
     if (v._piErrorWhileOffline && v.error && !hls) {
       v._piErrorWhileOffline = false;
+      if (nativeActive && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+        nativeRenewedOnce = true;
+        reloadNativeAtPosition();
+        return;
+      }
       try { v.dispatchEvent(new Event("error")); } catch(e) {}
+      return;
     }
+    if (!userPaused && v.paused && pausedAtMs) resumeAfterLongPause();
   });
 
   window.addEventListener("message", function(event) {
@@ -1629,6 +1681,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
 
   function startHls() {
     if (hls || fatalReported) return;
+    nativeActive = false;
     hls = new window.Hls({
       enableWorker: true,
       startPosition: initialSeek > 0 ? initialSeek : -1,
@@ -1642,6 +1695,11 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     hls.on(window.Hls.Events.ERROR, function(event, data) {
       if (!data || !data.fatal) return;
       var details = data.details || "";
+      /* Offline: erro de rede não recria nem mata — renova no online. */
+      if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && isOffline()) {
+        pendingNetRenewal = true;
+        return;
+      }
       switch (data.type) {
         case window.Hls.ErrorTypes.NETWORK_ERROR:
           /* Segmento expirado no meio do VOD: startLoad reusaria as
@@ -1681,6 +1739,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     startHls();
   } else if (v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl")) {
     // Safari/iOS: HLS nativo
+    nativeActive = true;
     v.src = streamUrl;
     v.load();
     autoPlay();

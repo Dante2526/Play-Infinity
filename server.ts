@@ -669,7 +669,10 @@ app.use(saimoLiveRouter);
               // do upstream com 200) não é servido na nossa origem.
               const head = Buffer.from(bytes.subarray(0, 512)).toString("utf8").trimStart().toLowerCase();
               const looksHtml = head.startsWith("<!doctype html") || head.startsWith("<html");
-              if (!looksHtml || ext === ".svg") {
+              // Sem exceção p/ .svg: SVG de verdade começa com <svg/<?xml,
+              // nunca com HTML — a exceção servia página de erro/challenge
+              // do upstream como image/svg+xml na nossa origem.
+              if (!looksHtml) {
                 res.setHeader("Content-Type", ASSET_MIME[ext]);
                 res.setHeader("X-Content-Type-Options", "nosniff");
                 res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");

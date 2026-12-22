@@ -1,6 +1,6 @@
 import { Router, Request, Response } from "express";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
-import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
@@ -565,6 +565,7 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
  * Resolve o titulo no animesdigital (busca → episodio → iframe → m3u8).
  */
 anidigitalRouter.get("/api/anidigital-proxy-iframe", async (req: Request, res: Response) => {
+  setOwnWrapperHtmlHeaders(res);
   const name = String(req.query.name || "").trim();
   const type = String(req.query.type || "movie") === "tv" ? "tv" : "movie";
   const season = req.query.s !== undefined ? Number(req.query.s) : undefined;

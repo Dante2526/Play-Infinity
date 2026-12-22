@@ -126,7 +126,7 @@ test('wiring modal: gesto retoma mesma fonte, watchdog segura, orçamento no fal
   assert.match(modal, /awaitingGesture=\{awaitingGesture\}/);
   assert.match(modal, /onGesturePlay=\{handleGesturePlay\}/);
   // Gesto manda PLAY no frame atual, sem recarregar URL/trocar servidor.
-  const gesture = modal.slice(modal.indexOf('const handleGesturePlay'), modal.indexOf('const handleGesturePlay') + 1600);
+  const gesture = modal.slice(modal.indexOf('const handleGesturePlay'), modal.indexOf('const handleGesturePlay') + 2800);
   assert.match(gesture, /postMessage\(\{ type: "PLAY" \}/);
   assert.doesNotMatch(gesture, /handleServerSwitch|setActiveIframeUrl/);
   assert.match(gesture, /GESTURE_PLAY_GRACE_MS/);

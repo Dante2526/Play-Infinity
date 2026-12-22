@@ -146,7 +146,7 @@ export function isDirectCastUrl(url: string): boolean {
   // não sufixo: *-stream também é wrapper, ver acima). O md-proxy é A
   // URL que o cast VOD resolve (format=json) e só passava por acidente
   // quando a query codificada continha ".mp4".
-  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|saimo-stream|streamtape-stream|md-proxy|live-stream-proxy|external-channel|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
+  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|saimo-stream|streamtape-stream|md-proxy|live-stream-proxy|external-channel|saimo-source|iptv|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
   // CDN com token na query e sem extensão conhecida: aceita se a query
   // denuncia o formato; página embed (watchplay etc.) não tem isso.
   const q = parsed.search.toLowerCase();
@@ -170,7 +170,7 @@ export function castContentType(url: string, isLive: boolean): string {
   // carrega o m3u8 codificado em u=...&sig= e caía em video/mp4 — a TV
   // tentava tocar playlist como MP4. Segmentos aninhados dessas rotas
   // quem busca é o receiver a partir da playlist, sem este rótulo.
-  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|anime\/hls-proxy|external-channel)(\/|$)/.test(path)) return 'application/x-mpegURL';
+  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|anime\/hls-proxy|external-channel|saimo-source|iptv)(\/|$)/.test(path)) return 'application/x-mpegURL';
   if (/^\/api\/live-stream-proxy(\/|$)/.test(path)) {
     return search.includes('kind=segment') ? 'video/mp2t' : 'application/x-mpegURL';
   }

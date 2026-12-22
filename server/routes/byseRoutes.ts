@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { resolveByseStream, invalidateByseStream, isByseTokenInvalidStatus, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
+import { setOwnWrapperHtmlHeaders } from '../utils/httpSecurity';
 import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
 import { pipeUpstreamToResponse, proxyMediaFraming } from '../utils/proxyStream';
@@ -14,6 +15,10 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
   const proxy = (url: string, fileId = '') => '/api/byse-stream?ticket=' + deps.tickets().seal(url,fileId);
   router.get('/api/byse-hls.js', (_req,res) => {
+    // Script same-origin dos wrappers: nosniff + CSP inerte se a URL
+    // for aberta direto na aba (nao afeta <script src> do wrapper).
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     const require = createRequire(process.cwd() + '/package.json');
     res.type('application/javascript').sendFile(require.resolve('hls.js/dist/hls.min.js'));
   });
@@ -82,6 +87,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     throw new Error('No available BYSE source');
   };
   router.get(['/api/byse-resolve','/api/byse-proxy-iframe'], async (req,res) => {
+    if (req.path === '/api/byse-proxy-iframe') setOwnWrapperHtmlHeaders(res);
     res.setHeader('Cache-Control','no-store');
     req.setTimeout(50000, () => {
       if (!res.headersSent) res.status(504).send('BYSE resolution timeout');
@@ -119,14 +125,22 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       // direct path. On success the cooldown restarts at loadedmetadata,
       // so a renewed source dying right after a slow fetch also falls
       // back instead of immediately renewing again.
-      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var renewalCount = 0; var lastRenewalAt = 0; var renewalGuardTimer = null; var renewalFailedFatal = false; var currentFileId = ${JSON.stringify(resolved.fileId)};`);
+      // Offline guarda: erro/pausa-longa offline NÃO consome renovação,
+      // não latcha renewalFailedFatal e não reporta fatal pro modal
+      // trocar de servidor sem rede — a renovação fica pendente e
+      // reentra no evento online (resume só se o usuário não pausou
+      // nesse meio-tempo). Tentativa que caiu offline no meio devolve
+      // count/cooldown (consumed=true), senão o reingresso online
+      // batia no cooldown de 30s e caía direto no fatal.
+      html = html.replace('var fatalReported = false;', `var fatalReported = false; var renewalAttempted = false; var renewalCount = 0; var lastRenewalAt = 0; var renewalGuardTimer = null; var renewalFailedFatal = false; var currentFileId = ${JSON.stringify(resolved.fileId)}; var pendingOfflineRenewal = null; var renewalVolume = null; var renewalMuted = null; function piByseOffline(){ return typeof navigator !== "undefined" && navigator.onLine === false; } function piByseDeferOffline(reason, resume, consumed){ if(consumed){ renewalCount = Math.max(0, renewalCount - 1); lastRenewalAt = 0; } pendingOfflineRenewal = { reason: reason, resume: !!resume }; } if(window.addEventListener) window.addEventListener("online", function(){ if(!pendingOfflineRenewal || fatalReported || renewing) return; var pending = pendingOfflineRenewal; pendingOfflineRenewal = null; reportFatal(pending.reason, pending.resume && !desiredPaused); });`);
       html = html.replace('function reportFatal(reason, resume) {', `function reportFatal(reason, resume) {
         if (renewing || fatalReported) return;
+        if (piByseOffline()) { piByseDeferOffline(reason, resume, false); return; }
         if (!renewalFailedFatal && renewalCount < 8 && (!lastRenewalAt || Date.now() - lastRenewalAt >= 30000)) {
           renewalCount++; renewalAttempted = true; lastRenewalAt = Date.now();
           var position=resume ? pausedPosition : (v.currentTime||pausedPosition||initialSeek||0);
           desiredPaused = resume ? false : v.paused; renewing=true;
-          renewalPosition=position; renewalRate=v.playbackRate||1;
+          renewalPosition=position; renewalRate=v.playbackRate||1; renewalVolume=(typeof v.volume==='number'?v.volume:1); renewalMuted=!!v.muted;
           var ctl=new AbortController();var deadline=setTimeout(function(){ctl.abort()},45000);
           var guardCleanup=null;
           fetch(${JSON.stringify(renewal)}+'&refresh=1&fileId='+encodeURIComponent(currentFileId)+(resume?'':'&exclude='+encodeURIComponent(currentFileId)),{signal:ctl.signal,cache:'no-store'}).then(function(r){if(!r.ok)throw Error('resolve');return r.json()}).then(function(data){
@@ -145,7 +159,12 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               if(Math.abs((v.currentTime||0)-target)>1){try{v.currentTime=target;}catch(e){}}
               pausedPosition=target;
               try{v.playbackRate=renewalRate||v.playbackRate||1;}catch(e){}
-              renewalPosition=null;renewalRate=null;
+              /* Prefs no loadedmetadata: reload (nativo Safari ou
+                 hls.js) reseta rate; volume/muted reaplicados aqui —
+                 SET_VOLUME/SET_MUTED durante a renovação atualizam
+                 renewalVolume/renewalMuted e vencem a captura. */
+              try{ if(renewalVolume!==null) v.volume=renewalVolume; if(renewalMuted) v.muted=true; }catch(e){}
+              renewalPosition=null;renewalRate=null;renewalVolume=null;renewalMuted=null;
               renewing=false;pausedAt=null;
               if(!desiredPaused)playOrMutedFallback();else v.pause();
             };
@@ -155,12 +174,13 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
               if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
             };
             renewalGuardTimer=setTimeout(function(){
-              if(settled)return; settled=true; renewalGuardTimer=null; renewing=false; renewalPosition=null; renewalRate=null;
+              if(settled)return; settled=true; renewalGuardTimer=null; renewing=false; renewalPosition=null; renewalRate=null; renewalVolume=null; renewalMuted=null;
               if(v.removeEventListener)v.removeEventListener('loadedmetadata',onMeta);
+              if(piByseOffline()){ piByseDeferOffline(reason, resume, true); return; }
               renewalFailedFatal=true; reportFatal(reason, resume);
             },15000);
             v.addEventListener('loadedmetadata',onMeta,{once:true});startHls();
-          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; renewalPosition=null; renewalRate=null; if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; playOrMutedFallback(); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
+          }).catch(function(){if(guardCleanup)guardCleanup(); renewing=false; renewalPosition=null; renewalRate=null; renewalVolume=null; renewalMuted=null; if(piByseOffline()){ piByseDeferOffline(reason, resume, true); return; } if (resume) { if (!desiredPaused) { var resumePos=v.currentTime||pausedPosition||0; playOrMutedFallback(); setTimeout(function(){ if (!desiredPaused && (v.paused || (v.currentTime||0) <= resumePos + 0.5)) { if(piByseOffline()){ piByseDeferOffline(reason, true, true); return; } renewalFailedFatal=true; reportFatal(reason); } },6000); } } else { renewalFailedFatal=true; reportFatal(reason); } }).finally(function(){clearTimeout(deadline)}); return;
         }`);
       html=html.replace(/type: "WATCHPLAY_ERROR",/g, 'type: "WATCHPLAY_ERROR", byseExhausted: true,');
       res.type('html').send(html);

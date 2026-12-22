@@ -153,13 +153,14 @@ test('embed probe: deadline ~8s vira unknown, abort no cleanup', () => {
 
 // --- 6. Mic proativo nunca em TV ------------------------------------------
 
-test('mic: gate smart TV em App/Auth/Paywall, só botão de voz pede', () => {
+test('mic: gate smart TV e só site real; admin/login/checkout não pedem', () => {
   assert.equal(tv.isSmartTvRuntime({ userAgent: 'Mozilla/5.0 (Linux; Android 11; AFTMM) ', bodyClassName: '' }), true);
   assert.equal(tv.isSmartTvRuntime({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120', bodyClassName: 'is-smart-tv' }), true);
   assert.equal(tv.isSmartTvRuntime({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120', bodyClassName: '' }), false);
   assert.match(read('src/App.tsx'), /if \(isSmartTV \|\| isSmartTvRuntime\(\)\) return;/);
-  assert.match(read('src/components/AuthModal.tsx'), /if \(!isSmartTvRuntime\(\) && !isMicrophonePermissionGranted\(\)\)/);
-  assert.match(read('src/components/PaywallModal.tsx'), /if \(isOpen && !isSmartTvRuntime\(\) && !isMicrophonePermissionGranted\(\)\)/);
+  assert.match(read('src/App.tsx'), /viewState\.type === 'admin'[\s\S]*?isAuthModalOpen \|\| isPaywallOpen/);
+  assert.doesNotMatch(read('src/components/AuthModal.tsx'), /requestMicrophonePermission/);
+  assert.doesNotMatch(read('src/components/PaywallModal.tsx'), /requestMicrophonePermission/);
 });
 
 // --- 7. Media keys compartilhadas Live/VOD --------------------------------

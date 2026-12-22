@@ -4,7 +4,8 @@ import crypto from "crypto";
 import { doc, updateDoc, increment, collection, query, orderBy, limit, getDocs } from "firebase/firestore";
 import { seasonAvailabilityCache } from "../utils/caches";
 import { db } from "../../server";
-import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit } from "../utils/helpers";
+import { validateSafeUrl, sanitizeString, checkTrackPlayRateLimit, isPrivateOrLocalHost } from "../utils/helpers";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { WatchedItem, mostWatchedMemoryCache, getMostWatched, scheduleAsyncSaveMostWatched, syncMostWatchedFromDisk, MAX_MOST_WATCHED_ITEMS } from "../services/mostWatched";
 import { customStreamStore, type CustomStreamItem } from "../services/customStreams";
 import { cleanMostWatchedTitle, hasEpisodeSuffix, isRealMostWatchedArtwork, findMostWatchedMatch, trimMostWatchedItems, mostWatchedKey } from "../../src/services/mostWatchedLogic";
@@ -26,7 +27,7 @@ const webhookLimiter = rateLimit({
 
 const router = Router();
 
-  router.post("/api/novo-episodio", webhookLimiter, (req, res) => {
+  router.post("/api/novo-episodio", webhookLimiter, async (req, res) => {
     // 1. Verificação de Chave de Autenticação
     const webhookSecret = process.env.WEBHOOK_SECRET?.trim();
     if (!webhookSecret) {
@@ -85,6 +86,42 @@ const router = Router();
       });
     }
 
+    // validateSafeUrl só olha allowlist + IP textual: domínio da
+    // blacklist que também consta na allowlist legada (ex.: família
+    // Superflix) e host allowlisted resolvendo p/ IP privado/local
+    // (DNS) entravam no catálogo e iam pro iframe do cliente. Mesma
+    // dupla checagem das outras rotas de mídia, antes de gravar.
+    if (isServerBlacklisted(urlValidation.parsedUrl!.toString())) {
+      return res.status(400).json({
+        success: false,
+        error: "URL do player inválida ou não autorizada: servidor bloqueado na blacklist permanente.",
+      });
+    }
+    if (await isPrivateOrLocalHost(urlValidation.parsedUrl!.hostname)) {
+      return res.status(400).json({
+        success: false,
+        error: "URL do player inválida ou não autorizada: endereço privado ou local bloqueado (Anti-SSRF).",
+      });
+    }
+
+    // imageUrl é opcional e era gravada crua (javascript:/host privado/
+    // blacklist iam pro cliente): só http(s) público fora da blacklist
+    // entra; o resto cai na arte padrão sem recusar o episódio.
+    let safeImageUrl = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=800&q=80";
+    if (typeof imageUrl === "string" && imageUrl.trim()) {
+      try {
+        const parsedImage = new URL(imageUrl.trim());
+        if (
+          (parsedImage.protocol === "http:" || parsedImage.protocol === "https:") &&
+          !parsedImage.username && !parsedImage.password &&
+          !isServerBlacklisted(parsedImage.toString()) &&
+          !(await isPrivateOrLocalHost(parsedImage.hostname))
+        ) {
+          safeImageUrl = parsedImage.toString();
+        }
+      } catch {}
+    }
+
     const newItem: CustomStreamItem = {
       // UUID: Date.now() colidia no mesmo ms (e entre os 2 workers PM2).
       id: "custom-" + crypto.randomUUID(),
@@ -93,7 +130,7 @@ const router = Router();
       season: season ? Number(season) : undefined,
       episode: episode ? Number(episode) : undefined,
       playerUrl: urlValidation.parsedUrl!.toString(),
-      imageUrl: imageUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=800&q=80",
+      imageUrl: safeImageUrl,
       createdAt: new Date().toISOString(),
     };
 

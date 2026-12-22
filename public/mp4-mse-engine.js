@@ -792,6 +792,69 @@
     return removals;
   }
 
+  /** Seek seguro p/ aplicar um restore pendente, ou null se o buffer
+   *  ainda não cobre o alvo. Bordas que travavam o restore até o escape
+   *  de 6s (e depois soltavam o scheduler em runaway):
+   *  - priming/reorder: o 1º PTS do range nasce >0.25s depois do alvo
+   *    (keyframe DTS) — o ponto decodificável mais cedo é r.start;
+   *  - fim do range aquém do windowEndSec planejado (áudio curto/
+   *    último frame): alvo até 0.5s além de r.end busca r.end-0.05 em
+   *    vez de esperar uma janela que o tick nem podia carregar. */
+  function restoreSeekTarget(ranges, target, durationSec) {
+    if (!ranges || !ranges.length || !Number.isFinite(target)) return null;
+    for (const r of ranges) {
+      if (target >= r.start - 0.25 && target <= r.end - 0.1) return target;
+    }
+    if (durationSec > 0 && target >= durationSec - 0.5) {
+      for (const r of ranges) {
+        if (target >= r.start - 0.25 && r.end >= durationSec - 1.0) return target;
+      }
+    }
+    for (const r of ranges) {
+      if (r.end - r.start <= 0.2) continue;
+      if (target < r.start && r.start - target <= 1.0) return r.start + 0.02;
+      if (target > r.end - 0.1 && target <= r.end + 0.5) {
+        return Math.max(r.start + 0.02, r.end - 0.05);
+      }
+    }
+    return null;
+  }
+
+  /** Decisão do tick com restore pendente (puro, testável). O guard
+   *  antigo — carregar só se nextWindowStart <= alvo+0.25 — deadlockava
+   *  o preFetch que falhou: restoreTime é o keyframe ANTERIOR ao ponto
+   *  de retomada e nextWindowStart é o ponto cru, então qualquer GOP
+   *  com offset >0.25s (o caso comum) bloqueava o scheduler até o
+   *  escape de 6s. Aqui quem manda é a cobertura real do buffer:
+   *  'apply' (coberto/clampável), 'load' (falta a janela do alvo),
+   *  'wait' (append em curso/fila — updateend reavalia) e
+   *  'best-effort' (janelas carregadas sem cobrir, ou fim do arquivo:
+   *  busca o range mais próximo em vez de travar/runaway). */
+  function planRestoreTick(input) {
+    const target = input.pendingRestore;
+    if (restoreSeekTarget(input.ranges, target, input.durationSec) !== null) {
+      return { action: 'apply' };
+    }
+    if (input.updating || input.queueLength > 0) return { action: 'wait' };
+    const atEof = input.durationSec > 0 && input.nextWindowStart >= input.durationSec - 0.05;
+    if (atEof || input.windowsLoaded >= 3) return { action: 'best-effort' };
+    const near = input.ranges.some(function (r) {
+      return target >= r.start - 1 && target <= r.end + 0.5;
+    });
+    if (near && input.nextWindowStart > target + 0.25) {
+      // Range vizinho mas não aplicável (curto demais p/ clamp) e a
+      // próxima janela já passou do alvo: carregar à frente não cobre
+      // o buraco — espera o watchdog/best-effort, sem baixar o filme.
+      return input.windowsLoaded >= 1 ? { action: 'best-effort' } : { action: 'wait' };
+    }
+    return {
+      action: 'load',
+      // Scheduler correu muito à frente do alvo (escape/seek antigo):
+      // volta pro alvo p/ a janela carregada ser a que cobre o restore.
+      rewindTo: input.nextWindowStart > target + input.segmentSeconds + 15 ? target : null,
+    };
+  }
+
   /* ================================================================
    * ENGINE (browser)
    * ================================================================ */
@@ -841,6 +904,8 @@
     let lastEvict = 0;
     let restoring = false;
     let restoringSince = 0, seekStuckSince = 0;
+    let restoringToken = 0; // escape de reset velho não libera restore novo
+    let restoreWindowsLoaded = 0; // janelas anexadas com restore pendente (teto anti-runaway)
     let resetting = false;
     let resetLoopCount = 0;
     let lastLoopMarkTime = 0;
@@ -1058,7 +1123,36 @@
     // ---------- fase 2: MSE ----------
     let schedulerStarted = false;
     let resetPending = null;   // { startAt, preFetch } — reset/initialTime com janela pré-carregada
+    let activeReset = null;    // reset cujo preFetch ainda pode anexar (seek/reset novo invalida)
     let pendingRestore = null; // currentTime a aplicar após o append da janela alvo
+
+    /** Arma o escape do restoring com token: só o reset mais recente
+     *  pode liberar o guard. Com restore ainda pendente o escape NÃO
+     *  solta o scheduler (era o runaway: bufferedAhead em 0:00 = 0 e o
+     *  tick baixava o filme inteiro a partir da janela do alvo) — ele
+     *  reavalia via tick, que carrega a janela do alvo ou aplica
+     *  best-effort; o watchdog fecha o caso em 12s. */
+    function armRestoringEscape() {
+      const token = ++restoringToken;
+      restoringSince = Date.now();
+      setTimeout(function () {
+        if (engine.destroyed || token !== restoringToken) return;
+        if (pendingRestore !== null) { tick(); return; }
+        restoring = false;
+      }, 6000);
+    }
+
+    /** Seek explícito do usuário vence restore/reset pendente: sem
+     *  cancelar, o tryApply tardio puxava o usuário de volta pro alvo
+     *  antigo (ou o preFetch velho anexava por cima do seek). */
+    function cancelPendingRestore() {
+      pendingRestore = null;
+      resetPending = null;
+      activeReset = null;
+      restoring = false;
+      restoringToken++;
+      restoreWindowsLoaded = 0;
+    }
 
     function computeSpan(t0, t1) {
       // mesma janela GOP-alinhada do buildFragment — o span cobre exatamente
@@ -1121,22 +1215,36 @@
         // regiões sem dados, então a posição volta antes do buffer existir).
         const rp = resetPending;
         resetPending = null;
+        activeReset = rp;
         rp.preFetch.then(function (result) {
-          if (engine.destroyed || !sb || resetting) return;
+          // Reset/seek mais novo invalida este preFetch: anexar a janela
+          // velha por cima puxava o restore pro alvo anterior.
+          if (engine.destroyed || !sb || resetting || activeReset !== rp) return;
+          activeReset = null;
+          restoreWindowsLoaded = 0;
           let fragQueued = false;
           if (result) {
             try {
               const frag = buildFragment(parsed, result.bytes, result.spanStart, rp.startAt, rp.startAt + rp.winSec, seqNum++);
               if (frag) {
-                engine.stats.windows++;
-                appendQueue.push(frag.data);
-                nextWindowStart = frag.windowEndSec;
-                lastAppendedEndSec = Math.max(lastAppendedEndSec, frag.windowEndSec);
                 pendingRestore = (rp.startAt >= rp.restoreTime && rp.startAt < frag.windowEndSec - 0.25)
                   ? rp.startAt
                   : rp.restoreTime; // ponto exato dentro do GOP já decodificável
-                fragQueued = true;
-                log('janela-reset [' + rp.restoreTime.toFixed(1) + ',' + frag.windowEndSec.toFixed(1) + ')');
+                if (nextWindowStart > frag.windowEndSec + 0.25) {
+                  // PreFetch lento (>escape): o scheduler já carregou a
+                  // janela do alvo e passou dela. Anexar duplicado e
+                  // rebobinar nextWindowStart recarregava janelas já
+                  // bufferizadas — só retém o alvo e aplica/tick.
+                  fragQueued = true;
+                  log('janela-reset já coberta pelo scheduler, restore retido em ' + pendingRestore.toFixed(1) + 's');
+                } else {
+                  engine.stats.windows++;
+                  appendQueue.push(frag.data);
+                  nextWindowStart = frag.windowEndSec;
+                  lastAppendedEndSec = Math.max(lastAppendedEndSec, frag.windowEndSec);
+                  fragQueued = true;
+                  log('janela-reset [' + rp.restoreTime.toFixed(1) + ',' + frag.windowEndSec.toFixed(1) + ')');
+                }
               }
             } catch (e) { /* janela inválida: scheduler cobre a partir de startAt */ }
           }
@@ -1152,7 +1260,7 @@
             log('preFetch falhou: restore retido em ' + rp.restoreTime.toFixed(1) + 's, scheduler cobre');
           }
           pump();
-          if (!fragQueued && !tryApplyPendingRestore()) tick();
+          if (!tryApplyPendingRestore()) tick();
         });
       }
       pump();
@@ -1164,23 +1272,13 @@
       if (opts.onFatal) opts.onFatal('mse_sourcebuffer');
     }
 
-    /** Aplica o restore pendente SÓ com o buffer cobrindo o alvo e a fila
-     *  de appends drenada — buscar antes disso faz o browser reverter o
-     *  seek pra 0 e consumir o alvo. Retorna true se aplicou. */
-    function tryApplyPendingRestore() {
-      if (pendingRestore === null || !sb || engine.destroyed || resetting) return false;
-      let isUpdating = false;
-      try { isUpdating = sb.updating; } catch (e) { return false; }
-      if (isUpdating || appendQueue.length !== 0) return false;
-      const target = pendingRestore;
-      const covered = rangesSnapshot().some(function (r) {
-        return target >= r.start - 0.25 && target <= r.end - 0.1;
-      }) || (durationSec > 0 && target >= durationSec - 0.5 && inBuffered(target));
-      if (!covered) return false;
+    function applyRestoreSeek(seekTo) {
       pendingRestore = null;
       restoring = false; // só agora o guard libera: o buffer já cobre o alvo
-      log('restore: currentTime → ' + target.toFixed(1) + ' (com buffer pronto)');
-      try { video.currentTime = target; } catch (e) {}
+      restoringToken++;
+      restoreWindowsLoaded = 0;
+      log('restore: currentTime → ' + seekTo.toFixed(1) + ' (com buffer pronto)');
+      try { video.currentTime = seekTo; } catch (e) {}
       // play() é ESSENCIAL: num vídeo ended (paused=true), o Chromium não
       // engata o pipeline do novo MSE sem playback ativo — o buffered nunca
       // populava e o seek ficava em loop de resets.
@@ -1188,7 +1286,46 @@
         const p = video.play();
         if (p && p.catch) p.catch(function () {});
       }
+    }
+
+    /** Aplica o restore pendente SÓ com o buffer cobrindo o alvo e a fila
+     *  de appends drenada — buscar antes disso faz o browser reverter o
+     *  seek pra 0 e consumir o alvo. Bordas de priming/fim de range são
+     *  clampadas por restoreSeekTarget. Retorna true se aplicou. */
+    function tryApplyPendingRestore() {
+      if (pendingRestore === null || !sb || engine.destroyed || resetting) return false;
+      let isUpdating = false;
+      try { isUpdating = sb.updating; } catch (e) { return false; }
+      if (isUpdating || appendQueue.length !== 0) return false;
+      const seekTo = restoreSeekTarget(rangesSnapshot(), pendingRestore, durationSec);
+      if (seekTo === null) return false;
+      applyRestoreSeek(seekTo);
       return true;
+    }
+
+    /** Último recurso do restore (janelas carregadas sem cobrir o alvo,
+     *  EOF, watchdog): busca o ponto bufferizado mais próximo do alvo e
+     *  libera o guard — travar em 0:00 ou baixar o filme inteiro em
+     *  runaway são piores que pousar a poucos segundos do ponto. Sem
+     *  range nenhum, busca o alvo e aponta o scheduler pra janela dele. */
+    function applyRestoreBestEffort() {
+      if (pendingRestore === null || engine.destroyed) return;
+      const target = pendingRestore;
+      const ranges = rangesSnapshot();
+      let seekTo = target;
+      if (ranges.length) {
+        let best = ranges[0], bestDist = Infinity;
+        for (const r of ranges) {
+          const dist = target < r.start ? r.start - target : (target > r.end ? target - r.end : 0);
+          if (dist < bestDist) { bestDist = dist; best = r; }
+        }
+        seekTo = Math.max(best.start + 0.02, Math.min(target, Math.max(best.start + 0.02, best.end - 0.05)));
+      } else {
+        nextWindowStart = target;
+        eosQueued = false;
+      }
+      log('restore best-effort: alvo ' + target.toFixed(1) + ' → ' + seekTo.toFixed(1));
+      applyRestoreSeek(seekTo);
     }
 
     function onSbUpdateEnd(e) {
@@ -1354,15 +1491,36 @@
     }
 
     function tick() {
-      if (engine.destroyed || !sb || fetchingWindow || eosQueued) return;
-      if (pendingRestore !== null && tryApplyPendingRestore()) return;
-      // Durante o restore o scheduler fica parado — EXCETO pra carregar a
-      // janela que cobre o alvo quando o preFetch falhou (pendingRestore
-      // retido e nextWindowStart ainda não passou do alvo). Sem essa
-      // exceção ninguém buscava a janela e a retomada travava em 0:00;
-      // com ela irrestrita, o tick carregaria o filme inteiro a partir
-      // do alvo antes do seek ser aplicado.
-      if (restoring && !(pendingRestore !== null && nextWindowStart <= pendingRestore + 0.25)) return;
+      if (engine.destroyed || !sb || fetchingWindow) return;
+      if (pendingRestore !== null) {
+        // Restore pendente manda no scheduler (mesmo se o escape já
+        // liberou o restoring): só carrega a janela que cobre o alvo,
+        // nunca o filme inteiro a partir dele (bufferedAhead em 0:00
+        // é 0 e o caminho normal viraria runaway). A decisão é pura
+        // (planRestoreTick) — a exceção antiga por offset de GOP
+        // deadlockava o preFetch falho até o escape de 6s.
+        let updating = false;
+        try { updating = sb.updating; } catch (e) {}
+        const plan = planRestoreTick({
+          pendingRestore: pendingRestore,
+          ranges: rangesSnapshot(),
+          durationSec: durationSec,
+          updating: updating,
+          queueLength: appendQueue.length,
+          windowsLoaded: restoreWindowsLoaded,
+          nextWindowStart: nextWindowStart,
+          segmentSeconds: opts.segmentSeconds,
+        });
+        if (plan.action === 'apply') { tryApplyPendingRestore(); return; }
+        if (plan.action === 'best-effort') { applyRestoreBestEffort(); maybeEos(); return; }
+        if (plan.action === 'load' && !eosQueued) {
+          if (plan.rewindTo !== null) nextWindowStart = plan.rewindTo;
+          loadNextWindow();
+        }
+        return;
+      }
+      if (eosQueued) return;
+      if (restoring) return;
       if (durationSec && nextWindowStart >= durationSec - 0.05) { maybeEos(); return; }
       if (bufferedAhead() < opts.bufferAhead) {
         loadNextWindow();
@@ -1386,6 +1544,7 @@
         const fragment = buildFragment(parsed, bytes, span.spanStart, t0, t1, seqNum++);
         if (!fragment) { eosQueued = true; maybeEos(); return; }
         engine.stats.windows++;
+        if (pendingRestore !== null) restoreWindowsLoaded++;
         engine.stats.lastAction = 'win[' + t0.toFixed(1) + ',' + fragment.windowEndSec.toFixed(1) + ')';
         appendQueue.push(fragment.data);
         nextWindowStart = fragment.windowEndSec;
@@ -1422,7 +1581,19 @@
     }
 
     function onSeeking() {
-      if (engine.destroyed || !sb || restoring) return;
+      if (engine.destroyed || !sb) return;
+      // Seek explícito pra longe do alvo cancela o restore pendente
+      // (o seek do próprio restore já limpou pendingRestore antes de
+      // setar currentTime, então não se cancela). Sem isto o seek do
+      // usuário durante o restoring era ignorado e o restore tardio
+      // puxava de volta pro ponto antigo.
+      const resetTarget = activeReset ? activeReset.startAt : (resetPending ? resetPending.startAt : null);
+      if ((pendingRestore !== null && Math.abs((video.currentTime || 0) - pendingRestore) > 1) ||
+          (restoring && pendingRestore === null && resetTarget !== null &&
+           Math.abs((video.currentTime || 0) - resetTarget) > 1)) {
+        cancelPendingRestore();
+      }
+      if (restoring) return;
       engine.stats.seekEvents++;
       log('SEEKING t=' + video.currentTime.toFixed(2) + ' buf=[' + rangesStr() + ']');
 
@@ -1478,9 +1649,9 @@
       engine.stats.resets++;
       restoring = true;
       resetting = true;
-      restoringSince = Date.now();
-      // escape: se algo travar, libera o handler de seek depois de um tempo
-      setTimeout(function () { restoring = false; }, 6000);
+      // escape com token: se algo travar, libera o handler de seek
+      // depois de um tempo — sem o timer deste reset liberar o próximo
+      armRestoringEscape();
       if (sb) {
         const oldSb = sb;
         sb = null;
@@ -1491,6 +1662,8 @@
       appendQueue.length = 0;
       pendingRemovals.length = 0;
       pendingRestore = null; // alvo do reset anterior não vaza pro novo MSE
+      activeReset = null;    // preFetch do reset anterior não anexa no novo
+      restoreWindowsLoaded = 0;
       quotaAttempts = 0;
       eosQueued = false;
       lastAppendedEndSec = 0;
@@ -1528,6 +1701,13 @@
     function evictAndWatchdog() {
       if (engine.destroyed || !sb) return;
       const now = Date.now();
+      // Restore pendente há >12s sem aplicar (append travado, janela
+      // que nunca cobre, eosQueued): best-effort libera o guard em vez
+      // de segurar seeking/scheduler pra sempre.
+      if (pendingRestore !== null && restoringSince && now - restoringSince > 12000 &&
+          !fetchingWindow && !sb.updating && appendQueue.length === 0) {
+        applyRestoreBestEffort();
+      }
       // Poda pendente sem updateend vindo (remove que falhou/foi limpo):
       // re-dispara; se nada disparar, o pump retenta o append (teto de
       // quotaAttempts impede loop).
@@ -1575,6 +1755,8 @@
             engine.stats.lastAction = 'seek-stuck ' + cur.toFixed(1);
             const near = fetchingWindow && cur >= nextWindowStart - 0.2 && cur <= nextWindowStart + opts.segmentSeconds;
             if (!near) {
+              // Forçar o ponto atual abandona qualquer restore antigo.
+              if (pendingRestore !== null && Math.abs(cur - pendingRestore) > 1) cancelPendingRestore();
               if (fetchController) { try { fetchController.abort(); } catch (e) {} fetchingWindow = false; }
               const plan = planWindow(parsed, cur, cur + opts.segmentSeconds);
               nextWindowStart = plan ? plan.startSec : Math.max(0, cur);
@@ -1595,6 +1777,7 @@
           if (!stallSince) stallSince = now;
           else if (now - stallSince > opts.stallTimeoutMs) {
             stallSince = 0;
+            if (pendingRestore !== null && Math.abs(cur - pendingRestore) > 1) cancelPendingRestore();
             log('stall → recarregando em ' + cur.toFixed(1) + 's');
             const plan = planWindow(parsed, cur, cur + opts.segmentSeconds);
             nextWindowStart = plan ? plan.startSec : Math.max(0, cur);
@@ -1654,8 +1837,7 @@
         if (initT > 1) {
           // mesmo mecanismo do reset: janela alvo pré-carregada + restore com buffer
           restoring = true;
-      restoringSince = Date.now();
-          setTimeout(function () { restoring = false; }, 6000);
+          armRestoringEscape();
           nextWindowStart = initT;
           beginReset(initT);
         }
@@ -1686,6 +1868,8 @@
     syncsOf: syncsOf,
     _bufferedAheadOf: bufferedAheadOf,
     _planEvictionRanges: planEvictionRanges,
+    _restoreSeekTarget: restoreSeekTarget,
+    _planRestoreTick: planRestoreTick,
     _BoxWriter: BoxWriter,
   };
 

@@ -11,7 +11,7 @@
 import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
-import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
@@ -277,6 +277,7 @@ streamberryRouter.get("/api/streamberry-lookup", async (req: Request, res: Respo
 });
 
 streamberryRouter.get("/api/streamberry-proxy-iframe", async (req: Request, res: Response) => {
+  setOwnWrapperHtmlHeaders(res);
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   const params = parseQuery(req);

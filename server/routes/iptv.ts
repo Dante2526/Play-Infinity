@@ -3,7 +3,8 @@ import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, createOpaqueProxyToken } from "../utils/helpers";
 import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
-import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer, deriveWatchRequestOrigin } from "../services/watchHlsProxy";
+import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer, deriveWatchRequestOrigin, isWatchProxyEntryUrl } from "../services/watchHlsProxy";
+import { applyViewerCors } from "../utils/viewerCors";
 
 const router = Router();
 
@@ -72,8 +73,18 @@ export async function getFreshXtreamToken(): Promise<string> {
   return base;
 }
 
+// Preflight do receiver do Chromecast (e de qualquer fetch cross-origin
+// com Range): sem OPTIONS a TV nem chega no 302 abaixo.
+router.options("/api/iptv/:channelId", (req, res) => {
+  applyViewerCors(req, res);
+  return res.status(204).end();
+});
+
 // GET /api/iptv/:channelId -> devolve m3u8 com token fresco
 router.get("/api/iptv/:channelId", async (req, res) => {
+  // ACAO também no 302: fetch/XHR do receiver valida CORS em cada hop
+  // do redirect, não só na playlist final do live-stream-proxy.
+  applyViewerCors(req, res);
   try {
     const channelId = req.params.channelId;
     // stream_id Xtream é numérico: qualquer outra coisa (../, query
@@ -699,10 +710,15 @@ router.get("/api/admin/probe-channel", async (req, res) => {
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With");
     if (req.method === "OPTIONS") return res.status(204).end();
     try {
-      // Página do player (referer do iframe carrega ?url=<página do
-      // Watch>): vira referer upstream e página do token, pra
-      // re-assinatura saber onde assinar.
-      const page = deriveWatchPageFromReferer(req.headers.referer);
+      // Página do player: vira referer upstream e página do token,
+      // pra re-assinatura saber onde assinar. Em origem opaca o
+      // Referer vem truncado na origem (sem ?url=<página>), então o
+      // guard fetch/XHR anexa wp=<effectiveTargetUrl> — validado
+      // (isWatchProxyEntryUrl) ele vence; inválido/ausente cai pro
+      // Referer de antes.
+      const wp = typeof req.query.wp === "string" ? req.query.wp : "";
+      const page = (wp && isWatchProxyEntryUrl(wp) ? wp : undefined)
+        || deriveWatchPageFromReferer(req.headers.referer);
       const action = String((req.body as Record<string, string> | undefined)?.action || "");
       const upstreamRes = await fetch("https://v2.watchplay.shop/api", { signal: AbortSignal.timeout(15000),
         method: "POST",

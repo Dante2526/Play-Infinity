@@ -69,7 +69,7 @@ import { buildMixdropStreamUrl } from "../services/encontreiCatalog";
 import { getAvailableSeasonsState } from "../services/episodeAvailability";
 import { rankPlaybackServers, playbackHealthState, isPlaybackHealthExpired, ServerHealthMap } from "../services/playbackHealth";
 import { createPlayTelemetrySession, sendPlayTelemetry, sendTransitionTelemetry } from "../services/playTelemetry";
-import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, isIntentionalPausedReady, noteSustainedPlayback, shouldHoldStartupWatchdog } from "../services/playbackRecovery";
+import { autoplayGestureConfirmMs, CLIENT_LOOKUP_DEADLINE_MS, GESTURE_PLAY_GRACE_MS, createDeadlineSignal, createReloadBudget, decideSameServerReload, isAutoplayBlockedMessage, isAutoplayBlockedStatus, isIntentionalPausedReady, noteSustainedPlayback, shouldHoldStartupWatchdog, isSkinStallReason, STARTUP_WATCHDOG_REARM_MS, STARTUP_WATCHDOG_RETURN_GRACE_MS } from "../services/playbackRecovery";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
 import { PROFILE_SWITCHED_EVENT, PROFILES_STORAGE_KEY, PROFILES_UPDATED_EVENT, extractTmdbCertification, isAllowedForKids, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import { Capacitor } from '@capacitor/core';
@@ -2493,13 +2493,30 @@ export function VideoPlayerModal({
       } catch { /* frame trocando */ }
     }
     if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
-    gestureGraceTimerRef.current = setTimeout(() => {
+    const fireGestureGrace = () => {
       gestureGraceTimerRef.current = null;
       if (transitionEpochRef.current !== epoch) return;
       if (playbackConfirmedRef.current || awaitingGestureRef.current) return;
+      // Offline/oculto após o gesto não prova fonte morta: rearma
+      // sondando a volta + graça de retorno, sem comutar servidor.
+      const graceOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const graceHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (graceOffline || graceHidden) {
+        gestureGraceTimerRef.current = setTimeout(() => {
+          const stillOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+          const stillHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+          if (stillOffline || stillHidden) {
+            gestureGraceTimerRef.current = setTimeout(fireGestureGrace, STARTUP_WATCHDOG_REARM_MS);
+            return;
+          }
+          gestureGraceTimerRef.current = setTimeout(fireGestureGrace, STARTUP_WATCHDOG_RETURN_GRACE_MS);
+        }, STARTUP_WATCHDOG_REARM_MS);
+        return;
+      }
       console.warn("[VideoPlayerModal] Sem reprodução mesmo após gesto do usuário. Acionando fallback.");
       void silentFallbackRef.current();
-    }, GESTURE_PLAY_GRACE_MS);
+    };
+    gestureGraceTimerRef.current = setTimeout(fireGestureGrace, GESTURE_PLAY_GRACE_MS);
   }, [clearAutoplayCandidate, setAwaitingGesture]);
 
   // ── Retomada após pausa longa (Frente A) ──────────────────────────────
@@ -2663,8 +2680,21 @@ export function VideoPlayerModal({
     const renewedRecently = r.renewedOk && !!r.lastRenewAt && Date.now() - r.lastRenewAt < resumeProfileFor(serverKey).renewalCooldownMs;
     const deadlineMs = resumeDeadlineMs(serverKey, renewedRecently);
     publishResumeState(true, serverKey);
+    let lastResumeTickAt = Date.now();
     r.timer = setInterval(() => {
+      const tickNow = Date.now();
+      const tickDeltaMs = tickNow - lastResumeTickAt;
+      lastResumeTickAt = tickNow;
       if (!r.intentAt) return;
+      // Offline/oculto não comuta servidor: congela o relógio da
+      // retomada pelo delta REAL do tick (timer estrangulado em
+      // background dispara 1x/min) e rearma na volta online/visível.
+      const resumeOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const resumeHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (resumeOffline || resumeHidden) {
+        r.intentAt = (r.intentAt || tickNow) + tickDeltaMs;
+        return;
+      }
       // Troca de episódio/servidor/título durante a retomada: watchdog
       // do conteúdo anterior morre aqui, sem fallback no conteúdo novo
       // (antes ele sobrevivia e comutava o episódio recém-aberto).
@@ -2953,8 +2983,27 @@ export function VideoPlayerModal({
     // eterno nem morte no meio do resolve fresco).
     const holdWatchdog = (rearm: () => void) => {
       const renewing = Date.now() < renewingUntilRef.current;
-      if (!shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause(), renewing })) return false;
-      if (renewing) rearmTimers.push(setTimeout(rearm, 5000));
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const documentHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (!shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause(), renewing, offline, documentHidden })) return false;
+      if (renewing) {
+        rearmTimers.push(setTimeout(rearm, 5000));
+      } else if (offline || documentHidden) {
+        // Offline/oculto não comuta servidor nem queima a cascata:
+        // sonda a volta e, ao voltar online+visível, concede a graça
+        // de retorno p/ o frame provar-se antes de qualquer fallback
+        // (rearm recheca gesto/pausa/renovação e confirmação).
+        const pollReturn = () => {
+          const stillOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+          const stillHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+          if (stillOffline || stillHidden) {
+            rearmTimers.push(setTimeout(pollReturn, STARTUP_WATCHDOG_REARM_MS));
+            return;
+          }
+          rearmTimers.push(setTimeout(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS));
+        };
+        rearmTimers.push(setTimeout(pollReturn, STARTUP_WATCHDOG_REARM_MS));
+      }
       return true;
     };
     const fireMainWatchdog = () => {
@@ -4008,6 +4057,18 @@ export function VideoPlayerModal({
         event.data.type === "VIP_UNAVAILABLE" ||
         event.data.type === "STREAM_DISCONNECTED"
       ) {
+        // Stall sustentado da skin (probe+nudge já esgotados): conta
+        // telemetria de stall do servidor atual antes do fallback.
+        // Offline/oculto na recepção NÃO comuta nem conta: sem rede/
+        // visibilidade o stall não prova servidor morto e a skin
+        // rearma sozinha (reancora offline, reseta ao voltar visível,
+        // congela buffering) reemitindo se seguir morto na volta.
+        if (isSkinStallReason(event.data.reason)) {
+          const stallOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+          const stallHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+          if (stallOffline || stallHidden) return;
+          playTelemetryRef.current.noteStall(selectedServerKey);
+        }
         // Erro do download local encerra no erro honesto do arquivo:
         // sem janela de transição engolindo, sem retry de token e sem
         // fallback p/ servidor online (modo avião não tem rede).

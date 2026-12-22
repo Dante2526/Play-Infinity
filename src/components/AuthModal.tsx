@@ -18,11 +18,6 @@ import {
   clearStoredReferralCode,
   captureAcquisitionSourceFromUrl
 } from "../services/referralService";
-import {
-  requestMicrophonePermission,
-  isMicrophonePermissionGranted
-} from "../services/voicePermissionService";
-import { isSmartTvRuntime } from "../utils/smartTvKeys";
 import { registerOwnPassword } from "../services/passwordVaultClient";
 
 interface AuthModalProps {
@@ -284,17 +279,8 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         } catch(credErr){console.warn("Silenced error:", credErr);}
       }
 
-      // Solicita proativamente permissão de microfone para novos cadastros e acessos.
-      // Em Smart TV nunca: prompt nativo sem botão de voz trava o
-      // controle remoto — lá só o botão de voz pede.
-      if (!isSmartTvRuntime() && !isMicrophonePermissionGranted()) {
-        try {
-          await requestMicrophonePermission();
-        } catch (micErr) {
-          console.warn("[Auth] Permissão de microfone ignorada ou adiada:", micErr);
-        }
-      }
-
+      // Sem pedido de microfone no login/cadastro: o App pede no
+      // primeiro toque já dentro do site real (logado, fora do admin).
       onClose(); // Autenticação com sucesso
     } catch (err: any) {
       const friendly = getFriendlyErrorMessage(err, "Erro na autenticação. Tente novamente.");

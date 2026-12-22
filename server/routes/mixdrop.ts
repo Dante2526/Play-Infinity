@@ -14,7 +14,7 @@ import { getMixdropSources } from "../services/catalogueSources";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { unpackDeanEdwards } from "../utils/packer";
-import { readTextWithCap } from "../utils/httpSecurity";
+import { readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
 import {
@@ -252,6 +252,9 @@ const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, Strin
 const router = Router();
 
   router.get("/api/md-stream", async (req, res) => {
+    // Wrapper proprio: CSP restritiva; excecoes provadas = Artplayer
+    // no jsdelivr e poster https do provedor (residual em httpSecurity).
+    setOwnWrapperHtmlHeaders(res, { extraScriptSrc: ["https://cdn.jsdelivr.net"], imgHttps: true });
     try {
       let rawUrl = String(req.query.url || "").trim();
       const id = req.query.id ? Number(req.query.id) : undefined;

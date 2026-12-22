@@ -126,7 +126,7 @@ test('item 12: retomada longa recria HLS na posição, sem startLoad', () => {
   assert.ok(!/\.startLoad\(/.test(saimoSrc));
   const resumeStart = saimoSrc.indexOf('function resumeAfterLongPause()');
   assert.ok(resumeStart >= 0);
-  const resume = saimoSrc.slice(resumeStart, resumeStart + 400);
+  const resume = saimoSrc.slice(resumeStart, resumeStart + 700);
   assert.match(resume, /120000/);
   assert.match(resume, /recreateHlsAtPosition\(\)/);
   // Recriação preserva posição via initialSeek e destrói a instância velha.

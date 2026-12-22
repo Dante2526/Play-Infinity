@@ -182,7 +182,8 @@ test('S1 fontes: CSP sandbox + shim nos três proxies, sem location.origin cru n
   // CORS p/ origem opaca nos endpoints que o player chama.
   assert.ok(watch.includes('router.options("/api/watch-hls"'));
   assert.ok(read('server/routes/iptv.ts').includes('Access-Control-Allow-Headers", "Content-Type, X-Requested-With"'));
-  assert.ok(read('server/routes/liveStreamProxy.ts').includes('origin === "null"'));
+  assert.ok(read('server/routes/liveStreamProxy.ts').includes('applyViewerCors'));
+  assert.ok(read('server/utils/viewerCors.ts').includes('origin === "null"'));
 });
 
 test('S1 embed-player: top-level (Sec-Fetch-Dest document) 403; iframe 200 com CSP sandbox', async () => {

@@ -7,7 +7,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
-import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
 import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
@@ -670,6 +670,7 @@ saimoRouter.get("/api/saimo-hls-segment", handleSaimoHlsSegment);
  *   HLS só quando o título não tem nenhuma fonte MP4.
  */
 export function handleSaimoProxyIframe(req: Request, res: Response): void | Response {
+  setOwnWrapperHtmlHeaders(res);
   const rawId = req.query.id;
   const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
   if (!params.ok) {
@@ -781,6 +782,14 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var hls = null;
       var pausedAtMs = null;
       var netRenewedOnce = false;
+      /* Nativo (HLS Safari/iOS sem MSE ou MP4 direto): renovação =
+         reload do mesmo streamUrl (/api/saimo-stream re-seleciona
+         fonte/pin) na posição, 1 retry por episódio de falha. */
+      var nativeActive = false;
+      var nativeRenewedOnce = false;
+      var nativeReloadPos = 0;
+      var pendingNetRenewal = false;
+      function isOffline() { return typeof navigator !== "undefined" && navigator.onLine === false; }
       // Pausa intencional: autoPlay (MANIFEST_PARSED/swap de erro/init)
       // nunca dá play por cima de PAUSE explícito da skin.
       var userPaused = false;
@@ -832,12 +841,31 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
          síncrono na linha seguinte (vídeo desanexado pelo destroy —
          AbortError e disputa com o autoPlay do MANIFEST_PARSED, que
          é quem dá play e restaura rate/volume). */
+      function reloadNativeAtPosition() {
+        capturePlaybackState();
+        var pos = v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
+        var dur = Number(v.duration) || 0;
+        if (dur > 10 && pos >= dur - 5) pos = Math.min(pos, dur - 1);
+        initialSeek = pos > 0 ? pos : 0;
+        appliedInitial = false;
+        nativeReloadPos = initialSeek;
+        try { v.src = streamUrl; v.load(); } catch(e) {}
+        autoPlay();
+      }
       function resumeAfterLongPause() {
         var longPause = pausedAtMs && Date.now() - pausedAtMs > 120000;
+        /* Offline não renova nem destrói a fonte: mantém pausedAtMs
+           p/ renovar no online/próximo PLAY — buffer ainda toca. */
+        if (longPause && isOffline()) return false;
         pausedAtMs = null;
         if (longPause && hls) {
           netRenewedOnce = false;
           recreateHlsAtPosition();
+          return true;
+        }
+        if (longPause && nativeActive) {
+          nativeRenewedOnce = false;
+          reloadNativeAtPosition();
           return true;
         }
         return false;
@@ -932,6 +960,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
 
       function startHls() {
         if (hls) return;
+        nativeActive = false;
         hls = new window.Hls({
           enableWorker: true,
           startPosition: initialSeek > 0 ? initialSeek : -1,
@@ -958,6 +987,12 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         hls.on(window.Hls.Events.ERROR, function(event, data) {
           if (!data) return;
           var details = data.details || "";
+          /* Offline: erro de rede não troca de família, não recria e
+             não mata — a renovação acontece no evento online. */
+          if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && isOffline()) {
+            pendingNetRenewal = true;
+            return;
+          }
           /* Falha de rede inicial (manifesto, sub-playlist de áudio/vídeo ou 1º segmento retornando 502/HTML)
              antes de iniciar a reprodução: tenta prefer=mp4 imediatamente sem aguardar múltiplos retries. */
           if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && v.readyState < 2 && /manifest|fragLoadError|levelLoadError|levelParsingError|audioTrackLoadError/i.test(details)) {
@@ -967,6 +1002,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
               initialSeek = savedPos; appliedInitial = false;
               try { hls.destroy(); } catch(e) {} hls = null;
               streamUrl = swapPrefer(streamUrl, "mp4"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
+              nativeActive = true;
               v.src = streamUrl;
               v.load();
               autoPlay();
@@ -1071,15 +1107,25 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         userPaused = true;
         try { window.parent.postMessage({ type: "WATCHPLAY_VIDEO_ENDED" }, "*"); } catch(e) {}
       });
+      v.addEventListener("timeupdate", function() {
+        if (nativeRenewedOnce && v.currentTime > nativeReloadPos + 2) nativeRenewedOnce = false;
+      });
       v.addEventListener("error", function() {
         /* Reset programático (removeAttribute+load) não é erro real de rede */
         if (!v.currentSrc) return;
         /* Offline: não troca de família nem reporta fatal por flap de
-           rede; erro persistente ao voltar re-dispara no online. */
-        if (navigator.onLine === false) { v._piErrorWhileOffline = true; return; }
+           rede; erro persistente ao voltar renova no online. */
+        if (isOffline()) { v._piErrorWhileOffline = true; return; }
         /* Erros de mídia com hls.js/MSE acoplado são tratados pelo
            recoverMediaError do hls.js — não derruba o playback aqui. */
         if (hls) return;
+        /* 1 retry nativo na posição antes da troca de família/fatal:
+           URL assinada expirada (pausa longa) não é fonte morta. */
+        if (nativeActive && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+          nativeRenewedOnce = true;
+          reloadNativeAtPosition();
+          return;
+        }
         /* Fonte direta falhou: o servidor pode ter caído num HLS (todas as
            MP4 mortas — o <video> nativo não toca m3u8 fora do Safari).
            Tenta hls.js com prefer=hls UMA vez antes de reportar fatal. */
@@ -1104,21 +1150,36 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         try {
           startHls();
         } catch(err) {
+          nativeActive = true;
           v.src = streamUrl;
           v.load();
           autoPlay();
         }
       } else {
+        nativeActive = true;
         v.src = streamUrl;
         v.load();
         autoPlay();
       }
 
       window.addEventListener("online", function() {
+        if (pendingNetRenewal && hls && !userPaused) {
+          pendingNetRenewal = false;
+          netRenewedOnce = false;
+          recreateHlsAtPosition();
+          return;
+        }
         if (v._piErrorWhileOffline && v.error) {
           v._piErrorWhileOffline = false;
+          if (nativeActive && !hls && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+            nativeRenewedOnce = true;
+            reloadNativeAtPosition();
+            return;
+          }
           try { v.dispatchEvent(new Event("error")); } catch(e) {}
+          return;
         }
+        if (!userPaused && v.paused && pausedAtMs) resumeAfterLongPause();
       });
 
       window.addEventListener("message", function(event) {

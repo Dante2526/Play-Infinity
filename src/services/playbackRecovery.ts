@@ -116,10 +116,40 @@ export function shouldHoldStartupWatchdog(input: {
    * limita a janela (status renewing fresco + teto total) e rearma a
    * checagem — frame que morre renovando não segura pra sempre. */
   renewing?: boolean;
+  /** Sem rede: o frame não tem como carregar e trocar de servidor
+   * offline só queima a cascata (fallbackAttempts/telemetria de falha
+   * de servidor saudável) até o erro terminal. Segura e REARMA: quem
+   * chama sonda a volta (online+visível) e concede a graça de retorno
+   * antes de comutar — a fonte atual prova-se com rede de volta. */
+  offline?: boolean;
+  /** Aba/app oculto: timers e carregamento estrangulados pelo SO não
+   * provam fonte morta (mesma regra do stall da skin). Segura e
+   * rearma igual ao offline; PiP tocando já confirmou reprodução. */
+  documentHidden?: boolean;
 }): boolean {
   if (input.intentionalPausedReady) return true;
   if (input.renewing) return true;
+  if ((input.offline || input.documentHidden) && !input.playbackConfirmed) return true;
   return input.awaitingGesture && !input.playbackConfirmed;
+}
+
+/** Sonda da volta (online+visível) enquanto o watchdog segura. */
+export const STARTUP_WATCHDOG_REARM_MS = 1000;
+/** Graça após voltar online/visível antes de comutar: o frame ganha
+ * chance real de carregar com rede/visibilidade de volta (mesma ordem
+ * da graça de metadados); fonte morta de verdade cai no fallback logo
+ * depois, sem esperar um timeout de startup inteiro de novo. */
+export const STARTUP_WATCHDOG_RETURN_GRACE_MS = 6000;
+
+/**
+ * Stall sustentado detectado pela SKIN (sem status / buffering sem
+ * avanço, já depois de probe+nudge): é telemetria de stall do servidor
+ * atual e só então fallback. Offline/oculto na recepção não comuta —
+ * a skin rearma sozinha (reancora offline, reseta ao voltar visível,
+ * congela o relógio de buffering) e reemite se seguir morto.
+ */
+export function isSkinStallReason(reason: unknown): boolean {
+  return reason === "sync_stale_unrecoverable" || reason === "buffering_stall_unrecoverable";
 }
 
 // ---------------------------------------------------------------------

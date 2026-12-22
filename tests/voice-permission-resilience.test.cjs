@@ -1626,3 +1626,59 @@ test('film dialogue interim cannot renew awake window forever: overlay eventuall
     harness.unmount();
   }
 });
+
+test('admin/login/checkout never request microphone; normal site keeps proactive request', async () => {
+  let getUserMediaCalls = 0;
+  const harness = await createVoiceHookHarness({
+    hasPermissionsApi: false,
+    initialStorage: {},
+    onGetUserMedia() {
+      getUserMediaCalls++;
+      return { getTracks: () => [{ stop: () => {} }] };
+    }
+  });
+  harness.mockWindow.location = { pathname: '/admin' };
+
+  const prevWindow = globalThis.window;
+  const prevNavigator = globalThis.navigator;
+  const prevLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'window', { value: harness.mockWindow, configurable: true });
+  Object.defineProperty(globalThis, 'navigator', { value: harness.mockWindow.navigator, configurable: true });
+  Object.defineProperty(globalThis, 'localStorage', { value: harness.storage, configurable: true });
+
+  try {
+    const output = await esbuild.build({
+      stdin: { contents: `export * from './src/services/voicePermissionService.ts';`, resolveDir: root, loader: 'ts' },
+      bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false
+    });
+    const filename = path.join(root, 'tests/virtual-voice-admin.cjs');
+    const compiled = new Module(filename, module);
+    compiled.filename = filename; compiled.paths = module.paths;
+    compiled._compile(output.outputFiles[0].text, filename);
+
+    assert.equal(compiled.exports.isAdminVoiceRoute('/adm'), true);
+    assert.equal(compiled.exports.isAdminVoiceRoute('/admin?tab=users'), true);
+    assert.equal(compiled.exports.isAdminVoiceRoute('/'), false);
+    assert.equal(await compiled.exports.requestMicrophonePermission(), false);
+    assert.equal(getUserMediaCalls, 0, 'admin route must not call getUserMedia');
+
+    harness.mockWindow.location.pathname = '/';
+    assert.equal(await compiled.exports.requestMicrophonePermission(), true);
+    assert.equal(getUserMediaCalls, 1, 'normal site keeps microphone request');
+  } finally {
+    harness.unmount();
+    if (prevWindow === undefined) delete globalThis.window;
+    else Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { value: prevNavigator, configurable: true });
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true });
+  }
+
+  const appSource = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  assert.match(appSource, /if \(!currentUser\) return;[\s\S]*?viewState\.type === 'admin'[\s\S]*?isAuthModalOpen \|\| isPaywallOpen/);
+  for (const file of ['src/components/AuthModal.tsx', 'src/components/PaywallModal.tsx']) {
+    const source = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.doesNotMatch(source, /requestMicrophonePermission/, `${file} must not proactively request microphone`);
+  }
+});

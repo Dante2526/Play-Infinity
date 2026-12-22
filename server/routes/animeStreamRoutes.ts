@@ -481,10 +481,30 @@ export function animeUpstreamRangeHeader(
                                 try { video.dispatchEvent(new Event("error")); } catch(e) {}
                               }
                             });
-                          video.addEventListener("error", function() {
-                            if (navigator.onLine === false) { video._piErrorWhileOffline = true; return; }
-                            try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
-                          });
+                          video.addEventListener("timeupdate", function() {
+                              if (video._piNativeRenewedOnce && video.currentTime > (video._piNativeReloadPos || 0) + 2) video._piNativeRenewedOnce = false;
+                            });
+                            video.addEventListener("error", function() {
+                              if (navigator.onLine === false) { video._piErrorWhileOffline = true; return; }
+                              /* 1 retry nativo na posição (segmento expirado
+                                 após pausa longa/offline); prefs restauradas
+                                 no loadedmetadata, posição via initialSeek
+                                 rearmado. 2º erro seguido é fatal. */
+                              if (!video._piNativeRenewedOnce && video.currentTime > 0) {
+                                video._piNativeRenewedOnce = true;
+                                video._piNativeReloadPos = video.currentTime;
+                                var _rate = video.playbackRate || 1, _vol = typeof video.volume === "number" ? video.volume : 1, _muted = !!video.muted;
+                                try { initialSeek = video.currentTime; _initialSeekPending = true; _initialSeekArmedAt = Date.now(); } catch(e) {}
+                                var _restorePrefs = function() {
+                                  video.removeEventListener("loadedmetadata", _restorePrefs);
+                                  try { video.playbackRate = _rate; video.volume = _vol; if (_muted) video.muted = true; } catch(e) {}
+                                };
+                                video.addEventListener("loadedmetadata", _restorePrefs);
+                                try { video.src = url; video.load(); var _p = video.play(); if (_p && _p.catch) _p.catch(function() {}); } catch(e) {}
+                                return;
+                              }
+                              try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
+                            });
                         }
                       } else {
                         try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Vixsrc: navegador sem suporte a HLS", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
@@ -1178,9 +1198,29 @@ export function animeUpstreamRangeHeader(
                                 try { video.dispatchEvent(new Event("error")); } catch(e) {}
                               }
                             });
+                            video.addEventListener("timeupdate", function() {
+                              if (video._piNativeRenewedOnce && video.currentTime > (video._piNativeReloadPos || 0) + 2) video._piNativeRenewedOnce = false;
+                            });
                             video.addEventListener("error", function() {
                               if (navigator.onLine === false) { video._piErrorWhileOffline = true; return; }
-                            try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
+                              /* 1 retry nativo na posição (segmento expirado
+                                 após pausa longa/offline); prefs restauradas
+                                 no loadedmetadata, posição via initialSeek
+                                 rearmado. 2º erro seguido é fatal. */
+                              if (!video._piNativeRenewedOnce && video.currentTime > 0) {
+                                video._piNativeRenewedOnce = true;
+                                video._piNativeReloadPos = video.currentTime;
+                                var _rate = video.playbackRate || 1, _vol = typeof video.volume === "number" ? video.volume : 1, _muted = !!video.muted;
+                                try { initialSeek = video.currentTime; _initialSeekPending = true; _initialSeekArmedAt = Date.now(); } catch(e) {}
+                                var _restorePrefs = function() {
+                                  video.removeEventListener("loadedmetadata", _restorePrefs);
+                                  try { video.playbackRate = _rate; video.volume = _vol; if (_muted) video.muted = true; } catch(e) {}
+                                };
+                                video.addEventListener("loadedmetadata", _restorePrefs);
+                                try { video.src = url; video.load(); var _p = video.play(); if (_p && _p.catch) _p.catch(function() {}); } catch(e) {}
+                                return;
+                              }
+                              try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: "Anime: erro de mídia no HLS nativo", playerFrameUrl: window.location.href }, "*"); } catch(e) {}
                             });
                           }
                         } else {

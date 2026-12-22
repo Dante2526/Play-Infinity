@@ -143,14 +143,14 @@ export function useScrubThumbnails({
         }
       }, REQUEST_EXPIRY_MS);
       expiryTimersRef.current.set(requestId, expiry);
-      let targetOrigin = "*";
       try {
-        const frameUrl = new URL(frame.src, window.location.href);
-        if (frameUrl.protocol === "http:" || frameUrl.protocol === "https:") {
-          targetOrigin = frameUrl.origin;
-        }
-      } catch {}
-      try {
+        // targetOrigin "*" de propósito: wrapper com CSP sandbox
+        // (watch/myembed) roda em origem opaca ("null") e postMessage
+        // endereçado à origem real do frame nunca é entregue. O
+        // payload não carrega segredo (bucket/time/requestId) e a
+        // confiança vem da validação: o iframe só aceita pedido do
+        // window.parent com requestId bem-formado, e aqui a resposta
+        // só vale do contentWindow atual com requestId emitido.
         frameWindow.postMessage(
           {
             type: SCRUB_REQUEST_TYPE,
@@ -158,7 +158,7 @@ export function useScrubThumbnails({
             time: scrubBucketCenterTime(bucket),
             requestId,
           },
-          targetOrigin,
+          "*",
         );
       } catch {
         issuedRef.current.delete(requestId);

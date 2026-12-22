@@ -10,6 +10,17 @@ const CONTINUOUS_VOICE_KEY = 'playinfinity_voice_continuous';
 
 export type MicPermissionState = 'granted' | 'prompt' | 'denied' | 'unsupported';
 
+/**
+ * O painel administrativo não tem voz/wake: nunca inicializa nem pede
+ * microfone. Mesmo critério de rota do App (qualquer caminho /ADM...,
+ * ex.: /adm e /admin); sair do painel volta para "/" e libera o site.
+ */
+export function isAdminVoiceRoute(
+  pathname: string = typeof window === 'undefined' ? '' : (window.location?.pathname ?? '')
+): boolean {
+  return pathname.toUpperCase().includes('/ADM');
+}
+
 function emitPermissionChanged(status: 'granted' | 'denied', error?: string) {
   try {
     window.dispatchEvent(
@@ -60,6 +71,9 @@ export async function checkMicrophonePermissionStatus(): Promise<MicPermissionSt
  */
 export async function requestMicrophonePermission(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
+  // Trava central: mesmo um chamador proativo esquecido (login/checkout
+  // sobre o painel) não abre prompt nem getUserMedia no admin.
+  if (isAdminVoiceRoute()) return false;
 
   const mediaDevices = navigator.mediaDevices;
   if (!mediaDevices || !mediaDevices.getUserMedia) {

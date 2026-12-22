@@ -8,11 +8,6 @@ import { deriveStatus } from '../utils/subscriptionStatus';
 import { reconcileSubscription } from '../services/subscriptionReconcile';
 import { reportAppError } from './GlobalErrorModal';
 import { getFriendlyErrorMessage } from '../utils/errorTranslator';
-import {
-  requestMicrophonePermission,
-  isMicrophonePermissionGranted
-} from '../services/voicePermissionService';
-import { isSmartTvRuntime } from '../utils/smartTvKeys';
 
 const CREDIT_CARD_DISCOUNT = 1.00;
 
@@ -196,20 +191,8 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
     void reconcileSubscription();
   }, [isOpen, currentUid]);
 
-  // Solicita proativamente a permissão do microfone no primeiro toque no Paywall
-  // para deixar o comando de voz "Infinity" pronto para quando o usuário ativar a conta.
-  // Em Smart TV nunca (só o botão de voz pede; prompt nativo trava o controle).
-  useEffect(() => {
-    if (isOpen && !isSmartTvRuntime() && !isMicrophonePermissionGranted()) {
-      const askMicOnFirstInteraction = () => {
-        requestMicrophonePermission().catch(() => {});
-      };
-      window.addEventListener('pointerdown', askMicOnFirstInteraction, { once: true });
-      return () => {
-        window.removeEventListener('pointerdown', askMicOnFirstInteraction);
-      };
-    }
-  }, [isOpen]);
+  // Sem pedido de microfone no checkout: o App pede no primeiro
+  // toque já de volta ao site real (paywall fechado, fora do admin).
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current); }, []);

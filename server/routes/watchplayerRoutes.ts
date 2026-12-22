@@ -49,15 +49,43 @@ const WATCH_PLAYER_DEADLINE_MS = 6000;
 // com /api/check-season — um único Map, nunca duas cópias.
 const router = Router();
 
+  // action_secure_sign (série): o player em origem opaca (CSP sandbox)
+  // chama esta rota via fetch/XHR com Origin: null e X-Requested-With
+  // ($.ajax) — preflight OPTIONS + ACAO obrigatórios, senão a assinatura
+  // morre em CORS antes do GET. É JSON, não documento: CSP sandbox aqui
+  // não protege nada e só confunde o cliente. A autorização continua
+  // sendo a allowlist do alvo + tokenização da URL assinada; CORS não
+  // libera nada que um cliente não-browser já não pudesse pedir.
+  const setWatchSignCors = (res: any) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With");
+    res.setHeader("Access-Control-Max-Age", "86400");
+  };
+  router.options("/api/watchplayer-stream", (req, res) => {
+    if (!req.query.action_secure_sign) {
+      res.setHeader("Allow", "GET");
+      return res.status(405).end();
+    }
+    setWatchSignCors(res);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    return res.status(204).end();
+  });
+
   // API 6: Stream do WatchPlayer com Autoplay Imediato (sem ter que clicar em Opção 1)
   router.get("/api/watchplayer-stream", async (req, res) => {
+    const isSignRequest = !!req.query.action_secure_sign;
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-      // HTML de terceiro same-origin: origem opaca via CSP sandbox
-      // (sem allow-same-origin) em TODA resposta HTML da rota, inclusive
-      // páginas de erro e navegação top-level. A resposta final troca
-      // pelo CSP completo, que inclui o mesmo sandbox.
-      res.setHeader("Content-Security-Policy", PROXY_HTML_SANDBOX_CSP);
+      if (isSignRequest) {
+        setWatchSignCors(res);
+      } else {
+        // HTML de terceiro same-origin: origem opaca via CSP sandbox
+        // (sem allow-same-origin) em TODA resposta HTML da rota, inclusive
+        // páginas de erro e navegação top-level. A resposta final troca
+        // pelo CSP completo, que inclui o mesmo sandbox.
+        res.setHeader("Content-Security-Policy", PROXY_HTML_SANDBOX_CSP);
+      }
       
       const deadlineAt = Date.now() + WATCH_PLAYER_DEADLINE_MS;
       const remainingMs = () => Math.max(0, deadlineAt - Date.now());
@@ -88,12 +116,15 @@ const router = Router();
       );
       const validation = validateSafeUrl(targetUrl);
       if (!validation.valid) {
+        // JSON no caminho de assinatura (com CORS, sem CSP sandbox);
+        // HTML de erro só na navegação do player, já sandboxada acima.
+        if (isSignRequest) return res.status(403).json({ error: "blocked" });
         return res.status(403).send(`Acesso bloqueado por segurança: ${validation.error}`);
       }
 
       // Se for requisição de assinatura MD5 de stream feita pelo próprio player da página
-      if (req.query.action_secure_sign) {
-        const rawUrl = req.query.raw_url as string;
+      if (isSignRequest) {
+        const rawUrl = typeof req.query.raw_url === "string" ? req.query.raw_url : "";
         const signTarget = new URL(targetUrl);
         signTarget.searchParams.set("action_secure_sign", "1");
         if (rawUrl) signTarget.searchParams.set("raw_url", rawUrl);
@@ -113,10 +144,15 @@ const router = Router();
             headers: { "Referer": targetUrl, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" } });
         }
         const signData = await readJsonWithCap(signRes, 256 * 1024);
+        // Página do token: wp= (effectiveTargetUrl anexado pelo guard
+        // fetch/XHR) validado vence o url= original — variante de
+        // prefixo/opção escolhida é onde a re-assinatura tem que bater.
+        const wp = typeof req.query.wp === "string" ? req.query.wp : "";
+        const signPage = wp && isWatchProxyEntryUrl(wp) ? wp : targetUrl;
         // A URL assinada não vai pro cliente: vira token do proxy HLS
         // (mesmo egress de quem assinou — assinatura IP-bound recusava
         // o navegador do cliente com 403).
-        return res.json(deepRewriteWatchStreamUrls(signData, { page: targetUrl, origin: requestOrigin }));
+        return res.json(deepRewriteWatchStreamUrls(signData, { page: signPage, origin: requestOrigin }));
       }
 
       // Heurística compartilhada (playbackChecks): frase de ausência só
@@ -755,6 +791,14 @@ const router = Router();
               } catch(err) {}
             }
 
+            // Página efetiva deste player (variante/opção já resolvidas
+            // no servidor). Em origem opaca o Referer das chamadas à
+            // nossa API vem truncado na origem (sem ?url=<página>), e o
+            // token nascia sem page — re-assinatura sem página certa.
+            // O guard anexa wp=<página> e o servidor valida
+            // (isWatchProxyEntryUrl) antes de cair pro Referer.
+            var piWatchPageUrl = ${JSON.stringify(isWatchProxyEntryUrl(effectiveTargetUrl) ? effectiveTargetUrl : "").replace(/</g, "\\u003c")};
+
             // URL nossa (/api/watch*) absoluta na nossa origem: com o
             // <base> do Watch no documento, '/api/watch-hls?tok=' e
             // '/api/watchplay-proxy-api' relativos à raiz resolviam
@@ -778,7 +822,18 @@ const router = Router();
                 if (!isOwnPath) return url;
                 if (url.charAt(0) === '/' || parsed.origin === (window.__PI_OWN_ORIGIN__ || window.location.origin) ||
                     parsed.hostname === 'watchplay.shop' || parsed.hostname.endsWith('.watchplay.shop')) {
-                  return (window.__PI_OWN_ORIGIN__ || window.location.origin) + parsed.pathname + parsed.search;
+                  var search = parsed.search;
+                  // wp= sem re-serializar a query inteira (tok/raw_url
+                  // verbatim): troca o valor se já houver, senão anexa.
+                  if (typeof piWatchPageUrl === 'string' && piWatchPageUrl) {
+                    var wpParam = 'wp=' + encodeURIComponent(piWatchPageUrl);
+                    if (/[?&]wp=/.test(search)) {
+                      search = search.replace(/([?&])wp=[^&]*/, function(_m, sep) { return sep + wpParam; });
+                    } else {
+                      search += (search ? '&' : '?') + wpParam;
+                    }
+                  }
+                  return (window.__PI_OWN_ORIGIN__ || window.location.origin) + parsed.pathname + search;
                 }
               } catch(e) {}
               return url;
@@ -795,6 +850,10 @@ const router = Router();
                   try {
                     if (typeof input === 'string') input = piOwnApiUrl(input);
                     else if (typeof URL !== 'undefined' && input instanceof URL) input = piOwnApiUrl(input.toString());
+                    else if (typeof Request !== 'undefined' && input instanceof Request) {
+                      var rewritten = piOwnApiUrl(input.url);
+                      if (rewritten !== input.url) input = new Request(rewritten, input);
+                    }
                   } catch(e) {}
                   return origFetch.call(this, input, init);
                 };
@@ -806,7 +865,10 @@ const router = Router();
                 var origXhrOpen = XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open = function(method, url) {
                   var args = Array.prototype.slice.call(arguments);
-                  try { if (typeof url === 'string') args[1] = piOwnApiUrl(url); } catch(e) {}
+                  try {
+                    if (typeof url === 'string') args[1] = piOwnApiUrl(url);
+                    else if (typeof URL !== 'undefined' && url instanceof URL) args[1] = piOwnApiUrl(url.toString());
+                  } catch(e) {}
                   return origXhrOpen.apply(this, args);
                 };
                 XMLHttpRequest.prototype.__piOwnApiGuard = true;
@@ -833,7 +895,9 @@ const router = Router();
                 var isWatchCdn = host === 'hclod.qzz.io' || host.endsWith('.hclod.qzz.io') ||
                   host === 'watchplay.shop' || host.endsWith('.watchplay.shop');
                 if (parsed.protocol === 'https:' && isWatchCdn && /\\.m3u8($|\\?)/i.test(parsed.pathname + parsed.search)) {
-                  return (window.__PI_OWN_ORIGIN__ || window.location.origin) + '/api/watch-hls?u=' + encodeURIComponent(parsed.toString());
+                  // Via piOwnApiUrl: ganha wp=<página> p/ o watch-hls
+                  // saber onde re-assinar (u= não carrega página).
+                  return piOwnApiUrl('/api/watch-hls?u=' + encodeURIComponent(parsed.toString()));
                 }
               } catch(e) {}
               return url;
@@ -1471,29 +1535,78 @@ const router = Router();
             window.addEventListener("message", function(e) {
               if (e.source !== window.parent) return;
                   if (e.data && e.data.type === 'SET_SUBTITLE_URL') {
-                      var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
-                      if (!vid) vid = document.querySelector('video');
-                      if (vid) {
+                      // Origem opaca (CSP sandbox): <track src> pra nossa
+                      // origem cai no default-src 'self' (que não casa a
+                      // origem real) e morre. fetch passa no connect-src
+                      // https: + CORS (subtitle-file manda ACAO *) e o
+                      // VTT entra como Blob URL da própria origem opaca.
+                      var _subSeq = (window.__piSubtitleSeq = (window.__piSubtitleSeq || 0) + 1);
+                      var _subClear = function() {
                           var oldTrack = document.getElementById('playinfinity-subtitle');
                           if (oldTrack) { oldTrack.remove(); }
-                          if (e.data.url) {
-                              var track = document.createElement('track');
-                              track.id = 'playinfinity-subtitle';
-                              track.kind = 'captions';
-                              track.label = e.data.label || 'Português (Brasil)';
-                              track.srclang = 'pt-BR';
-                              // Legenda só same-origin http(s): javascript:/data:/
-                              // origem externa vindos de postMessage são recusados.
-                              var _subUrl = null;
-                              try { _subUrl = new URL(e.data.url, window.__PI_OWN_ORIGIN__ || window.location.origin); } catch(_subErr) {}
-                              if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return;
-                              track.src = _subUrl.href;
-                              track.default = true;
-                              vid.appendChild(track);
-                              // Espera carregar para forçar o modo showing
-                              if (e.data.show !== false) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
+                          if (window.__piSubtitleBlobUrl) {
+                              try { URL.revokeObjectURL(window.__piSubtitleBlobUrl); } catch(_revErr) {}
+                              window.__piSubtitleBlobUrl = null;
                           }
-                      }
+                      };
+                      if (!e.data.url) { _subClear(); return; }
+                      // Legenda só same-origin http(s): javascript:/data:/
+                      // origem externa vindos de postMessage são recusados.
+                      var _subUrl = null;
+                      try { _subUrl = new URL(e.data.url, window.__PI_OWN_ORIGIN__ || window.location.origin); } catch(_subErr) {}
+                      if (!_subUrl || (_subUrl.protocol !== 'https:' && _subUrl.protocol !== 'http:') || _subUrl.origin !== (window.__PI_OWN_ORIGIN__ || window.location.origin)) return;
+                      var _subLabel = e.data.label || 'Português (Brasil)';
+                      var _subShow = e.data.show !== false;
+                      _subClear();
+                      fetch(_subUrl.href, { credentials: 'omit' }).then(function(res) {
+                          if (!res.ok) throw new Error('subtitle ' + res.status);
+                          if (!res.body || !res.body.getReader) throw new Error('subtitle body');
+                          // Leitura com teto (8 MB): VTT gigante/errado não
+                          // bufferiza sem limite dentro do player.
+                          var reader = res.body.getReader();
+                          var chunks = [];
+                          var total = 0;
+                          var readNext = function() {
+                              return reader.read().then(function(part) {
+                                  if (part.done) {
+                                      var bytes = new Uint8Array(total);
+                                      var offset = 0;
+                                      chunks.forEach(function(chunk) { bytes.set(chunk, offset); offset += chunk.byteLength; });
+                                      return new TextDecoder('utf-8').decode(bytes);
+                                  }
+                                  total += part.value.byteLength;
+                                  if (total > 8000000) {
+                                      try { reader.cancel(); } catch(_cancelErr) {}
+                                      throw new Error('subtitle too large');
+                                  }
+                                  chunks.push(part.value);
+                                  return readNext();
+                              });
+                          };
+                          return readNext();
+                      }).then(function(vtt) {
+                          // Pedido mais novo (ou limpeza) venceu a corrida:
+                          // resposta velha não sobrescreve a legenda atual.
+                          if (_subSeq !== window.__piSubtitleSeq) return;
+                          if (!vtt || vtt.length > 8000000) return;
+                          var vid = window.artInstance ? window.artInstance.video : (typeof art !== 'undefined' && art.video ? art.video : document.querySelector('video'));
+                          if (!vid) vid = document.querySelector('video');
+                          if (!vid) return;
+                          _subClear();
+                          var blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+                          window.__piSubtitleBlobUrl = blobUrl;
+                          var track = document.createElement('track');
+                          track.id = 'playinfinity-subtitle';
+                          track.kind = 'captions';
+                          track.label = _subLabel;
+                          track.srclang = 'pt-BR';
+                          track.src = blobUrl;
+                          track.default = true;
+                          // Espera carregar para forçar o modo showing
+                          if (_subShow) { track.addEventListener('load', function() { if (this.track) this.track.mode = 'showing'; }); }
+                          vid.appendChild(track);
+                          if (_subShow && track.track) { try { track.track.mode = 'showing'; } catch(_modeErr) {} }
+                      }).catch(function() { /* sem legenda nova; playback segue */ });
                       return;
                   }
                   if (e.data && e.data.type === 'SHOW_SUBTITLE') {
@@ -2136,7 +2249,7 @@ const router = Router();
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Security-Policy",
         PROXY_HTML_SANDBOX_CSP + "; " +
-        "default-src 'self' https://v2.watchplay.shop https://v1.watchplay.shop; " +
+        "default-src 'self' blob: https://v2.watchplay.shop https://v1.watchplay.shop; " +
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://v2.watchplay.shop https://v1.watchplay.shop; " +
         "style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; " +
         "media-src 'self' blob: https:; connect-src 'self' https:; font-src 'self' data: https:; " +
@@ -2144,6 +2257,9 @@ const router = Router();
       return res.send(html);
     } catch (err: any) {
       console.warn("[WatchPlayer Stream Error]:", err.message, "- Acionando fallback seguro.");
+      // Assinatura é JSON com CORS (sem CSP sandbox): erro também,
+      // nunca a página HTML de fallback que o $.ajax não sabe ler.
+      if (isSignRequest) return res.status(502).json({ error: "sign_failed" });
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       return res.send(`
         <!DOCTYPE html>
@@ -2217,6 +2333,14 @@ const router = Router();
       if (!isWatchProxyEntryUrl(upstreamUrl)) return res.status(403).send("Host não permitido");
     } else {
       return res.status(400).send("Parâmetro ausente");
+    }
+
+    // wp=<página> do guard fetch/XHR (Referer truncado na origem
+    // opaca): só preenche página ausente (u= ou token sem p) e só
+    // validado — página do token autêntico nunca é sobrescrita.
+    if (!pageUrl) {
+      const wp = typeof req.query.wp === "string" ? req.query.wp : "";
+      if (wp && isWatchProxyEntryUrl(wp)) pageUrl = wp;
     }
 
     if (!isWatchPlaylistUriAllowed(upstreamUrl)) return res.status(403).send("URL não permitida");

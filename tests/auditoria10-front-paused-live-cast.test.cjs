@@ -61,7 +61,14 @@ test('item 3: modal libera visibilidade no pausado-pronto sem fingir playback', 
   // durante renewing (janela limitada; gesto/pausa não rearmam) e o
   // cleanup do efeito cancela os rearmes pendentes.
   assert.equal((modal.match(/intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\)/g) || []).length, 1);
-  assert.match(modal, /const holdWatchdog = \(rearm: \(\) => void\) => \{\s*\n\s*const renewing = Date\.now\(\) < renewingUntilRef\.current;\s*\n\s*if \(!shouldHoldStartupWatchdog\(\{ awaitingGesture: awaitingGestureRef\.current, playbackConfirmed: playbackConfirmedRef\.current, intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\), renewing \}\)\) return false;\s*\n\s*if \(renewing\) rearmTimers\.push\(setTimeout\(rearm, 5000\)\);\s*\n\s*return true;\s*\n\s*\};/);
+  // Item 7: offline/oculto também segura (sem comutar), sondando a
+  // volta + graça de retorno; renewing rearma em 5s como antes.
+  assert.match(modal, /const holdWatchdog = \(rearm: \(\) => void\) => \{/);
+  assert.match(modal, /shouldHoldStartupWatchdog\(\{[^}]*renewing, offline, documentHidden \}\)/);
+  assert.match(modal, /if \(renewing\) \{\s*\n\s*rearmTimers\.push\(setTimeout\(rearm, 5000\)\);/);
+  assert.match(modal, /else if \(offline \|\| documentHidden\)/);
+  assert.match(modal, /setTimeout\(pollReturn, STARTUP_WATCHDOG_REARM_MS\)/);
+  assert.match(modal, /setTimeout\(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS\)/);
   for (const timer of ['fireMainWatchdog', 'fireGrace', 'fireFastMeta']) {
     assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) return;`), `${timer} guardado pelo holdWatchdog`);
   }

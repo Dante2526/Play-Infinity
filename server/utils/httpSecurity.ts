@@ -497,3 +497,65 @@ function shim(name){try{window[name].getItem("");}catch(e){var mem={};try{Object
 shim("localStorage");shim("sessionStorage");
 try{document.cookie;}catch(e){try{Object.defineProperty(document,"cookie",{configurable:true,get:function(){return "";},set:function(){}});}catch(e2){}}})();`;
 export const OPAQUE_ORIGIN_SHIM_TAG = `<script>${OPAQUE_ORIGIN_SHIM_JS}</script>`;
+
+/**
+ * CSP restritiva dos wrappers PRÓPRIOS de player servidos em /api/*
+ * (saimo/streamberry/anidigital/byse/md/st): o helmet de /api/* desliga
+ * CSP p/ HTML de terceiro, mas aqui o HTML/script é nosso e toda a
+ * mídia/conexão já passa pelos proxies same-origin (manifestos
+ * reescritos, legenda com origin check, renovação BYSE same-origin).
+ * Logo: script/style inline + self, mídia/conexão só self (+blob: p/
+ * MSE do md/st e worker do hls.js), nada de frame/form/base/objeto e
+ * frame-ancestors 'self' (abrir a URL direto na aba não vira página
+ * embutível por terceiros nem sequestra navegação).
+ *
+ * RESIDUAL nomeado (sem sandbox): o script do wrapper roda same-origin
+ * — 'unsafe-inline' é exigido pelo script embutido e sandbox sem
+ * allow-same-origin NÃO foi ligado porque quebraria reprodução sem
+ * prova em aparelho: renovação BYSE faz fetch JSON same-origin sem
+ * ACAO (origem opaca = CORS morto), legenda do MixDrop exige
+ * _subUrl.origin === location.origin ("null" reprova), Artplayer
+ * (CDN) pode tocar storage e hls.js/MSE em origem opaca não foram
+ * provados. Sandbox COM allow-same-origin+allow-scripts é escapável
+ * (script same-origin remove o atributo) — não finge isolamento.
+ * A CSP limita o estrago de uma injeção no wrapper: sem connect/img/
+ * form p/ fora (exceção md: poster https + script do jsdelivr), sem
+ * frame/base/object. Ligar sandbox de verdade exige shim de
+ * storage/origem + ACAO nas rotas de renovação + teste em aparelho,
+ * como foi feito p/ watchplayer/myembed (PROXY_HTML_SANDBOX_CSP).
+ */
+export interface OwnWrapperCspOptions {
+  /** Origens de script extras provadas (md: Artplayer no jsdelivr). */
+  extraScriptSrc?: readonly string[];
+  /** Poster de provedor https (md): img-src https: (beacon residual). */
+  imgHttps?: boolean;
+}
+
+export function ownWrapperCsp(opts: OwnWrapperCspOptions = {}): string {
+  const extraScript = (opts.extraScriptSrc || []).filter((src) => /^https:\/\/[a-z0-9.-]+$/i.test(src));
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'unsafe-inline'${extraScript.length ? " " + extraScript.join(" ") : ""}`,
+    "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob:${opts.imgHttps ? " https:" : ""}`,
+    "media-src 'self' blob:",
+    "connect-src 'self'",
+    "worker-src 'self' blob:",
+    "font-src 'self' data:",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "frame-ancestors 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+}
+
+/** CSP restritiva + nosniff explícito num wrapper próprio (HTML e
+ * páginas de erro silenciosas do mesmo handler). */
+export function setOwnWrapperHtmlHeaders(
+  res: { setHeader(name: string, value: string): unknown },
+  opts: OwnWrapperCspOptions = {}
+): void {
+  res.setHeader("Content-Security-Policy", ownWrapperCsp(opts));
+  res.setHeader("X-Content-Type-Options", "nosniff");
+}

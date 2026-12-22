@@ -184,7 +184,11 @@ test('1: irmãos — guarda fetch/XHR, opção de player e legenda', () => {
   // aceita http(s) same-origin (javascript:/data:/externa recusadas).
   assert.match(src, /new URL\(e\.data\.url, window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/);
   assert.match(src, /_subUrl\.protocol !== 'https:' && _subUrl\.protocol !== 'http:'\) \|\| _subUrl\.origin !== \(window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)\) return;/);
-  assert.match(src, /track\.src = _subUrl\.href;/);
+  // Origem opaca: VTT via fetch CORS -> Blob URL (track direto pra
+  // nossa origem morre no default-src 'self' do CSP sandbox).
+  assert.match(src, /fetch\(_subUrl\.href, \{ credentials: 'omit' \}\)/);
+  assert.match(src, /track\.src = blobUrl;/);
+  assert.doesNotMatch(src, /track\.src = _subUrl\.href;/);
   assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });
 

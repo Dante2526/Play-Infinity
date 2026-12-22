@@ -178,15 +178,29 @@ test('mp4-mse-engine: buildMime rejeita áudio não-mp4a (ex: ac-3) para fallbac
   assert.equal(mime, null);
 
   const src = fs.readFileSync(path.join(ROOT, 'public/mp4-mse-engine.js'), 'utf8');
+  // Item 5 (2026-12-22): a exceção por offset de GOP deadlockava o
+  // preFetch falho (restoreTime=keyframe anterior, nextWindowStart=
+  // ponto cru). tick agora decide por cobertura real (planRestoreTick)
+  // e restoring sem pendingRestore segue segurando o scheduler.
   assert.match(
     src,
-    /if \(restoring && !\(pendingRestore !== null && nextWindowStart <= pendingRestore \+ 0\.25\)\) return;/,
-    'tick() aguarda restoring, exceto pra carregar a janela que cobre o pendingRestore (preFetch falhou)'
+    /const plan = planRestoreTick\(\{/,
+    'tick() com pendingRestore decide por cobertura, sem deadlock de GOP'
+  );
+  assert.doesNotMatch(
+    src,
+    /nextWindowStart <= pendingRestore \+ 0\.25\)\) return/,
+    'exceção antiga por offset não volta'
   );
   assert.match(
     src,
-    /function onSeeking\(\)\s*\{\s*if\s*\([^)]*\|\|\s*restoring\)\s*return;/,
-    'onSeeking() deve ignorar seeks espúrios enquanto restoring está ativo'
+    /if \(restoring\) return;/,
+    'tick() aguarda restoring sem restore pendente'
+  );
+  assert.match(
+    src,
+    /function onSeeking\(\)[\s\S]{0,900}cancelPendingRestore\(\);[\s\S]{0,200}if \(restoring\) return;/,
+    'onSeeking(): seek explícito cancela restore; espúrio durante restoring é ignorado'
   );
   assert.match(
     src,

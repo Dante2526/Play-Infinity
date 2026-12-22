@@ -153,6 +153,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
 
   // Client List State
   const [loadingUsers, setLoadingUsers] = useState(true);
+  const [usersLoadError, setUsersLoadError] = useState<string | null>(null);
   const [usersList, setUsersList] = useState<ClientUser[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -253,8 +254,17 @@ export function AdminPage({ onBack }: AdminPageProps) {
       );
       setUsersList(list);
       setStats(nextStats);
-    } catch (err) {
+      setUsersLoadError(null);
+    } catch (err: any) {
       console.error("Erro ao carregar estatísticas", err);
+      // Erro de leitura NUNCA vira "0 clientes": mantém lista anterior
+      // e mostra causa. permission-denied pós-rules = e-mail admin
+      // não verificado no Firebase Auth (isAdmin exige verificado).
+      setUsersLoadError(
+        err?.code === "permission-denied"
+          ? "Sem permissão para ler os clientes. A conta admin precisa estar com o e-mail verificado no Firebase. Os dados não foram apagados."
+          : "Não foi possível carregar os clientes agora. Os dados não foram apagados; tente de novo.",
+      );
     } finally {
       setLoadingUsers(false);
     }
@@ -664,6 +674,15 @@ export function AdminPage({ onBack }: AdminPageProps) {
           <AdminPopupsReferrals usersList={usersList} />
         ) : (
           <>
+        {usersLoadError && (
+          <div role="alert" className="mb-4 rounded-2xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-200">
+            <p className="font-semibold">Erro ao carregar clientes — números abaixo não são reais.</p>
+            <p className="mt-1">{usersLoadError}</p>
+            <button type="button" onClick={() => { setLoadingUsers(true); void loadStats(); }} className="mt-3 rounded-xl bg-red-500/20 px-4 py-2 font-semibold text-red-100">
+              Tentar de novo
+            </button>
+          </div>
+        )}
         <AdminUsersDashboard stats={stats} loadingUsers={loadingUsers} onWatchingNowClick={() => setShowActiveViewersModal(true)} />
 
         <AdminUsersList

@@ -4,6 +4,7 @@ import { createStreamtapeRecovery } from "../services/streamtapeRecovery";
 import { createStreamtapeResolver, isStreamtapeTransientFailure } from "../services/streamtapeResolver";
 import { createStreamtapeSourcePool } from "../services/streamtapeSources";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
+import { setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getStreamtapeSources } from "../services/catalogueSources";
@@ -222,6 +223,7 @@ streamtapeRouter.get("/api/streamtape-stream", async (req: Request, res: Respons
  * HTML wrapper com <video> nativo e protocolo postMessage WATCHPLAY_STATUS para a NetflixPlayerSkin
  */
 streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: Response) => {
+  setOwnWrapperHtmlHeaders(res);
   try {
     const identity = readIdentity(req);
     let fileId = String(req.query.fileId || '').trim();

@@ -1048,13 +1048,19 @@ export default function App() {
     captureAcquisitionSourceFromUrl();
   }, []);
 
-  // Solicita proativamente permissão de microfone para novos usuários ou visitantes
-  // no primeiro toque autêntico na tela (requisito de ativação do navegador).
-  // Em Smart TV nunca: só o botão de voz pede (prompt nativo na
-  // abertura trava a navegação por controle remoto).
+  // Solicita proativamente permissão de microfone no primeiro toque
+  // autêntico — SÓ no site real, já logado e navegando no catálogo.
+  // Painel admin, privacidade, login e checkout nunca pedem: voz/wake
+  // é do site/player, não dessas superfícies. Ao sair delas (login
+  // feito, paywall fechado, voltar do admin) o efeito rearma e o
+  // próximo toque no site pede. Em Smart TV nunca: só o botão de voz
+  // pede (prompt nativo na abertura trava o controle remoto).
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (isSmartTV || isSmartTvRuntime()) return;
+    if (!currentUser) return;
+    if (viewState.type === 'admin' || viewState.type === 'privacy') return;
+    if (isAuthModalOpen || isPaywallOpen) return;
     if (isMicrophonePermissionGranted()) return;
 
     const askMicOnFirstTouch = () => {
@@ -1065,7 +1071,7 @@ export default function App() {
     return () => {
       window.removeEventListener('pointerdown', askMicOnFirstTouch);
     };
-  }, [isSmartTV]);
+  }, [isSmartTV, currentUser, viewState.type, isAuthModalOpen, isPaywallOpen]);
 
   // Reinscreve o listener do doc do usuário quando ele morre por erro transitório
   // (token expirado → regras veem request.auth == null e negam a leitura).

@@ -2316,7 +2316,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (activeHls) return; /* hls.js/MSE acoplado trata e recupera os erros de mídia; fatal só via Hls.Events.ERROR após os retries. Sem activeHls (HLS nativo Safari) o erro do elemento é a única prova e continua fatal. */
+      if (activeHls) return; /* hls.js/MSE acoplado trata e recupera os erros de mídia; fatal só via Hls.Events.ERROR após os retries. Sem activeHls (HLS nativo Safari) o erro do elemento vai pro gate de renovação da rota (1+ retries na posição; offline fica pendente até o online, sem fatal). */
 
 
 
@@ -2419,7 +2419,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (d.type === "SET_MUTED") v.muted = !!d.muted;
+      if (d.type === "SET_MUTED") { v.muted = !!d.muted; if (renewing && typeof renewalMuted !== "undefined") renewalMuted = !!d.muted; }
 
 
 
@@ -2427,15 +2427,15 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (d.type === "MUTE" && v) v.muted = true;
+      if (d.type === "MUTE" && v) { v.muted = true; if (renewing && typeof renewalMuted !== "undefined") renewalMuted = true; }
 
 
 
-      if (d.type === "UNMUTE" && v) v.muted = false;
+      if (d.type === "UNMUTE" && v) { v.muted = false; if (renewing && typeof renewalMuted !== "undefined") renewalMuted = false; }
 
 
 
-      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); sendStatus(); }
+      if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") { v.volume = Math.max(0, Math.min(1, d.volume)); if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0); if (renewing && typeof renewalVolume !== "undefined") { renewalVolume = v.volume; renewalMuted = !!v.muted; } sendStatus(); }
 
 
 

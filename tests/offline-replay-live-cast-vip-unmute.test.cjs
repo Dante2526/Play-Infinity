@@ -108,6 +108,6 @@ test('8: fallback HTML serve <base> da origem e legenda nossa absolutizada', () 
   // data:/origem externa de postMessage recusados) nos dois wrappers.
   assert.ok((src.match(/new URL\(e\.data\.url, window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/g) || []).length >= 2);
   assert.ok((src.match(/_subUrl\.origin !== \(window\.__PI_OWN_ORIGIN__ \|\| window\.location\.origin\)/g) || []).length >= 2);
-  assert.ok((src.match(/track\.src = _subUrl\.href/g) || []).length >= 2);
+  assert.ok((src.match(/URL\.createObjectURL/g) || []).length >= 2, 'legenda entra via Blob (origem opaca)');
   assert.doesNotMatch(src, /window\.location\.origin \+ e\.data\.url/);
 });
