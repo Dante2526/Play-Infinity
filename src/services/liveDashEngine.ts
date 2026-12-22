@@ -7,6 +7,14 @@ export const DASH_MANIFEST_FETCH_TIMEOUT_MS = 8000;
 export const DASH_SHAKA_SCRIPT_TIMEOUT_MS = 8000;
 /** Sem frame inicial neste prazo = servidor morto (troca/recupera). */
 export const DASH_INITIAL_FRAME_TIMEOUT_MS = 18000;
+/**
+ * Teto de espera do teardown Shaka antes de anexar outro motor no
+ * mesmo elemento de vídeo: destroy pendurado não pode travar a troca p/ sempre
+ * (mesmo padrão Promise.race+deadline do fetch/script acima). Vencido
+ * o teto, o próximo attach prossegue e o destroy tardio não apaga o
+ * player novo (guardas por identidade abaixo).
+ */
+export const DASH_DESTROY_TIMEOUT_MS = 3000;
 
 /**
  * Watchdog Live (HLS/DASH) segurado: offline ou aba/app escondido
@@ -90,12 +98,71 @@ export interface LiveDashEngineOptions {
   setIsMuted: (value: boolean) => void;
 }
 
-/** Destrói instância dash.js prévia (teardown compartilhado DASH/HLS). */
-export function resetLiveDashPlayer(video: HTMLVideoElement): void {
-  if ((video as any)._dashPlayer) {
-    try { (video as any)._dashPlayer.reset(); } catch (e) { console.warn("Falha ao resetar dashPlayer:", e); }
-    delete (video as any)._dashPlayer;
-  }
+/**
+ * Teardown DASH pendente no elemento, se houver. Quem anexa o próximo
+ * motor (HLS via attachMedia/src nativo, ou novo Shaka) no mesmo
+ * elemento aguarda esta promise antes do attach: o destroy do Shaka é
+ * assíncrono (limpa MediaSource/ClearKey) e anexar por cima vazava o
+ * player velho / o teardown tardio derrubava o novo.
+ */
+export function pendingLiveDashDestroy(video: HTMLVideoElement): Promise<void> | null {
+  return (video as any)._dashDestroyPromise ?? null;
+}
+
+/**
+ * Encerra um player DASH e registra a promise pendente NO ELEMENTO
+ * (síncrono, antes de qualquer await): dispose/reset fire-and-forget
+ * continuam coordenando o próximo attach via pendingLiveDashDestroy.
+ * Shaka não tem reset() (isso é dash.js) — teardown é destroy()
+ * assíncrono; reset() fica só como fallback legado. _dashPlayer só é
+ * apagado se ainda apontar p/ este player, e a promise só sai do
+ * elemento se ainda for ela (destroy tardio pós-timeout não apaga o
+ * player novo nem a pendência dele).
+ */
+function destroyDashPlayer(video: HTMLVideoElement, player: any): Promise<void> {
+  if (!player) return pendingLiveDashDestroy(video) ?? Promise.resolve();
+  const prior = pendingLiveDashDestroy(video);
+  if (prior && (video as any)._dashDestroyingPlayer === player) return prior;
+  if ((video as any)._dashPlayer === player) delete (video as any)._dashPlayer;
+  const teardown = (async () => {
+    try {
+      if (typeof player.destroy === 'function') await player.destroy();
+      else if (typeof player.reset === 'function') player.reset();
+    } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
+  })();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const bounded = Promise.race([
+    teardown,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DASH_DESTROY_TIMEOUT_MS);
+      // Node (testes): o teto não segura o processo; no browser é número.
+      (timer as any)?.unref?.();
+    }),
+  ]);
+  // Destroy de outro player ainda pendente (ex.: reset sobreposto):
+  // a pendência nova só resolve depois das duas.
+  const combined = prior ? Promise.all([prior, bounded]).then(() => undefined) : bounded;
+  let pending: Promise<void>;
+  pending = combined.then(() => {
+    if (timer) clearTimeout(timer);
+    if ((video as any)._dashDestroyPromise === pending) {
+      delete (video as any)._dashDestroyPromise;
+      delete (video as any)._dashDestroyingPlayer;
+    }
+  });
+  (video as any)._dashDestroyingPlayer = player;
+  (video as any)._dashDestroyPromise = pending;
+  return pending;
+}
+
+/**
+ * Destrói instância DASH prévia (teardown compartilhado DASH/HLS/Cast).
+ * Retorna a promise do teardown (limitada por DASH_DESTROY_TIMEOUT_MS);
+ * quem não aguarda ainda coordena o próximo attach pela pendência
+ * registrada no elemento. Sem player, devolve a pendência existente.
+ */
+export function resetLiveDashPlayer(video: HTMLVideoElement): Promise<void> {
+  return destroyDashPlayer(video, (video as any)._dashPlayer);
 }
 
 /**
@@ -152,15 +219,15 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   // vez de vazar MediaSource/DRM no elemento reutilizado.
   let currentPlayer: any = null;
   const destroyingPlayers = new Set<any>();
-  const destroyPlayer = async (player: any): Promise<void> => {
-    if (!player || destroyingPlayers.has(player)) return;
+  const destroyPlayer = (player: any): Promise<void> => {
+    if (!player) return pendingLiveDashDestroy(video) ?? Promise.resolve();
+    if (destroyingPlayers.has(player)) return pendingLiveDashDestroy(video) ?? Promise.resolve();
     destroyingPlayers.add(player);
     if (currentPlayer === player) currentPlayer = null;
-    if ((video as any)._dashPlayer === player) delete (video as any)._dashPlayer;
-    try {
-      if (typeof player.destroy === 'function') await player.destroy();
-      else if (typeof player.reset === 'function') player.reset();
-    } catch (e) { console.warn("Falha ao encerrar dashPlayer:", e); }
+    // Registra a pendência no elemento: dispose fire-and-forget não
+    // deixa o próximo attach (HLS/DASH/Cast) correr por cima do
+    // teardown ainda em andamento.
+    return destroyDashPlayer(video, player);
   };
   let dashRetryStarted = false;
 
@@ -247,6 +314,16 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       }
       if (!shaka.Player || !shaka.Player.isBrowserSupported()) {
         throw new Error('Navegador sem suporte a Shaka Player / MPEG-DASH');
+      }
+      // Teardown do motor anterior no mesmo elemento (dispose/reset
+      // fire-and-forget na troca de servidor/canal/Cast) termina antes
+      // de criar/anexar o novo — fetch/script acima já correram em
+      // paralelo, só o attach espera. Cleanup durante a espera marca
+      // isActive=false e esta instância não finaliza o attach.
+      const pendingDestroy = pendingLiveDashDestroy(video);
+      if (pendingDestroy) {
+        await pendingDestroy;
+        if (!isActive) return;
       }
       const player = new shaka.Player();
       attemptPlayer = player;

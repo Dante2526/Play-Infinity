@@ -170,11 +170,24 @@ export function classifyCastContentType(url: string): string | null {
   }
   if (!/^https?:$/.test(parsed.protocol)) return null;
   const path = parsed.pathname.toLowerCase();
-  const search = parsed.search.toLowerCase();
   // Wrapper HTML / página embed NUNCA é mídia, mesmo com .m3u8 na query.
   if (/^\/api\/(watchplayer-stream|myembed-stream|md-stream|vixsrc-stream|anime-stream|embed-player|native-player)(\/|$)/.test(path)) return null;
   if (/^\/api\/[a-z0-9/-]*-(proxy-iframe|lookup|resolve)(\/|$)/.test(path)) return null;
   if (/\.(html?|php|aspx?|jsp|asp)$/.test(path)) return null;
+  // Segmento explícito das rotas proxy que reescrevem playlist
+  // (live-stream-proxy e anime/hls-proxy): o servidor marca segmento
+  // com is_segment=true e manifesto com is_manifest=true, sempre com
+  // tok= opaco no live (a URL interna não aparece). "kind=segment"
+  // nunca foi emitido nem lido pelo servidor — reconhecer só ele
+  // deixava o segmento real sem tipo e a sonda decidia no escuro.
+  // Interna visível (url=) com tipo provado vence o rótulo genérico:
+  // is_segment também cobre init fMP4/chave/legenda aninhados, que
+  // não são MP2T; sem interna legível, segmento de mídia = MP2T.
+  if (/^\/api\/(live-stream-proxy|anime\/hls-proxy)(\/|$)/.test(path)
+      && parsed.searchParams.get('is_segment') === 'true') {
+    const inner = parsed.searchParams.get('url');
+    return (inner ? classifyCastContentType(inner) : null) ?? 'video/mp2t';
+  }
   // Rotas proxy cujo topo (a URL que vai pro MediaInfo) é manifesto
   // HLS, mesmo sem ".m3u8" no path: o streamberry-hls do find-cast-source
   // carrega o m3u8 codificado em u=...&sig= e caía em video/mp4 — a TV
@@ -182,16 +195,22 @@ export function classifyCastContentType(url: string): string | null {
   // quem busca é o receiver a partir da playlist, sem este rótulo.
   if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|anime\/hls-proxy|external-channel|saimo-source|iptv)(\/|$)/.test(path)) return 'application/x-mpegURL';
   if (/^\/api\/live-stream-proxy(\/|$)/.test(path)) {
-    if (search.includes('kind=segment')) return 'video/mp2t';
+    // Variante/sub-playlist reescrita pelo servidor: is_manifest=true
+    // é prova de manifesto mesmo com tok= opaco (sem url= legível).
+    if (parsed.searchParams.get('is_manifest') === 'true') return 'application/x-mpegURL';
     // O tipo real é o da URL interna proxied: canal .mp4/.ts atrás do
     // proxy não vira HLS só por passar pelo proxy. Interna sem tipo
-    // provado = null (o chamador sonda ou recusa, não inventa).
+    // provado (tok= opaco de topo, sem marca) = null: o chamador
+    // sonda os primeiros bytes ou recusa, nunca inventa o rótulo.
     const inner = parsed.searchParams.get('url');
     return inner ? classifyCastContentType(inner) : null;
   }
   // saimo-stream serve HLS ou MP4 conforme prefer= (default HLS-first).
+  // Parâmetro exato: substring casava "prefer=mp4" dentro de outro valor.
   if (/^\/api\/saimo-stream(\/|$)/.test(path)) {
-    return search.includes('prefer=mp4') ? 'video/mp4' : 'application/x-mpegURL';
+    return (parsed.searchParams.get('prefer') || '').toLowerCase() === 'mp4'
+      ? 'video/mp4'
+      : 'application/x-mpegURL';
   }
   // Proxies de arquivo MP4 do próprio app (topo é o arquivo, não playlist).
   if (/^\/api\/(md-proxy|streamtape-stream)(\/|$)/.test(path)) return 'video/mp4';
@@ -253,6 +272,69 @@ export function classifyCastProbe(contentTypeHeader: string | null, bodyStart: s
   if (ct === 'video/mp4' || ct === 'video/webm' || ct === 'video/mp2t') return ct;
   if (ct === 'text/html' || ct === 'application/xhtml+xml') return null;
   return null;
+}
+
+/**
+ * Posição vinda do receiver (web getEstimatedTime / nativo
+ * MEDIA_UPDATE.currentTime), validada ANTES de converter:
+ * Number(null) e Number("") são 0 finito e sobrescreviam a posição
+ * conhecida com 0:00 num update sem posição — a recuperação então
+ * recarregava do início. Sem posição provada = null (quem chama
+ * mantém a anterior); 0 de verdade (número ou "0") continua 0.
+ */
+export function parseCastReceiverTimeSec(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  return null;
+}
+
+/**
+ * Primeiros bytes do corpo de uma sonda, com teto duro: lê via
+ * reader só até maxBytes e cancela o resto. O caminho antigo
+ * (await res.text() e slice depois) baixava o stream inteiro p/ a
+ * RAM quando o upstream ignorava o Range — canal contínuo só
+ * parava no timeout. Sem reader não lê o corpo (nada de text()/
+ * arrayBuffer() sem teto): quem chama classifica só pelo header.
+ * O cancelamento por AbortController do chamador segue valendo:
+ * abort durante o read rejeita aqui e propaga.
+ */
+export async function readCastProbeBodyStart(
+  res: Response,
+  maxBytes: number = 1024,
+): Promise<string> {
+  const reader = typeof res.body?.getReader === 'function' ? res.body.getReader() : null;
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const room = maxBytes - total;
+      const slice = value.byteLength > room ? value.subarray(0, room) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+    }
+  } finally {
+    // Já temos o bastante (ou deu erro/abort): corta o download em
+    // vez de deixar o upstream mandando stream p/ ninguém. Sem
+    // await: ack de cancelamento lento não segura a sonda.
+    try { void reader.cancel().catch(() => {}); } catch { /* corpo já encerrado */ }
+    try { reader.releaseLock(); } catch { /* lock já liberado */ }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 /**

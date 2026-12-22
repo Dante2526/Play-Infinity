@@ -179,7 +179,7 @@ export function animeUpstreamRangeHeader(
             const uriMatch = trimmed.match(/URI="([^"]+)"/);
             const isManifestUri = classifyLiveHlsUriTag(trimmed, uriMatch ? uriMatch[1] : "") === "manifest";
             prevTag = trimmed.split(":")[0].toUpperCase();
-            return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
+            return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
               const fullUri = new URL(uri, effectiveUrl).toString();
               return `URI="/api/anime/hls-proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(referer)}${isManifestUri ? "" : "&is_segment=true"}"`;
             });

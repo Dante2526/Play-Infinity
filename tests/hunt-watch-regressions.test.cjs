@@ -195,7 +195,7 @@ test('4: TTL de 8h e parse expirado apenas com graça de re-assinatura', () => {
   assert.equal(forResign.p, PAGE);
   // Adulterado não entra nem com graça; graça também tem teto.
   assert.equal(
-    proxy.parseWatchHlsToken(tok.slice(0, -2) + 'xx', after9h, { allowExpiredMs: proxy.WATCH_HLS_TOKEN_RESIGN_GRACE_MS }),
+    proxy.parseWatchHlsToken((tok.slice(0, 10) + (tok[10] === 'A' ? 'B' : 'A') + tok.slice(11)), after9h, { allowExpiredMs: proxy.WATCH_HLS_TOKEN_RESIGN_GRACE_MS }),
     null,
   );
   assert.equal(

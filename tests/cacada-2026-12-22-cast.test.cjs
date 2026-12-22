@@ -195,8 +195,10 @@ test('item23: contentType Live pelo tipo real, HTML recusado, desconhecido não 
     'video/mp4',
     'proxy não transforma MP4 em HLS',
   );
+  // Segmento real do servidor é is_segment=true (tok= opaco);
+  // "kind=segment" nunca foi emitido/lido — ver bateria-v15111-cast.
   assert.equal(
-    pure.classifyCastContentType('/api/live-stream-proxy?kind=segment&url=x'),
+    pure.classifyCastContentType('/api/live-stream-proxy?tok=opaco&is_segment=true'),
     'video/mp2t',
   );
   assert.deepEqual(pure.validateCastMediaUrl('https://cdn.example/canal.mp4', true),

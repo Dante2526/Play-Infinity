@@ -108,7 +108,10 @@ test('item1: iniciar cast para HLS.js, DASH e HLS nativo; embed não monta duran
   const live = read('src/components/LivePlayerModal.tsx');
   const castEffect = live.slice(live.indexOf('const prevCastActiveRef'), live.indexOf('// URL absoluta'));
   assert.match(castEffect, /hlsRef\.current\?\.stopLoad\(\)/);
-  assert.match(castEffect, /if \(\(video as any\)\._dashPlayer\) resetLiveDashPlayer\(video\);/);
+  // Bateria v1.5.111 item 1: destroy Shaka pendente (dispose já
+  // apagou _dashPlayer) também conta como DASH — sem cair no ramo
+  // nativo por cima do teardown.
+  assert.match(castEffect, /if \(\(video as any\)\._dashPlayer \|\| pendingLiveDashDestroy\(video\)\) void resetLiveDashPlayer\(video\);/);
   assert.match(castEffect, /else if \(!hlsRef\.current && video\.src\)/);
   assert.match(castEffect, /video\.removeAttribute\('src'\); video\.load\(\);/);
   // Zap p/ embed/DASH encerra cast com flip direto (sessão morta não publica).

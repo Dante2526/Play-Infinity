@@ -339,14 +339,22 @@ test('watchdog: timeout inicial e freeze chamam a política do modal', async () 
   }
 });
 
-test('resetLiveDashPlayer: reset + delete, sem player é no-op', async () => {
+test('resetLiveDashPlayer: destroy Shaka (reset só legado) + delete, sem player é no-op', async () => {
+  // Atualizado na bateria v1.5.111 item 1: a expectativa antiga
+  // (reset() como teardown) era o bug — Shaka não tem reset(), o
+  // teardown é destroy() assíncrono retornado como promise.
   const { resetLiveDashPlayer } = await loadEngine();
   const video = fakeVideo();
-  resetLiveDashPlayer(video);
+  await resetLiveDashPlayer(video);
+  let destroys = 0;
+  video._dashPlayer = { destroy() { destroys += 1; return Promise.resolve(); } };
+  await resetLiveDashPlayer(video);
+  assert.equal(destroys, 1);
+  assert.equal(video._dashPlayer, undefined);
   let resets = 0;
   video._dashPlayer = { reset() { resets += 1; } };
-  resetLiveDashPlayer(video);
-  assert.equal(resets, 1);
+  await resetLiveDashPlayer(video);
+  assert.equal(resets, 1, 'fallback legado dash.js preservado');
   assert.equal(video._dashPlayer, undefined);
 });
 

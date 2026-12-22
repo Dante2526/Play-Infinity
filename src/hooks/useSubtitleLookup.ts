@@ -375,6 +375,7 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     return () => {
       cancelled = true;
       controller.abort();
+      deadline.clear();
     };
   }, [isOpen, tmdbId, effectiveMovieId, resolvedId, isSeries, season, episode, subtitleRetrySeq, titleKey]);
   const stateIsCurrent = isOpen && stateTitleKey === titleKey;

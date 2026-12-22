@@ -23,7 +23,7 @@ import {
 import { shouldClearLiveServerFailures } from '../services/playbackStartup';
 import { deriveLiveStreamUrl } from '../services/liveStreamUrl';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
-import { startLiveDashEngine, resetLiveDashPlayer, shouldHoldLiveWatchdog } from '../services/liveDashEngine';
+import { startLiveDashEngine, resetLiveDashPlayer, pendingLiveDashDestroy, shouldHoldLiveWatchdog } from '../services/liveDashEngine';
 import { Capacitor } from '@capacitor/core';
 import { LiveChannelDrawer } from './live/LiveChannelDrawer';
 import { LivePlayerControls } from './live/LivePlayerControls';
@@ -576,7 +576,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // castActive nas deps do efeito do player.
       const video = videoRef.current;
       if (video) {
-        if ((video as any)._dashPlayer) resetLiveDashPlayer(video);
+        // _dashPlayer já pode ter saído no dispose do efeito do player
+        // (cleanup roda antes deste efeito) com o destroy Shaka ainda
+        // pendente: nesse caso NÃO cair no ramo nativo (removeAttribute
+        // + load por cima do teardown) — a pendência no elemento é o
+        // sinal de que era DASH, e encerrar o cast aguarda ela no
+        // próximo attach.
+        if ((video as any)._dashPlayer || pendingLiveDashDestroy(video)) void resetLiveDashPlayer(video);
         else if (!hlsRef.current && video.src) {
           try { video.removeAttribute('src'); video.load(); } catch {}
         }
@@ -900,8 +906,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
-    // Destrói instância dash.js prévia
-    resetLiveDashPlayer(video);
+    // Destrói instância DASH (Shaka) prévia órfã. O destroy é
+    // assíncrono: a pendência fica no elemento e o próximo attach
+    // (startLiveDashEngine ou startHls) aguarda ela antes de anexar
+    // no mesmo <video> — sem encadear, o teardown tardio vazava o
+    // MediaSource/ClearKey velho ou derrubava o motor novo.
+    void resetLiveDashPlayer(video);
 
     // Freeze/token expirado: 1 reload no mesmo servidor, depois troca com
     // backoff/teto — nunca reload infinito no servidor morto.
@@ -932,7 +942,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // 'wait': backoff entre reload e troca; próximo tick reavalia.
     };
 
-    // Se for stream DASH (bolodechocolate), usa dash.js com ClearKey DRM
+    // Se for stream DASH (bolodechocolate), usa Shaka com ClearKey DRM
     // (motor em services/liveDashEngine; política de freeze/troca fica aqui)
     if (isDashStream) {
       const disposeDash = startLiveDashEngine({
@@ -979,6 +989,18 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     let fragInFlight = false;
 
     const startHls = () => {
+      // Troca DASH→HLS (servidor/canal/fim de Cast): o destroy Shaka
+      // do motor anterior pode estar pendente no elemento. Anexar o
+      // HLS (attachMedia ou src nativo) por cima vazava o teardown
+      // velho sobre o novo — adia o attach até a pendência resolver
+      // (limitada no motor DASH, nunca trava a troca p/ sempre).
+      // Cleanup durante a espera marca isMounted=false e o attach
+      // adiado não acontece.
+      const pendingDestroy = pendingLiveDashDestroy(video);
+      if (pendingDestroy) {
+        void pendingDestroy.then(() => { if (isMounted) startHls(); });
+        return;
+      }
 
       if (Hls.isSupported() && !preferNativeAppleHls) {
         // Configuração de Alta Resiliência Contínua (Anti-Travamento / Continuous Live Streaming)
@@ -1459,6 +1481,30 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     let bufferStallTimer: NodeJS.Timeout | null = null;
     let recoveryAttemptTimer: NodeJS.Timeout | null = null;
     let bufferingDebounceTimer: NodeJS.Timeout | null = null;
+    // Único ponto que desarma os três timers do waiting: playing,
+    // timeupdate com avanço real, canplay tocando e cleanup usam o
+    // mesmo helper — antes só o playing limpava recovery/stall e uma
+    // retomada sem novo 'playing' (WebView/Safari) sofria startLoad
+    // aos 4s e reload forçado aos 35s tocando normal.
+    const clearBufferingTimers = () => {
+      if (bufferingDebounceTimer) {
+        clearTimeout(bufferingDebounceTimer);
+        bufferingDebounceTimer = null;
+      }
+      if (recoveryAttemptTimer) {
+        clearTimeout(recoveryAttemptTimer);
+        recoveryAttemptTimer = null;
+      }
+      if (bufferStallTimer) {
+        clearTimeout(bufferStallTimer);
+        bufferStallTimer = null;
+      }
+    };
+    // Âncora p/ provar avanço real no timeupdate (não só o evento):
+    // só atualiza ao avançar além do epsilon, pausado (seek não conta
+    // como retomada) ou ao voltar (reload/seek p/ trás) — assim
+    // timeupdates frequentes somam até passar do epsilon.
+    let lastTimeUpdateCurrentTime = -1;
 
     const handleWaiting = () => {
       // Debounce suave de 3.5s antes de exibir aviso de buffering (evita piscar em micro-pausas)
@@ -1507,7 +1553,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
       // Se ficar congelado no buffering por mais de 35s seguidos, alterna para o próximo servidor se houver.
       // Pausa do usuário/cast durante o buffering adia a decisão: só
-      // recupera quando ele retomar e o stall persistir (playing limpa).
+      // recupera quando ele retomar e o stall persistir (retomada
+      // provada — playing/timeupdate avançando/canplay — desarma).
       const checkBufferStall = () => {
         if (!isMounted) return;
         if (userPausedRef.current || castActiveRef.current || watchdogHeld()) {
@@ -1521,18 +1568,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
 
     const handlePlaying = () => {
-      if (bufferingDebounceTimer) {
-        clearTimeout(bufferingDebounceTimer);
-        bufferingDebounceTimer = null;
-      }
-      if (bufferStallTimer) {
-        clearTimeout(bufferStallTimer);
-        bufferStallTimer = null;
-      }
-      if (recoveryAttemptTimer) {
-        clearTimeout(recoveryAttemptTimer);
-        recoveryAttemptTimer = null;
-      }
+      clearBufferingTimers();
       setIsLoading(false);
       setIsBuffering(false);
       if (!video.paused) setIsPlaying(true);
@@ -1544,9 +1580,25 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     let audioDecodedCheckPassed = false;
     const handleTimeUpdate = () => {
       noteStableLivePlayback();
-      if (bufferingDebounceTimer) {
-        clearTimeout(bufferingDebounceTimer);
-        bufferingDebounceTimer = null;
+      // Retomada provada: tocando e currentTime avançou de verdade
+      // desde a âncora. Desarma recovery (4s) e stall (35s) também —
+      // sem isto, quem retoma via timeupdate sem novo 'playing'
+      // levava startLoad/reload tocando normal. Pausado (seek/último
+      // tick) só reancora, nunca desarma.
+      const advanced = !video.paused
+        && lastTimeUpdateCurrentTime >= 0
+        && video.currentTime > lastTimeUpdateCurrentTime + 0.1;
+      if (advanced) {
+        clearBufferingTimers();
+        lastTimeUpdateCurrentTime = video.currentTime;
+      } else {
+        if (bufferingDebounceTimer) {
+          clearTimeout(bufferingDebounceTimer);
+          bufferingDebounceTimer = null;
+        }
+        if (video.paused || lastTimeUpdateCurrentTime < 0 || video.currentTime < lastTimeUpdateCurrentTime) {
+          lastTimeUpdateCurrentTime = video.currentTime;
+        }
       }
       setIsLoading(false);
       setIsBuffering(false);
@@ -1603,6 +1655,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
     const handleCanPlay = () => {
       if (!isMounted) return;
+      // canplay (readyState>=3) com o elemento tocando é retomada
+      // provada mesmo sem 'playing': desarma recovery/stall.
+      // loadeddata (readyState 2) e pausado/autoplay bloqueado não
+      // provam reprodução — o stall segue armado p/ decidir.
+      if (!video.paused && video.readyState >= 3) clearBufferingTimers();
       setIsLoading(false);
       setIsBuffering(false);
       setStreamHealth('online');
@@ -1658,9 +1715,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       isMounted = false;
       clearTimeout(initialLoadingWatchdogTimer);
       clearTimeout(initialTimeoutServerSwitchTimer);
-      if (bufferingDebounceTimer) clearTimeout(bufferingDebounceTimer);
-      if (recoveryAttemptTimer) clearTimeout(recoveryAttemptTimer);
-      if (bufferStallTimer) clearTimeout(bufferStallTimer);
+      clearBufferingTimers();
       clearInterval(frozenFrameInterval);
       clearRecoveryTimeout();
       video.removeEventListener('waiting', handleWaiting);

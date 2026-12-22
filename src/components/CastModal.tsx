@@ -12,6 +12,7 @@ import {
   loadCastFramework, isChromiumBrowser, buildWebCastLoadRequest, isCastUserCancel,
   isDirectCastUrl, resolveCastStartTime, isNativeCastEndEvent, isNativeCastMediaError,
   validateCastMediaUrl, classifyCastProbe, isUsableCastSubtitleUrl,
+  parseCastReceiverTimeSec, readCastProbeBodyStart,
   createLatestOnlyGate, buildWebVideoCasterIntent, buildCastQrUrl,
 } from '../services/webCastSdk';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
@@ -178,13 +179,23 @@ function bindWebCastMedia(session: any): void {
     media.addUpdateListener((isAlive: boolean) => {
       if (!castSessionState.active || castSessionState.transport !== 'chromecast') return;
       const idleReason = String(media.idleReason || '');
-      if (!isAlive && /^ERROR$/i.test(idleReason)) handleCastMediaError();
-      else if (!isAlive && /^(FINISHED|CANCELLED|CANCELED)$/i.test(idleReason)) publishCastEnded();
-      else if (/^PLAYING$/i.test(String(media.playerState || ''))) recoveryState = null;
-      else if (typeof media.getEstimatedTime === 'function') {
-        const t = media.getEstimatedTime();
-        if (Number.isFinite(t)) castSessionState = { ...castSessionState, currentTimeSec: t };
-      }
+      if (!isAlive && /^ERROR$/i.test(idleReason)) { handleCastMediaError(); return; }
+      if (!isAlive && /^(FINISHED|CANCELLED|CANCELED)$/i.test(idleReason)) { publishCastEnded(); return; }
+      const playerState = media.playerState ? String(media.playerState) : castSessionState.playerState;
+      if (/^PLAYING$/i.test(playerState || '')) recoveryState = null;
+      // Posição lida INDEPENDENTE do PLAYING: o else-if antigo só lia
+      // fora do PLAYING, então tocando de verdade a posição ficava
+      // null e a recuperação recarregava em 0:00. Update sem posição
+      // provada mantém a anterior (nunca vira 0).
+      let rawTime: unknown = null;
+      try {
+        rawTime = typeof media.getEstimatedTime === 'function' ? media.getEstimatedTime() : null;
+      } catch { rawTime = null; }
+      const currentTimeSec = parseCastReceiverTimeSec(rawTime) ?? castSessionState.currentTimeSec;
+      const changed = playerState !== castSessionState.playerState
+        || Math.abs((currentTimeSec ?? 0) - (castSessionState.currentTimeSec ?? 0)) >= 5;
+      castSessionState = { ...castSessionState, playerState, currentTimeSec };
+      if (changed) publishCastSession(castSessionState);
     });
   } catch { /* SDK sem media session: SESSION_STATE_CHANGED segue cobrindo o fim */ }
 }
@@ -218,9 +229,11 @@ function bindNativeCastDisconnect(): void {
     if (eventName === 'MEDIA_UPDATE') {
       if (/^playing$/i.test(String(payload?.playerState || ''))) recoveryState = null;
       const playerState = payload?.playerState ? String(payload.playerState) : castSessionState.playerState;
-      const currentTimeSec = Number.isFinite(Number(payload?.currentTime))
-        ? Number(payload.currentTime)
-        : castSessionState.currentTimeSec;
+      // Validar ANTES de converter: Number(null)/Number("") = 0
+      // finito e um MEDIA_UPDATE sem posição apagava a posição
+      // conhecida p/ 0 (recuperação/controle recarregavam do início).
+      const currentTimeSec = parseCastReceiverTimeSec(payload?.currentTime)
+        ?? castSessionState.currentTimeSec;
       const changed = playerState !== castSessionState.playerState
         || Math.abs((currentTimeSec ?? 0) - (castSessionState.currentTimeSec ?? 0)) >= 5;
       castSessionState = { ...castSessionState, playerState, currentTimeSec };
@@ -242,6 +255,8 @@ function markCastStarted(input: {
   transport?: CastTransport;
   subtitleWarning?: string | null;
   autoplay?: boolean;
+  /** Posição de partida já provada (loadMedia aceito nela). */
+  currentTimeSec?: number | null;
 }): void {
   bindWebCastDisconnect();
   bindNativeCastDisconnect();
@@ -256,7 +271,10 @@ function markCastStarted(input: {
     error: null,
     subtitleWarning: input.subtitleWarning || null,
     playerState: null,
-    currentTimeSec: null,
+    // Não zerar a posição de partida conhecida: erro do receiver
+    // antes do primeiro update de posição recuperava em 0:00 mesmo
+    // com o load tendo começado no meio do título.
+    currentTimeSec: input.isLive ? null : parseCastReceiverTimeSec(input.currentTimeSec),
     autoplay: input.autoplay !== false,
   });
   // Checker do heartbeat do lease "cast" apontando p/ o estado de
@@ -272,7 +290,10 @@ function markCastStarted(input: {
 // Sonda de tipo p/ URL sem extensão provada (Live extensionless ou
 // atrás de proxy): lê os primeiros bytes e classifica de verdade
 // (#EXTM3U vs HTML vs content-type). Sem prova = null = recusa.
-const probeCache = new Map<string, string | null>();
+// Só resultado POSITIVO entra no cache: null cacheado sem TTL
+// bloqueava a URL até reload por uma falha transitória (timeout/
+// 502 de um instante virava "tipo desconhecido" p/ sempre).
+const probeCache = new Map<string, string>();
 async function probeCastContentType(url: string): Promise<string | null> {
   const cached = probeCache.get(url);
   if (cached !== undefined) return cached;
@@ -282,7 +303,16 @@ async function probeCastContentType(url: string): Promise<string | null> {
     const timer = window.setTimeout(() => controller.abort(), 8000);
     try {
       const res = await fetch(url, { signal: controller.signal, headers: { Range: 'bytes=0-1023' } });
-      const body = (await res.text()).slice(0, 1024);
+      if (!res.ok) {
+        // Erro HTTP não prova tipo nenhum (página de erro com
+        // content-type de mídia não vira mídia): corta o corpo e
+        // devolve null sem cachear — a próxima tentativa sonda de novo.
+        try { void res.body?.cancel().catch(() => {}); } catch { /* já encerrado */ }
+        return null;
+      }
+      // Leitura com teto via reader + cancel: upstream que ignora o
+      // Range não baixa o stream inteiro p/ a RAM até o timeout.
+      const body = await readCastProbeBodyStart(res, 1024);
       result = classifyCastProbe(res.headers.get('content-type'), body);
     } finally {
       window.clearTimeout(timer);
@@ -290,8 +320,10 @@ async function probeCastContentType(url: string): Promise<string | null> {
   } catch {
     result = null;
   }
-  if (probeCache.size > 64) probeCache.clear();
-  probeCache.set(url, result);
+  if (result) {
+    if (probeCache.size > 64) probeCache.clear();
+    probeCache.set(url, result);
+  }
   return result;
 }
 
@@ -411,6 +443,7 @@ export async function reloadCastMedia(input: {
       title: input.title,
       isLive: input.isLive,
       autoplay: input.autoplay,
+      currentTimeSec: parseCastReceiverTimeSec(input.startTimeSec),
       subtitleWarning: subtitleWarningFor({
         transport: 'chromecast',
         subtitleUrl: input.subtitleUrl,
@@ -821,7 +854,11 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
   // lease/tela), pausa o local (celular e TV tocando juntos era o
   // bug) e avisa quem abriu o modal. Retorna o aviso de legenda
   // perdida, se houver — quem chama mostra em vez de fechar calado.
-  const confirmCastStarted = (url: string, transport: CastTransport = 'chromecast'): string | null => {
+  const confirmCastStarted = (
+    url: string,
+    transport: CastTransport = 'chromecast',
+    startAtSec?: number,
+  ): string | null => {
     const warning = subtitleWarningFor({
       transport,
       subtitleUrl: absoluteSubtitleUrl,
@@ -831,6 +868,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
       url, title, isLive, transport,
       subtitleWarning: warning,
       autoplay: !(videoElement && videoElement.paused),
+      currentTimeSec: parseCastReceiverTimeSec(startAtSec),
     });
     try { videoElement?.pause(); } catch { /* elemento já saiu do DOM */ }
     try { onCastStarted?.({ url, title, isLive, transport, subtitleWarning: warning }); } catch { /* callback do pai */ }
@@ -979,7 +1017,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         return true;
       }
       bindWebCastMedia(session);
-      finishWithWarningOrClose(confirmCastStarted(absoluteUrl));
+      finishWithWarningOrClose(confirmCastStarted(absoluteUrl, 'chromecast', startAt));
     } catch (mediaErr: any) {
       console.error("Cast loadMedia (web)", mediaErr);
       setStatusMsg("A TV não conseguiu reproduzir este conteúdo. Tente outro servidor do canal ou use o App Externo de Transmissão.");
@@ -1093,7 +1131,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
               metadata: { title: title || 'Play Infinity' }
             });
             if (!flowStillValid(gen)) { abortStaleFlow(markSeqAtStart); return; }
-            subtitleWarning = confirmCastStarted(absoluteUrl);
+            subtitleWarning = confirmCastStarted(absoluteUrl, 'chromecast', startAt);
           } catch (mediaErr: any) {
             console.error("Chromecast VOD loadMedia error", mediaErr);
             setStatusMsg("A TV não conseguiu reproduzir este conteúdo. Tente outro servidor ou use o App Externo de Transmissão.");

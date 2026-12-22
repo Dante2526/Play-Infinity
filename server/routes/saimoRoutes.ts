@@ -402,7 +402,7 @@ function rewriteHlsPlaylist(text: string, sourceUrl: string, referer: string): s
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.includes('URI="')) {
-      return trimmed.replace(/URI="([^"]+)"/, (_, uri) => {
+      return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
         const fullUri = uri.startsWith("http") ? uri : new URL(uri, sourceUrl).toString();
         return `URI="${proxyUrl(fullUri)}"`;
       });
@@ -810,7 +810,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         try {
           v.playbackRate = pendingRate;
           v.volume = pendingVolume;
-          if (pendingMuted) v.muted = true;
+          if (pendingMuted !== null) v.muted = pendingMuted;
         } catch(e) {}
         pendingRate = null; pendingVolume = null; pendingMuted = null;
       }
@@ -1266,8 +1266,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
           sendStatus();
         }
-        if (d.type === "MUTE" && v) { v.muted = true; sendStatus(); }
-        if (d.type === "UNMUTE" && v) { v.muted = false; sendStatus(); }
+        if (d.type === "MUTE" && v) { v.muted = true; if (pendingMuted !== null) pendingMuted = true; sendStatus(); }
+        if (d.type === "UNMUTE" && v) { v.muted = false; if (pendingMuted !== null) pendingMuted = false; sendStatus(); }
         if (d.type === "SET_VOLUME" && v && typeof d.volume === "number") {
           v.volume = Math.max(0, Math.min(1, d.volume));
           if (!d.preserveMuted) v.muted = (Math.max(0, Math.min(1, d.volume)) === 0);
@@ -1275,6 +1275,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         }
         if (d.type === "SET_MUTED" && v) {
           v.muted = !!d.muted;
+          if (pendingMuted !== null) pendingMuted = !!d.muted;
           sendStatus();
         }
         if (d.type === "SET_PLAYBACK_RATE" && v) {

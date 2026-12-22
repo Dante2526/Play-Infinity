@@ -119,7 +119,7 @@ test('S3 token opaco: roundtrip, sem credencial visível, adulteração e expira
   const tok = helpers.createOpaqueProxyToken(url);
   assert.ok(!tok.includes('senha-teste') && !tok.includes('usuario-teste'));
   assert.equal(helpers.readOpaqueProxyToken(tok), url);
-  const tampered = tok.slice(0, -2) + (tok.endsWith('AA') ? 'BB' : 'AA');
+  const tampered = (tok.slice(0, 10) + (tok[10] === 'A' ? 'B' : 'A') + tok.slice(11));
   assert.equal(helpers.readOpaqueProxyToken(tampered), null);
   const expired = helpers.createOpaqueProxyToken(url, -1000);
   // ttl mínimo de 1s no emissor; expiração real é coberta pelo exp no payload

@@ -172,7 +172,7 @@ test('migração sem chave não toca no legado', async () => {
 test('admin lê descriptografado; registro adulterado vira erro só dele', async () => {
   documents.set('credenciais/ok', { senha: vault.encryptPassword('senha-sintetica-5') });
   const enc = vault.encryptPassword('senha-sintetica-6');
-  documents.set('credenciais/ruim', { senha: enc.slice(0, -2) + 'ZZ' });
+  documents.set('credenciais/ruim', { senha: (enc.slice(0, 10) + (enc[10] === 'A' ? 'B' : 'A') + enc.slice(11)) });
 
   const res = await fetch(`${base}/api/admin/credenciais`);
   assert.equal(res.status, 200);

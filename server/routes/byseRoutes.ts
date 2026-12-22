@@ -163,7 +163,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
                  hls.js) reseta rate; volume/muted reaplicados aqui —
                  SET_VOLUME/SET_MUTED durante a renovação atualizam
                  renewalVolume/renewalMuted e vencem a captura. */
-              try{ if(renewalVolume!==null) v.volume=renewalVolume; if(renewalMuted) v.muted=true; }catch(e){}
+              try{ if(renewalVolume!==null) v.volume=renewalVolume; if(renewalMuted!==null) v.muted=renewalMuted; }catch(e){}
               renewalPosition=null;renewalRate=null;renewalVolume=null;renewalMuted=null;
               renewing=false;pausedAt=null;
               if(!desiredPaused)playOrMutedFallback();else v.pause();
