@@ -27,7 +27,9 @@ test('item1: checker do lease cast é o estado de módulo, registrado em markCas
   assert.match(mark, /setPlaybackLeaseStillActive\("cast", \(\) => castSessionState\.active\);/);
   // Fim externo derruba o estado de módulo (checker cai sozinho).
   assert.match(modal, /SESSION_ENDING\|SESSION_ENDED\|NO_SESSION/);
-  assert.match(modal, /publishCastSession\(\{ active: false, isLive: false, url: null, title: null, startedAtMs: null \}\);/);
+  // Fim externo publica o estado inativo completo (publishCastEnded).
+  assert.match(modal, /function publishCastEnded\(error: string \| null = null\): void \{[\s\S]*?publishCastSession\(\{ \.\.\.INACTIVE_CAST_STATE, error \}\);/);
+  assert.match(modal, /const INACTIVE_CAST_STATE[^=]*= \{\s*active: false, isLive: false, url: null, title: null, startedAtMs: null,/);
   // Heartbeat libera quando o checker cai: lease não fica preso.
   const lease = read('src/services/playbackLease.ts');
   assert.match(lease, /if \(session\.stillActive && !session\.stillActive\(\)\) \{\n    releasePlaybackLease\(session\.slot\);/);

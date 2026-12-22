@@ -82,8 +82,11 @@ test('#11: nexttrack delega ao handlePlayNext, sem ep+1 direto', () => {
   );
   assert.doesNotMatch(skin, /ep\.onEpisodeChange\(ep\.episode \+ 1\)/);
   assert.doesNotMatch(skin, /ep\.onEpisodeChange\(ep\.episode - 1\)/);
-  // Fallback do handlePlayNext nao avanca alem do total da temporada.
-  assert.match(skin, /\(!totalEpisodes \|\| episode < totalEpisodes\)\) \{\s*onEpisodeChange\(episode \+ 1\);/);
+  // Sem alvo confirmado (lista nao carregada/finale) nao inventa
+  // episodio+1 (item 16: voz no finale inventava episodio); so avanca
+  // p/ o nextEpisode provado.
+  assert.doesNotMatch(skin, /onEpisodeChange\(episode \+ 1\)/);
+  assert.match(skin, /else if \(nextEpisode && onEpisodeChange\) \{\s*onEpisodeChange\(nextEpisode\.episode_number\);/);
 });
 
 test('#11: previoustrack/tecla anterior pulam buraco do catalogo', () => {

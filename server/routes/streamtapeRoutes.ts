@@ -330,7 +330,16 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           }
           if (window.__piMseNative) return;
           window.__piMseNative = true;
-          var pos = v.currentTime || initialSeek || 0;
+          // Posição 0 legítima (já tocou e voltou pro início, ou seek
+          // já aplicado) fica 0: initialSeek só vale enquanto a
+          // retomada ainda não pousou (não carregou/não tocou). Sem a
+          // guarda, currentTime 0 caía no ponto de retomada velho.
+          var pos = v.currentTime || (!appliedInitial && !hasEverPlayed ? initialSeek : 0) || 0;
+          // initialSeek passa a ser a posição do fallback: applySeek e
+          // recovery.getTime releem ele durante o load nativo e não
+          // podem ressuscitar a retomada antiga por cima do pos.
+          initialSeek = pos;
+          appliedInitial = false;
           // load() reseta playbackRate p/ 1: preserva velocidade/volume.
           var savedRate = v.playbackRate || 1;
           var savedVolume = typeof v.volume === "number" ? v.volume : 1;
@@ -453,7 +462,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       var recovery = (${createStreamtapeRecovery.toString()})(v, {
         fileId: ${safeScriptJson(fileId)},
         context: ${safeScriptJson(identity)},
-        getTime: function() { return v.currentTime || initialSeek || 0; },
+        getTime: function() { return v.currentTime || (!appliedInitial && !hasEverPlayed ? initialSeek : 0) || 0; },
         onMseFailure: function(reason) { if (mseNativeFn) mseNativeFn(reason); },
         onFatal: function(reason) {
           try { window.parent.postMessage({ type: "WATCHPLAY_ERROR", reason: reason, streamtapeExhausted: true, playerFrameUrl: window.location.href }, "*"); } catch(e) {}
@@ -477,23 +486,24 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
           var seekTarget = clampSeekTarget(d.targetTime, v.duration);
           recovery.seek(seekTarget);
+          // Seek explícito supersede a retomada mesmo pousando já:
+          // sem isso, voltar pro início (0) deixava initialSeek velho
+          // e o fallback MSE→nativo ressuscitava o ponto de retomada.
+          initialSeek = seekTarget;
+          appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = seekTarget;
             sendStatus();
-          } else {
-            initialSeek = seekTarget;
-            appliedInitial = false;
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
           var absTarget = clampSeekTarget(d.time, v.duration);
           recovery.seek(absTarget);
+          initialSeek = absTarget;
+          appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = absTarget;
             sendStatus();
-          } else {
-            initialSeek = absTarget;
-            appliedInitial = false;
           }
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
@@ -502,11 +512,10 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           ? clampSeekTarget(d.time, v.duration)
           : clampSeekTarget(relBase + d.seconds, v.duration);
           recovery.seek(relTarget);
+          initialSeek = relTarget;
+          appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = relTarget;
-          } else {
-            initialSeek = relTarget;
-            appliedInitial = false;
           }
           sendStatus();
         }
@@ -517,11 +526,10 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           if (isFinite(v.duration) && v.duration > 0) introRaw = Math.min(introRaw, v.duration - 5);
           var introTarget = clampSeekTarget(introRaw, v.duration);
           recovery.seek(introTarget);
+          initialSeek = introTarget;
+          appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = introTarget;
-          } else {
-            initialSeek = introTarget;
-            appliedInitial = false;
           }
           sendStatus();
         }

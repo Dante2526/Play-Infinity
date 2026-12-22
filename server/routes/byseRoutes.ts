@@ -138,7 +138,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
         if (piByseOffline()) { piByseDeferOffline(reason, resume, false); return; }
         if (!renewalFailedFatal && renewalCount < 8 && (!lastRenewalAt || Date.now() - lastRenewalAt >= 30000)) {
           renewalCount++; renewalAttempted = true; lastRenewalAt = Date.now();
-          var position=resume ? pausedPosition : (v.currentTime||pausedPosition||initialSeek||0);
+          var position=resume ? pausedPosition : (v.currentTime||pausedPosition||(!appliedInitial?initialSeek:0)||0);
           desiredPaused = resume ? false : v.paused; renewing=true;
           renewalPosition=position; renewalRate=v.playbackRate||1; renewalVolume=(typeof v.volume==='number'?v.volume:1); renewalMuted=!!v.muted;
           var ctl=new AbortController();var deadline=setTimeout(function(){ctl.abort()},45000);

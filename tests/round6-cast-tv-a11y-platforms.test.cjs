@@ -131,7 +131,7 @@ test('tv: Enter/Escape segurado é consumido sem agir', () => {
 // --- 3. Cast -------------------------------------------------------------------
 
 test('cast: URL direta x página embed; contentType pelo formato', () => {
-  const { isDirectCastUrl, castContentType } = loadProduction('src/services/webCastSdk.ts', ['isDirectCastUrl', 'castContentType']);
+  const { isDirectCastUrl, castContentType } = loadProduction('src/services/webCastSdk.ts', ['isDirectCastUrl', 'classifyCastContentType', 'castContentType']);
   assert.equal(isDirectCastUrl('https://v1.watchplay.shop/movie/tt123'), false);
   assert.equal(isDirectCastUrl('https://play-infinity.stream/'), false);
   assert.equal(isDirectCastUrl('https://cdn.exemplo.com/v/filme.mp4?token=abc'), true);
@@ -158,9 +158,11 @@ test('cast: modal é diálogo com trap, busy, status ao vivo e validação prév
   assert.match(modal, /disabled=\{busy\}/);
   // Valida link direto antes de seletor/loadMedia nos três fluxos.
   assert.ok((modal.match(/isDirectCastUrl\(/g) || []).length >= 3);
-  // scheme real do intent (http não vira https).
-  assert.match(modal, /scheme=\$\{scheme\}/);
-  assert.doesNotMatch(modal, /scheme=https;action/);
+  // scheme real do intent (http não vira https) — builder no SDK.
+  assert.match(modal, /buildWebVideoCasterIntent\(absoluteUrl\)/);
+  const sdk = read('src/services/webCastSdk.ts');
+  assert.match(sdk, /scheme=\$\{scheme\}/);
+  assert.doesNotMatch(sdk, /scheme=https;action/);
   // NotFound não é mais silêncio; Abort continua cancelamento.
   assert.doesNotMatch(modal, /NotFoundError' \|\| err\?\.name === 'AbortError'\) return/);
   // Copiar com fallback e QR com fallback.

@@ -109,7 +109,12 @@ export function usePlusFeatureGate(
   // local. Só o gate de download escuta — perfis não abrem por isto.
   useEffect(() => {
     if (!opts?.downloadOfferEvent) return;
-    const onPlusRequired = () => setShowOffer(true);
+    // Item 39: download AUTOMÁTICO negado pelo servidor (smart/viagem)
+    // nunca abre o card sozinho — oferta só nasce de clique do usuário.
+    const onPlusRequired = (event: Event) => {
+      if ((event as CustomEvent)?.detail?.userInitiated === false) return;
+      setShowOffer(true);
+    };
     window.addEventListener(DOWNLOAD_PLUS_REQUIRED_EVENT, onPlusRequired);
     return () => window.removeEventListener(DOWNLOAD_PLUS_REQUIRED_EVENT, onPlusRequired);
   }, [opts?.downloadOfferEvent]);

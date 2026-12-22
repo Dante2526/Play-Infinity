@@ -196,6 +196,12 @@ const handlePosterError = (e: React.SyntheticEvent<HTMLImageElement, Event>, bac
 
 
 import { OnPlayHandler } from "../types";
+import {
+  verifyExactSourceProof,
+  isNextValidationFresh,
+  NEXT_SOURCE_PROOF_TTL_MS,
+  NEXT_SOURCE_ABSENT_TTL_MS,
+} from "../hooks/useNextMovieInfo";
 
 const PROVIDER_LOGOS: Record<string, { url: string; filter?: string; customClass?: string }> = {
   "NETFLIX": { url: "https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg", customClass: "h-5 sm:h-6 md:h-7" },
@@ -584,9 +590,17 @@ export function HomePage({
   }, [lgbtMovieReleases, lgbtSeriesReleases, hydratedLgbtDetails]);
 
   // Próximo episódio validado por card concluído (chave tmdb:S:E):
-  // {season,episode} confirmado, null = sem próximo (card sai),
-  // ausente = ainda não validado/inconclusivo (card "Concluído").
-  const validatedNextRef = useRef(new Map<string, { season: number; episode: number } | null>());
+  // next confirmado COM fonte provada do episódio exato, null = sem
+  // próximo anunciável, ausente/expirado = ainda não validado ou
+  // prova vencida (card "Concluído", revalida — item 17: validação
+  // nunca expirava e TMDB sozinho anunciava episódio sem fonte).
+  const validatedNextRef = useRef(new Map<string, {
+    next: { season: number; episode: number } | null;
+    expiresAt: number;
+    /** Só "sem próximo no TMDB" tira o card; sem fonte/inconclusivo
+     *  mantém "Concluído" e revalida no vencimento. */
+    hideCard: boolean;
+  }>());
   const validatingNextRef = useRef(new Set<string>());
 
   // Função auxiliar para mapear itens do histórico garantindo a capa/backdrop real
@@ -622,8 +636,11 @@ export function HomePage({
     const validationKey = completed && item.season && item.episode
       ? `${item.tmdbId || item.id}:${item.season}:${item.episode}`
       : null;
-    const validatedNext = validationKey ? validatedNextRef.current.get(validationKey) : undefined;
-    if (completed && validatedNext === null) return null;
+    const validation = validationKey ? validatedNextRef.current.get(validationKey) : undefined;
+    const freshValidation = validation && isNextValidationFresh(validation.expiresAt, Date.now())
+      ? validation : undefined;
+    if (completed && freshValidation?.hideCard) return null;
+    const validatedNext = freshValidation?.next || null;
     const hasConfirmedNext = completed && !!validatedNext;
     const effectiveSeason = hasConfirmedNext ? validatedNext.season : item.season;
     const effectiveEpisode = hasConfirmedNext ? validatedNext.episode : item.episode;
@@ -746,42 +763,80 @@ export function HomePage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Valida o próximo episódio dos cards concluídos contra os dados da
-  // série (temporadas/contagens + último exibido): confirmado avança
-  // o card (com rollover de temporada certo), sem próximo o card sai,
-  // inconclusivo mantém "Concluído" e tenta de novo no próximo sync.
+  // Valida o próximo episódio dos cards concluídos: TMDB diz se o
+  // próximo EXISTE (rollover certo) e a prova de fonte do episódio
+  // EXATO diz se dá pra assistir (item 17, igual ao sino). Só os dois
+  // juntos avançam o card. Sem próximo no TMDB o card sai; sem fonte
+  // ou inconclusivo mantém "Concluído". Toda validação expira
+  // (provada 1h, ausente/inconclusiva 10min) e revalida com a Home
+  // aberta — fonte que some não segue anunciada p/ sempre.
   useEffect(() => {
-    const pending = continueWatchingList.filter((item: any) =>
-      item.isCompletedEpisode && !item.isNextEpisode
-      && item.completedSeason && item.completedEpisode
-      && !validatedNextRef.current.has(`${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`)
-      && !validatingNextRef.current.has(`${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`),
+    const now = Date.now();
+    const pending = continueWatchingList.filter((item: any) => {
+      if (!item.isCompletedEpisode || !item.completedSeason || !item.completedEpisode) return false;
+      const key = `${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`;
+      if (validatingNextRef.current.has(key)) return false;
+      const validation = validatedNextRef.current.get(key);
+      return !validation || !isNextValidationFresh(validation.expiresAt, now);
+    });
+    // Timer p/ o vencimento mais próximo: expirada, a lista reconstrói
+    // (card volta a "Concluído") e este efeito revalida.
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    const nextExpiry = Math.min(
+      ...[...validatedNextRef.current.values()]
+        .map((v) => v.expiresAt)
+        .filter((t) => t > now),
+      Number.POSITIVE_INFINITY,
     );
-    if (pending.length === 0) return;
+    if (Number.isFinite(nextExpiry)) {
+      expiryTimer = setTimeout(
+        () => setContinueWatchingList(buildContinueWatchingList()),
+        Math.max(1000, nextExpiry - now),
+      );
+    }
+    if (pending.length === 0) {
+      return () => { if (expiryTimer) clearTimeout(expiryTimer); };
+    }
     let cancelled = false;
     for (const item of pending) {
       const key = `${item.tmdbId || item.id}:${item.completedSeason}:${item.completedEpisode}`;
       validatingNextRef.current.add(key);
-      getDetails(Number(item.tmdbId || item.id), 'tv')
-        .then((details: any) => {
-          const next = details
-            ? resolveConfirmedNextEpisode({
-                season: item.completedSeason,
-                episode: item.completedEpisode,
-                seasons: details.seasons,
-                lastEpisodeToAir: details.last_episode_to_air,
-                seriesStatus: details.status,
-              })
-            : undefined;
-          if (next !== undefined) {
-            validatedNextRef.current.set(key, next);
-            if (!cancelled) setContinueWatchingList(buildContinueWatchingList());
+      void (async () => {
+        try {
+          const details: any = await getDetails(Number(item.tmdbId || item.id), 'tv').catch(() => null);
+          if (!details) return;
+          const next = resolveConfirmedNextEpisode({
+            season: item.completedSeason,
+            episode: item.completedEpisode,
+            seasons: details.seasons,
+            lastEpisodeToAir: details.last_episode_to_air,
+            seriesStatus: details.status,
+          });
+          if (next === undefined) return;
+          if (next === null) {
+            validatedNextRef.current.set(key, {
+              next: null, hideCard: true,
+              expiresAt: Date.now() + NEXT_SOURCE_ABSENT_TTL_MS,
+            });
+          } else {
+            const proven = await verifyExactSourceProof({
+              tmdbId: Number(item.tmdbId || item.id), type: 'tv',
+              season: next.season, episode: next.episode, name: item.title,
+            });
+            validatedNextRef.current.set(key, proven === true
+              ? { next, hideCard: false, expiresAt: Date.now() + NEXT_SOURCE_PROOF_TTL_MS }
+              : { next: null, hideCard: false, expiresAt: Date.now() + NEXT_SOURCE_ABSENT_TTL_MS });
           }
-        })
-        .catch(() => {})
-        .finally(() => { validatingNextRef.current.delete(key); });
+          if (!cancelled) setContinueWatchingList(buildContinueWatchingList());
+        } finally {
+          validatingNextRef.current.delete(key);
+        }
+      })();
     }
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (expiryTimer) clearTimeout(expiryTimer);
+    };
     // buildContinueWatchingList lê refs/store frescos.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [continueWatchingList]);

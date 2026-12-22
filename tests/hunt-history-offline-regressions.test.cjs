@@ -213,7 +213,10 @@ test('fiação download: sem progresso fake, queued/external, VTT junto', () => 
   assert.match(page, /!!item\.isAnime/);
   assert.doesNotMatch(page, /Transferindo via MixDrop/);
   const lookup = read('src/hooks/useSubtitleLookup.ts');
-  assert.match(lookup, /resolveOfflineSubtitleUrl/);
+  // Lookup usa a versao com metadados (fps/versao/offset — item 29),
+  // nao a que devolve so a URL.
+  assert.match(lookup, /resolveOfflineSubtitle\(\{/);
+  assert.doesNotMatch(lookup, /resolveOfflineSubtitleUrl/);
   assert.match(lookup, /navigator\.onLine === false/);
 });
 

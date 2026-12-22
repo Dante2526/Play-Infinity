@@ -351,7 +351,9 @@ test('5d: health usa veredito tri-state e unknown não apaga presença', () => {
 
 // ---------------------------------------------------------------- 4b deadlines
 test('4b: timeout de etapa dentro do deadline total (legenda/extract)', () => {
-  assert.equal(api.SUBTITLE_LOOKUP_DEADLINE_MS, 30000);
+  // 12s servidor < 18s cliente (item 32: 15s cliente x 30s servidor
+  // abortava no meio e perdia a legenda).
+  assert.equal(api.SUBTITLE_LOOKUP_DEADLINE_MS, 12000);
   assert.equal(api.subtitleStageTimeoutMs(10000, 8000, 0), 8000);
   assert.equal(api.subtitleStageTimeoutMs(10000, 8000, 7000), 3000);
   assert.equal(api.subtitleStageTimeoutMs(10000, 8000, 10000), 0, 'deadline vencido');

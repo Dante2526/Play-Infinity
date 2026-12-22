@@ -803,7 +803,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         pendingRate = v.playbackRate || 1;
         pendingVolume = typeof v.volume === "number" ? v.volume : 1;
         pendingMuted = !!v.muted;
-        return v.currentTime || initialSeek || 0;
+        return v.currentTime || (!appliedInitial ? initialSeek : 0) || 0;
       }
       function restorePlaybackPrefs() {
         if (pendingRate === null) return;

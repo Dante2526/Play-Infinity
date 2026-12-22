@@ -14,7 +14,7 @@ import {
   Mic
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
-import { CastModal, endCastSession, getCastSessionState, reloadCastMedia, subscribeCastSession } from './CastModal';
+import { CastModal, controlCastMedia, endCastSession, getCastSessionState, reloadCastMedia, subscribeCastSession } from './CastModal';
 import {
   liveQualityOptions, resolvePreferredLevelIndex, effectiveQualityHeight,
   loadLiveQualityPreference, saveLiveQualityPreference, initialAbrEstimateBps,
@@ -101,6 +101,19 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   });
   const castActiveRef = useRef(castActive);
   castActiveRef.current = castActive;
+  // Pausa intencional NA TV (item 6): zap/reload respeitam, controles
+  // refletem o receiver. Erro/aviso da sessão aparecem no player.
+  const [castPaused, setCastPaused] = useState<boolean>(() =>
+    /^PAUSED$/i.test(getCastSessionState().playerState || ''));
+  const castPausedRef = useRef(castPaused);
+  castPausedRef.current = castPaused;
+  const [castNotice, setCastNotice] = useState<string>('');
+  // Servidores/token frescos do canal ativo (item 22): chegam via
+  // prop (App atualiza o catálogo) e ficam PENDENTES sem interromper
+  // o stream saudável; aplicam em reload/erro/zap.
+  const pendingFreshServersRef = useRef<{ channelId: string; servers: LiveChannel['servers'] } | null>(null);
+  const lastFreshApplyAtRef = useRef(0);
+  const applyFreshServersRef = useRef<() => boolean>(() => false);
   const [showServerMenu, setShowServerMenu] = useState<boolean>(false);
   const [showQualityMenu, setShowQualityMenu] = useState<boolean>(false);
   const [streamHealth, setStreamHealth] = useState<'online' | 'connecting' | 'error'>('connecting');
@@ -319,6 +332,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       pendingServerSwitchRef.current = reason || 'troca adiada';
       return;
     }
+    // Item 22: erro pode ser token vencido — servidores frescos
+    // pendentes aplicam primeiro (uma vez por janela); se o fresco
+    // também falhar, a troca de servidor abaixo segue na lista nova.
+    if (Date.now() - lastFreshApplyAtRef.current > 30_000
+      && applyFreshServersRef.current()) {
+      lastFreshApplyAtRef.current = Date.now();
+      setIsLoading(true);
+      setReloadNonce(prev => prev + 1);
+      return;
+    }
     if (servers.length <= 1) {
       // Servidor único morto NÃO recarrega para sempre: teto de 3
       // reloads com backoff crescente (mesma política do freeze) e
@@ -472,19 +495,62 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   );
 
   // Sessão observável: encerramento externo (fechar player, logout,
-  // kids removendo canal) reflete aqui sem badge fantasma.
+  // kids removendo canal) reflete aqui sem badge fantasma. Erro e
+  // aviso de legenda da sessão aparecem (itens 5/6); play/pause da TV
+  // refletem nos controles.
   useEffect(() => subscribeCastSession((session) => {
     setCastActive(session.active && session.isLive);
+    if (session.error) setCastNotice(session.error);
+    else if (session.subtitleWarning) setCastNotice(session.subtitleWarning);
+    if (session.active && session.isLive) {
+      const paused = /^PAUSED$/i.test(session.playerState || '');
+      setCastPaused(paused);
+      setIsPlaying(!paused);
+    } else {
+      setCastPaused(false);
+    }
   }), []);
+
+  // Item 22: prop com servidores novos do MESMO canal fica pendente
+  // (não interrompe o saudável); zap já nasce com a lista fresca da
+  // gaveta. Aplicar = refreshedServers, que a memo de servers lê.
+  const serversSignature = (list: LiveChannel['servers']) =>
+    (list || []).map((s) => `${s.name}|${s.url}|${s.isEmbed ? 1 : 0}`).join('~');
+  useEffect(() => {
+    if (!channel.servers?.length) return;
+    if (serversSignature(channel.servers) !== serversSignature(servers)) {
+      pendingFreshServersRef.current = { channelId: channel.id, servers: channel.servers };
+    }
+    // servers é a lista aplicada; channel.servers, a fresca do App.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel.id, channel.servers]);
+  const applyFreshServers = useCallback((): boolean => {
+    const pending = pendingFreshServersRef.current;
+    if (!pending || pending.channelId !== channelIdRef.current || !pending.servers?.length) {
+      return false;
+    }
+    pendingFreshServersRef.current = null;
+    setRefreshedServers({ channelId: pending.channelId, servers: pending.servers });
+    return true;
+  }, []);
+  applyFreshServersRef.current = applyFreshServers;
+  // Zap: pendente do canal anterior não vaza p/ o novo.
+  useEffect(() => {
+    if (pendingFreshServersRef.current
+      && pendingFreshServersRef.current.channelId !== channel.id) {
+      pendingFreshServersRef.current = null;
+    }
+  }, [channel.id]);
 
   // Com cast ativo o local NÃO toca: pausa na entrada/troca e barra
   // qualquer play automático (recovery/zap limpam userPausedRef).
   useEffect(() => {
     if (!castActive) return;
-    userPausedRef.current = true;
+    // Local pausa; o estado play/pause exibido é o da TV.
+    userPausedRef.current = castPausedRef.current;
     const video = videoRef.current;
     if (video && !video.paused) video.pause();
-    setIsPlaying(false);
+    setIsPlaying(!castPausedRef.current);
     if (!video) return;
     const keepPaused = () => {
       if (castActiveRef.current && !video.paused) video.pause();
@@ -558,19 +624,29 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (getCastSessionState().url === absoluteUrl) return;
     if (castReloadInFlightRef.current.has(absoluteUrl)) return;
     castReloadInFlightRef.current.add(absoluteUrl);
+    // Race zap/fechar (item 4): retry só vale se canal/URL ainda
+    // forem os atuais — retry do canal anterior não volta a TV p/ ele
+    // depois do zap, nem ressuscita cast após fechar.
+    const reloadChannelId = channel.id;
+    const stillCurrent = () => castActiveRef.current
+      && channelIdRef.current === reloadChannelId
+      && getCastSessionState().active;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current }).then((ok) => {
-      if (ok) {
+    void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current && !castPausedRef.current }).then((ok) => {
+      if (ok || !stillCurrent()) {
         castReloadInFlightRef.current.delete(absoluteUrl);
         return;
       }
       // Uma nova tentativa espaçada; se a TV não aceitar, encerra a
       // sessão em vez de fingir sincronia com canal errado na TV.
       retryTimer = setTimeout(() => {
-        if (!castActiveRef.current) return;
-        void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current }).then((retryOk) => {
+        if (!stillCurrent()) {
           castReloadInFlightRef.current.delete(absoluteUrl);
-          if (!retryOk && castActiveRef.current) {
+          return;
+        }
+        void reloadCastMedia({ url: absoluteUrl, title: channel.name, isLive: true, autoplay: !embedSuspendedRef.current && !castPausedRef.current }).then((retryOk) => {
+          castReloadInFlightRef.current.delete(absoluteUrl);
+          if (!retryOk && stillCurrent()) {
             void endCastSession();
             setCastActive(false);
             userPausedRef.current = false;
@@ -1628,6 +1704,23 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // devolve false para voz/teclado não confirmarem o que não fizeram.
   const embedControlNotice = 'Neste servidor o controle é pelo player da fonte (embed).';
   const togglePlay = (): boolean => {
+    // Item 6: com cast ativo, play/pause agem NA TV (controlCastMedia),
+    // não no player local pausado. Só confirma no aceite do receiver.
+    if (castActiveRef.current) {
+      const action = castPausedRef.current ? 'play' : 'pause';
+      void controlCastMedia(action).then((ok) => {
+        if (!ok) {
+          showServerNotice('Não foi possível controlar a TV agora. Tente de novo ou encerre a transmissão.', 6000, true);
+          return;
+        }
+        const paused = action === 'pause';
+        setCastPaused(paused);
+        castPausedRef.current = paused;
+        userPausedRef.current = paused;
+        setIsPlaying(!paused);
+      });
+      return true;
+    }
     if (isEmbedStream && embedSuspended) {
       // Suspenso é estado NOSSO (iframe desmontado): play/teclado/voz
       // retomam remontando — antes caíam no aviso de embed e só o
@@ -1667,6 +1760,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     return true;
   };
   const handleToggleMute = (): boolean => {
+    if (castActiveRef.current) {
+      showServerNotice('O volume da transmissão é pelo controle da TV.', 5000, true);
+      return false;
+    }
     if (isEmbedStream) {
       showServerNotice(embedControlNotice, 5000, true);
       return false;
@@ -1679,6 +1776,10 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     handleVolumeChange(e);
   };
   const adjustVolumeGuarded = (delta: number): boolean => {
+    if (castActiveRef.current) {
+      showServerNotice('O volume da transmissão é pelo controle da TV.', 5000, true);
+      return false;
+    }
     if (isEmbedStream) {
       showServerNotice(embedControlNotice, 5000, true);
       return false;
@@ -1723,6 +1824,38 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setEmbedSuspended(false);
     setIsPlaying(true);
     userPausedRef.current = false;
+    // Item 22: reload aplica servidores/token frescos — pendentes do
+    // App ou busca nova do catálogo p/ este canal. Com cast, a TV
+    // recebe a URL fresca (efeito de cast) ou reload forçado se a
+    // URL não mudou.
+    const appliedPending = applyFreshServersRef.current();
+    if (appliedPending) lastFreshApplyAtRef.current = Date.now();
+    void fetchLiveCatalogue().then((channels) => {
+      const fresh = channels.find((c) => c.id === channelIdRef.current);
+      if (!fresh?.servers?.length) return;
+      setRefreshedServers({ channelId: fresh.id, servers: fresh.servers });
+      lastFreshApplyAtRef.current = Date.now();
+      if (castActiveRef.current) {
+        const freshServer = dedupeLiveServers(fresh.servers)[selectedServerIndex]
+          || dedupeLiveServers(fresh.servers)[0];
+        const derived = deriveLiveStreamUrl(freshServer, reloadNonce + 1, Capacitor.isNativePlatform());
+        if (derived.streamUrl && !derived.isEmbedStream && !derived.isDashStream) {
+          void reloadCastMedia({
+            url: safeAbsoluteStreamUrl(derived.streamUrl),
+            title: channel.name, isLive: true,
+            autoplay: !castPausedRef.current, force: true,
+          });
+        }
+      }
+    }).catch(() => {});
+    if (castActiveRef.current) {
+      setCastPaused(false);
+      castPausedRef.current = false;
+      setIsLoading(false);
+      setHasError(false);
+      setErrorMessage('');
+      return;
+    }
     if (isEmbedStream) {
       // Recarrega o MESMO embed (nonce entra no src do iframe) em vez
       // de trocar de servidor ou ser no-op com servidor único.
@@ -1762,6 +1895,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     embedSuspendedRef.current = false;
     setEmbedSuspended(false);
     userPausedRef.current = false;
+    setCastPaused(false);
+    castPausedRef.current = false;
     setSelectedServerIndex(0);
     return true;
   };
@@ -1825,6 +1960,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         embedSuspendedRef.current = false;
         setEmbedSuspended(false);
         userPausedRef.current = false;
+        setCastPaused(false);
+        castPausedRef.current = false;
         setSelectedServerIndex(0);
         break;
       }
@@ -2347,12 +2484,20 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             allChannels={allChannels}
             onClose={() => setShowChannelList(false)}
             onSelectChannel={(c) => {
+              // Item 40: clicar no canal atual não reinicia — só
+              // fecha a gaveta, stream/pausa/servidor intactos.
+              if (c.id === channel.id) {
+                setShowChannelList(false);
+                return;
+              }
               // Rejeitado (kids/paywall): gaveta fica aberta e nada
               // despausa/reseta — só o aceite troca de canal.
               if (!onSelectChannel(c)) return;
               embedSuspendedRef.current = false;
               setEmbedSuspended(false);
               userPausedRef.current = false;
+              setCastPaused(false);
+              castPausedRef.current = false;
               setSelectedServerIndex(0);
               setShowChannelList(false);
             }}
@@ -2395,6 +2540,22 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           )}
         </>
       )}
+      {castNotice && !isMiniPlayer && (
+        <div
+          role="alert"
+          className="absolute left-1/2 -translate-x-1/2 top-16 sm:top-20 z-40 w-[94%] max-w-md rounded-xl bg-black/90 border border-amber-500/50 px-4 py-2.5 text-xs sm:text-sm text-amber-200 shadow-2xl flex items-start gap-3"
+        >
+          <span className="flex-1 leading-relaxed">{castNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCastNotice('')}
+            className="shrink-0 min-h-[32px] px-2 font-bold text-white cursor-pointer"
+            aria-label="Fechar aviso da transmissão"
+          >
+            OK
+          </button>
+        </div>
+      )}
       {castActive && !isMiniPlayer && (
         <button
           type="button"
@@ -2410,11 +2571,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         <CastModal onClose={() => setShowCastModal(false)} title={channel.name}
           streamUrl={safeAbsoluteStreamUrl(streamUrl)}
           isLive videoElement={videoRef.current}
-          onCastStarted={() => {
+          liveChannelId={channel.id}
+          onCastStarted={(info) => {
             setCastActive(true);
-            userPausedRef.current = true;
+            setCastPaused(false);
+            castPausedRef.current = false;
+            userPausedRef.current = false;
             videoRef.current?.pause();
-            setIsPlaying(false);
+            setIsPlaying(true);
+            if (info.subtitleWarning) setCastNotice(info.subtitleWarning);
           }} />
       )}
     </div>

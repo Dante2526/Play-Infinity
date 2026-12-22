@@ -166,21 +166,28 @@ test('sequência cast: iniciar -> TV desconecta -> seletor seguinte fecha sem tr
 test('CastModal nativo: bind de fim do plugin + classificação de evento (pausa não encerra)', () => {
   const modal = read('src/components/CastModal.tsx');
   assert.match(modal, /function bindNativeCastDisconnect\(\): void/);
-  assert.match(modal, /anyCast\.addListener\(eventName, endIfActive\(eventName\)\)/);
-  assert.match(modal, /bindNativeCastDisconnect\(\);\n  publishCastSession/);
+  // Eventos REAIS do plugin (item 2): os nomes antigos nunca eram
+  // emitidos; handler unico classifica fim/erro/media update.
+  assert.match(modal, /anyCast\.addListener\(eventName, onEvent\(eventName\)\)/);
+  assert.match(modal, /\['SESSION_STARTED', 'SESSION_ENDED', 'SESSION_UPDATE', 'MEDIA_UPDATE', 'MEDIA_LOAD'\]/);
+  assert.match(modal, /bindNativeCastDisconnect\(\);\n  castMarkSeq \+= 1;\n  publishCastSession/);
   // Web também ouve SESSION_ENDING, não só ENDED/NO_SESSION.
   assert.match(modal, /SESSION_ENDING\|SESSION_ENDED\|NO_SESSION/);
 
-  assert.equal(cast.isNativeCastEndEvent('sessionEnded', {}), true);
-  assert.equal(cast.isNativeCastEndEvent('disconnected', null), true);
-  assert.equal(cast.isNativeCastEndEvent('sessionStateChanged', { state: 'SESSION_ENDED' }), true);
-  assert.equal(cast.isNativeCastEndEvent('mediaStatusChanged', { playerState: 'IDLE', idleReason: 'FINISHED' }), true);
-  assert.equal(cast.isNativeCastEndEvent('mediaStatusChanged', { playerState: 'PAUSED' }), false,
+  // Nomes REAIS do plugin; os antigos nunca eram emitidos (item 2).
+  assert.equal(cast.isNativeCastEndEvent('SESSION_ENDED', {}), true);
+  assert.equal(cast.isNativeCastEndEvent('SESSION_UPDATE', { status: 'disconnected' }), true);
+  assert.equal(cast.isNativeCastEndEvent('SESSION_UPDATE', { status: 'stopped' }), true);
+  assert.equal(cast.isNativeCastEndEvent('SESSION_UPDATE', { status: 'connected' }), false);
+  assert.equal(cast.isNativeCastEndEvent('MEDIA_UPDATE', { playerState: 'IDLE', idleReason: 'FINISHED' }), true);
+  assert.equal(cast.isNativeCastEndEvent('MEDIA_UPDATE', { playerState: 'PAUSED' }), false,
     'pausado segura a tela, não libera');
-  assert.equal(cast.isNativeCastEndEvent('mediaStatusChanged', { playerState: 'BUFFERING' }), false);
-  assert.equal(cast.isNativeCastEndEvent('mediaStatusChanged', { playerState: 'IDLE' }), false,
+  assert.equal(cast.isNativeCastEndEvent('MEDIA_UPDATE', { playerState: 'BUFFERING' }), false);
+  assert.equal(cast.isNativeCastEndEvent('MEDIA_UPDATE', { playerState: 'IDLE' }), false,
     'IDLE sem motivo de término não encerra sozinho');
-  assert.equal(cast.isNativeCastEndEvent('mediaStatusChanged', { playerState: 'PLAYING' }), false);
+  assert.equal(cast.isNativeCastEndEvent('MEDIA_UPDATE', { playerState: 'PLAYING' }), false);
+  assert.equal(cast.isNativeCastEndEvent('sessionEnded', {}), false,
+    'nome antigo nao e evento do plugin');
 });
 
 // ── Item 2b: Kids fecha Live ────────────────────────────────────────

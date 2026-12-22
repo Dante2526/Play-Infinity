@@ -7,6 +7,7 @@ import {
   subtitleOffsetStorageKey as buildSubtitleOffsetStorageKey,
   subtitleScaleForMode,
   subtitleSeasonOffsetStorageKey as buildSubtitleSeasonOffsetStorageKey,
+  subtitleVersionSuffix,
   type SubtitleScaleMode,
 } from "../utils/subtitleSync";
 
@@ -68,14 +69,17 @@ export function useSubtitleCues({
   const autoEnabled = (preferredEnabled ?? isAnime) && !hasEmbeddedSubtitle;
   const [, setSelectedSubtitleTick] = useState(0);
   // Escolha manual vence o auto — lembrada POR título/episódio E
-  // contexto de servidor: ligar num título/servidor não vaza para o
-  // próximo título no mesmo servidor, nem sobrepõe o hardsub ao trocar
-  // p/ um servidor legendado; voltar ao contexto restaura a escolha.
+  // servidor: ligar num título/servidor não vaza para o próximo título
+  // no mesmo servidor, nem sobrepõe o hardsub ao trocar p/ um servidor
+  // legendado; voltar ao contexto restaura a escolha. O contexto NÃO
+  // inclui hasEmbeddedSubtitle (item 30): o áudio confirma tarde
+  // (desconhecido -> leg/dub) e a chave antiga trocava junto, fazendo
+  // a escolha manual sumir na confirmação. No MESMO servidor, manual
+  // continua manual depois que o áudio prova o que é.
   const subtitleContextKey = [
     tmdbId || mediaId || "",
     isSeries ? `s${season || 0}e${episode || 0}` : "movie",
     serverKey || "",
-    hasEmbeddedSubtitle ? "own" : "ext",
   ].join("|");
   const subtitleManualChoicesRef = useRef<Map<string, string>>(new Map());
   const subtitleManuallyChosenRef = useRef(false);
@@ -105,14 +109,10 @@ export function useSubtitleCues({
 
   // Sufixo da versão: hash curto e estável do rótulo (URL assinada muda
   // a cada busca e perderia o offset; rótulo é a identidade da versão).
-  const versionSuffix = useMemo(() => {
-    if (!subtitleVersionKey) return "";
-    let hash = 0;
-    for (let i = 0; i < subtitleVersionKey.length; i++) {
-      hash = ((hash << 5) - hash + subtitleVersionKey.charCodeAt(i)) | 0;
-    }
-    return `_v${(hash >>> 0).toString(36)}`;
-  }, [subtitleVersionKey]);
+  const versionSuffix = useMemo(
+    () => subtitleVersionSuffix(subtitleVersionKey),
+    [subtitleVersionKey],
+  );
 
   // Offset por versão E por servidor (playinfinity_sub_offset_tv_… /
   // playinfinity_sub_offset_movie_… + _srv_<chave>): sincronia ajustada

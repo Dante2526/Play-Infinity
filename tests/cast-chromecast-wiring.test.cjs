@@ -51,20 +51,20 @@ test('CastModal: initialize usa a chave appId (contrato do plugin nativo)', () =
   );
 });
 
-test('CastModal: fluxo isLive usa requestSession + loadMedia com HLS live', () => {
+test('CastModal: fluxo isLive usa requestSession + loadMedia com contentType real validado', () => {
   const content = fs.readFileSync(castModalPath, 'utf8');
   assert.ok(content.includes('await Chromecast.requestSession()'), 'deve aguardar requestSession');
+  // Live valida ANTES do seletor (item 23): contentType pelo formato
+  // real, nao HLS fixo — canal .mp4/.ts/HTML nao vai rotulado mpegURL.
   assert.ok(
-    /loadMedia\(\{\s*contentId:\s*streamUrl,/.test(content),
-    'loadMedia nativo recebe contentId com a URL do stream'
+    content.includes('const validated = preResolvedUrl') &&
+    content.includes('await resolveValidatedCastUrl(preResolvedUrl, isLive)') &&
+    content.includes('preValidatedContentType = validated.contentType;'),
+    'Live passa pela validacao de URL/contentType antes do seletor'
   );
   assert.ok(
-    content.includes("contentType: 'application/x-mpegURL'") || content.includes('contentType: "application/x-mpegURL"'),
-    'contentType HLS para canais ao vivo'
-  );
-  assert.ok(
-    /streamType:\s*['"]live['"]/.test(content),
-    'streamType live para canais ao vivo'
+    /loadMedia\(\{\s*contentId:\s*preResolvedUrl,\s*contentType:\s*preValidatedContentType,\s*streamType:\s*'live',/.test(content),
+    'loadMedia nativo live recebe contentId resolvido + contentType validado'
   );
 });
 

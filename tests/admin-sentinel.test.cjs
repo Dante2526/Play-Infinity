@@ -355,13 +355,22 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     assert.strictEqual(mixed.online, false);
     assert.strictEqual(mixed.inconclusive, true);
 
-    // Todos mortos conclusivos = morto
-    const dead = await probeMod.probeChannelServers(
+    // 502 é transitório de upstream/CDN: inconclusivo, nunca morte
+    // (item 21 — 401/408/502/503 contavam como morte e removiam canal).
+    const upstream = await probeMod.probeChannelServers(
       [{ url: "https://a.example.com/x.m3u8" }],
       async () => ({ online: false, statusCode: 502 })
     );
+    assert.strictEqual(upstream.inconclusive, true);
+    assert.strictEqual(upstream.statusCode, 502);
+
+    // Todos mortos conclusivos (404) = morto
+    const dead = await probeMod.probeChannelServers(
+      [{ url: "https://a.example.com/x.m3u8" }],
+      async () => ({ online: false, statusCode: 404 })
+    );
     assert.strictEqual(dead.inconclusive, undefined);
-    assert.strictEqual(dead.statusCode, 502);
+    assert.strictEqual(dead.statusCode, 404);
 
     // Fonte/base do canal para agrupamento
     assert.strictEqual(probeMod.channelSourceInfo([{ url: "/api/saimo-source?channel=x" }]).key, "saimo");

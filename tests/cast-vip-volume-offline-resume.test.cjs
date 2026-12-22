@@ -46,9 +46,10 @@ test('3: resolve sempre que nao-direto (sem gate WatchPlay), live fora', () => {
   // Resultado da resolucao so entra se for direto de verdade.
   assert.match(cast, /data\.videoUrl && isDirectCastUrl\(data\.videoUrl\)/);
   assert.match(cast, /data\.success && data\.url && isDirectCastUrl\(data\.url\)/);
-  // Sem link direto: mensagem honesta nos 3 fluxos, sem empurrar p/ o
+  // Sem link direto: mensagem honesta nos 4 fluxos (web, externo,
+  // nativo VOD e nativo Live validado — item 23), sem empurrar p/ o
   // App Externo que falharia igual; QR e a saida real.
-  assert.equal((cast.match(/nem o Chromecast nem o App Externo conseguem reproduzir/g) || []).length, 3);
+  assert.equal((cast.match(/nem o Chromecast nem o App Externo conseguem reproduzir/g) || []).length, 4);
 });
 
 test('5: SET_VOLUME manual define muted=(vol===0) nos dois wrappers; volume clampado', () => {

@@ -710,6 +710,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       identity: currentIdentityRef.current,
     });
     userSeekSavePendingRef.current = { identity: currentIdentityRef.current };
+    // Seek p/ o início depois do ended (reassistir pausado e fechar):
+    // destrava o save — senão o flush seguia bloqueado pelo completed
+    // e a posição nova nunca gravava.
+    if (targetSec < 2 && endedIdentityRef.current === currentIdentityRef.current) {
+      endedIdentityRef.current = "";
+    }
     // Cobertura nunca é imediata: só buffering real além do limiar liga
     // (syncSeekCover via observação/watchdog). Retomada longa já cobre a
     // tela e player externo não tem skin: sem segunda cobertura.
@@ -1141,9 +1147,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     // Guest não grava onde-parei: título/posição são do anfitrião e
     // poluiriam o Continue Assistindo (e tombstone) do convidado.
     if (watchPartyGuestRef.current) return;
-    if (!snap.mediaId || timeSec < 2) return;
-    if (!isValidSavePosition(timeSec, snap.duration)) return;
-    const timeToSave = completedSaveTime(timeSec, snap.duration, {
+    if (!snap.mediaId || timeSec < 0) return;
+    // Seek explícito p/ o início (<2s) GRAVA a posição: o histórico
+    // rejeita <2s, então grava o piso 2s com explicitSeek — completed
+    // antigo sai e o resume volta do início, sem ressuscitar concluído.
+    // Posição natural <2s (abertura) continua sem gravar.
+    if (timeSec < 2 && !explicitSeek) return;
+    const effectiveTimeSec = timeSec < 2 ? 2 : timeSec;
+    if (!isValidSavePosition(effectiveTimeSec, snap.duration)) return;
+    const timeToSave = completedSaveTime(effectiveTimeSec, snap.duration, {
       creditsStartSeconds: snap.creditsStartSec,
     });
     if (!force &&
@@ -1217,7 +1229,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (endedIdentityRef.current === snap.identity) return;
     if (!shouldSaveProgressForIdentity(snap.statusIdentity, snap.identity)) return;
     const resolved = resolveSnapshotSave(snap);
-    if (resolved.timeSec === null || resolved.timeSec < 2) return;
+    if (resolved.timeSec === null) return;
+    if (resolved.timeSec < 2 && !explicitSeekFor(snap, resolved.usedOrigin)) return;
     if (isRegressiveSave(snap, resolved.timeSec, resolved.usedOrigin)) return;
     saveSnapshotPosition(snap, resolved.timeSec, false, explicitSeekFor(snap, resolved.usedOrigin));
   };
@@ -1319,7 +1332,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       lastSavedTimeRef.current = 0;
       lastSavedServerKeyRef.current = activeServerKey;
     }
-    if (!mediaId || playerStatus.currentTime < 2) return;
+    if (!mediaId) return;
+    if (playerStatus.currentTime < 2 &&
+        userSeekSavePendingRef.current?.identity !== currentIdentity) return;
     // Status ainda é do episódio/título anterior (props já trocaram, o
     // iframe novo ainda não reportou): nunca salvar neste registro.
     if (!shouldSaveProgressForIdentity(playerStatus.identity, currentIdentity)) return;
@@ -1329,7 +1344,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     // Destino de seek otimista não confirmado não é progresso real;
     // expirado o pending (~9s), grava a última posição confirmada.
     if (resolved.pendingActive) return;
-    if (resolved.timeSec === null || resolved.timeSec < 2) return;
+    if (resolved.timeSec === null) return;
+    if (resolved.timeSec < 2 && !explicitSeekFor(snap, resolved.usedOrigin)) return;
     if (!isValidSavePosition(resolved.timeSec, snap.duration)) return;
     if (isRegressiveSave(snap, resolved.timeSec, resolved.usedOrigin)) return;
     const serverChanged = Boolean(activeServerKey && activeServerKey !== lastSavedServerKeyRef.current);
@@ -1798,9 +1814,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // confirmada (sem sync/duração, ou t=0 antes do seek de retomada
   // pousar) não oferece nem pula — só alimenta o maxTime anti-seek.
   useEffect(() => {
-    const positionConfirmed = hasEverSynced && playerStatus.duration > 0 && playerStatus.currentTime > 0;
+    // Posição só vale se o status é DESTE episódio: na maratona o tick
+    // residual do episódio anterior (tempo perto do fim) assentava o
+    // tracker do novo e pular abertura sumia.
+    const positionConfirmed = hasEverSynced && playerStatus.duration > 0 && playerStatus.currentTime > 0 &&
+      playerStatus.identity === currentIdentity;
     const observation = observeIntroSkip(introSkipTrackerRef.current, {
       key: currentIdentity,
+      positionKey: playerStatus.identity,
       segments: positionConfirmed && isSeries ? skipSegments : [],
       currentTime: playerStatus.currentTime,
       autoSkipEnabled: autoSkipIntroEnabled,
@@ -1820,6 +1841,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   }, [
     playerStatus.currentTime,
     playerStatus.duration,
+    playerStatus.identity,
     hasEverSynced,
     isSeries,
     skipSegments,
@@ -1984,28 +2006,21 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       case 'AUDIO_DUBBED':
       case 'AUDIO_SUBTITLED': {
         // Mesmo caminho do modal Áudio/Servidor: troca via onServerChange
-        // para um servidor já verificado com o áudio pedido (badge/label).
+        // para um servidor com o áudio pedido PROVADO.
         // Sem servidor compatível na lista, abre o modal para escolha manual.
         const wantDubbed = action === 'AUDIO_DUBBED';
-        const describe = (srv: { label?: string; name?: string; badge?: string }) =>
-          `${srv.label || ''} ${srv.name || ''} ${srv.badge || ''}`.toLowerCase();
-        // Áudio conhecido vence o badge: BYSE/Saimo tocam cópia dublada
-        // com badge sem "dublado" — só regex trocava de servidor à toa
-        // (e badge "Legendado/Dublado" de anime não prova o áudio atual).
+        // Só áudio PROVADO (health/hints via modal) decide: badge
+        // "Dublado/Legendado" ambíguo de anime não prova a cópia atual
+        // e a voz trocava p/ servidor sem o áudio pedido. Sem prova,
+        // abre o seletor p/ escolha manual honesta.
         type VoiceAudioServer = { label?: string; name?: string; badge?: string; audio?: 'dub' | 'leg' | 'unknown' };
-        const isDubbed = (srv: VoiceAudioServer) =>
-          srv.audio === 'dub' || (srv.audio !== 'leg' && /dublado|dublada/.test(describe(srv)));
-        const isSubtitled = (srv: VoiceAudioServer) =>
-          srv.audio === 'leg' || (srv.audio !== 'dub' && /legendado|legendada|original/.test(describe(srv)));
+        const isDubbed = (srv: VoiceAudioServer) => srv.audio === 'dub';
+        const isSubtitled = (srv: VoiceAudioServer) => srv.audio === 'leg';
         const candidates = displayAudioServers.filter(srv => srv.key !== activeServerKey);
-        const target =
-          candidates.find(srv => (wantDubbed ? isDubbed(srv) && !isSubtitled(srv) : isSubtitled(srv) && !isDubbed(srv))) ||
-          candidates.find(srv => (wantDubbed ? isDubbed(srv) : isSubtitled(srv)));
+        const target = candidates.find(srv => (wantDubbed ? isDubbed(srv) : isSubtitled(srv)));
         const current = displayAudioServers.find(srv => srv.key === activeServerKey);
         const alreadyMatches = current
-          ? wantDubbed
-            ? isDubbed(current) && !isSubtitled(current)
-            : isSubtitled(current) && !isDubbed(current)
+          ? wantDubbed ? isDubbed(current) : isSubtitled(current)
           : false;
         if (!wantDubbed) chooseSubtitle("on");
         if (alreadyMatches) break; // já no áudio pedido: no-op, sem recarregar
@@ -3245,9 +3260,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         onSeasonChange(nextEpisode.seasonNumber, nextEpisode.episode_number);
       } else if (nextEpisode && onEpisodeChange) {
         onEpisodeChange(nextEpisode.episode_number);
-      } else if (!nextEpisode && (!episodesList || episodesList.length === 0) && onEpisodeChange && typeof episode === 'number' && (!totalEpisodes || episode < totalEpisodes)) {
-        onEpisodeChange(episode + 1);
       }
+      // Sem alvo confirmado (lista não carregada/finale): voz, tecla N
+      // e MediaSession não inventam episódio+1 — mesmo alvo do card e
+      // do countdown do modal (null).
     }
   }, [isMovieContinuation, nextMovieInfo, onPlayNextMovie, isSeries, nextEpisode, episodesList, episode, totalEpisodes, onSeasonChange, onEpisodeChange, nextEpisodePromptSuppressed, nextAdvanceBlocked, currentIdentity]);
   handlePlayNextRef.current = handlePlayNext;

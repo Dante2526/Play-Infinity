@@ -330,8 +330,11 @@ const handleEpisodeChange = async (newEpisode: number) => {
         if (selectionEpoch !== serverSelectionEpochRef.current) return;
         const freshCount = freshSeason?.episodes?.length || freshSeason?.episode_count || 0;
         if (freshCount > 0 && newEpisode > freshCount) {
-          const nextSeason = availableSeasons.find(s => s > season) || (season + 1);
-          return handleSeasonChange(nextSeason);
+          // Sem próxima temporada CONFIRMADA não inventa season+1
+          // (finale: voz/tecla/MediaSession não criam temporada).
+          const nextSeason = availableSeasons.find(s => s > season);
+          if (nextSeason) return handleSeasonChange(nextSeason);
+          return;
         }
       } catch {}
     }

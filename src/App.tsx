@@ -137,7 +137,15 @@ const ProfileSwitcherModal = lazyWithRetry(() => import("./components/ProfileSet
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
 import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
-import { downloadIdForPlayback, getDownloadHistory, hasPlayableOfflineDownloads, resolveOfflinePlaybackFor, setOfflinePlaybackInUse } from "./services/downloadService";
+import { clearDownloadHistory, downloadIdForPlayback, getDownloadHistory, getOfflinePlaybackInUse, hasPlayableOfflineDownloads, reconcileInterruptedDownloads, resolveOfflinePlaybackFor, setOfflinePlaybackInUse, syncOfflineSidecar } from "./services/downloadService";
+import { getCustomChannels } from "./services/liveTvStorage";
+import { parseCastDeepLink } from "./services/webCastSdk";
+import {
+  KIDS_DOWNLOAD_CERT_KEY,
+  readKidsDownloadCerts,
+  rememberKidsDownloadCert,
+  kidsDownloadProofAllows,
+} from "./hooks/useNextMovieInfo";
 import { canEnterOfflineLocalMode, shouldLandOnDownloadsOffline } from "./services/offlineShell";
 import { registerDeviceSession, buildDeviceSessionPayload } from "./services/deviceSessionService";
 import {
@@ -337,6 +345,47 @@ export default function App() {
       .then((m) => m.endCastSession())
       .catch(() => {});
   }, []);
+  // Sessão de cast observável no App (item 3/5/6): vencimento, troca
+  // p/ kids e erro/aviso de legenda valem p/ a TV também, mesmo com
+  // os Detalhes desmontados.
+  const [castSessionUi, setCastSessionUi] = useState<{
+    active: boolean; isLive: boolean; error: string | null;
+    subtitleWarning: string | null; title: string | null;
+  }>({ active: false, isLive: false, error: null, subtitleWarning: null, title: null });
+  const [castNoticeDismissed, setCastNoticeDismissed] = useState<string>("");
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const subscribe = () => {
+      void import("./components/CastModal").then((m) => {
+        if (cancelled || unsubscribe) return;
+        const sync = (session: any) => setCastSessionUi({
+          active: session.active, isLive: session.isLive,
+          error: session.error, subtitleWarning: session.subtitleWarning,
+          title: session.title,
+        });
+        sync(m.getCastSessionState());
+        unsubscribe = m.subscribeCastSession(sync);
+      }).catch(() => {});
+    };
+    // Só carrega o chunk quando um cast existe (lease "cast" vivo);
+    // sem cast, boot não paga o CastModal.
+    if (hasPlaybackLeaseSession("cast")) subscribe();
+    else {
+      timer = setInterval(() => {
+        if (hasPlaybackLeaseSession("cast")) {
+          if (timer) clearInterval(timer);
+          subscribe();
+        }
+      }, 3000);
+    }
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+      unsubscribe?.();
+    };
+  }, []);
   const liveAccessAllowed = useCallback((): boolean => {
     const access = liveAccessStateRef.current;
     // Deslogado nunca inicia/continua Live (loading otimista é p/
@@ -419,6 +468,9 @@ export default function App() {
   // aviso retomável sobre o player (posição preservada).
   const handleLeaseRevoked = useCallback((slot: PlaybackLeaseSlot, active: ActiveScreenInfo[], reason?: PlaybackLeaseBlockReason | null) => {
     pauseLocalPlayback(slot);
+    // Item 3: revogação também derruba a TV (cast VOD/Live não segue
+    // tocando fora do limite de telas).
+    endCastSessionBestEffort();
     setScreenLimitPrompt({
       variant: "revoked",
       slot,
@@ -431,7 +483,7 @@ export default function App() {
       active,
       reason: reason ?? null,
     });
-  }, [pauseLocalPlayback]);
+  }, [pauseLocalPlayback, endCastSessionBestEffort]);
 
   const openLiveChannel = useCallback((
     channel: LiveChannel,
@@ -464,6 +516,16 @@ export default function App() {
       if (hasPlaybackLeaseSession("cast")) {
         releasePlaybackLease("cast");
         endCastSessionBestEffort();
+      }
+      // Item 40: clicar no canal já ativo não reinicia — mantém o
+      // objeto tocando (servidores frescos chegam pelo refresh do
+      // catálogo e aplicam em reload/erro, item 22). Kids com versão
+      // filtrada diferente da ativa troca de verdade (segurança).
+      const currentActive = activeLiveChannelRef.current;
+      if (currentActive && currentActive.id === channelToOpen.id
+        && (!kidsLiveRef.current || channelToOpen === currentActive
+          || channelToOpen.servers === currentActive.servers)) {
+        return;
       }
       setActiveLiveChannel(channelToOpen);
     };
@@ -514,9 +576,11 @@ export default function App() {
 
   // Snapshot vivo enquanto o player está aberto: settings em tempo real
   // (blockedChannelIds do Byte/admin) + catálogo a cada 60s (sync de
-  // canais/URLs). O canal TOCANDO não é substituído (não reinicia o
-  // stream); só a lista ao redor dele é atualizada.
+  // canais/URLs). Item 22: o canal TOCANDO recebe servidores/token
+  // frescos na prop, mas o modal os segura pendentes sem interromper
+  // o saudável — aplicam em reload/erro/zap.
   const activeLiveChannelId = activeLiveChannel?.id ?? null;
+  const activeHadLocalCustomRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeLiveChannelId) return;
     const recompute = () => {
@@ -530,33 +594,87 @@ export default function App() {
       liveSettingsRef.current = settings;
       recompute();
     });
+    const closeActiveCustomChannel = () => {
+      liveOpenTokenRef.current++;
+      releasePlaybackLease("live");
+      setActiveLiveChannel(null);
+      endCastSessionBestEffort();
+    };
     const refreshCatalogue = () => {
       void fetchLiveCatalogue().then((catalogue) => {
         const catalogueIds = new Set(catalogue.map((c) => c.id));
-        // Canal custom local (fora do catálogo) é preservado; canal de
-        // catálogo removido no sync sai; URLs novas entram sem congelar
-        // a cópia custom (merge com refresh sobre o catálogo novo).
+        // Item 40: "Limpar Importados" apaga o storage custom; a base
+        // antiga NÃO preserva nem mescla de volta o que foi removido.
+        const localCustomById = new Map(getCustomChannels().map((c) => [c.id, c]));
         const baseById = new Map<string, LiveChannel>(liveChannelsBaseRef.current.map((c) => [c.id, c]));
-        const customOnly = liveChannelsBaseRef.current.filter((c) => c.isCustom && !catalogueIds.has(c.id));
+        const customOnly = liveChannelsBaseRef.current.filter((c) =>
+          c.isCustom && !catalogueIds.has(c.id) && localCustomById.has(c.id));
         const refreshed = catalogue.map((ch) => {
-          const base = baseById.get(ch.id);
           const official = { ...ch, isOfficial: true, officialServers: ch.servers };
-          return base?.isCustom
-            ? { ...official, servers: mergeCustomLiveServers(ch.servers, base.servers), isCustom: true }
+          const localCustom = localCustomById.get(ch.id);
+          return localCustom
+            ? { ...official, servers: mergeCustomLiveServers(ch.servers, localCustom.servers), isCustom: true }
             : official;
         });
         // Criança: base também filtrada (senão o próximo recompute de
         // settings ressuscita canal adulto na gaveta/zap/voz).
         liveChannelsBaseRef.current = scopeLiveList([...customOnly, ...refreshed]);
         recompute();
+        // Canal ativo: servidores frescos na prop (modal segura
+        // pendente); custom ativo removido fecha na hora.
+        const active = activeLiveChannelRef.current;
+        if (active && active.id === activeLiveChannelId) {
+          if (localCustomById.has(active.id)) {
+            activeHadLocalCustomRef.current = active.id;
+          }
+          const fresh = refreshed.find((c) => c.id === active.id);
+          const customRemoved = active.isCustom && !localCustomById.has(active.id)
+            && (!fresh || activeHadLocalCustomRef.current === active.id);
+          if (customRemoved) {
+            activeHadLocalCustomRef.current = null;
+            closeActiveCustomChannel();
+          } else if (fresh) {
+            const freshServers = kidsLiveRef.current
+              ? (fresh.officialServers || fresh.servers)
+              : fresh.servers;
+            const sameServers = JSON.stringify(freshServers.map((s) => s.url))
+              === JSON.stringify((active.servers || []).map((s) => s.url));
+            if (!sameServers) {
+              setActiveLiveChannel((prev) => (prev && prev.id === fresh.id
+                ? { ...prev, servers: freshServers, officialServers: fresh.officialServers, isCustom: fresh.isCustom }
+                : prev));
+            }
+          }
+        }
       }).catch(() => {});
     };
     const catalogueTimer = setInterval(refreshCatalogue, 60_000);
+    // Limpar Importados acontece na LiveTvPage sem evento p/ o App:
+    // checagem leve do storage enquanto um custom está ativo fecha o
+    // canal removido em segundos, sem esperar o refresh de 60s.
+    const customWatchTimer = setInterval(() => {
+      const active = activeLiveChannelRef.current;
+      if (!active || active.id !== activeLiveChannelId || !active.isCustom) return;
+      const localCustomIds = new Set(getCustomChannels().map((c) => c.id));
+      if (localCustomIds.has(active.id)) {
+        activeHadLocalCustomRef.current = active.id;
+        return;
+      }
+      const inBase = liveChannelsBaseRef.current.some((c) => c.id === active.id && c.isOfficial);
+      if (!inBase || activeHadLocalCustomRef.current === active.id) {
+        activeHadLocalCustomRef.current = null;
+        liveChannelsBaseRef.current = liveChannelsBaseRef.current
+          .filter((c) => c.id !== active.id || c.isOfficial);
+        recompute();
+        closeActiveCustomChannel();
+      }
+    }, 3000);
     return () => {
       unsubscribe();
       clearInterval(catalogueTimer);
+      clearInterval(customWatchTimer);
     };
-  }, [activeLiveChannelId, scopeLiveList]);
+  }, [activeLiveChannelId, scopeLiveList, endCastSessionBestEffort]);
 
   // Troca p/ perfil criança com Live tocando: canal fora do Infantil
   // fecha (mesma regra do VOD ao apertar a restrição); canal Infantil
@@ -585,6 +703,20 @@ export default function App() {
     liveChannelsBaseRef.current = filterLiveChannelsForKids(liveChannelsBaseRef.current);
     setLiveChannelsList((list) => filterLiveChannelsForKids(list));
   }, [activeProfile.kind, activeLiveChannel, endCastSessionBestEffort]);
+
+  // Item 3: trocar p/ perfil criança encerra cast VOD (título adulto
+  // não segue na TV) e cast Live de canal fora do Infantil. Canal
+  // Infantil resolvido continua — o modal recarrega a versão filtrada.
+  useEffect(() => {
+    if (activeProfile.kind !== "kids" || !castSessionUi.active) return;
+    const liveKidsSafe = castSessionUi.isLive
+      && activeLiveChannel
+      && resolveKidsLiveChannel(activeLiveChannel);
+    if (!liveKidsSafe) {
+      releasePlaybackLease("cast");
+      endCastSessionBestEffort();
+    }
+  }, [activeProfile.kind, castSessionUi.active, castSessionUi.isLive, activeLiveChannel, endCastSessionBestEffort]);
 
   const closeLiveChannel = useCallback(() => {
     if (document.fullscreenElement) {
@@ -675,6 +807,26 @@ export default function App() {
   const offlineLocalModeRef = useRef(false);
   offlineLocalModeRef.current = offlineLocalMode;
 
+  // Fonte ATUAL do VOD (item 18): a URL inicial não manda — episódio
+  // baixado que avança p/ streaming é streaming (lease "vod" vivo) e
+  // streaming que troca p/ download é arquivo local (download em
+  // uso, lease liberado). Sinais mantidos pelo player/navegação.
+  const [vodCurrentSource, setVodCurrentSource] = useState<"streaming" | "offline">("streaming");
+  useEffect(() => {
+    if (!playerModal.isOpen) return;
+    setVodCurrentSource(
+      isOfflinePlaybackUrl(playerModal.url) || playerModal.serverKey === "srv_download"
+        ? "offline" : "streaming",
+    );
+    const syncSource = () => {
+      if (hasPlaybackLeaseSession("vod")) setVodCurrentSource("streaming");
+      else if (getOfflinePlaybackInUse()) setVodCurrentSource("offline");
+    };
+    syncSource();
+    const timer = setInterval(syncSource, 1000);
+    return () => clearInterval(timer);
+  }, [playerModal.isOpen, playerModal.url, playerModal.serverKey, playerModal.tmdbId]);
+
   // Sem graça pós-vencimento (decisão do dono 2026-12-16): verificação
   // confirmada sem acesso (inclui vencer no meio da sessão) fecha o
   // player na hora e abre o paywall. Só 'unverified' (snapshot nunca
@@ -685,27 +837,63 @@ export default function App() {
     // Arquivo já baixado tocando local: nada é confiscado por plano
     // vencido/não confirmado offline (download feito continua
     // tocando — regra do download, distinta do corte do streaming).
-    if (isOfflinePlaybackUrl(playerModal.url)) return;
+    if (vodCurrentSource === "offline") return;
     const decision = playbackCutDecision({
       subscriptionLoading, isPremium, isTrialActive, isDevEnvironment, accessState,
     });
     if (decision === "keep") return;
     if (!currentUser) {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      endCastSessionBestEffort();
       return;
     }
     if (decision === "cut-now") {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      endCastSessionBestEffort();
       if (auth.currentUser?.uid === currentUser.uid) setIsPaywallOpen(true);
       return;
     }
     const waitUid = currentUser.uid;
     const waitTimer = window.setTimeout(() => {
       setPlayerModal((prev) => ({ ...prev, isOpen: false, partyCode: undefined }));
+      endCastSessionBestEffort();
       if (auth.currentUser?.uid === waitUid) setIsPaywallOpen(true);
     }, 60000);
     return () => window.clearTimeout(waitTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, playerModal.url, isDevEnvironment, currentUser, accessState]);
+  }, [subscriptionLoading, isPremium, isTrialActive, playerModal.isOpen, vodCurrentSource, isDevEnvironment, currentUser, accessState, endCastSessionBestEffort]);
+
+  // Item 3: mesmo corte p/ o cast (TV não escapa do vencimento, nem
+  // com Detalhes desmontados). Live cast também cai aqui e no corte
+  // do Live abaixo.
+  const castActiveRef = useRef(false);
+  castActiveRef.current = castSessionUi.active;
+  useEffect(() => {
+    if (!castSessionUi.active) return;
+    const decision = playbackCutDecision({
+      subscriptionLoading, isPremium, isTrialActive, isDevEnvironment, accessState,
+    });
+    if (decision === "keep") return;
+    const cutCast = () => {
+      releasePlaybackLease("cast");
+      endCastSessionBestEffort();
+    };
+    if (!currentUser) {
+      cutCast();
+      return;
+    }
+    if (decision === "cut-now") {
+      cutCast();
+      if (auth.currentUser?.uid === currentUser.uid) setIsPaywallOpen(true);
+      return;
+    }
+    const waitUid = currentUser.uid;
+    const waitTimer = window.setTimeout(() => {
+      if (!castActiveRef.current) return;
+      cutCast();
+      if (auth.currentUser?.uid === waitUid) setIsPaywallOpen(true);
+    }, 60000);
+    return () => window.clearTimeout(waitTimer);
+  }, [castSessionUi.active, subscriptionLoading, isPremium, isTrialActive, isDevEnvironment, currentUser, accessState, endCastSessionBestEffort]);
 
   // Aviso discreto do fim do teste de 30 min no VOD: faltando 5 e
   // 1 min, um por marco, sem pausar nem cobrir controles. Assinante
@@ -754,20 +942,40 @@ export default function App() {
     if (decision === "keep") return;
     if (!currentUser) {
       setActiveLiveChannel(null);
+      endCastSessionBestEffort();
       return;
     }
     if (decision === "cut-now") {
       setActiveLiveChannel(null);
+      endCastSessionBestEffort();
       if (auth.currentUser?.uid === currentUser.uid) setIsPaywallOpen(true);
       return;
     }
     const waitUid = currentUser.uid;
     const waitTimer = window.setTimeout(() => {
       setActiveLiveChannel(null);
+      endCastSessionBestEffort();
       if (auth.currentUser?.uid === waitUid) setIsPaywallOpen(true);
     }, 60000);
     return () => window.clearTimeout(waitTimer);
-  }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser, accessState]);
+  }, [subscriptionLoading, isPremium, isTrialActive, activeLiveChannel, isDevEnvironment, currentUser, accessState, endCastSessionBestEffort]);
+
+  // Sidecar offline (public/offline.html): escritor ÚNICO é o
+  // downloadService (formato com fileName commitado + classificação).
+  // O App só dispara a sincronização na troca de perfil/login; um
+  // segundo escritor aqui sobrescrevia o arquivo sem fileName.
+  const writeOfflineSidecar = useCallback(async (
+    _profile: { id: string; kind: string } | null,
+  ): Promise<void> => {
+    await syncOfflineSidecar();
+  }, []);
+
+  // Boot: reconcilia download interrompido/órfão e o sidecar sem
+  // depender de abrir a aba Downloads (itens 33/34).
+  useEffect(() => {
+    try { reconcileInterruptedDownloads(); } catch { /* best-effort */ }
+    void syncOfflineSidecar();
+  }, []);
 
   // Logout/troca de conta/revogação derrubam Live E VOD na hora:
   // listas/base somem, paywall não abre
@@ -787,6 +995,32 @@ export default function App() {
     setIsPaywallOpen(false);
     endCastSessionBestEffort();
   }, [endCastSessionBestEffort]);
+
+  // Item 34: logout/troca/revogação de verdade cancela downloads em
+  // voo e apaga blobs/registros (órfãos eternos da conta anterior).
+  // Boot offline SEM sessão nunca chama isto: o modo avião depende
+  // desses arquivos.
+  const clearDownloadsOnLogout = useCallback(() => {
+    setOfflinePlaybackInUse(null);
+    clearDownloadHistory();
+    try {
+      localStorage.removeItem("playinfinity_download_exclusions");
+      localStorage.removeItem(KIDS_DOWNLOAD_CERT_KEY);
+    } catch { /* storage bloqueado */ }
+    void writeOfflineSidecar(null);
+  }, [writeOfflineSidecar]);
+
+  // Sidecar acompanha perfil ativo e downloads (troca de perfil é o
+  // momento crítico p/ a página offline escopar kids certo).
+  useEffect(() => {
+    if (!currentUser && !offlineLocalMode) return;
+    const write = () => void writeOfflineSidecar({
+      id: activeProfile.id, kind: activeProfile.kind,
+    });
+    write();
+    window.addEventListener("playinfinity:downloads_updated", write);
+    return () => window.removeEventListener("playinfinity:downloads_updated", write);
+  }, [activeProfile.id, activeProfile.kind, currentUser, offlineLocalMode, writeOfflineSidecar]);
 
   // Fechar o VOD (X/loading) encerra o cast dele, limpa a sala e
   // libera a tela (outro aparelho pode tocar em seguida).
@@ -971,9 +1205,13 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       clearTimeout(authTimeout);
       const accountChanged = previousUid !== null && previousUid !== (user?.uid ?? null);
+      const hadSessionThisRun = previousUid !== null;
       previousUid = user?.uid ?? null;
+      // Item 34: só logout/troca com sessão nesta execução apaga
+      // downloads; boot sem sessão (modo avião) preserva.
       if (!user || accountChanged) {
         teardownPlaybackForAccountChange();
+        if (hadSessionThisRun) clearDownloadsOnLogout();
       }
       if (accountChanged && user) {
         // Troca direta: limpa o local da conta anterior antes de
@@ -1032,7 +1270,7 @@ export default function App() {
       clearTimeout(authTimeout);
       unsubscribe();
     };
-  }, [teardownPlaybackForAccountChange]);
+  }, [teardownPlaybackForAccountChange, clearDownloadsOnLogout]);
 
   // Mantém o token FCM atualizado no Firestore quando o FCM o rotaciona (app nativo Android)
   useEffect(() => setupFcmTokenRefreshListener(), []);
@@ -1182,6 +1420,7 @@ export default function App() {
         // se ele falhar, nada segue tocando p/ conta revogada.
         teardownPlaybackForAccountChange();
         setCurrentUser(null);
+        clearDownloadsOnLogout();
         setActiveProfile(getActiveProfile());
         setViewState({ type: 'home' });
         setUserDisplayName("");
@@ -1271,7 +1510,7 @@ export default function App() {
       isSubscribed = false;
       unsubscribeUserDoc();
     };
-  }, [currentUser, userDocEpoch, teardownPlaybackForAccountChange]);
+  }, [currentUser, userDocEpoch, teardownPlaybackForAccountChange, clearDownloadsOnLogout]);
 
   const userInitial = (activeProfile.id !== DEFAULT_PROFILE_ID
     ? activeProfile.name
@@ -1520,6 +1759,10 @@ export default function App() {
     mediaType?: 'movie' | 'series';
     tmdbId?: number;
     isAnime?: boolean;
+    season?: number;
+    episode?: number;
+    /** Abertura de arquivo baixado (blob/local): prova registrada vale. */
+    isOfflineDownload?: boolean;
   }): Promise<boolean> => {
     if (!kidsLiveRef.current) return true;
     const catalogItem = input.tmdbId
@@ -1555,7 +1798,43 @@ export default function App() {
       showKidsBlockedNotice(input.title);
       return false;
     }
-    if (initialGate === "allowed") return true;
+    // Download próprio do kids: registro p/ prova offline e leitura
+    // da prova já registrada (item 19).
+    const ownDownload = input.tmdbId && input.mediaType
+      ? getDownloadHistory().find((d) =>
+          d.id === downloadIdForPlayback({
+            tmdbId: input.tmdbId as number, type: input.mediaType as 'movie' | 'series',
+            season: input.season, episode: input.episode,
+          })
+          && d.profileId === readActiveProfileId()
+          && d.hasOfflineBlob)
+        || getDownloadHistory().find((d) =>
+          Number(d.tmdbId) === Number(input.tmdbId)
+          && d.type === input.mediaType
+          && d.profileId === readActiveProfileId()
+          && d.hasOfflineBlob)
+      : undefined;
+    if (initialGate === "allowed") {
+      if (ownDownload && catalogCertification) {
+        rememberKidsDownloadCert(ownDownload.id, catalogCertification, readActiveProfileId());
+      }
+      return true;
+    }
+    // Pending + download próprio com classificação provada no
+    // registro: toca em modo avião sem esperar TMDB (o openPlayer
+    // resolve a cópia local depois do gate). Sem prova, segue
+    // pending/bloqueado como antes.
+    if (ownDownload) {
+      const registered = readKidsDownloadCerts()[ownDownload.id];
+      if (kidsDownloadProofAllows({
+        downloadProfileId: ownDownload.profileId,
+        activeProfileId: readActiveProfileId(),
+        registeredProfileId: registered?.profileId,
+        registeredCertificationAge: certificationAge(registered?.certification),
+      }) && allowedBy(registered?.certification || null, null)) {
+        return true;
+      }
+    }
     // pending: classificação incógnita — espera o TMDB como Detalhes.
     if (!input.tmdbId) {
       showKidsBlockedNotice(input.title);
@@ -1582,6 +1861,9 @@ export default function App() {
       showKidsBlockedNotice(input.title);
       return false;
     }
+    if (ownDownload && certification) {
+      rememberKidsDownloadCert(ownDownload.id, certification, readActiveProfileId());
+    }
     return true;
   }, [showKidsBlockedNotice]);
 
@@ -1606,7 +1888,10 @@ export default function App() {
   ): Promise<boolean> => {
     // Gate kids antes de tudo (nem paywall p/ título barrado).
     const kidsCheckedAtStart = kidsLiveRef.current;
-    if (!(await ensureKidsCanPlay({ title, mediaType, tmdbId, isAnime }))) {
+    if (!(await ensureKidsCanPlay({
+      title, mediaType, tmdbId, isAnime, season, episode,
+      isOfflineDownload: isOfflinePlaybackUrl(url) || serverKey === "srv_download",
+    }))) {
       return false;
     }
     const {
@@ -1774,6 +2059,8 @@ export default function App() {
     if (kidsLiveRef.current && !kidsCheckedAtStart) {
       if (!(await ensureKidsCanPlay({
         title, mediaType: resolvedMediaType, tmdbId, isAnime,
+        season: resolvedSeason, episode: resolvedEpisode,
+        isOfflineDownload: isOfflinePlaybackUrl(resolvedUrl),
       }))) {
         setOfflinePlaybackInUse(null);
         return false;
@@ -1996,6 +2283,88 @@ export default function App() {
       }
     })();
   }, [currentUser, openPlayer]);
+
+  // Deep link do QR de cast (?cast=1&type=... — item 7): a TV abre o
+  // link, loga e cai no CONTEÚDO, não na home. Consumo só após login
+  // e sempre pelos gates centrais (openPlayer: kids/plano/telas;
+  // openLiveChannel: kids/plano/telas) — nunca autoplay sem gate.
+  const castLinkConsumedRef = useRef(false);
+  useEffect(() => {
+    if ((!currentUser && !isDevEnvironment) || castLinkConsumedRef.current) return;
+    const link = parseCastDeepLink(window.location.search);
+    if (!link) return;
+    castLinkConsumedRef.current = true;
+    const stripParams = () => {
+      try {
+        const url = new URL(window.location.href);
+        for (const key of ["cast", "type", "tmdb", "season", "episode", "channel", "title"]) {
+          url.searchParams.delete(key);
+        }
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      } catch { /* consumo já marcado */ }
+    };
+    void (async () => {
+      try {
+        if (link.kind === "live") {
+          const catalogue = await fetchLiveCatalogue().catch(() => [] as LiveChannel[]);
+          const normalize = (value: string) => value.trim().toLowerCase();
+          const channel = catalogue.find((c) => c.id === link.liveChannelId)
+            || (link.title
+              ? catalogue.find((c) => normalize(c.name) === normalize(link.title as string))
+              : undefined);
+          stripParams();
+          if (channel) {
+            const official = { ...channel, isOfficial: true, officialServers: channel.servers };
+            const accepted = openLiveChannel(official, catalogue.map((c) => ({ ...c, isOfficial: true, officialServers: c.servers })));
+            if (!accepted) navigateTo({ type: 'live-tv' });
+          } else {
+            navigateTo({ type: 'live-tv' });
+          }
+          return;
+        }
+        const mediaType = link.kind === "series" ? "series" : "movie";
+        const catalogItem = getAllCatalogItems().find((item) =>
+          Number(item.tmdbId || item.id) === link.tmdbId && item.type === mediaType);
+        let title = link.title || catalogItem?.title || "";
+        let posterUrl = catalogItem?.posterUrl || catalogItem?.imageUrl;
+        let backdropUrl = catalogItem?.backdropUrl;
+        if (!title && link.tmdbId) {
+          const details: any = await getDetails(link.tmdbId, mediaType === "series" ? "tv" : "movie")
+            .catch(() => null);
+          title = details?.title || details?.name || "";
+          posterUrl = posterUrl || formatImageUrl(details?.poster_path, "w500");
+          backdropUrl = backdropUrl || formatImageUrl(details?.backdrop_path, "w1280");
+        }
+        stripParams();
+        if (!title || !link.tmdbId) {
+          if (link.tmdbId) navigateToDetails(link.tmdbId, catalogItem);
+          return;
+        }
+        await openPlayer(
+          title,
+          mediaType === "series"
+            ? `https://v1.watchplay.shop/tvshow/${link.tmdbId}/${link.season || 1}/${link.episode || 1}`
+            : `https://v1.watchplay.shop/movie/${link.tmdbId}`,
+          mediaType,
+          link.tmdbId,
+          (catalogItem as any)?.imdbId,
+          link.season,
+          link.episode,
+          undefined,
+          undefined,
+          undefined,
+          false,
+          posterUrl,
+          backdropUrl,
+          posterUrl,
+          Boolean((catalogItem as any)?.isAnime),
+          undefined,
+        );
+      } catch {
+        stripParams();
+      }
+    })();
+  }, [currentUser, isDevEnvironment, openPlayer, openLiveChannel, navigateTo, navigateToDetails]);
 
   if (!isAuthInitialized) {
     return (
@@ -2295,6 +2664,7 @@ export default function App() {
           onItemClick={navigateToDetails}
           onPlay={openPlayer}
           onNavigateToCalendar={handleNavigateToCalendar}
+          onRequirePlan={() => openPaywallRef.current()}
         />
       ) : viewState.type === 'provider' && viewState.id ? (
         <ProviderPage provider={viewState.id} onBack={handleBack} onItemClick={navigateToDetails} onPlay={openPlayer} />
@@ -2497,6 +2867,28 @@ export default function App() {
           onDismiss={handleScreenLimitDismiss}
         />
       )}
+      {/* Erro/aviso de legenda do cast (itens 5/6): visível mesmo fora
+          dos Detalhes/Live; dispensar não encerra a sessão. */}
+      {(castSessionUi.error || castSessionUi.subtitleWarning)
+        && castNoticeDismissed !== (castSessionUi.error || castSessionUi.subtitleWarning) && (
+        <div
+          role="alert"
+          className="pi-site-content-in fixed bottom-[calc(var(--pi-safe-bottom)+6rem)] lg:bottom-8 left-1/2 -translate-x-1/2 z-[100002] w-[94%] max-w-md rounded-2xl bg-black/92 border border-amber-500/50 px-4 py-3 shadow-2xl backdrop-blur-md flex items-start gap-3"
+        >
+          <p className="flex-1 text-sm leading-relaxed text-amber-200">
+            {castSessionUi.error || castSessionUi.subtitleWarning}
+          </p>
+          <button
+            type="button"
+            onClick={() => setCastNoticeDismissed(
+              castSessionUi.error || castSessionUi.subtitleWarning || "",
+            )}
+            className="shrink-0 min-h-[36px] px-2 text-sm font-bold text-white cursor-pointer"
+          >
+            OK
+          </button>
+        </div>
+      )}
       {kidsBlockedNotice && (
         <div
           role="alert"
@@ -2559,6 +2951,10 @@ export default function App() {
             allChannels={liveChannelsList}
             onClose={closeLiveChannel}
             onSelectChannel={(newChan) => {
+              // Item 40: mesmo canal não reinicia (gaveta já trata;
+              // voz/zap que caírem aqui também).
+              if (activeLiveChannelRef.current?.id === newChan.id
+                && !kidsLiveRef.current) return true;
               if (kidsLiveRef.current && !isLiveChannelAllowedForKids(newChan)) return false;
               // Kids troca p/ versão filtrada (só oficiais); sem prova, recusa.
               const effectiveChannel = kidsLiveRef.current

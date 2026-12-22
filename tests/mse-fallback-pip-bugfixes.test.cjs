@@ -244,9 +244,21 @@ test('VideoPlayerModal e PiP: registro único do plugin PiP e retry sem limpar f
     /Possível expiração de token pós-pausa[\s\S]{0,240}handleServerSwitch\(selectedServerKey,\s*true\)/,
     'Retry do mesmo servidor em handleSilentFallback deve passar automatic=true'
   );
+  // Retry nao volta p/ quem falhou nesta cascata (tentados+exhausted)
+  // e unavailable ranqueia por ultimo (item 12).
   assert.match(
     modal,
-    /playbackHealthState\(retryHealth,\s*s\.key\)\s*!==\s*['"]unavailable['"]/,
-    'Botão Tentar novamente deve evitar servidor marcado como unavailable'
+    /const failedKeys = new Set<string>\(\[\s*\n\s*\.\.\.fallbackAttemptsRef\.current,/,
+    'Botão Tentar novamente exclui servidores ja tentados'
+  );
+  assert.match(
+    modal,
+    /!failedKeys\.has\(srv\.key\) &&\s*\n\s*serverContentEvidence\(srv\.key, retryHints, retryHealth\) !== 'absent'/,
+    'Retry so considera nao-falhados com conteudo nao-ausente'
+  );
+  assert.match(
+    modal,
+    /playbackHealthState\(retryHealth, key\) === 'unavailable' \? 3 : 2/,
+    'unavailable e o ultimo no ranking do retry'
   );
 });

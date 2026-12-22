@@ -472,9 +472,14 @@ test('gate Live e cast Detalhes; trailer sem lease', () => {
   assert.match(app, /acquirePlaybackLease\("live", "live"/);
   const details = read('src/pages/DetailsPage.tsx');
   assert.match(details, /acquirePlaybackLease\("cast", "cast"/);
-  // Cast só abre pelo gate (nenhum setCastUrl direto fora dele).
-  const directOpens = details.match(/setCastUrl\(/g) || [];
-  assert.equal(directOpens.length, 2, 'setCastUrl só no gate e no fechar');
+  // Cast só abre pelo gate: setCastUrl(url) uma unica vez; os outros
+  // dois sao fechar (onClose) e fechar seletor ao trocar p/ kids fora
+  // do gate (item 3 — nao nasce cast adulto p/ crianca).
+  assert.equal((details.match(/setCastUrl\(url\)/g) || []).length, 1,
+    'abertura so pelo gate com lease');
+  assert.equal((details.match(/setCastUrl\(null\)/g) || []).length, 2,
+    'fechar + troca p/ kids');
+  assert.match(details, /kidsProfile && kidsGate !== "allowed" && castUrl && !castStartedRef\.current[\s\S]{0,200}setCastUrl\(null\);/);
   // Trailer não adquire lease.
   assert.doesNotMatch(details, /trailer[\s\S]{0,200}acquirePlaybackLease/i);
 });

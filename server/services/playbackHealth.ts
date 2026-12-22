@@ -47,15 +47,36 @@ export function shouldCachePlaybackHealth(result: Omit<PlaybackHealthResult, 'ch
   return result.reason !== 'timeout' && result.reason !== 'busy';
 }
 
+/**
+ * Classifica um rótulo de áudio (lang VIP / MyPlayerAudio do Watch).
+ * Tag sem prova é estado falso: "português" genérico, "pt" sozinho e
+ * pt-PT NÃO provam dublagem PT-BR — viram unknown (prioridade entre
+ * dublado e legendado, sem tag), nunca dub. Dub só com prova explícita
+ * (dublado/dub/nacional/pt-br/português brasileiro); "PT-BR legendado"
+ * é legenda PT-BR sobre áudio original = leg, e dual "dublado/legendado"
+ * tem dublado disponível = dub.
+ */
+export function classifyAudioLabel(label: unknown): PlaybackHealthAudio {
+  const value = String(label || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!value) return 'unknown';
+  const dubbed = /dublad|\bdub\b/.test(value);
+  const ptBr = /pt[-_ ]?br|portugues brasileiro|portugues \(brasil\)|\bbrasileiro\b|\bbrazil/.test(value);
+  const portugal = /pt[-_ ]?pt|portugal|portugues europeu/.test(value);
+  const leg = /legendad|\bleg\b|\bsub\b|original|ingles|english|\ben\b|espanhol|spanish|\bes\b/.test(value);
+  if (dubbed && leg) return 'dub';
+  if (leg) return 'leg';
+  if (dubbed || /\bnacional\b/.test(value)) return portugal && !ptBr ? 'unknown' : 'dub';
+  if (ptBr) return 'dub';
+  return 'unknown';
+}
+
 /** Classifica o lang de uma opção VIP (A1): dub só com prova PT-BR. */
 export function classifyVipLang(lang: unknown): PlaybackHealthAudio {
-  const value = String(lang || '').trim().toLowerCase();
-  if (!value) return 'unknown';
-  if (/pt[-_ ]?br|portugu|dublad|nacional|\bdub\b/.test(value)) return 'dub';
-  if (/legendad|\bleg\b|\bsub\b|original|ingl|english|\ben\b|espanhol|spanish|\bes\b|audio original/.test(value)) return 'leg';
-  // "pt" sozinho no Ajax do VIP é a faixa portuguesa (dublada no catálogo).
-  if (value === 'pt' || value.startsWith('pt-') || value.startsWith('pt_')) return 'dub';
-  return 'unknown';
+  return classifyAudioLabel(lang);
 }
 
 export interface PlayerflixOptionLike {
@@ -97,10 +118,9 @@ export function selectPlayerflixOptions<T extends PlayerflixOptionLike>(
 export function watchAudioFromHtml(html: string): PlaybackHealthAudio {
   const match = String(html || '').match(/MyPlayerAudio\s*=\s*["']([^"']+)["']/i);
   if (!match) return 'unknown';
-  const value = match[1].trim().toLowerCase();
-  if (/dublad|portugu|pt[-_ ]?br|nacional/.test(value)) return 'dub';
-  if (/legendad|ingl|english|original/.test(value)) return 'leg';
-  return 'unknown';
+  // Mesmo critério do VIP: "Português"/pt-PT genérico não vira tag
+  // Dublado PT-BR sem prova.
+  return classifyAudioLabel(match[1]);
 }
 
 /** Áudio provado no HTML do VIP (marcador emitido pela rota myembed). */
@@ -123,8 +143,14 @@ export function isWatchLegendadoHtml(html: string): boolean {
 export function selectWatchPlayerChoice(
   options: Array<{ href: string; text: string }>,
 ): string | null {
-  const dubbed = options.find(o => /dublado|pt-br|nacional|portugu/i.test(o.text));
+  // Dublado provado primeiro; português genérico/pt-PT é só preferência
+  // de escolha (sem tag de dublado), nunca vence dublado explícito que
+  // venha depois na lista.
+  const dubbed = options.find(o => classifyAudioLabel(o.text) === 'dub');
   if (dubbed) return dubbed.href;
+  const portuguese = options.find(o =>
+    /portugu|pt[-_ ]?pt|\bpt\b/i.test(o.text) && classifyAudioLabel(o.text) !== 'leg');
+  if (portuguese) return portuguese.href;
   const unmarked = options.find(o => !/legendado|ingl[eê]s|english|original|\bleg\b|\bsub\b/i.test(o.text));
   return unmarked ? unmarked.href : null;
 }

@@ -60,6 +60,13 @@ function runOfflinePage(files) {
   };
   const sandbox = {
     console, Promise,
+    // Perfil adulto conhecido: sem metadados a pagina pergunta
+    // adulto/crianca ANTES de listar qualquer titulo (item 20).
+    localStorage: {
+      getItem: (key) => key === 'playinfinity_profiles_v1'
+        ? JSON.stringify({ profiles: [{ id: 'adulto', kind: 'adult' }], activeId: 'adulto' })
+        : null,
+    },
     document: {
       getElementById: (id) => els[id],
       createElement: (tag) => makeEl(tag),
@@ -136,19 +143,23 @@ test('offline.html: filme casa legenda; episódio sem legenda toca sem track', a
     'sem legenda do episódio: nenhum track (não vaza a do filme)');
 });
 
-test('offline.html: dedup de gerações vale a mais nova (vídeo e legenda)', async () => {
+test('offline.html: dedup prefere válida/maior — parcial novo não esconde (vídeo e legenda)', async () => {
   const { els, buttons } = await listButtons([
-    epVideo(2, '1-velha', 100), epVideo(2, '2-nova', 500),
-    epSub(2, '2-nova', 500), epSub(2, '1-velha', 100),
+    // Válida completa antiga x parcial novo menor (app morto no meio
+    // do re-download): a mais nova NÃO vence no automático (item 20).
+    epVideo(2, '1-valida', 100),
+    epVideo(2, '2-parcial', 500, { size: 120_000_000, uri: 'file:///data/tv_123_1_2.g2-parcial.mp4' }),
+    epSub(2, '2-parcial', 500, { size: 9_000, uri: 'file:///data/tv_123_1_2_subtitle.g2-parcial.vtt' }),
+    epSub(2, '1-valida', 100),
     // Re-download com qualidade diferente no nome: mesmo episódio, 1 item.
     { name: 'tv_123_1_2_Serie.Boa.S01E02.720p.Dublado.g3-xxx.mp4', size: 300_000_000, mtime: 400, uri: 'file:///data/720.mp4' },
   ]);
   assert.equal(buttons.length, 1, 'um item por episódio');
   buttons[0].click();
   await flush(); await flush();
-  assert.match(els.player.src, /g2-nova/, 'vídeo da geração mais nova');
+  assert.match(els.player.src, /g1-valida/, 'vídeo válido/maior, não o parcial mais novo');
   const track = els.player.children.find((c) => c.tag === 'track');
-  assert.match(track.src, /g2-nova/, 'legenda da geração mais nova, não a 1ª do readdir');
+  assert.match(track.src, /g1-valida/, 'legenda válida/maior, não a parcial mais nova');
 });
 
 test('offline.html: sem uri no readdir resolve vídeo e legenda via getUri', async () => {

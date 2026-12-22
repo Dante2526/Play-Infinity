@@ -3,10 +3,15 @@ import { isDeadFcmTokenError } from "./pushPayload";
 import { probeLiveStreamUrl } from "../routes/iptv";
 import {
   probeChannelServers,
+  probeLivePlaylistUrl,
+  reclassifySignalResult,
   channelSourceInfo,
   hasResolverNegativeCache,
+  type LiveProbeServer,
   type SignalResult,
 } from "./liveChannelProbe";
+import { probeEmbedPlayer } from "./embedPlayerProxy";
+import { isPrivateOrLocalHost } from "../utils/helpers";
 import {
   groupChannelAlerts,
   sentinelBadge,
@@ -25,7 +30,13 @@ import {
 import { getEncontreiResolverStatus } from "./encontreiResolver";
 import { getVizerCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
-import { INITIAL_LIVE_CHANNELS, isLiveChannelBlocked } from "../../src/data/liveChannels";
+import {
+  INITIAL_LIVE_CHANNELS,
+  isLiveChannelBlocked,
+  mergeCustomLiveServers,
+  liveChannelIdentityKey,
+  liveChannelNameFromExternalId,
+} from "../../src/data/liveChannels";
 import { getPublicLiveChannels } from './externalCatalog';
 import {
   getPlayHealthStatus,
@@ -43,10 +54,17 @@ import {
  * Guardião Byte / Sentinela — letras A–F do plano:
  *  A. Alertas de canal agrupados por fonte/base no painel (alertGroups +
  *     badge com canais/grupos), em vez de 70+ itens individuais.
- *  B. Probe justo (liveChannelProbe/iptv): sem hairpin, timeout em tudo,
- *     403/timeout/stale = inconclusivo, re-sondagem de fontes com cache
- *     negativo de 45s só após 52s, e janela do breaker de fonte (30 min)
- *     não confirma nem perpetua queda.
+ *  B. Probe justo (liveChannelProbe/iptv): sonda a mesma forma que o
+ *     cliente toca — servidores efetivos = custom mesclado com o
+ *     catálogo fresco (mergeCustomLiveServers, incl. custom sob id
+ *     pré-rename), externo com proxy/referer/UA pelo live-stream-proxy,
+ *     embed vivo conta como online, online exige segmento recente —
+ *     sem hairpin, timeout em tudo, 401/403/408/429/500/502/503/504 e
+ *     rede transitória = inconclusivo (nunca morte/remoção; exceção é
+ *     o 502 agregado do resolver local, ver liveChannelProbe),
+ *     re-sondagem de fontes com cache negativo de 45s só após 52s
+ *     (re-resolvendo catálogo/custom frescos), e janela do breaker de
+ *     fonte (30 min) não confirma nem perpetua queda.
  *  C. Anti-fantasma: alerta inconclusivo/sem titular/pausado expira,
  *     detectedAt original é preservado, isProbing tem teto (watchdog).
  *  D. Instância: estado compartilhado via Firestore — a secundária serve o
@@ -1128,7 +1146,99 @@ export async function reportDeadSourceDegradationToByte(
 interface ChannelRef {
   id: string;
   name: string;
-  servers: { url: string; isEmbed?: boolean }[];
+  servers: LiveProbeServer[];
+}
+
+type CustomServersMap = Record<string, LiveProbeServer[]>;
+
+/**
+ * Servidores EFETIVOS do canal — a mesma lista que o cliente toca:
+ * custom do admin mesclado com o catálogo fresco via
+ * mergeCustomLiveServers (URL/token/headers novos do catálogo vencem
+ * a cópia salva; edição de verdade é preservada), incluindo custom
+ * gravado sob id pré-rename (identidade do nome). Sondar a cópia
+ * custom crua acusava morte de canal vivo com token girado.
+ * Espelho de mergeChannelsWithSettings (src/services/liveChannelService.ts).
+ */
+function effectiveLiveServers(
+  ch: { id: string; name: string; servers?: LiveProbeServer[] },
+  customServersMap: CustomServersMap
+): LiveProbeServer[] {
+  let custom =
+    customServersMap[ch.id] && customServersMap[ch.id].length > 0
+      ? customServersMap[ch.id]
+      : undefined;
+  if (!custom) {
+    const identityKey = liveChannelIdentityKey(ch.name);
+    if (identityKey) {
+      for (const [customId, servers] of Object.entries(customServersMap)) {
+        if (!servers || servers.length === 0) continue;
+        const name = liveChannelNameFromExternalId(customId);
+        if (name && liveChannelIdentityKey(name) === identityKey) {
+          custom = servers;
+          break;
+        }
+      }
+    }
+  }
+  if (!custom || custom.length === 0) return ch.servers || [];
+  return mergeCustomLiveServers(
+    (ch.servers || []).map((s) => ({ ...s, name: s.name || "" })),
+    custom.map((s) => ({ ...s, name: s.name || "" }))
+  );
+}
+
+/**
+ * Sonda de embed na forma do cliente (/api/embed-player): vivo conta
+ * como online; negado pela allowlist ou inalcanzável é inconclusivo
+ * (snapshot MinhaTela/allowlist pode oscilar — nunca remover por
+ * isso); página buscada sem player é a única prova conclusiva contra.
+ */
+async function probeEmbedSignal(url: string): Promise<SignalResult> {
+  const result = await probeEmbedPlayer(url);
+  if (result.alive) return { online: true, statusCode: 200 };
+  if (result.status === "ok") {
+    return { online: false, statusCode: 200, error: "Embed sem player (página buscada, stub)" };
+  }
+  return {
+    online: false,
+    inconclusive: true,
+    reason: result.status === "denied" ? "embed-denied" : "embed-unreachable",
+    statusCode: result.status === "denied" ? 403 : 0,
+    error: `Embed ${result.status} (inconclusivo)`,
+  };
+}
+
+const probeChannelOptions = { probeEmbed: probeEmbedSignal };
+
+/**
+ * Sonda composta do Byte:
+ *  - Xtream (/api/iptv/): probeLiveStreamUrl preserva a detecção de
+ *    queda do provedor; se ele diz online, a forma do cliente (rota
+ *    local → proxy assinado) ainda precisa provar segmento recente.
+ *  - DASH (/api/bolodechocolate): probeLiveStreamUrl confere o MPD;
+ *    segmento DASH não é sondado (template/timeline) — status
+ *    transitório é reclassificado como inconclusivo.
+ *  - Resto (direto/proxy resolvido): playlist + segmento recente.
+ */
+async function probeByteSignal(url: string, timeoutMs: number): Promise<SignalResult> {
+  if (url.startsWith("/api/iptv/")) {
+    const startedAt = Date.now();
+    const base = reclassifySignalResult(await probeLiveStreamUrl(url, timeoutMs));
+    if (!base.online) return base;
+    // Orçamento total limitado: a prova de segmento usa o que sobrou
+    // do orçamento (mínimo de 3s), não um segundo orçamento inteiro.
+    const remainingMs = Math.max(3_000, timeoutMs - (Date.now() - startedAt));
+    return probeLivePlaylistUrl(url, remainingMs, {
+      isHostAllowed: async (hostname) => !(await isPrivateOrLocalHost(hostname)),
+    });
+  }
+  if (url.startsWith("/api/bolodechocolate")) {
+    return reclassifySignalResult(await probeLiveStreamUrl(url, timeoutMs));
+  }
+  return probeLivePlaylistUrl(url, timeoutMs, {
+    isHostAllowed: async (hostname) => !(await isPrivateOrLocalHost(hostname)),
+  });
 }
 
 function setSuspect(
@@ -1364,16 +1474,15 @@ async function executeChannelRemoval(
  * bateria); canal já oculto/removido não entra.
  */
 function sourceTotalsOf(
-  channels: Array<{ id: string; servers?: Array<{ url: string; isEmbed?: boolean }> }>,
-  customServersMap: Record<string, Array<{ name: string; url: string }>> = {}
+  channels: Array<{ id: string; name: string; servers?: LiveProbeServer[] }>,
+  customServersMap: CustomServersMap = {}
 ): Record<string, number> {
   const totals: Record<string, number> = {};
   for (const ch of channels) {
-    const servers =
-      customServersMap[ch.id] && customServersMap[ch.id].length > 0
-        ? customServersMap[ch.id]
-        : ch.servers || [];
-    const key = channelSourceInfo(servers).key;
+    // Mesma lista efetiva que a bateria sonda e o cliente toca: a
+    // fonte do denominador anti-catástrofe não pode divergir da fonte
+    // do alerta (custom cru mudava o titular e furava a guarda).
+    const key = channelSourceInfo(effectiveLiveServers(ch, customServersMap)).key;
     totals[key] = (totals[key] || 0) + 1;
   }
   return totals;
@@ -1393,7 +1502,7 @@ function sourceTotalsOf(
 async function currentSourceTotals(): Promise<Record<string, number>> {
   const db = getAdminDb();
   let blockedIds: string[] = [];
-  let customServersMap: Record<string, Array<{ name: string; url: string }>> = {};
+  let customServersMap: CustomServersMap = {};
   if (db) {
     try {
       const snap = await db.collection("system_settings").doc("live_channels").get();
@@ -1465,8 +1574,8 @@ function autoRemovalSelection(sourceTotals: Record<string, number>, freshSince?:
 const REPROBE_CONCURRENCY = 6;
 const REPROBE_DEADLINE_MS = 120_000;
 async function reprobePersistedConfirmed(opts: {
-  channels: Array<{ id: string; name: string; servers?: Array<{ url: string; isEmbed?: boolean }> }>;
-  customServersMap: Record<string, Array<{ name: string; url: string }>>;
+  channels: Array<{ id: string; name: string; servers?: LiveProbeServer[] }>;
+  customServersMap: CustomServersMap;
   sourceTotals: Record<string, number>;
   recovered: RecoveredChannel[];
 }): Promise<number> {
@@ -1488,12 +1597,9 @@ async function reprobePersistedConfirmed(opts: {
         if (!target) break;
         const ch = byId.get(target.channelId);
         if (!ch) continue;
-        const servers =
-          opts.customServersMap[ch.id] && opts.customServersMap[ch.id].length > 0
-            ? opts.customServersMap[ch.id]
-            : ch.servers || [];
-        if (!servers.some((s) => s.url && !s.isEmbed)) continue;
-        const res = await probeChannelServers(servers, probeLiveStreamUrl, false);
+        const servers = effectiveLiveServers(ch, opts.customServersMap);
+        if (!servers.some((s) => s.url)) continue;
+        const res = await probeChannelServers(servers, probeByteSignal, false, probeChannelOptions);
         probed++;
         if (res.providerDown || res.inconclusive || res.unknown) {
           // Sem prova fresca de morte: não remove nesta rodada.
@@ -1878,22 +1984,66 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
   probingStartedAt = Date.now();
   const recovered: RecoveredChannel[] = [];
   try {
+    // Re-resolve catálogo + custom FRESCOS: a cópia capturada na
+    // bateria pode ter token/URL girados nos 52s de espera (sync do
+    // catálogo ou edição do admin) — sondar a cópia velha confirmava
+    // morte de canal que o cliente já toca pela URL nova. Falha de
+    // leitura mantém a cópia da bateria (não inventa resultado).
+    let freshById: Map<string, ChannelRef> | null = null;
+    try {
+      const db = getAdminDb();
+      if (!db) throw new Error("Firebase Admin não inicializado (db = null)");
+      let blockedIds: string[] = [];
+      let customServersMap: CustomServersMap = {};
+      const snap = await db.collection("system_settings").doc("live_channels").get();
+      if (snap.exists) {
+        const data = snap.data();
+        if (Array.isArray(data?.blockedChannelIds)) blockedIds = data.blockedChannelIds;
+        if (data?.customServers && typeof data.customServers === "object") {
+          customServersMap = data.customServers;
+        }
+      }
+      freshById = new Map(
+        getPublicLiveChannels()
+          .filter((ch) => !isLiveChannelBlocked(ch, blockedIds))
+          .map((ch) => [
+            ch.id,
+            { id: ch.id, name: ch.name, servers: effectiveLiveServers(ch, customServersMap) },
+          ])
+      );
+    } catch (err: any) {
+      console.warn("[AdminSentinel] Re-sondagem diferida sem catálogo fresco:", err?.message || err);
+    }
     const queue = [...items];
     await Promise.all(
       Array.from({ length: Math.min(3, queue.length) }, async () => {
         while (queue.length > 0) {
           const item = queue.shift();
           if (!item) break;
-          const res = await probeChannelServers(item.ch.servers, probeLiveStreamUrl, false);
+          const fresh = freshById?.get(item.ch.id);
+          if (freshById && !fresh) {
+            // Canal saiu do catálogo ou foi ocultado desde a bateria:
+            // episódio encerra, sem sondar cópia fantasma.
+            applyChannelOutcome(
+              item.ch,
+              { online: false, unknown: true, statusCode: 0, error: "Canal fora do catálogo fresco" },
+              "auto",
+              Date.now(),
+              recovered
+            );
+            continue;
+          }
+          const ch = fresh || item.ch;
+          const res = await probeChannelServers(ch.servers, probeByteSignal, false, probeChannelOptions);
           if (res.providerDown) {
-            lastConclusiveDeadAt.delete(`channel:${item.ch.id}`);
-            console.log(`[AdminSentinel] Re-sondagem de ${item.ch.name}: provedor indisponível (inconclusivo).`);
+            lastConclusiveDeadAt.delete(`channel:${ch.id}`);
+            console.log(`[AdminSentinel] Re-sondagem de ${ch.name}: provedor indisponível (inconclusivo).`);
             continue;
           }
           if (res.online) {
-            console.log(`[AdminSentinel] Canal ${item.ch.name} recuperado na re-sondagem fora do cache negativo (falso alarme evitado).`);
+            console.log(`[AdminSentinel] Canal ${ch.name} recuperado na re-sondagem fora do cache negativo (falso alarme evitado).`);
           }
-          applyChannelOutcome(item.ch, res, "auto", Date.now(), recovered);
+          applyChannelOutcome(ch, res, "auto", Date.now(), recovered);
         }
       })
     );
@@ -1954,7 +2104,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     // 1. VERIFICAÇÃO DE CANAIS DE TV AO VIVO
     // =========================================================================
     let blockedIds: string[] = [];
-    let customServersMap: Record<string, Array<{ name: string; url: string }>> = {};
+    let customServersMap: CustomServersMap = {};
     let blockedIdsLoaded = false;
     let blockedIdsError: string | null = null;
 
@@ -2055,16 +2205,16 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
             const ch = queue.shift();
             if (!ch) break;
 
-            const servers =
-              customServersMap[ch.id] && customServersMap[ch.id].length > 0
-                ? customServersMap[ch.id]
-                : ch.servers;
+            // Lista efetiva = a que o cliente toca (custom mesclado
+            // com catálogo fresco), nunca a cópia custom crua.
+            const servers = effectiveLiveServers(ch, customServersMap);
             const ref: ChannelRef = { id: ch.id, name: ch.name, servers };
             const alertId = `channel:${ch.id}`;
 
-            // Sem titular sondável: encerra episódio (anti-fantasma) em vez
-            // de deixar alerta órfão — antes era um `continue` silencioso.
-            if (!servers || !servers.some((s) => s.url && !(s as any).isEmbed)) {
+            // Sem alternativa sondável (nem embed): encerra episódio
+            // (anti-fantasma) em vez de deixar alerta órfão — antes era
+            // um `continue` silencioso. Embed-only é sondável.
+            if (!servers.some((s) => s.url)) {
               applyChannelOutcome(
                 ref,
                 { online: false, unknown: true, statusCode: 0, error: "Sem servidor titular" },
@@ -2075,11 +2225,14 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
               continue;
             }
 
-            if (providerDownDetected && servers.every((s) => s.url.startsWith("/api/iptv/"))) {
+            if (
+              providerDownDetected &&
+              !servers.some((s) => s.url && (s.isEmbed || !s.url.startsWith("/api/iptv/")))
+            ) {
               continue;
             }
 
-            const probeRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
+            const probeRes = await probeChannelServers(servers, probeByteSignal, providerDownDetected, probeChannelOptions);
 
             if (probeRes.providerDown) {
               if (!providerDownDetected) {
@@ -2102,7 +2255,9 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
                       provider: providerDownInfo.name,
                       error: probeRes.error,
                       affectedChannelsCount: visibleChannels.filter((c) =>
-                        (customServersMap[c.id]?.[0]?.url || c.servers?.[0]?.url || "").startsWith("/api/iptv/")
+                        effectiveLiveServers(c, customServersMap).some((s) =>
+                          s.url.startsWith("/api/iptv/")
+                        )
                       ).length,
                     },
                   },
@@ -2115,7 +2270,12 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
                   if (!staleId.startsWith("channel:")) continue;
                   const chId = staleId.substring("channel:".length);
                   const chObj = liveChannels.find((c) => c.id === chId);
-                  if (chObj && (chObj.servers?.[0]?.url || "").startsWith("/api/iptv/")) {
+                  if (
+                    chObj &&
+                    effectiveLiveServers(chObj, customServersMap).some((s) =>
+                      s.url.startsWith("/api/iptv/")
+                    )
+                  ) {
                     activeAlerts.delete(staleId);
                     notifiedState.delete(staleId);
                     lastConclusiveDeadAt.delete(staleId);
@@ -2172,7 +2332,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
 
             // Canal direto (sem cache negativo): retentativa imediata.
             await new Promise((resolve) => setTimeout(resolve, 2500));
-            const retryRes = await probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected);
+            const retryRes = await probeChannelServers(servers, probeByteSignal, providerDownDetected, probeChannelOptions);
             if (retryRes.online) {
               console.log(`[AdminSentinel] Canal ${ch.name} recuperado na retentativa (falso alarme evitado).`);
             }

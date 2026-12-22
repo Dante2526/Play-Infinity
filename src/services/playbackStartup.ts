@@ -164,9 +164,17 @@ export function orderStartupCandidates(
     // decidiu acima, então dublado reserva continua na frente de
     // legendado listado (não desce dublado→legendado). Sem hint de
     // listado dos dois lados, saúde manda como antes.
-    // Só primário listado "quente" (warm !== false): BYSE frio listado
-    // é rebaixado de propósito e continua atrás de reserva available.
-    const listedPrimary = (k: string) => !!hints[k]?.listed && hints[k]?.warm !== false;
+    // Listado vence reserva mesmo com warm=false: em produção
+    // MixDrop/StreamTape/Vidara/Lulu/VIP/Watch listados chegam
+    // warm=false (presença/catálogo, stream ainda não resolvido) —
+    // exigir warm anulava a regra e reserva available passava na
+    // frente de primário listado inconclusivo. Única exceção é o
+    // BYSE frio explícito (warm=false = resolução PoW lenta), que
+    // continua rebaixado atrás de reserva available de propósito.
+    // listed=false (ausência confirmada) nunca é primário: fantasma
+    // não ressuscita por esta regra.
+    const listedPrimary = (k: string) =>
+      !!hints[k]?.listed && !(k === 'srv_byse' && hints[k]?.warm === false);
     const listedDiff =
       Number(listedPrimary(b) && !hints[a]?.listed) -
       Number(listedPrimary(a) && !hints[b]?.listed);
@@ -203,8 +211,10 @@ const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_lulu', 'srv
  * os recentes de fora (agora que têm hint e viram primários, perderiam o
  * slot de reserva). Sonda a variante que a ordem colocou primeiro
  * (preferência do usuário respeitada); a outra continua nos candidates pro
- * fallback. Extras: recentes primários além dos 2 primeiros primeiro,
- * depois a reserva na ordem original.
+ * fallback. Extras: áudio possível primeiro (dublado/desconhecido
+ * antes de legendado conhecido — recente legendado listado não rouba
+ * slot de reserva com possível dublado), empate mantém recentes
+ * primários antes da reserva, na ordem original.
  */
 export function startupProbeKeys(
   primary: string[],
@@ -226,10 +236,12 @@ export function startupProbeKeys(
     return picked;
   };
   const primaryProbe = take(primary, 2);
-  const extras = take(
-    [...primary.filter(k => RECENT_SERVERS.has(k)), ...reserve],
-    2,
-  );
+  const audioOf = (k: string) => hints[k]?.audioPriority ?? 1;
+  const extraPool = [...primary.filter(k => RECENT_SERVERS.has(k)), ...reserve]
+    .map((key, index) => ({ key, index }))
+    .sort((a, b) => audioOf(a.key) - audioOf(b.key) || a.index - b.index)
+    .map(entry => entry.key);
+  const extras = take(extraPool, 2);
   return [...primaryProbe, ...extras].slice(0, 4);
 }
 
@@ -267,6 +279,46 @@ export function nextStartupProbeRound(
     round.push(key);
   }
   return round;
+}
+
+/** Prioridade de áudio efetiva (hint de catálogo manda, health completa). */
+export function startupAudioPriority(
+  key: string,
+  hints: Record<string, CatalogueHint> = {},
+  health: ServerHealthMap = {},
+): number {
+  return hints[key]?.audioPriority ??
+    (health[key]?.audio === 'dub' ? 0 : health[key]?.audio === 'leg' ? 2 : 1);
+}
+
+/**
+ * Reserva com possível dublado ainda sem health que impede o legendado
+ * de abrir (item 9): selecionado legendado provado (prioridade 2) não
+ * abre enquanto reserva sondável de áudio dublado/desconhecido, sem
+ * ausência confirmada e sem health, não foi sondada — era o furo em
+ * que o orçamento de probes acabava nos primários/recentes legendados
+ * e a reserva real ficava fora da abertura E do seletor (não-sondada
+ * não aparece, e mostrar sem prova seria servidor fantasma). Sondada,
+ * ela entra com prova/inconclusiva no seletor e na cascata, ou some
+ * com ausência confirmada. Reserva legendada conhecida, ausente
+ * confirmada, já com health ou já tentada na rodada extra não bloqueia.
+ */
+export function unprobedPossibleDubbedReserveKeys(
+  selected: string | undefined,
+  reserve: string[],
+  hints: Record<string, CatalogueHint> = {},
+  health: ServerHealthMap = {},
+  attempted: ReadonlySet<string> = new Set(),
+): string[] {
+  if (!selected || startupAudioPriority(selected, hints, health) !== 2) return [];
+  return reserve.filter(key =>
+    key !== selected &&
+    !attempted.has(key) &&
+    !health[key] &&
+    startupAudioPriority(key, hints, health) < 2 &&
+    PROBEABLE_SERVERS.includes(key) &&
+    (key !== 'srv_byse' || !!hints[key]?.warm) &&
+    serverContentEvidence(key, hints, health) !== 'absent');
 }
 
 const apiOrigin = getApiBaseUrl;
@@ -315,9 +367,29 @@ export async function preparePlaybackStartup(
   const { primary, reserve, legFallback, ordered: candidates } =
     computeStartupOrder(input.keys, hints, input.preferred, explicitPreferred);
 
-  // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros
+  // Fast-Path: se BYSE já está quente (warm=true) ou é o único candidato, inicia direto nele sem sondar outros.
+  // Ausência CONFIRMADA (listed=false) nunca abre pelo fast-path: BYSE
+  // único ausente abria direto e segurava a capa no watchdog solo de
+  // 45s antes do erro. Sem fast-path, a seleção abaixo devolve
+  // selected=undefined (ausente fora dos elegíveis) e o modal erra
+  // rápido/expande sem ausência. listed ausente (inconclusivo, sem
+  // prova de ausência) mantém o fast-path — inconclusivo não vira
+  // ausência. Warm+listed=false contraditório cai no probe (BYSE
+  // quente é sondável): probe available vence listed=false com prova.
+  // BYSE quente legendado (ou desconhecido com reserva dublada conhecida)
+  // também não abre pelo fast-path sem sondar a reserva com possível
+  // dublado (item 9); troca manual explícita pro BYSE continua direta.
+  const byseFastPathBlockedByReserve =
+    !(explicitPreferred && input.preferred === 'srv_byse') &&
+    reserve.some(key =>
+      startupAudioPriority(key, hints) < startupAudioPriority('srv_byse', hints) &&
+      PROBEABLE_SERVERS.includes(key) &&
+      (key !== 'srv_byse' || !!hints[key]?.warm) &&
+      serverContentEvidence(key, hints, {}) !== 'absent');
   if (
     candidates[0] === 'srv_byse' &&
+    hints.srv_byse?.listed !== false &&
+    !byseFastPathBlockedByReserve &&
     (hints.srv_byse?.warm === true || candidates.length === 1)
   ) {
     // Candidates da cascata = só elegíveis (confirmado/inconclusivo);
@@ -356,7 +428,26 @@ export async function preparePlaybackStartup(
     // cega. Teto de espera 4s: prova rápida entra, senão abre já.
     const listedKeys = candidates.filter(k => hints[k]?.listed);
     const soleListed = listedKeys.length === 1 && probeKeys.includes(listedKeys[0]);
-    const timer = setTimeout(abort, soleListed ? 4000 : 7500);
+    // Única listada legendada com reserva de possível dublado sondando:
+    // o teto curto de 4s não corta a sondagem da reserva (item 9).
+    const soleListedLegWithReserve =
+      soleListed &&
+      startupAudioPriority(listedKeys[0], hints, health) === 2 &&
+      unprobedPossibleDubbedReserveKeys(listedKeys[0], reserve, hints, health)
+        .some(key => probeKeys.includes(key));
+    const pending = new Set(probeKeys);
+    const waiters = new Set<() => void>();
+    const notifyWaiters = () => {
+      for (const resolve of waiters) resolve();
+      waiters.clear();
+    };
+    let deadlineExpired = false;
+    let pendingAtDeadline: string[] = [];
+    const timer = setTimeout(() => {
+      deadlineExpired = true;
+      pendingAtDeadline = [...pending];
+      abort();
+    }, soleListed && !soleListedLegWithReserve ? 4000 : 7500);
     // settled: depois que a seleção fecha, probe tardio não pode mais mutar
     // health/onHealth (rotulava o servidor em reprodução como indisponível).
     let settled = false;
@@ -368,11 +459,27 @@ export async function preparePlaybackStartup(
         if (!settled && !signal.aborted && !ctrl.signal.aborted && r.ok && d.identity === identity && value && ['available', 'unknown', 'unavailable'].includes(value.state) && Number.isFinite(value.checkedAt)) {
           health[key] = value;
           onHealth({ ...health });
+          notifyWaiters();
           if (value.state === 'available') return key;
         }
       } catch {}
+      finally {
+        pending.delete(key);
+        notifyWaiters();
+      }
       throw Error('Not verified');
     });
+    const waitWhile = async (condition: () => boolean) => {
+      while (condition() && pending.size > 0 && !ctrl.signal.aborted) {
+        await Promise.race([
+          Promise.allSettled(jobs),
+          new Promise<void>(resolve => {
+            waiters.add(resolve);
+            ctrl.signal.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+      }
+    };
     let selected: string | undefined;
     try {
       selected = await Promise.any(jobs);
@@ -385,16 +492,24 @@ export async function preparePlaybackStartup(
       // primário "unavailable" confirmado entrega pra reserva.
       if (selected && reserve.includes(selected) &&
           !(explicitPreferred && selected === input.preferred)) {
-        const primaryJobs = jobs.filter((_, i) => primary.includes(probeKeys[i]));
-        if (primaryJobs.length) {
-          await Promise.race([
-            Promise.allSettled(primaryJobs),
-            new Promise<void>(resolve => {
-              if (ctrl.signal.aborted) resolve();
-              else ctrl.signal.addEventListener('abort', () => resolve(), { once: true });
-            }),
-          ]);
-        }
+        await waitWhile(() => probeKeys.some(key => primary.includes(key) && pending.has(key)));
+      }
+      // Vencedor legendado NÃO aborta reserva com possível dublado ainda
+      // sondando (item 9): espera ela assentar (deadline continua
+      // valendo) ou provar que vence o legendado (available/unknown de
+      // áudio dublado/desconhecido). Reserva ausente/legendada libera o
+      // legendado; manual explícito legendado não espera (escolha do
+      // usuário, M5).
+      if (selected &&
+          startupAudioPriority(selected, hints, health) === 2 &&
+          !(explicitPreferred && selected === input.preferred)) {
+        const reserveBeatsLeg = () => reserve.some(key =>
+          health[key] && health[key].state !== 'unavailable' &&
+          startupAudioPriority(key, hints, health) < 2);
+        await waitWhile(() =>
+          !reserveBeatsLeg() &&
+          unprobedPossibleDubbedReserveKeys(selected, reserve, hints, health)
+            .some(key => pending.has(key)));
       }
     } catch {}
     finally {
@@ -402,6 +517,20 @@ export async function preparePlaybackStartup(
       ctrl.abort();
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
+      // Probe que teve o deadline inteiro e não respondeu é inconclusivo
+      // de verdade (unknown "Não confirmado" no seletor/cascata), não
+      // não-sondado escondido. Probe abortado cedo porque outro venceu
+      // NÃO ganha health inventado: continua fora até ser sondado.
+      if (deadlineExpired && !signal.aborted) {
+        let published = false;
+        for (const key of pendingAtDeadline) {
+          if (!health[key]) {
+            health[key] = { state: 'unknown', checkedAt: Date.now(), reason: 'probe_timeout' };
+            published = true;
+          }
+        }
+        if (published) onHealth({ ...health });
+      }
     }
     return selected;
   };
@@ -460,18 +589,37 @@ export async function preparePlaybackStartup(
   };
 
   // Rodadas de até 4 probes até selecionar, esgotar os sondáveis ou o
-  // teto total (M1): a rodada seguinte só roda sem seleção — ou seja,
-  // sondados indisponíveis confirmados (resposta rápida) e nenhum
-  // elegível — então não adiciona espera ao caminho que já seleciona.
+  // teto total (M1): sem seleção, a rodada seguinte sonda quem faltou.
+  // Com seleção legendada, a rodada seguinte sonda a reserva com
+  // possível dublado que ficou fora do orçamento (item 9) antes de o
+  // legendado abrir — cada chave ganha uma rodada extra; esgotado o
+  // teto total de probes, o legendado abre como último recurso.
+  // Manual explícito legendado abre direto (escolha do usuário, M5).
   let roundKeys = startupProbeKeys(primary, reserve, hints);
   let selection = computeSelection(undefined);
+  let probeAttempts = 0;
+  const legProbeAttempted = new Set<string>();
   while (true) {
+    probeAttempts += roundKeys.length;
     const raceSelected = await runProbeRound(roundKeys);
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
     selection = computeSelection(raceSelected);
-    if (selection.selected) break;
+    if (selection.selected) {
+      if (explicitPreferred && selection.selected === input.preferred) break;
+      const remainingReserve = unprobedPossibleDubbedReserveKeys(
+        selection.selected, reserve, hints, health, legProbeAttempted,
+      );
+      if (!remainingReserve.length) break;
+      roundKeys = nextStartupProbeRound(
+        remainingReserve, new Set(Object.keys(health)), hints, health,
+        MAX_STARTUP_PROBES - probeAttempts,
+      );
+      if (!roundKeys.length) break;
+      for (const key of roundKeys) legProbeAttempted.add(key);
+      continue;
+    }
     roundKeys = nextStartupProbeRound(
-      candidates, probed, hints, health, MAX_STARTUP_PROBES - probed.size,
+      candidates, probed, hints, health, MAX_STARTUP_PROBES - probeAttempts,
     );
     if (!roundKeys.length) break;
   }

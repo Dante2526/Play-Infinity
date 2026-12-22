@@ -5,6 +5,7 @@ import { loadPlayerPrefs, updatePlayerPrefs, PLAYBACK_RATES, type PlayerPrefs } 
 import { getOfflinePrefs, setOfflinePrefs, type OfflinePrefs } from "../services/smartDownloads";
 import { isContinuousVoiceEnabledByDefault, setContinuousVoiceEnabled } from "../services/voicePermissionService";
 import { loadLiveQualityPreference, saveLiveQualityPreference } from "../services/liveQuality";
+import { subtitleSettingsPatch } from "../utils/subtitleSync";
 import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
 import { getAllCatalogItems } from "../services/favorites";
 import { isAllowedForKids } from "../services/profileScope";
@@ -124,10 +125,16 @@ export function AppSettingsPanel() {
       />
       <SettingToggle
         label="Legendas ativadas"
-        description="Mostra legenda quando o título tem legenda disponível (tamanho e fundo ficam em Acessibilidade, acima)"
+        description={player.subtitleEnabled
+          ? "Ativado — o player mostra legenda quando o título tem (tamanho e fundo ficam em Acessibilidade, acima)"
+          : "Desativado — o player não liga legenda sozinho, nem em anime (dá pra ligar dentro do player)"}
         icon={<Captions className="w-5 h-5 text-orange-500" />}
         checked={player.subtitleEnabled}
-        onChange={(next) => patchPlayer({ subtitleEnabled: next })}
+        // Item 28: gravar só subtitleEnabled era inerte — sem
+        // subtitleLanguage o player trata como default, não como
+        // escolha. O patch carimba os dois (preservando a versão
+        // preferida já escolhida no player).
+        onChange={(next) => patchPlayer(subtitleSettingsPatch(next, player.subtitleLanguage))}
       />
       <ChoiceRow
         label="Velocidade padrão de reprodução"

@@ -189,6 +189,11 @@ export function observeIntroSkip(
   input: {
     /** Identidade do episódio (troca reseta o tracker). */
     key: string;
+    /** Identidade a que a POSIÇÃO pertence (status do player). Divergente
+     *  da key = tick residual do episódio anterior na maratona: não
+     *  reseta, não assenta e não alimenta o maxTime do episódio novo —
+     *  era o tracker nascendo assentado e a abertura nunca era oferecida. */
+    positionKey?: string;
     segments: SkippableSegment[];
     currentTime: number;
     autoSkipEnabled: boolean;
@@ -196,6 +201,7 @@ export function observeIntroSkip(
     paused?: boolean;
   },
 ): IntroSkipObservation {
+  if (input.positionKey !== undefined && input.positionKey !== input.key) return INACTIVE;
   if (tracker.key !== input.key) resetTracker(tracker, input.key);
   const t = input.currentTime;
   if (!Number.isFinite(t) || t < 0) return INACTIVE;

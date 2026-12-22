@@ -54,13 +54,26 @@ import {
   nextTrailerIndexAfterError,
 } from "../utils/trailerPlayback";
 import type { EpisodeAvailabilityInfo } from "../services/episodeAvailability";
-import { 
-  checkMovieDownloadAvailability, 
-  checkEpisodeDownloadAvailability, 
+import {
+  checkMovieDownloadAvailability,
+  checkEpisodeDownloadAvailability,
   triggerDirectDownload,
   downloadIntentStillValid,
-  DownloadAvailability 
+  getDownloadHistory,
+  DownloadAvailability
 } from "../services/downloadService";
+import { useSubscription } from "../hooks/useSubscription";
+import { canStartPlayback } from "../utils/subscriptionStatus";
+import { isAiStudioOrDevEnvironment } from "../utils/envUtils";
+import {
+  verifyExactSourceProof,
+  isNextValidationFresh,
+  NEXT_SOURCE_PROOF_TTL_MS,
+  NEXT_SOURCE_ABSENT_TTL_MS,
+  readKidsDownloadCerts,
+  rememberKidsDownloadCert,
+  kidsDownloadProofAllows,
+} from "../hooks/useNextMovieInfo";
 
 import { CatalogItem, isCamForItem, rememberCamEvidence, effectiveQualityForItem, checkLiveAvailabilityBatch, classifyAnimeDorama, quickAvailabilityCheck, WATCHPLAY_ANIME_IDS, WATCHPLAY_DORAMA_IDS, isKidsSafe, normalizeCatalogItem, normalizeCatalogRating, normalizeGenres, getAudioHint } from "../utils/mediaUtils";
 import { 
@@ -417,14 +430,17 @@ export function DetailsPage({
   onBack, 
   onItemClick,
   onPlay,
-  onNavigateToCalendar
-}: { 
-  itemId: number, 
+  onNavigateToCalendar,
+  onRequirePlan
+}: {
+  itemId: number,
   initialItem?: CatalogItem,
-  onBack: () => void, 
+  onBack: () => void,
   onItemClick: (id: number, item?: CatalogItem) => void,
   onPlay?: OnPlayHandler,
   onNavigateToCalendar?: () => void,
+  /** Cast sem plano ativo: App abre o paywall (item 3). */
+  onRequirePlan?: () => void,
   key?: React.Key
 }) {
   const allCatalogs = React.useMemo(() => getAllCatalogItems(), []);
@@ -460,6 +476,25 @@ export function DetailsPage({
   const [seasonDataState, setSeasonDataState] = useState<{ id: number; season: number; data: Season } | null>(null);
   const [loadingSeason, setLoadingSeason] = useState<boolean>(false);
   const [castUrl, setCastUrl] = useState<string | null>(null);
+  // Legenda externa do cast (item 5): URL VTT acessível p/ TV buscar
+  // + se ela é necessária (áudio legendado/anime). Sem URL utilizável
+  // o CastModal avisa — nunca perde em silêncio.
+  const [castSubtitle, setCastSubtitle] = useState<{ url: string | null; wanted: boolean }>({
+    url: null, wanted: false,
+  });
+  // Estado da sessão de cast p/ exibir erro/aviso e controlar a TV
+  // daqui (itens 5/6): play/pause agem no receiver, não no local.
+  const [castSessionUi, setCastSessionUi] = useState<{
+    active: boolean; error: string | null; subtitleWarning: string | null;
+    playerState: string | null; title: string | null;
+  }>({ active: false, error: null, subtitleWarning: null, playerState: null, title: null });
+  const { isPremium: castIsPremium, trial: castTrial, loading: castSubLoading } = useSubscription();
+  const castAccessRef = useRef({ subscriptionLoading: true, isPremium: false, isTrialActive: false });
+  castAccessRef.current = {
+    subscriptionLoading: castSubLoading,
+    isPremium: castIsPremium,
+    isTrialActive: castTrial.isTrialActive,
+  };
   const [castMediaDetails, setCastMediaDetails] = useState<{ mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number } | undefined>(undefined);
   // Limite de telas no cast dos Detalhes (antes era o furo: cast sem
   // passar por openPlayer). Acquire antes de abrir o seletor; lease
@@ -492,6 +527,13 @@ export function DetailsPage({
           castStartedRef.current = false;
           releasePlaybackLease("cast");
         }
+        setCastSessionUi({
+          active: session.active,
+          error: session.error,
+          subtitleWarning: session.subtitleWarning,
+          playerState: session.playerState,
+          title: session.title,
+        });
       });
     }).catch(() => {});
     return () => {
@@ -1320,8 +1362,51 @@ export function DetailsPage({
       }
     }
   }
+  // Item 17: "Próximo T:E" só é anunciado com fonte provada do
+  // episódio exato (igual ao sino) e a prova expira — TMDB sozinho
+  // anunciava episódio sem servidor e a validação nunca vencida.
+  // Sem prova fresca o CTA não promete o próximo (volta p/ temporada).
+  const nextProofKey = isSeries && resumeTarget.kind === 'next-episode'
+    && resumeTarget.season && resumeTarget.episode
+    ? `${effectiveTmdbId}:${resumeTarget.season}:${resumeTarget.episode}`
+    : null;
+  const [nextEpisodeProof, setNextEpisodeProof] = useState<{
+    key: string; proven: boolean; expiresAt: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!nextProofKey || !resumeTarget.season || !resumeTarget.episode) return;
+    if (nextEpisodeProof?.key === nextProofKey
+      && isNextValidationFresh(nextEpisodeProof.expiresAt, Date.now())) {
+      const timer = setTimeout(
+        () => setNextEpisodeProof((prev) => (prev?.key === nextProofKey ? null : prev)),
+        Math.max(1000, nextEpisodeProof.expiresAt - Date.now()),
+      );
+      return () => clearTimeout(timer);
+    }
+    let cancelled = false;
+    void verifyExactSourceProof({
+      tmdbId: Number(effectiveTmdbId), type: 'tv',
+      season: resumeTarget.season, episode: resumeTarget.episode, name: item.title,
+    }).then((proven) => {
+      if (cancelled) return;
+      setNextEpisodeProof({
+        key: nextProofKey,
+        proven: proven === true,
+        expiresAt: Date.now() + (proven === true
+          ? NEXT_SOURCE_PROOF_TTL_MS : NEXT_SOURCE_ABSENT_TTL_MS),
+      });
+    });
+    return () => { cancelled = true; };
+    // resumeTarget S/E estão na chave.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nextProofKey, nextEpisodeProof?.key, nextEpisodeProof?.expiresAt]);
+  const nextEpisodeProven = Boolean(nextProofKey
+    && nextEpisodeProof?.key === nextProofKey
+    && nextEpisodeProof.proven
+    && isNextValidationFresh(nextEpisodeProof.expiresAt, Date.now()));
   const hasResume = !seriesFinished &&
-    (resumeTarget.kind === 'resume' || resumeTarget.kind === 'next-episode');
+    (resumeTarget.kind === 'resume'
+      || (resumeTarget.kind === 'next-episode' && nextEpisodeProven));
   const resumeRemaining = historyEntry && resumeTarget.kind === 'resume'
     ? formatRemainingTime(resumeRemainingSeconds(historyEntry))
     : null;
@@ -1351,7 +1436,7 @@ export function DetailsPage({
   // adulto e heurística kids) + janela pending: sem classificação
   // conhecida e com o TMDB ainda a caminho, play/download/cast/trailer
   // esperam — antes dava p/ tocar título 18+ no intervalo do fetch.
-  const kidsGate = resolveKidsPlaybackGate({
+  const kidsGateRaw = resolveKidsPlaybackGate({
     kidsProfile,
     allowedByMetadata:
       isAllowedForKids({
@@ -1371,8 +1456,49 @@ export function DetailsPage({
     certificationKnown: certificationYears !== null,
     detailsPending: tmdbSettledItemId !== itemId,
   });
+  // Item 19: download do próprio kids com classificação provada no
+  // registro toca em modo avião sem depender do TMDB. Sem prova
+  // registrada, o gate cru manda (sem classificação = fora do kids).
+  const ownKidsDownload = kidsProfile
+    ? getDownloadHistory().find((d) =>
+        Number(d.tmdbId) === Number(effectiveTmdbId)
+        && d.type === (isSeries ? 'series' : 'movie')
+        && d.profileId === readActiveProfileId()
+        && d.hasOfflineBlob)
+    : undefined;
+  const registeredKidsCert = ownKidsDownload
+    ? readKidsDownloadCerts()[ownKidsDownload.id]
+    : undefined;
+  const kidsDownloadProven = Boolean(ownKidsDownload && kidsDownloadProofAllows({
+    downloadProfileId: ownKidsDownload.profileId,
+    activeProfileId: readActiveProfileId(),
+    registeredProfileId: registeredKidsCert?.profileId,
+    registeredCertificationAge: certificationAge(registeredKidsCert?.certification),
+  }) && isAllowedForKids({
+    certification: registeredKidsCert?.certification,
+    adult: item.adult === true,
+  }) && isKidsSafe({ ...item, isAnime: isAnimeItem, isDorama: isDoramaItem }));
+  const kidsGate = kidsDownloadProven ? "allowed" as const : kidsGateRaw;
+  // Prova nova (catálogo/TMDB liberou): registra p/ o modo avião.
+  useEffect(() => {
+    if (!kidsProfile || kidsGateRaw !== "allowed" || !certification) return;
+    const own = getDownloadHistory().find((d) =>
+      Number(d.tmdbId) === Number(effectiveTmdbId)
+      && d.type === (isSeries ? 'series' : 'movie')
+      && d.profileId === readActiveProfileId());
+    if (own) rememberKidsDownloadCert(own.id, certification, readActiveProfileId());
+  }, [kidsProfile, kidsGateRaw, certification, effectiveTmdbId, isSeries]);
   const kidsBlocked = kidsGate === "blocked";
   const kidsPending = kidsGate === "pending";
+  // Seletor de cast aberto + troca p/ kids fora do gate: fecha e
+  // libera a tela (não nasce cast adulto p/ criança).
+  useEffect(() => {
+    if (kidsProfile && kidsGate !== "allowed" && castUrl && !castStartedRef.current) {
+      setCastUrl(null);
+      setCastMediaDetails(undefined);
+      releasePlaybackLease("cast");
+    }
+  }, [kidsProfile, kidsGate, castUrl]);
 
   const synopsisEnText = !item.synopsis && synopsisEn && synopsisEn.id === Number(effectiveTmdbId)
     ? synopsisEn.text : null;
@@ -1618,15 +1744,54 @@ export function DetailsPage({
     });
   }, [effectiveTmdbId, selectedSeason, item, itemId, guardDownload, kidsGate]);
 
-  // Gate de telas do cast: acquire antes do seletor de TV. Bloqueado
-  // mostra overlay sobre a capa; revogado depois (outro aparelho
-  // assumiu) encerra o cast e oferece continuar aqui.
+  // Gates do cast (item 3): plano, kids e telas — cast não escapa de
+  // nenhum. Plano vencido/sem acesso abre o paywall (nunca seletor de
+  // TV); kids fora do gate não transmite; acquire antes do seletor.
+  // Bloqueado mostra overlay; revogado depois encerra o cast.
+  const castPlanAllowed = React.useCallback((): boolean => canStartPlayback({
+    ...castAccessRef.current,
+    isDevEnvironment: isAiStudioOrDevEnvironment(),
+  }), []);
   const openCastWithLease = React.useCallback(async (
     url: string,
     details?: { mediaType: 'movie' | 'series', tmdbId: number, imdbId?: string, season?: number, episode?: number },
     takeover = false,
   ): Promise<boolean> => {
+    if (readActiveProfileKind() === "kids" && kidsGate !== "allowed") return false;
+    if (!castPlanAllowed()) {
+      onRequirePlan?.();
+      return false;
+    }
     lastCastRef.current = { url, details };
+    // Legenda externa (item 5): áudio legendado provado ou anime
+    // busca o VTT PT-BR em paralelo com o lease; a URL vai ao
+    // CastModal e, sem URL utilizável, ele avisa em vez de silenciar.
+    const subtitleWanted = isAnimeItem
+      || getAudioHint(Number(details?.tmdbId || effectiveTmdbId), details?.mediaType === 'series' ? 'tv' : 'movie') === 'sub';
+    setCastSubtitle({ url: null, wanted: subtitleWanted });
+    if (subtitleWanted && details?.tmdbId) {
+      const params = new URLSearchParams({
+        tmdb: String(details.tmdbId),
+        type: details.mediaType === 'series' ? 'tv' : 'movie',
+        lang: 'pt-BR',
+        ...(details.mediaType === 'series'
+          ? { season: String(details.season || 1), episode: String(details.episode || 1) }
+          : {}),
+      });
+      void fetch(`${getApiBaseUrl()}/api/subtitles?${params.toString()}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: any) => {
+          const raw = typeof data?.url === 'string' ? data.url
+            : typeof data?.alternatives?.[0]?.url === 'string' ? data.alternatives[0].url : null;
+          if (raw) {
+            setCastSubtitle({
+              url: raw.startsWith('/') ? `${getApiBaseUrl()}${raw}` : raw,
+              wanted: true,
+            });
+          }
+        })
+        .catch(() => { /* sem legenda: CastModal avisa pelo wanted */ });
+    }
     const lease = await acquirePlaybackLease("cast", "cast", {
       takeover,
       onRevoked: (active, reason) => {
@@ -1639,6 +1804,13 @@ export function DetailsPage({
     });
     if (lease.status === "blocked") {
       setCastScreenPrompt({ variant: "blocked", active: lease.active, reason: lease.reason });
+      return false;
+    }
+    // Trocou p/ kids ou o plano venceu durante o acquire: seletor não
+    // abre e a vaga volta (cast não nasce fora dos gates).
+    if ((readActiveProfileKind() === "kids" && kidsGate !== "allowed") || !castPlanAllowed()) {
+      releasePlaybackLease("cast");
+      if (!castPlanAllowed()) onRequirePlan?.();
       return false;
     }
     // Seletor aberto ainda não é cast tocando: o checker de "cast
@@ -1654,7 +1826,7 @@ export function DetailsPage({
     setCastUrl(url);
     setCastMediaDetails(details);
     return true;
-  }, []);
+  }, [kidsGate, castPlanAllowed, onRequirePlan, isAnimeItem, effectiveTmdbId]);
 
   const handleEpisodeCast = React.useCallback((epNum: number) => {
     if (kidsGate !== "allowed") return;
@@ -2585,8 +2757,58 @@ export function DetailsPage({
             streamUrl={castUrl}
             title={item.title}
             mediaDetails={castMediaDetails}
+            subtitleUrl={castSubtitle.url}
+            subtitleLanguage="pt-BR"
+            subtitleWanted={castSubtitle.wanted}
           />
         </React.Suspense>
+      )}
+
+      {/* Cast deste título na TV: erro/aviso de legenda visíveis e
+          controles agindo no receiver (itens 5/6). */}
+      {(castSessionUi.active && (castStartedRef.current || castSessionUi.title === item.title)
+        || castSessionUi.error) && (
+        <div
+          role="status"
+          className="fixed left-1/2 -translate-x-1/2 bottom-[calc(var(--pi-safe-bottom)+5.5rem)] lg:bottom-8 z-[100001] w-[94%] max-w-md rounded-2xl bg-black/90 border border-orange-500/40 px-4 py-3 shadow-2xl backdrop-blur-md"
+        >
+          <p className="text-sm font-semibold text-white">
+            {castSessionUi.active ? `Transmitindo para a TV: ${castSessionUi.title || item.title}` : 'Transmissão encerrada'}
+          </p>
+          {castSessionUi.subtitleWarning && (
+            <p className="mt-1 text-xs leading-relaxed text-amber-300">{castSessionUi.subtitleWarning}</p>
+          )}
+          {castSessionUi.error && (
+            <p className="mt-1 text-xs leading-relaxed text-red-300">{castSessionUi.error}</p>
+          )}
+          {castSessionUi.active && (
+            <div className="mt-2.5 flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const paused = /^PAUSED$/i.test(castSessionUi.playerState || '');
+                  void import("../components/CastModal")
+                    .then((m) => m.controlCastMedia(paused ? 'play' : 'pause'))
+                    .catch(() => {});
+                }}
+                className="min-h-[40px] flex-1 rounded-full bg-white/10 hover:bg-white/20 text-sm font-semibold text-white cursor-pointer"
+              >
+                {/^PAUSED$/i.test(castSessionUi.playerState || '') ? 'Continuar na TV' : 'Pausar na TV'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void import("../components/CastModal")
+                    .then((m) => m.endCastSession())
+                    .catch(() => {});
+                }}
+                className="min-h-[40px] flex-1 rounded-full bg-orange-600 hover:bg-orange-500 text-sm font-semibold text-white cursor-pointer"
+              >
+                Encerrar
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {castScreenPrompt && (

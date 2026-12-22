@@ -1,10 +1,12 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { CLIENT_LOOKUP_DEADLINE_MS, createDeadlineSignal } from "../services/playbackRecovery";
-import { resolveOfflineSubtitleUrl } from "../services/downloadService";
+import { resolveOfflineSubtitle } from "../services/downloadService";
 import {
   chooseSubtitleAlternativeForDuration,
-  formatSubtitleAlternativeLabel,
+  normalizeSubtitleAlternative,
+  pickPreferredSubtitleAlternativeIndex,
+  resolveProtectedSubtitleIndex,
   type SubtitleAlternative,
 } from "../utils/subtitleSync";
 
@@ -13,6 +15,10 @@ import {
 
 export interface SubtitleLookupResult {
   alternatives: SubtitleAlternative[];
+  /** Coleta parcial do servidor (prazo/upstream cortou): o que veio é
+   *  real, mas pode existir versão melhor numa busca posterior.
+   *  NÃO confundir com alternativa partial (cobertura curta). */
+  partial?: boolean;
 }
 
 /**
@@ -38,26 +44,23 @@ export function subtitlePrefetchKey(tmdbId: number, season: number, episode: num
 function parseSubtitleLookupData(data: any, apiBase: string): SubtitleLookupResult | null {
   if (!data?.url || typeof data.url !== "string") return null;
   const resolveUrl = (u: string) => (u.startsWith("/") ? `${apiBase}${u}` : u);
-  const fullUrl = resolveUrl(data.url);
+  // lang/forced/partial por alternativa são repassados (item 30/31):
+  // descartar aqui fazia forced virar principal em silêncio e pt-PT
+  // ser rotulado PT-BR. Sem alternativas, o topo carrega lang/source
+  // da principal — o rótulo nasce dos metadados, nunca presumido.
   const alternatives: SubtitleAlternative[] =
     Array.isArray(data.alternatives) && data.alternatives.length > 0
       ? data.alternatives
-          .filter((a: any) => a && typeof a.url === "string")
-          .map((a: any, i: number) => {
-            const alt: SubtitleAlternative = {
-              url: resolveUrl(a.url),
-              label: String(a.label || ""),
-              ...(typeof a.source === "string" ? { source: a.source } : {}),
-              ...(typeof a.release === "string" ? { release: a.release } : {}),
-              ...(typeof a.fpsMilli === "number" ? { fpsMilli: a.fpsMilli } : {}),
-              ...(typeof a.lastCueEndSec === "number" ? { lastCueEndSec: a.lastCueEndSec } : {}),
-              ...(typeof a.cueCount === "number" ? { cueCount: a.cueCount } : {}),
-            };
-            alt.label = formatSubtitleAlternativeLabel(alt, i);
-            return alt;
-          })
-      : [{ url: fullUrl, label: "Legenda PT-BR" }];
-  return alternatives.length ? { alternatives } : null;
+          .map((a: any, i: number) => normalizeSubtitleAlternative(a, i, resolveUrl))
+          .filter((a: SubtitleAlternative | null): a is SubtitleAlternative => a !== null)
+      : [normalizeSubtitleAlternative(
+          { url: data.url, lang: data.lang, source: data.source },
+          0,
+          resolveUrl,
+        )].filter((a): a is SubtitleAlternative => a !== null);
+  return alternatives.length
+    ? { alternatives, ...(data.partial === true ? { partial: true } : {}) }
+    : null;
 }
 
 async function fetchSubtitleLookup(
@@ -104,7 +107,11 @@ export function prefetchSubtitleLookup(input: {
   const promise = fetchSubtitleLookup(tmdbId, season, episode, deadline.signal)
     .then((result) => {
       deadline.clear();
-      const first = result?.alternatives[0]?.url;
+      // Aquece a alternativa que a automática vai usar (primeira
+      // completa), não uma forced que por acaso veio na frente.
+      const first = result?.alternatives[
+        pickPreferredSubtitleAlternativeIndex(result.alternatives)
+      ]?.url;
       if (first) {
         // Aquece o VTT (baixa prioridade, sem travar nada).
         fetch(first, { priority: "low" } as RequestInit).catch(() => undefined);
@@ -171,6 +178,12 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
   // escopada por título/episódio: manual num título não bloqueia a
   // seleção automática do próximo.
   const subtitleManuallySelectedRef = useRef("");
+  // Versão PROTEGIDA (manual OU preferida restaurada pelo modal com
+  // manual:false): a duração não desfaz nenhuma das duas (item 31 —
+  // antes a preferida restaurada era desfeita pela seleção por
+  // duração) e uma re-busca do mesmo título reaplica o rótulo em vez
+  // de voltar pra primeira alternativa (item 30).
+  const protectedSubtitleRef = useRef<{ titleKey: string; label: string } | null>(null);
   const durationSelectionKeyRef = useRef("");
   const titleKey = [
     effectiveMovieId || tmdbId || resolvedId || "",
@@ -191,6 +204,9 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     const picked = subtitleAlternatives[idx];
     if (!picked) return;
     if (opts?.manual !== false) subtitleManuallySelectedRef.current = titleKeyRef.current;
+    // Manual e restauração da preferida (manual:false, único caller)
+    // protegem o rótulo: duração/re-busca não desfazem.
+    protectedSubtitleRef.current = { titleKey: titleKeyRef.current, label: picked.label };
     setActiveSubtitleIdx(idx);
     setSubtitleUrl(picked.url);
     setSubtitleStatus('ready');
@@ -198,9 +214,11 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
 
   // Duração real do stream conhecida (skin): escolhe a alternativa cujo
   // último cue encaixa nela quando a atual diverge muito (ex.: 25fps).
-  // Uma vez por conjunto de alternativas+duração; manual nunca é vencido.
+  // Uma vez por conjunto de alternativas+duração; manual/preferida
+  // nunca são vencidos, e forced/parcial nunca é promovida.
   const handleSubtitleDurationKnown = useCallback((durationSec: number) => {
     if (subtitleManuallySelectedRef.current === titleKeyRef.current || subtitleAlternatives.length < 2) return;
+    if (protectedSubtitleRef.current?.titleKey === titleKeyRef.current) return;
     if (!Number.isFinite(durationSec) || durationSec < 240) return;
     const key = `${subtitleAlternatives.map((a) => a.url).join("|")}:${Math.round(durationSec / 30)}`;
     if (durationSelectionKeyRef.current === key) return;
@@ -247,8 +265,14 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     setSubtitleUrl(null);
     setSubtitleAlternatives([]);
     setActiveSubtitleIdx(0);
-    if (forceRefresh || subtitleManuallySelectedRef.current !== titleKey) {
+    // Troca de título limpa manual/protegida; refresh do MESMO título
+    // não: a escolha do usuário não some porque ele pediu buscar de
+    // novo (o resultado reaplica o rótulo protegido, se ele voltar).
+    if (subtitleManuallySelectedRef.current !== titleKey) {
       subtitleManuallySelectedRef.current = "";
+    }
+    if (protectedSubtitleRef.current?.titleKey !== titleKey) {
+      protectedSubtitleRef.current = null;
     }
     durationSelectionKeyRef.current = "";
     setSubtitleStatus('loading');
@@ -257,16 +281,27 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
     // indisponível, a legenda local entra em vez de "indisponível".
     const applyOfflineSubtitle = async (): Promise<boolean> => {
       try {
-        const localUrl = await resolveOfflineSubtitleUrl({
+        // Legenda baixada com metadados reais (item 29): versão/lang/
+        // forced/fps guardados no download — fps alimenta a correção
+        // de drift da skin e o rótulo é o da versão, não "PT-BR"
+        // presumido. O offset guardado é semeado pelo resolver.
+        const local = await resolveOfflineSubtitle({
           tmdbId: targetTmdbId,
           type: isSeries ? "series" : "movie",
           season,
           episode,
         });
-        if (cancelled || !localUrl) return false;
-        setSubtitleAlternatives([{ url: localUrl, label: 'Legenda PT-BR (baixada)' }]);
+        if (cancelled || !local) return false;
+        setSubtitleAlternatives([{
+          url: local.url,
+          label: local.label,
+          ...(local.lang ? { lang: local.lang } : {}),
+          ...(local.fpsMilli ? { fpsMilli: local.fpsMilli } : {}),
+          ...(local.forced ? { forced: true } : {}),
+          ...(local.partial ? { partial: true } : {}),
+        }]);
         setActiveSubtitleIdx(0);
-        setSubtitleUrl(localUrl);
+        setSubtitleUrl(local.url);
         setSubtitleStatus('ready');
         return true;
       } catch {
@@ -299,9 +334,19 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
         if (cancelled) return;
         if (result?.alternatives.length) {
           const alts = result.alternatives;
+          // Escolha manual/preferida deste título sobrevive à lista
+          // nova (refresh/confirmação tardia); sem ela, a automática
+          // é a primeira COMPLETA — forced nunca principal havendo
+          // completa, mesmo se um cache antigo a puser na frente.
+          const protectedIdx = protectedSubtitleRef.current?.titleKey === titleKey
+            ? resolveProtectedSubtitleIndex(alts, protectedSubtitleRef.current.label)
+            : -1;
+          const initialIdx = protectedIdx >= 0
+            ? protectedIdx
+            : pickPreferredSubtitleAlternativeIndex(alts);
           setSubtitleAlternatives(alts);
-          setActiveSubtitleIdx(0);
-          setSubtitleUrl(alts[0]?.url || null);
+          setActiveSubtitleIdx(initialIdx);
+          setSubtitleUrl(alts[initialIdx]?.url || null);
           setSubtitleStatus('ready');
         } else {
           void applyOfflineSubtitle().then((applied) => {

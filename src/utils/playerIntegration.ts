@@ -18,6 +18,12 @@ export function isExternalIframePlayer(activeIframeUrl: string, urlInput = ""): 
       activeLower.includes("/api/md-stream") ||
       activeLower.includes("/api/watchplayer-stream") ||
       activeLower.includes("/api/myembed-stream") ||
+      // Série VIP abre por /api/vip-proxy-iframe (redirect same-origin
+      // pro myembed-stream): sem isto era "externo", a skin Netflix
+      // sumia e o pular abertura mandava SKIP_INTRO + SEEK_RELATIVE
+      // pro wrapper que trata os dois — pulo em dobro. Filme já era
+      // integrado via myembed-stream.
+      activeLower.includes("/api/vip-proxy-iframe") ||
       activeLower.includes("/api/anime-stream") ||
       activeLower.includes("/api/vixsrc-stream") ||
       activeLower.includes("/api/live-stream-proxy") ||

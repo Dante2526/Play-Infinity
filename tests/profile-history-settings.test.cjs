@@ -27,9 +27,12 @@ test('configurações gravam nas preferências reais que o player/motor lê', ()
   assert.match(panel, /setContinuousVoiceEnabled\(next\)/);
   assert.match(panel, /isContinuousVoiceEnabledByDefault\(\)/);
   // Player: autoplay, pular abertura, legenda, velocidade.
-  for (const key of ['autoplayNext', 'autoSkipIntro', 'subtitleEnabled', 'playbackRate']) {
+  for (const key of ['autoplayNext', 'autoSkipIntro', 'playbackRate']) {
     assert.match(panel, new RegExp(`patchPlayer\\(\\{ ${key}:`));
   }
+  // Legenda: subtitleEnabled sozinho era inerte (item 28); o patch
+  // grava tambem o idioma que o motor le.
+  assert.match(panel, /patchPlayer\(subtitleSettingsPatch\(next, player\.subtitleLanguage\)\)/);
   assert.match(panel, /updatePlayerPrefs\(patch\)/);
   // Qualidade ao vivo e downloads inteligentes: serviços existentes.
   assert.match(panel, /saveLiveQualityPreference/);

@@ -29,7 +29,7 @@ test('erro/indisponível compacto no mobile, sem overflow-hidden cortando', () =
   assert.match(err, /w-9 h-9 sm:w-14 sm:h-14/);
   assert.match(err, /gap-1\.5 sm:gap-4/);
   // retry vai na fonte provada/listada antes da preferência salva
-  assert.match(src, /retryHints\[s\.key\]\?\.listed/);
+  assert.match(src, /retryHints\[key\]\?\.listed/);
   // mensagem honesta conta listado como prova
   assert.match(src, /hadProven=plan\.candidates\.some\(key=>provenHealth\[key\]\?\.state==='available'\|\|plan\.hints\?\.\[key\]\?\.listed\)/);
 });

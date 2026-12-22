@@ -316,7 +316,7 @@ export function VideoPlayerModal({
   const lastAdvanceRef = useRef<{ time: number; at: number; playing: boolean }>({ time: 0, at: Date.now(), playing: false });
   const slowTrackerRef = useRef(createSlowConnectionState(Date.now()));
   const introMarkerRef = useRef<IntroMarker | null>(null);
-  const episodeNavRef = useRef<{ episodeNumbers: number[]; availableSeasons: number[] }>({ episodeNumbers: [], availableSeasons: [] });
+  const episodeNavRef = useRef<{ episodeNumbers: number[]; availableSeasons: number[]; episodeListConfirmed?: boolean }>({ episodeNumbers: [], availableSeasons: [] });
   // Lista de server_keys bloqueados para o tmdbId atual (vindos do painel admin)
   const [blockedServerKeys, setBlockedServerKeys] = useState<Set<string>>(new Set());
   // Controle do overlay anti-flash: permanece preto até a skin estética estar pronta
@@ -430,6 +430,10 @@ export function VideoPlayerModal({
   // Troca manual em voo a partir de fonte confirmada: se a nova falhar
   // antes de confirmar, o fallback prioriza o retorno a ela (1x).
   const manualSwitchReturnRef = useRef<{ identity: string; fromKey: string; toKey: string; positionSec: number; at: number } | null>(null);
+  // Preferência manual EXPLÍCITA aguardando confirmação de reprodução:
+  // só persiste quando a fonte escolhida toca de verdade. Automática
+  // nunca vira preferência; manual que falha não fica salva.
+  const pendingManualPreferenceRef = useRef<{ identity: string; key: string } | null>(null);
   // Pausa capturada antes da troca manual: reaplicada na fonte nova
   // até tick pausado confirmar (pendingPause da skin expirava na troca).
   const pendingManualPauseRef = useRef<{ identity: string; serverKey: string; requestedAtMs: number; lastSentAtMs: number } | null>(null);
@@ -1380,7 +1384,7 @@ export function VideoPlayerModal({
   }, []);
 
   // Temporadas/episódios: disponibilidade, lista filtrada e totais (hook extraído na Fase 2)
-  const { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers } =
+  const { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers, episodeListConfirmed } =
     useSeasonEpisodes({
       isOpen, isSeries, resolvedAsMovie, tmdbId, resolvedId, season, episode, initialSeason,
       seriesDetails, catalogSeasons, seasonData, setSeasonData, setLoadingSeason,
@@ -1465,7 +1469,7 @@ export function VideoPlayerModal({
   // Ref para leitura da lista de servidores sem forçar re-execução de effects
   const serversRef = useRef(servers);
   serversRef.current = servers;
-  episodeNavRef.current = { episodeNumbers, availableSeasons };
+  episodeNavRef.current = { episodeNumbers, availableSeasons, episodeListConfirmed };
 
   const prepareStartup = async (targetSeason:number,targetEpisode:number,epoch:number,preferred?:string,keys?:string[],refresh=false,userPreferred=false):Promise<string|null|undefined> => {
     startupControllerRef.current?.abort();const controller=new AbortController();startupControllerRef.current=controller;
@@ -1545,9 +1549,9 @@ export function VideoPlayerModal({
     if (!Number.isInteger(targetId) || targetId < 1) return;
     // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente;
     // fim de temporada -> E1 da próxima, que antes não era pré-aquecido)
-    const warmTarget = episodeNumbers.length
+    const warmTarget = episodeListConfirmed
       ? nextEpisodeTarget({ season, episode, episodeNumbers, availableSeasons })
-      : (totalSeasonEpisodes > episode ? { season, episode: episode + 1, isNextSeason: false } : null);
+      : null;
     if (!warmTarget) return;
     // Modo avião / próximo já baixado: prewarm de rede é gasto à toa.
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -1580,7 +1584,7 @@ export function VideoPlayerModal({
       }
     }, 8000);
     return () => clearTimeout(timer);
-  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, availableSeasons, title, selectedServerKey]);
+  }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, availableSeasons, episodeListConfirmed, title, selectedServerKey]);
 
 
   // ── Transição de próximo episódio (padrão Netflix) ─────────────────────
@@ -1740,13 +1744,12 @@ export function VideoPlayerModal({
         offlineIndex: offlineIndex ?? {},
       });
     }
-    if (nav.episodeNumbers.length) {
-      return nextEpisodeTarget({ season, episode, episodeNumbers: nav.episodeNumbers, availableSeasons: nav.availableSeasons });
-    }
-    // Sem lista confirmada ainda: próximo número na mesma temporada
-    // (mesmo fallback do card da skin); o guard da navegação corrige
-    // p/ próxima temporada se passar do limite confirmado.
-    return { season, episode: episode + 1, isNextSeason: false };
+    // Sem lista CONFIRMADA o alvo é desconhecido (null) em todas as
+    // superfícies — countdown, card, voz, tecla e MediaSession. Antes
+    // inventava episódio+1 (finale sem lista avançava p/ inexistente)
+    // e divergia do card da skin.
+    if (!nav.episodeListConfirmed) return null;
+    return nextEpisodeTarget({ season, episode, episodeNumbers: nav.episodeNumbers, availableSeasons: nav.availableSeasons });
   };
 
   const warmNextEpisodeSource = (target: { season: number; episode: number }) => {
@@ -2149,7 +2152,15 @@ export function VideoPlayerModal({
     // Clicar no servidor já selecionado (manual, sem erro) não
     // recarrega a mesma fonte; retry automático/erro explícito segue.
     if (!automatic && serverKey === selectedServerKeyRef.current && !errorRef.current &&
-        playbackConfirmedRef.current) return;
+        playbackConfirmedRef.current) {
+      // Clique manual no servidor que JÁ toca: escolha explícita já
+      // confirmada pela reprodução — persiste sem recarregar.
+      const persistableKey = normalizeVisibleServerKey(serverKey, servers);
+      if (tmdbId && persistableKey) {
+        try { localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), persistableKey); } catch {}
+      }
+      return;
+    }
     // Intenção pausado/tocando capturada ANTES da troca: fonte nova
     // não retoma tocando quem estava pausado. Vale p/ manual, p/
     // fallback automático com pausa intencional vigente (erro com o
@@ -2191,11 +2202,15 @@ export function VideoPlayerModal({
       // Escolha manual do servidor: orçamento de reload recomeça.
       reloadBudgetRef.current = createReloadBudget();
       const persistableKey = normalizeVisibleServerKey(serverKey, servers);
-      if (tmdbId && persistableKey) {
-        try {
-          localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), persistableKey);
-        } catch {}
-      }
+      // Não persiste já: manual que falha não pode ficar salva como se
+      // tivesse tocado. Confirmação de reprodução persiste (abaixo).
+      pendingManualPreferenceRef.current = persistableKey
+        ? { identity: healthIdentityRef.current, key: persistableKey }
+        : null;
+    } else if (pendingManualPreferenceRef.current &&
+        pendingManualPreferenceRef.current.key !== serverKey) {
+      // Fallback automático p/ outra fonte: a manual falhou, descarta.
+      pendingManualPreferenceRef.current = null;
     }
     if (serverKey === 'srv_mixdrop') mixdropRoutingRef.current.reset(mixdropRoutingIdentity);
     // Troca manual/fallback durante seek não confirmado retoma da
@@ -3252,7 +3267,14 @@ export function VideoPlayerModal({
         let initialMixdropFid: string | null = null;
         if (!startupPlanRef.current && targetServerKey === "srv_streamtape" && tmdbId) await waitForPlayerLookup(lookupMixdropFileId(targetSeason, targetEpisode));
 
-        if (!isSeries && isMixdropTarget && !isBlockedByAdmin("srv_mixdrop", activeBlockedKeys) && defaultUrl && (defaultUrl.includes("mixdrop.") || defaultUrl.includes("mxdrop."))) {
+        // defaultUrl MixDrop NÃO força sobre a verificação: com plano
+        // do prepareStartup, quem manda é a fonte provada/áudio/
+        // preferência explícita já escolhida (só usa a URL dedicada se
+        // o escolhido É o MixDrop). Sem plano (probe falhou) e sem
+        // escolha explícita/salva, o link dedicado segue valendo.
+        const mixdropDedicatedAllowed = targetServerKey === "srv_mixdrop" ||
+          (!startupPlanRef.current && !hasExplicitUserServer);
+        if (!isSeries && isMixdropTarget && mixdropDedicatedAllowed && !isBlockedByAdmin("srv_mixdrop", activeBlockedKeys) && defaultUrl && (defaultUrl.includes("mixdrop.") || defaultUrl.includes("mxdrop."))) {
           targetServerKey = "srv_mixdrop"; targetUrl = defaultUrl;
         } else {
           let resolvedTargetUrl = "";
@@ -3906,15 +3928,20 @@ export function VideoPlayerModal({
             setPausedReady(false);
             finishTransitionRef.current("playing");
             retrySameServerRef.current = false;
-            const wasFallback = fallbackAttemptsRef.current.size > 0;
             // Keep exhausted sources for this content session. A short-lived
             // play signal must not reopen the failed fallback chain.
 
-            const persistableServerKey = normalizeVisibleServerKey(selectedServerKey, serversRef.current);
-            if (tmdbId && !wasFallback && persistableServerKey) {
-              try {
-                localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), persistableServerKey);
-              } catch (e) { }
+            // Só preferência manual explícita persiste, e só agora que
+            // ela tocou: abertura automática/fallback não vira manual.
+            const pendingManual = pendingManualPreferenceRef.current;
+            if (pendingManual && pendingManual.identity === healthIdentityRef.current &&
+                pendingManual.key === normalizeVisibleServerKey(selectedServerKey, serversRef.current)) {
+              pendingManualPreferenceRef.current = null;
+              if (tmdbId) {
+                try {
+                  localStorage.setItem(preferredServerStorageKey(tmdbId, isSeries), pendingManual.key);
+                } catch (e) { }
+              }
             }
 
             // Salto automático para o segundo exato salvo se aberto via "Continuar Assistindo"
@@ -4159,11 +4186,11 @@ export function VideoPlayerModal({
         }
 
         if (fallbackAttemptsRef.current.has(selectedServerKey) && !forceRetrySameServerRef.current) {
-          // Beco sem saída silencioso vira tela de erro com retry: sem
-          // isso, nada acontecia — sem fallback e sem mensagem.
-          setActiveIframeUrl(null);
-          setIsLoading(false);
-          setError('Não foi possível iniciar nas fontes disponíveis. Tente novamente.');
+          // Erro duplicado no meio do fallback/expansão sondada NÃO é
+          // terminal: a cascata já está em voo (expansão aguardando
+          // probe) e decide o desfecho — erro final só dela, quando
+          // esgotar de verdade. Antes virava tela de erro no meio.
+          silentFallbackRef.current();
           return;
         }
         console.warn(`[VideoPlayerModal] Servidor informou erro/indisponibilidade (${event.data.reason || event.data.type}). Acionando fallback automático para próximo servidor homologado...`);
@@ -4893,6 +4920,10 @@ export function VideoPlayerModal({
   // Frente C: restaura a legenda preferida (por rótulo) uma vez por
   // episódio, quando as alternativas chegam. Sem match, fica a padrão.
   const subtitleRestoredForRef = useRef<string>("");
+  // Escolha manual de legenda neste episódio: restauração automática
+  // (alternativas chegando/mudando rótulos) não desfaz o que o usuário
+  // acabou de escolher.
+  const manualSubtitleChoiceRef = useRef<string>("");
   useEffect(() => {
     // Título na chave: mesmo S:E + mesmos rótulos em outra série não
     // pode pular a restauração da versão preferida deste título.
@@ -4901,6 +4932,7 @@ export function VideoPlayerModal({
       labels: subtitleAlternatives.map((a) => a.label),
     });
     if (!isOpen || !subtitleAlternatives.length || subtitleRestoredForRef.current === key) return;
+    if (manualSubtitleChoiceRef.current === healthIdentity) return;
     subtitleRestoredForRef.current = key;
     const lang = playerPrefsRef.current.subtitleLanguage;
     if (!playerPrefsRef.current.subtitleEnabled || !lang) return;
@@ -5718,10 +5750,6 @@ export function VideoPlayerModal({
                 <div className="pt-1 sm:pt-2 flex gap-2 sm:gap-3 flex-wrap justify-center">
                   <button
                     onClick={() => {
-                      fallbackAttemptsRef.current.clear();
-                      startupExpandedRef.current = false;
-                      provenRetryRef.current = { identity: '', keys: new Set() };
-                      exhaustedDefinitiveRef.current = { identity: '', keys: new Set() };
                       setError(null);
                       setIsLoading(true);
                       // Erro de download local: tentar de novo é remontar
@@ -5732,14 +5760,44 @@ export function VideoPlayerModal({
                       let preferredRetry: string | null = null;
                       try { preferredRetry = normalizeVisibleServerKey(localStorage.getItem(preferredServerStorageKey(tmdbId, isSeries)), servers); } catch {}
                       const reconnectKey = resolveReconnectServerKey({ serverKeys: servers.map((srv) => srv.key), currentKey: selectedServerKey, preferredKey: preferredRetry });
-                      // Fonte provada/listada primeiro: preferência salva
-                      // sem o episódio não pode roubar o retry da única
-                      // fonte que existe (Saimo T7E25/E26).
-                      const srv = servers.find((s) => retryHealth[s.key]?.state === 'available')
-                        || servers.find((s) => retryHints[s.key]?.listed && playbackHealthState(retryHealth, s.key) !== 'unavailable')
-                        || (reconnectKey && playbackHealthState(retryHealth, reconnectKey) !== 'unavailable' ? servers.find((s) => s.key === reconnectKey) : undefined)
-                        || servers.find((s) => playbackHealthState(retryHealth, s.key) !== 'unavailable') || servers[0];
+                      // Retry exclui quem já falhou nesta cascata (tentados
+                      // + exhausted definitivo) e ordena por áudio provado
+                      // (dublado > desconhecido > legendado) e prova
+                      // (available > listado > inconclusivo); preferência
+                      // salva só desempata. Antes voltava p/ o servidor
+                      // que falhou se o probe dizia "available".
+                      const failedKeys = new Set<string>([
+                        ...fallbackAttemptsRef.current,
+                        ...(exhaustedDefinitiveRef.current.identity === healthIdentity
+                          ? exhaustedDefinitiveRef.current.keys : []),
+                      ]);
+                      const audioRank = (key: string) =>
+                        knownServerAudio(key) === 'dub' ? 0 : knownServerAudio(key) === 'leg' ? 2 : 1;
+                      const proofRank = (key: string) =>
+                        retryHealth[key]?.state === 'available' ? 0
+                          : retryHints[key]?.listed ? 1
+                            : playbackHealthState(retryHealth, key) === 'unavailable' ? 3 : 2;
+                      const rankRetry = (list: typeof servers) => [...list].sort((a, b) =>
+                        audioRank(a.key) - audioRank(b.key) ||
+                        proofRank(a.key) - proofRank(b.key) ||
+                        Number(b.key === preferredRetry || b.key === reconnectKey) -
+                          Number(a.key === preferredRetry || a.key === reconnectKey));
+                      const notFailed = servers.filter((srv) =>
+                        !failedKeys.has(srv.key) &&
+                        serverContentEvidence(srv.key, retryHints, retryHealth) !== 'absent');
+                      // Todos falharam: nova rodada ordenada (sem apagar a
+                      // evidência de áudio/prova), nunca a ordem crua.
+                      const srv = rankRetry(notFailed.length ? notFailed : servers)[0];
                       if (srv) {
+                        // Cascata do retry não retorna aos que falharam:
+                        // mantém tentados/exhausted; só o escolhido sai.
+                        fallbackAttemptsRef.current.delete(srv.key);
+                        if (!notFailed.length) {
+                          fallbackAttemptsRef.current.clear();
+                          exhaustedDefinitiveRef.current = { identity: '', keys: new Set() };
+                        }
+                        startupExpandedRef.current = false;
+                        provenRetryRef.current = { identity: '', keys: new Set() };
                         handleServerSwitch(srv.key, true);
                       } else {
                         handleExtract(urlInput);
@@ -5823,25 +5881,25 @@ export function VideoPlayerModal({
                 subtitleUrl={subtitleUrl}
                 subtitleAlternatives={subtitleAlternatives}
                 activeSubtitleIndex={activeSubtitleIdx}
-                onSelectSubtitleAlternative={(idx) => { updatePrefs({ subtitleEnabled: true, subtitleLanguage: subtitleAlternatives[idx]?.label ?? null }); handleSelectSubtitleAlternative(idx); }}
+                onSelectSubtitleAlternative={(idx) => { manualSubtitleChoiceRef.current = healthIdentity; updatePrefs({ subtitleEnabled: true, subtitleLanguage: subtitleAlternatives[idx]?.label ?? null }); handleSelectSubtitleAlternative(idx); }}
                 subtitleStatus={subtitleStatus}
                 onRetrySubtitle={handleRetrySubtitle}
                 preferredSubtitleEnabled={playerPrefs.subtitleLanguage ? playerPrefs.subtitleEnabled : undefined}
                 serverHasOwnSubtitle={serverHasOwnSubtitle}
                 onSubtitleDurationKnown={handleSubtitleDurationKnown}
-                onSubtitleEnabledChange={(enabled) => updatePrefs({
+                onSubtitleEnabledChange={(enabled) => { manualSubtitleChoiceRef.current = healthIdentity; updatePrefs({
                   subtitleEnabled: enabled,
                   // Grava o idioma também ao desligar: sem ele a pref
                   // "desligada" não era distinguível do default e o
                   // auto de anime religava na próxima abertura.
                   subtitleLanguage: subtitleAlternatives[activeSubtitleIdx]?.label ?? playerPrefs.subtitleLanguage,
-                })}
+                }); }}
                 nextMovieInfo={nextMovieInfo}
                 onPlayNextMovie={handlePlayNextMovie}
                 onPlaybackPausedChange={setIsMiniPlaybackPaused}
                 partyPlaybackRate={watchParty.role === "guest" ? (watchParty.room?.state.playbackRate ?? 1) : null}
                 watchPartyGuest={watchParty.role === "guest"}
-                offlineNextEpisode={isSeries && (isOfflineMediaUrl || selectedServerKey === "srv_download" || (typeof navigator !== "undefined" && navigator.onLine === false)) ? nextEpisodeNavTarget() : undefined}
+                offlineNextEpisode={isSeries && (isOfflineMediaUrl || selectedServerKey === "srv_download" || !episodeListConfirmed || (typeof navigator !== "undefined" && navigator.onLine === false)) ? nextEpisodeNavTarget() : undefined}
                 modalOverlayOpen={Boolean(autoplayCountdown || showEndScreen || watchPartyUi.open)}
                 isNativePiP={isNativePiP}
                 nextEpisodePromptSuppressed={nextEpisodeInteraction.promptSuppressed}

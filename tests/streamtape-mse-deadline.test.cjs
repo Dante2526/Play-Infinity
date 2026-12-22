@@ -17,7 +17,9 @@ test('iframe: prazo MSE de 8s força nativo uma vez e playing cancela', () => {
   // Guard anti-loop MSE<->nativo preservado.
   assert.match(routes, /if \(window\.__piMseNative\) return;/);
   // Posição inicial preservada no fallback.
-  assert.match(routes, /var pos = v\.currentTime \|\| initialSeek \|\| 0;/);
+  // initialSeek so vale antes de aplicar/tocar: seek pro inicio (0)
+  // nao volta p/ a retomada no fallback MSE->nativo (item 38).
+  assert.match(routes, /var pos = v\.currentTime \|\| \(!appliedInitial && !hasEverPlayed \? initialSeek : 0\) \|\| 0;/);
 });
 
 test('iframe: diagnóstico mse_timeout/mse_codec/mse_fatal/native_error via postMessage', () => {

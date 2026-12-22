@@ -125,12 +125,14 @@ test('metadados de timing: último cue, assinatura de dedupe e prune de obsoleta
 
   // Refresh com 1 versão apaga _v2/_v3 obsoletos (não ressuscita na leitura)
   const base = { mediaType: 'tv', tmdbId: '123', season: '1', episode: '2', lang: 'pt-BR' };
+  // _c2: chave versionada — cache de criterio antigo de casamento
+  // (legenda de outra obra, item 24) nao e mais lido.
   assert.deepEqual(helpers.staleSubtitleAlternativeFileNames(base, 1), [
-    'tv_123_s1_e2_pt-BR_v2.vtt',
-    'tv_123_s1_e2_pt-BR_v3.vtt',
+    'tv_123_s1_e2_pt-BR_c2_v2.vtt',
+    'tv_123_s1_e2_pt-BR_c2_v3.vtt',
   ]);
   assert.deepEqual(helpers.staleSubtitleAlternativeFileNames(base, 3), []);
-  assert.equal(helpers.subtitleAlternativeFileName(base, 0), 'tv_123_s1_e2_pt-BR.vtt');
+  assert.equal(helpers.subtitleAlternativeFileName(base, 0), 'tv_123_s1_e2_pt-BR_c2.vtt');
 });
 
 test('seleção por duração: último cue que encaixa vence; diferença pequena não troca', async () => {

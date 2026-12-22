@@ -2264,7 +2264,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-      if (!renewing && !v.ended && !desiredPaused && ((!hasStartedPlayback && startupPauseRetries < 2) || (lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200))) { if (!hasStartedPlayback) startupPauseRetries++; setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || initialSeek || 0; desiredPaused = true; }
+      if (!renewing && !v.ended && !desiredPaused && ((!hasStartedPlayback && startupPauseRetries < 2) || (lastPlayCmdAt > 0 && Date.now() - lastPlayCmdAt < 2200))) { if (!hasStartedPlayback) startupPauseRetries++; setTimeout(function() { if (!desiredPaused && v.paused) requestPlay(); }, 180); return; } if (!renewing) { if (pausedAt === null) pausedAt = Date.now(); pausedPosition = v.currentTime || (!hasStartedPlayback ? initialSeek : 0) || 0; desiredPaused = true; }
 
 
 

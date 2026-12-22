@@ -239,11 +239,19 @@ export function noteSustainedPlayback(
 // 4. Deadlines dos lookups do cliente
 // ---------------------------------------------------------------------
 
+/** Deadline TOTAL do lookup de legenda no SERVIDOR (subtitlesRoutes:
+ *  SUBTITLE_LOOKUP_DEADLINE_MS). O cliente espera ele fechar. */
+export const SUBTITLE_SERVER_DEADLINE_MS = 12_000;
+
 export const CLIENT_LOOKUP_DEADLINE_MS = {
   /** /api/extract-player: segura a capa até montar o iframe. */
   extract: 10_000,
-  /** /api/subtitles: sem prazo, o status ficava "loading" para sempre. */
-  subtitles: 15_000,
+  /** /api/subtitles: deadline do servidor (12s) + margem de rede/JSON.
+   *  Antes eram 15s contra 30s do servidor (item 32): o cliente
+   *  abortava no meio e perdia a legenda que o servidor ainda ia
+   *  entregar. 18s = 12s provados + 6s de margem; status "loading"
+   *  continua tendo teto e retry manual ao fim. */
+  subtitles: SUBTITLE_SERVER_DEADLINE_MS + 6_000,
   /** /api/encontrei-lookup: fileId aguardado na troca p/ MixDrop. */
   catalogue: 8_000,
 } as const;

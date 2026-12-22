@@ -1,9 +1,14 @@
 import { Capacitor } from '@capacitor/core';
+import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
+import { onAuthStateChanged } from "firebase/auth";
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 import { findMovieByTmdbId, findEpisode, type EncontreiResult } from "./encontreiCatalog";
 import { safeLocalStorage } from "../utils/safeStorage";
-import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate } from "./offlineStorage";
-import { canPlayDownloadOffline, offlineEpisodeIndexForSeries, readActiveProfileId, readActiveProfileKind } from "./profileScope";
+import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate, listBlobIds } from "./offlineStorage";
+import { canPlayDownloadOffline, extractTmdbCertification, offlineEpisodeIndexForSeries, PROFILE_SWITCHED_EVENT, readActiveProfileId, readActiveProfileKind } from "./profileScope";
+import { normalizeSubtitleAlternative, pickPreferredSubtitleAlternativeIndex, subtitleOffsetStorageKey, subtitleVersionSuffix, type SubtitleAlternative } from "../utils/subtitleSync";
+import { CLIENT_LOOKUP_DEADLINE_MS } from "./playbackRecovery";
+import { getDetails } from "./tmdb";
 import { auth } from "./firebase";
 
 // Base da VPS Oracle (Always Free até 10 TB de tráfego)
@@ -40,6 +45,13 @@ export interface DownloadHistoryItem {
    *  no perfil criança só aparece o que ela mesma baixou. Legado sem
    *  carimbo = só adulto vê. */
   profileId?: string;
+  /** Tipo do perfil dono no download (sidecar offline/kids). */
+  profileKind?: "adult" | "kids";
+  /** Classificação indicativa provada ("L"/"12"/"16"...); ausente =
+   *  desconhecida — no kids, desconhecida NÃO libera (regra fechada).
+   *  Preenchida pelo caller ou buscada no TMDB na conclusão. */
+  certification?: string | null;
+  adult?: boolean;
   /** Anime baixado continua anime ao reproduzir (legenda/servidor). */
   isAnime?: boolean;
   /** Áudio conhecido da cópia baixada; ausente = desconhecido
@@ -54,10 +66,19 @@ export interface DownloadHistoryItem {
    *  incompatible = arquivo não reproduz neste aparelho;
    *  no-space / too-large = barrado antes de gastar a transferência. */
   downloadState?: "interrupted" | "external" | "incompatible" | "no-space" | "too-large";
-  /** Legenda offline: missing = tentou e não achou (retry só do VTT). */
-  subtitleState?: "ready" | "missing";
+  /** Legenda offline: pending = busca em andamento (app fechou nela,
+   *  reconciliação vira missing + busca posterior); missing = tentou
+   *  e não achou (retry só do VTT, sinalizado no card). */
+  subtitleState?: "ready" | "missing" | "pending";
   /** Áudio p/ o qual a legenda salva vale (troca de áudio invalida). */
   subtitleAudio?: "dub" | "leg" | "unknown";
+  /** Metadados REAIS da legenda guardada (item 29): versão/lang/fps/
+   *  forced/partial/offset — offline aplica igual ao online. */
+  subtitleLang?: string;
+  subtitleFpsMilli?: number;
+  subtitleForced?: boolean;
+  subtitlePartial?: boolean;
+  subtitleOffsetSec?: number;
 }
 
 const DOWNLOAD_HISTORY_STORAGE_KEY = "playinfinity_download_history";
@@ -243,6 +264,181 @@ export function downloadIdForPlayback(input: {
   return input.type === "movie"
     ? `movie:${input.tmdbId}`
     : `tv:${input.tmdbId}:${input.season || 1}:${input.episode || 1}`;
+}
+
+/**
+ * Sidecar offline (downloads/playinfinity-offline-meta.json) que a
+ * página local de emergência (public/offline.html) lê p/ escopo de
+ * perfil sem acesso ao localStorage da origem remota. Formato fechado
+ * com a onda A: {version:1, activeProfile:{id,kind}, downloads:{id:
+ * {profileId,profileKind,certification,adult,complete,fileName,
+ * subtitleFileName}}}. fileName = nome COMMITADO no disco
+ * (<safeId>_<arquivo da geração>), resolvido pelo chamador via
+ * getBlob; sem prova de arquivo, complete=false e sem fileName —
+ * parcial novo nunca esconde o válido nem finge pronto.
+ */
+export interface OfflineSidecarEntry {
+  profileId?: string;
+  profileKind?: "adult" | "kids";
+  certification?: string | null;
+  adult?: boolean;
+  complete: boolean;
+  fileName?: string;
+  subtitleFileName?: string;
+}
+
+export function buildOfflineSidecar(input: {
+  history: DownloadHistoryItem[];
+  activeProfile: { id: string; kind: "adult" | "kids" };
+  committedFileNames?: Record<string, { fileName?: string; subtitleFileName?: string }>;
+}): { version: 1; activeProfile: { id: string; kind: "adult" | "kids" }; downloads: Record<string, OfflineSidecarEntry> } {
+  const downloads: Record<string, OfflineSidecarEntry> = {};
+  for (const item of input.history) {
+    const committed = input.committedFileNames?.[item.id];
+    const complete = item.hasOfflineBlob === true &&
+      item.downloadState !== "incompatible" &&
+      Boolean(committed?.fileName);
+    downloads[item.id] = {
+      ...(item.profileId ? { profileId: item.profileId } : {}),
+      ...(item.profileKind ? { profileKind: item.profileKind } : {}),
+      ...(item.certification ? { certification: item.certification } : {}),
+      ...(item.adult === true ? { adult: true } : {}),
+      complete,
+      ...(complete && committed?.fileName ? { fileName: committed.fileName } : {}),
+      ...(item.subtitleOffline && committed?.subtitleFileName
+        ? { subtitleFileName: committed.subtitleFileName }
+        : {}),
+    };
+  }
+  return { version: 1, activeProfile: input.activeProfile, downloads };
+}
+
+/** Nome no disco (Directory.Data/downloads) de um blob commitado. */
+export function offlineDiskFileName(id: string, storedFileName: string): string {
+  const safeId = id.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeName = (storedFileName || `${safeId}.mp4`).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `${safeId}_${safeName}`;
+}
+
+/**
+ * Indicador de download sem engasgo (item 40): progresso monotônico
+ * (retry/rotação nunca faz a barra andar p/ trás dentro da mesma
+ * tentativa), publicação coalescida (no máximo 1 update por janela,
+ * com flush final garantido pelo chamador) e velocidade amostrada
+ * numa janela maior que a da barra (ETA sem serrilhar).
+ */
+export const DOWNLOAD_PROGRESS_UI_MS = 250;
+export const DOWNLOAD_SPEED_SAMPLE_MS = 1000;
+
+export interface DownloadProgressState {
+  maxReceived: number;
+  lastUiAt: number;
+  speedSampleAt: number;
+  speedSampleBytes: number;
+  smoothedSpeed: number;
+}
+
+export function createDownloadProgressState(nowMs: number): DownloadProgressState {
+  return {
+    maxReceived: 0,
+    // Primeiro update publica já (não espera a janela).
+    lastUiAt: nowMs - DOWNLOAD_PROGRESS_UI_MS,
+    speedSampleAt: nowMs,
+    speedSampleBytes: 0,
+    smoothedSpeed: 0,
+  };
+}
+
+export function nextDownloadProgress(
+  state: DownloadProgressState,
+  input: { receivedBytes: number; totalBytes: number; nowMs: number; force?: boolean },
+): {
+  state: DownloadProgressState;
+  publish: boolean;
+  progress: number;
+  progressKnown: boolean;
+  bytesReceived: number;
+  speedBytesPerSec: number;
+} {
+  const received = Math.max(state.maxReceived, Math.max(0, Number(input.receivedBytes) || 0));
+  const totalBytes = Math.max(0, Number(input.totalBytes) || 0);
+  const next: DownloadProgressState = { ...state, maxReceived: received };
+  // Velocidade: amostra só fecha com janela suficiente; entre
+  // amostras o valor exibido fica (sem piscar 0 <-> pico).
+  if (input.nowMs - state.speedSampleAt >= DOWNLOAD_SPEED_SAMPLE_MS) {
+    const dtSec = (input.nowMs - state.speedSampleAt) / 1000;
+    const sample = dtSec > 0 ? Math.max(0, received - state.speedSampleBytes) / dtSec : 0;
+    next.smoothedSpeed = smoothDownloadSpeed(state.smoothedSpeed, sample);
+    next.speedSampleAt = input.nowMs;
+    next.speedSampleBytes = received;
+  }
+  const publish = Boolean(input.force) ||
+    input.nowMs - state.lastUiAt >= DOWNLOAD_PROGRESS_UI_MS;
+  if (publish) next.lastUiAt = input.nowMs;
+  return {
+    state: next,
+    publish,
+    progress: totalBytes > 0 ? Math.min(99, (received / totalBytes) * 100) : 0,
+    progressKnown: totalBytes > 0,
+    bytesReceived: received,
+    speedBytesPerSec: next.smoothedSpeed,
+  };
+}
+
+/**
+ * Offset que o usuário já ajustou p/ esta versão da legenda (item 29):
+ * procura nas chaves do player (legado sem servidor + por servidor)
+ * com o sufixo da versão. Só devolve valor quando há consenso —
+ * offsets divergentes por servidor não viram chute p/ o offline.
+ */
+export function pickOfflineSubtitleOffsetSec(
+  entries: ReadonlyArray<readonly [string, string]>,
+  baseKey: string,
+): number | null {
+  const values = new Set<number>();
+  for (const [key, raw] of entries) {
+    if (key !== baseKey && !key.startsWith(`${baseKey}_srv_`)) continue;
+    if (key.endsWith("_scalemode")) continue;
+    const value = Number(raw);
+    if (Number.isFinite(value) && Math.abs(value) <= 120) values.add(value);
+  }
+  return values.size === 1 ? [...values][0] : null;
+}
+
+/**
+ * Download pronto merece busca (posterior) de legenda? (item 33)
+ * Sem legenda sinalizada, pendente de app fechado, ou só forced/
+ * partial guardada (pode existir completa depois). Dublado sem
+ * legenda não é falta — legenda ali é opcional.
+ */
+export function downloadNeedsSubtitleSearch(
+  item: Pick<DownloadHistoryItem, "hasOfflineBlob" | "downloadState" | "subtitleOffline" | "subtitleState" | "subtitleForced" | "subtitlePartial" | "audio">,
+): boolean {
+  if (!item.hasOfflineBlob || item.downloadState === "incompatible") return false;
+  if (item.subtitleOffline) return item.subtitleForced === true || item.subtitlePartial === true;
+  if (item.audio === "dub" && item.subtitleState !== "missing") return false;
+  return true;
+}
+
+/**
+ * Varredura de órfãos (item 34): blob registrado sem item no
+ * histórico e sem download ativo/tocando é órfão (remove/clear/app
+ * morto no meio). Legenda órfã idem, pelo id base.
+ */
+export function orphanBlobIds(input: {
+  blobIds: readonly string[];
+  historyIds: ReadonlySet<string>;
+  activeIds: ReadonlySet<string>;
+  inUseId?: string | null;
+}): string[] {
+  return input.blobIds.filter((blobId) => {
+    const baseId = blobId.endsWith(":subtitle")
+      ? blobId.slice(0, -":subtitle".length)
+      : blobId;
+    if (input.historyIds.has(baseId)) return false;
+    if (input.activeIds.has(baseId) || input.inUseId === baseId) return false;
+    return true;
+  });
 }
 
 // Download em reprodução agora (mini/full): a limpeza automática
@@ -1031,8 +1227,11 @@ export async function fetchDownloadBody(input: {
   }
   rememberPartialDownloadCache(input.id, cache);
   const reusedBytes = [...cache.segments.values()].reduce((sum, s) => sum + s.bytes, 0);
-  const receivedNow = () => [...cache!.segments.values()].reduce((sum, s) => sum + s.bytes, 0);
-  input.onProgress?.(receivedNow(), totalBytes);
+  // Contador incremental: somar todos os segmentos a cada chunk de 4
+  // conexões era O(segmentos) por chunk na thread da UI (engasgo do
+  // indicador em filme grande).
+  let receivedTotal = reusedBytes;
+  input.onProgress?.(receivedTotal, totalBytes);
 
   const connections = Math.min(
     decideDownloadConnections(totalBytes, {
@@ -1057,6 +1256,7 @@ export async function fetchDownloadBody(input: {
     }
     if (state.complete && state.bytes === span) return;
     if (state.bytes > span) {
+      receivedTotal -= state.bytes;
       state.chunks = [];
       state.bytes = 0;
       state.complete = false;
@@ -1094,8 +1294,9 @@ export async function fetchDownloadBody(input: {
             state!.chunks.push(chunk);
             state!.bytes += chunk.length;
             newBytes += chunk.length;
+            receivedTotal += chunk.length;
             cache!.updatedAt = Date.now();
-            input.onProgress?.(receivedNow(), totalBytes);
+            input.onProgress?.(receivedTotal, totalBytes);
           },
         });
       } catch (err) {
@@ -1245,12 +1446,22 @@ export function recordDownload(item: Omit<DownloadHistoryItem, "timestamp">): vo
       ...item,
       isAnime: item.isAnime ?? previous?.isAnime,
       audio: item.audio ?? previous?.audio,
+      // Classificação/dono provados não somem num re-download que
+      // não os traz (sidecar/kids dependem deles).
+      certification: item.certification ?? previous?.certification,
+      adult: item.adult ?? previous?.adult,
+      profileKind: item.profileKind ?? previous?.profileKind,
       // Legenda antiga só vale p/ o mesmo episódio (id) e mesmo áudio:
       // re-download dublado não herda VTT do legendado (e vice-versa).
       subtitleOffline: item.subtitleOffline ?? (preserveSubtitle ? previous?.subtitleOffline : undefined),
       subtitleLabel: item.subtitleLabel ?? (preserveSubtitle ? previous?.subtitleLabel : undefined),
       subtitleState: item.subtitleState ?? (preserveSubtitle ? (previous?.subtitleState ?? "ready") : undefined),
       subtitleAudio: item.subtitleAudio ?? (preserveSubtitle ? (previous?.subtitleAudio ?? previous?.audio) : undefined),
+      subtitleLang: item.subtitleLang ?? (preserveSubtitle ? previous?.subtitleLang : undefined),
+      subtitleFpsMilli: item.subtitleFpsMilli ?? (preserveSubtitle ? previous?.subtitleFpsMilli : undefined),
+      subtitleForced: item.subtitleForced ?? (preserveSubtitle ? previous?.subtitleForced : undefined),
+      subtitlePartial: item.subtitlePartial ?? (preserveSubtitle ? previous?.subtitlePartial : undefined),
+      subtitleOffsetSec: item.subtitleOffsetSec ?? (preserveSubtitle ? previous?.subtitleOffsetSec : undefined),
       // Nova tentativa limpa estado de falha anterior (quem grava o
       // estado externo/interrompido passa explicitamente).
       downloadState: item.downloadState,
@@ -1357,6 +1568,165 @@ export function clearDownloadHistory(): void {
   }
 }
 
+export const OFFLINE_SIDECAR_FILE_NAME = "playinfinity-offline-meta.json";
+
+let sidecarSyncInFlight: Promise<void> | null = null;
+let sidecarSyncDirty = false;
+const certificationFetchAttempted = new Set<string>();
+
+/**
+ * Classificação provada p/ o sidecar/kids: caller pode trazer; sem
+ * ela, busca no TMDB (1x por título/sessão, best-effort — falha de
+ * rede não grava ausência, só não libera no kids até provar).
+ */
+async function ensureDownloadCertification(item: DownloadHistoryItem): Promise<void> {
+  if (item.certification || certificationFetchAttempted.has(item.id)) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  certificationFetchAttempted.add(item.id);
+  try {
+    const details = await getDetails(item.tmdbId, item.type === "series" ? "tv" : "movie");
+    if (!details || details.id !== item.tmdbId) return;
+    const certification = extractTmdbCertification(details);
+    const history = getDownloadHistory();
+    const idx = history.findIndex((h) => h.id === item.id);
+    if (idx === -1) return;
+    history[idx] = {
+      ...history[idx],
+      ...(certification ? { certification } : {}),
+      ...(details.adult === true ? { adult: true } : {}),
+    };
+    safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+  } catch { /* sem prova: kids segue sem liberar, adulto intacto */ }
+}
+
+/**
+ * Grava o sidecar offline (só nativo: é o arquivo que a página local
+ * de emergência lê). Chamado ao concluir download/legenda, remover,
+ * limpar, reconciliar e trocar de perfil — coalescido p/ rajadas de
+ * eventos virarem uma escrita só, sempre com o estado mais novo.
+ */
+export function syncOfflineSidecar(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return Promise.resolve();
+  if (sidecarSyncInFlight) {
+    sidecarSyncDirty = true;
+    return sidecarSyncInFlight;
+  }
+  sidecarSyncInFlight = (async () => {
+    try {
+      do {
+        sidecarSyncDirty = false;
+        const history = getDownloadHistory();
+        // Classificação faltante de download pronto: busca antes de
+        // gravar (limitado aos prontos; 1x/sessão por título).
+        for (const item of history) {
+          if (item.hasOfflineBlob && !item.certification) {
+            await ensureDownloadCertification(item);
+          }
+        }
+        const freshHistory = getDownloadHistory();
+        const committedFileNames: Record<string, { fileName?: string; subtitleFileName?: string }> = {};
+        for (const item of freshHistory) {
+          if (!item.hasOfflineBlob) continue;
+          const stored = await getBlob(item.id).catch(() => null);
+          if (!stored?.fileName) continue;
+          const entry: { fileName?: string; subtitleFileName?: string } = {
+            fileName: offlineDiskFileName(item.id, stored.fileName),
+          };
+          if (item.subtitleOffline) {
+            const storedSub = await getBlob(subtitleBlobIdFor(item.id)).catch(() => null);
+            if (storedSub?.fileName) {
+              entry.subtitleFileName = offlineDiskFileName(subtitleBlobIdFor(item.id), storedSub.fileName);
+            }
+          }
+          committedFileNames[item.id] = entry;
+        }
+        const sidecar = buildOfflineSidecar({
+          history: freshHistory,
+          activeProfile: { id: readActiveProfileId(), kind: readActiveProfileKind() },
+          committedFileNames,
+        });
+        await Filesystem.writeFile({
+          path: `downloads/${OFFLINE_SIDECAR_FILE_NAME}`,
+          data: JSON.stringify(sidecar),
+          directory: Directory.Data,
+          encoding: Encoding.UTF8,
+          recursive: true,
+        });
+      } while (sidecarSyncDirty);
+    } catch {
+      // Sidecar é integração de emergência: falhar aqui nunca quebra
+      // download/reprodução (offline.html pergunta adulto/criança).
+    } finally {
+      sidecarSyncInFlight = null;
+    }
+  })();
+  return sidecarSyncInFlight;
+}
+
+/**
+ * Varre blobs órfãos (item 34): registro no IndexedDB/Filesystem sem
+ * item no histórico, sem download ativo e sem estar tocando. Arquivo
+ * físico nativo sem registro e sem dono conhecido também sai — mas
+ * nunca durante transferência (geração em escrita) nem o sidecar.
+ */
+export async function sweepOrphanDownloadBlobs(): Promise<number> {
+  try {
+    const activeIds = new Set(
+      [...activeDownloads.values()]
+        .filter((d) => isDownloadInFlight(d.status))
+        .map((d) => d.id),
+    );
+    if (activeIds.size > 0 || subtitleSavesInFlight.size > 0) return 0;
+    const history = getDownloadHistory();
+    const historyIds = new Set(history.map((item) => item.id));
+    const blobIds = await listBlobIds().catch(() => [] as string[]);
+    const orphans = orphanBlobIds({
+      blobIds,
+      historyIds,
+      activeIds,
+      inUseId: offlinePlaybackInUseId,
+    });
+    let removed = 0;
+    for (const orphanId of orphans) {
+      await deleteBlob(orphanId).catch(() => {});
+      removed++;
+    }
+    if (Capacitor.isNativePlatform()) {
+      // Físico sem registro: só apaga o que não é arquivo commitado
+      // de item do histórico (nome commitado via getBlob) nem sidecar.
+      const committedNames = new Set<string>([OFFLINE_SIDECAR_FILE_NAME]);
+      for (const item of history) {
+        const stored = await getBlob(item.id).catch(() => null);
+        if (stored?.fileName) committedNames.add(offlineDiskFileName(item.id, stored.fileName));
+        const storedSub = await getBlob(subtitleBlobIdFor(item.id)).catch(() => null);
+        if (storedSub?.fileName) {
+          committedNames.add(offlineDiskFileName(subtitleBlobIdFor(item.id), storedSub.fileName));
+        }
+      }
+      const listing = await Filesystem.readdir({
+        path: "downloads",
+        directory: Directory.Data,
+      }).catch(() => null);
+      for (const entry of listing?.files || []) {
+        const name = typeof entry === "string" ? entry : entry?.name;
+        if (!name || committedNames.has(name)) continue;
+        if (offlinePlaybackInUseId &&
+            name.startsWith(`${offlinePlaybackInUseId.replace(/[^a-zA-Z0-9._-]/g, "_")}_`)) continue;
+        await Filesystem.deleteFile({
+          path: `downloads/${name}`,
+          directory: Directory.Data,
+        }).catch(() => {});
+        removed++;
+      }
+    }
+    if (removed > 0) void syncOfflineSidecar();
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * NOVO: Marca que um item do histórico tem o blob offline pronto no IndexedDB/Filesystem.
  * Chamado depois que saveBlob() completa com sucesso no triggerDirectDownload.
@@ -1376,9 +1746,16 @@ export function markOfflineBlobReady(id: string, blobSize: number, generation?: 
       hasOfflineBlob: true,
       downloadState: undefined,
       blobSize,
+      // Item 33: a busca da legenda começa agora e nasce sinalizada
+      // como pendente — fechar o app nela não deixa "pronto" mudo
+      // sem legenda (reconciliação vira missing + busca posterior).
+      ...(history[idx].subtitleOffline || history[idx].audio === "dub"
+        ? {}
+        : { subtitleState: "pending" as const }),
     };
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+    void syncOfflineSidecar();
     console.log(`[DownloadService] Item "${id}" marcado como offline-ready (${(blobSize / 1024 / 1024).toFixed(1)}MB)`);
   } catch (err) {
     console.warn("[DownloadService] Erro ao marcar offline-ready:", err);
@@ -1402,18 +1779,49 @@ export function markDownloadIncompatible(id: string): void {
  * ativo nesta sessão vira estado honesto (interrompido/externo),
  * nunca "Preparando offline..." eterno de um app morto no meio.
  */
+const subtitleAutoRetryAttempted = new Set<string>();
+
 export function reconcileInterruptedDownloads(): DownloadHistoryItem[] {
   try {
     const history = getDownloadHistory();
     const activeIds = [...activeDownloads.values()]
       .filter((d) => d.status === "queued" || d.status === "retrying" || d.status === "starting" || d.status === "downloading")
       .map((d) => d.id);
-    const reconciled = reconcileDownloadItems(history, activeIds, Capacitor.isNativePlatform());
+    let reconciled = reconcileDownloadItems(history, activeIds, Capacitor.isNativePlatform());
+    // Item 33: download pronto cuja busca de legenda foi interrompida
+    // (pending de app fechado, ou legado sem estado) vira "missing"
+    // sinalizado no card — nunca "pronto" mudo sem legenda.
+    reconciled = reconciled.map((item) => {
+      if (!item.hasOfflineBlob || item.subtitleOffline) return item;
+      if (item.subtitleState === "pending" && item.audio === "dub") {
+        return { ...item, subtitleState: undefined };
+      }
+      if (item.subtitleState === "pending" ||
+          (item.subtitleState === undefined && item.audio !== "dub")) {
+        return { ...item, subtitleState: "missing" as const };
+      }
+      return item;
+    });
     const changed = reconciled.some((item, i) => item !== history[i]);
     if (changed) {
       safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(reconciled));
       window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: reconciled }));
     }
+    // Busca posterior automática (1x/sessão por item, só online):
+    // sem legenda ou só forced/partial guardada tenta achar a completa
+    // sem o usuário precisar caçar o botão de retry.
+    if (typeof navigator === "undefined" || navigator.onLine !== false) {
+      for (const item of reconciled) {
+        if (subtitleAutoRetryAttempted.has(item.id)) continue;
+        if (activeIds.includes(item.id)) continue;
+        if (!downloadNeedsSubtitleSearch(item)) continue;
+        subtitleAutoRetryAttempted.add(item.id);
+        void retryOfflineSubtitle(item.id).catch(() => false);
+      }
+    }
+    // Órfãos de sessões anteriores + sidecar com o estado reconciliado.
+    void sweepOrphanDownloadBlobs();
+    void syncOfflineSidecar();
     return reconciled;
   } catch {
     return getDownloadHistory();
@@ -1854,7 +2262,10 @@ export function downloadTicketRequestFor(url: string): {
   }
 }
 
-export async function authorizeDownloadUrl(url: string): Promise<DownloadAuthorization> {
+export async function authorizeDownloadUrl(
+  url: string,
+  options?: { automatic?: boolean },
+): Promise<DownloadAuthorization> {
   const request = downloadTicketRequestFor(url);
   if (!request) {
     return { ok: false, code: "DOWNLOAD_TARGET_INVALID", error: "Link de download inválido." };
@@ -1892,7 +2303,11 @@ export async function authorizeDownloadUrl(url: string): Promise<DownloadAuthori
     const error = typeof data?.error === "string" ? data.error : "Não foi possível autorizar o download.";
     if (code === "PLUS_REQUIRED" && typeof window !== "undefined") {
       try {
-        window.dispatchEvent(new CustomEvent(DOWNLOAD_PLUS_REQUIRED_EVENT));
+        // Item 39: a origem vai no detalhe — automático (smart/viagem)
+        // não abre o card do Plus sozinho; clique do usuário abre.
+        window.dispatchEvent(new CustomEvent(DOWNLOAD_PLUS_REQUIRED_EVENT, {
+          detail: { userInitiated: options?.automatic !== true },
+        }));
       } catch {}
     }
     return { ok: false, code, error };
@@ -1933,8 +2348,14 @@ export function triggerDirectDownload(
     backdropUrl?: string;
     quality?: string;
     profileId?: string;
+    profileKind?: "adult" | "kids";
+    certification?: string | null;
+    adult?: boolean;
     isAnime?: boolean;
     audio?: "dub" | "leg" | "unknown";
+    /** Automático (smart/viagem): negado pelo servidor fica dormente,
+     *  sem abrir o card do Plus sozinho (item 39). */
+    automatic?: boolean;
     /** Perfil capturado no clique: troca p/ kids/outro perfil antes
      *  de gravar cancela a intenção (dono nunca é o perfil errado). */
     intentProfileId?: string;
@@ -1969,6 +2390,10 @@ export function triggerDirectDownload(
       || meta.intentProfileId
       || readActiveProfileId()
     : undefined;
+  const ownerProfileKind = meta
+    ? meta.profileKind ??
+      (ownerProfileId === readActiveProfileId() ? readActiveProfileKind() : undefined)
+    : undefined;
 
   // Clique repetido/retomar com transferência viva reaproveita o mesmo
   // download: nunca aborta a geração atual nem duplica card/estado.
@@ -1989,7 +2414,7 @@ export function triggerDirectDownload(
     // ticket registra "external" e clica — sem direito, nada de
     // registro fingindo download e o card do Plus abre pelo evento.
     void (async () => {
-      const authorized = await authorizeDownloadUrl(url);
+      const authorized = await authorizeDownloadUrl(url, { automatic: meta?.automatic });
       if (authorized.ok === false) {
         console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
         return;
@@ -2015,6 +2440,9 @@ export function triggerDirectDownload(
           backdropUrl: meta.backdropUrl,
           quality: meta.quality,
           profileId: ownerProfileId,
+          profileKind: ownerProfileKind,
+          certification: meta.certification,
+          adult: meta.adult,
           isAnime: meta.isAnime,
           audio: meta.audio,
           hasOfflineBlob: false, // web: download p/ o SO, sem blob offline provado
@@ -2081,6 +2509,9 @@ export function triggerDirectDownload(
       backdropUrl: meta.backdropUrl,
       quality: meta.quality,
       profileId: ownerProfileId,
+      profileKind: ownerProfileKind,
+      certification: meta.certification,
+      adult: meta.adult,
       isAnime: meta.isAnime,
       audio: meta.audio
     });
@@ -2189,7 +2620,7 @@ export function triggerDirectDownload(
         // Ticket em paralelo com a fila: quando o slot abre, a
         // transferência começa sem somar o RTT da autorização. Ticket
         // vale 4h e continua amarrado a este arquivo/usuário.
-        const authorizedPromise = authorizeDownloadUrl(url);
+        const authorizedPromise = authorizeDownloadUrl(url, { automatic: meta.automatic });
         releaseSlot = await downloadLimiter.acquire(abortController.signal, id);
         if (!isCurrent()) return;
         updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
@@ -2217,10 +2648,47 @@ export function triggerDirectDownload(
         let speedRecorded = false;
         let progressBaseline: number | null = null;
         let latestReceived = 0;
-        let lastProgressAt = Date.now();
-        let lastProgressReceived = 0;
-        let lastUiAt = 0;
-        let smoothedSpeed = 0;
+        // Indicador sem engasgo (item 40): monotônico, coalescido e
+        // com flush final — chunk que cai dentro da janela de UI não
+        // fica invisível até o próximo chunk chegar.
+        let progressState = createDownloadProgressState(Date.now());
+        let progressFlushTimer: ReturnType<typeof setTimeout> | null = null;
+        let lastProgressInput: { receivedBytes: number; totalBytes: number } | null = null;
+        const publishProgress = (force = false) => {
+          if (!lastProgressInput || !isCurrent()) return;
+          const next = nextDownloadProgress(progressState, {
+            ...lastProgressInput,
+            nowMs: Date.now(),
+            force,
+          });
+          progressState = next.state;
+          if (!next.publish) {
+            if (!progressFlushTimer) {
+              progressFlushTimer = setTimeout(() => {
+                progressFlushTimer = null;
+                publishProgress(true);
+              }, DOWNLOAD_PROGRESS_UI_MS);
+            }
+            return;
+          }
+          if (progressFlushTimer) {
+            clearTimeout(progressFlushTimer);
+            progressFlushTimer = null;
+          }
+          const receivedLength = next.bytesReceived;
+          updateActiveDownload(id, {
+            progress: next.progress,
+            progressKnown: next.progressKnown,
+            bytesReceived: receivedLength,
+            totalBytes: lastProgressInput.totalBytes,
+            speed: formatDownloadSpeedEta(
+              receivedLength,
+              lastProgressInput.totalBytes,
+              next.speedBytesPerSec,
+            ),
+            status: "downloading",
+          });
+        };
         const transferStartedAt = Date.now();
         const recordSpeedOnce = () => {
           if (speedRecorded || progressBaseline === null) return;
@@ -2257,6 +2725,16 @@ export function triggerDirectDownload(
             markDownloadFailed("Arquivo grande demais para baixar com segurança neste aparelho", "too-large");
             return "invalid";
           }
+          // Fase de salvamento visível: sem isto o indicador ficava
+          // engasgado em 99% durante probe+escrita no aparelho (GBs).
+          updateActiveDownload(id, {
+            status: "downloading",
+            progress: 99,
+            progressKnown: true,
+            bytesReceived: blob.size,
+            totalBytes: blob.size,
+            speed: "Salvando no aparelho…",
+          });
           const probe = await probeDownloadPlayable(blob);
           if (!isCurrent()) return "failed";
           if (!decideDownloadPlayability(probe).ok) {
@@ -2338,33 +2816,17 @@ export function triggerDirectDownload(
             onProgress: (receivedLength, totalBytes) => {
               if (progressBaseline === null) {
                 progressBaseline = receivedLength;
-                lastProgressReceived = receivedLength;
-                lastProgressAt = Date.now();
               }
-              latestReceived = receivedLength;
-              activeDownloadBytes.set(id, receivedLength);
+              latestReceived = Math.max(latestReceived, receivedLength);
+              activeDownloadBytes.set(id, latestReceived);
               const totalInMemory = [...activeDownloadBytes.values()].reduce((sum, n) => sum + n, 0);
               if (decideDownloadMemory(receivedLength).tooLarge || totalInMemory > 2560 * 1024 * 1024) {
                 transferTooLarge = true;
                 abortController.abort();
                 return;
               }
-              const now = Date.now();
-              if (now - lastUiAt < 250 || !isCurrent()) return;
-              const dtSec = (now - lastProgressAt) / 1000;
-              const sample = dtSec > 0 ? (receivedLength - lastProgressReceived) / dtSec : 0;
-              smoothedSpeed = smoothDownloadSpeed(smoothedSpeed, sample);
-              updateActiveDownload(id, {
-                progress: totalBytes > 0 ? Math.min(99, (receivedLength / totalBytes) * 100) : 0,
-                progressKnown: totalBytes > 0,
-                bytesReceived: receivedLength,
-                totalBytes,
-                speed: formatDownloadSpeedEta(receivedLength, totalBytes, smoothedSpeed),
-                status: "downloading",
-              });
-              lastUiAt = now;
-              lastProgressAt = now;
-              lastProgressReceived = receivedLength;
+              lastProgressInput = { receivedBytes: receivedLength, totalBytes };
+              publishProgress();
             },
           });
         } catch (transferErr) {
@@ -2377,6 +2839,11 @@ export function triggerDirectDownload(
           throw transferErr;
         }
         recordSpeedOnce();
+        publishProgress(true);
+        if (progressFlushTimer) {
+          clearTimeout(progressFlushTimer);
+          progressFlushTimer = null;
+        }
         if (!transfer || !isCurrent()) return;
         contentLength = transfer.totalBytes;
         contentType = transfer.contentType;
@@ -2427,9 +2894,10 @@ export function isValidSubtitleVtt(text: string): boolean {
 
 function markSubtitleOfflineReady(
   id: string,
-  label: string,
+  alternative: SubtitleAlternative,
   generation?: number,
   audio?: "dub" | "leg" | "unknown",
+  offsetSec?: number | null,
 ): void {
   try {
     if (generation !== undefined && downloadGenerations.get(id) !== generation) return;
@@ -2439,14 +2907,26 @@ function markSubtitleOfflineReady(
     history[idx] = {
       ...history[idx],
       subtitleOffline: true,
-      subtitleLabel: label,
+      // Versão/lang/fps/forced/partial/offset REAIS (item 29): o
+      // offline aplica drift pelo fps e rotula a língua provada.
+      subtitleLabel: alternative.label,
       subtitleState: "ready",
       subtitleAudio: audio ?? history[idx].audio,
+      subtitleLang: alternative.lang,
+      subtitleFpsMilli: alternative.fpsMilli,
+      subtitleForced: alternative.forced === true ? true : undefined,
+      subtitlePartial: alternative.partial === true ? true : undefined,
+      subtitleOffsetSec: offsetSec ?? history[idx].subtitleOffsetSec,
     };
     safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
     window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+    void syncOfflineSidecar();
   } catch {}
 }
+
+/** Buscas de legenda em voo: varredura de órfãos não apaga o VTT
+ *  que está sendo gravado (download já consta "completed"). */
+const subtitleSavesInFlight = new Set<string>();
 
 function markSubtitleOfflineMissing(id: string, generation?: number): void {
   try {
@@ -2481,10 +2961,33 @@ async function saveOfflineSubtitleFor(
     const existing = getDownloadHistory().find((h) => h.id === id);
     if (meta.audio !== "dub" && !existing?.subtitleOffline && isCurrent()) {
       markSubtitleOfflineMissing(id, generation);
+    } else if (existing?.subtitleState === "pending" && isCurrent()) {
+      // Dublado/legenda antiga: pendente não fica eterno.
+      const history = getDownloadHistory();
+      const idx = history.findIndex((h) => h.id === id);
+      if (idx >= 0) {
+        history[idx] = {
+          ...history[idx],
+          subtitleState: history[idx].subtitleOffline ? "ready" : undefined,
+        };
+        safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+        window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+      }
     }
     return false;
   };
+  subtitleSavesInFlight.add(id);
   try {
+    // Pendente sinalizado desde o início da busca (item 33).
+    if (meta.audio !== "dub" && isCurrent()) {
+      const history = getDownloadHistory();
+      const idx = history.findIndex((h) => h.id === id);
+      if (idx >= 0 && !history[idx].subtitleOffline) {
+        history[idx] = { ...history[idx], subtitleState: "pending" };
+        safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+        window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+      }
+    }
     const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
     const params = new URLSearchParams({
       tmdb: String(meta.tmdbId),
@@ -2502,15 +3005,26 @@ async function saveOfflineSubtitleFor(
       setTimeout(() => controller.abort(), ms);
       return controller.signal;
     };
+    // Mesmo deadline coerente do player (servidor 12s + margem).
     const lookup = await fetch(`${apiBase}/api/subtitles?${params}`, {
-      signal: timeoutSignal(15000),
+      signal: timeoutSignal(CLIENT_LOOKUP_DEADLINE_MS.subtitles),
     });
     if (!lookup.ok || !isCurrent()) return fail();
     const data = await lookup.json().catch(() => null);
-    const rawUrl = typeof data?.url === "string" ? data.url : null;
-    if (!rawUrl) return fail();
-    const vttUrl = rawUrl.startsWith("/") ? `${apiBase}${rawUrl}` : rawUrl;
-    const vttResponse = await fetch(vttUrl, { signal: timeoutSignal(15000) });
+    if (!data?.url || typeof data.url !== "string") return fail();
+    // Alternativas com metadados: guarda a primeira COMPLETA (forced
+    // só se for tudo o que existe, sinalizada no registro).
+    const resolveUrl = (u: string) => (u.startsWith("/") ? `${apiBase}${u}` : u);
+    const alternatives = (Array.isArray(data.alternatives) && data.alternatives.length > 0
+      ? data.alternatives
+          .map((a: any, i: number) => normalizeSubtitleAlternative(a, i, resolveUrl))
+          .filter((a: SubtitleAlternative | null): a is SubtitleAlternative => a !== null)
+      : [normalizeSubtitleAlternative(
+          { url: data.url, lang: data.lang, source: data.source }, 0, resolveUrl,
+        )].filter((a): a is SubtitleAlternative => a !== null));
+    const chosen = alternatives[pickPreferredSubtitleAlternativeIndex(alternatives)];
+    if (!chosen) return fail();
+    const vttResponse = await fetch(chosen.url, { signal: timeoutSignal(10000) });
     if (!vttResponse.ok || !isCurrent()) return fail();
     const text = await vttResponse.text();
     if (!isValidSubtitleVtt(text) || !isCurrent()) return fail();
@@ -2521,13 +3035,36 @@ async function saveOfflineSubtitleFor(
       { generation, isCurrent },
     );
     if (committed && isCurrent()) {
-      markSubtitleOfflineReady(id, "Legenda PT-BR", generation, meta.audio);
+      // Offset já ajustado pelo usuário p/ esta versão (consenso
+      // entre servidores) viaja junto p/ o offline aplicar.
+      let offsetSec: number | null = null;
+      try {
+        const baseKey = subtitleOffsetStorageKey({
+          isSeries: meta.type === "series",
+          id: meta.tmdbId,
+          season: meta.season,
+          episode: meta.episode,
+          versionSuffix: subtitleVersionSuffix(chosen.label),
+          serverKey: null,
+        });
+        const entries: Array<readonly [string, string]> = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith(baseKey)) {
+            entries.push([key, localStorage.getItem(key) || ""] as const);
+          }
+        }
+        offsetSec = pickOfflineSubtitleOffsetSec(entries, baseKey);
+      } catch { /* sem offset guardado: offline nasce no 0 honesto */ }
+      markSubtitleOfflineReady(id, chosen, generation, meta.audio, offsetSec);
       return true;
     }
     return fail();
   } catch {
     // Sem legenda junto: vídeo offline continua válido.
     return fail();
+  } finally {
+    subtitleSavesInFlight.delete(id);
   }
 }
 
@@ -2580,12 +3117,22 @@ export function retainOfflineBlobUrl(url: string): void {
  * ou null. Usada pelo lookup de legenda quando a rede não responde
  * (modo avião): anime legendado baixado toca com legenda offline.
  */
-export async function resolveOfflineSubtitleUrl(input: {
+export interface OfflineSubtitle {
+  url: string;
+  label: string;
+  lang?: string;
+  fpsMilli?: number;
+  forced?: boolean;
+  partial?: boolean;
+  offsetSec?: number;
+}
+
+export async function resolveOfflineSubtitle(input: {
   tmdbId?: number | null;
   type: "movie" | "series";
   season?: number;
   episode?: number;
-}): Promise<string | null> {
+}): Promise<OfflineSubtitle | null> {
   const tmdbId = Number(input.tmdbId);
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) return null;
   const id = downloadIdForPlayback({
@@ -2599,14 +3146,57 @@ export async function resolveOfflineSubtitleUrl(input: {
   try {
     const stored = await getBlob(subtitleBlobIdFor(id));
     if (!stored) return null;
-    if (stored.webviewUrl) return stored.webviewUrl;
-    if (!stored.blob || stored.blob.size <= 20) return null;
-    const url = URL.createObjectURL(stored.blob);
-    retainBlobUrl(retainedOfflineSubtitleUrls, url);
-    return url;
+    let url: string;
+    if (stored.webviewUrl) {
+      url = stored.webviewUrl;
+    } else {
+      if (!stored.blob || stored.blob.size <= 20) return null;
+      url = URL.createObjectURL(stored.blob);
+      retainBlobUrl(retainedOfflineSubtitleUrls, url);
+    }
+    const label = item.subtitleLabel || "Legenda PT-BR (baixada)";
+    // Offset guardado no download é aplicado offline (item 29):
+    // semeia a chave legada (sem servidor) que useSubtitleCues lê
+    // como fallback — só se o usuário ainda não ajustou esta versão
+    // neste aparelho (ajuste dele sempre vence o guardado).
+    if (typeof item.subtitleOffsetSec === "number" && item.subtitleOffsetSec !== 0) {
+      try {
+        const key = subtitleOffsetStorageKey({
+          isSeries: input.type === "series",
+          id: tmdbId,
+          season: input.season,
+          episode: input.episode,
+          versionSuffix: subtitleVersionSuffix(label),
+          serverKey: null,
+        });
+        if (localStorage.getItem(key) === null) {
+          localStorage.setItem(key, String(item.subtitleOffsetSec));
+        }
+      } catch { /* storage indisponível: offset só não aplica */ }
+    }
+    return {
+      url,
+      label,
+      ...(item.subtitleLang ? { lang: item.subtitleLang } : {}),
+      ...(item.subtitleFpsMilli ? { fpsMilli: item.subtitleFpsMilli } : {}),
+      ...(item.subtitleForced ? { forced: true } : {}),
+      ...(item.subtitlePartial ? { partial: true } : {}),
+      ...(typeof item.subtitleOffsetSec === "number"
+        ? { offsetSec: item.subtitleOffsetSec }
+        : {}),
+    };
   } catch {
     return null;
   }
+}
+
+export async function resolveOfflineSubtitleUrl(input: {
+  tmdbId?: number | null;
+  type: "movie" | "series";
+  season?: number;
+  episode?: number;
+}): Promise<string | null> {
+  return (await resolveOfflineSubtitle(input))?.url ?? null;
 }
 
 /**
@@ -2700,3 +3290,62 @@ export async function removeOfflineBlob(id: string) {
   await deleteBlob(subtitleBlobIdFor(id)).catch(() => {});
   return deleteBlob(id);
 }
+
+/**
+ * Logout/troca de conta (item 34): cancela transferências/fila,
+ * apaga blobs + histórico + exclusões da conta anterior e avisa o
+ * smartDownloads p/ limpar fila/estado dele. Download da conta
+ * anterior não fica tocável nem visível p/ a conta seguinte.
+ */
+export function clearDownloadsForAccountChange(): void {
+  // clearDownloadHistory já aborta controllers, bumpa gerações,
+  // apaga blobs (adiando só o que está tocando) e publica o vazio.
+  clearDownloadHistory();
+  partialDownloadCaches.clear();
+  activeDownloadBytes.clear();
+  subtitleAutoRetryAttempted.clear();
+  certificationFetchAttempted.clear();
+  try {
+    // Exclusões eram da conta anterior: a nova decide do zero.
+    safeLocalStorage.removeItem(DOWNLOAD_EXCLUSIONS_STORAGE_KEY);
+  } catch {}
+  try {
+    window.dispatchEvent(new CustomEvent("playinfinity:downloads_account_cleared"));
+  } catch {}
+  void syncOfflineSidecar();
+  void sweepOrphanDownloadBlobs();
+}
+
+// Ciclo de vida dos downloads neste aparelho:
+// - downloads_updated/troca de perfil: sidecar offline acompanha
+//   (dono/classificação/complete + perfil ativo p/ offline.html);
+// - logout/troca de conta: cancela e apaga (item 34). Só age depois
+//   de ver um uid nesta sessão — o primeiro callback null do boot
+//   (auth ainda resolvendo/modo avião) nunca apaga a biblioteca.
+let downloadLifecycleRegistered = false;
+function registerDownloadLifecycle(): void {
+  if (downloadLifecycleRegistered || typeof window === "undefined") return;
+  downloadLifecycleRegistered = true;
+  let sidecarTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleSidecar = () => {
+    if (sidecarTimer) return;
+    sidecarTimer = setTimeout(() => {
+      sidecarTimer = null;
+      void syncOfflineSidecar();
+    }, 300);
+  };
+  window.addEventListener("playinfinity:downloads_updated", scheduleSidecar);
+  window.addEventListener(PROFILE_SWITCHED_EVENT, scheduleSidecar);
+  let lastUid: string | null = null;
+  try {
+    onAuthStateChanged(auth, (user) => {
+      const uid = user?.uid ?? null;
+      if (lastUid && uid !== lastUid) {
+        clearDownloadsForAccountChange();
+      }
+      if (uid) lastUid = uid;
+      else if (lastUid && !uid) lastUid = null;
+    });
+  } catch { /* auth indisponível: nada a limpar */ }
+}
+registerDownloadLifecycle();

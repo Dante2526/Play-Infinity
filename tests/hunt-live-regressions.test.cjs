@@ -244,7 +244,9 @@ test('cast: endCastSession web/nativo e chamadas ao fechar/deslogar', () => {
   const cast = read('src/components/CastModal.tsx');
   assert.match(cast, /export async function endCastSession\(\): Promise<boolean>/);
   assert.match(cast, /session\.endSession\(true\);/);
-  assert.match(cast, /for \(const method of \['endSession', 'stop'\]\)/);
+  // Nativo: metodos REAIS do plugin (item 2) — endSession/stop nao
+  // existem nele e nunca encerravam a TV.
+  assert.match(cast, /for \(const method of \['sessionStop', 'sessionLeave'\]\)/);
   const app = read('src/App.tsx');
   // teardown (logout/troca/revogação), fechar Live e fechar VOD.
   assert.ok((app.match(/endCastSessionBestEffort\(\);/g) || []).length >= 4);
@@ -270,7 +272,9 @@ test('kids party: gate central em openPlayer cobre link e switchTitle', () => {
 
   const app = read('src/App.tsx');
   assert.match(app, /const ensureKidsCanPlay = useCallback\(async/);
-  assert.match(app, /if \(!\(await ensureKidsCanPlay\(\{ title, mediaType, tmdbId, isAnime \}\)\)\) \{\s*\n\s*return false;/);
+  // Gate recebe episodio + download offline (item 19: kids toca o
+  // proprio download em modo aviao com prova de classificacao).
+  assert.match(app, /if \(!\(await ensureKidsCanPlay\(\{\s*\n\s*title, mediaType, tmdbId, isAnime, season, episode,\s*\n\s*isOfflineDownload: isOfflinePlaybackUrl\(url\) \|\| serverKey === "srv_download",\s*\n\s*\}\)\)\) \{\s*\n\s*return false;/);
   assert.match(app, /detailsPending: true,/);
   assert.match(app, /const details = await getDetails\(input\.tmdbId, detailsType\);|details = await getDetails\(input\.tmdbId, detailsType\);/);
   assert.match(app, /showKidsBlockedNotice\(input\.title\);/);

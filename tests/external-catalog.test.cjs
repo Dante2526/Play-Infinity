@@ -1036,7 +1036,7 @@ test('guard: timeouts da cadeia externa coerentes — painel e sentinela não es
   const sentinel = read('server/services/adminSentinel.ts');
   const probe = read('server/services/liveChannelProbe.ts');
   assert.ok(
-    sentinel.includes('probeChannelServers(servers, probeLiveStreamUrl, providerDownDetected)') &&
+    sentinel.includes('probeChannelServers(servers, probeByteSignal, providerDownDetected, probeChannelOptions)') &&
     probe.includes('resolveLocalProxy: 10_000') &&
     probe.includes('viaLiveStreamProxy: 10_000') &&
     probe.includes('127.0.0.1'),

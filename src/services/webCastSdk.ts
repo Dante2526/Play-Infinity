@@ -153,18 +153,28 @@ export function isDirectCastUrl(url: string): boolean {
   return q.includes('.m3u8') || q.includes('.mp4');
 }
 
-/** ContentType pelo formato real (antes tudo que não era HLS virava mp4). */
-export function castContentType(url: string, isLive: boolean): string {
-  if (isLive) return 'application/x-mpegURL';
-  let path = '';
-  let search = '';
+/**
+ * ContentType pelo formato REAL da URL, ou null quando não dá pra
+ * provar (página HTML/embed, extensão desconhecida, wrapper). Live
+ * NÃO é sinônimo de HLS: canal .mp4/.ts rotulado mpegURL não toca na
+ * TV (item 23). Quem chama valida com validateCastMediaUrl() antes
+ * de mandar pro receiver — null aqui nunca vira rótulo inventado lá.
+ */
+export function classifyCastContentType(url: string): string | null {
+  if (!url) return null;
+  let parsed: URL;
   try {
-    const parsed = new URL(url, 'https://play-infinity.stream');
-    path = parsed.pathname.toLowerCase();
-    search = parsed.search.toLowerCase();
+    parsed = new URL(url, 'https://play-infinity.stream');
   } catch {
-    path = String(url || '').toLowerCase();
+    return null;
   }
+  if (!/^https?:$/.test(parsed.protocol)) return null;
+  const path = parsed.pathname.toLowerCase();
+  const search = parsed.search.toLowerCase();
+  // Wrapper HTML / página embed NUNCA é mídia, mesmo com .m3u8 na query.
+  if (/^\/api\/(watchplayer-stream|myembed-stream|md-stream|vixsrc-stream|anime-stream|embed-player|native-player)(\/|$)/.test(path)) return null;
+  if (/^\/api\/[a-z0-9/-]*-(proxy-iframe|lookup|resolve)(\/|$)/.test(path)) return null;
+  if (/\.(html?|php|aspx?|jsp|asp)$/.test(path)) return null;
   // Rotas proxy cujo topo (a URL que vai pro MediaInfo) é manifesto
   // HLS, mesmo sem ".m3u8" no path: o streamberry-hls do find-cast-source
   // carrega o m3u8 codificado em u=...&sig= e caía em video/mp4 — a TV
@@ -172,12 +182,19 @@ export function castContentType(url: string, isLive: boolean): string {
   // quem busca é o receiver a partir da playlist, sem este rótulo.
   if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|anime\/hls-proxy|external-channel|saimo-source|iptv)(\/|$)/.test(path)) return 'application/x-mpegURL';
   if (/^\/api\/live-stream-proxy(\/|$)/.test(path)) {
-    return search.includes('kind=segment') ? 'video/mp2t' : 'application/x-mpegURL';
+    if (search.includes('kind=segment')) return 'video/mp2t';
+    // O tipo real é o da URL interna proxied: canal .mp4/.ts atrás do
+    // proxy não vira HLS só por passar pelo proxy. Interna sem tipo
+    // provado = null (o chamador sonda ou recusa, não inventa).
+    const inner = parsed.searchParams.get('url');
+    return inner ? classifyCastContentType(inner) : null;
   }
   // saimo-stream serve HLS ou MP4 conforme prefer= (default HLS-first).
   if (/^\/api\/saimo-stream(\/|$)/.test(path)) {
     return search.includes('prefer=mp4') ? 'video/mp4' : 'application/x-mpegURL';
   }
+  // Proxies de arquivo MP4 do próprio app (topo é o arquivo, não playlist).
+  if (/^\/api\/(md-proxy|streamtape-stream)(\/|$)/.test(path)) return 'video/mp4';
   if (/\.m3u8$/.test(path)) return 'application/x-mpegURL';
   if (/\.webm$/.test(path)) return 'video/webm';
   if (/\.ts$/.test(path)) return 'video/mp2t';
@@ -187,7 +204,65 @@ export function castContentType(url: string, isLive: boolean): string {
   if (/\.m3u8(?:[?&#]|%3f|%26|$)/i.test(url)) return 'application/x-mpegURL';
   if (/\.webm(?:[?&#]|%3f|%26|$)/i.test(url)) return 'video/webm';
   if (/\.ts(?:[?&#]|%3f|%26|$)/i.test(url)) return 'video/mp2t';
-  return 'video/mp4';
+  if (/\.mp4(?:[?&#]|%3f|%26|$)/i.test(url)) return 'video/mp4';
+  return null;
+}
+
+export type CastMediaValidation =
+  | { ok: true; contentType: string }
+  | { ok: false; reason: 'empty' | 'not-direct' | 'html' | 'unknown-type' };
+
+/**
+ * Validação pré-receiver (VOD e Live): URL absoluta http(s), mídia
+ * direta provada e contentType real. HTML/embed e tipo desconhecido
+ * são recusados aqui — a TV não recebe página rotulada de vídeo.
+ * Tipo desconhecido pode ser sondado pelo chamador (probe de bytes)
+ * antes de recusar de vez; HTML não tem sonda que salve.
+ */
+export function validateCastMediaUrl(url: string, isLive: boolean): CastMediaValidation {
+  if (!url) return { ok: false, reason: 'empty' };
+  let parsed: URL;
+  try {
+    parsed = new URL(url, 'https://play-infinity.stream');
+  } catch {
+    return { ok: false, reason: 'not-direct' };
+  }
+  if (!/^https?:$/.test(parsed.protocol)) return { ok: false, reason: 'not-direct' };
+  const path = parsed.pathname.toLowerCase();
+  if (/\.(html?|php|aspx?|jsp|asp)$/.test(path)) return { ok: false, reason: 'html' };
+  if (!isLive && !isDirectCastUrl(url)) return { ok: false, reason: 'not-direct' };
+  if (isLive && /^\/api\/(watchplayer-stream|myembed-stream|md-stream|vixsrc-stream|anime-stream|embed-player|native-player)(\/|$)/.test(path)) {
+    return { ok: false, reason: 'not-direct' };
+  }
+  const contentType = classifyCastContentType(url);
+  if (!contentType) return { ok: false, reason: 'unknown-type' };
+  return { ok: true, contentType };
+}
+
+/**
+ * Classifica a resposta de uma sonda de bytes (URL sem extensão
+ * conhecida): manifesto HLS, HTML disfarçado ou content-type de
+ * mídia. Sem prova = null, nunca chute.
+ */
+export function classifyCastProbe(contentTypeHeader: string | null, bodyStart: string): string | null {
+  const body = String(bodyStart || '').replace(/^﻿/, '').trimStart();
+  if (/^#EXTM3U\b/.test(body)) return 'application/x-mpegURL';
+  if (/^<!doctype\s+html|^<html[\s>]/i.test(body)) return null;
+  const ct = String(contentTypeHeader || '').toLowerCase().split(';')[0].trim();
+  if (ct === 'application/x-mpegurl' || ct === 'application/vnd.apple.mpegurl') return 'application/x-mpegURL';
+  if (ct === 'video/mp4' || ct === 'video/webm' || ct === 'video/mp2t') return ct;
+  if (ct === 'text/html' || ct === 'application/xhtml+xml') return null;
+  return null;
+}
+
+/**
+ * ContentType p/ MediaInfo. Fluxos reais validam antes
+ * (validateCastMediaUrl) e só chamam com tipo provado; o fallback
+ * final existe só p/ compatibilidade de chamador antigo e não deve
+ * ser alcançado com URL não validada.
+ */
+export function castContentType(url: string, isLive: boolean): string {
+  return classifyCastContentType(url) ?? (isLive ? 'application/x-mpegURL' : 'video/mp4');
 }
 
 /**
@@ -212,12 +287,42 @@ export function resolveCastStartTime(input: {
   return Math.floor(current);
 }
 
+/**
+ * Legenda externa utilizável pelo receiver: URL http(s) que a TV
+ * consegue buscar sozinha (arquivo .vtt ou a rota /api/subtitle-file,
+ * que serve VTT com CORS). blob:/data:/file: só existem neste
+ * aparelho — mandar isso pra TV é legenda perdida em silêncio.
+ */
+export function isUsableCastSubtitleUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url, 'https://play-infinity.stream');
+  } catch {
+    return false;
+  }
+  if (!/^https?:$/.test(parsed.protocol)) return false;
+  const path = parsed.pathname.toLowerCase();
+  return /\.vtt$/.test(path) || /^\/api\/subtitle-file(\/|$)/.test(path);
+}
+
 /** Monta o LoadRequest (MediaInfo + metadata + autoplay) para o receiver default. */
-export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; title?: string; startTimeSec?: number; autoplay?: boolean }): any {
+export function buildWebCastLoadRequest(opts: {
+  url: string;
+  isLive: boolean;
+  title?: string;
+  startTimeSec?: number;
+  autoplay?: boolean;
+  /** Legenda externa (VTT) p/ ir junto no MediaInfo.tracks. */
+  subtitleUrl?: string | null;
+  subtitleLanguage?: string;
+  /** ContentType já validado/sondado; ausente = classifica da URL. */
+  contentType?: string;
+}): any {
   const chromeAny = (window as any).chrome;
   const mediaInfo = new chromeAny.cast.media.MediaInfo(
     opts.url,
-    castContentType(opts.url, opts.isLive)
+    opts.contentType || castContentType(opts.url, opts.isLive)
   );
   mediaInfo.streamType = opts.isLive
     ? chromeAny.cast.media.StreamType.LIVE
@@ -225,7 +330,22 @@ export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; ti
   const metadata = new chromeAny.cast.media.GenericMediaMetadata();
   metadata.title = opts.title || 'Play Infinity';
   mediaInfo.metadata = metadata;
+  // Legenda externa vai como track ativa (item 5): sem isto o título
+  // legendado tocava na TV sem legenda e ninguém avisava. URL não
+  // utilizável NÃO entra (quem chama avisa na UI).
+  let activeTrackIds: number[] | null = null;
+  if (isUsableCastSubtitleUrl(opts.subtitleUrl)) {
+    const track = new chromeAny.cast.media.Track(1, chromeAny.cast.media.TrackType.TEXT);
+    track.trackContentId = opts.subtitleUrl;
+    track.trackContentType = 'text/vtt';
+    track.subtype = chromeAny.cast.media.TextTrackType.SUBTITLES;
+    track.language = opts.subtitleLanguage || 'pt-BR';
+    track.name = 'Português';
+    mediaInfo.tracks = [track];
+    activeTrackIds = [1];
+  }
   const request = new chromeAny.cast.media.LoadRequest(mediaInfo);
+  if (activeTrackIds) request.activeTrackIds = activeTrackIds;
   // Pausa intencional local não vira autoplay na TV.
   request.autoplay = opts.autoplay !== false;
   // Retomada na TV (antes o cast VOD sempre começava do zero).
@@ -238,24 +358,126 @@ export function buildWebCastLoadRequest(opts: { url: string; isLive: boolean; ti
 }
 
 /**
- * Evento do plugin nativo de cast significa fim/desconexão?
- * Payload de estado genérico só encerra com marca explícita de
- * fim/desconexão; mídia pausada/buffering NÃO encerra (pausado
- * segura a tela) e IDLE só conta com idleReason de término
- * (FINISHED/CANCELLED/ERROR), nunca sozinho.
+ * Evento do plugin nativo (@caprockapps/capacitor-chromecast,
+ * conferido no Java instalado) significa fim/desconexão?
+ * Eventos REAIS emitidos via notifyListeners: SESSION_STARTED,
+ * SESSION_ENDED, SESSION_RESUMED, SESSION_START_FAILED,
+ * SESSION_LISTENER, SESSION_UPDATE (onSessionEnd chega aqui com
+ * status "stopped"/"disconnected"), RECEIVER_LISTENER, MEDIA_LOAD,
+ * MEDIA_UPDATE (playerState/idleReason/currentTime), RECEIVER_MESSAGE.
+ * Mídia pausada/buffering NÃO encerra (pausado segura a tela); IDLE
+ * só encerra com idleReason FINISHED/CANCELLED — ERROR é tratado
+ * pela recuperação (item 6), não como fim silencioso.
  */
 export function isNativeCastEndEvent(eventName: string, payload: any): boolean {
-  const endName = /session(Ended|Ending|Disconnected)|cast(Ended|Disconnected)|disconnected/i;
-  if (endName.test(eventName)) return true;
-  const state = String(
-    payload?.state || payload?.sessionState || payload?.status || payload?.playerState || '',
-  );
-  const idleReason = String(payload?.idleReason || payload?.reason || '');
-  const finished = /finished|cancelled|canceled|error|interrupted/i.test(idleReason);
-  const isIdle = /^idle$/i.test(state);
-  if (isIdle) return finished;
-  const endedState = /ended|ending|disconnected|no_?session/i.test(state);
-  if (endedState) return true;
-  const finishedReason = /finished|cancelled|canceled/i.test(String(payload?.idleReason || ''));
-  return finishedReason;
+  if (eventName === 'SESSION_ENDED') return true;
+  if (eventName === 'SESSION_UPDATE') {
+    return /^(stopped|disconnected)$/i.test(String(payload?.status || ''));
+  }
+  if (eventName === 'MEDIA_UPDATE') {
+    const playerState = String(payload?.playerState || '');
+    const idleReason = String(payload?.idleReason || '');
+    return /^idle$/i.test(playerState) && /^(finished|cancelled|canceled)$/i.test(idleReason);
+  }
+  return false;
+}
+
+/** Erro de mídia do receiver nativo (MEDIA_UPDATE IDLE + ERROR). */
+export function isNativeCastMediaError(eventName: string, payload: any): boolean {
+  return eventName === 'MEDIA_UPDATE'
+    && /^idle$/i.test(String(payload?.playerState || ''))
+    && /^error$/i.test(String(payload?.idleReason || ''));
+}
+
+/**
+ * Gate "só o mais recente vale" p/ races de cast (zap/fechar):
+ * cada operação captura um token; encerrar invalida todos os
+ * pendentes e uma operação velha que termina depois NÃO pode
+ * ressuscitar a sessão nem marcar a URL anterior como atual.
+ */
+export interface LatestOnlyGate {
+  begin: () => number;
+  isCurrent: (token: number) => boolean;
+  invalidate: () => void;
+  current: () => number;
+}
+
+export function createLatestOnlyGate(): LatestOnlyGate {
+  let seq = 0;
+  return {
+    begin: () => { seq += 1; return seq; },
+    isCurrent: (token) => token === seq,
+    invalidate: () => { seq += 1; },
+    current: () => seq,
+  };
+}
+
+/** Intent do Web Video Caster (scheme real da URL, fallback p/ loja). */
+export function buildWebVideoCasterIntent(absoluteUrl: string): string {
+  const castPackage = 'com.instantbits.cast.webvideo';
+  const fallbackUrl = `https://play.google.com/store/apps/details?id=${castPackage}`;
+  const parsed = new URL(absoluteUrl);
+  const intentPath = absoluteUrl.replace(/^https?:\/\//, '');
+  const scheme = parsed.protocol.replace(':', '');
+  return `intent://${intentPath}#Intent;package=${castPackage};scheme=${scheme};action=android.intent.action.VIEW;type=video/*;S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end;`;
+}
+
+export interface CastDeepLink {
+  kind: 'movie' | 'series' | 'live';
+  tmdbId?: number;
+  season?: number;
+  episode?: number;
+  liveChannelId?: string;
+  title?: string;
+}
+
+/**
+ * URL do QR/link p/ TV levando ao CONTEÚDO (item 7): a navegação do
+ * app é pushState sem mudar a URL, então location.href abria a home
+ * na TV. Os parâmetros são o contrato que o App lê ao abrir
+ * (parseCastDeepLink) e roteia p/ Detalhes/Live passando pelos
+ * gates de plano/kids — nunca autoplay direto sem gate.
+ */
+export function buildCastQrUrl(origin: string, link: CastDeepLink): string {
+  const url = new URL('/', origin);
+  url.searchParams.set('cast', '1');
+  url.searchParams.set('type', link.kind);
+  if (link.tmdbId && Number.isFinite(link.tmdbId)) url.searchParams.set('tmdb', String(Math.trunc(link.tmdbId)));
+  if (link.season && Number.isFinite(link.season)) url.searchParams.set('season', String(Math.trunc(link.season)));
+  if (link.episode && Number.isFinite(link.episode)) url.searchParams.set('episode', String(Math.trunc(link.episode)));
+  if (link.liveChannelId) url.searchParams.set('channel', link.liveChannelId);
+  if (link.title) url.searchParams.set('title', link.title);
+  return url.href;
+}
+
+/** Lê o contrato do QR (lado do App ao abrir na TV). Inválido = null. */
+export function parseCastDeepLink(search: string | null | undefined): CastDeepLink | null {
+  if (!search) return null;
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  } catch {
+    return null;
+  }
+  if (params.get('cast') !== '1') return null;
+  const type = params.get('type');
+  if (type !== 'movie' && type !== 'series' && type !== 'live') return null;
+  const num = (key: string): number | undefined => {
+    const raw = params.get(key);
+    if (!raw) return undefined;
+    const value = Number(raw);
+    return Number.isInteger(value) && value > 0 ? value : undefined;
+  };
+  const tmdbId = num('tmdb');
+  const liveChannelId = params.get('channel') || undefined;
+  if (type !== 'live' && !tmdbId) return null;
+  if (type === 'live' && !liveChannelId && !params.get('title')) return null;
+  return {
+    kind: type,
+    ...(tmdbId ? { tmdbId } : {}),
+    ...(num('season') ? { season: num('season') } : {}),
+    ...(num('episode') ? { episode: num('episode') } : {}),
+    ...(liveChannelId ? { liveChannelId } : {}),
+    ...(params.get('title') ? { title: params.get('title') as string } : {}),
+  };
 }

@@ -10,13 +10,96 @@ export interface SubtitleAlternative {
   label: string;
   /** Fonte da legenda: "opensubtitles-v3" | "subtitlecat" (quando conhecida). */
   source?: string;
+  /** Língua REAL da faixa ("pt-BR" | "pt-PT" | "pt"); ausente = não provada.
+   *  Nunca presumir PT-BR: pt-PT rotulado PT-BR é estado falso (item 40). */
+  lang?: string;
   /** Release de origem: "WEB-DL", "HDTV", "BluRay"... (quando conhecido). */
   release?: string;
   /** fps da legenda x1000 (23976, 24000, 25000) quando conhecido. */
   fpsMilli?: number;
+  /** Forçada (só placas/músicas): sinalizada, nunca principal havendo completa. */
+  forced?: boolean;
+  /** Parcial (cobertura curta): idem — completa vence na escolha automática. */
+  partial?: boolean;
   /** Fim do último cue (s): proxy da duração para a qual a legenda foi sincronizada. */
   lastCueEndSec?: number;
   cueCount?: number;
+}
+
+/** Faixa completa = nem forçada nem parcial (o que a escolha automática prefere). */
+export function isCompleteSubtitleAlternative(
+  alternative: Pick<SubtitleAlternative, "forced" | "partial"> | null | undefined,
+): boolean {
+  return Boolean(alternative) && alternative!.forced !== true && alternative!.partial !== true;
+}
+
+/**
+ * Índice da alternativa que a escolha AUTOMÁTICA deve usar: a primeira
+ * completa; forçada/parcial só quando é tudo o que existe (e aí o
+ * rótulo dela sinaliza). O servidor já ordena assim, mas cache antigo/
+ * coleta parcial pode devolver forced na frente — o cliente não promove.
+ */
+export function pickPreferredSubtitleAlternativeIndex(
+  alternatives: readonly Pick<SubtitleAlternative, "forced" | "partial">[],
+): number {
+  if (!alternatives.length) return 0;
+  const complete = alternatives.findIndex((alt) => isCompleteSubtitleAlternative(alt));
+  return complete >= 0 ? complete : 0;
+}
+
+/** Rótulo honesto da língua: só afirma a variante provada. */
+export function subtitleLangLabel(lang: string | null | undefined): string | null {
+  const clean = String(lang || "").trim().toLowerCase().replace("_", "-");
+  if (!clean) return null;
+  if (clean === "pt-br" || clean === "pob") return "PT-BR";
+  if (clean === "pt-pt") return "PT-PT";
+  if (clean === "pt" || clean === "por" || clean === "portuguese") return "Português";
+  return clean.toUpperCase();
+}
+
+/**
+ * Sufixo da versão da legenda (hash curto do rótulo): identidade da
+ * sincronia p/ offset/escala. Compartilhado entre player (useSubtitleCues)
+ * e download (offset guardado junto do VTT offline precisa da MESMA chave).
+ */
+export function subtitleVersionSuffix(versionKey: string | null | undefined): string {
+  if (!versionKey) return "";
+  let hash = 0;
+  for (let i = 0; i < versionKey.length; i++) {
+    hash = ((hash << 5) - hash + versionKey.charCodeAt(i)) | 0;
+  }
+  return `_v${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * Patch do toggle "Legendas ativadas" das Configurações (item 28):
+ * o player só trata `subtitleEnabled` como preferência explícita
+ * quando há `subtitleLanguage` (sem ele, é o default e o auto de
+ * anime manda) — gravar só o booleano deixava o toggle inerte nos
+ * dois sentidos. Preserva a versão preferida já escolhida no player;
+ * sem nenhuma, carimba o rótulo genérico que o lookup usa.
+ */
+export function subtitleSettingsPatch(
+  next: boolean,
+  currentLanguage: string | null | undefined,
+): { subtitleEnabled: boolean; subtitleLanguage: string } {
+  return {
+    subtitleEnabled: next,
+    subtitleLanguage: currentLanguage || "Legenda PT-BR",
+  };
+}
+
+/**
+ * Índice da alternativa protegida (escolha manual ou versão preferida
+ * restaurada) numa lista nova do mesmo título (refresh/re-busca):
+ * a escolha não some porque a lista foi refeita. -1 = não está mais lá.
+ */
+export function resolveProtectedSubtitleIndex(
+  alternatives: readonly Pick<SubtitleAlternative, "label">[],
+  protectedLabel: string | null | undefined,
+): number {
+  if (!protectedLabel) return -1;
+  return alternatives.findIndex((alt) => alt.label === protectedLabel);
 }
 
 export type SubtitleServerAudio = "dub" | "leg" | "unknown" | string | null | undefined;
@@ -224,15 +307,33 @@ export function rankSubtitleAlternativesByDuration(
  * pequena não vence idioma/release que o servidor já ordenou.
  */
 export function chooseSubtitleAlternativeForDuration(
-  alternatives: readonly Pick<SubtitleAlternative, "lastCueEndSec">[],
+  alternatives: readonly Pick<SubtitleAlternative, "lastCueEndSec" | "forced" | "partial">[],
   durationSec: number,
   currentIdx: number,
 ): number {
   if (!alternatives.length) return currentIdx;
   const current = Math.min(Math.max(currentIdx, 0), alternatives.length - 1);
+  const currentComplete = isCompleteSubtitleAlternative(alternatives[current]);
+  // Forçada/parcial nunca é PROMOVIDA sobre completa pela duração:
+  // o último cue de uma forced pode "encaixar" e mesmo assim ela só
+  // traduz placas. Candidatas automáticas = completas, se existirem.
+  const completeIdx = alternatives
+    .map((alt, idx) => ({ alt, idx }))
+    .filter(({ alt }) => isCompleteSubtitleAlternative(alt))
+    .map(({ idx }) => idx);
+  if (!currentComplete && completeIdx.length > 0) {
+    // Atual é forced/parcial e há completa: a automática corrige p/
+    // a completa de melhor encaixe (sem metadados, a primeira completa).
+    const ranked = rankSubtitleAlternativesByDuration(
+      completeIdx.map((idx) => alternatives[idx]), durationSec);
+    return completeIdx[ranked[0]] ?? completeIdx[0];
+  }
   const currentPenalty = subtitleDurationFitPenalty(alternatives[current], durationSec);
   if (currentPenalty === null) return current;
-  const bestIdx = rankSubtitleAlternativesByDuration(alternatives, durationSec)[0];
+  const candidates = completeIdx.length > 0 ? completeIdx : alternatives.map((_, idx) => idx);
+  const ranked = rankSubtitleAlternativesByDuration(
+    candidates.map((idx) => alternatives[idx]), durationSec);
+  const bestIdx = candidates[ranked[0]] ?? current;
   const bestPenalty = subtitleDurationFitPenalty(alternatives[bestIdx], durationSec);
   if (bestPenalty === null) return current;
   return currentPenalty - bestPenalty >= 45 ? bestIdx : current;
@@ -245,14 +346,63 @@ export function formatSubtitleAlternativeLabel(
   index: number,
 ): string {
   const label = String(alternative.label || "").trim();
+  const langLabel = subtitleLangLabel(alternative.lang);
+  const completeness = alternative.forced
+    ? "Forçada/parcial"
+    : alternative.partial
+      ? "Parcial"
+      : null;
   const parts: string[] = [];
+  if (langLabel) parts.push(langLabel);
   if (alternative.source === "opensubtitles-v3") parts.push("OpenSubtitles");
   else if (alternative.source === "subtitlecat") parts.push("SubtitleCat");
   if (alternative.release) parts.push(alternative.release);
   if (alternative.fpsMilli) {
     parts.push(`${(alternative.fpsMilli / 1000).toString().replace(".", ",")}fps`);
   }
-  if (!parts.length) return label || `Versão ${index + 1}`;
-  if (label && !/^vers[aã]o\s+\d+$/i.test(label)) return label;
-  return parts.join(" • ");
+  if (completeness) parts.push(completeness);
+  const generic = !label || /^vers[aã]o\s+\d+$/i.test(label);
+  if (generic) {
+    return parts.length ? parts.join(" • ") : label || `Versão ${index + 1}`;
+  }
+  // Rótulo do servidor que contradiz a língua provada (pt-PT chamado
+  // de PT-BR) ou esconde forced/parcial: reconstrói dos metadados —
+  // verdade na interface vence o texto que veio.
+  const labelLangConflict = langLabel !== null &&
+    ((langLabel !== "PT-BR" && /pt-?br/i.test(label)) ||
+      (langLabel !== "PT-PT" && /pt-?pt/i.test(label)));
+  const labelHidesCompleteness = completeness !== null &&
+    !/for[çc]ada|parcial/i.test(label);
+  if ((labelLangConflict || labelHidesCompleteness) && parts.length) {
+    return parts.join(" • ");
+  }
+  return label;
+}
+
+/**
+ * Normaliza uma alternativa crua do /api/subtitles (item 30/31):
+ * repassa lang/forced/partial provados pelo servidor — descartar
+ * aqui fazia forced virar principal em silêncio e pt-PT virar PT-BR.
+ * null = sem URL utilizável.
+ */
+export function normalizeSubtitleAlternative(
+  raw: any,
+  index: number,
+  resolveUrl: (url: string) => string,
+): SubtitleAlternative | null {
+  if (!raw || typeof raw.url !== "string" || !raw.url) return null;
+  const alt: SubtitleAlternative = {
+    url: resolveUrl(raw.url),
+    label: String(raw.label || ""),
+    ...(typeof raw.source === "string" && raw.source ? { source: raw.source } : {}),
+    ...(typeof raw.lang === "string" && raw.lang ? { lang: raw.lang } : {}),
+    ...(typeof raw.release === "string" && raw.release ? { release: raw.release } : {}),
+    ...(typeof raw.fpsMilli === "number" && raw.fpsMilli > 0 ? { fpsMilli: raw.fpsMilli } : {}),
+    ...(raw.forced === true ? { forced: true } : {}),
+    ...(raw.partial === true ? { partial: true } : {}),
+    ...(typeof raw.lastCueEndSec === "number" ? { lastCueEndSec: raw.lastCueEndSec } : {}),
+    ...(typeof raw.cueCount === "number" ? { cueCount: raw.cueCount } : {}),
+  };
+  alt.label = formatSubtitleAlternativeLabel(alt, index);
+  return alt;
 }

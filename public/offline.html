@@ -36,10 +36,29 @@
   // Página local de emergência (Capacitor server.errorPath): o site
   // remoto não carregou (modo avião e WebView sem shell em cache).
   // Lista/toca os arquivos de Directory.Data/downloads direto pelo
-  // plugin Filesystem. Sem metadados da conta (eles vivem na origem
-  // remota): título vem do nome do arquivo e o escopo de perfil não
-  // se aplica aqui — o caminho principal offline (shell em cache)
-  // respeita perfil; este é o último recurso p/ não ficar sem nada.
+  // plugin Filesystem. Os metadados da conta vivem na origem remota
+  // (localStorage/IndexedDB de play-infinity.stream) e em geral NÃO
+  // são visíveis daqui (origem local) — por isso o escopo de perfil
+  // usa, nesta ordem, o que existir:
+  //  1. sidecar downloads/playinfinity-offline-meta.json (o app grava
+  //     perfil ativo + dono/classificação/arquivo commitado de cada
+  //     download; é a integração que torna esta página exata);
+  //  2. localStorage/IndexedDB, se esta página um dia rodar na mesma
+  //     origem do app (playinfinity_profiles_v1,
+  //     playinfinity_download_history, playinfinity_offline);
+  //  3. nada conhecido: pergunta quem vai assistir (adulto/criança)
+  //     ANTES de listar qualquer título — sem travar o adulto (um
+  //     toque, igual à troca de perfil sem PIN do app) e sem expor
+  //     download adulto p/ criança por acidente. A escolha não é
+  //     persistida: cada abertura sem metadados pergunta de novo.
+  // Perfil criança conhecido (ou escolhido): só lista/toca download
+  // do próprio perfil COM classificação conhecida <= 12 (regra
+  // fechada: sem classificação provada não entra no kids). Sem
+  // registro/classificação, fica oculto aqui — não confiscado: segue
+  // no perfil adulto e no caminho principal offline (shell em cache).
+  var SIDECAR_NAME = "playinfinity-offline-meta.json";
+  var KIDS_MAX_AGE = 12;
+
   function titleOf(name) {
     var stem = name.replace(/\.[^.]+$/, "").replace(/\.g[0-9a-z]+-[0-9a-z]+$/i, "");
     var cut = stem.indexOf("_");
@@ -75,6 +94,19 @@
     if (m) return "tv_" + m[1] + "_" + Number(m[2]) + "_" + Number(m[3]);
     return "";
   }
+  // Id de registro (downloadService/IndexedDB) -> identidade do disco:
+  // "movie:55" -> movie_55; "tv:123:1:2" -> tv_123_1_2;
+  // "tv:123:1:2:subtitle" -> tv_123_1_2 (legenda do mesmo episódio).
+  function identityOfRecordId(id) {
+    if (typeof id !== "string") return "";
+    var m = id.match(/^movie:(\d+)(?::subtitle)?$/);
+    if (m) return "movie_" + m[1];
+    m = id.match(/^tv:(\d+):(\d+):(\d+)(?::subtitle)?$/);
+    if (m) return "tv_" + m[1] + "_" + Number(m[2]) + "_" + Number(m[3]);
+    // Sidecar pode já vir na identidade do disco.
+    if (/^(movie_\d+|tv_\d+_\d+_\d+)$/.test(id)) return id;
+    return "";
+  }
   function subtitleMatches(sub, item) {
     var subKey = identityKey(sub.name);
     var itemKey = identityKey(item.name);
@@ -86,15 +118,49 @@
       episodeTag(sub.name) !== "" &&
       episodeTag(sub.name) === episodeTag(item.name);
   }
-  // Gerações do mesmo título/episódio: vale a mais nova (re-download);
-  // empate de mtime, a maior (mais completa). Sem dedup, a legenda
-  // escolhida era a primeira do readdir — geração velha/truncada.
-  function keepNewest(map, key, entry) {
-    var previous = map[key];
-    if (!previous || entry.mtime > previous.mtime ||
-        (entry.mtime === previous.mtime && entry.size > previous.size)) {
-      map[key] = entry;
+
+  // Idade mínima da classificação (espelha profileScope.certificationAge).
+  // null = desconhecida — no kids, desconhecida NÃO libera.
+  function certificationAge(certification) {
+    if (typeof certification !== "string") return null;
+    var cert = certification.trim().toUpperCase();
+    if (!cert) return null;
+    if (cert === "L" || cert === "LIVRE" || cert === "G" || cert === "TV-G" || cert === "TV-Y") return 0;
+    if (cert === "TV-Y7" || cert === "TV-Y7-FV") return 7;
+    if (cert === "PG" || cert === "TV-PG") return 10;
+    if (cert === "PG-13" || cert === "TV-14") return 14;
+    if (cert === "R" || cert === "TV-MA" || cert === "NC-17" || cert === "X" || cert === "AO") return 18;
+    var numeric = cert.match(/^(\d{1,2})\+?$/);
+    if (numeric) {
+      var age = Number(numeric[1]);
+      return age >= 0 && age <= 21 ? age : null;
     }
+    return null;
+  }
+  function recordCertificationAge(record) {
+    if (!record) return null;
+    var age = certificationAge(record.certification);
+    if (age !== null) return age;
+    // Catálogo curado grava classificação em `rating` ("L"/"12"...);
+    // nota TMDB decimal/com estrela não casa e não libera.
+    var rating = typeof record.rating === "string" ? record.rating.trim().toUpperCase() : "";
+    if (/^(L|LIVRE|\d{1,2})$/.test(rating)) return certificationAge(rating);
+    return null;
+  }
+  // Download pode aparecer/tocar no perfil criança? Exige registro com
+  // dono = perfil criança ativo (ou carimbado kids, quando o ativo é
+  // desconhecido e a pessoa escolheu "criança") E classificação
+  // conhecida <= 12 E não-adult. Qualquer prova faltando = fora.
+  function kidsAllowed(record, activeProfileId) {
+    if (!record || record.adult === true) return false;
+    var age = recordCertificationAge(record);
+    if (age === null || age > KIDS_MAX_AGE) return false;
+    if (activeProfileId) {
+      return typeof record.profileId === "string" &&
+        record.profileId.trim() !== "" &&
+        record.profileId.trim() === activeProfileId;
+    }
+    return record.profileKind === "kids";
   }
 
   function fail(message) {
@@ -108,13 +174,352 @@
     return;
   }
 
+  // --- metadados disponíveis -------------------------------------------
+  // records: identidade -> { profileId, profileKind, certification,
+  // rating, adult, complete (bool|null), blobSize, committedName,
+  // subtitleCommittedName }
+  function mergeRecord(records, identity, patch) {
+    if (!identity) return;
+    var current = records[identity] || (records[identity] = {});
+    for (var key in patch) {
+      if (patch[key] !== undefined && patch[key] !== null && patch[key] !== "") {
+        current[key] = patch[key];
+      }
+    }
+  }
+  function readLocalStorageMeta() {
+    var meta = { profile: null, records: {} };
+    var storage = null;
+    try {
+      storage = typeof localStorage !== "undefined" ? localStorage : null;
+    } catch (e) { storage = null; }
+    if (!storage) return meta;
+    try {
+      var rawProfiles = storage.getItem("playinfinity_profiles_v1");
+      if (rawProfiles) {
+        var parsed = JSON.parse(rawProfiles);
+        var profiles = parsed && Array.isArray(parsed.profiles) ? parsed.profiles : [];
+        var activeId = parsed && typeof parsed.activeId === "string" ? parsed.activeId : "";
+        for (var i = 0; i < profiles.length; i++) {
+          if (profiles[i] && profiles[i].id === activeId) {
+            meta.profile = {
+              id: activeId,
+              kind: profiles[i].kind === "kids" ? "kids" : "adult",
+            };
+            break;
+          }
+        }
+        // activeId sem perfil na lista = padrão adulto (getActiveProfile).
+        if (!meta.profile && activeId) meta.profile = { id: activeId, kind: "adult" };
+      }
+    } catch (e) { /* ilegível = desconhecido, pergunta */ }
+    try {
+      var rawHistory = storage.getItem("playinfinity_download_history");
+      var history = rawHistory ? JSON.parse(rawHistory) : null;
+      if (Array.isArray(history)) {
+        history.forEach(function (item) {
+          if (!item) return;
+          mergeRecord(meta.records, identityOfRecordId(item.id), {
+            profileId: item.profileId,
+            profileKind: item.profileKind,
+            certification: item.certification,
+            rating: item.rating,
+            adult: item.adult === true ? true : undefined,
+            complete: item.hasOfflineBlob === true ? true
+              : item.hasOfflineBlob === false || item.downloadState === "interrupted" ? false
+              : undefined,
+            blobSize: Number(item.blobSize) > 0 ? Number(item.blobSize) : undefined,
+          });
+        });
+      }
+    } catch (e) { /* sem registro: kids não libera nada */ }
+    return meta;
+  }
+  function readSidecar(files) {
+    var present = files.some(function (f) {
+      return (typeof f === "string" ? f : f && f.name) === SIDECAR_NAME;
+    });
+    if (!present || typeof fs.readFile !== "function") return Promise.resolve(null);
+    return fs.readFile({ path: "downloads/" + SIDECAR_NAME, directory: "DATA", encoding: "utf8" })
+      .then(function (result) {
+        var text = result && typeof result.data === "string" ? result.data : "";
+        var parsed = JSON.parse(text);
+        var meta = { profile: null, records: {} };
+        var active = parsed && (parsed.activeProfile || parsed.profile);
+        if (active && (active.kind === "kids" || active.kind === "adult")) {
+          meta.profile = {
+            id: typeof active.id === "string" ? active.id : "",
+            kind: active.kind,
+          };
+        }
+        var downloads = parsed && parsed.downloads;
+        var entries = Array.isArray(downloads)
+          ? downloads.map(function (d) { return [d && d.id, d]; })
+          : downloads && typeof downloads === "object"
+            ? Object.keys(downloads).map(function (k) { return [k, downloads[k]]; })
+            : [];
+        entries.forEach(function (pair) {
+          var d = pair[1];
+          if (!d) return;
+          mergeRecord(meta.records, identityOfRecordId(pair[0]) || identityOfRecordId(d.id), {
+            profileId: d.profileId,
+            profileKind: d.profileKind,
+            certification: d.certification,
+            rating: d.rating,
+            adult: d.adult === true ? true : undefined,
+            complete: typeof d.complete === "boolean" ? d.complete : undefined,
+            blobSize: Number(d.blobSize) > 0 ? Number(d.blobSize) : undefined,
+            committedName: typeof d.fileName === "string" ? d.fileName : undefined,
+            subtitleCommittedName: typeof d.subtitleFileName === "string" ? d.subtitleFileName : undefined,
+          });
+        });
+        return meta;
+      })
+      .catch(function () { return null; });
+  }
+  // Registro commitado do IndexedDB (offlineStorage): fileName é o
+  // nome gravado; no disco ele mora como <safeId>_<fileName>. É a
+  // prova de qual geração é a válida — as outras são parcial/órfã.
+  function readIndexedDbRecords() {
+    return new Promise(function (resolve) {
+      var done = false;
+      var finish = function (records) {
+        if (!done) { done = true; resolve(records); }
+      };
+      try {
+        if (typeof indexedDB === "undefined" || !indexedDB) return finish({});
+        var request = indexedDB.open("playinfinity_offline");
+        request.onerror = function () { finish({}); };
+        request.onblocked = function () { finish({}); };
+        request.onsuccess = function () {
+          var db = request.result;
+          try {
+            if (!db.objectStoreNames.contains("video_blobs")) {
+              db.close();
+              return finish({});
+            }
+            var getAll = db.transaction("video_blobs", "readonly")
+              .objectStore("video_blobs").getAll();
+            getAll.onerror = function () { db.close(); finish({}); };
+            getAll.onsuccess = function () {
+              var records = {};
+              (getAll.result || []).forEach(function (record) {
+                if (!record || typeof record.id !== "string") return;
+                var isSubtitle = /:subtitle$/.test(record.id);
+                var identity = identityOfRecordId(record.id);
+                if (!identity || typeof record.fileName !== "string") return;
+                var diskName = record.id.replace(/[^a-zA-Z0-9._-]/g, "_") + "_" +
+                  record.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+                var patch = {};
+                if (isSubtitle) patch.subtitleCommittedName = diskName;
+                else {
+                  patch.committedName = diskName;
+                  patch.complete = true;
+                  if (Number(record.size) > 0) patch.blobSize = Number(record.size);
+                }
+                mergeRecord(records, identity, patch);
+              });
+              db.close();
+              finish(records);
+            };
+          } catch (e) {
+            try { db.close(); } catch (ignored) {}
+            finish({});
+          }
+        };
+      } catch (e) { finish({}); }
+    });
+  }
+
+  // --- legenda: normaliza p/ o track nativo ----------------------------
+  // O track nativo só entende WebVTT com timestamp de ponto e só
+  // decodifica &amp; &lt; &gt; &nbsp; &lrm; &rlm;: VTT/SRT com vírgula
+  // (00:00:01,000) não toca e entidade (&eacute; &#xE9;) aparece crua.
+  // Normaliza lendo o arquivo e servindo um Blob: vírgula->ponto nos
+  // timestamps, entidade->caractere, e re-escapa & < > do texto (sem
+  // XSS: <script>/onerror viram texto; <i>/<b>/<u> simples sobrevivem).
+  var NAMED_ENTITIES = {
+    nbsp: " ", quot: "\"", apos: "'", lt: "<", gt: ">", amp: "&",
+    agrave: "à", aacute: "á", acirc: "â", atilde: "ã", auml: "ä", aring: "å",
+    egrave: "è", eacute: "é", ecirc: "ê", euml: "ë",
+    igrave: "ì", iacute: "í", icirc: "î", iuml: "ï",
+    ograve: "ò", oacute: "ó", ocirc: "ô", otilde: "õ", ouml: "ö",
+    ugrave: "ù", uacute: "ú", ucirc: "û", uuml: "ü",
+    ccedil: "ç", ntilde: "ñ", yacute: "ý", yuml: "ÿ",
+    Agrave: "À", Aacute: "Á", Acirc: "Â", Atilde: "Ã", Auml: "Ä", Aring: "Å",
+    Egrave: "È", Eacute: "É", Ecirc: "Ê", Euml: "Ë",
+    Igrave: "Ì", Iacute: "Í", Icirc: "Î", Iuml: "Ï",
+    Ograve: "Ò", Oacute: "Ó", Ocirc: "Ô", Otilde: "Õ", Ouml: "Ö",
+    Ugrave: "Ù", Uacute: "Ú", Ucirc: "Û", Uuml: "Ü",
+    Ccedil: "Ç", Ntilde: "Ñ", Yacute: "Ý",
+    iexcl: "¡", iquest: "¿", laquo: "«", raquo: "»",
+    ndash: "–", mdash: "—", hellip: "…", bull: "•",
+    lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”",
+    deg: "°", ordm: "º", ordf: "ª", middot: "·",
+  };
+  function decodeEntitiesOnce(text) {
+    // Passada única: &amp;eacute; vira o texto literal &eacute; (não é
+    // decodificado de novo), que o escape seguinte mostra como está.
+    return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, function (whole, body) {
+      if (body.charAt(0) === "#") {
+        var code = body.charAt(1) === "x" || body.charAt(1) === "X"
+          ? parseInt(body.slice(2), 16)
+          : parseInt(body.slice(1), 10);
+        if (code >= 32 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+          try { return String.fromCodePoint(code); } catch (e) { return whole; }
+        }
+        return "";
+      }
+      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, body)
+        ? NAMED_ENTITIES[body]
+        : whole;
+    });
+  }
+  function normalizeTimestamp(token) {
+    var m = token.match(/^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[,.](\d{1,3}))?$/);
+    if (!m) return token.replace(",", ".");
+    var hours = m[1] ? Number(m[1]) : 0;
+    var minutes = Number(m[2]);
+    var seconds = Number(m[3]);
+    var millis = ((m[4] || "0") + "00").slice(0, 3);
+    var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    // WebVTT: mm:ss.mmm ou hh:mm:ss.mmm.
+    return (hours > 0 ? pad(hours) + ":" : "") +
+      pad(minutes) + ":" + pad(seconds) + "." + millis;
+  }
+  function normalizeVtt(raw) {
+    var text = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n|\r/g, "\n");
+    var lines = text.split("\n");
+    var out = [];
+    var inCueText = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.indexOf("-->") !== -1) {
+        var parts = line.split("-->");
+        var start = parts[0].trim().split(/\s+/)[0];
+        var rest = parts.slice(1).join("-->").trim().split(/\s+/);
+        var end = rest[0] || "";
+        var settings = rest.slice(1).join(" ");
+        out.push(normalizeTimestamp(start) + " --> " + normalizeTimestamp(end) +
+          (settings ? " " + settings : ""));
+        inCueText = true;
+        continue;
+      }
+      if (line.trim() === "") inCueText = false;
+      if (!inCueText) { out.push(line); continue; }
+      // Texto do cue: tira timestamp inline <00:00:01,000>, preserva
+      // <i>/<b>/<u> simples, decodifica entidades e escapa o resto.
+      var kept = [];
+      var stripped = line
+        .replace(/<\d{1,3}:\d{2}:\d{2}[,.]\d{1,3}>/g, "")
+        .replace(/<\/?(i|b|u)>/gi, function (tag) {
+          kept.push(tag.toLowerCase());
+          return "\u0001" + (kept.length - 1) + "\u0002";
+        });
+      var escaped = decodeEntitiesOnce(stripped)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      out.push(escaped.replace(/\u0001(\d+)\u0002/g, function (_m, idx) {
+        return kept[Number(idx)] || "";
+      }));
+    }
+    var normalized = out.join("\n");
+    if (!/^WEBVTT/.test(normalized.trimStart())) {
+      normalized = "WEBVTT\n\n" + normalized.replace(/^\n+/, "");
+    }
+    return normalized;
+  }
+  var currentSubtitleBlobUrl = null;
+  function subtitleTrackSrc(sub, subUri) {
+    // Sem leitura/Blob (WebView antigo): arquivo direto, como antes.
+    if (!sub || typeof fs.readFile !== "function" ||
+        typeof Blob === "undefined" || typeof URL === "undefined" ||
+        typeof URL.createObjectURL !== "function" ||
+        (sub.size > 0 && sub.size > 1024 * 1024)) {
+      return Promise.resolve(subUri ? cap.convertFileSrc(subUri) : null);
+    }
+    return fs.readFile({ path: "downloads/" + sub.name, directory: "DATA", encoding: "utf8" })
+      .then(function (result) {
+        var text = result && typeof result.data === "string" ? result.data : "";
+        if (!text || text.length > 2 * 1024 * 1024) throw new Error("legenda ilegível");
+        var blobUrl = URL.createObjectURL(
+          new Blob([normalizeVtt(text)], { type: "text/vtt" }));
+        if (currentSubtitleBlobUrl && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(currentSubtitleBlobUrl);
+        }
+        currentSubtitleBlobUrl = blobUrl;
+        return blobUrl;
+      })
+      .catch(function () {
+        // Normalizar falhou não trava o vídeo nem some com a legenda:
+        // volta p/ o arquivo direto.
+        return subUri ? cap.convertFileSrc(subUri) : null;
+      });
+  }
+
+  // --- dedup de gerações -------------------------------------------------
+  // Re-download grava geração nova e só apaga a anterior DEPOIS do
+  // commit: duas gerações no disco = a nova pode ser parcial (app
+  // morto no meio da escrita). A mais nova NÃO vence no automático:
+  //  1. geração commitada provada (registro/sidecar aponta o arquivo,
+  //     ou tamanho bate com o blobSize gravado) vence sempre;
+  //  2. sem prova, a maior vence (parcial é menor que a válida que ela
+  //     tentava substituir); empate de tamanho, a mais nova;
+  //  3. parcial provado só aparece se for o único, sinalizado.
+  function pickGeneration(entries, record, isSubtitle) {
+    var committedName = record &&
+      (isSubtitle ? record.subtitleCommittedName : record.committedName);
+    var proven = entries.filter(function (entry) {
+      if (committedName) return entry.name === committedName;
+      return !isSubtitle && record && record.complete === true &&
+        record.blobSize > 0 && entry.size === record.blobSize;
+    });
+    var bySizeThenNewest = function (a, b) {
+      return b.size - a.size || b.mtime - a.mtime;
+    };
+    if (proven.length) {
+      return { entry: proven.slice().sort(bySizeThenNewest)[0], partial: false };
+    }
+    var knownPartial = function (entry) {
+      if (committedName && entry.name !== committedName) return true;
+      return !isSubtitle && record && record.complete === false;
+    };
+    var notProvenPartial = entries.filter(function (entry) { return !knownPartial(entry); });
+    if (notProvenPartial.length) {
+      return { entry: notProvenPartial.slice().sort(bySizeThenNewest)[0], partial: false };
+    }
+    return { entry: entries.slice().sort(bySizeThenNewest)[0], partial: true };
+  }
+
   fs.readdir({ path: "downloads", directory: "DATA" }).then(function (result) {
     var files = (result && result.files) || [];
-    var videos = {};
-    var subtitlesByKey = {};
+    return Promise.all([readSidecar(files), readIndexedDbRecords()])
+      .then(function (sources) {
+        var sidecar = sources[0];
+        var local = readLocalStorageMeta();
+        // Sidecar (gravado pelo app p/ esta página) manda no perfil;
+        // localStorage só vale se for da mesma origem. Registros se
+        // somam, sidecar/IndexedDB provando commit por cima.
+        var profile = (sidecar && sidecar.profile) || local.profile || null;
+        var records = {};
+        [local.records, sources[1], sidecar ? sidecar.records : {}].forEach(function (map) {
+          Object.keys(map || {}).forEach(function (identity) {
+            mergeRecord(records, identity, map[identity]);
+          });
+        });
+        render(files, profile, records);
+      });
+  }).catch(function () {
+    fail("Você está sem internet e não há downloads salvos neste aparelho.");
+  });
+
+  function render(files, profile, records) {
+    var videoGroups = {};
+    var subtitleGroups = {};
     files.forEach(function (f) {
       var name = typeof f === "string" ? f : f.name;
-      if (!name) return;
+      if (!name || name === SIDECAR_NAME) return;
       var entry = {
         name: name,
         size: typeof f === "object" ? Number(f.size) || 0 : 0,
@@ -123,7 +528,8 @@
       };
       if (/\.vtt$/i.test(name)) {
         if (entry.size > 0 && entry.size <= 20) return; // VTT inválido/placeholder
-        keepNewest(subtitlesByKey, identityKey(name) || generationKey(name), entry);
+        var subKey = identityKey(name) || generationKey(name);
+        (subtitleGroups[subKey] = subtitleGroups[subKey] || []).push(entry);
         return;
       }
       if (!/\.(mp4|mkv|webm|mov)$/i.test(name)) return;
@@ -131,30 +537,95 @@
       // Dedup por identidade (re-download com qualidade/áudio no nome
       // diferente não duplica o episódio na lista); legado, por nome
       // sem a geração.
-      keepNewest(videos, identityKey(name) || generationKey(name), entry);
+      var key = identityKey(name) || generationKey(name);
+      (videoGroups[key] = videoGroups[key] || []).push(entry);
     });
-    var subtitles = Object.keys(subtitlesByKey).map(function (k) { return subtitlesByKey[k]; });
 
-    var items = Object.keys(videos).map(function (k) { return videos[k]; });
+    var items = Object.keys(videoGroups).map(function (key) {
+      var picked = pickGeneration(videoGroups[key], records[key], false);
+      picked.entry.partial = picked.partial;
+      picked.entry.identity = identityKey(picked.entry.name);
+      return picked.entry;
+    });
     items.sort(function (a, b) { return b.mtime - a.mtime; });
+
+    var subtitles = Object.keys(subtitleGroups).map(function (key) {
+      return pickGeneration(subtitleGroups[key], records[key], true).entry;
+    });
+
     if (!items.length) {
       fail("Você está sem internet e não há downloads salvos neste aparelho.");
       return;
     }
 
-    items.forEach(function (item) {
+    if (!profile) {
+      // Sem metadados não dá p/ saber se o último perfil era criança:
+      // pergunta antes de listar título algum (escolha não persistida).
+      statusEl.textContent = "Você está sem internet. Quem vai assistir agora?";
+      addChoice("Perfil adulto", "Mostra todos os downloads salvos neste aparelho.", function () {
+        renderList(items, subtitles, records, "adult", null);
+      });
+      addChoice("Perfil criança", "Mostra só downloads liberados para criança.", function () {
+        renderList(items, subtitles, records, "kids", null);
+      });
+      return;
+    }
+    renderList(items, subtitles, records, profile.kind, profile.id || null);
+  }
+
+  function addChoice(label, hint, onPick) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "item";
+    var span = document.createElement("span");
+    span.textContent = label;
+    var small = document.createElement("small");
+    small.textContent = hint;
+    span.appendChild(small);
+    button.appendChild(span);
+    button.addEventListener("click", function () {
+      listEl.innerHTML = "";
+      onPick();
+    });
+    listEl.appendChild(button);
+  }
+
+  function renderList(items, subtitles, records, kind, activeProfileId) {
+    var visible = kind === "kids"
+      ? items.filter(function (item) {
+          return kidsAllowed(records[item.identity], activeProfileId);
+        })
+      : items;
+    if (!visible.length) {
+      fail(kind === "kids"
+        ? "Você está sem internet e não há downloads liberados para o perfil criança neste aparelho. Conecte-se para abrir o Play Infinity."
+        : "Você está sem internet e não há downloads salvos neste aparelho.");
+      return;
+    }
+    statusEl.textContent = kind === "kids"
+      ? "Você está sem internet. Downloads liberados para o perfil criança:"
+      : "Você está sem internet. Estes são os downloads salvos neste aparelho:";
+
+    visible.forEach(function (item) {
       var button = document.createElement("button");
       button.type = "button";
       button.className = "item";
       var label = document.createElement("span");
       label.textContent = "▶ " + titleOf(item.name);
       var small = document.createElement("small");
-      small.textContent = item.size > 0
+      small.textContent = (item.size > 0
         ? (item.size / 1024 / 1024).toFixed(0) + " MB • salvo neste aparelho"
-        : "salvo neste aparelho";
+        : "salvo neste aparelho") +
+        (item.partial ? " • download incompleto — pode parar antes do fim" : "");
       label.appendChild(small);
       button.appendChild(label);
       button.addEventListener("click", function () {
+        // Reconfere o escopo no toque: lista velha/DOM mexido não toca
+        // download fora do perfil criança.
+        if (kind === "kids" && !kidsAllowed(records[item.identity], activeProfileId)) {
+          fail("Este download não está liberado para o perfil criança.");
+          return;
+        }
         var sub = subtitles.filter(function (s) { return subtitleMatches(s, item); })[0];
         // readdir nem sempre traz uri (versão do plugin/entrada como
         // string): resolve via getUri — p/ o vídeo E p/ a legenda
@@ -164,7 +635,7 @@
           return fs.getUri({ path: "downloads/" + entry.name, directory: "DATA" })
             .then(function (r) { return r && r.uri; });
         };
-        var play = function (fileUri, subUri) {
+        var play = function (fileUri, trackSrc) {
           // Troca de título: desliga/remove tracks anteriores p/ a
           // legenda do episódio anterior não vazar p/ este.
           if (player.textTracks) {
@@ -174,12 +645,12 @@
           }
           player.innerHTML = "";
           var track = null;
-          if (subUri) {
+          if (trackSrc) {
             track = document.createElement("track");
             track.kind = "subtitles";
             track.label = "Português";
             track.srclang = "pt-BR";
-            track.src = cap.convertFileSrc(subUri);
+            track.src = trackSrc;
             track.default = true;
             // default sozinho não garante exibição p/ track dinâmico
             // (mode nasce "disabled"/"hidden" no WebView): força
@@ -200,7 +671,10 @@
         // Legenda que falha ao resolver não trava o vídeo: toca sem.
         Promise.all([
           resolveUri(item),
-          sub ? resolveUri(sub).catch(function () { return null; }) : Promise.resolve(null),
+          sub
+            ? resolveUri(sub).catch(function () { return null; })
+                .then(function (subUri) { return subtitleTrackSrc(sub, subUri); })
+            : Promise.resolve(null),
         ]).then(function (uris) {
           if (!uris[0]) { fail("Não foi possível abrir este arquivo."); return; }
           play(uris[0], uris[1]);
@@ -208,9 +682,7 @@
       });
       listEl.appendChild(button);
     });
-  }).catch(function () {
-    fail("Você está sem internet e não há downloads salvos neste aparelho.");
-  });
+  }
 })();
 </script>
 </body>

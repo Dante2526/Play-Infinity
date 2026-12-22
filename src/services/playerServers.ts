@@ -283,7 +283,9 @@ export function buildPlayerServers({
       key: 'srv_anidigital',
       label: 'Anime Digital',
       name: 'AnimesDigital',
-      badge: 'Anime FHD • Legendado/Dublado',
+      // Sem afirmação de áudio no badge estático: dublado/legendado só
+      // com prova deste episódio (health/hints via serverBadgeForAudio).
+      badge: 'Anime FHD',
       buildUrl: (id: string, s?: number, e?: number) => {
         const params = new URLSearchParams({
           name: anidigitalName,

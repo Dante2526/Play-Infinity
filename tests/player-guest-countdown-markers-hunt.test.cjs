@@ -143,7 +143,7 @@ test('teclado: espaço nativo em botão focado + overlay do modal', () => {
 test('troca de servidor: validar antes, no-op mesma chave, pausa, retorno, skeleton', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   const start = modal.indexOf('const handleServerSwitch');
-  const head = modal.slice(start, start + 2600);
+  const head = modal.slice(start, start + 4200);
   // Validação/no-op antes do epoch (mutação).
   assert.ok(head.indexOf('if (!srv) return;') < head.indexOf('++serverSelectionEpochRef'));
   assert.match(head, /serverKey === selectedServerKeyRef\.current && !errorRef\.current/);

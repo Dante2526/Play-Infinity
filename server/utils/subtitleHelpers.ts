@@ -14,6 +14,49 @@ export interface SubtitleCatAnchor {
   id?: string;
 }
 
+/** Língua REAL da faixa: "pt" = português sem variante provada (nunca
+ *  anunciar como PT-BR); "pt-PT" só com prova explícita da fonte. */
+export type SubtitleLang = "pt-BR" | "pt-PT" | "pt";
+
+/**
+ * Versão do cache em disco das legendas. Subir quando o critério de
+ * casamento/rótulo mudar: arquivos da versão anterior (inclusive os de
+ * obra errada casados pelo critério antigo, TTL 30d) deixam de ser
+ * servidos em vez de seguir valendo até expirar.
+ * v2 (2026-12-22): casamento por ano/região, forced/parcial sinalizado,
+ * pt-PT sem rótulo PT-BR.
+ */
+export const SUBTITLE_CACHE_VERSION = 2;
+
+/** Versão de conteúdo p/ URL versionada (?v=): muda quando o arquivo é
+ *  regravado (refresh), então cache HTTP velho não serve conteúdo antigo. */
+export function subtitleCacheContentVersion(mtimeMs: number, sizeBytes: number): string {
+  return `${Math.floor(mtimeMs).toString(36)}-${sizeBytes.toString(36)}`;
+}
+
+/** URL do arquivo de legenda com versão de conteúdo (refresh = URL nova). */
+export function subtitleKeyUrl(cacheKey: string, contentVersion?: string): string {
+  const base = `/api/subtitle-file?key=${encodeURIComponent(cacheKey)}`;
+  return contentVersion ? `${base}&v=${encodeURIComponent(contentVersion)}` : base;
+}
+
+/** ETag forte do arquivo servido (revalidação barata com no-cache). */
+export function subtitleFileEtag(mtimeMs: number, sizeBytes: number): string {
+  return `"sub-${subtitleCacheContentVersion(mtimeMs, sizeBytes)}"`;
+}
+
+/**
+ * Legenda forçada/parcial declarada no nome ("forced", "signs & songs",
+ * "songs only"): só traduz placas/músicas/falas estrangeiras — nunca pode
+ * virar a principal em silêncio quando existe faixa completa.
+ */
+export function detectSubtitleForced(text: string): boolean {
+  const raw = String(text || "");
+  return /(?:^|[\s._\-(\[])forced(?:$|[\s._\-)\]])/i.test(raw) ||
+    /\bsigns?[\s._-]*(?:&|and|\+)?[\s._-]*songs?\b/i.test(raw) ||
+    /\bsongs?\s+only\b/i.test(raw);
+}
+
 /**
  * Decodifica bytes de `.srt` respeitando BOM: UTF-16LE (FF FE) e UTF-16BE
  * (FE FF) são decodificados como UTF-16 (sem isso, cada caractere ASCII
@@ -163,6 +206,10 @@ export function subtitleReleaseScore(metaText: string, fpsMilli?: number | null)
   const meta = String(metaText || "");
   const fps = fpsMilli ?? parseSubtitleFpsMilli(meta);
   let score = 0;
+  // Forced/parcial: penalidade ACIMA de idioma+release+fps somados
+  // (1000+180) — faixa completa em qualquer variante de PT e qualquer
+  // fps vence a forçada; ela só sobra como alternativa sinalizada.
+  if (detectSubtitleForced(meta)) score -= 2000;
   if (/\b(?:web[\s._-]?dl|webrip|web)\b/i.test(meta)) score += 120;
   else if (/\b(?:bluray|bdrip|brrip)\b/i.test(meta)) score += 50;
   if (/\b(?:cam|ts|hdcam|telesync)\b/i.test(meta)) score -= 650;
@@ -176,31 +223,42 @@ export function subtitleReleaseScore(metaText: string, fpsMilli?: number | null)
 
 export interface SubtitleAlternativeMeta {
   source: string;
-  /** "pt-BR" | "pt" quando conhecido. */
+  /** Língua real quando conhecida ("pt" = variante não provada). */
   lang?: string | null;
   release?: string | null;
   fpsMilli?: number | null;
+  /** Forçada (só placas/falas estrangeiras) declarada pela fonte. */
+  forced?: boolean;
+  /** Cobertura parcial detectada (último cue muito antes do fim). */
+  partial?: boolean;
 }
 
-/** Rótulo real da alternativa (fonte/idioma/release/fps), não "Versão N". */
+/** Rótulo real da alternativa (idioma/fonte/release/fps/forced), não
+ *  "Versão N" nem "PT-BR" sem prova: pt-PT diz PT-PT, variante
+ *  desconhecida diz PT, sem metadado nenhum diz só "Legenda". */
 export function buildSubtitleAlternativeLabel(meta: SubtitleAlternativeMeta): string {
   const parts: string[] = [];
   if (meta.lang === "pt-BR") parts.push("PT-BR");
+  else if (meta.lang === "pt-PT") parts.push("PT-PT");
   else if (meta.lang === "pt") parts.push("PT");
   if (meta.source === "opensubtitles-v3") parts.push("OpenSubtitles");
   else if (meta.source === "subtitlecat") parts.push("SubtitleCat");
   else if (meta.source) parts.push(meta.source);
   if (meta.release) parts.push(meta.release);
   if (meta.fpsMilli) parts.push(`${(meta.fpsMilli / 1000).toString().replace(".", ",")}fps`);
-  return parts.join(" • ") || "Legenda PT-BR";
+  if (meta.forced) parts.push("Forçada/parcial");
+  else if (meta.partial) parts.push("Parcial");
+  return parts.join(" • ") || "Legenda";
 }
 
-/** Nome do arquivo de cache da alternativa `idx` (0 = principal). */
+/** Nome do arquivo de cache da alternativa `idx` (0 = principal).
+ *  O sufixo `_c<versão>` versiona a chave: cache gravado por critério
+ *  antigo de casamento não é mais lido (ver SUBTITLE_CACHE_VERSION). */
 export function subtitleAlternativeFileName(
   base: { mediaType: string; tmdbId: string; season: string; episode: string; lang: string },
   idx: number,
 ): string {
-  const stem = `${base.mediaType}_${base.tmdbId}_s${base.season}_e${base.episode}_${base.lang}`;
+  const stem = `${base.mediaType}_${base.tmdbId}_s${base.season}_e${base.episode}_${base.lang}_c${SUBTITLE_CACHE_VERSION}`;
   return idx === 0 ? `${stem}.vtt` : `${stem}_v${idx + 1}.vtt`;
 }
 
@@ -287,12 +345,53 @@ function cleanSearchTitle(raw: string): string {
  * Títulos originais em escrita não-latina (animes/doramas) priorizam o nome
  * em inglês para evitar queries em kanji/hangul que retornam 0 resultados.
  */
+/** Identidade da obra p/ casamento de legenda: ano e países de origem
+ *  do TMDB distinguem remake e série homônima de outro país. */
+export interface SubtitleWorkIdentity {
+  year: number | null;
+  /** Códigos ISO de país (origin_country / production_countries). */
+  regions: string[];
+  /** Duração esperada (min): proxy p/ detectar legenda parcial. */
+  runtimeMin: number | null;
+}
+
+export function subtitleWorkIdentity(
+  tmdbData: {
+    release_date?: string;
+    first_air_date?: string;
+    origin_country?: string[];
+    production_countries?: Array<{ iso_3166_1?: string }>;
+    runtime?: number;
+    episode_run_time?: number[];
+  },
+  mediaType: "movie" | "tv",
+): SubtitleWorkIdentity {
+  const dateRaw = mediaType === "movie" ? tmdbData.release_date : tmdbData.first_air_date;
+  const yearMatch = String(dateRaw || "").match(/^(\d{4})-/);
+  const year = yearMatch ? Number(yearMatch[1]) : null;
+  const regions = new Set<string>();
+  for (const code of tmdbData.origin_country || []) {
+    if (typeof code === "string" && code.trim()) regions.add(code.trim().toUpperCase());
+  }
+  for (const country of tmdbData.production_countries || []) {
+    const code = country?.iso_3166_1;
+    if (typeof code === "string" && code.trim()) regions.add(code.trim().toUpperCase());
+  }
+  const runtimeRaw = mediaType === "movie"
+    ? tmdbData.runtime
+    : (Array.isArray(tmdbData.episode_run_time) ? tmdbData.episode_run_time[0] : undefined);
+  const runtimeMin = typeof runtimeRaw === "number" && runtimeRaw > 0 ? runtimeRaw : null;
+  return { year, regions: [...regions], runtimeMin };
+}
+
 export function buildSubtitleSearchQueries(
   tmdbData: {
     original_title?: string;
     original_name?: string;
     title?: string;
     name?: string;
+    release_date?: string;
+    first_air_date?: string;
   },
   mediaType: "movie" | "tv",
   season: string,
@@ -306,9 +405,13 @@ export function buildSubtitleSearchQueries(
     ? [english, original]
     : [original, english];
 
+  // Filme: ano na query estreita a busca p/ obra certa (remake homônimo
+  // não lota os 15 primeiros resultados). Série: SxxExx já estreita; ano
+  // de estreia na query esconderia releases sem ano.
+  const { year } = subtitleWorkIdentity(tmdbData, mediaType);
   const suffix = mediaType === "tv"
     ? ` S${season.padStart(2, "0")}E${episode.padStart(2, "0")}`
-    : "";
+    : year ? ` ${year}` : "";
 
   const seen = new Set<string>();
   const queries: string[] = [];
@@ -337,6 +440,11 @@ function normalizeForMatch(value: string): string {
  * Filtra e ordena resultados da busca do SubtitleCat garantindo correspondência
  * real de título (e episódio exato no caso de séries), evitando baixar
  * legendas de outras séries cujo nome contém a palavra buscada (ex: "You").
+ *
+ * Com `identity` (ano/região do TMDB), remake e homônima de outro país não
+ * empatam com a obra certa: filme com ano divergente (>1 ano) e série com
+ * ano anterior à estreia ou região divergente são rejeitados; ano/região
+ * certos ganham bônus e ausência de ano perde p/ quem declara o ano certo.
  */
 export function rankSubtitleCatResults(
   items: readonly SubtitleCatSearchItem[],
@@ -344,6 +452,7 @@ export function rankSubtitleCatResults(
   mediaType: "movie" | "tv",
   season: string,
   episode: string,
+  identity?: Pick<SubtitleWorkIdentity, "year" | "regions"> | null,
 ): SubtitleCatSearchItem[] {
   const normTarget = normalizeForMatch(targetTitle);
   const targetWords = normTarget.split(/\s+/).filter(Boolean);
@@ -353,6 +462,56 @@ export function rankSubtitleCatResults(
   const eNum = Number(episode);
   const epRegex = new RegExp(`(?:^|[^a-z0-9])(?:s0*${sNum}[\\s._-]*e0*${eNum}|0*${sNum}x0*${eNum})(?!\\d)`, "i");
   const releaseTagRegex = /\b(?:(?:19|20)\d{2}|480p|720p|1080p|2160p|4k|webrip|web|bluray|bdrip|brrip|hdtv|dvdrip|hdrip|remux|x264|x265|hevc|h264|aac|dts|track\d+)\b/i;
+  // Região de desambiguação vem logo após o título ("The Office UK",
+  // "Shameless US"); "br" fora: em release costuma ser origem da legenda.
+  const regionTokens: Record<string, string> = {
+    us: "US", usa: "US", uk: "UK", gb: "UK", au: "AU", ca: "CA", nz: "NZ", ie: "IE",
+  };
+  const sequelMarkers = new Set([
+    "part", "chapter", "volume", "book", "ii", "iii", "iv", "vi", "vii", "viii", "ix",
+    "2", "3", "4", "5", "6", "7", "8", "9",
+  ]);
+
+  // Ajuste por identidade sobre o texto DEPOIS do título; null = outra obra.
+  const identityAdjust = (extraText: string): number | null => {
+    if (!identity) return 0;
+    const tokens = extraText.split(/\s+/).filter(Boolean);
+    let adjust = 0;
+    const years = tokens.filter((t) => /^(?:19|20)\d{2}$/.test(t)).map(Number);
+    if (identity.year) {
+      if (years.includes(identity.year)) {
+        adjust += mediaType === "movie" ? 150 : 100;
+      } else if (years.length > 0) {
+        if (mediaType === "movie") {
+          // ±1 ano: festival x lançamento amplo; além disso é remake/outra obra.
+          if (years.some((y) => Math.abs(y - identity.year!) <= 1)) adjust += 80;
+          else return null;
+        } else if (years.some((y) => y > identity.year!)) {
+          adjust -= 80; // ano da temporada, plausível p/ esta obra
+        } else {
+          return null; // ano anterior à estreia: homônima mais antiga
+        }
+      } else {
+        adjust -= mediaType === "movie" ? 120 : 60;
+      }
+    }
+    const regionAt = regionTokens[tokens[0] || ""]
+      || (/^(?:19|20)\d{2}$/.test(tokens[0] || "") ? regionTokens[tokens[1] || ""] : undefined);
+    if (regionAt) {
+      if (identity.regions.length > 0) {
+        if (identity.regions.includes(regionAt) || (regionAt === "UK" && identity.regions.includes("GB"))) {
+          // Região declarada e certa é prova de identidade: vence o
+          // sem-região (ambíguo entre homônimas), não só empata.
+          adjust += 300;
+        } else {
+          return null; // homônima de outro país
+        }
+      } else {
+        adjust -= 200;
+      }
+    }
+    return adjust;
+  };
 
   const scored: Array<{ item: SubtitleCatSearchItem; score: number }> = [];
 
@@ -361,9 +520,10 @@ export function rankSubtitleCatResults(
     if (!raw) continue;
     // Mesmo critério fps/release do OpenSubtitles v3 (subtitleReleaseScore),
     // com teto p/ não vencer o match de título: dentro do mesmo título,
-    // WEB 23.976 > sem metadados > HDTV/25fps.
+    // WEB 23.976 > sem metadados > HDTV/25fps. Forced perde de verdade.
     const releaseBonus = Math.max(-90, Math.min(90,
-      Math.round(subtitleReleaseScore(`${raw} ${item.href || ""}`) / 8)));
+      Math.round(subtitleReleaseScore(`${raw} ${item.href || ""}`) / 8)))
+      + (detectSubtitleForced(`${raw} ${item.href || ""}`) ? -250 : 0);
 
     let titleSegment = raw;
     if (mediaType === "tv") {
@@ -375,16 +535,24 @@ export function rankSubtitleCatResults(
     const normSegment = normalizeForMatch(titleSegment);
     if (!normSegment) continue;
 
-    // Se o segmento já coincide exatamente com o título alvo (ex: "Blade Runner 2099", "1917", "1899"),
-    // pontua imediatamente antes de remover tags de ano/release que fariam parte do próprio nome.
+    const push = (base: number, extraText: string) => {
+      const adjust = identityAdjust(extraText);
+      if (adjust !== null) scored.push({ item, score: base + releaseBonus + adjust });
+    };
+
+    // Segmento idêntico ao título (ex: "Blade Runner 2099", "1917", "1899"):
+    // sem ano/região declarados — identidade penaliza a ausência, não empata
+    // com quem declara ano/região certos.
     if (normSegment === normTarget) {
-      scored.push({ item, score: 1000 + releaseBonus });
+      push(1000, "");
       continue;
     }
 
     let lead: string;
+    let extraText: string;
     if (normSegment.startsWith(`${normTarget} `)) {
       const remainder = normSegment.slice(normTarget.length + 1);
+      extraText = remainder;
       const remTag = remainder.match(releaseTagRegex);
       const cleanRem = (remTag && remTag.index !== undefined ? remainder.slice(0, remTag.index) : remainder).trim();
       lead = cleanRem ? `${normTarget} ${cleanRem}` : normTarget;
@@ -394,27 +562,29 @@ export function rankSubtitleCatResults(
         ? normSegment.slice(0, tagMatch.index)
         : normSegment
       ).trim();
+      extraText = normSegment.slice(lead.length).trim();
     }
-    lead = lead.replace(/\s+(?:us|uk|au|br)$/i, "").trim();
 
     if (!lead) continue;
     if (lead === normTarget) {
-      scored.push({ item, score: 1000 + releaseBonus });
+      push(1000, extraText);
       continue;
     }
 
     if (lead.startsWith(`${normTarget} `)) {
       const extraWords = lead.slice(normTarget.length + 1).split(/\s+/).filter(Boolean);
+      // Continuação numerada ("Dune Part Two", "Filme II") é outra obra.
+      if (extraWords.some((w) => sequelMarkers.has(w))) continue;
       const maxAllowedExtra = targetWords.length <= 2 ? 1 : 2;
       if (extraWords.length <= maxAllowedExtra) {
-        scored.push({ item, score: 800 - extraWords.length * 50 + releaseBonus });
+        push(800 - extraWords.length * 50, extraText);
       }
       continue;
     }
 
     // Permite variação mínima com "the " no início apenas para títulos multi-palavra
     if (targetWords.length >= 2 && lead === `the ${normTarget}`) {
-      scored.push({ item, score: 850 + releaseBonus });
+      push(850, extraText);
     }
   }
 
@@ -423,17 +593,20 @@ export function rankSubtitleCatResults(
 
 export interface SubtitleCatDownloadLink {
   href: string;
-  lang: "pt-BR" | "pt";
+  lang: SubtitleLang;
   release: string | null;
   fpsMilli: number | null;
+  forced: boolean;
   score: number;
 }
 
 /**
  * Seleciona e ordena links `.srt` na página de detalhe do SubtitleCat
  * com o MESMO score do OpenSubtitles v3: PT-BR (1000) antes de PT
- * genérico (500), mas 25fps/HDTV (-650) perde p/ PT 23.976 sincronizada.
- * fps/release são parseados do nome do arquivo/id do link.
+ * genérico (500) e PT-PT provado (450, rotulado PT-PT — nunca PT-BR),
+ * mas 25fps/HDTV (-650) perde p/ PT 23.976 sincronizada e forced
+ * (-2000) perde p/ qualquer faixa completa.
+ * fps/release/forced são parseados do nome do arquivo/id do link.
  */
 export function rankSubtitleCatDownloadLinks(
   anchors: readonly SubtitleCatAnchor[],
@@ -455,25 +628,46 @@ export function rankSubtitleCatDownloadLinks(
       id === "download_pt-br" ||
       /(?:^|[-_.])pt[-_]?br\.srt$/i.test(cleanPath) ||
       /(?:brazil|brasil)/i.test(cleanPath);
-    const isPtGeneric =
+    const isPtPt =
       !isPtBr &&
+      (id === "download_pt-pt" ||
+        /(?:^|[-_.])pt[-_]?pt\.srt$/i.test(cleanPath) ||
+        /portugal/i.test(cleanPath));
+    const isPtGeneric =
+      !isPtBr && !isPtPt &&
       (id === "download_pt" ||
         /(?:^|[-_.])pt\.srt$/i.test(cleanPath) ||
         /portuguese/i.test(cleanPath));
-    if (!isPtBr && !isPtGeneric) continue;
+    if (!isPtBr && !isPtPt && !isPtGeneric) continue;
 
     seen.add(normalizedHref);
     const fpsMilli = parseSubtitleFpsMilli(`${cleanPath} ${id}`);
+    const forced = detectSubtitleForced(`${cleanPath} ${id}`);
     scored.push({
       href: normalizedHref,
-      lang: isPtBr ? "pt-BR" : "pt",
+      lang: isPtBr ? "pt-BR" : isPtPt ? "pt-PT" : "pt",
       release: parseSubtitleRelease(cleanPath),
       fpsMilli,
-      score: (isPtBr ? 1000 : 500) + subtitleReleaseScore(cleanPath, fpsMilli),
+      forced,
+      score: (isPtBr ? 1000 : isPtPt ? 450 : 500) + subtitleReleaseScore(cleanPath, fpsMilli)
+        - (forced && !detectSubtitleForced(cleanPath) ? 2000 : 0),
     });
   }
 
   return scored.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Cobertura parcial: último cue antes da metade da duração esperada
+ * (runtime TMDB) = legenda truncada/forçada na prática, mesmo sem a
+ * palavra "forced" no nome. Sem runtime conhecido, não afirma nada.
+ */
+export function isSubtitlePartialCoverage(
+  lastCueEndSec: number | null | undefined,
+  runtimeMin: number | null | undefined,
+): boolean {
+  if (!lastCueEndSec || !runtimeMin || runtimeMin < 10) return false;
+  return lastCueEndSec < runtimeMin * 60 * 0.5;
 }
 
 export function pickSubtitleCatDownloadLinks(anchors: readonly SubtitleCatAnchor[]): string[] {
@@ -487,13 +681,16 @@ export interface OpenSubtitlesV3Entry {
   movieReleaseName?: string;
   releaseFormat?: string;
   fpsMilli?: number;
+  /** Alguns upstreams declaram forced fora do nome do arquivo. */
+  forced?: boolean;
 }
 
 export interface RankedOpenSubtitlesV3Entry {
   url: string;
-  lang: "pt-BR" | "pt";
+  lang: SubtitleLang;
   release: string | null;
   fpsMilli: number | null;
+  forced: boolean;
   score: number;
 }
 
@@ -501,8 +698,10 @@ const ALLOWED_OPENSUBTITLES_V3_HOST_RE = /(?:^|\.)(?:strem\.io|opensubtitles\.or
 
 /**
  * Pontua e ordena legendas PT-BR / PT do OpenSubtitles v3 (Stremio) com
- * metadados: `pob` (PT-BR, 1000) antes de `por`/`pt` (500), mas
- * 25fps/HDTV (-650, acima do bônus de idioma) perde p/ PT 23.976/WEB.
+ * metadados: `pob` (PT-BR, 1000) antes de `por`/`pt` (500, variante não
+ * provada — rótulo PT, nunca PT-BR) e `pt-pt` provado (450, rótulo
+ * PT-PT), mas 25fps/HDTV (-650, acima do bônus de idioma) perde p/ PT
+ * 23.976/WEB e forced (-2000) perde p/ qualquer faixa completa.
  * fps ausente no campo é parseado do nome do arquivo/release.
  */
 export function rankOpenSubtitlesV3Entries(
@@ -526,20 +725,26 @@ export function rankOpenSubtitlesV3Entries(
 
     const lang = String(entry.lang || "").trim().toLowerCase();
     const isPob = lang === "pob" || lang === "pt-br" || lang === "pt_br" || lang === "pb";
-    const isPor = !isPob && (lang === "por" || lang === "pt" || lang === "pt-pt");
-    if (!isPob && !isPor) continue;
+    const isPtPt = !isPob && (lang === "pt-pt" || lang === "pt_pt");
+    const isPor = !isPob && !isPtPt && (lang === "por" || lang === "pt");
+    if (!isPob && !isPtPt && !isPor) continue;
 
     seen.add(rawUrl);
     const meta = `${entry.subtitleFileName || ""} ${entry.movieReleaseName || ""} ${entry.releaseFormat || ""}`;
     const fpsMilli = typeof entry.fpsMilli === "number" && entry.fpsMilli > 0
       ? entry.fpsMilli
       : parseSubtitleFpsMilli(meta);
+    const forced = entry.forced === true || detectSubtitleForced(meta);
     scored.push({
       url: rawUrl,
-      lang: isPob ? "pt-BR" : "pt",
+      lang: isPob ? "pt-BR" : isPtPt ? "pt-PT" : "pt",
       release: parseSubtitleRelease(meta),
       fpsMilli,
-      score: (isPob ? 1000 : 500) + subtitleReleaseScore(meta, fpsMilli),
+      forced,
+      // subtitleReleaseScore já penaliza forced pelo nome; campo
+      // declarado sem nome correspondente entra aqui.
+      score: (isPob ? 1000 : isPtPt ? 450 : 500) + subtitleReleaseScore(meta, fpsMilli)
+        - (forced && !detectSubtitleForced(meta) ? 2000 : 0),
     });
   }
 

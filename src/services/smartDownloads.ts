@@ -383,7 +383,9 @@ async function startDownloadFor(input: {
   profileId?: string;
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
-}): Promise<boolean> {
+  certification?: string | null;
+  adult?: boolean;
+}, options?: { manual?: boolean }): Promise<boolean> {
   if (!planAllowsDownload()) return false;
   const info =
     input.type === "movie"
@@ -410,7 +412,13 @@ async function startDownloadFor(input: {
     profileId: input.profileId,
     isAnime: input.isAnime,
     audio: input.audio,
+    certification: input.certification,
+    adult: input.adult,
     downloadUrls: info.downloadUrls,
+    // Item 39: automático negado pelo servidor (plano revogado/
+    // vencido depois do cache local) fica dormente em silêncio —
+    // card do Plus só nasce de clique ("baixar agora"/renovar manual).
+    automatic: options?.manual !== true,
   });
   return true;
 }
@@ -467,7 +475,7 @@ export async function renewTravelItem(
 
   // Sem blob válido: re-baixa (manual ignora o portão de Wi-Fi,
   // automático já passou por ele antes de chamar).
-  const started = await startDownloadFor(item);
+  const started = await startDownloadFor(item, { manual: options?.manual === true });
   if (started) {
     saveTravelQueue(
       queue.map((q) =>
@@ -491,7 +499,7 @@ export async function downloadTravelItemNow(id: string): Promise<boolean> {
   if (getDownloadHistory().find((d) => d.id === id)?.hasOfflineBlob) {
     return renewTravelItem(id, { manual: true });
   }
-  return startDownloadFor(item);
+  return startDownloadFor(item, { manual: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +848,29 @@ function recordBlockedTelemetry(
 // ---------------------------------------------------------------------------
 // Inicialização (App): listeners existentes + período espaçado
 // ---------------------------------------------------------------------------
+
+/**
+ * Logout/troca de conta (item 34): o downloadService cancela/apaga
+ * downloads+blobs e avisa aqui — fila de viagem e estado smart
+ * (sementes/tentativas da conta anterior) também não atravessam
+ * p/ a conta seguinte. Preferências genéricas ficam.
+ */
+export function clearSmartDownloadsForAccountChange(): void {
+  try { safeLocalStorage.removeItem(TRAVEL_KEY); } catch {}
+  try { safeLocalStorage.removeItem(STATE_KEY); } catch {}
+  dispatch("playinfinity:travel_queue_updated", []);
+}
+
+let accountClearListenerRegistered = false;
+function registerAccountClearListener(): void {
+  if (accountClearListenerRegistered || typeof window === "undefined") return;
+  accountClearListenerRegistered = true;
+  window.addEventListener(
+    "playinfinity:downloads_account_cleared",
+    clearSmartDownloadsForAccountChange,
+  );
+}
+registerAccountClearListener();
 
 let started = false;
 

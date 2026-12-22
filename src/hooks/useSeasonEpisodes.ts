@@ -313,5 +313,16 @@ export function useSeasonEpisodes({
     // sem rede (era [] -> null -> tela final no modo avião).
     return Array.from(new Set([...base, ...offlineEpisodesThisSeason])).sort((a, b) => a - b);
   }, [filteredSeasonEpisodes, currentAvailability, currentSeasonData, episode, offlineEpisodesThisSeason]);
-  return { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers };
+  // Lista de episódios CONFIRMADA (catálogo/TMDB/disponibilidade/baixados)
+  // vs. sintética [episódio atual] enquanto carrega: sem confirmação o
+  // alvo do próximo é desconhecido — nunca inventar E+1 nem próxima
+  // temporada (finale sem lista virava episódio inexistente).
+  const episodeListConfirmed = Boolean(
+    currentSeasonData?.catalogEpisodes ||
+    filteredSeasonEpisodes.length > 0 ||
+    (currentAvailability?.episodes && currentAvailability.episodes.length > 0) ||
+    (currentSeasonData?.episodes && currentSeasonData.episodes.length > 0) ||
+    offlineEpisodesThisSeason.length > 0,
+  );
+  return { availableSeasons, filteredSeasonEpisodes, totalSeasonEpisodes, knownSeasonCounts, episodeNumbers, episodeListConfirmed };
 }

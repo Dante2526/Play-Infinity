@@ -136,7 +136,7 @@ test('cast: proxies de mídia reais continuam diretos', () => {
 });
 
 test('cast: contentType HLS nas rotas-manifesto e no m3u8 codificado na query', () => {
-  const { castContentType } = loadProduction('src/services/webCastSdk.ts', ['castContentType']);
+  const { castContentType } = loadProduction('src/services/webCastSdk.ts', ['classifyCastContentType', 'castContentType']);
   const hls = 'application/x-mpegURL';
   // URL exata que /api/find-cast-source devolve (u=...m3u8&sig=).
   assert.equal(castContentType(

@@ -526,8 +526,16 @@ const router = Router();
                 var recoveryHolding = typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.holding;
                 var wasPaused = startPaused || userPauseIntent || (!!el.paused && playbackEverStarted && !recoveryHolding);
                 // Seek diferido pendente vence a posição atual (que
-                // ainda é a antiga/0 antes do metadata).
-                var pos = pendingSeekTarget !== null ? pendingSeekTarget : ((el && el.currentTime) || initialResumeAt || 0);
+                // ainda é a antiga/0 antes do metadata). Sem pendente,
+                // initialResumeAt só vale enquanto nada tocou (posição
+                // ainda não carregada): depois de tocar, currentTime 0
+                // é legítimo (voltou pro início) e não pode cair no
+                // ponto de retomada velho.
+                var pos = pendingSeekTarget !== null ? pendingSeekTarget : ((el && el.currentTime) || (!playbackEverStarted ? initialResumeAt : 0) || 0);
+                // initialResumeAt passa a ser a posição do fallback: o
+                // art.on("ready") relê ele e não pode ressuscitar a
+                // retomada antiga por cima do pos (ex.: pos 0).
+                initialResumeAt = pos;
                 var posEndMargin = pendingSeekEndMargin;
                 var posResumePlay = pendingSeekResumePlay;
                 pendingSeekTarget = null;
