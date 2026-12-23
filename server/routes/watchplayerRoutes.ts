@@ -101,7 +101,7 @@ const router = Router();
       // ?t=<segundos> de retomada (playerRedirects repassa no redirect
       // legado): o wrapper ignorava e a posição pedida se perdia quando
       // não havia SEEK do modal. Sanitizado aqui, seek inicial no
-      // script injetado (SEEK explícito/restore do AV Sync vencem).
+      // script injetado (SEEK explícito da skin vence).
       const rawResumeT = typeof req.query.t === "string" ? Number(req.query.t) : NaN;
       const initialResumeTime = Number.isFinite(rawResumeT) && rawResumeT > 2 ? Math.floor(rawResumeT) : 0;
       // Origem desta requisição p/ absolutizar URL nossa embutida no
@@ -1049,113 +1049,19 @@ const router = Router();
             });
             observer.observe(document.documentElement, { childList: true, subtree: true });
 
-            // Identidade deste título/episódio p/ escopar o restore de
-            // posição do AV Sync: o parâmetro url (alvo do embed) sem o
-            // t= de retomada. Sem escopo, posição salva num título
-            // vazava p/ outro aberto depois na mesma aba.
-            function piAvsyncIdentity() {
-              try {
-                var params = new URLSearchParams(window.location.search);
-                var target = params.get('url');
-                if (target) return 'url:' + target;
-                params.delete('t');
-                return window.location.pathname + '?' + params.toString();
-              } catch(e) { return window.location.pathname; }
-            }
-
             // ?t=<segundos> da URL do iframe: posiciona na carga, uma
-            // vez, quando houver metadados. Não briga com a retomada
-            // existente: SEEK explícito da skin cancela o pendente e o
-            // restore do AV Sync (posição mais recente, pós-reload)
-            // vence o t. t no fim/além da duração não seeka (concluído
-            // é decisão do modal, não pula pro ended).
+            // vez, quando houver metadados. SEEK explícito da skin
+            // cancela o pendente. t no fim/além da duração não seeka
+            // (concluído é decisão do modal, não pula pro ended). A
+            // posição pós-falha é do modal (resume plan + orçamento de
+            // reload), nunca de storage daqui: origem opaca = shim em
+            // memória, nada persiste entre reloads (Varredura 2, item 1).
             var initialResumeTime = ${initialResumeTime};
             var piInitialSeekDone = initialResumeTime <= 2;
             var piExplicitSeekReceived = false;
-            function piAvsyncRestorePending() {
-              try {
-                var rawRestore = sessionStorage.getItem('_pi_avsync_seek_pos');
-                if (!rawRestore) return false;
-                var savedRestore = JSON.parse(rawRestore);
-                return !!(savedRestore && typeof savedRestore === 'object' &&
-                  savedRestore.identity === piAvsyncIdentity() &&
-                  typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000 &&
-                  parseFloat(savedRestore.pos) > 1);
-              } catch(e) { return false; }
-            }
             var piUserPaused = false;
-            var piAvsyncRestorePendingSince = 0;
-            // Restore de posição pós-reload do AV Sync. Extraído do
-            // autoStartTimer: ele encerrava no play com readyState>=1
-            // antes do restore (que exige >=3) e a posição voltava a
-            // 0:00. Agora quem chama é o timer, o interval de status
-            // (250ms) e o canplay — restore pendente sobrevive ao fim
-            // do autoStart. Seek explícito da skin cancela o restore.
-            function applyAvsyncRestore(v) {
-              if (!v || window._piSeekRestored) return;
-              if (piExplicitSeekReceived) {
-                try { sessionStorage.removeItem('_pi_avsync_seek_pos'); } catch(e) {}
-                window._piSeekRestored = true;
-                return;
-              }
-              // Espera readyState >= 3 (HAVE_FUTURE_DATA): seek HLS com
-              // readyState baixo (só metadata) falha/tela preta.
-              if (v.readyState < 3) return;
-              try {
-                var seekPos = sessionStorage.getItem('_pi_avsync_seek_pos');
-                if (!seekPos) return;
-                var savedRestore = null;
-                try { savedRestore = JSON.parse(seekPos); } catch(e) {}
-                // Legado (número solto), outro título ou velho demais:
-                // descarta sem seek — nunca vaza entre títulos.
-                var restoreValid = savedRestore && typeof savedRestore === 'object' &&
-                  savedRestore.identity === piAvsyncIdentity() &&
-                  typeof savedRestore.at === 'number' && Date.now() - savedRestore.at < 5 * 60 * 1000;
-                var pos = restoreValid ? parseFloat(savedRestore.pos) : NaN;
-                if (!(pos > 1) || isNaN(pos)) {
-                  sessionStorage.removeItem('_pi_avsync_seek_pos');
-                  window._piSeekRestored = true;
-                  return;
-                }
-                if (window._piSeekRetries === undefined) window._piSeekRetries = 0;
-                window._piSeekRetries++;
-                try {
-                  if (window.artInstance && typeof window.artInstance.seek === 'number') {
-                    window.artInstance.seek = pos;
-                  } else if (window.artInstance && typeof window.artInstance.currentTime !== 'undefined') {
-                    window.artInstance.currentTime = pos;
-                  } else {
-                    v.currentTime = pos;
-                  }
-                  console.warn('[A/V Sync v2] Restaurando posição após reload:', pos, 's (readyState=' + v.readyState + ', retry #' + window._piSeekRetries + ')');
-                  // Play logo depois (HLS pode precisar pra requisitar
-                  // segmentos da posição) — nunca por cima de pausa
-                  // intencional; autoplay bloqueado cai p/ mudo avisado.
-                  if (!piUserPaused) { try { v.play().catch(function(err){ if (!err || err.name !== "NotAllowedError") return; v.muted = true; v.play().then(function(){ try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch(e) {} }).catch(function(){}); }); } catch(e) {} }
-                  sessionStorage.removeItem('_pi_avsync_seek_pos');
-                  window._piSeekRestored = true;
-                  // Restore aplicado vence o ?t= inicial.
-                  window._piAvsyncRestoreApplied = true;
-                  piInitialSeekDone = true;
-                } catch(e) {
-                  console.warn('[A/V Sync v2] Erro no seek de restore:', e?.message || e);
-                  if (window._piSeekRetries >= 5) {
-                    sessionStorage.removeItem('_pi_avsync_seek_pos');
-                    window._piSeekRestored = true;
-                  }
-                }
-              } catch(e) {}
-            }
             function applyInitialResumeSeek(v) {
               if (piInitialSeekDone || piExplicitSeekReceived || !v) return;
-              if (window._piAvsyncRestoreApplied) {
-                piInitialSeekDone = true;
-                return;
-              }
-              // Restore pendente vence o ?t=, mas NÃO marca done: se o
-              // restore for descartado (inválido/expirado/falha), o ?t=
-              // ainda posiciona em vez de voltar a 0:00.
-              if (piAvsyncRestorePending()) return;
               var dur = v.duration;
               if (v.readyState < 1 || !dur || isNaN(dur) || dur === Infinity) return;
               if (initialResumeTime >= dur - 5 || (v.currentTime || 0) >= initialResumeTime - 2) {
@@ -1184,26 +1090,15 @@ const router = Router();
               // ~3s pós-sucesso pra duração/play aparecerem; se a
               // re-assinatura falhar, o erro fatal decide, não este
               // timer. O resto do tick (play, getepi, opção) continua.
-              // Restore pendente segura o orçamento (teto 45s: depois
-              // o timer pode encerrar, mas interval/canplay seguem
-              // aplicando o restore quando readyState>=3 — posição
-              // nunca é descartada pelo fim do autoStart).
-              var piRestorePending = piAvsyncRestorePending() && !window._piSeekRestored;
-              if (piRestorePending && !piAvsyncRestorePendingSince) piAvsyncRestorePendingSince = Date.now();
-              var piRestoreHeld = piRestorePending &&
-                (Date.now() - piAvsyncRestorePendingSince < 45000);
               var piAutoStartHeld = !!window.__piWatchResignRetryPending || document.hidden;
-              if (piRestoreHeld) piAutoStartHeld = true;
               if (!piAutoStartHeld) tries++;
               else if (window.__piWatchResignRetryPending && tries > 50) tries = 50;
 
               // D) Detecção proativa do vídeo (Filmes via #tv-player e Séries)
               var v = getVideoElement();
               if (v) {
-                applyAvsyncRestore(v);
-
                 // Posiciona no ?t= antes do play audível (uma vez;
-                // SEEK da skin/restore do AV Sync têm precedência).
+                // SEEK explícito da skin tem precedência).
                 applyInitialResumeSeek(v);
 
                 // Se o vídeo estiver pausado mas já com metadados ou pronto, tenta dar play
@@ -1219,7 +1114,7 @@ const router = Router();
                 // Se já possui duração válida ou está reproduzindo, envia status e estabiliza
                 if ((v.duration > 0 && !isNaN(v.duration)) || v.currentTime > 0 || !v.paused) {
                   sendPlayerStatus(v);
-                  if (!v.paused && !piRestoreHeld) {
+                  if (!v.paused) {
                     clearInterval(autoStartTimer);
                     return;
                   }
@@ -1414,7 +1309,7 @@ const router = Router();
             }
 
             function doSkipIntro(seconds) {
-              // Skip/undo é seek explícito: vence ?t= e restore pendentes.
+              // Skip/undo é seek explícito: vence o ?t= pendente.
               piExplicitSeekReceived = true;
               piInitialSeekDone = true;
               var sec = Number(seconds) !== undefined && !isNaN(Number(seconds)) ? Number(seconds) : (skipDurationSeconds || 40);
@@ -1828,10 +1723,9 @@ const router = Router();
             var _watchStatusInterval = setInterval(function() {
               var v = getVideoElement();
               if (v) {
-                // Rede de segurança do ?t=/restore: o autoStart pode
-                // encerrar (play) antes de readyState>=3; aqui restore
-                // e seek inicial ainda pousam, sem rewind indevido.
-                applyAvsyncRestore(v);
+                // Rede de segurança do ?t=: o autoStart pode encerrar
+                // (play) antes dos metadados; aqui o seek inicial ainda
+                // pousa, sem rewind indevido.
                 applyInitialResumeSeek(v);
                 sendPlayerStatus(v);
                 if (!v.paused) {
@@ -1844,7 +1738,6 @@ const router = Router();
               document.addEventListener(evtName, function(e) {
                 if (e.target && (e.target.tagName === 'VIDEO' || e.target.nodeName === 'VIDEO')) {
                   if (evtName === 'canplay') {
-                    applyAvsyncRestore(e.target);
                     applyInitialResumeSeek(e.target);
                   }
                   sendPlayerStatus(e.target);
@@ -1901,7 +1794,13 @@ const router = Router();
 
             // Monitor e Auto-Healer de Integridade Áudio/Vídeo (A/V Sync & Frame Freeze Recovery)
             // Corrige automaticamente quando a voz/áudio continua mas a imagem do vídeo congela no navegador/GPU
-            // v2: threshold 4 (era 2 → menos disparos falsos), reload após 2 heals falhados, cleanup do interval
+            // v2: threshold 4 (era 2 → menos disparos falsos), cleanup do interval.
+            // 2 heals falhados = UNAVAILABLE direto pro modal (Varredura 2,
+            // item 1): reload daqui era loop infinito — origem opaca
+            // (sandbox sem allow-same-origin) faz sessionStorage ser shim
+            // em memória, então contador/posição salvos sumiam no reload
+            // e a escalação nunca chegava. Quem tem orçamento de reload
+            // (2/5min) + fallback preservando a posição é o modal.
             (function initAVSyncAutoHealer() {
               var lastFrameCallbackTime = Date.now();
               var lastCheckedCurrentTime = 0;
@@ -1913,26 +1812,7 @@ const router = Router();
               var consecutiveFailedHeals = 0;
               var consecutiveFreshTicks = 0;
               var checkIntervalId = null;
-              // NOVO v2: estado persistido entre reloads pra evitar loop infinito
-              var sessionState = { reloadCount: 0, firstReloadAt: 0 };
-              try {
-                var saved = sessionStorage.getItem('_pi_avsync_state');
-                if (saved) {
-                  var parsed = JSON.parse(saved);
-                  // Só considera se foi nos últimos 60s
-                  if (parsed.firstReloadAt && Date.now() - parsed.firstReloadAt < 60000) {
-                    sessionState = parsed;
-                    console.warn('[A/V Sync v2 DEBUG] IIFE init: sessionState recuperado do sessionStorage:', JSON.stringify(sessionState));
-                  } else {
-                    sessionStorage.removeItem('_pi_avsync_state');
-                    console.warn('[A/V Sync v2 DEBUG] IIFE init: sessionStorage expirado (>60s), removido');
-                  }
-                } else {
-                  console.warn('[A/V Sync v2 DEBUG] IIFE init: nenhum sessionStorage encontrado (primeira sessão ou sessionStorage não persiste)');
-                }
-              } catch(e) {
-                console.warn('[A/V Sync v2 DEBUG] IIFE init: erro lendo sessionStorage:', e?.message || e);
-              }
+              var avSyncUnavailableEmitted = false;
 
               function trackFrameRender(v) {
                 if (!v) return;
@@ -2019,15 +1899,10 @@ const router = Router();
                     // CORREÇÃO v2.1: era 3 ticks (2.4s) — agressivo demais, resetava entre reloads
                     // porque o frame recuperava brevemente. Agora 30 ticks (24s) = recuperação REAL.
                     if (consecutiveFreshTicks >= 30) {
-                      if (consecutiveFailedHeals > 0 || sessionState.reloadCount > 0) {
+                      if (consecutiveFailedHeals > 0) {
                         console.warn('[A/V Sync v2 DEBUG] Recuperação sustentada (24s estável). Resetando contadores.');
                       }
                       consecutiveFailedHeals = 0;
-                      // Limpa estado de session se recovery foi sustentado
-                      if (sessionState.reloadCount > 0) {
-                        sessionState = { reloadCount: 0, firstReloadAt: 0 };
-                        try { sessionStorage.removeItem('_pi_avsync_state'); } catch(e) {}
-                      }
                     }
                     stallTicks = 0;
                   } else if (typeof v.requestVideoFrameCallback === 'function' || typeof v.getVideoPlaybackQuality === 'function') {
@@ -2035,47 +1910,22 @@ const router = Router();
                     stallTicks++;
                     // NOVO v2: threshold 4 (era 2) — requer 3.2s de stall sustentado antes de heal
                     if (stallTicks >= 4 && (now - lastHealAt > 3500) && !isHealing) {
-                      // NOVO v2: se 2 heals falharam consecutivamente nesta sessão, escalar
+                      // 2 heals falharam consecutivos: escalar pro modal
+                      // na hora, sem reload daqui (loop infinito em origem
+                      // opaca — ver cabeçalho do healer). O modal decide
+                      // reload do mesmo servidor dentro do orçamento
+                      // (2/5min) ou troca de servidor, sempre preservando
+                      // a posição pelo resume plan dele.
                       if (consecutiveFailedHeals >= 2) {
-                        // Se ainda não fizemos 2 reloads em 60s, fazer reload do iframe
-                        if (sessionState.reloadCount < 2) {
-                          // NOVO v2.2: salvar posição de playback antes de reload pra restaurar depois
-                          // (evita episódio voltar do começo após reload)
-                          try {
-                            var savedPos = v.currentTime || 0;
-                            if (savedPos > 1) {
-                              sessionStorage.setItem('_pi_avsync_seek_pos', JSON.stringify({ pos: savedPos, identity: piAvsyncIdentity(), at: Date.now() }));
-                              console.warn('[A/V Sync v2 DEBUG] Posição salva pra restore:', savedPos, 's');
-                            }
-                          } catch(e) {}
-                          sessionState.reloadCount = (sessionState.reloadCount || 0) + 1;
-                          if (!sessionState.firstReloadAt) sessionState.firstReloadAt = now;
-                          console.warn('[A/V Sync v2 DEBUG] Reload disparado. Novo reloadCount:', sessionState.reloadCount, 'firstReloadAt:', sessionState.firstReloadAt, 'agora:', now);
-                          try { sessionStorage.setItem('_pi_avsync_state', JSON.stringify(sessionState)); } catch(e) {
-                            console.warn('[A/V Sync v2 DEBUG] ERRO salvando sessionStorage:', e?.message || e);
-                          }
-                          // Verificar se salvou mesmo
-                          try {
-                            var verify = sessionStorage.getItem('_pi_avsync_state');
-                            console.warn('[A/V Sync v2 DEBUG] Verificação pós-save:', verify);
-                          } catch(e) {}
-                          console.warn('[Play Infinity A/V Sync] 2 heals falharam consecutivos. Recarregando player para recriar pipeline HLS...');
-                          // Para o interval antes de recarregar
-                          if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
-                          try { window.location.reload(); } catch(e) {
-                            console.error('[Play Infinity A/V Recovery Error]: reload falhou', e);
-                          }
-                          return;
-                        } else {
-                          // 2 reloads em 60s não resolveram — desistir e notificar parent pra trocar de servidor
-                          console.error('[Play Infinity A/V Sync] Player persiste congelado após 2 reloads em 60s. Acionando fallback de servidor.');
+                        if (!avSyncUnavailableEmitted) {
+                          avSyncUnavailableEmitted = true;
+                          console.error('[Play Infinity A/V Sync] Imagem persiste congelada após 2 heals. Acionando fallback do modal (reload orçado/troca de servidor).');
                           try {
                             window.parent.postMessage({ type: "WATCHPLAY_UNAVAILABLE", reason: "av_sync_persistent_freeze", playerFrameUrl: window.location.href }, "*");
                           } catch(e) {}
-                          if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
-                          try { sessionStorage.removeItem('_pi_avsync_state'); } catch(e) {}
-                          return;
                         }
+                        if (checkIntervalId) { clearInterval(checkIntervalId); checkIntervalId = null; }
+                        return;
                       }
 
                       console.warn('[Play Infinity A/V Sync] Imagem congelada com áudio em reprodução detectada. Executando auto-healing instantâneo...');

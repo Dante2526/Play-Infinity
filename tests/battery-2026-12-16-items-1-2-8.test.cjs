@@ -107,9 +107,13 @@ test('8: WatchPlayer piUserPaused segura o autoStartTimer', () => {
   assert.match(watch, /var piUserPaused = false;/);
   assert.match(watch, /function triggerPlay\(\) \{\s*\n\s*piUserPaused = false;/);
   assert.match(watch, /function triggerPause\(\) \{\s*\n\s*piUserPaused = true;/);
-  // Play forçado do tick de 60ms e restore AV Sync respeitam a flag.
+  // Play forçado do tick de 60ms respeita a flag. O restore AV Sync
+  // saiu na Varredura 2 (sessionStorage em origem opaca não sobrevive
+  // ao reload = loop infinito): freeze persistente emite
+  // WATCHPLAY_UNAVAILABLE uma vez e o modal orça reload/fallback.
   assert.match(watch, /if \(!piUserPaused && v\.paused && \(v\.readyState >= 1/);
-  assert.match(watch, /if \(!piUserPaused\) \{ try \{ v\.play\(\)/);
+  assert.doesNotMatch(watch, /_pi_avsync_state|_pi_avsync_seek_pos/);
+  assert.match(watch, /reason: "av_sync_persistent_freeze"/);
   // Toggle via artInstance e SEEK resumePlay também mantêm a flag.
   assert.match(watch, /piUserPaused = !\(vBeforeToggle && vBeforeToggle\.paused\);/);
   assert.equal((watch.match(/if \(e\.data\.resumePlay\) piUserPaused = false;/g) || []).length, 2);

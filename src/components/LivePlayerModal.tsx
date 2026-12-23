@@ -150,6 +150,22 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const channelIdRef = useRef(channel.id);
   channelIdRef.current = channel.id;
   const embedSuspendedAtRef = useRef(0);
+  // Geração do resume embed (item 3, Varredura 2): o fetch do catálogo
+  // após suspensão >5min leva até o deadline de 12s; sem geração, o
+  // finally remontava o iframe em background se suspend() rodasse no
+  // meio, duplicava o reload se resume() viesse 2x (suspendedMs já
+  // zerado) e atualizava estado após zap/troca de servidor/unmount.
+  // Toda suspensão, saída manual da suspensão, troca de
+  // canal/servidor/embed e o cleanup incrementam a geração; o resume
+  // captura seq+canal+índice e só conclui se ainda for o corrente.
+  const embedResumeSeqRef = useRef(0);
+  // Reload manual também busca o catálogo async: geração própria p/
+  // reload novo/zap/unmount invalidarem o fetch anterior (o cast
+  // recarregava com título/índice do canal anterior).
+  const liveCatalogueReloadSeqRef = useRef(0);
+  const modalDisposedRef = useRef(false);
+  const selectedServerIndexRef = useRef(selectedServerIndex);
+  selectedServerIndexRef.current = selectedServerIndex;
   // Última posição conhecida na lista (prev/next com canal fora da lista).
   const lastKnownChannelIndexRef = useRef(-1);
   // Navegação de canal p/ MediaSession do hook (handleNext/Prev nascem
@@ -282,9 +298,18 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
   }, [channel.id]);
 
-  // Desmonte: nenhum timer de reload pendente sobrevive ao modal.
-  useEffect(() => () => {
-    if (singleServerReloadTimerRef.current) clearTimeout(singleServerReloadTimerRef.current);
+  // Desmonte: nenhum timer de reload pendente sobrevive ao modal e
+  // nenhum fetch async (resume embed/reload/voz) conclui depois dele.
+  // O setup limpa o disposed p/ a remontagem do StrictMode (dev) não
+  // nascer morta.
+  useEffect(() => {
+    modalDisposedRef.current = false;
+    return () => {
+      modalDisposedRef.current = true;
+      embedResumeSeqRef.current += 1;
+      liveCatalogueReloadSeqRef.current += 1;
+      if (singleServerReloadTimerRef.current) clearTimeout(singleServerReloadTimerRef.current);
+    };
   }, []);
 
   // Auto-hide controls
@@ -372,6 +397,14 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             // Cast entrou durante o backoff: reload local não roda
             // (ao encerrar o cast, a retomada remonta o player).
             if (castActiveRef.current) return;
+            // Pausado/suspenso durante o backoff: reload remontava o
+            // player por cima da pausa (spinner sobre vídeo parado) e
+            // consumia o orçamento — rearma sem contar, igual aos
+            // watchdogs do efeito do player; retomar decide.
+            if (userPausedRef.current || embedSuspendedRef.current) {
+              singleServerReloadTimerRef.current = setTimeout(fireSingleServerReload, 5000);
+              return;
+            }
             // Offline/escondido (fora do PiP): reload não prova nada
             // e consumiria o orçamento — rearma sem contar.
             if (shouldHoldLiveWatchdog({
@@ -693,7 +726,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   useEffect(() => {
     const suspend = () => {
       if (!isEmbedStreamRef.current) return;
-      if (!embedSuspendedRef.current) embedSuspendedAtRef.current = Date.now();
+      // Suspender invalida qualquer resume com fetch em andamento:
+      // o finally dele não pode remontar o iframe em background.
+      embedResumeSeqRef.current += 1;
+      // Relógio da suspensão: resume em andamento já zerou o carimbo
+      // com o iframe ainda desmontado — suspender de novo reinicia a
+      // contagem (senão voltar >5min depois não re-buscava o catálogo).
+      if (!embedSuspendedRef.current || !embedSuspendedAtRef.current) {
+        embedSuspendedAtRef.current = Date.now();
+      }
       embedSuspendedRef.current = true;
       setEmbedSuspended(true);
       setIsPlaying(false);
@@ -708,7 +749,24 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (!embedSuspendedRef.current) return;
       const suspendedMs = embedSuspendedAtRef.current ? Date.now() - embedSuspendedAtRef.current : 0;
       embedSuspendedAtRef.current = 0;
+      // Identidade deste resume: só conclui se nada o supersedeu —
+      // suspend() (seq), saída manual da suspensão (embedSuspendedRef
+      // já false, ex.: resume() 2x durante o fetch conclui na hora e
+      // o finally velho não duplica o reload), zap (canal), troca de
+      // servidor (índice) ou unmount (disposed). Sem guarda de
+      // isEmbedStream no finish: se o catálogo fresco trocar
+      // embed->HLS, concluir é o que limpa a pausa; a troca em si já
+      // incrementa a geração no efeito abaixo.
+      const resumeSeq = embedResumeSeqRef.current;
+      const resumeChannelId = channelIdRef.current;
+      const resumeServerIndex = selectedServerIndexRef.current;
+      const isCurrentResume = () => !modalDisposedRef.current
+        && embedResumeSeqRef.current === resumeSeq
+        && embedSuspendedRef.current
+        && channelIdRef.current === resumeChannelId
+        && selectedServerIndexRef.current === resumeServerIndex;
       const finishResume = () => {
+        if (!isCurrentResume()) return;
         embedSuspendedRef.current = false;
         setEmbedSuspended(false);
         setIsPlaying(true);
@@ -726,7 +784,11 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (suspendedMs > 5 * 60_000) {
         void fetchLiveCatalogue()
           .then((channels) => {
-            const fresh = channels.find((c) => c.id === channelIdRef.current);
+            // Fetch velho não aplica servidor fresco por cima de
+            // suspensão nova/zap/troca/unmount (o finally é guardado
+            // pelo mesmo isCurrentResume).
+            if (!isCurrentResume() || !isEmbedStreamRef.current) return;
+            const fresh = channels.find((c) => c.id === resumeChannelId);
             if (fresh?.servers?.length) {
               setRefreshedServers({ channelId: fresh.id, servers: fresh.servers });
             }
@@ -786,9 +848,16 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
-  // Trocar p/ servidor não-embed (ou de canal) limpa a suspensão.
+  // Trocar de canal/servidor ou embed<->não-embed invalida resume
+  // com fetch em andamento (as guardas de identidade do resume
+  // cobrem a janela até este efeito passivo rodar). Trocar p/
+  // servidor não-embed (ou de canal) limpa a suspensão.
   useEffect(() => {
-    if (!isEmbedStream) setEmbedSuspended(false);
+    embedResumeSeqRef.current += 1;
+    if (!isEmbedStream) {
+      embedSuspendedRef.current = false;
+      setEmbedSuspended(false);
+    }
   }, [isEmbedStream, channel.id, selectedServerIndex]);
 
   useEmbedProbe({
@@ -1780,6 +1849,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       // Suspenso é estado NOSSO (iframe desmontado): play/teclado/voz
       // retomam remontando — antes caíam no aviso de embed e só o
       // toque no overlay/PiP saía da suspensão.
+      // Saída manual supersede resume com fetch pendente (item 3).
+      embedResumeSeqRef.current += 1;
       embedSuspendedRef.current = false;
       setEmbedSuspended(false);
       setIsPlaying(true);
@@ -1875,6 +1946,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     // o MANIFEST_PARSED/watchdog respeitavam a pausa velha: spinner
     // "sintonizando" sobre vídeo pausado, sem tocar. (Com cast ativo,
     // o efeito do cast volta a pausar o local ao mudar a streamUrl.)
+    // Saída manual supersede resume com fetch pendente (item 3).
+    embedResumeSeqRef.current += 1;
     embedSuspendedRef.current = false;
     setEmbedSuspended(false);
     setIsPlaying(true);
@@ -1885,12 +1958,25 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     // URL não mudou.
     const appliedPending = applyFreshServersRef.current();
     if (appliedPending) lastFreshApplyAtRef.current = Date.now();
+    // Geração do reload: zap/reload novo/unmount durante o fetch
+    // invalidam este resultado — antes ele aplicava o canal NOVO
+    // (channelIdRef corrente) com título/índice capturados do
+    // anterior e recarregava o cast com essa mistura.
+    const reloadSeq = ++liveCatalogueReloadSeqRef.current;
+    const reloadChannelId = channel.id;
+    const reloadServerIndex = selectedServerIndex;
     void fetchLiveCatalogue().then((channels) => {
-      const fresh = channels.find((c) => c.id === channelIdRef.current);
+      if (modalDisposedRef.current
+        || liveCatalogueReloadSeqRef.current !== reloadSeq
+        || channelIdRef.current !== reloadChannelId) return;
+      const fresh = channels.find((c) => c.id === reloadChannelId);
       if (!fresh?.servers?.length) return;
       setRefreshedServers({ channelId: fresh.id, servers: fresh.servers });
       lastFreshApplyAtRef.current = Date.now();
-      if (castActiveRef.current) {
+      // Troca manual de servidor durante o fetch: o efeito de cast
+      // já recarrega a TV p/ o servidor novo; este reload forçado
+      // com o índice velho não pode voltar a TV p/ ele.
+      if (castActiveRef.current && selectedServerIndexRef.current === reloadServerIndex) {
         const freshServer = dedupeLiveServers(fresh.servers)[selectedServerIndex]
           || dedupeLiveServers(fresh.servers)[0];
         const derived = deriveLiveStreamUrl(freshServer, reloadNonce + 1, Capacitor.isNativePlatform());
@@ -1947,6 +2033,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     if (!onSelectChannel(allChannels[nextIdx])) return false;
     // Zap explícito sai da suspensão embed (senão canal novo embed
     // nascia pausado no overlay "toque para retomar") — só após aceite.
+    // Saída manual supersede resume com fetch pendente (item 3).
+    embedResumeSeqRef.current += 1;
     embedSuspendedRef.current = false;
     setEmbedSuspended(false);
     userPausedRef.current = false;
@@ -2012,6 +2100,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           showVoiceFeedback(`Não foi possível trocar para ${target.name}`, 'error');
           return;
         }
+        // Saída manual supersede resume com fetch pendente (item 3).
+        embedResumeSeqRef.current += 1;
         embedSuspendedRef.current = false;
         setEmbedSuspended(false);
         userPausedRef.current = false;
@@ -2066,8 +2156,15 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       showVoiceFeedback('Voz não suportada neste aparelho.', 'error');
       return;
     }
+    // Comando de voz é do canal onde foi pedido: zap/unmount durante
+    // a permissão/captura (até 8s) não pode executar PLAY/PAUSE/zap
+    // com o contexto capturado do canal anterior.
+    const voiceChannelId = channel.id;
+    const voiceStale = () => modalDisposedRef.current
+      || channelIdRef.current !== voiceChannelId;
     if (!isMicrophonePermissionGranted()) {
       const granted = await requestMicrophonePermission();
+      if (voiceStale()) return;
       if (!granted && !isMicrophonePermissionGranted()) {
         showVoiceFeedback('Permissão de microfone negada.', 'error');
         return;
@@ -2079,6 +2176,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     voiceCaptureRef.current = capture;
     try {
       const alternatives = await capture.promise;
+      if (voiceStale()) return;
       const cmd = parseBestLiveVoiceAlternative(alternatives, allChannels);
       if (cmd) {
         executeLiveVoiceCommand(cmd);
@@ -2086,6 +2184,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
         showVoiceFeedback(`Não entendi: "${alternatives[0] || ''}"`, 'error');
       }
     } catch (err) {
+      if (voiceStale()) return;
       if (err instanceof VoiceCaptureError && err.code === 'aborted') {
         setVoiceFeedback(null);
       } else if (err instanceof VoiceCaptureError && err.code === 'not-allowed') {
@@ -2287,6 +2386,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           <button
             type="button"
             onClick={() => {
+              // Saída manual supersede resume com fetch pendente (item 3).
+              embedResumeSeqRef.current += 1;
               embedSuspendedRef.current = false;
               setEmbedSuspended(false);
               setIsPlaying(true);
@@ -2502,6 +2603,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
             // Escolha manual de servidor é intenção de assistir: sai da
             // suspensão embed->embed (antes ficava pausado no servidor
             // novo) e limpa a pausa intencional.
+            // Saída manual supersede resume com fetch pendente (item 3).
+            embedResumeSeqRef.current += 1;
             embedSuspendedRef.current = false;
             setEmbedSuspended(false);
             setIsPlaying(true);
@@ -2548,6 +2651,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
               // Rejeitado (kids/paywall): gaveta fica aberta e nada
               // despausa/reseta — só o aceite troca de canal.
               if (!onSelectChannel(c)) return;
+              // Saída manual supersede resume com fetch pendente (item 3).
+              embedResumeSeqRef.current += 1;
               embedSuspendedRef.current = false;
               setEmbedSuspended(false);
               userPausedRef.current = false;

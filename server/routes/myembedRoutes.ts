@@ -577,18 +577,26 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       // Pausa longa + erro de rede: re-extrai a fonte (reload do wrapper
       // com t=posição) em vez de declarar VIP morto — token/manifesto
       // envelhecido pausado não é fonte inexistente. Guarda anti-loop:
-      // no máximo 1 re-extração a cada 5min por título.
+      // no máximo 1 re-extração a cada 5min por título. O timestamp vai
+      // na query (vipRenewTs) e é validado aqui antes do replace:
+      // sessionStorage em origem opaca (sandbox sem allow-same-origin)
+      // é shim em memória e sumia no replace — a guarda nunca segurava
+      // a segunda re-extração (Varredura 2, item 2). vipRenewTs não
+      // entra na chave de cache de extração do backend (host+hash em
+      // vipCircuitBreaker) nem é lido pela rota; só viaja na URL.
       function vipReextractAfterLongPause() {
         var v = art.video || document.querySelector("video");
         var pos = v ? (v.currentTime || 0) : 0;
         try {
-          var key = "pi_vip_renew_" + location.pathname + location.search.replace(/([?&])t=[^&]*/g, "");
-          var last = Number(sessionStorage.getItem(key) || 0);
-          if (Date.now() - last < 300000) return false;
-          sessionStorage.setItem(key, String(Date.now()));
+          var now = Date.now();
           var url = new URL(location.href);
+          var last = Number(url.searchParams.get("vipRenewTs") || 0);
+          // Só timestamp válido e passado segura: lixo/futuro (URL
+          // adulterada) não pode bloquear a renovação pra sempre.
+          if (isFinite(last) && last > 0 && last <= now && now - last < 300000) return false;
           url.searchParams.set("t", String(Math.floor(pos)));
-          url.searchParams.set("vipRenew", "1");
+          url.searchParams.set("vipRenewTs", String(now));
+          url.searchParams.delete("vipRenew");
           location.replace(url.toString());
           return true;
         } catch(e) { return false; }

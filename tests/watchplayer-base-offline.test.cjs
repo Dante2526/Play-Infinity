@@ -237,17 +237,15 @@ test('6: offline não emite UNAVAILABLE, com ou sem buffer', () => {
 
 // --- Item 11: ?t= posiciona na carga --------------------------------
 
-function loadInitialSeek({ t = 120, explicit = false, restoreRaw = null } = {}) {
+function loadInitialSeek({ t = 120, explicit = false } = {}) {
   const context = makeContext({
     initialResumeTime: t,
     piInitialSeekDone: t <= 2,
     piExplicitSeekReceived: explicit,
-    piAvsyncIdentity: () => 'url:alvo',
-    sessionStorage: { getItem: () => restoreRaw, removeItem: () => {} },
   });
   context.window.artInstance = { seek: 0 };
   vm.runInContext(
-    `${extractFunction('piAvsyncRestorePending')}\n${extractFunction('applyInitialResumeSeek')}\n` +
+    `${extractFunction('applyInitialResumeSeek')}\n` +
     'globalThis.__seek = { applyInitialResumeSeek, done: () => piInitialSeekDone };',
     context,
   );
@@ -305,34 +303,14 @@ test('11: t no fim/além da duração não pula pro ended', () => {
   assert.equal(done(), true);
 });
 
-test('11: SEEK explícito e restore do AV Sync vencem o t', () => {
+test('11: SEEK explícito vence o t', () => {
   const explicit = loadInitialSeek({ t: 120, explicit: true });
   const v1 = fakeVideo();
   explicit.applyInitialResumeSeek(v1);
   assert.equal(v1.currentTime, 0);
-
-  // Restore pendente vence o t MAS não marca done (auditoria 10,
-  // item 2): marcar done aqui era o bug — se o restore fosse
-  // descartado, ninguém posicionava e voltava a 0:00.
-  const restoreRaw = JSON.stringify({ pos: 300, identity: 'url:alvo', at: Date.now() });
-  const restore = loadInitialSeek({ t: 120, restoreRaw });
-  const v2 = fakeVideo();
-  restore.applyInitialResumeSeek(v2);
-  assert.equal(v2.currentTime, 0, 'restore mais recente posiciona, não o t');
-  assert.equal(restore.done(), false, 'pending não encerra o seek inicial');
-
-  // Restore descartado (some do sessionStorage): o ?t= ainda posiciona.
-  restore.context.sessionStorage.getItem = () => null;
-  restore.applyInitialResumeSeek(v2);
-  assert.equal(v2.currentTime, 120, 'restore descartado: ?t= posiciona');
-  assert.equal(restore.done(), true);
-
-  // Restore aplicado (_piAvsyncRestoreApplied): aí sim encerra sem
-  // seekar pro t por cima da posição restaurada.
-  const applied = loadInitialSeek({ t: 120, restoreRaw });
-  const v3 = fakeVideo({ currentTime: 300 });
-  applied.context.window._piAvsyncRestoreApplied = true;
-  applied.applyInitialResumeSeek(v3);
-  assert.equal(v3.currentTime, 300, 'restore aplicado vence o t');
-  assert.equal(applied.done(), true);
+  // Restore do AV Sync via sessionStorage foi removido (Varredura 2
+  // item 1: origem opaca não persiste storage entre reloads); a
+  // posição pós-falha volta pelo resume plan do modal, não daqui.
+  assert.ok(!src.includes('applyAvsyncRestore'));
+  assert.ok(!src.includes('_pi_avsync_seek_pos'));
 });

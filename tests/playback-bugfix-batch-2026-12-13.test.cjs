@@ -214,11 +214,13 @@ test('3: exclude não trunca em 4 (loop de cópia morta)', () => {
   assert.ok(read('server/routes/streamtapeRoutes.ts').includes("split(',').filter(Boolean).slice(0, 32)"));
 });
 
-test('5: ended rearma e restore escopado por identidade', () => {
+test('5: ended rearma; sem restore AV Sync em storage (Varredura 2)', () => {
   const wp = read('server/routes/watchplayerRoutes.ts');
   assert.ok(wp.includes('hasNotifiedEnded = false'));
-  assert.ok(wp.includes('savedRestore.identity === piAvsyncIdentity()'));
-  assert.ok(wp.includes('identity: piAvsyncIdentity()'));
+  // Restore escopado por identidade lia sessionStorage em origem
+  // opaca (shim em memória): removido, posição é do modal.
+  assert.ok(!wp.includes('piAvsyncIdentity'));
+  assert.ok(!wp.includes('_pi_avsync_seek_pos'));
 });
 
 test('6: troca de servidor reseta relógio de pausa longa', () => {

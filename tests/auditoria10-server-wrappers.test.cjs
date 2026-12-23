@@ -1,6 +1,6 @@
 // Auditoria 10 (servidor): itens 2, 6, 7 e 10-wrappers.
-// 2: restore A/V Sync cancelado pelo fim do autoStartTimer (play com
-//    readyState>=1 antes do restore exigir >=3) + ?t= desistindo.
+// 2: restore A/V Sync em sessionStorage (origem opaca: nunca
+//    persistia) removido na Varredura 2; ?t= nas três vias.
 // 6: legenda <track>.mode é expando inútil; mode vive no TextTrack.
 // 7: MixDrop perdia ±10s encadeados (ignorava e.data.time), ready
 //    forçava volume=1, SET_VOLUME 0 sem muted. Irmãos idem.
@@ -15,22 +15,22 @@ const ROOT = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const count = (src, re) => (src.match(re) || []).length;
 
-test('item 2: applyAvsyncRestore extraído, chamado no timer/interval/canplay', () => {
+test('item 2: sem restore AV Sync em storage; ?t= aplicado timer/interval/canplay', () => {
+  // Varredura 2 item 1: o restore pós-reload lia sessionStorage em
+  // origem opaca (shim em memória) — nunca restaurava e o reload do
+  // healer virava loop. Restore removido; posição pós-falha é do
+  // modal (resume plan + orçamento de reload) e o ?t= da URL segue
+  // aplicado nas três vias, sem timer cancelando.
   const w = read('server/routes/watchplayerRoutes.ts');
-  assert.match(w, /function applyAvsyncRestore\(v\) \{/);
-  assert.match(w, /if \(v\.readyState < 3\) return;/);
-  // Timer, interval de 250ms e canplay chamam o restore.
-  assert.ok(count(w, /applyAvsyncRestore\(v\);/g) >= 2, 'timer + interval');
-  assert.match(w, /if \(evtName === 'canplay'\) \{\s*applyAvsyncRestore\(e\.target\);/);
-  // Timer não encerra no play com restore pendente segurado.
-  assert.match(w, /if \(!v\.paused && !piRestoreHeld\) \{\s*clearInterval\(autoStartTimer\);/);
-  assert.match(w, /if \(piRestoreHeld\) piAutoStartHeld = true;/);
-  // ?t= não desiste com restore pendente (só espera); restore aplicado vence.
-  assert.match(w, /if \(piAvsyncRestorePending\(\)\) return;/);
-  assert.doesNotMatch(w, /window\._piAvsyncRestoreApplied \|\| piAvsyncRestorePending\(\)\) \{\s*piInitialSeekDone = true;/);
-  // Pausa intencional nunca recebe play do restore; seek explícito cancela.
-  assert.match(w, /if \(!piUserPaused\) \{ try \{ v\.play\(\)/);
-  assert.match(w, /function applyAvsyncRestore\(v\) \{\s*if \(!v \|\| window\._piSeekRestored\) return;\s*if \(piExplicitSeekReceived\)/);
+  assert.ok(!w.includes('applyAvsyncRestore'), 'restore morto removido');
+  assert.ok(!w.includes('_pi_avsync_seek_pos'), 'posição não mora em sessionStorage');
+  assert.ok(!w.includes('location.reload'), 'healer não recarrega o iframe');
+  assert.match(w, /reason: "av_sync_persistent_freeze"/);
+  // Timer, interval de 250ms e canplay aplicam o seek inicial.
+  assert.ok(count(w, /applyInitialResumeSeek\(v\);/g) >= 2, 'timer + interval');
+  assert.match(w, /if \(evtName === 'canplay'\) \{\s*applyInitialResumeSeek\(e\.target\);/);
+  // Timer encerra no play sem hold de restore.
+  assert.match(w, /if \(!v\.paused\) \{\s*clearInterval\(autoStartTimer\);/);
   // Irmãos sem restore em sessionStorage: myembed/anime já aplicam o
   // ?t= em loadedmetadata/canplay (sem timer que cancele).
   assert.match(read('server/routes/myembedRoutes.ts'), /art\.on\("video:canplay", applyInitialSeek\);/);
