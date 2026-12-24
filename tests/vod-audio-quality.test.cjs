@@ -142,13 +142,13 @@ test('guards dos 4 pontos de áudio: Android MODE_NORMAL, Artplayer volume:1 e B
 
   const byseCore = fs.readFileSync(path.join(root, 'server/services/byse/core.ts'), 'utf8');
   assert.ok(byseCore.includes('capLevelToPlayerSize: false'), 'BYSE não deve limitar qualidade/áudio ao CSS width do celular');
-  assert.ok(byseCore.includes('abrEwmaDefaultEstimate: 4000000'), 'BYSE deve iniciar ABR em estimativa HD (4 Mbps)');
+  assert.ok(byseCore.includes('abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION}'), 'BYSE deve iniciar ABR pela estimativa compartilhada (sem sinal: 4 Mbps)');
   assert.ok(byseCore.includes('buildPlayerAudioNormalizerScript'), 'BYSE deve incluir normalizador seguro de áudio');
 
   const saimo = fs.readFileSync(path.join(root, 'server/routes/saimoRoutes.ts'), 'utf8');
   assert.ok(saimo.includes('lowLatencyMode: false'), 'Saimo VOD não deve usar lowLatencyMode: true');
   assert.ok(saimo.includes('capLevelToPlayerSize: false'), 'Saimo deve liberar nível HD no celular');
-  assert.ok(saimo.includes('abrEwmaDefaultEstimate: 4000000'), 'Saimo deve iniciar ABR em estimativa HD');
+  assert.ok(saimo.includes('abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION}'), 'Saimo deve iniciar ABR pela estimativa compartilhada (sem sinal: 4 Mbps)');
   assert.ok(saimo.includes('buildPlayerAudioNormalizerScript'), 'Saimo deve incluir normalizador seguro de áudio');
 
   const mixdrop = fs.readFileSync(path.join(root, 'server/routes/mixdrop.ts'), 'utf8');

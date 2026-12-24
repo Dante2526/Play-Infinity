@@ -242,7 +242,10 @@ test('fiação das prioridades nos chamadores', () => {
   assert.match(modal, /const warmNextEpisodeSource =[\s\S]*?triggerNextEpisodePrewarm\(\{[^}]*priority: 'high'/);
   assert.match(modal, /const warmNextEpisodeSource =[\s\S]*?triggerBysePrewarm\(\{[^}]*priority: 'high'/);
   assert.match(read('src/components/ContentRow.tsx'), /priority: "low"/);
-  assert.equal((read('src/pages/DetailsPage.tsx').match(/priority: 'low'/g) || []).length, 2);
+  // Detalhes: candidates-first (item 3) — o 'low' mora no orquestrador
+  // (Byse ou provedor primário), nunca mais Byse cego na página.
+  assert.ok(!read('src/pages/DetailsPage.tsx').includes('triggerBysePrewarm'));
+  assert.equal((read('src/services/detailsPrewarm.ts').match(/priority: 'low'/g) || []).length, 2);
   const home = read('src/pages/HomePage.tsx');
   assert.match(home, /priority: 'low'/, 'Continuar Assistindo #1 = low');
   assert.match(home, /priority: 'background'/, 'top da Home = background');

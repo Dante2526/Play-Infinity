@@ -64,9 +64,19 @@ test('fontes/status vivem em catalogueSources.ts', () => {
   }
   assert.match(sources, /export const getStreamtapeSources =/);
   assert.match(sources, /export const getMixdropSources =/);
-  // Caches de fontes acompanharam (singleton único)
-  for (const name of ['catalogueMediaSourcePending', 'catalogueMediaSourceCache', '_liveDiscoveredServers']) {
+  // Caches de fontes acompanharam (singleton único). Item 2: o
+  // liveDiscovered e a presença registrada viraram caches compartilhados
+  // achatados (título:provider / título:servidor); os Maps locais
+  // antigos não podem voltar — worker divergiria do outro.
+  for (const name of ['catalogueMediaSourcePending', 'catalogueMediaSourceCache',
+                      'liveDiscoveredShared', 'recordedPresenceShared']) {
     assert.ok(sources.includes(`const ${name}`), `${name} deve viver em catalogueSources`);
+    assert.ok(!enc.includes(name), `${name} não deve restar no encontreiLookup`);
+  }
+  assert.match(sources, /const liveDiscoveredShared = createSharedFileCache</);
+  assert.match(sources, /const recordedPresenceShared = createSharedFileCache</);
+  for (const name of ['_liveDiscoveredServers', '_recordedPresence']) {
+    assert.ok(!sources.includes(name), `${name} local não deve voltar ao catalogueSources`);
     assert.ok(!enc.includes(name), `${name} não deve restar no encontreiLookup`);
   }
   // Fontes consomem os dois resolvers e o fresh dos dois lados

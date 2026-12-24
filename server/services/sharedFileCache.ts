@@ -12,14 +12,27 @@ import * as path from "node:path";
  *   mescla entre workers vence a escrita mais nova por chave.
  * - `delete()` grava um tombstone (`del`) em vez de só remover: sem isso, o
  *   outro worker re-publicaria a entrada morta (token invalidado) no
- *   próximo persist dele. Tombstones são expurgados após 10min.
+ *   próximo persist dele. Tombstones são expurgados após `tombstoneTtlMs`
+ *   (padrão 10min; presença registrada usa TTL maior que o da entrada,
+ *   pra worker atrasado não ressuscitar evidência apagada).
  * - Persist mescla o arquivo atual antes de escrever, pra um worker não
  *   apagar o que o outro acabou de gravar (last-writer-wins por chave,
  *   não pelo arquivo inteiro).
+ * - Arquivo sempre 0600: alguns caches guardam URL assinada como chave
+ *   (identity-by-url) — nunca legível por outro usuário da VPS, e os
+ *   arquivos ficam fora do git (.gitignore data/*-cache.json e identity).
+ * - Sync de leitura é throttled (`syncThrottleMs`, padrão 250ms): get()
+ *   em caminho quente (hints/candidates leem dezenas de chaves) não faz
+ *   statSync por chave. `sync(true)` e o persist sempre furam o throttle;
+ *   a visibilidade cross-worker atrasa no máximo o throttle.
  *
  * Em teste (NODE_ENV=test ou argv com "test", sem TEST_SHARED_CACHE) o
  * arquivo é desligado e vira um Map em memória — mesmo guard do Byse.
  * Testes do próprio compartilhamento passam `filePath` + `enabled: true`.
+ *
+ * Nunca compartilhar segredo aqui: nada de HTML upstream, cookie/sessão,
+ * inflight (Promise) nem ticket assinado — só evidência achatada e
+ * validável na leitura (fileId/áudio, presença, booleano de check).
  */
 
 interface SharedEntry<T> {
@@ -39,12 +52,17 @@ export interface SharedFileCacheOptions<T> {
   maxEntries?: number;
   /** TTL padrão da entrada quando set() não informa expiresAt. */
   defaultTtlMs?: number;
+  /** Quanto um tombstone de delete() vive (padrão 10min). */
+  tombstoneTtlMs?: number;
+  /** Intervalo mínimo entre syncs de leitura (padrão 250ms; 0 desliga). */
+  syncThrottleMs?: number;
   /** Valida o valor vindo do disco antes de aceitar (forma esperada). */
   validate?: (value: unknown) => value is T;
   now?: () => number;
 }
 
-const TOMBSTONE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_TOMBSTONE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_SYNC_THROTTLE_MS = 250;
 
 function isTestEnv(): boolean {
   return (
@@ -69,15 +87,24 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
   const enabled = options.enabled ?? !isTestEnv();
   const file = options.filePath || path.join(process.cwd(), "data", options.name);
   const maxEntries = options.maxEntries ?? 1000;
+  const tombstoneTtlMs =
+    options.tombstoneTtlMs !== undefined && Number.isFinite(options.tombstoneTtlMs) && options.tombstoneTtlMs >= 0
+      ? options.tombstoneTtlMs
+      : DEFAULT_TOMBSTONE_TTL_MS;
+  const syncThrottleMs =
+    options.syncThrottleMs !== undefined && Number.isFinite(options.syncThrottleMs) && options.syncThrottleMs >= 0
+      ? options.syncThrottleMs
+      : DEFAULT_SYNC_THROTTLE_MS;
   const entries = new Map<string, SharedEntry<T>>();
   let lastMtimeMs = 0;
   let lastSize = -1;
+  let lastSyncAt = Number.NEGATIVE_INFINITY;
 
   function prune(): void {
     const t = now();
     for (const [key, entry] of entries) {
       if (entry.del !== undefined) {
-        if (t - entry.del > TOMBSTONE_TTL_MS) entries.delete(key);
+        if (t - entry.del > tombstoneTtlMs) entries.delete(key);
       } else if (entry.exp <= t) {
         entries.delete(key);
       }
@@ -90,15 +117,18 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
   }
 
   function merge(raw: unknown): void {
-    if (!raw || typeof raw !== "object") return;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const t = now();
     for (const [key, value] of Object.entries(raw as Record<string, SharedEntry<T>>)) {
-      if (!value || typeof value !== "object" || typeof value.at !== "number") continue;
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
       const incoming = value as SharedEntry<T>;
+      // Validação de leitura: timestamps finitos e forma esperada do valor.
+      // Entrada corrompida/adulterada no disco nunca vira evidência.
+      if (!Number.isFinite(incoming.at) || !Number.isFinite(incoming.exp)) continue;
       if (incoming.del !== undefined) {
-        if (t - incoming.del > TOMBSTONE_TTL_MS) continue;
+        if (!Number.isFinite(incoming.del) || t - incoming.del > tombstoneTtlMs) continue;
       } else {
-        if (typeof incoming.exp !== "number" || incoming.exp <= t) continue;
+        if (incoming.exp <= t) continue;
         if (options.validate && !options.validate(incoming.v)) continue;
       }
       const existing = entries.get(key);
@@ -110,6 +140,9 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
 
   function sync(force = false): void {
     if (!enabled) return;
+    const t = now();
+    if (!force && syncThrottleMs > 0 && t - lastSyncAt < syncThrottleMs) return;
+    lastSyncAt = t;
     try {
       const stat = fs.statSync(file);
       if (!force && stat.mtimeMs <= lastMtimeMs && stat.size === lastSize) return;
@@ -131,11 +164,15 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
       for (const [key, entry] of entries) serializable[key] = entry;
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const tmpFile = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmpFile, JSON.stringify(serializable));
+      // 0600 sempre: tmp pré-existente com modo largo é apertado antes do
+      // rename (o mode do writeFileSync só vale na criação).
+      fs.writeFileSync(tmpFile, JSON.stringify(serializable), { mode: 0o600 });
+      fs.chmodSync(tmpFile, 0o600);
       fs.renameSync(tmpFile, file);
       const stat = fs.statSync(file);
       lastMtimeMs = stat.mtimeMs;
       lastSize = stat.size;
+      lastSyncAt = now();
     } catch {
       /* IO transitório: memória continua válida neste worker */
     }
@@ -163,7 +200,11 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
     },
     delete(key) {
       sync();
-      const existed = entries.get(key)?.del === undefined && entries.has(key);
+      const existing = entries.get(key);
+      const existed = existing !== undefined && existing.del === undefined;
+      // Dedup de escrita: tombstone fresco já propagado não regrava o
+      // arquivo a cada probe indisponível repetido.
+      if (existing?.del !== undefined && now() - existing.del <= tombstoneTtlMs) return false;
       const t = now();
       entries.set(key, { at: t, exp: t, del: t });
       persist();

@@ -3,6 +3,7 @@ import { solveBysePowAsync } from "./pow";
 import { buildSilentPlayerErrorPage } from "../playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
+import { ABR_ESTIMATE_EXPRESSION } from "../../utils/playerAbr";
 import { readTextWithCap } from "../../utils/httpSecurity";
 
 
@@ -2503,7 +2504,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
           enableWorker: true,
           startPosition: initialSeek > 0 ? initialSeek : -1,
           capLevelToPlayerSize: false,
-          abrEwmaDefaultEstimate: 4000000,
+          abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
           abrBandWidthFactor: 0.85,
           abrBandWidthUpFactor: 0.7,
           fragLoadingRetryDelay: 500,

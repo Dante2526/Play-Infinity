@@ -515,17 +515,17 @@ export const OPAQUE_ORIGIN_SHIM_TAG = `<script>${OPAQUE_ORIGIN_SHIM_JS}</script>
  * prova em aparelho: renovação BYSE faz fetch JSON same-origin sem
  * ACAO (origem opaca = CORS morto), legenda do MixDrop exige
  * _subUrl.origin === location.origin ("null" reprova), Artplayer
- * (CDN) pode tocar storage e hls.js/MSE em origem opaca não foram
+ * pode tocar storage e hls.js/MSE em origem opaca não foram
  * provados. Sandbox COM allow-same-origin+allow-scripts é escapável
  * (script same-origin remove o atributo) — não finge isolamento.
  * A CSP limita o estrago de uma injeção no wrapper: sem connect/img/
- * form p/ fora (exceção md: poster https + script do jsdelivr), sem
+ * form p/ fora (exceção md: poster https do provedor), sem
  * frame/base/object. Ligar sandbox de verdade exige shim de
  * storage/origem + ACAO nas rotas de renovação + teste em aparelho,
  * como foi feito p/ watchplayer/myembed (PROXY_HTML_SANDBOX_CSP).
  */
 export interface OwnWrapperCspOptions {
-  /** Origens de script extras provadas (md: Artplayer no jsdelivr). */
+  /** Origens de script extras provadas (nenhum wrapper usa hoje). */
   extraScriptSrc?: readonly string[];
   /** Poster de provedor https (md): img-src https: (beacon residual). */
   imgHttps?: boolean;

@@ -183,7 +183,13 @@ const { createByseRouter } = loadProduction('server/routes/byseRoutes.ts', ['cre
     const routes = [];
     return { routes, get(paths, handler) { routes.push({ paths, handler }); } };
   },
-  createRequire: () => () => { throw new Error('not used'); },
+  // Assets same-origin (hash/immutable + compat byse-hls.js) têm teste
+  // próprio (player-assets-abr); aqui o stub só cumpre o contrato de
+  // registro no router pra createByseRouter montar inteiro.
+  registerPlayerAssetRoutes: (router) => {
+    router.get('/api/player-assets/:file', () => { throw new Error('not used'); });
+    router.get('/api/byse-hls.js', () => { throw new Error('not used'); });
+  },
   Readable: { fromWeb: () => { throw new Error('not used'); } },
   createByseSourcePool: () => ({
     // Contrato do pool real (mediaSourcePool.select): exclude por fileId.
@@ -226,6 +232,8 @@ function makeHandler() {
   });
   const route = router.routes.find(r => Array.isArray(r.paths) && r.paths.includes('/api/byse-resolve'));
   assert.ok(route, 'rota byse-resolve registrada');
+  assert.ok(router.routes.some(r => r.paths === '/api/byse-hls.js'),
+    'createByseRouter registra os assets do player (compat byse-hls.js)');
   const call = async (pathName, query) => {
     const req = { query, path: pathName, setTimeout() {}, destroy() {}, socket: { setTimeout() {} } };
     const res = {

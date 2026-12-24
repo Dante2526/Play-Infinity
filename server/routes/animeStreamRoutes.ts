@@ -1,5 +1,7 @@
 import { Router } from "express";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ARTPLAYER_ASSET_URL, HLS_PLAYER_ASSET_URL } from "../utils/playerAssets";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { validateSafeUrlAsync, isPrivateOrLocalHost } from "../utils/helpers";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readTextWithCap, fetchWithValidatedRedirects, RedirectBlockedError } from "../utils/httpSecurity";
@@ -418,8 +420,8 @@ export function animeUpstreamRangeHeader(
                 pointer-events: none !important;
               }
             </style>
-            <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-            <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+            <script src="${HLS_PLAYER_ASSET_URL}"></script>
+            <script src="${ARTPLAYER_ASSET_URL}"></script>
           </head>
           <body>
             <div id="artplayer-container"></div>
@@ -441,7 +443,7 @@ export function animeUpstreamRangeHeader(
                         var hls = new Hls({
                           enableWorker: true,
                           capLevelToPlayerSize: false,
-                          abrEwmaDefaultEstimate: 4000000,
+                          abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
                           maxBufferLength: 60,
                           maxMaxBufferLength: 120,
                           backBufferLength: 90
@@ -1124,8 +1126,8 @@ export function animeUpstreamRangeHeader(
                   pointer-events: none !important;
                 }
               </style>
-              <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-              <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+              <script src="${HLS_PLAYER_ASSET_URL}"></script>
+              <script src="${ARTPLAYER_ASSET_URL}"></script>
             </head>
             <body>
               <div id="artplayer-container"></div>
@@ -1158,7 +1160,7 @@ export function animeUpstreamRangeHeader(
                           var hls = new Hls({
                             enableWorker: true,
                             capLevelToPlayerSize: false,
-                            abrEwmaDefaultEstimate: 4000000,
+                            abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
                             maxBufferLength: 60,
                             maxMaxBufferLength: 120,
                             backBufferLength: 90

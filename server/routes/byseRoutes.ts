@@ -1,11 +1,11 @@
 import { createByseSourcePool } from '../services/byse/sources';
 import { Router } from 'express';
-import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { resolveByseStream, invalidateByseStream, isByseTokenInvalidStatus, allowedByseMediaUrl, buildByseWrapperHtml, rewriteM3u8, BYSE_USER_AGENT } from '../services/byse/core';
 import { getByseTickets } from '../services/byse/tickets';
 import { buildSilentPlayerErrorPage } from '../services/playerErrorPage';
 import { setOwnWrapperHtmlHeaders } from '../utils/httpSecurity';
+import { registerPlayerAssetRoutes } from '../utils/playerAssets';
 import { getByseSources } from '../services/catalogueSources';
 import { getBlockedServerKeysForTmdb } from './serverBlocks';
 import { pipeUpstreamToResponse, proxyMediaFraming } from '../utils/proxyStream';
@@ -14,14 +14,9 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
   const router = Router();
   const pool = createByseSourcePool({resolve:async(id,refresh)=>(await deps.resolve(id,refresh)).m3u8,fetch:deps.fetch});
   const proxy = (url: string, fileId = '') => '/api/byse-stream?ticket=' + deps.tickets().seal(url,fileId);
-  router.get('/api/byse-hls.js', (_req,res) => {
-    // Script same-origin dos wrappers: nosniff + CSP inerte se a URL
-    // for aberta direto na aba (nao afeta <script src> do wrapper).
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    const require = createRequire(process.cwd() + '/package.json');
-    res.type('application/javascript').sendFile(require.resolve('hls.js/dist/hls.min.js'));
-  });
+  // Assets de player same-origin com hash/immutable + compat
+  // /api/byse-hls.js (no-cache + ETag): ver utils/playerAssets.
+  registerPlayerAssetRoutes(router);
   const select = async (query: any) => {
     const id = Number(query.id || 0), season = query.s === undefined ? undefined : Number(query.s), episode = query.e === undefined ? undefined : Number(query.e);
     if (query.id && (!Number.isInteger(id) || id < 1 || (season === undefined) !== (episode === undefined) || (season !== undefined && (!Number.isInteger(season) || season < 1 || season > 999 || !Number.isInteger(episode) || episode! < 1 || episode! > 9999)))) throw new Error('Invalid identity');

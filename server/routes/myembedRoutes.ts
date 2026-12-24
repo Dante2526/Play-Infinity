@@ -2,6 +2,8 @@ import { Router } from "express";
 import fs from "fs";
 import path from "path";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ARTPLAYER_ASSET_URL, HLS_PLAYER_ASSET_URL } from "../utils/playerAssets";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { isPrivateOrLocalHost, createOpaqueProxyToken } from "../utils/helpers";
@@ -300,8 +302,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
       pointer-events: none !important;
     }
   </style>
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+  <script src="${HLS_PLAYER_ASSET_URL}"></script>
+  <script src="${ARTPLAYER_ASSET_URL}"></script>
 </head>
 <body>
   <div id="artplayer-container"></div>
@@ -341,7 +343,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               var hls = new Hls({
                 enableWorker: true,
                 capLevelToPlayerSize: false,
-                abrEwmaDefaultEstimate: 4000000,
+                abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
                 maxBufferLength: 20,
                 maxMaxBufferLength: 40,
                 backBufferLength: 30,

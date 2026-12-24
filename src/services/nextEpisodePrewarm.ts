@@ -25,8 +25,10 @@ export type NextEpisodePrewarmResult = 'warmed' | 'discarded' | 'aborted' | 'fai
 export interface NextEpisodePrewarmInput {
   provider: NextEpisodePrewarmProvider;
   id: number;
-  season: number;
-  episode: number;
+  /** Ausente = 'tv' (próximo episódio, uso histórico). Filme não tem S/E. */
+  type?: 'movie' | 'tv';
+  season?: number;
+  episode?: number;
   name?: string;
   debounceMs?: number;
   priority?: NextEpisodePrewarmPriority;
@@ -96,18 +98,23 @@ function recordPrewarmFailure(key: string) {
 }
 
 function prewarmKey(input: NextEpisodePrewarmInput): string {
-  return `${input.provider}:${input.id}:${input.season}:${input.episode}`;
+  return input.type === 'movie'
+    ? `${input.provider}:movie:${input.id}`
+    : `${input.provider}:${input.id}:${input.season}:${input.episode}`;
 }
 
 /** URL de resolução (lookup/resolve) que aquece o cache do provedor. */
 export function buildNextEpisodePrewarmUrl(input: NextEpisodePrewarmInput): string {
   const name = (input.name || '').slice(0, 160);
+  const isMovie = input.type === 'movie';
   const params = new URLSearchParams({
     id: String(input.id),
-    s: String(input.season),
-    e: String(input.episode),
     name,
   });
+  if (!isMovie) {
+    params.set('s', String(input.season));
+    params.set('e', String(input.episode));
+  }
   switch (input.provider) {
     case 'mixdrop':
       params.set('format', 'json');
@@ -117,17 +124,19 @@ export function buildNextEpisodePrewarmUrl(input: NextEpisodePrewarmInput): stri
     case 'vidara':
     case 'lulu':
       params.set('provider', input.provider);
-      params.set('type', 'tv');
+      params.set('type', isMovie ? 'movie' : 'tv');
       return `/api/streamberry-lookup?${params.toString()}`;
     case 'anidigital': {
       const aniParams = new URLSearchParams({
         name,
-        type: 'tv',
-        s: String(input.season),
-        e: String(input.episode),
+        type: isMovie ? 'movie' : 'tv',
         tmdb_id: String(input.id),
         audio: 'dub',
       });
+      if (!isMovie) {
+        aniParams.set('s', String(input.season));
+        aniParams.set('e', String(input.episode));
+      }
       return `/api/anidigital-lookup?${aniParams.toString()}`;
     }
   }
@@ -163,8 +172,10 @@ export function triggerNextEpisodePrewarm(
 ): Promise<NextEpisodePrewarmResult> {
   const numId = Number(input.id);
   if (!Number.isInteger(numId) || numId < 1) return Promise.resolve('discarded');
-  if (!Number.isInteger(input.season) || input.season < 1) return Promise.resolve('discarded');
-  if (!Number.isInteger(input.episode) || input.episode < 1) return Promise.resolve('discarded');
+  if (input.type !== 'movie') {
+    if (!Number.isInteger(input.season) || (input.season as number) < 1) return Promise.resolve('discarded');
+    if (!Number.isInteger(input.episode) || (input.episode as number) < 1) return Promise.resolve('discarded');
+  }
 
   const key = prewarmKey(input);
   const priority: NextEpisodePrewarmPriority = input.priority ?? 'high';

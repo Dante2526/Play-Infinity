@@ -6,6 +6,8 @@ import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, playbackHealthBudgetMs, vipAudioFromHtml, watchAudioFromHtml, type PlaybackHealthAudio } from '../services/playbackHealth';
+import { createSharedFileCache } from '../services/sharedFileCache';
+import { cleanCatalogFileId } from '../utils/encontreiParsing';
 
 const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
 const check = createPlaybackHealthCache();
@@ -13,6 +15,38 @@ const router = Router();
 
 let activeDiscovery=0;
 const discovery=new Map<string,{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}>();
+// Discovery POSITIVA assentada é compartilhada entre workers (fileId de
+// catálogo + áudio, sem segredo): o outro worker não re-raspa o título
+// por 10min. Negativa NÃO é compartilhada: getByseSources vazio pode ser
+// timeout/miss de índice (inconclusivo, sem prova definitiva de ausência)
+// — negativo assentado segue só local, como antes. Inflight também é só
+// local (Promise não se compartilha).
+type DiscoveryPositive={sources:Array<{fileId:string,audio:string}>,expiresAt:number};
+const discoveryPositiveShared=createSharedFileCache<DiscoveryPositive>({
+  name:'playback-discovery-cache.json',
+  maxEntries:1000,
+  validate:(value):value is DiscoveryPositive=>{
+    const v=value as DiscoveryPositive|null;
+    return !!v&&typeof v==='object'&&Array.isArray(v.sources)&&v.sources.length>0&&v.sources.length<=8&&
+      v.sources.every(src=>!!src&&typeof src==='object'&&cleanCatalogFileId(src.fileId)===src.fileId&&
+        (src.audio==='Dublado'||src.audio==='Legendado'||src.audio===''))&&
+      Number.isFinite(v.expiresAt);
+  },
+});
+function recordDiscoveryPositive(key:string,sources:any[],expiresAt:number){
+  const normalized=sources.flatMap(src=>{
+    const fileId=cleanCatalogFileId(src?.fileId);
+    if(!fileId)return[];
+    const audio=/dublad/i.test(src?.audio||'')?'Dublado':/legendad/i.test(src?.audio||'')?'Legendado':'';
+    return[{fileId,audio}];
+  }).slice(0,8);
+  if(!normalized.length)return;
+  const prev=discoveryPositiveShared.get(key);
+  // Dedup de escrita: mesma positiva ainda fresca não regrava o arquivo.
+  if(prev&&prev.expiresAt>expiresAt-60000&&
+     prev.sources.map(src=>src.fileId+':'+src.audio).join(',')===normalized.map(src=>src.fileId+':'+src.audio).join(','))return;
+  discoveryPositiveShared.set(key,{sources:normalized,expiresAt},expiresAt);
+}
 router.get('/api/playback-candidates',async(req,res)=>{
   const id=Number(req.query.id),type=String(req.query.type),s=Number(req.query.s),e=Number(req.query.e);
   if(!Number.isInteger(id)||id<1||!['movie','tv'].includes(type)||(type==='tv'&&(!Number.isInteger(s)||s<1||s>999||!Number.isInteger(e)||e<1||e>9999)))return res.status(400).json({error:'Invalid content'});
@@ -48,6 +82,15 @@ router.get('/api/playback-candidates',async(req,res)=>{
     for(const [k,v] of discovery)if(!v.inflight&&v.expires<Date.now())discovery.delete(k);
     let entry=discovery.get(key);
     if(entry&&!entry.inflight&&forceRefresh)entry=undefined;
+    // Positiva assentada de outro worker vira entry local assentada sem
+    // raspar de novo. forceRefresh fura o compartilhado (force preservado).
+    if(!entry&&!forceRefresh){
+      const shared=discoveryPositiveShared.get(key);
+      if(shared&&shared.expiresAt>Date.now()){
+        entry={expires:shared.expiresAt,inflight:false,sources:shared.sources,promise:Promise.resolve(shared.sources)};
+        discovery.set(key,entry);
+      }
+    }
     if(!entry&&discovery.size<500&&activeDiscovery<4){
       activeDiscovery++;
       const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
@@ -56,7 +99,10 @@ router.get('/api/playback-candidates',async(req,res)=>{
         // Positivo vale 10min e negativo (episódio fora dos catálogos) 5min: re-scrapear a
         // cada 30s repetia a espera de ~4s em toda reabertura do mesmo
         // episódio sem fonte. refresh=1 continua furando o cache assentado.
-        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:300000);});
+        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:300000);
+          // Só positiva assentada compartilha; negativa (inconclusiva sem
+          // prova definitiva) não grava nem apaga positiva de outro worker.
+          if(created.sources?.length)recordDiscoveryPositive(key,created.sources,created.expires);});
       discovery.set(key,created);entry=created;
     }
     const mergeSources=(sources:any[])=>{

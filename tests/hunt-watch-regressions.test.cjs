@@ -121,7 +121,10 @@ function startupFixture(hints, responses) {
 }
 
 test('3: primário listado lento + Watch reserva rápido = primário selecionado', async () => {
-  const hints = { srv_mixdrop: { listed: true, warm: true, audioPriority: 0 } };
+  // warm:false de propósito: listado+warm+dublado abre pelo fast-path
+  // quente sem probe (reserva sem prova fica pra expansão sondada do
+  // modal) e a corrida primário lento vs reserva rápida nem aconteceria.
+  const hints = { srv_mixdrop: { listed: true, warm: false, audioPriority: 0 } };
   const fetcher = startupFixture(hints, {
     srv_mixdrop: { wait: 60, state: 'available', audio: 'dub' },
     srv_watchplay: { wait: 1, state: 'available', audio: 'dub' },
@@ -135,7 +138,8 @@ test('3: primário listado lento + Watch reserva rápido = primário selecionado
 });
 
 test('3: primário listado unknown lento fica acima de Watch available', async () => {
-  const hints = { srv_mixdrop: { listed: true, warm: true, audioPriority: 0 } };
+  // warm:false idem acima: o alvo é a corrida de probe, não o fast-path.
+  const hints = { srv_mixdrop: { listed: true, warm: false, audioPriority: 0 } };
   const fetcher = startupFixture(hints, {
     srv_mixdrop: { wait: 40, state: 'unknown', audio: 'dub' },
     srv_watchplay: { wait: 1, state: 'available', audio: 'dub' },

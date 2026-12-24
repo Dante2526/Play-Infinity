@@ -1,52 +1,57 @@
 // Checks de disponibilidade VIP Player / WatchPlayer extraídos de
 // encontreiLookup.ts (refatoração Fase 2, sem mudança de comportamento).
-import { setBoundedMapEntry } from "../utils/boundedCache";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { createSharedFileCache } from "./sharedFileCache";
 import { isWatchProxyEntryUrl, parseWatchHlsToken } from "./watchHlsProxy";
 
-// Caches e deduplicação in-flight vivem aqui como singletons de módulo;
+// Checks assentados são compartilhados entre workers (só o booleano +
+// TTL da entrada — nunca HTML/cookie/token da sonda); deduplicação
+// in-flight segue local por worker (Promise não se compartilha).
 // encontreiLookup re-exporta as funções para preservar imports existentes.
 
 // Cache de temporadas verificadas no VIP Player (TTL 30 min positivo / 5 min negativo) + deduplicação in-flight
-const vipSeasonCache = new Map<string, { ok: boolean; timestamp: number }>();
 const vipSeasonInFlight = new Map<string, Promise<boolean | null>>();
-const vipMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
 const vipMovieInFlight = new Map<string, Promise<boolean | null>>();
-const watchPlayerMovieCache = new Map<string, { ok: boolean; timestamp: number }>();
 const watchPlayerMovieInFlight = new Map<string, Promise<boolean | null>>();
-// Teto rígido: chave é tmdbId enumerável pelo cliente; sem teto o Map
+// Teto rígido: chave é tmdbId enumerável pelo cliente; sem teto o cache
 // crescia até o OOM do worker (só expiração preguiçosa não poda).
 const VIP_SEASON_TTL = 30 * 60 * 1000;
 const VIP_NEGATIVE_TTL = 5 * 60 * 1000;
+const checkShared = createSharedFileCache<boolean>({
+  name: "playback-checks-cache.json",
+  maxEntries: 3000,
+  validate: (value): value is boolean => typeof value === "boolean",
+});
+const vipSeasonKey = (tmdb: string | number, season: string | number) => `vip-season:${tmdb}:${season}`;
+const vipMovieKey = (tmdb: string | number) => `vip-movie:${tmdb}`;
+const watchMovieKey = (tmdb: string | number) => `watch-movie:${tmdb}`;
+/** Grava só veredito assentado (true/false provado) com o TTL do sinal. */
+function recordCheck(key: string, ok: boolean, positiveTtl: number, negativeTtl: number): void {
+  checkShared.set(key, ok, Date.now() + (ok ? positiveTtl : negativeTtl));
+}
 
-/** Peek somente-leitura: true/false só com check fresco em cache; null = sem evidência (nunca faz fetch). */
-function peekCheck(
-  cache: Map<string, { ok: boolean; timestamp: number }>,
-  key: string,
-  positiveTtl: number,
-  negativeTtl: number,
-): boolean | null {
-  const cached = cache.get(key);
-  if (!cached) return null;
-  const ttl = cached.ok ? positiveTtl : negativeTtl;
-  return Date.now() - cached.timestamp < ttl ? cached.ok : null;
+/** Peek somente-leitura: true/false só com check fresco em cache; null = sem evidência (nunca faz fetch).
+ * O TTL positivo/negativo já vai na expiração da entrada compartilhada. */
+function peekCheck(key: string): boolean | null {
+  const cached = checkShared.get(key);
+  return typeof cached === "boolean" ? cached : null;
 }
 
 /** VIP já verificado (temporada, episódio 1) sem rede nova; null = desconhecido.
  * Prova SÓ o E1 da temporada — não usar como listed de outro episódio (B1). */
 export function peekVipSeasonCheck(tmdb: string | number, season: string | number): boolean | null {
-  return peekCheck(vipSeasonCache, `${tmdb}:${season}`, VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
+  return peekCheck(vipSeasonKey(tmdb, season));
 }
 
 /** VIP filme já verificado sem rede nova; null = desconhecido. */
 export function peekVipMovieCheck(tmdb: string | number): boolean | null {
-  return peekCheck(vipMovieCache, String(tmdb), VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
+  return peekCheck(vipMovieKey(tmdb));
 }
 
 /** WatchPlayer filme já verificado sem rede nova; null = desconhecido. */
 export function peekWatchPlayerMovieCheck(tmdb: string | number): boolean | null {
   // checkWatchPlayerMovie usa VIP_SEASON_TTL pra positivo e negativo.
-  return peekCheck(watchPlayerMovieCache, String(tmdb), VIP_SEASON_TTL, VIP_SEASON_TTL);
+  return peekCheck(watchMovieKey(tmdb));
 }
 
 /**
@@ -56,15 +61,14 @@ export function peekWatchPlayerMovieCheck(tmdb: string | number): boolean | null
  * 403 cacheava ok:false por 5min e escondia título vivo do seletor).
  */
 async function checkVipState(
-  cache: Map<string, { ok: boolean; timestamp: number }>,
   inFlight: Map<string, Promise<boolean | null>>,
   key: string,
   path: string,
   timeoutMs: number,
 ): Promise<boolean | null> {
-  const cached = cache.get(key);
-  if (cached && Date.now() - cached.timestamp < (cached.ok ? VIP_SEASON_TTL : VIP_NEGATIVE_TTL)) {
-    return cached.ok;
+  const cached = checkShared.get(key);
+  if (typeof cached === "boolean") {
+    return cached;
   }
   const existing = inFlight.get(key);
   if (existing) return existing;
@@ -80,13 +84,13 @@ async function checkVipState(
           if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
             return null; // inconclusivo: não cacheia ausência
           }
-          setBoundedMapEntry(cache, key, { ok: false, timestamp: Date.now() }, 1000);
+          recordCheck(key, false, VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
           return false;
         }
         const { text: html, exceeded: htmlExceeded } = await readTextWithCap(res, 1024 * 1024);
         if (htmlExceeded) return null;
         const ok = html.includes("var hlsUrl =") || html.includes("embedplayer") || html.includes("master.m3u8");
-        setBoundedMapEntry(cache, key, { ok, timestamp: Date.now() }, 1000);
+        recordCheck(key, ok, VIP_SEASON_TTL, VIP_NEGATIVE_TTL);
         return ok;
       } finally {
         clearTimeout(timeout);
@@ -107,7 +111,7 @@ export function checkVipSeasonState(
   season: string | number
 ): Promise<boolean | null> {
   return checkVipState(
-    vipSeasonCache, vipSeasonInFlight, `${tmdb}:${season}`,
+    vipSeasonInFlight, vipSeasonKey(tmdb, season),
     `/api/myembed-stream?id=${tmdb}&type=tv&s=${season}&e=1`, 2500,
   );
 }
@@ -123,7 +127,7 @@ export function checkVipMovieState(
   tmdb: string | number
 ): Promise<boolean | null> {
   return checkVipState(
-    vipMovieCache, vipMovieInFlight, String(tmdb),
+    vipMovieInFlight, vipMovieKey(tmdb),
     `/api/myembed-stream?id=${tmdb}&type=movie`, 3500,
   );
 }
@@ -304,10 +308,10 @@ export async function verifyWatchPlayerHtmlHasLiveStream(
 export async function checkWatchPlayerMovieState(
   tmdb: string | number
 ): Promise<boolean | null> {
-  const key = String(tmdb);
-  const cached = watchPlayerMovieCache.get(key);
-  if (cached && Date.now() - cached.timestamp < VIP_SEASON_TTL) {
-    return cached.ok;
+  const key = watchMovieKey(tmdb);
+  const cached = checkShared.get(key);
+  if (typeof cached === "boolean") {
+    return cached;
   }
   // Dedup inflight (os checks VIP já tinham; este disparava um fetch
   // por viewer simultâneo do mesmo filme).
@@ -349,7 +353,7 @@ async function checkWatchPlayerMovieUncached(
         // colapsa em false: presença não some por inconclusivo.
         if (verdict === "unknown") return null;
         const ok = verdict === "live";
-        setBoundedMapEntry(watchPlayerMovieCache, key, { ok, timestamp: Date.now() }, 1000);
+        recordCheck(key, ok, VIP_SEASON_TTL, VIP_SEASON_TTL);
         return ok;
       }
       // 401/403 da página é recusa de acesso/assinatura, não ausência:
@@ -357,7 +361,7 @@ async function checkWatchPlayerMovieUncached(
       if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
         return null;
       }
-      setBoundedMapEntry(watchPlayerMovieCache, key, { ok: false, timestamp: Date.now() }, 1000);
+      recordCheck(key, false, VIP_SEASON_TTL, VIP_SEASON_TTL);
       return false;
     } finally {
       clearTimeout(timeout);

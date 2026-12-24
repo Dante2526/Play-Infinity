@@ -17,7 +17,14 @@ const { loadProduction } = require('./_prod-extract.cjs');
 
 const root = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
-const stubs = { buildPlayerAudioNormalizerScript: () => '', SCRUB_CAPTURE_SCRIPT: '' };
+// ABR_ESTIMATE_EXPRESSION é dependência livre dos builders (import de
+// playerAbr): injeta a expressão REAL de produção, não um stub.
+const { ABR_ESTIMATE_EXPRESSION } = loadProduction(
+  'server/utils/playerAbr.ts', ['ABR_ESTIMATE_EXPRESSION']);
+const stubs = {
+  buildPlayerAudioNormalizerScript: () => '', SCRUB_CAPTURE_SCRIPT: '',
+  ABR_ESTIMATE_EXPRESSION,
+};
 const streamberry = loadProduction(
   'server/services/streamberryResolver.ts', ['buildStreamberryWrapperHtml'], stubs);
 const anidigital = loadProduction(
@@ -66,7 +73,10 @@ for (const [name, build] of [
   ['anidigital', (t) => anidigital.buildAnidigitalWrapperHtml('/api/x?u=1', t, 'leg')],
 ]) {
   test(`6 ${name} nativo: pausa longa renova (reload) e loadedmetadata restaura posição+prefs`, async () => {
-    const w = runNativeWrapper(build(0));
+    const html = build(0);
+    assert.ok(html.includes(`abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION}`),
+      'wrapper interpola a expressão ABR real de produção');
+    const w = runNativeWrapper(html);
     w.fire('loadedmetadata');
     w.v.currentTime = 900; w.v.playbackRate = 1.5; w.v.volume = 0.4; w.v.muted = true;
     w.cmd({ type: 'PAUSE' });

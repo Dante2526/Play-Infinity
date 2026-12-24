@@ -6,7 +6,7 @@ const hint=(listed,warm=true)=>({listed,warm});
 function fixture(hints,responses){const calls=[];return {calls,fetch:async(raw,{signal})=>{const url=new URL(raw,'https://test');calls.push(url);if(url.pathname.endsWith('candidates'))return Response.json({identity,servers:hints});const key=url.searchParams.get('servers');const item=responses[key];if(item?.wait)await new Promise((r,j)=>{const t=setTimeout(r,item.wait);signal.addEventListener('abort',()=>{clearTimeout(t);j(Error('aborted'))},{once:true})});return Response.json({identity,servers:{[key]:{state:item?.state||'available',checkedAt:Date.now(),reason:'fixture'}}})}}}
 
 test('content exists on 3 and 4: skip 1 and 2, probe only listed and open fastest',async()=>{
- const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:false,warm:true,audioPriority:2},srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_watchplay:{listed:true,warm:true,audioPriority:0}},{srv_mixdrop:{wait:30},srv_watchplay:{wait:1}});const results=[];
+ const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:false,warm:true,audioPriority:2},srv_mixdrop:{listed:true,warm:false,audioPriority:0},srv_watchplay:{listed:true,warm:true,audioPriority:0}},{srv_mixdrop:{wait:30},srv_watchplay:{wait:1}});const results=[];
  const plan=await api.preparePlaybackStartup(input,new AbortController().signal,h=>results.push(h),f.fetch);
  assert.equal(plan.selected,'srv_watchplay');assert.deepEqual(new Set(plan.candidates),new Set(['srv_mixdrop','srv_watchplay']));assert.equal(f.calls.length,3);assert.ok(f.calls.slice(1).every(x=>['srv_mixdrop','srv_watchplay'].includes(x.searchParams.get('servers'))));
  await new Promise(r=>setTimeout(r,40));assert.equal(results.at(-1).srv_mixdrop,undefined,'probe tardio é abortado após a seleção e não publica saúde depois');
@@ -36,7 +36,7 @@ test('a ready subtitled copy does not outrank an available dubbed provider',()=>
 });
 
 test('definitive probe failures never open an already unavailable provider',async()=>{
- const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:true,warm:true,audioPriority:0},srv_mixdrop:{listed:true,warm:true,audioPriority:0}},{srv_streamtape:{state:'unavailable'},srv_mixdrop:{state:'unavailable'},srv_watchplay:{state:'unavailable'}});
+ const f=fixture({srv_byse:{listed:false,warm:false,audioPriority:2},srv_streamtape:{listed:true,warm:false,audioPriority:0},srv_mixdrop:{listed:true,warm:false,audioPriority:0}},{srv_streamtape:{state:'unavailable'},srv_mixdrop:{state:'unavailable'},srv_watchplay:{state:'unavailable'}});
  const p=await api.preparePlaybackStartup(input,new AbortController().signal,()=>{},f.fetch);assert.equal(p.selected,undefined);
 });
 
@@ -156,7 +156,7 @@ test('reserva: startupOrder mantém listados primeiro e reservas na ordem origin
 test('reserva sondada em paralelo: listado dublado unavailable + reserva available seleciona a reserva na abertura',async()=>{
  const reserveInput={...input,keys:['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu','srv_anidigital']};
  const f=fixture(
-  {srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_streamtape:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{listed:true,warm:false,audioPriority:0},srv_streamtape:{listed:true,warm:false,audioPriority:0}},
   {srv_mixdrop:{state:'unavailable'},srv_streamtape:{state:'unavailable'},srv_vidara:{state:'available'},srv_lulu:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(reserveInput,new AbortController().signal,()=>{},f.fetch);
@@ -169,7 +169,7 @@ test('reserva sondada em paralelo: listado dublado unavailable + reserva availab
 test('listado dublado unknown vence reserva available (PT-BR primeiro)',async()=>{
  const reserveInput={...input,keys:['srv_mixdrop','srv_vidara']};
  const f=fixture(
-  {srv_mixdrop:{listed:true,warm:true,audioPriority:0}},
+  {srv_mixdrop:{listed:true,warm:false,audioPriority:0}},
   {srv_mixdrop:{wait:30,state:'available'},srv_vidara:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(reserveInput,new AbortController().signal,()=>{},f.fetch);
@@ -227,7 +227,7 @@ test('userPreferred continua primário e selecionado mesmo sem hint de catálogo
 test('BYSE frio continua fora do probe mesmo com reserva sondável',async()=>{
  const coldInput={...input,keys:['srv_byse','srv_mixdrop','srv_vidara']};
  const f=fixture(
-  {srv_byse:{listed:true,warm:false,audioPriority:0},srv_mixdrop:{listed:true,warm:true,audioPriority:0}},
+  {srv_byse:{listed:true,warm:false,audioPriority:0},srv_mixdrop:{listed:true,warm:false,audioPriority:0}},
   {srv_mixdrop:{state:'available'},srv_vidara:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(coldInput,new AbortController().signal,()=>{},f.fetch);
@@ -258,7 +258,8 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  // catálogo lista só o Saimo — listado é prova, não cascata cega.
  const soleHints={srv_saimo_mp4:{listed:true,warm:true,audioPriority:0}};
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{srv_saimo_mp4:{state:'unknown'}},{hints:soleHints}),15000,'única listada ganha 15s sem metadados');
- assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{...soleHints,srv_vidara:{listed:true,warm:true}}}),10500,'listada com outra listada mantém 10,5s');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{...soleHints,srv_vidara:{listed:true,warm:true}}}),8000,'atual warm com outra listada perde a vez em 8s');
+ assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{srv_saimo_mp4:{listed:true,warm:false,audioPriority:0},srv_vidara:{listed:true,warm:true}}}),10500,'listada fria com outra listada mantém 10,5s');
  assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,true),20000,'única provada: teto de mídia 20s');
  assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,false),12000,'com alternativa real mantém 12s');
 });
@@ -291,7 +292,7 @@ test('retomada provada é UMA total: 4 listados falhando não viram 2ª cascata'
 
 test('StreamTape/MixDrop frios: prazo cobre a seleção server-side de 18s',()=>{
  const cand=['srv_byse','srv_saimo_mp4','srv_mixdrop','srv_streamtape'];
- const hints=Object.fromEntries(cand.map(k=>[k,{listed:true,warm:true,audioPriority:0}]));
+ const hints=Object.fromEntries(cand.map(k=>[k,{listed:true,warm:false,audioPriority:0}]));
  // Último listado restante (byse/saimo/mixdrop já tentados): era 15s
  // sem metadados contra seleção de 18s — matava antes do 502/HTML.
  const attempted=new Set(['srv_byse','srv_saimo_mp4','srv_mixdrop']);
@@ -301,6 +302,11 @@ test('StreamTape/MixDrop frios: prazo cobre a seleção server-side de 18s',()=>
  // Alternativa VERIFICADA continua cortando rápido, frio ou não.
  const verified={srv_byse:{state:'available'}};
  assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,new Set(),verified,{hints,coldSelect:true}),6000,'alternativa verificada corta o frio em 6s');
+ // Hint warm não é seleção fria: mesmo com coldSelect passado, atual
+ // warm com outra listada corta em 8s; única listada warm mantém 15s.
+ const warmHints=Object.fromEntries(cand.map(k=>[k,{listed:true,warm:true,audioPriority:0}]));
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,new Set(),{},{hints:warmHints,coldSelect:true}),8000,'warm com outra listada: 8s, não 19s');
+ assert.equal(api.startupNoMetadataLimit('srv_mixdrop',cand,new Set(['srv_byse','srv_saimo_mp4','srv_streamtape']),{},{hints:warmHints,coldSelect:true}),15000,'única listada warm restante: 15s, não 19s');
  // Teto de mídia acompanha: sem ele o timer principal matava em 14/12s.
  assert.equal(api.startupMediaLimit('srv_streamtape',true,false,false,true),21000);
  assert.equal(api.startupMediaLimit('srv_mixdrop',true,false,false,true),21000);
@@ -447,7 +453,7 @@ test('legendado listado é último recurso: só seleciona com dublado indisponí
  // Decisão do dono 2026-12-16: dublado morto pode cair pra legendado;
  // dublado inconclusivo/vivo nunca desce.
  const legInput={...input,keys:['srv_mixdrop','srv_lulu']};
- const hints={srv_mixdrop:{listed:true,warm:true,audioPriority:0},srv_lulu:{listed:true,warm:true,audioPriority:2}};
+ const hints={srv_mixdrop:{listed:true,warm:false,audioPriority:0},srv_lulu:{listed:true,warm:true,audioPriority:2}};
  const dubDead=fixture(hints,{srv_mixdrop:{state:'unavailable'},srv_lulu:{state:'available'}});
  const pDead=await api.preparePlaybackStartup(legInput,new AbortController().signal,()=>{},dubDead.fetch);
  assert.equal(pDead.selected,'srv_lulu');
@@ -458,4 +464,84 @@ test('legendado listado é último recurso: só seleciona com dublado indisponí
  const pUnknown=await api.preparePlaybackStartup(legInput,new AbortController().signal,()=>{},dubUnknown.fetch);
  assert.equal(pUnknown.selected,'srv_mixdrop','dublado inconclusivo não desce pra legendado');
  assert.deepEqual(pUnknown.candidates,['srv_mixdrop','srv_lulu'],'dublado inconclusivo na frente, legendado no fim da cascata');
+});
+
+// --- Item 1: fast-path quente (candidates[0] listado+warm+dublado) ---
+test('fast-path quente: mixdrop/streamtape/vidara/lulu/vip abrem sem probe',async()=>{
+ for(const key of ['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu','srv_vip']){
+  const f=fixture({
+   [key]:{listed:true,warm:true,audioPriority:0},
+   srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
+  },{});
+  const p=await api.preparePlaybackStartup(
+   {...input,keys:[key,'srv_saimo_mp4','srv_watchplay']},
+   new AbortController().signal,()=>{},f.fetch);
+  assert.equal(p.selected,key,`${key} quente dublado abre direto`);
+  assert.equal(f.calls.length,1,`${key}: só candidates, nenhum probe`);
+  assert.deepEqual(p.candidates,[key,'srv_saimo_mp4'],'listado segue no fallback; reserva sem prova fora');
+ }
+});
+
+test('fast-path quente exige listed+warm+audio0 e exclui saimo/anidigital/watch',async()=>{
+ const dub={listed:true,warm:true,audioPriority:0};
+ const cases=[
+  ['srv_mixdrop',{listed:true,warm:false,audioPriority:0},'frio sonda'],
+  ['srv_mixdrop',{listed:true,warm:true,audioPriority:1},'áudio desconhecido sonda'],
+  ['srv_mixdrop',{listed:true,warm:true,audioPriority:2},'legendado sonda'],
+  ['srv_mixdrop',{warm:true,audioPriority:0},'sem listed sonda'],
+  ['srv_saimo_mp4',dub,'Saimo fora do fast-path novo'],
+  ['srv_anidigital',dub,'AniDigital fora do fast-path novo'],
+  ['srv_watchplay',dub,'Watch (reserva) fora do fast-path novo'],
+ ];
+ for(const [key,hintValue,label] of cases){
+  const f=fixture({[key]:hintValue},{[key]:{state:'available'}});
+  const p=await api.preparePlaybackStartup(
+   {...input,keys:[key]},new AbortController().signal,()=>{},f.fetch);
+  assert.ok(f.calls.length>1,`${label}: probe acontece`);
+  assert.equal(p.selected,key);
+ }
+});
+
+test('fast-path quente: explícito por outro bloqueia, mesmo alvo e continuidade não',async()=>{
+ const hints={
+  srv_mixdrop:{listed:true,warm:true,audioPriority:0},
+  srv_lulu:{listed:true,warm:true,audioPriority:2},
+ };
+ // Manual legendado explícito: probe decide, fast-path não atropela.
+ const manual=fixture(hints,{srv_mixdrop:{state:'unknown'},srv_lulu:{state:'available'}});
+ const pManual=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_lulu'],preferred:'srv_lulu',userPreferred:true},
+  new AbortController().signal,()=>{},manual.fetch);
+ assert.ok(manual.calls.length>1,'explícito por outro servidor bloqueia o fast-path');
+ assert.equal(pManual.selected,'srv_lulu','manual legendado provado é respeitado');
+ // Explícito pelo próprio quente: abre direto.
+ const same=fixture(hints,{});
+ const pSame=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_lulu'],preferred:'srv_mixdrop',userPreferred:true},
+  new AbortController().signal,()=>{},same.fetch);
+ assert.equal(same.calls.length,1);
+ assert.equal(pSame.selected,'srv_mixdrop');
+ // Continuidade legendada é fraca: dublado quente vence sem probe.
+ const continuity=fixture(hints,{});
+ const pContinuity=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_lulu'],preferred:'srv_lulu',userPreferred:true,preferenceStrength:'continuity'},
+  new AbortController().signal,()=>{},continuity.fetch);
+ assert.equal(continuity.calls.length,1,'continuidade não bloqueia dublado quente');
+ assert.equal(pContinuity.selected,'srv_mixdrop');
+ // Continuidade dublada no mesmo áudio segue na frente (ordem) e sonda.
+ const sameAudio=fixture({
+  srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
+  srv_mixdrop:{listed:true,warm:true,audioPriority:0},
+ },{srv_saimo_mp4:{state:'available'}});
+ const pSameAudio=await api.preparePlaybackStartup(
+  {...input,keys:['srv_saimo_mp4','srv_mixdrop'],preferred:'srv_saimo_mp4',userPreferred:true,preferenceStrength:'continuity'},
+  new AbortController().signal,()=>{},sameAudio.fetch);
+ assert.ok(sameAudio.calls.length>1,'continuidade dublada não é atropelada pelo fast-path');
+ assert.equal(pSameAudio.selected,'srv_saimo_mp4');
+});
+
+test('watchdog: coldSelect do modal respeita hint warm',()=>{
+ const fs=require('node:fs');
+ const modal=fs.readFileSync(require('node:path').join(__dirname,'../src/components/VideoPlayerModal.tsx'),'utf8');
+ assert.match(modal,/const coldSelect=[\s\S]{0,320}?plan\?\.hints\?\.\[selectedServerKey\]\?\.warm!==true/);
 });

@@ -20,9 +20,15 @@ const { loadProduction } = require('./_prod-extract.cjs');
 
 const root = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+// ABR_ESTIMATE_EXPRESSION é dependência livre dos builders (import de
+// playerAbr): injeta a expressão REAL de produção, não um stub — o vm
+// abaixo avalia a mesma expressão que vai pro navegador.
+const { ABR_ESTIMATE_EXPRESSION } = loadProduction(
+  'server/utils/playerAbr.ts', ['ABR_ESTIMATE_EXPRESSION']);
 const stubs = {
   buildPlayerAudioNormalizerScript: () => '',
   SCRUB_CAPTURE_SCRIPT: '',
+  ABR_ESTIMATE_EXPRESSION,
 };
 const streamberry = loadProduction(
   'server/services/streamberryResolver.ts', ['buildStreamberryWrapperHtml'], stubs);
@@ -83,6 +89,9 @@ for (const [name, build] of [
 ]) {
   test(`5 ${name}: pausa longa recria HLS sem play síncrono; MANIFEST_PARSED toca e restaura rate/volume`, async () => {
     const w = runWrapper(build(0));
+    // vm sem navigator: a expressão ABR real cai no default de 4 Mbps.
+    assert.equal(w.instances[0].opts.abrEwmaDefaultEstimate, 4_000_000,
+      'ABR inline avaliado no wrapper (sem sinal: 4 Mbps)');
     w.instances[0].handlers.mp();
     assert.equal(w.v.playCalls, 1, 'autoplay inicial');
     await Promise.resolve(); // limpa autoPlayInFlight do play inicial
@@ -133,6 +142,8 @@ test('9-BYSE: SEEK_RELATIVE e SKIP_INTRO deferidos rearmam appliedInitial', () =
     [{ type: 'SKIP_INTRO', seconds: 75 }, 175],
   ]) {
     const w = runWrapper(byse.buildByseWrapperHtml('/api/x?u=1', 'fid', 100), { readyState: 0 });
+    assert.equal(w.instances[0].opts.abrEwmaDefaultEstimate, 4_000_000,
+      'ABR inline avaliado no wrapper Byse (sem sinal: 4 Mbps)');
     w.cmd(cmd);
     w.v.readyState = 1;
     w.v.duration = 900;

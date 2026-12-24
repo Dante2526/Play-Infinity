@@ -76,7 +76,7 @@ test('wiring: ended espúrio, plano velho, watch party, download web, ticket', (
   const mix = read('server/routes/mixdrop.ts');
   assert.match(mix, /peekPrepared\(ticketKey\)/);
   const cat = read('server/services/catalogueSources.ts');
-  assert.match(cat, /audioPriority === 1 \? previous\.audioPriority/);
+  assert.match(cat, /audioPriority === 1 \? previousFresh\.audioPriority/);
   const live = read('src/components/LivePlayerModal.tsx');
   assert.match(live, /stableTicks >= 20/);
 });

@@ -421,7 +421,7 @@ const SIMILAR_CERT_NEGATIVE_TTL = 10 * 60 * 1000;
 
 
 import { OnPlayHandler } from "../types";
-import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
+import { triggerDetailsPrewarm, cancelDetailsPrewarm, shouldSkipDetailsPrewarm } from "../services/detailsPrewarm";
 import { useDownloadPlanGate } from "../components/PlusDownloadGate";
 
 export function DetailsPage({ 
@@ -1297,49 +1297,6 @@ export function DetailsPage({
     }
   }, [selectedSeason, totalSeasonEpisodes]);
 
-  // Pré-aquecimento imediato do BYSE em segundo plano (sem esperar TMDB seasonData):
-  // usa o episódio salvo em Continuar Assistindo ou T1:E1 logo na entrada, e refina se o 1º não visto mudar.
-  useEffect(() => {
-    if (isAnimeItem) return;
-    const targetId = item.tmdbId || item.id || itemId;
-    if (targetId && Number(targetId) > 0) {
-      let targetSeason = selectedSeason;
-      let targetEp = 1;
-      if (isSeries) {
-        if (seasonData?.episodes && seasonData.episodes.length > 0) {
-          const releasedEpisodes = currentEpisodes.filter(
-            ep => ep.verified || (Boolean(ep.airDate) && isSeasonEpisodeReleased(ep.airDate))
-          );
-          if (releasedEpisodes.length > 0) {
-            const firstUnwatched = releasedEpisodes.find(ep => !isEpisodeWatched(effectiveTmdbId, selectedSeason, ep.ep));
-            targetEp = firstUnwatched ? firstUnwatched.ep : releasedEpisodes[releasedEpisodes.length - 1].ep;
-          }
-        } else {
-          // Antes do TMDB responder, já pré-aquece usando o último episódio do histórico (se houver)
-          const saved = getPlaybackHistory().find(
-            h => String(h.tmdbId || h.id) === String(effectiveTmdbId || targetId) && (h.mediaType === 'series' || h.type === 'series')
-          );
-          if (saved && saved.season && saved.episode) {
-            targetSeason = saved.season;
-            targetEp = saved.episode;
-          }
-        }
-      }
-      triggerBysePrewarm({
-        id: Number(targetId),
-        type: item.type === 'movie' ? 'movie' : 'tv',
-        season: targetSeason,
-        episode: targetEp,
-        name: item.title,
-        debounceMs: 50,
-        priority: 'low',
-      });
-    }
-    return () => {
-      cancelBysePrewarm();
-    };
-  }, [itemId, item.tmdbId, item.id, item.type, item.title, selectedSeason, isSeries, seasonData, currentEpisodes, effectiveTmdbId, isAnimeItem]);
-
   // Retomada nos detalhes: CTA consulta o histórico (sem forçar T1E1 nem
   // episódio 1 da temporada selecionada). Concluído -> próximo episódio,
   // com rollover de temporada quando a contagem é conhecida aqui.
@@ -1512,6 +1469,76 @@ export function DetailsPage({
   const seasonsCtaBlocked = isSeries && !hasResume && seasonsDisplay.kind !== 'ready';
   const mainCtaBlocked = kidsPending || isFutureRelease || seasonsCtaBlocked;
 
+  // Pré-aquecimento candidates-first do alvo EXATO do CTA (item 3):
+  // retomada/próximo provado, série finalizada (T1E1) ou temporada
+  // selecionada E1 — o mesmo episódio que handleMainPlay abre, não o
+  // primeiro não-visto aproximado de antes. Gates: online, sem
+  // saveData/2G, aba visível e kids liberado; CTA bloqueado não
+  // aquece. Sem cache de hints: cada alvo consulta candidates.
+  const ctaPrewarmSeason = !isSeries
+    ? undefined
+    : seriesFinished
+      ? 1
+      : hasResume && resumeTarget.season
+        ? resumeTarget.season
+        : selectedSeason;
+  const ctaPrewarmEpisode = !isSeries
+    ? undefined
+    : seriesFinished
+      ? 1
+      : hasResume && resumeTarget.episode
+        ? resumeTarget.episode
+        : 1;
+  useEffect(() => {
+    const targetId = Number(effectiveTmdbId);
+    if (!Number.isInteger(targetId) || targetId < 1 || mainCtaBlocked || kidsGate !== "allowed") {
+      return;
+    }
+    let cancelled = false;
+    let needsRetry = false;
+    const canRun = () => {
+      const connection = (navigator as any).connection;
+      return !shouldSkipDetailsPrewarm({
+        online: navigator.onLine,
+        saveData: connection?.saveData === true,
+        effectiveType: connection?.effectiveType,
+        hidden: document.visibilityState === "hidden",
+        kidsAllowed: kidsGate === "allowed",
+      });
+    };
+    const attempt = () => {
+      if (cancelled) return;
+      needsRetry = false;
+      void triggerDetailsPrewarm({
+        id: targetId,
+        type: isSeries ? "tv" : "movie",
+        season: ctaPrewarmSeason,
+        episode: ctaPrewarmEpisode,
+        name: item.title,
+        isAnime: isAnimeItem,
+        debounceMs: 50,
+        canRun,
+      }).then((result) => {
+        // Gate fechado no disparo (oculto/offline): tenta de novo
+        // quando voltar visível/online, sem repetir após sucesso.
+        if (!cancelled && result === "discarded") needsRetry = true;
+      });
+    };
+    attempt();
+    const retry = () => {
+      if (needsRetry && document.visibilityState === "visible" && navigator.onLine) attempt();
+    };
+    document.addEventListener("visibilitychange", retry);
+    window.addEventListener("online", retry);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", retry);
+      window.removeEventListener("online", retry);
+      cancelDetailsPrewarm();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveTmdbId, isSeries, ctaPrewarmSeason, ctaPrewarmEpisode, item.title, isAnimeItem, mainCtaBlocked, kidsGate]);
+
   const handleMainPlay = () => {
     if (kidsGate !== "allowed") return;
     if (isFutureRelease || seasonsCtaBlocked) return;
@@ -1643,18 +1670,30 @@ export function DetailsPage({
   episodeDownloadsRef.current = episodeDownloads;
 
   const handleEpisodePrewarm = React.useCallback((epNum: number) => {
-    if (isAnimeItem) return;
-    if (effectiveTmdbId) {
-      triggerBysePrewarm({
-        id: Number(effectiveTmdbId),
-        type: 'tv',
-        season: selectedSeason,
-        episode: epNum,
-        name: item.title,
-        priority: 'low',
+    // Hover/foco de episódio: mesmo candidates-first do CTA (anime
+    // incluído via AniDigital), gates idênticos — nada de Byse cego.
+    if (kidsGate !== "allowed" || !effectiveTmdbId) return;
+    const canRun = () => {
+      const connection = (navigator as any).connection;
+      return !shouldSkipDetailsPrewarm({
+        online: navigator.onLine,
+        saveData: connection?.saveData === true,
+        effectiveType: connection?.effectiveType,
+        hidden: document.visibilityState === "hidden",
+        kidsAllowed: kidsGate === "allowed",
       });
-    }
-  }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem]);
+    };
+    void triggerDetailsPrewarm({
+      id: Number(effectiveTmdbId),
+      type: 'tv',
+      season: selectedSeason,
+      episode: epNum,
+      name: item.title,
+      isAnime: isAnimeItem,
+      debounceMs: 250,
+      canRun,
+    });
+  }, [effectiveTmdbId, selectedSeason, item.title, isAnimeItem, kidsGate]);
 
   const handleEpisodePlay = React.useCallback((epNum: number) => {
     if (kidsGate !== "allowed") return;

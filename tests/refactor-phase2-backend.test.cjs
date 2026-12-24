@@ -60,26 +60,40 @@ test('checks VIP/WatchPlayer vivem em playbackChecks.ts com re-export do encontr
     assert.ok(!new RegExp(`export async function ${fn}\\(`).test(enc), `${fn} não deve ser definido no encontreiLookup`);
   }
   assert.match(enc, /export \{ checkVipSeason, checkVipMovie, verifyWatchPlayerHtmlHasLiveStream, checkWatchPlayerMovie \} from "\.\.\/services\/playbackChecks";/);
-  // Caches/in-flight acompanharam as funções (singleton único)
-  for (const name of ['vipSeasonCache', 'vipSeasonInFlight', 'vipMovieCache', 'vipMovieInFlight', 'watchPlayerMovieCache']) {
+  // Item 2: check assentado vive num único cache compartilhado entre
+  // workers (só o booleano, chave namespaced por tipo); in-flight segue
+  // local (Promise não se compartilha). Os Maps locais por check não
+  // podem voltar — worker divergiria do outro.
+  assert.ok(checks.includes('const checkShared = createSharedFileCache<boolean>('),
+    'checkShared deve viver em playbackChecks');
+  for (const name of ['vipSeasonInFlight', 'vipMovieInFlight', 'watchPlayerMovieInFlight',
+                      'vipSeasonKey', 'vipMovieKey', 'watchMovieKey']) {
     assert.ok(checks.includes(`const ${name} =`), `${name} deve viver em playbackChecks`);
     assert.ok(!enc.includes(`const ${name} =`), `${name} não deve restar no encontreiLookup`);
+  }
+  for (const name of ['vipSeasonCache', 'vipMovieCache', 'watchPlayerMovieCache']) {
+    assert.ok(!checks.includes(`const ${name}`), `${name} local não deve voltar ao playbackChecks`);
+    assert.ok(!enc.includes(`const ${name}`), `${name} não deve restar no encontreiLookup`);
   }
 });
 
 test('verifyWatchPlayerHtmlHasLiveStream preserva o comportamento', async () => {
-  // playbackChecks agora importa boundedCache/httpSecurity (escrita com
-  // teto + leitura com teto): avalia as dependências reais junto, sem os
-  // import/export, em vez de stubar o comportamento novo.
+  // playbackChecks importa sharedFileCache/httpSecurity (check assentado
+  // compartilhado + leitura com teto): avalia as dependências reais
+  // junto, sem os import/export, em vez de stubar o comportamento novo.
+  // O const checkShared roda na avaliação do módulo, então
+  // createSharedFileCache precisa estar no escopo (em teste o arquivo
+  // fica desligado e vira Map em memória); fs/path são os imports que o
+  // sharedFileCache perdeu no strip.
   const stripModule = (rel) => stripTypeScriptTypes(read(rel))
     .replace(/^import .*$/gm, '')
     .replace(/^export /gm, '');
   const src = [
-    stripModule('server/utils/boundedCache.ts'),
+    stripModule('server/services/sharedFileCache.ts'),
     stripModule('server/utils/httpSecurity.ts'),
     stripModule('server/services/playbackChecks.ts'),
   ].join('\n');
-  const fn = new Function(`${src}; return verifyWatchPlayerHtmlHasLiveStream;`)();
+  const fn = new Function('fs', 'path', `${src}; return verifyWatchPlayerHtmlHasLiveStream;`)(fs, path);
   assert.equal(await fn('<html>sem stream</html>', 1000), false);
   const html = `<html><body>${' '.repeat(300)}<script>createMyPlayer({url:"https://cdn.exemplo/playlist.m3u8"});</script></body></html>`;
   const origFetch = global.fetch;

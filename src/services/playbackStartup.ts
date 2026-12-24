@@ -379,6 +379,36 @@ export async function preparePlaybackStartup(
   // BYSE quente legendado (ou desconhecido com reserva dublada conhecida)
   // também não abre pelo fast-path sem sondar a reserva com possível
   // dublado (item 9); troca manual explícita pro BYSE continua direta.
+  // Fast-path quente (item 1): candidates[0] listado + warm + dublado
+  // confirmado abre sem probes — warm é mídia verificada recente, sondar
+  // de novo só atrasava a abertura. Só MixDrop/StreamTape/Vidara/Lulu/
+  // VIP: Saimo (variantes/sessão), AniDigital e Watch (reserva) fora,
+  // BYSE mantém o fast-path histórico abaixo, inalterado. Preferência
+  // explícita por OUTRO servidor bloqueia (manual legendado é escolha
+  // do usuário, M5 — probe decide); continuidade é fraca e não bloqueia
+  // dublado quente (dublado confirmado vence legendado de continuidade,
+  // e no mesmo áudio a ordem já pôs a continuidade na frente).
+  const FAST_WARM_DUBBED_KEYS = new Set([
+    'srv_mixdrop', 'srv_streamtape', 'srv_vidara', 'srv_lulu', 'srv_vip',
+  ]);
+  const fastWarmKey = candidates[0];
+  if (
+    fastWarmKey &&
+    FAST_WARM_DUBBED_KEYS.has(fastWarmKey) &&
+    hints[fastWarmKey]?.listed === true &&
+    hints[fastWarmKey]?.warm === true &&
+    hints[fastWarmKey]?.audioPriority === 0 &&
+    !(explicitPreferred && input.preferred && input.preferred !== fastWarmKey)
+  ) {
+    const eligible = fallbackEligibleServerKeys(candidates, hints, {});
+    const withLegTail = [...eligible, ...legFallback.filter(k => !eligible.includes(k))];
+    return {
+      selected: fastWarmKey,
+      candidates: withLegTail.includes(fastWarmKey) ? withLegTail : [fastWarmKey, ...withLegTail],
+      hints,
+      urls: {},
+    };
+  }
   const byseFastPathBlockedByReserve =
     !(explicitPreferred && input.preferred === 'srv_byse') &&
     reserve.some(key =>
@@ -788,6 +818,18 @@ export function startupNoMetadataLimit(
     k => k !== selectedKey && !attempted.has(k) && verified(k),
   );
   if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  // Atual warm (mídia verificada recente nos hints) com outra listada
+  // por tentar: sem metadados em 8s perde a vez — warm não é seleção
+  // fria, esperar 10,5s/19s só segurava a capa com alternativa provada
+  // no catálogo esperando.
+  if (
+    opts.hints?.[selectedKey]?.warm === true &&
+    freshHealth[selectedKey]?.state !== 'unavailable' &&
+    candidates.some(k =>
+      k !== selectedKey && !attempted.has(k) &&
+      opts.hints?.[k]?.listed === true &&
+      freshHealth[k]?.state !== 'unavailable')
+  ) return 8000;
   // StreamTape/MixDrop frios (sem ticket do health): o iframe é a
   // própria seleção server-side (teto 18s) — sem metadados até ela
   // fechar ou devolver o 502 exhausted, que dispara o fallback na
@@ -795,7 +837,8 @@ export function startupNoMetadataLimit(
   // ou 15s (única listada restante) matava a seleção antes da resposta
   // e o 502 chegava num frame já descartado. 19s = seleção + 1s de
   // metadados; alternativa verificada continua cortando em 6s/8s.
-  if (opts.coldSelect && isColdPoolSelectKey(selectedKey)) {
+  if (opts.coldSelect && isColdPoolSelectKey(selectedKey) &&
+      opts.hints?.[selectedKey]?.warm !== true) {
     return COLD_POOL_SELECT_BUDGET_MS + 1000;
   }
   // BYSE frio sem alternativa verificada: sem metadados até a resolução

@@ -37,6 +37,7 @@ import {
   type HttpFailureKind,
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
@@ -1684,6 +1685,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     nativeActive = false;
     hls = new window.Hls({
       enableWorker: true,
+      abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
       startPosition: initialSeek > 0 ? initialSeek : -1,
       manifestLoadingTimeOut: 10000,
       levelLoadingTimeOut: 10000,

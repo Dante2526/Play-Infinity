@@ -10,6 +10,7 @@ import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readHealthPrefix } from "../services/playbackHealth";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET, buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ARTPLAYER_ASSET_URL } from "../utils/playerAssets";
 import { getMixdropSources } from "../services/catalogueSources";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
@@ -252,9 +253,10 @@ const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, Strin
 const router = Router();
 
   router.get("/api/md-stream", async (req, res) => {
-    // Wrapper proprio: CSP restritiva; excecoes provadas = Artplayer
-    // no jsdelivr e poster https do provedor (residual em httpSecurity).
-    setOwnWrapperHtmlHeaders(res, { extraScriptSrc: ["https://cdn.jsdelivr.net"], imgHttps: true });
+    // Wrapper proprio: CSP restritiva; Artplayer same-origin
+    // (playerAssets), excecao provada restante = poster https do
+    // provedor (residual em httpSecurity).
+    setOwnWrapperHtmlHeaders(res, { imgHttps: true });
     try {
       let rawUrl = String(req.query.url || "").trim();
       const id = req.query.id ? Number(req.query.id) : undefined;
@@ -429,7 +431,7 @@ const router = Router();
               pointer-events: none !important;
             }
           </style>
-          <script src="https://cdn.jsdelivr.net/npm/artplayer@5.1.7/dist/artplayer.js"></script>
+          <script src="${ARTPLAYER_ASSET_URL}"></script>
           <script src="/mp4-mse-engine.js?v=7"></script>
         </head>
         <body>

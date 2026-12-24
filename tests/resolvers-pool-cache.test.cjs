@@ -123,7 +123,9 @@ test('pool Byse (expensiveColdResolution) continua serial no frio', async () => 
 test('cache compartilhado: dois workers, tombstone de invalidação e expiração', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-shared-'));
   const file = path.join(dir, 'cache.json');
-  const opts = { name: 'cache.json', filePath: file, enabled: true };
+  // syncThrottleMs: 0 = propagação imediata neste teste; o throttle
+  // padrão (250ms) é coberto em shared-caches-item2.test.cjs.
+  const opts = { name: 'cache.json', filePath: file, enabled: true, syncThrottleMs: 0 };
   const workerA = api.createSharedFileCache(opts);
   const workerB = api.createSharedFileCache(opts);
   workerA.set('k1', { url: 'https://cdn.example/1' }, Date.now() + 60000);

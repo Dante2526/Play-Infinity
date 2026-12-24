@@ -152,7 +152,7 @@ test('S CSP própria restritiva sem quebrar reprodução/storage', () => {
   // Sem sandbox (residual nomeado): storage/origem same-origin intactos.
   assert.doesNotMatch(csp, /sandbox/);
   assert.doesNotMatch(csp, /unsafe-eval|https:/);
-  // Exceções provadas do md e filtro anti-injeção de origem extra.
+  // Mecanismo de origem extra (sem uso hoje) e filtro anti-injeção.
   const md = httpSec.ownWrapperCsp({ extraScriptSrc: ['https://cdn.jsdelivr.net'], imgHttps: true });
   assert.ok(md.includes("script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net"));
   assert.ok(md.includes("img-src 'self' data: blob: https:"));
@@ -184,18 +184,20 @@ test('S HTTP real: seis wrappers respondem CSP restritiva + nosniff', async () =
     assert.ok(csp.includes("media-src 'self' blob:"), name);
     assert.ok(csp.includes("frame-ancestors 'self'"), name);
     assert.doesNotMatch(csp, /sandbox/, name);
+    // Artplayer same-origin (playerAssets): nenhum wrapper libera CDN.
+    assert.doesNotMatch(csp, /jsdelivr/, name);
     if (name === 'md') {
-      assert.ok(csp.includes('https://cdn.jsdelivr.net'), 'md Artplayer');
       assert.ok(csp.includes('img-src \'self\' data: blob: https:'), 'md poster');
-    } else {
-      assert.doesNotMatch(csp, /jsdelivr/, name);
     }
   }
   // byse-hls.js: script same-origin com nosniff + CSP inerte (fonte;
   // dist do hls.js pode não existir no clone de teste).
   const byseSrc = read('server/routes/byseRoutes.ts');
-  assert.match(byseSrc, /byse-hls\.js[\s\S]{0,400}X-Content-Type-Options', 'nosniff'/);
-  assert.match(byseSrc, /default-src 'none'; sandbox/);
+  assert.match(byseSrc, /registerPlayerAssetRoutes\(router\)/);
+  const assetsSrc = read('server/utils/playerAssets.ts');
+  assert.match(assetsSrc, /\/api\/byse-hls\.js/);
+  assert.match(assetsSrc, /X-Content-Type-Options", "nosniff"/);
+  assert.match(assetsSrc, /default-src 'none'; sandbox/);
   // Resolve JSON do BYSE não ganha CSP de wrapper (só o iframe).
   assert.match(byseSrc, /if \(req\.path === '\/api\/byse-proxy-iframe'\) setOwnWrapperHtmlHeaders\(res\);/);
 });

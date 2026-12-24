@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { Readable } from "node:stream";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET } from "../utils/playerAudioBoost";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { validateSafeUrl, isSuperflixDetected, isPrivateOrLocalHost } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
@@ -559,7 +560,7 @@ const router = Router();
          maxBufferSize: 100 * 1000 * 1000,
          maxBufferHole: 0.5,
          backBufferLength: 90,
-         abrEwmaDefaultEstimate: 4000000,
+         abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
          abrBandWidthFactor: 0.85,
          abrBandWidthUpFactor: 0.7,
          fragLoadingMaxRetry: 6,

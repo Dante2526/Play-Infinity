@@ -21,6 +21,7 @@ import {
 } from "./catalogueStore";
 import { getSaimoStore } from "./saimoSqliteStore";
 import { cleanCatalogFileId } from "../utils/encontreiParsing";
+import { createSharedFileCache } from "./sharedFileCache";
 import { resolveEncontreiEpisode, resolveEncontreiMovie, ensureEncontreiFreshContent, encontreiPlayerData, encontreiEpisodeId } from "./encontreiResolver";
 import { resolveVizerEpisode, resolveVizerMovie, ensureVizerFreshContent, _tmdbToVizerMovieIdMap, loadVizerMovieIds, vizerFetchJson, syncSharedVizerFreshMap, vizerFetchEpisodesList } from "./vizerResolver";
 
@@ -80,6 +81,30 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
   const epKey = `${id}:${season}:${episode}`;
   const key = `${provider}:${ !tv ? 'movie' : 'tv'}:${id}:${season || 0}:${episode || 0}:${name || ''}`;
   const cached = catalogueMediaSourceCache.get(key);
+  const liveKey = tv ? `tv:${id}:${season}:${episode}` : `movie:${id}`;
+  // liveDiscovered compartilhado (discovery já paga por outro worker ou
+  // pelo getByseSources): MixDrop/StreamTape consultam antes de raspar
+  // de novo. refresh=1 fura (force preservado) e re-descobre. Só fileId
+  // de catálogo + áudio — nenhum segredo/URL assinada.
+  if (!refresh) {
+    const live = getLiveDiscoveredProvider(liveKey, provider);
+    if (live) {
+      const audioRank = (audio: string) => /dublad/i.test(audio || '') ? 0 : /legendad/i.test(audio || '') ? 2 : 1;
+      const indexSources = (['encontrei', 'vizer'] as const).map(source => {
+        const entry = source === 'encontrei'
+          ? (tv ? getEncontreiEpisodeIndex().get(epKey) : getEncontreiMovieIndex().get(id))
+          : (tv ? getVizerEpisodeIndex().get(epKey) : getVizerMovieIndex().get(id));
+        const fileId = cleanCatalogFileId(entry?.servers?.[provider]);
+        return fileId ? { fileId, source, audio: entry.server_audio?.[provider] || entry.audio || '' } : null;
+      }).filter((value): value is NonNullable<typeof value> => !!value);
+      const byFileId = new Map<string, { fileId: string; source: 'encontrei' | 'vizer'; audio: string }>();
+      for (const candidate of [{ fileId: live.fileId, source: 'encontrei' as const, audio: live.audio }, ...indexSources, ...(cached && cached.expires > Date.now() ? cached.sources : [])]) {
+        const previous = byFileId.get(candidate.fileId);
+        if (!previous || audioRank(candidate.audio) < audioRank(previous.audio)) byFileId.set(candidate.fileId, candidate);
+      }
+      return [...byFileId.values()].sort((a, b) => audioRank(a.audio) - audioRank(b.audio));
+    }
+  }
   if (!refresh && cached && cached.expires > Date.now()) {
     const encId = (tv ? getEncontreiEpisodeIndex().get(epKey) : getEncontreiMovieIndex().get(id))?.servers?.[provider];
     const vizId = (tv ? getVizerEpisodeIndex().get(epKey) : getVizerMovieIndex().get(id))?.servers?.[provider];
@@ -108,12 +133,21 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
         const live = entryId ? null : await Promise.race([
           lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); }),
         ]);
-        const fileId = entryId || cleanCatalogFileId(live?.[provider]) || cleanCatalogFileId(lookup.entry?.servers?.[provider]);
-        return fileId ? { fileId, source: lookup.source, audio: (live as any)?.server_audio?.[provider] || entry?.server_audio?.[provider] || entry?.audio || live?.audio || lookup.entry?.audio || '' } : null;
+        const liveFileId = entryId ? null : cleanCatalogFileId(live?.[provider]);
+        const fileId = entryId || liveFileId || cleanCatalogFileId(lookup.entry?.servers?.[provider]);
+        return fileId ? { fileId, source: lookup.source, discovered: Boolean(liveFileId), audio: (live as any)?.server_audio?.[provider] || entry?.server_audio?.[provider] || entry?.audio || live?.audio || lookup.entry?.audio || '' } : null;
       } catch { return null; }
       finally { clearTimeout(timer); }
     }));
-    const sources = results.filter((value): value is NonNullable<typeof value> => !!value);
+    const found = results.filter((value): value is NonNullable<typeof value> => !!value);
+    // Evidência live nova alimenta o liveDiscovered compartilhado (melhor
+    // áudio primeiro, PT-BR); fileId só de índice não é pinado por 6h.
+    const bestDiscovered = found.filter(value => value.discovered)
+      .sort((a, b) => (/dublad/i.test(a.audio) ? 0 : /legendad/i.test(a.audio) ? 2 : 1) - (/dublad/i.test(b.audio) ? 0 : /legendad/i.test(b.audio) ? 2 : 1))[0];
+    if (bestDiscovered) {
+      setLiveDiscovered(liveKey, { [provider]: bestDiscovered.fileId }, { [provider]: bestDiscovered.audio });
+    }
+    const sources = found.map(({ fileId, source, audio }) => ({ fileId, source, audio }));
     if (sources.length) {
       if (catalogueMediaSourceCache.size >= 500) catalogueMediaSourceCache.delete(catalogueMediaSourceCache.keys().next().value!);
       catalogueMediaSourceCache.set(key, { expires: Date.now() + 30000, sources });
@@ -127,23 +161,59 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
 export const getStreamtapeSources = (id: number, season?: number, episode?: number, name?: string, refresh = false) => getCatalogueMediaSources('streamtape', id, season, episode, name, refresh);
 export const getMixdropSources = (id: number, season?: number, episode?: number, name?: string, refresh = false) => getCatalogueMediaSources('mixdrop', id, season, episode, name, refresh);
 
-/** Cache persistente em memória para fileIds descobertos via playerData em runtime (sobrevive ao reload de 30m dos catálogos .db/.json) */
+/**
+ * fileIds descobertos via playerData/discovery em runtime, achatados por
+ * título:provider (`movie:<id>:mixdrop`, `tv:<id>:<s>:<e>:byse`) e
+ * compartilhados entre workers (sobrevive ao reload de 30m dos catálogos
+ * .db/.json e ao restart, dentro do TTL). Valor sem segredo: só fileId de
+ * catálogo validado + áudio normalizado — nunca URL assinada/cookie/HTML.
+ * Achatado pra um provider não sobrescrever o outro na mescla entre
+ * workers (last-writer-wins por chave).
+ */
 const LIVE_DISCOVERED_TTL_MS = 6 * 60 * 60 * 1000;
-const _liveDiscoveredServers = new Map<string, { servers: Record<string, string>; server_audio: Record<string, string>; expiresAt: number }>();
+const LIVE_DISCOVERED_PROVIDERS = ['byse', 'mixdrop', 'streamtape'] as const;
+type LiveDiscoveredProvider = typeof LIVE_DISCOVERED_PROVIDERS[number];
+interface LiveDiscoveredEntry { fileId: string; audio: string; expiresAt: number }
+const liveDiscoveredShared = createSharedFileCache<LiveDiscoveredEntry>({
+  name: "live-discovered-cache.json",
+  maxEntries: 6000,
+  validate: (value): value is LiveDiscoveredEntry => {
+    const v = value as LiveDiscoveredEntry | null;
+    return !!v && typeof v === "object" && cleanCatalogFileId(v.fileId) === v.fileId &&
+      (v.audio === "Dublado" || v.audio === "Legendado" || v.audio === "") &&
+      Number.isFinite(v.expiresAt);
+  },
+});
+function getLiveDiscoveredProvider(key: string, provider: LiveDiscoveredProvider): LiveDiscoveredEntry | undefined {
+  const entry = liveDiscoveredShared.get(`${key}:${provider}`);
+  return entry && entry.expiresAt > Date.now() ? entry : undefined;
+}
 function getLiveDiscovered(key: string) {
-  const entry = _liveDiscoveredServers.get(key);
-  if (!entry) return undefined;
-  if (entry.expiresAt <= Date.now()) { _liveDiscoveredServers.delete(key); return undefined; }
-  return entry;
+  const servers: Record<string, string> = {};
+  const server_audio: Record<string, string> = {};
+  for (const provider of LIVE_DISCOVERED_PROVIDERS) {
+    const entry = getLiveDiscoveredProvider(key, provider);
+    if (entry) { servers[provider] = entry.fileId; server_audio[provider] = entry.audio; }
+  }
+  return Object.keys(servers).length ? { servers, server_audio } : undefined;
 }
 function setLiveDiscovered(key: string, servers: Record<string,string>, serverAudio: Record<string,string>) {
-  const prev = getLiveDiscovered(key);
-  if (_liveDiscoveredServers.size >= 2000 && !_liveDiscoveredServers.has(key)) _liveDiscoveredServers.delete(_liveDiscoveredServers.keys().next().value!);
-  _liveDiscoveredServers.set(key, {
-    servers: { ...prev?.servers, ...servers },
-    server_audio: { ...prev?.server_audio, ...serverAudio },
-    expiresAt: Date.now() + LIVE_DISCOVERED_TTL_MS,
-  });
+  const expiresAt = Date.now() + LIVE_DISCOVERED_TTL_MS;
+  for (const provider of LIVE_DISCOVERED_PROVIDERS) {
+    const fileId = cleanCatalogFileId(servers[provider]);
+    if (!fileId) continue;
+    // Áudio normalizado: desconhecido nunca vira Dublado.
+    const rawAudio = String(serverAudio[provider] || '');
+    const audio = /dublad/i.test(rawAudio) ? "Dublado" : /legendad/i.test(rawAudio) ? "Legendado" : "";
+    const prev = getLiveDiscoveredProvider(key, provider);
+    // Dedup de escrita: mesma evidência ainda fresca não regrava o arquivo
+    // a cada discovery repetida (renova no máximo de hora em hora). Áudio
+    // desconhecido/legendado não rebaixa dublado já provado pro mesmo fileId.
+    const audioRank = (value: string) => value === "Dublado" ? 0 : value === "Legendado" ? 2 : 1;
+    if (prev && prev.fileId === fileId && audioRank(prev.audio) <= audioRank(audio) &&
+        prev.expiresAt > expiresAt - 60 * 60 * 1000) continue;
+    liveDiscoveredShared.set(`${key}:${provider}`, { fileId, audio, expiresAt }, expiresAt);
+  }
 }
 
 /**
@@ -165,10 +235,28 @@ function setLiveDiscovered(key: string, servers: Record<string,string>, serverAu
  * (ausência de hint nunca é prova de ausência de conteúdo).
  */
 const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
-interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number }
-const _recordedPresence = new Map<string, Map<string, RecordedPresence>>();
+interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number; at: number }
+// Achatado título:servidor (`movie:<id>:srv_vip`) e compartilhado entre
+// workers: evidência paga num worker lista no outro sem probe novo. Valor
+// sem segredo (prioridade de áudio + timestamps). Tombstone de clear vive
+// 2h — mais que o TTL da presença (30min) — pra worker atrasado não
+// ressuscitar evidência apagada por indisponibilidade definitiva.
+const recordedPresenceShared = createSharedFileCache<RecordedPresence>({
+  name: "recorded-presence-cache.json",
+  maxEntries: 8000,
+  tombstoneTtlMs: 2 * 60 * 60 * 1000,
+  validate: (value): value is RecordedPresence => {
+    const v = value as RecordedPresence | null;
+    return !!v && typeof v === "object" &&
+      Number.isInteger(v.audioPriority) && v.audioPriority >= 0 && v.audioPriority <= 2 &&
+      Number.isFinite(v.warmUntil) && v.warmUntil >= 0 &&
+      Number.isFinite(v.expires) && Number.isFinite(v.at);
+  },
+});
 const presenceLiveKey = (id: number, season?: number, episode?: number) =>
   season !== undefined && episode !== undefined ? `tv:${id}:${season}:${episode}` : `movie:${id}`;
+const presenceSharedKey = (id: number, season: number | undefined, episode: number | undefined, serverKey: string) =>
+  `${presenceLiveKey(id, season, episode)}:${serverKey}`;
 
 /** Registra evidência já obtida (sem fetch). audioPriority: 0 dublado PT-BR, 1 desconhecido, 2 legendado/original. */
 export function recordPlaybackPresence(
@@ -182,29 +270,32 @@ export function recordPlaybackPresence(
   if (expires <= now) return;
   const warmUntil = opts.warm ? verifiedAt + (opts.warmTtlMs ?? 5 * 60 * 1000) : 0;
   const audioPriority = Math.min(2, Math.max(0, Math.round(opts.audioPriority)));
-  const liveKey = presenceLiveKey(id, season, episode);
-  let entry = _recordedPresence.get(liveKey);
-  if (!entry) {
-    if (_recordedPresence.size >= 2000) _recordedPresence.delete(_recordedPresence.keys().next().value!);
-    entry = new Map();
-    _recordedPresence.set(liveKey, entry);
-  }
-  const previous = entry.get(serverKey);
-  entry.set(serverKey, {
-    // Evidência nova definitiva (legendado=2) rebaixa dub antigo; desconhecido (1) não apaga prova.
-    audioPriority: previous && previous.expires > now && audioPriority === 1 ? previous.audioPriority : audioPriority,
-    warmUntil: Math.max(previous?.warmUntil || 0, warmUntil),
-    expires: Math.max(previous?.expires || 0, expires),
-  });
+  const sharedKey = presenceSharedKey(id, season, episode, serverKey);
+  const previous = recordedPresenceShared.get(sharedKey);
+  const previousFresh = previous && previous.expires > now ? previous : undefined;
+  // Evidência nova definitiva (legendado=2) rebaixa dub antigo; desconhecido (1) não apaga prova.
+  const finalAudioPriority = previousFresh && audioPriority === 1 ? previousFresh.audioPriority : audioPriority;
+  const finalWarmUntil = Math.max(previousFresh?.warmUntil || 0, warmUntil);
+  const finalExpires = Math.max(previousFresh?.expires || 0, expires);
+  // Dedup de escrita: probe repetido com a mesma evidência já registrada
+  // (e escrita há <2min) não regrava o arquivo compartilhado inteiro.
+  if (previousFresh && previousFresh.audioPriority === finalAudioPriority &&
+      previousFresh.warmUntil >= finalWarmUntil && previousFresh.expires >= finalExpires - 60 * 1000 &&
+      now - previousFresh.at < 2 * 60 * 1000) return;
+  recordedPresenceShared.set(sharedKey, {
+    audioPriority: finalAudioPriority,
+    warmUntil: finalWarmUntil,
+    expires: finalExpires,
+    at: now,
+  }, finalExpires);
 }
 
 /** Indisponibilidade definitiva confirmada apaga a evidência registrada (transitório NÃO chama isto). */
 export function clearPlaybackPresence(id: number, season: number | undefined, episode: number | undefined, serverKey: string) {
-  const liveKey = presenceLiveKey(id, season, episode);
-  const entry = _recordedPresence.get(liveKey);
-  if (!entry) return;
-  entry.delete(serverKey);
-  if (!entry.size) _recordedPresence.delete(liveKey);
+  if (!Number.isInteger(id) || id < 1 || !PRESENCE_SERVER_KEYS.has(serverKey)) return;
+  // Tombstone compartilhado: o outro worker não re-publica a presença
+  // apagada no próximo persist dele. Delete repetido é dedupado no cache.
+  recordedPresenceShared.delete(presenceSharedKey(id, season, episode, serverKey));
 }
 
 /** Vidara/Lulu presentes nos players da discovery Streamberry já consultada (antes descartados). Pura/testável. */
@@ -473,11 +564,11 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
   // catálogo não lista (Vidara/Lulu/Watch/VIP...) sem sobrescrever
   // fileIds de catálogo; áudio melhor (PT-BR) e warm de mídia verificada
   // só melhoram o hint existente.
-  const recorded = _recordedPresence.get(presenceLiveKey(id, season, episode));
-  if (recorded) {
+  {
     const now = Date.now();
-    for (const [serverKey, presence] of recorded) {
-      if (presence.expires <= now) { recorded.delete(serverKey); continue; }
+    for (const serverKey of PRESENCE_SERVER_KEYS) {
+      const presence = recordedPresenceShared.get(presenceSharedKey(id, season, episode, serverKey));
+      if (!presence || presence.expires <= now) continue;
       const existing = result[serverKey];
       if (existing?.listed) {
         existing.audioPriority = Math.min(existing.audioPriority, presence.audioPriority);
@@ -486,7 +577,6 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
         result[serverKey] = { audioPriority: presence.audioPriority, listed: true, warm: presence.warmUntil > now, fileIds: existing?.fileIds || [] };
       }
     }
-    if (!recorded.size) _recordedPresence.delete(presenceLiveKey(id, season, episode));
   }
   return result;
 }

@@ -5,6 +5,7 @@ import { getSaimoStore } from "../services/saimoSqliteStore";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
@@ -971,7 +972,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           startPosition: initialSeek > 0 ? initialSeek : -1,
           lowLatencyMode: false,
           capLevelToPlayerSize: false,
-          abrEwmaDefaultEstimate: 4000000,
+          abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
           abrBandWidthFactor: 0.85,
           abrBandWidthUpFactor: 0.7,
           manifestLoadingTimeOut: 8000,

@@ -55,6 +55,16 @@ data/anidigital-resolve-cache.json
 data/anidigital-dead-urls.json
 data/saimo-mp4-pins.json
 data/saimo-failed-urls.json
+# Identity-by-url: a CHAVE é a URL de mídia assinada — nunca commitar.
+data/streamberry-identity-by-url.json
+data/anidigital-identity-by-url.json
+# Caches compartilhados de evidência (liveDiscovered/presença/discovery/checks).
+data/live-discovered-cache.json
+data/recorded-presence-cache.json
+data/playback-discovery-cache.json
+data/playback-checks-cache.json
+# Temporários de escrita atômica dos caches compartilhados (<arquivo>.<pid>.tmp).
+data/*.json.*.tmp
 
 # Revalidação de fonte morta da home (Byte letra J) — runtime da primária:
 # dead list do contrato + estado (strikes/cursor). Nunca commitar.

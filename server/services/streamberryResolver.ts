@@ -27,6 +27,7 @@ import {
   type HttpFailureKind,
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
+import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
@@ -1669,6 +1670,7 @@ export function buildStreamberryWrapperHtml(
     nativeActive = false;
     hls = new window.Hls({
       enableWorker: true,
+      abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
       startPosition: initialSeek > 0 ? initialSeek : -1,
       manifestLoadingTimeOut: 10000,
       levelLoadingTimeOut: 10000,

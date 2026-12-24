@@ -3019,7 +3019,11 @@ export function VideoPlayerModal({
     const health=healthRef.current.identity===healthIdentityRef.current?healthRef.current.servers:{};
     // Frio = sem URL preparada e health não confirmou (ticket do probe
     // só existe com available). Com ticket, seleção já fechou no health.
-    const coldSelect=(selectedServerKey==="srv_streamtape"||selectedServerKey==="srv_mixdrop")&&!plan?.urls[selectedServerKey]&&health[selectedServerKey]?.state!=="available";
+    // Hint warm = resolução/mídia verificada recente: não é seleção fria,
+    // mesmo sem ticket no plano (fast-path quente abre sem probe) — teto
+    // frio de 21s/19s não vale, quem corta é o sem-metadados de 8s com
+    // outra listada.
+    const coldSelect=(selectedServerKey==="srv_streamtape"||selectedServerKey==="srv_mixdrop")&&!plan?.urls[selectedServerKey]&&health[selectedServerKey]?.state!=="available"&&plan?.hints?.[selectedServerKey]?.warm!==true;
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
     // Única provada/listada: reserva unknown não é alternativa real —
     // teto maior pra seleção+primeiro frame no aparelho (T7E26).
