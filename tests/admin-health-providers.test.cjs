@@ -61,6 +61,7 @@ let streamberryLookupBroken = false;
 let streamberryLookupMode = 'ok';
 let anidigitalPrimaryAvailable = true;
 let anidigitalPrimaryBroken = false;
+let hqMode = 'ok'; // 'ok' | 'timeout' | 'error'
 async function mockFetch(url, options = {}) {
   const href = String(url);
   fetchLog.push(href);
@@ -72,7 +73,7 @@ async function mockFetch(url, options = {}) {
     Object.defineProperty(response, 'url', { value: 'https://encontrei.me/' });
     return response;
   }
-  if (href.startsWith('https://www.vizer.city')) {
+  if (href.startsWith('https://www.vizer.futbol')) {
     // O checkVizerHealth valida a listagem real: precisa de um link
     // /series/online/<slug>-<id>/ no HTML da página.
     return new Response(
@@ -85,6 +86,20 @@ async function mockFetch(url, options = {}) {
   }
   if (href.startsWith('https://animesdigital.org')) {
     return pageResponse(href);
+  }
+  if (href.startsWith('https://admin.hq-now.com/graphql')) {
+    if (hqMode === 'timeout') {
+      const err = new Error('The operation timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    if (hqMode === 'error') {
+      return new Response(JSON.stringify({ errors: [{ message: 'boom' }] }), { status: 503, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(
+      JSON.stringify({ data: { getRecentlyUpdatedHqs: [{ id: 1 }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
   }
   if (href.startsWith('https://api.themoviedb.org')) {
     return new Response(JSON.stringify({ images: { base_url: 'http://image.tmdb.org' } }), { status: 200 });
@@ -217,6 +232,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Catálogo Vizer': 'catalog',
     'Catálogo Saimo TV': 'catalog',
     'Catálogo AnimesDigital': 'catalog',
+    'Catálogo HQ Now': 'catalog',
     'MixDrop': 'server',
     'Streamtape': 'server',
     'Byse': 'server',
@@ -235,7 +251,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   // responde ok (Encontrei/Vizer/Saimo/AnimesDigital), API+chave (TMDB)
   // idem; servidor de vídeo só com prova de reprodução de título real.
   const provenOnline = new Set([
-    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'TMDB API',
+    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo HQ Now', 'TMDB API',
     'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
     // Servidores individuais provam com título real (Rauls/Duna), não homepage.
     'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara/Lulu)',
@@ -269,6 +285,9 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   }
   // Corpo pequeno (JSON de configuração) não gera métrica de velocidade
   assert.ok(!byName['TMDB API'].speedKbps, 'TMDB (corpo pequeno) não deveria reportar speedKbps');
+  assert.equal(byName['Catálogo HQ Now'].statusCode, 200);
+  assert.match(byName['Catálogo HQ Now'].note, /GraphQL respondeu/);
+  assert.ok(fetchLog.some(u => u.startsWith('https://admin.hq-now.com/graphql')), 'deveria ter probado o GraphQL do HQ Now');
   assert.equal(byName['Streamtape'].url, 'https://streamtape.com');
   assert.equal(byName['Byse'].url, 'https://bysebuho.com');
 });
@@ -292,7 +311,7 @@ test('catálogos carregam stats locais e o Vizer valida a listagem real antes de
   assert.deepEqual(byName['Catálogo Encontrei.me'].catalog, { movies: 44, episodes: 55, series: 66 });
   assert.deepEqual(byName['Catálogo Vizer'].catalog, { movies: 11, episodes: 22, series: 33 });
   // O mock do vizer.date/host devolve HTML de listagem com link /series/online/<slug>-<id>/
-  assert.ok(fetchLog.some(u => u.startsWith('https://www.vizer.city/series/online/')), 'deveria ter probado a listagem do Vizer');
+  assert.ok(fetchLog.some(u => u.startsWith('https://www.vizer.futbol/series/online/')), 'deveria ter probado a listagem do Vizer');
 });
 
 test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os demais', async () => {
@@ -508,5 +527,24 @@ test('Vidara/Lulu: 429 é NAO_CONFIRMADO e não sonda o reserva no mesmo provedo
     );
   } finally {
     streamberryLookupMode = 'ok';
+  }
+});
+
+test('HQ Now: timeout é NAO_CONFIRMADO e erro GraphQL/HTTP é OFFLINE com causa', async () => {
+  try {
+    hqMode = 'timeout';
+    let byName = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+    assert.equal(byName['Catálogo HQ Now'].status, 'NAO_CONFIRMADO');
+    assert.match(byName['Catálogo HQ Now'].note, /inconclusivo/);
+    assert.ok(!byName['Catálogo HQ Now'].error);
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+
+    hqMode = 'error';
+    byName = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+    assert.equal(byName['Catálogo HQ Now'].status, 'OFFLINE');
+    assert.equal(byName['Catálogo HQ Now'].statusCode, 503);
+    assert.match(byName['Catálogo HQ Now'].error, /HTTP 503/);
+  } finally {
+    hqMode = 'ok';
   }
 });

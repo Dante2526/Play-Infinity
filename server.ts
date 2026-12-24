@@ -52,6 +52,7 @@ import tmdbProxyRouter from "./server/routes/tmdbProxy";
 import trailerRouter from "./server/routes/trailerRoutes";
 import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
+import { hqRouter } from "./server/routes/hqRoutes";
 import { startSaimoLiveTokenWatcher } from "./server/services/saimoLiveTokenWatcher";
 import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
 import { startCatalogSyncCron } from "./server/services/catalogueSync";
@@ -520,18 +521,25 @@ process.on("uncaughtException", (err) => {
       req.path === "/download" ||
       req.path.startsWith("/streamtape-stream") ||
       req.path.startsWith("/watch-hls") ||
-      req.path.startsWith("/streamtape-proxy-iframe")
+      req.path.startsWith("/streamtape-proxy-iframe") ||
+      // HQ: página/capa são imagem em sequência (capítulo = dezenas de
+      // páginas + grade de capas) — bucket de streaming, não o de API.
+      req.path.startsWith("/hq/page/") ||
+      req.path.startsWith("/hq/cover/")
     ) {
       return liveStreamLimiter(req, res, next);
     }
-    
+
     // Lookups leves: bucket próprio (não compete com o play).
     if (
       req.path.startsWith("/check-season") ||
       req.path.startsWith("/series-seasons-available") ||
       req.path.startsWith("/series/available-episodes") ||
       req.path.startsWith("/catalog-season") ||
-      req.path.startsWith("/encontrei-lookup")
+      req.path.startsWith("/encontrei-lookup") ||
+      // HQ metadados/ticket: cache+dedupe no servidor; bucket de lookup
+      // (o de scraping, 30/min, estrangularia virar capítulo/buscar).
+      req.path.startsWith("/hq/")
     ) {
       return lookupLimiter(req, res, next);
     }
@@ -632,6 +640,7 @@ app.use(trailerRouter);
 // (proxy assinado para http:// / referer — Mixed Content).
 app.use(externalRouter);
 app.use(saimoLiveRouter);
+app.use(hqRouter);
 
   // Em produção, isso pode ser útil, mas no ambiente DEV rouba os assets do Vite!
   if (process.env.NODE_ENV === "production") {

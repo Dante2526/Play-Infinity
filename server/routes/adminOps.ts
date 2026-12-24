@@ -15,6 +15,7 @@ import { isDelinquentUser } from "../services/dunningWatcher";
 import { listAllReferralCredits, revokeReferralCreditById } from "../services/referralDiscount";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
+import { hqNowService } from "../services/hqNow";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { classifyAndroidJobs, filterVisibleDeployRuns, isAndroidWorkflow, isDeployWorkflow, pickLatestDeployRun } from "../../src/utils/deployRuns";
 
@@ -789,11 +790,14 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     return last;
   };
 
-  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, ...staticResults] = await Promise.all([
+  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, hqResult, ...staticResults] = await Promise.all([
     checkEncontrei(),
     checkVizer(),
     checkSaimo(),
     checkAnidigital(),
+    // HQ Now: probe GraphQL leve/cacheado — ONLINE só com resposta
+    // válida, timeout NAO_CONFIRMADO, erro OFFLINE com causa.
+    hqNowService.probeHealth(freshProbe),
     ...staticTargets.map(async (target) => {
       try {
         const start = Date.now();
@@ -905,7 +909,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     };
   })();
 
-  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, ...staticResults, ...playbackResults];
+  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, hqResult, ...staticResults, ...playbackResults];
   res.json({ success: true, timestamp: Date.now(), results });
 });
 

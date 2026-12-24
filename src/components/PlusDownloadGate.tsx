@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Crown, Download, WifiOff, X } from "lucide-react";
+import { BookOpen, Crown, Download, WifiOff, X } from "lucide-react";
 import { useSubscription } from "../hooks/useSubscription";
 import { auth } from "../services/firebase";
 import { readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
@@ -37,7 +37,7 @@ export interface PlusFeatureGateCopy {
   titlePrefix: string;
   description: React.ReactNode;
   perk: string;
-  icon: "download";
+  icon: "download" | "book";
 }
 
 const DOWNLOAD_COPY: PlusFeatureGateCopy = {
@@ -68,6 +68,8 @@ export function usePlusFeatureGate(
   guard: (action: () => void | Promise<void>) => void;
   decision: DownloadGateDecision;
   gateModal: React.ReactNode;
+  /** Abre o mesmo card quando o servidor nega (403) uma ação já tentada. */
+  openOffer: () => void;
 } {
   const { isPremium, isPlus, isVitalicio, loading } = useSubscription();
   const [showOffer, setShowOffer] = useState(false);
@@ -82,6 +84,7 @@ export function usePlusFeatureGate(
   } | null>(null);
   const decisionRef = useRef<DownloadGateDecision>("pending");
 
+  const openOffer = useCallback(() => setShowOffer(true), []);
   const decision = decideDownloadGate({ loading, isPremium, isPlus, isVitalicio });
   decisionRef.current = decision;
 
@@ -168,7 +171,11 @@ export function usePlusFeatureGate(
             </button>
             <div className="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-500 to-blue-600 p-[2px] mb-4 shadow-lg shadow-purple-500/20">
               <div className="w-full h-full rounded-2xl bg-zinc-900 flex items-center justify-center">
-                <Download className="text-purple-400 w-7 h-7" />
+                {copy.icon === "book" ? (
+                  <BookOpen className="text-purple-400 w-7 h-7" />
+                ) : (
+                  <Download className="text-purple-400 w-7 h-7" />
+                )}
               </div>
             </div>
             <h2 className="text-xl font-black text-white mb-2">
@@ -179,7 +186,11 @@ export function usePlusFeatureGate(
             </h2>
             <p className="text-sm text-zinc-400 leading-relaxed mb-5">{copy.description}</p>
             <div className="flex items-center justify-center gap-2 text-xs text-zinc-400 mb-5">
-              <WifiOff size={14} className="text-emerald-400 shrink-0" />
+              {copy.icon === "book" ? (
+                <Crown size={14} className="text-amber-400 shrink-0" />
+              ) : (
+                <WifiOff size={14} className="text-emerald-400 shrink-0" />
+              )}
               <span>{copy.perk}</span>
             </div>
             <button
@@ -216,7 +227,7 @@ export function usePlusFeatureGate(
     </>
   );
 
-  return { guard, decision, gateModal };
+  return { guard, decision, gateModal, openOffer };
 }
 
 export function useDownloadPlanGate(): {

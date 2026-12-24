@@ -78,7 +78,7 @@ export function loadVizerMovieIds() {
 // center → dog → golf → city em 17/12/2026; lista em vizerDomains.ts)
 //
 // Domínio antigo responde os endpoints AJAX com HTTP 200 + JSON
-// {"redirect": "https://www.vizer.city/..."} (redirect em nível de aplicação)
+// {"redirect": "https://www.vizer.futbol/..."} (redirect em nível de aplicação)
 // e a listagem com redirect HTTP. O vizerFetchJson persegue esse redirect,
 // memoriza o domínio que funcionou no serviço compartilhado e cai para o próximo
 // domínio da lista em caso de timeout/erro — blindando o resolver contra a

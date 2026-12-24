@@ -37,8 +37,8 @@ HEADERS = {
 
 def fetch_player_data(video_id):
     """Pega playerData de um video_id do Vizer."""
-    url = f"https://www.vizer.city/index.php?app=videobox&module=video&controller=view&do=playerData&id={video_id}"
-    req = urllib.request.Request(url, headers={**HEADERS, 'Referer': f'https://www.vizer.city/episodios/online/x-{video_id}/'})
+    url = f"https://www.vizer.futbol/index.php?app=videobox&module=video&controller=view&do=playerData&id={video_id}"
+    req = urllib.request.Request(url, headers={**HEADERS, 'Referer': f'https://www.vizer.futbol/episodios/online/x-{video_id}/'})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             data = json.loads(r.read().decode('utf-8', errors='replace'))

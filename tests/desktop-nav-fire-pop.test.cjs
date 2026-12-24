@@ -20,11 +20,11 @@ test('header desktop usa o mesmo pop de fogo da barra inferior, sem duplicar', (
   assert.match(nav, /setTimeout\(\(\) => setBurstId\(0\), 800\)/);
   assert.match(nav, /aria-hidden="true"/);
   assert.match(nav, /pointer-events-none/);
-  // Os 6 itens do header desktop passam pelo DesktopNavButton.
-  for (const type of ['home', 'movies', 'series', 'live-tv', 'calendar', 'downloads']) {
+  // Os 7 itens do header desktop passam pelo DesktopNavButton.
+  for (const type of ['home', 'movies', 'series', 'live-tv', 'comics', 'calendar', 'downloads']) {
     assert.match(app, new RegExp(`<DesktopNavButton[\\s\\S]{0,200}navigateTo\\(\\{ type: '${type}' \\}\\)`));
   }
-  assert.strictEqual((app.match(/<DesktopNavButton/g) || []).length, 6);
+  assert.strictEqual((app.match(/<DesktopNavButton/g) || []).length, 7);
 });
 
 test('pop de fogo respeita prefers-reduced-motion', () => {

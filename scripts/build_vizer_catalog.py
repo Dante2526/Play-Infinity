@@ -98,7 +98,7 @@ def main():
                     'tmdb_id': tmdb_id,
                     'audio': audio,
                     'servers': servers,
-                    'source_url': f"https://www.vizer.city/episodios/online/{item.get('slug', '')}-{item.get('season', 1)}x{item.get('episode', 1)}-{item.get('original_audio', 'dublado')}-{item['video_id']}/",
+                    'source_url': f"https://www.vizer.futbol/episodios/online/{item.get('slug', '')}-{item.get('season', 1)}x{item.get('episode', 1)}-{item.get('original_audio', 'dublado')}-{item['video_id']}/",
                 })
             
             elif item['type'] == 'movie':
@@ -115,7 +115,7 @@ def main():
                     'tmdb_id': tmdb_id,
                     'audio': audio,
                     'servers': servers,
-                    'source_url': f"https://www.vizer.city/filmes/online/{item.get('slug', '')}-{item.get('original_audio', 'dublado')}-{item['video_id']}/",
+                    'source_url': f"https://www.vizer.futbol/filmes/online/{item.get('slug', '')}-{item.get('original_audio', 'dublado')}-{item['video_id']}/",
                 })
     
     # 4. Lista de series (todas as únicas)
@@ -136,8 +136,8 @@ def main():
     catalog = {
         'metadata': {
             'scraped_at': '2026-09-25',
-            'source': 'vizer.city',
-            'note': 'Catálogo extraído do vizer.city via endpoint /playerData. Inclui todos players (mixdrop, streamtape, byse, doodstream).',
+            'source': 'vizer.futbol',
+            'note': 'Catálogo extraído do vizer.futbol via endpoint /playerData. Inclui todos players (mixdrop, streamtape, byse, doodstream).',
             'stats': stats,
         },
         'series': series,

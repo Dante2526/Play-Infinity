@@ -34,7 +34,7 @@ const CATEGORY_META: Record<string, { title: string; icon: React.ReactNode; hint
   catalog: {
     title: "Catálogos",
     icon: <Database className="w-4 h-4" />,
-    hint: "Fontes de conteúdo (Vizer, Encontrei, Saimo, AnimesDigital) e seus catálogos locais.",
+    hint: "Fontes de conteúdo (Vizer, Encontrei, Saimo, AnimesDigital, HQ Now) e seus catálogos locais.",
   },
   server: {
     title: "Servidores de Vídeo (Upstream)",
@@ -261,7 +261,7 @@ export function AdminHealthMonitor() {
             <h3 className="text-2xl font-bold text-white">Monitor de Saúde dos Domínios</h3>
           </div>
           <p className="text-white/50 text-sm mt-2 ml-12">
-            Verifica em tempo real se os catálogos (Vizer, Encontrei, Saimo, AnimesDigital), os servidores de vídeo individuais (MixDrop, Streamtape, Byse, VIP Player, Watchplayer) e as APIs estão respondendo, a que latência e a que velocidade — atualiza sozinho a cada 60s.
+            Verifica em tempo real se os catálogos (Vizer, Encontrei, Saimo, AnimesDigital, HQ Now), os servidores de vídeo individuais (MixDrop, Streamtape, Byse, VIP Player, Watchplayer) e as APIs estão respondendo, a que latência e a que velocidade — atualiza sozinho a cada 60s.
           </p>
         </div>
 
