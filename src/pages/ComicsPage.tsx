@@ -24,6 +24,7 @@ import {
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../services/firebase";
 import { usePlusFeatureGate } from "../components/PlusDownloadGate";
+import { startTrial } from "../hooks/useSubscription";
 import {
   listHqContinueReading,
   readHqProgress,
@@ -33,9 +34,16 @@ import {
 } from "../services/hqProgress";
 
 type HqId = string | number;
+/** Fonte do item: HQ Now (quadrinhos) ou Jon/MangaLivre (mangás). */
+type HqProvider = "hqnow" | "jon" | "mangalivre";
+type HqKind = "comics" | "manga";
+/** Seção da vitrine: Quadrinhos | Mangás. */
+type HqSection = HqKind;
 
 interface HqItem {
   id: HqId;
+  provider?: HqProvider;
+  kind?: HqKind;
   name: string;
   publisherId?: HqId;
   publisherName?: string | null;
@@ -60,8 +68,19 @@ interface HqHomeResponse {
   stale?: boolean;
 }
 
+/** GET /api/hq/manga/home — fileiras de mangá (sem editoras). */
+interface MangaHomeResponse {
+  success: true;
+  recent: HqItem[];
+  popular: HqItem[];
+  stale?: boolean;
+}
+
 interface HqChapterSummary {
+  /** Quadrinho: id numérico. Mangá: string "jon:..." / "manga:...". */
   id: HqId;
+  provider?: HqProvider;
+  kind?: HqKind;
   name: string;
   number?: string | number;
   readable: boolean;
@@ -71,12 +90,40 @@ interface HqSeries extends HqItem {
   chapters: HqChapterSummary[];
 }
 
+type HqAccessKind =
+  | "plus"
+  | "vitalicio"
+  | "general-trial"
+  | "hq-trial"
+  | "hq-trial-available"
+  | "hq-trial-used"
+  | "general-trial-available"
+  | "trial-exhausted"
+  | "trial-disabled"
+  | "no-doc";
+
+interface HqTrialStatus {
+  trialEnabled: boolean;
+  kind: HqAccessKind | null;
+  allowed: boolean;
+  canActivate: boolean;
+  accessUntil: number | null;
+  activatedNow?: boolean;
+}
+
 interface HqTicketResponse {
   success: true;
   ticket: string;
   expiresAt?: string | number;
+  access?: {
+    kind: HqAccessKind;
+    accessUntil: number | null;
+    activatedNow: boolean;
+  };
   chapter: {
     id: HqId;
+    provider?: HqProvider;
+    kind?: HqKind;
     name: string;
     number?: string | number;
     seriesId: HqId | null;
@@ -94,9 +141,31 @@ interface ReaderSession {
   uid: string | null;
   profileId: string;
   initialPage: number;
+  /** Fim do teste (ms) quando a leitura é temporária; null = Plus/vitalício. */
+  accessUntil: number | null;
+  accessKind: HqAccessKind | null;
+}
+
+function formatRemaining(untilMs: number, nowMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatClock(untilMs: number): string {
+  return new Date(untilMs).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
 type PublisherTab = "marvel" | "dc";
+
+// Ids conhecidos do backend (HQ_PUBLISHERS): a editora busca em paralelo
+// com a home, sem esperar a home responder pra descobrir o id.
+const PUBLISHER_IDS: Record<PublisherTab, number> = { marvel: 3, dc: 1 };
+const PUBLISHER_NAMES: Record<PublisherTab, string> = {
+  marvel: "Marvel Comics",
+  dc: "DC Comics",
+};
 
 interface PublisherState {
   items: HqItem[];
@@ -180,11 +249,16 @@ function dedupeItems(items: HqItem[]): HqItem[] {
   });
 }
 
-function findPublisher(publishers: HqPublisher[], tab: PublisherTab): HqPublisher | undefined {
-  return publishers.find((publisher) => {
-    const name = String(publisher.name || "").toLowerCase();
-    return tab === "marvel" ? name.includes("marvel") : /\bdc\b/.test(name) || name.includes("dc comics");
-  });
+/** Mangá pelo contrato (kind/provider) ou pelo prefixo do id string. */
+function isMangaRef(ref: { id?: HqId; provider?: HqProvider; kind?: HqKind } | null | undefined): boolean {
+  if (!ref) return false;
+  if (ref.kind === "manga" || ref.provider === "mangalivre") return true;
+  const id = String(ref.id ?? "");
+  return id.startsWith("jon:") || id.startsWith("manga:");
+}
+
+function sectionOfId(id: HqId): HqSection {
+  return isMangaRef({ id }) ? "manga" : "comics";
 }
 
 function chapterLabel(chapter: { name?: string; number?: string | number }): string {
@@ -222,7 +296,15 @@ function ErrorBox({ message, onRetry }: { message: string; onRetry: () => void }
   );
 }
 
-function ComicCard({ item, onOpen }: { item: HqItem; onOpen: (item: HqItem) => void }) {
+const ComicCard = React.memo(function ComicCard({
+  item,
+  onOpen,
+  priority = false,
+}: {
+  item: HqItem;
+  onOpen: (item: HqItem) => void;
+  priority?: boolean;
+}) {
   const unavailable = item.available === false;
   return (
     <button
@@ -236,7 +318,9 @@ function ComicCard({ item, onOpen }: { item: HqItem; onOpen: (item: HqItem) => v
           <img
             src={item.coverUrl}
             alt={`Capa de ${item.name}`}
-            loading="lazy"
+            loading={priority ? "eager" : "lazy"}
+            fetchPriority={priority ? "high" : "low"}
+            decoding="async"
             referrerPolicy="no-referrer"
             className={`h-full w-full object-cover transition duration-300 motion-reduce:transition-none group-hover:scale-[1.03] ${unavailable ? "opacity-55 grayscale" : ""}`}
           />
@@ -258,36 +342,41 @@ function ComicCard({ item, onOpen }: { item: HqItem; onOpen: (item: HqItem) => v
       <div className="px-0.5 pt-2">
         <p className="line-clamp-2 min-h-10 text-sm font-bold leading-5 text-white">{item.name}</p>
         <p className="truncate text-xs text-neutral-400">
-          {item.publisherName || "Quadrinhos"}{unavailable ? " · sem leitura no momento" : ""}
+          {item.publisherName || (isMangaRef(item) ? "Mangá" : "Quadrinhos")}{unavailable ? " · sem leitura no momento" : ""}
         </p>
       </div>
     </button>
   );
-}
+});
 
-function ComicRow({
+const ComicRow = React.memo(function ComicRow({
   title,
   items,
   onOpen,
+  priorityCount = 0,
 }: {
   title: string;
   items: HqItem[];
   onOpen: (item: HqItem) => void;
+  priorityCount?: number;
 }) {
   if (items.length === 0) return null;
   return (
     <section aria-label={title} className="mt-9">
       <h2 className="mb-4 text-xl font-black tracking-tight text-white sm:text-2xl">{title}</h2>
       <div className="-mx-4 flex snap-x gap-3 overflow-x-auto px-4 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10">
-        {items.map((item) => (
-          <div key={itemKey(item)} className="w-[31vw] min-w-[104px] max-w-[168px] shrink-0 snap-start sm:w-[168px]">
-            <ComicCard item={item} onOpen={onOpen} />
+        {items.map((item, index) => (
+          <div
+            key={itemKey(item)}
+            className="w-[31vw] min-w-[104px] max-w-[168px] shrink-0 snap-start sm:w-[168px]"
+          >
+            <ComicCard item={item} onOpen={onOpen} priority={index < priorityCount} />
           </div>
         ))}
       </div>
     </section>
   );
-}
+});
 
 function Reader({
   session,
@@ -313,6 +402,14 @@ function Reader({
   );
   const [zoom, setZoom] = useState(1);
   const [pageErrors, setPageErrors] = useState<Record<number, number>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!session.accessUntil) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [session.accessUntil]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -435,7 +532,7 @@ function Reader({
       tabIndex={-1}
       role="dialog"
       aria-modal="true"
-      aria-label={`Lendo ${chapter.seriesName || "Quadrinho"}, ${chapterLabel(chapter)}`}
+      aria-label={`Lendo ${chapter.seriesName || "Leitura"}, ${chapterLabel(chapter)}`}
       className="fixed inset-0 z-[90] flex flex-col bg-black text-white outline-none"
     >
       <header
@@ -455,9 +552,14 @@ function Reader({
           <ArrowLeft className="h-5 w-5" /> <span className="hidden sm:inline">Voltar</span>
         </button>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-black sm:text-base">{chapter.seriesName || "Quadrinho"}</p>
+          <p className="truncate text-sm font-black sm:text-base">{chapter.seriesName || "Leitura"}</p>
           <p className="truncate text-xs text-neutral-400">
             {chapterLabel(chapter)} · página {pageCount ? currentPage + 1 : 0} de {pageCount}
+            {session.accessUntil ? (
+              <span className="font-bold text-amber-300">
+                {" "}· teste: restam {formatRemaining(session.accessUntil, nowMs)}
+              </span>
+            ) : null}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1" aria-label="Zoom do leitor">
@@ -542,7 +644,7 @@ function Reader({
                   <img
                     key={retry}
                     src={retry > 0 ? `${url}${url.includes("?") ? "&" : "?"}retry=${retry}` : url}
-                    alt={`${chapter.seriesName || "Quadrinho"}, ${chapterLabel(chapter)}, página ${index + 1}`}
+                    alt={`${chapter.seriesName || "Leitura"}, ${chapterLabel(chapter)}, página ${index + 1}`}
                     loading={index <= currentPage + 3 ? "eager" : "lazy"}
                     referrerPolicy="no-referrer"
                     draggable={false}
@@ -567,8 +669,8 @@ function Reader({
       >
         <button
           type="button"
-          disabled={!session.ticket.previousChapterId || openingChapter}
-          onClick={() => session.ticket.previousChapterId && onOpenChapter(session.ticket.previousChapterId)}
+          disabled={session.ticket.previousChapterId == null || session.ticket.previousChapterId === "" || openingChapter}
+          onClick={() => session.ticket.previousChapterId != null && session.ticket.previousChapterId !== "" && onOpenChapter(session.ticket.previousChapterId)}
           className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/10 px-3 py-2 text-sm font-bold enabled:hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
         >
           <ChevronLeft className="h-5 w-5" /> Anterior
@@ -578,8 +680,8 @@ function Reader({
         </span>
         <button
           type="button"
-          disabled={!session.ticket.nextChapterId || openingChapter}
-          onClick={() => session.ticket.nextChapterId && onOpenChapter(session.ticket.nextChapterId)}
+          disabled={session.ticket.nextChapterId == null || session.ticket.nextChapterId === "" || openingChapter}
+          onClick={() => session.ticket.nextChapterId != null && session.ticket.nextChapterId !== "" && onOpenChapter(session.ticket.nextChapterId)}
           className="inline-flex min-h-11 items-center gap-1 rounded-full bg-orange-600 px-3 py-2 text-sm font-bold enabled:hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300 cursor-pointer"
         >
           Próximo <ChevronRight className="h-5 w-5" />
@@ -598,13 +700,18 @@ export function ComicsPage({
   isKids: boolean;
   onBack?: () => void;
 }) {
-  const { guard, gateModal, openOffer } = usePlusFeatureGate({
-    ariaLabel: "Leitura de quadrinhos exclusiva do Plano Plus",
-    titlePrefix: "Ler quadrinhos é do",
+  // O card Plus é só a oferta pós-teste/403: clicar em ler NÃO passa
+  // mais por gate local — o servidor decide (Plus/vitalício direto,
+  // teste geral no mesmo relógio, janela HQ única do cliente
+  // existente) e o 403 dele abre este card.
+  const { gateModal, openOffer } = usePlusFeatureGate({
+    ariaLabel: "Leitura de quadrinhos e mangás exclusiva do Plano Plus",
+    titlePrefix: "Ler quadrinhos e mangás é do",
     description: (
       <>
-        A vitrine é para todo mundo conhecer. Para abrir os capítulos e ler aqui no Play Infinity,
-        você precisa do <strong className="text-zinc-200">Plano Plus ou vitalício</strong>.
+        Seu teste de leitura acabou ou já foi usado. Para continuar lendo os capítulos
+        aqui no Play Infinity, você precisa do{" "}
+        <strong className="text-zinc-200">Plano Plus ou vitalício</strong>.
       </>
     ),
     perk: "Plus também libera downloads, um 2º perfil e 2 telas em perfis diferentes",
@@ -612,6 +719,7 @@ export function ComicsPage({
   });
 
   const [uid, setUid] = useState<string | null>(() => auth.currentUser?.uid ?? null);
+  const [section, setSection] = useState<HqSection>("comics");
   const [home, setHome] = useState<HqHomeResponse | null>(null);
   const [homeLoading, setHomeLoading] = useState(true);
   const [homeError, setHomeError] = useState<string | null>(null);
@@ -625,6 +733,15 @@ export function ComicsPage({
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchNonce, setSearchNonce] = useState(0);
+  // Mangás: home e busca próprias (endpoint separado, sem editoras).
+  const [mangaHome, setMangaHome] = useState<MangaHomeResponse | null>(null);
+  const [mangaHomeLoading, setMangaHomeLoading] = useState(false);
+  const [mangaHomeError, setMangaHomeError] = useState<string | null>(null);
+  const [mangaQuery, setMangaQuery] = useState("");
+  const [mangaSearchItems, setMangaSearchItems] = useState<HqItem[] | null>(null);
+  const [mangaSearchLoading, setMangaSearchLoading] = useState(false);
+  const [mangaSearchError, setMangaSearchError] = useState<string | null>(null);
+  const [mangaSearchNonce, setMangaSearchNonce] = useState(0);
   const [selectedSeries, setSelectedSeries] = useState<HqSeries | null>(null);
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -632,15 +749,33 @@ export function ComicsPage({
   const [openingChapter, setOpeningChapter] = useState(false);
   const [readerNotice, setReaderNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<HqProgressStore>({});
+  const [trialStatus, setTrialStatus] = useState<HqTrialStatus | null>(null);
+  const [trialBusy, setTrialBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const trialSeqRef = useRef(0);
 
   const homeSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
+  const mangaHomeSeqRef = useRef(0);
+  const mangaSearchSeqRef = useRef(0);
   const publisherSeqRef = useRef<Record<PublisherTab, number>>({ marvel: 0, dc: 0 });
+  const publisherInflightRef = useRef<Set<PublisherTab>>(new Set());
   const scopeRef = useRef({ uid, profileId });
   const firstScopeRef = useRef(true);
 
   useEffect(() => onAuthStateChanged(auth, (user) => setUid(user?.uid ?? null)), []);
+
+  const switchSection = useCallback((next: HqSection) => {
+    setSection((current) => {
+      if (current !== next) {
+        setSelectedSeries(null);
+        setDetailError(null);
+        setReaderNotice(null);
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (isKids) {
@@ -669,6 +804,92 @@ export function ComicsPage({
     }
   }, [profileId, uid]);
 
+  // Estado do teste vem do servidor (nunca ativa): banner só promete
+  // o que a conta realmente tem. Falha = sem banner; clicar num
+  // capítulo continua decidindo no servidor.
+  const loadTrialStatus = useCallback(async () => {
+    if (isKids) return;
+    const user = auth.currentUser;
+    if (!user) {
+      setTrialStatus(null);
+      return;
+    }
+    const seq = ++trialSeqRef.current;
+    try {
+      const token = await user.getIdToken();
+      const data = await fetchHq<HqTrialStatus & { success: true }>("/api/hq/trial/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (seq !== trialSeqRef.current || auth.currentUser?.uid !== user.uid) return;
+      setTrialStatus(data);
+    } catch {
+      if (seq === trialSeqRef.current) setTrialStatus(null);
+    }
+  }, [isKids]);
+
+  useEffect(() => {
+    setTrialStatus(null);
+    void loadTrialStatus();
+  }, [loadTrialStatus, uid]);
+
+  // Contagem do banner enquanto a janela/teste está ativo.
+  useEffect(() => {
+    if (!trialStatus?.accessUntil) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [trialStatus?.accessUntil]);
+
+  // Janela acabou na vitrine: banner vira "teste usado" sozinho,
+  // sem prometer tempo que não existe mais.
+  useEffect(() => {
+    if (trialStatus?.accessUntil && nowMs >= trialStatus.accessUntil) {
+      void loadTrialStatus();
+    }
+  }, [loadTrialStatus, nowMs, trialStatus?.accessUntil]);
+
+  const activateHqTrial = useCallback(async () => {
+    if (isKids || trialBusy) return;
+    const user = auth.currentUser;
+    if (!user) return;
+    setTrialBusy(true);
+    setReaderNotice(null);
+    try {
+      const token = await user.getIdToken();
+      const data = await fetchHq<HqTrialStatus & { success: true }>("/api/hq/trial/activate", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (auth.currentUser?.uid !== user.uid) return;
+      setTrialStatus(data);
+      if (data.activatedNow && data.accessUntil) {
+        setReaderNotice(`Teste de 30 minutos ativado: leia até às ${formatClock(data.accessUntil)}. Escolha um capítulo!`);
+      }
+    } catch (error) {
+      setReaderNotice(error instanceof Error ? error.message : "Não consegui ativar o teste agora.");
+    } finally {
+      setTrialBusy(false);
+    }
+  }, [isKids, trialBusy]);
+
+  const activateGeneralTrial = useCallback(async () => {
+    if (isKids || trialBusy) return;
+    setTrialBusy(true);
+    setReaderNotice(null);
+    try {
+      // Teste GERAL (o mesmo dos filmes), não janela HQ isolada: os
+      // quadrinhos leem dentro desse relógio.
+      const ok = await startTrial();
+      if (!ok) {
+        setReaderNotice("Não consegui ativar seu teste de 30 minutos agora. Tente de novo em instantes.");
+      }
+      await loadTrialStatus();
+    } finally {
+      setTrialBusy(false);
+    }
+  }, [isKids, loadTrialStatus, trialBusy]);
+
   const loadHome = useCallback(async () => {
     if (isKids) return;
     const seq = ++homeSeqRef.current;
@@ -677,17 +898,13 @@ export function ComicsPage({
     try {
       const data = await fetchHq<HqHomeResponse>("/api/hq/home");
       if (seq !== homeSeqRef.current) return;
-      const publishers = asArray<HqPublisher>(data.publishers);
       setHome({
         success: true,
         recent: dedupeItems(asArray<HqItem>(data.recent)),
         mostViewed: dedupeItems(asArray<HqItem>(data.mostViewed)),
-        publishers,
+        publishers: asArray<HqPublisher>(data.publishers),
         stale: data.stale === true,
       });
-      if (!findPublisher(publishers, "marvel") && findPublisher(publishers, "dc")) {
-        setActiveTab("dc");
-      }
     } catch (error) {
       if (seq !== homeSeqRef.current) return;
       setHomeError(error instanceof Error ? error.message : "Não consegui carregar os quadrinhos agora.");
@@ -700,20 +917,40 @@ export function ComicsPage({
     void loadHome();
   }, [loadHome]);
 
-  const loadPublisher = useCallback(async (tab: PublisherTab, append: boolean) => {
-    if (isKids || !home) return;
-    const publisher = findPublisher(home.publishers, tab);
-    if (!publisher) {
-      setPublisherStates((current) => ({
-        ...current,
-        [tab]: { ...emptyPublisherState(), loaded: true },
-      }));
-      return;
+  const loadMangaHome = useCallback(async () => {
+    if (isKids) return;
+    const seq = ++mangaHomeSeqRef.current;
+    setMangaHomeLoading(true);
+    setMangaHomeError(null);
+    try {
+      const data = await fetchHq<MangaHomeResponse>("/api/hq/manga/home");
+      if (seq !== mangaHomeSeqRef.current) return;
+      setMangaHome({
+        success: true,
+        recent: dedupeItems(asArray<HqItem>(data.recent)),
+        popular: dedupeItems(asArray<HqItem>(data.popular)),
+        stale: data.stale === true,
+      });
+    } catch (error) {
+      if (seq !== mangaHomeSeqRef.current) return;
+      setMangaHomeError(error instanceof Error ? error.message : "Não consegui carregar os mangás agora.");
+    } finally {
+      if (seq === mangaHomeSeqRef.current) setMangaHomeLoading(false);
     }
+  }, [isKids]);
+
+  useEffect(() => {
+    if (isKids || section !== "manga" || mangaHome || mangaHomeLoading || mangaHomeError) return;
+    void loadMangaHome();
+  }, [isKids, loadMangaHome, mangaHome, mangaHomeError, mangaHomeLoading, section]);
+
+  const loadPublisher = useCallback(async (tab: PublisherTab, append: boolean) => {
+    if (isKids || publisherInflightRef.current.has(tab)) return;
     const current = publisherStates[tab];
     if (append && (current.loading || current.loadingMore || current.items.length >= current.total)) return;
     const offset = append ? current.items.length : 0;
     const seq = ++publisherSeqRef.current[tab];
+    publisherInflightRef.current.add(tab);
     setPublisherStates((state) => ({
       ...state,
       [tab]: {
@@ -725,7 +962,7 @@ export function ComicsPage({
     }));
     try {
       const data = await fetchHq<{ success: true; publisher: HqPublisher; items: HqItem[]; total: number }>(
-        `/api/hq/publisher/${encodeURIComponent(String(publisher.id))}?offset=${offset}&limit=${PAGE_LIMIT}`,
+        `/api/hq/publisher/${PUBLISHER_IDS[tab]}?offset=${offset}&limit=${PAGE_LIMIT}`,
       );
       if (seq !== publisherSeqRef.current[tab]) return;
       const incoming = asArray<HqItem>(data.items);
@@ -752,16 +989,20 @@ export function ComicsPage({
           error: error instanceof Error ? error.message : "Não consegui carregar esta editora agora.",
         },
       }));
+    } finally {
+      publisherInflightRef.current.delete(tab);
     }
-  }, [home, isKids, publisherStates]);
+  }, [isKids, publisherStates]);
 
+  // Editora ativa em paralelo com a home (ids conhecidos 3/1): a grade
+  // Marvel não espera mais a home responder pra começar a buscar.
   useEffect(() => {
-    if (!home || publisherStates[activeTab].loaded || publisherStates[activeTab].loading) return;
+    if (isKids || section !== "comics" || publisherStates[activeTab].loaded || publisherStates[activeTab].loading) return;
     void loadPublisher(activeTab, false);
-  }, [activeTab, home, loadPublisher, publisherStates]);
+  }, [activeTab, isKids, loadPublisher, publisherStates, section]);
 
   useEffect(() => {
-    if (isKids) return;
+    if (isKids || section !== "comics") return;
     const term = query.trim();
     const seq = ++searchSeqRef.current;
     if (term.length < 2) {
@@ -788,7 +1029,37 @@ export function ComicsPage({
       }
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [isKids, query, searchNonce]);
+  }, [isKids, query, searchNonce, section]);
+
+  useEffect(() => {
+    if (isKids || section !== "manga") return;
+    const term = mangaQuery.trim();
+    const seq = ++mangaSearchSeqRef.current;
+    if (term.length < 2) {
+      setMangaSearchItems(null);
+      setMangaSearchLoading(false);
+      setMangaSearchError(null);
+      return;
+    }
+    setMangaSearchLoading(true);
+    setMangaSearchError(null);
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await fetchHq<{ success: true; items: HqItem[] }>(
+          `/api/hq/manga/search?q=${encodeURIComponent(term)}`,
+        );
+        if (seq !== mangaSearchSeqRef.current) return;
+        setMangaSearchItems(dedupeItems(asArray<HqItem>(data.items)));
+      } catch (error) {
+        if (seq !== mangaSearchSeqRef.current) return;
+        setMangaSearchItems([]);
+        setMangaSearchError(error instanceof Error ? error.message : "Não consegui buscar mangás agora.");
+      } finally {
+        if (seq === mangaSearchSeqRef.current) setMangaSearchLoading(false);
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [isKids, mangaQuery, mangaSearchNonce, section]);
 
   const openSeries = useCallback(async (item: HqItem) => {
     if (isKids) return;
@@ -859,7 +1130,7 @@ export function ComicsPage({
         stored = {};
       }
       const seriesId = data.chapter.seriesId ?? fallback?.seriesId ?? data.chapter.id;
-      const seriesName = data.chapter.seriesName || fallback?.seriesName || "Quadrinho";
+      const seriesName = data.chapter.seriesName || fallback?.seriesName || "Leitura";
       const saved = stored[String(seriesId)];
       const initialPage = saved?.chapterId === String(data.chapter.id) && !saved.completed
         ? saved.page
@@ -871,13 +1142,29 @@ export function ComicsPage({
         uid: capturedUid,
         profileId: capturedProfileId,
         initialPage,
+        accessUntil: data.access?.accessUntil ?? null,
+        accessKind: data.access?.kind ?? null,
       });
+      if (data.access?.activatedNow && data.access.accessUntil) {
+        setReaderNotice(
+          `Teste de 30 minutos ativado: leia até às ${formatClock(data.access.accessUntil)}. Depois, a leitura é do Plano Plus ou vitalício.`,
+        );
+      }
+      void loadTrialStatus();
     } catch (error) {
       if (error instanceof HqApiError && error.status === 403) {
-        // O servidor é a autoridade final do plano: mesmo com o gate
-        // local liberado, um 403 abre o mesmo card Plus.
-        openOffer();
-        setReaderNotice("A leitura deste capítulo é exclusiva do Plano Plus ou vitalício.");
+        // Servidor negou (teste usado/expirado/desligado): leitor
+        // fecha e o card Plus pergunta se quer assinar. Pessoa nova
+        // com teste geral disponível não vê card Plus: o banner
+        // oferece ativar o teste geral, sem janela HQ isolada.
+        setReader(null);
+        void loadTrialStatus();
+        if (error.code === "HQ_GENERAL_TRIAL_AVAILABLE") {
+          setReaderNotice(error.message);
+        } else {
+          openOffer();
+          setReaderNotice(error.message || "A leitura deste capítulo é exclusiva do Plano Plus ou vitalício.");
+        }
       } else if (error instanceof HqApiError && error.status === 401) {
         setReaderNotice("Sua sessão expirou ou você não está logado. Entre de novo para ler.");
       } else if (error instanceof HqApiError && error.status === 404) {
@@ -890,12 +1177,40 @@ export function ComicsPage({
     } finally {
       setOpeningChapter(false);
     }
-  }, [isKids, openOffer, openingChapter, profileId]);
+  }, [isKids, loadTrialStatus, openOffer, openingChapter, profileId]);
 
   const openChapter = useCallback((chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string }) => {
     if (isKids) return;
-    guard(() => requestChapter(chapterId, coverUrl, fallback));
-  }, [guard, isKids, requestChapter]);
+    // Sem gate local: clicar em ler é o gatilho — o servidor libera
+    // Plus/teste geral, ativa a janela única do cliente existente ou
+    // responde 403 (card Plus). Kids nunca chega aqui.
+    void requestChapter(chapterId, coverUrl, fallback);
+  }, [isKids, requestChapter]);
+
+  // Fim da janela/teste com o leitor aberto: fecha na hora (ticket
+  // também vence no servidor) e o card Plus pergunta se quer assinar.
+  const readerAccessUntil = reader?.accessUntil ?? null;
+  const readerAccessKind = reader?.accessKind ?? null;
+  useEffect(() => {
+    if (!readerAccessUntil) return;
+    const delay = readerAccessUntil - Date.now();
+    const expire = () => {
+      setReader(null);
+      openOffer();
+      setReaderNotice(
+        readerAccessKind === "general-trial"
+          ? "Seu teste grátis de 30 minutos acabou. Para continuar lendo, assine o Plano Plus ou vitalício."
+          : "Seu teste de 30 minutos de leitura acabou. Para continuar lendo, assine o Plano Plus ou vitalício.",
+      );
+      void loadTrialStatus();
+    };
+    if (delay <= 0) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(expire, delay);
+    return () => window.clearTimeout(timer);
+  }, [loadTrialStatus, openOffer, readerAccessKind, readerAccessUntil]);
 
   const saveReaderProgress = useCallback((page: number, pageCount: number) => {
     if (!reader || pageCount <= 0) return;
@@ -903,7 +1218,7 @@ export function ComicsPage({
     const { chapter } = reader.ticket;
     const entry: HqProgressEntry = {
       seriesId: String(chapter.seriesId),
-      seriesName: chapter.seriesName || "Quadrinho",
+      seriesName: chapter.seriesName || "Leitura",
       coverUrl: reader.coverUrl,
       chapterId: String(chapter.id),
       chapterName: chapterLabel(chapter),
@@ -920,10 +1235,24 @@ export function ComicsPage({
     }
   }, [profileId, reader, uid]);
 
-  const continueReading = useMemo(() => listHqContinueReading(progress), [progress]);
+  const continueReading = useMemo(
+    () => listHqContinueReading(progress).filter((entry) => sectionOfId(entry.seriesId) === section),
+    [progress, section],
+  );
   const publisherState = publisherStates[activeTab];
-  const activePublisher = home ? findPublisher(home.publishers, activeTab) : undefined;
-  const searching = query.trim().length >= 2;
+  const activePublisher: HqPublisher = {
+    id: PUBLISHER_IDS[activeTab],
+    name: PUBLISHER_NAMES[activeTab],
+  };
+  const searching = section === "manga" ? mangaQuery.trim().length >= 2 : query.trim().length >= 2;
+  const isMangaSection = section === "manga";
+  const activeQuery = isMangaSection ? mangaQuery : query;
+  const setActiveQuery = isMangaSection ? setMangaQuery : setQuery;
+  const activeSearchItems = isMangaSection ? mangaSearchItems : searchItems;
+  const activeSearchLoading = isMangaSection ? mangaSearchLoading : searchLoading;
+  const activeSearchError = isMangaSection ? mangaSearchError : searchError;
+  const retryActiveSearch = () =>
+    isMangaSection ? setMangaSearchNonce((v) => v + 1) : setSearchNonce((v) => v + 1);
 
   // Defesa em profundidade: App esconde/redirect, mas a página em si
   // nunca busca nem mostra HQ no perfil Kids.
@@ -938,6 +1267,73 @@ export function ComicsPage({
       }}
     >
       <div className="mx-auto w-full max-w-7xl">
+        {trialStatus && trialStatus.kind !== "plus" && trialStatus.kind !== "vitalicio" && (
+          <section
+            aria-label="Teste de leitura de quadrinhos e mangás"
+            className="mb-8 flex flex-col gap-3 rounded-3xl border border-purple-500/30 bg-purple-500/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <p className="text-sm leading-relaxed text-purple-100">
+              {trialStatus.kind === "hq-trial-available" && (
+                <>Você pode <strong>testar a leitura por 30 minutos, uma vez</strong>. O teste
+                começa ao tocar em Quero ver ou ao abrir um capítulo.</>
+              )}
+              {(trialStatus.kind === "hq-trial" || trialStatus.kind === "general-trial") &&
+                trialStatus.accessUntil && (
+                  <>Teste ativo até às <strong>{formatClock(trialStatus.accessUntil)}</strong> —
+                  restam <strong>{formatRemaining(trialStatus.accessUntil, nowMs)}</strong>.
+                  Escolha um capítulo e boa leitura!</>
+                )}
+              {trialStatus.kind === "general-trial-available" && (
+                <>Você ainda tem seu <strong>teste grátis de 30 minutos</strong>: ative ele e leia
+                os quadrinhos dentro do mesmo teste.</>
+              )}
+              {(trialStatus.kind === "hq-trial-used" || trialStatus.kind === "trial-exhausted") && (
+                <>Seu teste de leitura já foi usado. A leitura dos capítulos é do{" "}
+                <strong>Plano Plus ou vitalício</strong>.</>
+              )}
+              {trialStatus.kind === "trial-disabled" && (
+                <>O teste de leitura está <strong>desligado no momento</strong>. A leitura é
+                do Plano Plus ou vitalício.</>
+              )}
+              {trialStatus.kind === "no-doc" && (
+                <>A leitura dos capítulos é do <strong>Plano Plus ou vitalício</strong>.</>
+              )}
+            </p>
+            {trialStatus.kind === "hq-trial-available" && (
+              <button
+                type="button"
+                disabled={trialBusy}
+                onClick={() => void activateHqTrial()}
+                className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-full bg-purple-600 px-6 py-3 text-sm font-black text-white transition hover:bg-purple-500 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-300 cursor-pointer"
+              >
+                {trialBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <BookOpen className="h-4 w-4" />}
+                Quero ver — testar 30 minutos
+              </button>
+            )}
+            {trialStatus.kind === "general-trial-available" && (
+              <button
+                type="button"
+                disabled={trialBusy}
+                onClick={() => void activateGeneralTrial()}
+                className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-full bg-purple-600 px-6 py-3 text-sm font-black text-white transition hover:bg-purple-500 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-300 cursor-pointer"
+              >
+                {trialBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <BookOpen className="h-4 w-4" />}
+                Ativar teste de 30 minutos
+              </button>
+            )}
+            {(trialStatus.kind === "hq-trial-used" ||
+              trialStatus.kind === "trial-exhausted" ||
+              trialStatus.kind === "trial-disabled") && (
+              <button
+                type="button"
+                onClick={openOffer}
+                className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-black text-black transition hover:bg-neutral-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-300 cursor-pointer"
+              >
+                <Crown className="h-4 w-4" /> Conhecer o Plus
+              </button>
+            )}
+          </section>
+        )}
         {selectedSeries ? (
           <section aria-label={`Detalhes de ${selectedSeries.name}`}>
             <button
@@ -945,7 +1341,7 @@ export function ComicsPage({
               onClick={() => setSelectedSeries(null)}
               className="mb-6 inline-flex min-h-11 items-center gap-2 rounded-full bg-white/10 px-4 py-2.5 text-sm font-bold hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
             >
-              <ArrowLeft className="h-5 w-5" /> Voltar aos quadrinhos
+              <ArrowLeft className="h-5 w-5" /> {isMangaRef(selectedSeries) ? "Voltar aos mangás" : "Voltar aos quadrinhos"}
             </button>
 
             <div className="flex flex-col gap-6 sm:flex-row sm:gap-8">
@@ -960,7 +1356,7 @@ export function ComicsPage({
               </div>
               <div className="min-w-0 flex-1 text-center sm:text-left">
                 <p className="text-xs font-black uppercase tracking-[0.2em] text-orange-400">
-                  {selectedSeries.publisherName || "Quadrinhos"}
+                  {selectedSeries.publisherName || (isMangaRef(selectedSeries) ? "Mangá" : "Quadrinhos")}
                 </p>
                 <h1 className="mt-2 break-words text-3xl font-black tracking-tight sm:text-5xl">{selectedSeries.name}</h1>
                 {typeof selectedSeries.status === "string" && selectedSeries.status.trim() && (
@@ -974,7 +1370,7 @@ export function ComicsPage({
                   <p className="mt-5 text-sm text-neutral-500">Sinopse não informada para esta série.</p>
                 )}
                 <div className="mt-6 inline-flex items-center gap-2 rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-sm font-bold text-purple-200">
-                  <Crown className="h-4 w-4" /> Leitura exclusiva Plus/vitalício
+                  <Crown className="h-4 w-4" /> Leitura Plus/vitalício — ou no teste de 30 minutos
                 </div>
                 {selectedSeries.available === false && (
                   <div role="status" className="mt-5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-left text-sm text-amber-100">
@@ -1036,27 +1432,47 @@ export function ComicsPage({
                   <span className="rounded-2xl border border-purple-500/30 bg-purple-500/15 p-2.5 text-purple-300">
                     <BookOpen className="h-6 w-6" />
                   </span>
-                  <h1 className="text-3xl font-black uppercase tracking-tighter sm:text-5xl">Quadrinhos</h1>
+                  <h1 className="text-3xl font-black uppercase tracking-tighter sm:text-5xl">
+                    {isMangaSection ? "Mangás" : "Quadrinhos"}
+                  </h1>
                 </div>
                 <p className="mt-3 max-w-2xl text-sm leading-relaxed text-neutral-400 sm:text-base">
-                  Explore Marvel e DC. A vitrine é aberta para todos os planos; a leitura dos capítulos é exclusiva do Plus/vitalício.
+                  {isMangaSection
+                    ? "Explore os mangás em atualização e os mais populares. A vitrine é aberta para todos os planos; a leitura é do Plus/vitalício, de quem está no teste grátis de 30 minutos e do cliente que ativar seu teste único de leitura."
+                    : "Explore Marvel e DC. A vitrine é aberta para todos os planos; a leitura é do Plus/vitalício, de quem está no teste grátis de 30 minutos e do cliente que ativar seu teste único de leitura."}
                 </p>
+                <div role="tablist" aria-label="Seção de leitura" className="mt-5 inline-flex rounded-full border border-white/10 bg-white/5 p-1">
+                  {([["comics", "Quadrinhos"], ["manga", "Mangás"]] as Array<[HqSection, string]>).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      role="tab"
+                      aria-selected={section === value}
+                      onClick={() => switchSection(value)}
+                      className={`min-h-11 rounded-full px-5 py-2 text-sm font-black transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer ${
+                        section === value ? "bg-orange-600 text-white" : "text-neutral-300 hover:bg-white/10 hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <label className="relative block w-full md:max-w-sm">
-                <span className="sr-only">Buscar quadrinhos</span>
+                <span className="sr-only">{isMangaSection ? "Buscar mangás" : "Buscar quadrinhos"}</span>
                 <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-neutral-500" />
                 <input
                   type="search"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Buscar série ou personagem…"
+                  value={activeQuery}
+                  onChange={(event) => setActiveQuery(event.target.value)}
+                  placeholder={isMangaSection ? "Buscar mangá…" : "Buscar série ou personagem…"}
                   className="min-h-12 w-full rounded-full border border-white/10 bg-white/5 py-3 pl-12 pr-11 text-base text-white outline-none placeholder:text-neutral-500 focus:border-orange-500/60 focus:ring-2 focus:ring-orange-500/30"
                 />
-                {query && (
+                {activeQuery && (
                   <button
                     type="button"
                     aria-label="Limpar busca"
-                    onClick={() => setQuery("")}
+                    onClick={() => setActiveQuery("")}
                     className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-2 text-neutral-400 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
                   >
                     <X className="h-4 w-4" />
@@ -1065,7 +1481,7 @@ export function ComicsPage({
               </label>
             </header>
 
-            {home?.stale && !searching && (
+            {(isMangaSection ? mangaHome?.stale : home?.stale) && !searching && (
               <p role="status" className="mt-5 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100/90">
                 Catálogo exibido da última atualização conhecida; alguns títulos podem ter mudado.
               </p>
@@ -1088,26 +1504,26 @@ export function ComicsPage({
 
             {searching ? (
               <section aria-label="Resultados da busca" className="mt-9">
-                <h2 className="mb-4 text-xl font-black sm:text-2xl">Resultados para “{query.trim()}”</h2>
-                {searchLoading ? (
+                <h2 className="mb-4 text-xl font-black sm:text-2xl">Resultados para “{activeQuery.trim()}”</h2>
+                {activeSearchLoading ? (
                   <SkeletonCards />
-                ) : searchError ? (
-                  <ErrorBox message={searchError} onRetry={() => setSearchNonce((value) => value + 1)} />
-                ) : searchItems && searchItems.length > 0 ? (
+                ) : activeSearchError ? (
+                  <ErrorBox message={activeSearchError} onRetry={retryActiveSearch} />
+                ) : activeSearchItems && activeSearchItems.length > 0 ? (
                   <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6">
-                    {searchItems.map((item) => <div key={itemKey(item)}><ComicCard item={item} onOpen={openSeries} /></div>)}
+                    {activeSearchItems.map((item, index) => (
+                      <div key={itemKey(item)} className="[content-visibility:auto] [contain-intrinsic-size:auto_300px]">
+                        <ComicCard item={item} onOpen={openSeries} priority={index < 6} />
+                      </div>
+                    ))}
                   </div>
                 ) : (
                   <div className="rounded-3xl border border-white/10 bg-white/5 px-5 py-10 text-center text-sm text-neutral-400">
-                    Nenhum quadrinho encontrado para essa busca.
+                    {isMangaSection ? "Nenhum mangá encontrado para essa busca." : "Nenhum quadrinho encontrado para essa busca."}
                   </div>
                 )}
               </section>
-            ) : homeLoading && !home ? (
-              <div className="mt-9"><SkeletonCards /></div>
-            ) : homeError && !home ? (
-              <div className="mt-9"><ErrorBox message={homeError} onRetry={() => void loadHome()} /></div>
-            ) : home ? (
+            ) : (
               <>
                 {continueReading.length > 0 && (
                   <section aria-label="Continuar lendo" className="mt-9">
@@ -1147,8 +1563,34 @@ export function ComicsPage({
                   </section>
                 )}
 
-                <ComicRow title="Novidades" items={home.recent} onOpen={openSeries} />
-                <ComicRow title="Mais lidos" items={home.mostViewed} onOpen={openSeries} />
+                {isMangaSection ? (
+                  mangaHomeLoading && !mangaHome ? (
+                    <div className="mt-9"><SkeletonCards /></div>
+                  ) : mangaHomeError && !mangaHome ? (
+                    <div className="mt-9"><ErrorBox message={mangaHomeError} onRetry={() => void loadMangaHome()} /></div>
+                  ) : mangaHome ? (
+                    <>
+                      <ComicRow title="Recentes" items={mangaHome.recent} onOpen={openSeries} priorityCount={6} />
+                      <ComicRow title="Populares" items={mangaHome.popular} onOpen={openSeries} />
+                      {mangaHome.recent.length === 0 && mangaHome.popular.length === 0 && (
+                        <div className="mt-9 rounded-3xl border border-white/10 bg-white/5 px-5 py-10 text-center text-sm text-neutral-400">
+                          Nenhum mangá disponível no catálogo agora.
+                        </div>
+                      )}
+                    </>
+                  ) : null
+                ) : (
+                  <>
+                {homeLoading && !home ? (
+                  <div className="mt-9"><SkeletonCards /></div>
+                ) : homeError && !home ? (
+                  <div className="mt-9"><ErrorBox message={homeError} onRetry={() => void loadHome()} /></div>
+                ) : home ? (
+                  <>
+                    <ComicRow title="Novidades" items={home.recent} onOpen={openSeries} priorityCount={6} />
+                    <ComicRow title="Mais lidos" items={home.mostViewed} onOpen={openSeries} />
+                  </>
+                ) : null}
 
                 <section aria-label="Quadrinhos por editora" className="mt-11">
                   <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -1171,14 +1613,10 @@ export function ComicsPage({
                     </div>
                   </div>
 
-                  {!activePublisher ? (
-                    <div className="rounded-3xl border border-white/10 bg-white/5 px-5 py-10 text-center text-sm text-neutral-400">
-                      Catálogo {activeTab === "marvel" ? "Marvel" : "DC"} indisponível no momento.
-                    </div>
-                  ) : publisherState.loading && publisherState.items.length === 0 ? (
-                    <SkeletonCards />
-                  ) : publisherState.error && publisherState.items.length === 0 ? (
+                  {publisherState.error && publisherState.items.length === 0 ? (
                     <ErrorBox message={publisherState.error} onRetry={() => void loadPublisher(activeTab, false)} />
+                  ) : (!publisherState.loaded || publisherState.loading) && publisherState.items.length === 0 ? (
+                    <SkeletonCards />
                   ) : publisherState.items.length === 0 ? (
                     <div className="rounded-3xl border border-white/10 bg-white/5 px-5 py-10 text-center text-sm text-neutral-400">
                       Nenhuma série {activePublisher.name} disponível agora.
@@ -1186,7 +1624,11 @@ export function ComicsPage({
                   ) : (
                     <>
                       <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6">
-                        {publisherState.items.map((item) => <div key={itemKey(item)}><ComicCard item={item} onOpen={openSeries} /></div>)}
+                        {publisherState.items.map((item, index) => (
+                          <div key={itemKey(item)} className="[content-visibility:auto] [contain-intrinsic-size:auto_300px]">
+                            <ComicCard item={item} onOpen={openSeries} priority={index < 3} />
+                          </div>
+                        ))}
                       </div>
                       {publisherState.error && (
                         <p role="alert" className="mt-5 rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-100">
@@ -1210,13 +1652,15 @@ export function ComicsPage({
                   )}
                 </section>
 
-                {home.recent.length === 0 && home.mostViewed.length === 0 && home.publishers.length === 0 && (
+                {home && home.recent.length === 0 && home.mostViewed.length === 0 && publisherState.loaded && publisherState.items.length === 0 && (
                   <div className="mt-9 rounded-3xl border border-white/10 bg-white/5 px-5 py-10 text-center text-sm text-neutral-400">
                     Nenhum quadrinho disponível no catálogo agora.
                   </div>
                 )}
+                  </>
+                )}
               </>
-            ) : null}
+            )}
 
             {onBack && (
               <button

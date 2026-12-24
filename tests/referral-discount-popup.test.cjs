@@ -231,17 +231,32 @@ test('valores cheios por plano/método e teto mínimo da cobrança', () => {
   assert.deepEqual(RD.computeDiscountedValue(2.5), { discountedValue: 1, discount: 1.5 });
 });
 
-test('pop-ups: indicação ligada por padrão, exemplos desligados, fechar some na sessão', () => {
+test('pop-ups: indicação e quadrinhos ligados por padrão, exemplos desligados, fechar some na sessão', () => {
   const defaults = POP.mergeAppPopupsConfig(null);
   assert.equal(defaults.find((p) => p.id === 'indicacao').enabled, true);
-  assert.equal(defaults.filter((p) => p.enabled).length, 1);
-  assert.ok(defaults.length >= 5);
+  const quadrinhos = defaults.find((p) => p.id === 'quadrinhos');
+  assert.equal(quadrinhos.template, 'comics');
+  assert.equal(quadrinhos.enabled, true);
+  assert.equal(quadrinhos.ctaLabel, 'Quero ver');
+  assert.match(quadrinhos.title, /Quadrinhos/);
+  assert.match(quadrinhos.body, /testar a leitura por 30 minutos, uma vez/, 'popup menciona o teste de 30 min');
+  assert.match(quadrinhos.body, /teste começa ao tocar em Quero ver/, 'clique que ativa é avisado');
+  assert.match(quadrinhos.body, /Plano Plus/);
+  assert.match(quadrinhos.body, /R\$ 17\/mês/);
+  assert.deepEqual(defaults.filter((p) => p.enabled).map((p) => p.id), ['indicacao', 'quadrinhos']);
+  assert.ok(defaults.length >= 6);
+
+  // Config antiga salva sem o quadrinhos: ele entra pelo padrão ligado.
+  const oldSaved = POP.mergeAppPopupsConfig({ popups: [{ id: 'indicacao', enabled: true }] });
+  assert.equal(oldSaved.find((p) => p.id === 'quadrinhos').enabled, true);
 
   const merged = POP.mergeAppPopupsConfig({ popups: [
     { id: 'indicacao', enabled: false, title: '  ', body: 'Texto novo', ctaLabel: 'Copiar', updatedAt: '2026-12-18T00:00:00Z' },
+    { id: 'quadrinhos', enabled: false },
     { id: 'manutencao', enabled: true, title: 'Manutenção domingo', body: 'Das 2h às 4h', ctaLabel: 'Ok' },
     { id: 'desconhecido', enabled: true },
   ] });
+  assert.equal(merged.find((p) => p.id === 'quadrinhos').enabled, false, 'admin desliga o quadrinhos');
   assert.equal(merged.find((p) => p.id === 'indicacao').enabled, false);
   assert.equal(merged.find((p) => p.id === 'indicacao').body, 'Texto novo');
   assert.match(merged.find((p) => p.id === 'indicacao').title, /R\$ 2/);
@@ -264,8 +279,14 @@ test('fiação: pagamento concede, webhook revoga, checkout aplica, admin lista,
   const adminOps = read('server/routes/adminOps.ts');
   assert.match(adminOps, /\/referral-credits/);
   assert.match(read('src/App.tsx'), /<AppPopup/);
+  assert.match(read('src/App.tsx'), /onOpenComics=\{\(\) => navigateTo\(\{ type: 'comics' \}\)\}/, 'App passa onOpenComics navegando pra HQ');
   assert.match(read('src/pages/AdminPage.tsx'), /AdminPopupsReferrals/);
+  assert.match(read('src/components/admin/AdminPopupsReferrals.tsx'), /popup\.template === "comics" \? "Quadrinhos/, 'label do quadrinhos no admin');
   const popup = read('src/components/AppPopup.tsx');
   assert.match(popup, /buildReferralLink/);
   assert.match(popup, /sessionStorage\.setItem\(popupDismissKey/);
+  assert.match(popup, /current\.template === "comics"/);
+  assert.match(popup, /isComics \? BookOpen/, 'ícone BookOpen no popup de HQ');
+  assert.match(popup, /onClick=\{\(\) => void openComics\(\)\}/, 'CTA do HQ navega');
+  assert.match(popup, /isReferral \|\| isComics \? "Agora não"/, 'secundário Agora não');
 });

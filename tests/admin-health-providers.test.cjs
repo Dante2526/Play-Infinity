@@ -233,6 +233,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Catálogo Saimo TV': 'catalog',
     'Catálogo AnimesDigital': 'catalog',
     'Catálogo HQ Now': 'catalog',
+    'Fonte Jon': 'catalog',
+    'Fonte MangaLivre': 'catalog',
     'MixDrop': 'server',
     'Streamtape': 'server',
     'Byse': 'server',
@@ -258,7 +260,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   ]);
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
-    const want = provenOnline.has(name) ? 'ONLINE' : 'NAO_CONFIRMADO';
+    // Jon/MangaLivre sem mock neste cenário: OFFLINE honesto com causa.
+    const want = provenOnline.has(name) ? 'ONLINE' : (name.startsWith('Fonte ') ? 'OFFLINE' : 'NAO_CONFIRMADO');
     assert.equal(byName[name].status, want, `${name} deveria estar ${want}`);
     if (want === 'NAO_CONFIRMADO') {
       assert.ok(byName[name].note, `${name} NAO_CONFIRMADO deveria explicar a falta de prova`);

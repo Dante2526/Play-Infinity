@@ -1,6 +1,7 @@
 /**
- * HQ frontend MVP: contrato com /api/hq/*, gate Plus/vitalício,
- * Kids fora, progresso escopado por uid+perfil e leitor.
+ * HQ frontend: contrato com /api/hq/*, trial de 30 min (banner,
+ * ativação, contagem, expiração fecha leitor + card Plus), Kids
+ * fora, progresso escopado por uid+perfil e leitor.
  * Progresso é simulado de verdade (helper puro via esbuild);
  * o resto é trava estática do contrato combinado com o backend.
  */
@@ -83,7 +84,7 @@ test('progresso: continuar lendo ordena, exclui concluído e clampa página', as
 test('contrato: endpoints HQ, debounce, paginação e stale', () => {
   const page = read('src/pages/ComicsPage.tsx');
   assert.match(page, /fetchHq<HqHomeResponse>\("\/api\/hq\/home"\)/);
-  assert.match(page, /\/api\/hq\/publisher\/\$\{encodeURIComponent\(String\(publisher\.id\)\)\}\?offset=\$\{offset\}&limit=\$\{PAGE_LIMIT\}/);
+  assert.match(page, /\/api\/hq\/publisher\/\$\{PUBLISHER_IDS\[tab\]\}\?offset=\$\{offset\}&limit=\$\{PAGE_LIMIT\}/);
   assert.match(page, /\/api\/hq\/search\?q=\$\{encodeURIComponent\(term\)\}/);
   assert.match(page, /\/api\/hq\/series\/\$\{encodeURIComponent\(String\(item\.id\)\)\}/);
   assert.match(page, /\/api\/hq\/chapter\/\$\{encodeURIComponent\(String\(chapterId\)\)\}\/ticket/);
@@ -97,15 +98,17 @@ test('contrato: endpoints HQ, debounce, paginação e stale', () => {
   assert.match(page, /Tentar de novo/, 'erro com retry');
 });
 
-test('gate: leitura só via usePlusFeatureGate + ticket Bearer; 403 abre card Plus', () => {
+test('gate: clique em ler vai ao servidor (sem gate local); 403 fecha leitor e abre card Plus', () => {
   const page = read('src/pages/ComicsPage.tsx');
   assert.match(page, /usePlusFeatureGate\(\{/);
   assert.match(page, /icon: "book"/);
-  assert.match(page, /guard\(\(\) => requestChapter\(chapterId, coverUrl, fallback\)\)/, 'clique passa pelo gate');
+  assert.doesNotMatch(page, /guard\(\(\) => requestChapter/, 'gate local não bloqueia o clique: servidor decide/teste ativa');
+  assert.match(page, /void requestChapter\(chapterId, coverUrl, fallback\)/, 'clique em ler pede ticket direto');
   assert.match(page, /user\.getIdToken\(\)/, 'Firebase ID token');
   assert.match(page, /Authorization: `Bearer \$\{token\}`/);
   assert.match(page, /method: "POST"/);
-  assert.match(page, /error\.status === 403[\s\S]{0,300}openOffer\(\)/, '403 do servidor abre card Plus');
+  assert.match(page, /error\.status === 403[\s\S]{0,600}setReader\(null\)[\s\S]{0,400}openOffer\(\)/, '403 fecha o leitor e abre card Plus');
+  assert.match(page, /HQ_GENERAL_TRIAL_AVAILABLE/, 'pessoa nova vê o caminho do teste geral, sem card Plus');
   assert.match(page, /error\.status === 401/, '401 honesto');
   assert.match(page, /error\.status === 404/, '404 honesto');
   assert.match(page, /error\.status === 503/, '503 honesto');
@@ -154,4 +157,59 @@ test('kids fora: nav/acesso escondidos, redirect home e defesa na página', () =
   const page = read('src/pages/ComicsPage.tsx');
   assert.match(page, /if \(isKids\) return null;/, 'defesa na própria página');
   assert.match(page, /if \(isKids\) return;/, 'sem fetch no kids');
+});
+
+test('performance: publisher paralelo à home (ids 3/1), card memo e capa priorizada', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /const PUBLISHER_IDS: Record<PublisherTab, number> = \{ marvel: 3, dc: 1 \}/, 'ids conhecidos Marvel=3/DC=1');
+  assert.doesNotMatch(page, /if \(isKids \|\| !home\) return;/, 'publisher não espera a home');
+  assert.doesNotMatch(page, /findPublisher/, 'sem descoberta de id via home');
+  assert.match(page, /publisherInflightRef/, 'dedupe de busca da editora');
+  assert.match(page, /const ComicCard = React\.memo\(function ComicCard/, 'ComicCard memoizado');
+  assert.match(page, /const ComicRow = React\.memo\(function ComicRow/, 'ComicRow memoizada');
+  assert.match(page, /fetchPriority=\{priority \? "high" : "low"\}/, 'fetchPriority nas capas');
+  assert.match(page, /decoding="async"/, 'decoding async');
+  assert.match(page, /loading=\{priority \? "eager" : "lazy"\}/, 'primeiras capas eager, resto lazy');
+  assert.match(page, /priority=\{index < 6\}/, 'prioridade só pros primeiros cards');
+  assert.match(page, /content-visibility:auto/, 'cards fora da tela não renderizam');
+  // Grade da editora renderiza fora do ramo da home: home lenta/erro não segura a Marvel.
+  assert.match(page, /homeLoading && !home[\s\S]*Quadrinhos por editora/, 'editora independente da home');
+  assert.doesNotMatch(page, /!activePublisher \?/, 'sem gate de editora vindo da home');
+});
+
+test('trial 30min: banner por estado do servidor, quero ver ativa, pessoa nova ativa teste geral', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /fetchHq<HqTrialStatus & \{ success: true \}>\("\/api\/hq\/trial\/status"/, 'status consultado sem ativar');
+  assert.match(page, /fetchHq<HqTrialStatus & \{ success: true \}>\("\/api\/hq\/trial\/activate"/, 'quero ver ativa no servidor');
+  assert.match(page, /Quero ver — testar 30 minutos/, 'botão da vitrine');
+  assert.match(page, /testar a leitura por 30 minutos, uma vez/, 'banner avisa que é uma vez');
+  assert.match(page, /kind === "hq-trial-available"/);
+  assert.match(page, /trialStatus\.kind === "general-trial-available" && \([\s\S]{0,900}activateGeneralTrial/, 'pessoa nova ativa o teste geral');
+  assert.match(page, /import \{ startTrial \} from "\.\.\/hooks\/useSubscription"/, 'teste geral pelo fluxo existente');
+  assert.match(page, /kind === "trial-disabled"/, 'admin desligou: banner honesto');
+  assert.match(page, /kind !== "plus" && trialStatus\.kind !== "vitalicio"/, 'Plus/vitalício não vê banner de teste');
+  assert.match(page, /Teste ativo até às/, 'janela ativa mostra horário');
+  assert.match(page, /formatRemaining\(trialStatus\.accessUntil, nowMs\)/, 'contagem regressiva no banner');
+});
+
+test('trial 30min: leitor conta o tempo, expiração fecha e pergunta assinar', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /accessUntil: data\.access\?\.accessUntil \?\? null/, 'sessão guarda o fim da janela do ticket');
+  assert.match(page, /teste: restam \{formatRemaining\(session\.accessUntil, nowMs\)\}/, 'contagem no cabeçalho do leitor');
+  assert.match(page, /window\.setTimeout\(expire, delay\)/, 'timer no fim da janela');
+  assert.match(page, /const expire = \(\) => \{[\s\S]{0,200}setReader\(null\);[\s\S]{0,120}openOffer\(\);/, 'expirou: fecha leitor + card Plus');
+  assert.match(page, /Seu teste de 30 minutos de leitura acabou/, 'aviso de fim da janela HQ');
+  assert.match(page, /Seu teste grátis de 30 minutos acabou/, 'aviso de fim do teste geral');
+  assert.match(page, /data\.access\?\.activatedNow/, 'ativação pelo clique em ler é avisada');
+});
+
+test('trial 30min: popup quero ver ativa no servidor e admin controla o teste', () => {
+  const popup = read('src/components/AppPopup.tsx');
+  assert.match(popup, /fetch\("\/api\/hq\/trial\/activate"/, 'clique do popup ativa a janela');
+  assert.match(popup, /onOpenComics\?\.\(\)/, 'e navega pra vitrine');
+  const admin = read('src/components/admin/AdminHqControl.tsx');
+  assert.match(admin, /trialEnabled: boolean/, 'status do painel traz o teste');
+  assert.match(admin, /\{ trialEnabled: !status\.trialEnabled \}/, 'toggle grava trialEnabled');
+  assert.match(admin, /Teste de 30 minutos dos quadrinhos/, 'rótulo do controle');
+  assert.match(admin, /Desligar teste|Desligado: ninguém ativa o teste/, 'semântica do desligar explicada');
 });

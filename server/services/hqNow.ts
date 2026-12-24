@@ -5,14 +5,18 @@
  *  - Vitrine pública: home / publisher (DC=1, Marvel=3) / busca / série.
  *    Capas sempre pela nossa origem (/api/hq/cover/:id) — a URL upstream
  *    (static.hq-now.com) nunca aparece na resposta.
- *  - Leitura só Plus ativo/vitalício/admin: o ticket é emitido pela rota
- *    após authorizeDownloadTicketIssue (mesma decisão do download) e
+ *  - Leitura gated por hqTrial.ts (Plus/vitalício/teste): o ticket
  *    amarra uid+capítulo+vencimento (HMAC do PROXY_SECRET, prefixo de
- *    domínio próprio). As páginas são proxyadas por /api/hq/page/... —
- *    pictureUrl upstream nunca é exposta.
- *  - Metadados: cache em memória com TTL + dedupe de chamadas em voo;
- *    upstream fora com cache vencido = resposta stale honesta
- *    (stale:true); sem cache = 502 HQ_UPSTREAM_UNAVAILABLE.
+ *    domínio próprio) e é generalizado pra id string — Jon/MangaLivre
+ *    (hqProviders.ts) reusam ticket e o cache de imagem em disco
+ *    compartilhado via getProxiedImage. As páginas são proxyadas por
+ *    /api/hq/page/... — pictureUrl upstream nunca é exposta.
+ *  - Metadados: cache em memória com TTL + dedupe de chamadas em voo e
+ *    stale-while-revalidate: cache vencido responde stale:true NA HORA
+ *    e atualiza em segundo plano (nunca segura a resposta no upstream);
+ *    sem cache = espera o upstream ou 502 HQ_UPSTREAM_UNAVAILABLE.
+ *    Listas (home/publisher/busca) não pedem nem devolvem synopsis —
+ *    sinopse pesada só no detalhe da série.
  *  - Imagens (página/capa): cache em disco limitado
  *    (HQ_PAGE_CACHE_MAX_BYTES, default 2GB; HQ_PAGE_CACHE_DIR, default
  *    data/hq-cache) com prune LRU por mtime, teto de 8MB por imagem,
@@ -61,8 +65,15 @@ export class HqUnavailableError extends Error {
   }
 }
 
+export type HqProviderId = "hqnow" | "jon" | "mangalivre";
+export type HqKind = "comics" | "manga";
+/** HQ Now mantém id numérico; Jon/MangaLivre usam id string prefixado. */
+export type HqId = number | string;
+
 export interface HqItem {
-  id: number;
+  id: HqId;
+  provider: HqProviderId;
+  kind: HqKind;
   name: string;
   publisherId: number | null;
   publisherName: string | null;
@@ -76,7 +87,9 @@ export interface HqItem {
 }
 
 export interface HqChapterSummary {
-  id: number;
+  id: HqId;
+  provider: HqProviderId;
+  kind: HqKind;
   name: string;
   number: number | null;
   readable: boolean;
@@ -87,14 +100,16 @@ export interface HqSeries extends HqItem {
 }
 
 export interface HqChapterInternal {
-  id: number;
+  id: HqId;
+  provider: HqProviderId;
+  kind: HqKind;
   name: string;
   number: number | null;
-  seriesId: number | null;
+  seriesId: HqId | null;
   seriesName: string | null;
   pictures: string[];
-  previousChapterId: number | null;
-  nextChapterId: number | null;
+  previousChapterId: HqId | null;
+  nextChapterId: HqId | null;
 }
 
 export interface HqImage {
@@ -205,8 +220,13 @@ function sanitizeUpdatedChapters(raw: unknown): unknown {
   return undefined;
 }
 
-/** Normaliza um item cru do GraphQL pro contrato público (sem URL upstream). */
-export function normalizeHqItem(raw: any): HqItem | null {
+/** Normaliza um item cru do GraphQL pro contrato público (sem URL upstream).
+ *  Listas chamam com includeSynopsis:false — mesmo se o upstream mandar
+ *  sinopse/impressões, a lista sai leve (sinopse só no detalhe). */
+export function normalizeHqItem(
+  raw: any,
+  opts: { includeSynopsis?: boolean } = {},
+): HqItem | null {
   if (!raw || typeof raw !== "object") return null;
   const id = toId(raw.id);
   const name = String(raw.name ?? "").trim();
@@ -216,6 +236,8 @@ export function normalizeHqItem(raw: any): HqItem | null {
     typeof raw.status === "string" || typeof raw.status === "number" ? raw.status : null;
   const item: HqItem = {
     id,
+    provider: "hqnow",
+    kind: "comics",
     name,
     publisherId,
     publisherName:
@@ -225,15 +247,17 @@ export function normalizeHqItem(raw: any): HqItem | null {
     available: isHqAvailableStatus(raw.status),
     coverUrl: `/api/hq/cover/${id}`,
   };
-  const synopsis = stripHtml(raw.synopsis);
-  if (synopsis) item.synopsis = synopsis;
-  if (raw.updatedAt != null && String(raw.updatedAt).trim()) {
-    item.updatedAt = String(raw.updatedAt);
+  if (opts.includeSynopsis !== false) {
+    const synopsis = stripHtml(raw.synopsis);
+    if (synopsis) item.synopsis = synopsis;
+    if (raw.updatedAt != null && String(raw.updatedAt).trim()) {
+      item.updatedAt = String(raw.updatedAt);
+    }
+    const impressions = toNumberOrNull(raw.impressionsCount);
+    if (impressions !== null) item.impressionsCount = impressions;
   }
   const updatedChapters = sanitizeUpdatedChapters(raw.updatedChapters);
   if (updatedChapters !== undefined) item.updatedChapters = updatedChapters;
-  const impressions = toNumberOrNull(raw.impressionsCount);
-  if (impressions !== null) item.impressionsCount = impressions;
   return item;
 }
 
@@ -296,10 +320,10 @@ export function validateHqImageUrl(
  * descendente (mais novo primeiro, padrão de site de HQ) inverte os
  * vizinhos de índice; ascendente usa os vizinhos diretos.
  */
-export function computePrevNext(
-  chapters: Array<{ id: number; number: number | null }>,
-  currentId: number,
-): { previousChapterId: number | null; nextChapterId: number | null } {
+export function computePrevNext<T extends HqId = number>(
+  chapters: Array<{ id: T; number: number | null }>,
+  currentId: T,
+): { previousChapterId: T | null; nextChapterId: T | null } {
   const idx = chapters.findIndex((c) => c.id === currentId);
   if (idx < 0) return { previousChapterId: null, nextChapterId: null };
   let direction = 0;
@@ -389,6 +413,10 @@ function sniffRasterType(buffer: Buffer): string | null {
 }
 
 const ITEM_FIELDS = "id name editoraId status publisherName hqCover synopsis impressionsCount";
+// Campos leves de lista: sem synopsis/impressionsCount/updatedAt. Numa
+// publisher de ~3000 séries a sinopse era o grosso do payload upstream
+// (Marvel ~7,1s em produção); o card só usa nome/editora/status/capa.
+const LIST_FIELDS = "id name editoraId status publisherName hqCover";
 
 export function createHqNowService(deps: HqNowDeps = {}) {
   const fetchFn: FetchFn = deps.fetchFn || ((url, init) => globalThis.fetch(url, init));
@@ -402,11 +430,29 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   const cacheMaxBytes = () =>
     deps.pageCacheMaxBytes ?? envInt("HQ_PAGE_CACHE_MAX_BYTES", DEFAULT_PAGE_CACHE_MAX_BYTES);
 
-  // ---- cache de metadados (TTL + dedupe + stale-on-error) ----
-  const metaCache = new Map<string, { at: number; value: unknown }>();
+  // ---- cache de metadados (TTL + dedupe + stale-while-revalidate) ----
+  const metaCache = new Map<string, { at: number; value: unknown; retryAfter?: number }>();
   const inflight = new Map<string, Promise<{ value: any; stale: boolean }>>();
   // Capa upstream por série (nunca exposta; alimenta /api/hq/cover/:id).
   const coverBySeries = new Map<number, string>();
+  // Título/número conhecidos por capítulo: é o que permite a rota
+  // tentar o fallback Jon quando o capítulo HQ Now está indisponível
+  // ou o upstream caiu (sem título conhecido não há o que casar).
+  const knownChapterMeta = new Map<
+    number,
+    { chapterId: number; seriesId: number | null; seriesName: string; number: number | null }
+  >();
+
+  function rememberChapterMeta(
+    chapterId: number,
+    seriesId: number | null,
+    seriesName: string | null,
+    number: number | null,
+  ): void {
+    if (!seriesName) return;
+    if (knownChapterMeta.size > 10000) knownChapterMeta.clear();
+    knownChapterMeta.set(chapterId, { chapterId, seriesId, seriesName, number });
+  }
 
   function rememberCover(raw: any): void {
     const id = toId(raw?.id);
@@ -425,35 +471,39 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     const items: HqItem[] = [];
     for (const raw of rawList) {
       rememberCover(raw);
-      const item = normalizeHqItem(raw);
+      const item = normalizeHqItem(raw, { includeSynopsis: false });
       if (item) items.push(item);
     }
     return items;
   }
 
-  async function cached<T>(
+  function refreshInBackground<T>(
     key: string,
     ttlMs: number,
     loader: () => Promise<T>,
   ): Promise<{ value: T; stale: boolean }> {
-    const hit = metaCache.get(key);
-    if (hit && Date.now() - hit.at < ttlMs) {
-      return { value: hit.value as T, stale: false };
-    }
     const pending = inflight.get(key);
     if (pending) return pending as Promise<{ value: T; stale: boolean }>;
     const promise = (async () => {
       try {
         const value = await loader();
-        if (metaCache.size > 1000) {
+        if (!metaCache.has(key) && metaCache.size > 1000) {
           const oldest = metaCache.keys().next().value;
           if (oldest) metaCache.delete(oldest);
         }
         metaCache.set(key, { at: Date.now(), value });
         return { value, stale: false };
       } catch (err) {
+        if (err instanceof HqUnavailableError) {
+          // Indisponível confirmado (série/capítulo saiu): não serve o
+          // stale pra sempre — despeja e a próxima chamada erra honesto.
+          metaCache.delete(key);
+          throw err;
+        }
         const staleHit = metaCache.get(key);
-        if (staleHit && !(err instanceof HqUnavailableError)) {
+        if (staleHit) {
+          // Backoff curto: upstream fora não vira uma chamada por request.
+          staleHit.retryAfter = Date.now() + Math.min(Math.max(ttlMs, 1000), 30 * 1000);
           return { value: staleHit.value as T, stale: true };
         }
         throw err;
@@ -463,6 +513,26 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     })();
     inflight.set(key, promise);
     return promise;
+  }
+
+  async function cached<T>(
+    key: string,
+    ttlMs: number,
+    loader: () => Promise<T>,
+  ): Promise<{ value: T; stale: boolean }> {
+    const hit = metaCache.get(key);
+    if (hit) {
+      if (Date.now() - hit.at < ttlMs) {
+        return { value: hit.value as T, stale: false };
+      }
+      // SWR: vencido responde já (stale honesto) e atualiza ao fundo.
+      // A resposta nunca espera os 1,2–7,1s do upstream com cache na mão.
+      if (!inflight.has(key) && Date.now() >= (hit.retryAfter || 0)) {
+        void refreshInBackground(key, ttlMs, loader).catch(() => {});
+      }
+      return { value: hit.value as T, stale: true };
+    }
+    return refreshInBackground(key, ttlMs, loader);
   }
 
   // ---- cliente GraphQL ----
@@ -537,12 +607,13 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   // Ids entram como literal inteiro já validado (aceito p/ Int e ID);
   // busca entra via JSON.stringify (string escapada).
   const queries = {
-    recent: `{ getRecentlyUpdatedHqs { id name hqCover synopsis updatedAt updatedChapters } }`,
-    mostViewed: `{ getHqsByFilters(orderByViews: true, limit: 24, loadCovers: true) { ${ITEM_FIELDS} updatedAt } }`,
+    // Tipo de recentes NÃO tem editoraId/status/publisherName (400 real).
+    recent: `{ getRecentlyUpdatedHqs { id name hqCover updatedChapters } }`,
+    mostViewed: `{ getHqsByFilters(orderByViews: true, limit: 24, loadCovers: true) { ${LIST_FIELDS} } }`,
     publisher: (publisherId: number) =>
-      `{ getHqsByFilters(orderByViews: false, limit: ${PUBLISHER_FETCH_LIMIT}, publisherId: ${publisherId}, loadCovers: true) { ${ITEM_FIELDS} updatedAt } }`,
+      `{ getHqsByFilters(orderByViews: false, limit: ${PUBLISHER_FETCH_LIMIT}, publisherId: ${publisherId}, loadCovers: true) { ${LIST_FIELDS} } }`,
     search: (name: string) =>
-      `{ getHqsByName(name: ${JSON.stringify(name)}) { ${ITEM_FIELDS} } }`,
+      `{ getHqsByName(name: ${JSON.stringify(name)}) { ${LIST_FIELDS} } }`,
     series: (id: number) =>
       `{ getHqsById(id: ${id}) { ${ITEM_FIELDS} updatedAt capitulos { id name number } } }`,
     chapter: (id: number) =>
@@ -576,15 +647,24 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     return { recent, mostViewed, stale, degraded };
   }
 
+  /** Catálogo inteiro da editora (cacheado) — a rota funde com o Jon
+   *  e dedupe contra a lista toda antes de paginar. */
+  async function getPublisherCatalog(
+    publisherId: number,
+  ): Promise<{ items: HqItem[]; stale: boolean }> {
+    const { value, stale } = await cached(`publisher:${publisherId}`, metadataTtlMs, async () =>
+      normalizeList((await graphql(queries.publisher(publisherId))).getHqsByFilters),
+    );
+    return { items: value, stale };
+  }
+
   async function getPublisher(
     publisherId: number,
     offset: number,
     limit: number,
   ): Promise<{ items: HqItem[]; total: number; stale: boolean }> {
-    const { value, stale } = await cached(`publisher:${publisherId}`, metadataTtlMs, async () =>
-      normalizeList((await graphql(queries.publisher(publisherId))).getHqsByFilters),
-    );
-    return { items: value.slice(offset, offset + limit), total: value.length, stale };
+    const { items, stale } = await getPublisherCatalog(publisherId);
+    return { items: items.slice(offset, offset + limit), total: items.length, stale };
   }
 
   async function search(name: string): Promise<{ items: HqItem[]; stale: boolean }> {
@@ -603,16 +683,20 @@ export function createHqNowService(deps: HqNowDeps = {}) {
         throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
       }
       rememberCover(raw);
-      const item = normalizeHqItem(raw);
+      const item = normalizeHqItem(raw); // detalhe mantém sinopse
       if (!item) throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
       const chapters: HqChapterSummary[] = (Array.isArray(raw.capitulos) ? raw.capitulos : [])
         .map((chapter: any) => {
           const chapterId = toId(chapter?.id);
           if (!chapterId) return null;
+          const number = toNumberOrNull(chapter?.number);
+          rememberChapterMeta(chapterId, id, item.name, number);
           return {
             id: chapterId,
+            provider: "hqnow",
+            kind: "comics",
             name: String(chapter?.name ?? "").trim() || `Capítulo ${chapter?.number ?? ""}`.trim(),
-            number: toNumberOrNull(chapter?.number),
+            number,
             readable: item.available,
           } as HqChapterSummary;
         })
@@ -646,8 +730,11 @@ export function createHqNowService(deps: HqNowDeps = {}) {
         })
         .filter(Boolean) as Array<{ id: number; number: number | null }>;
       const { previousChapterId, nextChapterId } = computePrevNext(siblings, id);
+      rememberChapterMeta(id, toId(raw.hq?.id), String(raw.hq?.name ?? "").trim() || null, toNumberOrNull(raw.number));
       return {
         id,
+        provider: "hqnow",
+        kind: "comics",
         name: String(raw.name ?? "").trim() || `Capítulo ${raw.number ?? ""}`.trim(),
         number: toNumberOrNull(raw.number),
         seriesId: toId(raw.hq?.id),
@@ -661,18 +748,28 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   }
 
   // ---- ticket de leitura (amarrado uid + capítulo) ----
-  function ticketPayload(uid: string, chapterId: number, expiresAt: number): string {
+  function ticketPayload(uid: string, chapterId: HqId, expiresAt: number): string {
     return `hq-chapter:v1:${uid}:${chapterId}:${expiresAt}`;
   }
 
-  function issueTicket(uid: string, chapterId: number): { ticket: string; expiresAt: number } {
-    const expiresAt = Date.now() + ticketTtlMs;
+  function issueTicket(
+    uid: string,
+    chapterId: HqId,
+    accessUntil?: number | null,
+  ): { ticket: string; expiresAt: number } {
+    // Acesso temporário (teste de 30 min) capa o ticket no fim da
+    // janela: min(6h, fim da janela) — página não lê depois do teste.
+    const ttlExpiry = Date.now() + ticketTtlMs;
+    const expiresAt =
+      typeof accessUntil === "number" && Number.isFinite(accessUntil)
+        ? Math.min(ttlExpiry, accessUntil)
+        : ttlExpiry;
     const sig = signProxyUrl(ticketPayload(uid, chapterId, expiresAt));
     const uidPart = Buffer.from(uid, "utf8").toString("base64url");
     return { ticket: `${expiresAt}.${uidPart}.${sig}`, expiresAt };
   }
 
-  function verifyTicket(ticket: string, chapterId: number): { uid: string; expiresAt: number } | null {
+  function verifyTicket(ticket: string, chapterId: HqId): { uid: string; expiresAt: number } | null {
     const match = /^(\d{10,16})\.([A-Za-z0-9_-]{1,256})\.([0-9a-f]{64})$/.exec(
       String(ticket || "").trim(),
     );
@@ -692,7 +789,22 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   }
 
   // ---- proxy de imagem com cache em disco ----
-  async function fetchImage(url: string): Promise<{ buffer: Buffer; contentType: string }> {
+  // Compartilhado com Jon/MangaLivre (hqProviders.ts) via
+  // getProxiedImage: mesmo diretório, mesmo teto/prune LRU, mesma
+  // validação de conteúdo — cada provedor entra com a allowlist de
+  // host dele (validate) e o referer do site dele.
+  interface ProxiedImageOptions {
+    validate?: (raw: unknown) => string | null;
+    referer?: string;
+    label?: string;
+  }
+
+  async function fetchImage(
+    url: string,
+    opts: ProxiedImageOptions = {},
+  ): Promise<{ buffer: Buffer; contentType: string }> {
+    const validate = opts.validate || ((raw: unknown) => validateHqImageUrl(raw));
+    const label = opts.label || "HQ Now";
     let current = url;
     for (let hop = 0; hop <= 3; hop++) {
       const controller = new AbortController();
@@ -707,47 +819,47 @@ export function createHqNowService(deps: HqNowDeps = {}) {
           redirect: "manual",
           headers: {
             accept: "image/avif,image/webp,image/png,image/jpeg,image/*",
-            referer: `${hqSiteUrl()}/`,
+            referer: opts.referer || `${hqSiteUrl()}/`,
             "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           },
           signal: controller.signal,
         });
       } catch (err: any) {
         if (timedOut || err?.name === "TimeoutError" || err?.name === "AbortError") {
-          throw new HqUpstreamError("Timeout ao buscar imagem do HQ Now.", { timeout: true });
+          throw new HqUpstreamError(`Timeout ao buscar imagem (${label}).`, { timeout: true });
         }
-        throw new HqUpstreamError(`Falha ao buscar imagem do HQ Now: ${err?.message || err}`);
+        throw new HqUpstreamError(`Falha ao buscar imagem (${label}): ${err?.message || err}`);
       } finally {
         clearTimeout(timer);
       }
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers?.get?.("location");
-        const next = location ? validateHqImageUrl(new URL(location, current).toString()) : null;
-        if (!next) throw new HqUpstreamError("HQ Now redirecionou a imagem pra host inválido.");
+        const next = location ? validate(new URL(location, current).toString()) : null;
+        if (!next) throw new HqUpstreamError(`${label} redirecionou a imagem pra host inválido.`);
         current = next;
         continue;
       }
       if (response.status < 200 || response.status >= 300) {
-        throw new HqUpstreamError(`Imagem do HQ Now respondeu HTTP ${response.status}.`, {
+        throw new HqUpstreamError(`Imagem (${label}) respondeu HTTP ${response.status}.`, {
           statusCode: response.status,
         });
       }
       const declaredLength = Number(response.headers?.get?.("content-length") || 0);
       if (declaredLength > pageMaxBytes) {
-        throw new HqUpstreamError("Imagem do HQ Now excedeu o tamanho máximo.");
+        throw new HqUpstreamError(`Imagem (${label}) excedeu o tamanho máximo.`);
       }
       let buffer: Buffer;
       try {
         const capped = await readBytesWithCap(response, pageMaxBytes);
         if (capped.exceeded) {
-          throw new HqUpstreamError("Imagem do HQ Now excedeu o tamanho máximo.");
+          throw new HqUpstreamError(`Imagem (${label}) excedeu o tamanho máximo.`);
         }
         buffer = Buffer.from(capped.bytes);
       } catch (err: any) {
         if (err instanceof HqUpstreamError) throw err;
-        throw new HqUpstreamError(`Falha ao ler imagem do HQ Now: ${err?.message || err}`);
+        throw new HqUpstreamError(`Falha ao ler imagem (${label}): ${err?.message || err}`);
       }
-      if (!buffer.length) throw new HqUpstreamError("Imagem do HQ Now veio vazia.");
+      if (!buffer.length) throw new HqUpstreamError(`Imagem (${label}) veio vazia.`);
       const headerType = String(response.headers?.get?.("content-type") || "")
         .split(";")[0]
         .trim()
@@ -756,16 +868,16 @@ export function createHqNowService(deps: HqNowDeps = {}) {
       if (headerType.startsWith("image/")) {
         // HTML disfarçado de imagem não passa (exceto SVG, que é texto).
         if (headerType !== "image/svg+xml" && buffer[0] === 0x3c) {
-          throw new HqUpstreamError("HQ Now não retornou uma imagem válida.");
+          throw new HqUpstreamError(`${label} não retornou uma imagem válida.`);
         }
         contentType = headerType;
       } else {
         contentType = sniffRasterType(buffer);
       }
-      if (!contentType) throw new HqUpstreamError("HQ Now não retornou uma imagem válida.");
+      if (!contentType) throw new HqUpstreamError(`${label} não retornou uma imagem válida.`);
       return { buffer, contentType };
     }
-    throw new HqUpstreamError("Imagem do HQ Now redirecionou demais.");
+    throw new HqUpstreamError(`Imagem (${label}) redirecionou demais.`);
   }
 
   function imageCachePaths(key: string): { bin: string; meta: string } {
@@ -774,10 +886,39 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     return { bin: path.join(dir, `${hash}.bin`), meta: path.join(dir, `${hash}.json`) };
   }
 
+  interface DiskImageMeta {
+    url: string;
+    contentType: string;
+    etag: string;
+  }
+  // Meta (url/contentType/etag) em memória: hit de capa/página não relê
+  // nem reparseia o .json, não re-hasheia o buffer pro ETag e não faz
+  // utimes a cada request — só lê o .bin que vai na resposta.
+  const imageMetaCache = new Map<string, DiskImageMeta>();
+  const imageTouchAt = new Map<string, number>();
+  const imageInflight = new Map<string, Promise<HqImage>>();
+  const IMAGE_TOUCH_INTERVAL_MS = 60 * 60 * 1000; // LRU com granularidade de 1h basta
+
+  function rememberImageMeta(key: string, meta: DiskImageMeta): void {
+    if (!imageMetaCache.has(key) && imageMetaCache.size > 5000) imageMetaCache.clear();
+    imageMetaCache.set(key, meta);
+  }
+
   async function readDiskImage(
     key: string,
-  ): Promise<{ buffer: Buffer; contentType: string; url: string } | null> {
+  ): Promise<{ buffer: Buffer; contentType: string; url: string; etag: string } | null> {
     const { bin, meta } = imageCachePaths(key);
+    const known = imageMetaCache.get(key);
+    if (known) {
+      try {
+        const buffer = await fs.promises.readFile(bin);
+        if (buffer.length) return { buffer, ...known };
+      } catch {
+        /* podado/fora do disco: esquece o meta e cai pro fetch */
+      }
+      imageMetaCache.delete(key);
+      return null;
+    }
     try {
       const [buffer, metaText] = await Promise.all([
         fs.promises.readFile(bin),
@@ -787,15 +928,29 @@ export function createHqNowService(deps: HqNowDeps = {}) {
       if (!buffer.length || typeof parsed?.url !== "string" || typeof parsed?.contentType !== "string") {
         return null;
       }
-      return { buffer, contentType: parsed.contentType, url: parsed.url };
+      const diskMeta: DiskImageMeta = {
+        url: parsed.url,
+        contentType: parsed.contentType,
+        // ETag gravado na escrita; meta legado sem etag hasheia uma vez
+        // e persiste pra nunca mais hashear esse arquivo.
+        etag: typeof parsed.etag === "string" && parsed.etag ? parsed.etag : etagOf(buffer),
+      };
+      rememberImageMeta(key, diskMeta);
+      if (!parsed.etag) {
+        void fs.promises
+          .writeFile(meta, JSON.stringify({ ...parsed, etag: diskMeta.etag }))
+          .catch(() => {});
+      }
+      return { buffer, ...diskMeta };
     } catch {
       return null;
     }
   }
 
-  async function getImage(
+  async function getImageInternal(
     key: string,
     resolveUrl: () => Promise<string | null>,
+    opts: ProxiedImageOptions = {},
   ): Promise<HqImage> {
     const disk = await readDiskImage(key);
     let url: string | null;
@@ -805,18 +960,23 @@ export function createHqNowService(deps: HqNowDeps = {}) {
       // Upstream fora mas imagem já em disco: serve o cache (ticket já
       // validado pela rota). Indisponível confirmado nunca serve cache.
       if (disk && err instanceof HqUpstreamError) {
-        return { buffer: disk.buffer, contentType: disk.contentType, etag: etagOf(disk.buffer) };
+        return { buffer: disk.buffer, contentType: disk.contentType, etag: disk.etag };
       }
       throw err;
     }
     if (!url) throw new HqUnavailableError("Imagem indisponível.", "HQ_IMAGE_UNAVAILABLE");
     if (disk && disk.url === url) {
-      const { bin } = imageCachePaths(key);
-      const now = new Date();
-      await fs.promises.utimes(bin, now, now).catch(() => {});
-      return { buffer: disk.buffer, contentType: disk.contentType, etag: etagOf(disk.buffer) };
+      const lastTouch = imageTouchAt.get(key) || 0;
+      if (Date.now() - lastTouch > IMAGE_TOUCH_INTERVAL_MS) {
+        imageTouchAt.set(key, Date.now());
+        const { bin } = imageCachePaths(key);
+        const now = new Date();
+        void fs.promises.utimes(bin, now, now).catch(() => {});
+      }
+      return { buffer: disk.buffer, contentType: disk.contentType, etag: disk.etag };
     }
-    const fetched = await fetchImage(url);
+    const fetched = await fetchImage(url, opts);
+    const etag = etagOf(fetched.buffer); // hash uma vez, na escrita
     try {
       const { bin, meta } = imageCachePaths(key);
       await fs.promises.mkdir(cacheDir(), { recursive: true });
@@ -825,13 +985,29 @@ export function createHqNowService(deps: HqNowDeps = {}) {
       await fs.promises.rename(tmp, bin);
       await fs.promises.writeFile(
         meta,
-        JSON.stringify({ url, contentType: fetched.contentType, at: Date.now() }),
+        JSON.stringify({ url, contentType: fetched.contentType, etag, at: Date.now() }),
       );
+      rememberImageMeta(key, { url, contentType: fetched.contentType, etag });
+      imageTouchAt.set(key, Date.now());
       await pruneHqImageCache(cacheDir(), cacheMaxBytes());
     } catch (err) {
       console.warn("[hqNow] Falha ao gravar cache de imagem:", (err as any)?.message || err);
     }
-    return { buffer: fetched.buffer, contentType: fetched.contentType, etag: etagOf(fetched.buffer) };
+    return { buffer: fetched.buffer, contentType: fetched.contentType, etag };
+  }
+
+  function getImage(
+    key: string,
+    resolveUrl: () => Promise<string | null>,
+    opts: ProxiedImageOptions = {},
+  ): Promise<HqImage> {
+    const pending = imageInflight.get(key);
+    if (pending) return pending;
+    const promise = getImageInternal(key, resolveUrl, opts).finally(() => {
+      imageInflight.delete(key);
+    });
+    imageInflight.set(key, promise);
+    return promise;
   }
 
   function etagOf(buffer: Buffer): string {
@@ -906,9 +1082,59 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     return result;
   }
 
+  /**
+   * Aquece home + Marvel(3)/DC(1) em paralelo (só metadados, sem baixar
+   * capa). Pra chamar no boot: a primeira visita não paga o upstream
+   * frio. Nunca rejeita — devolve o que conseguiu aquecer.
+   */
+  async function warmCache(): Promise<{
+    home: boolean;
+    publishers: Record<number, boolean>;
+  }> {
+    const publisherIds = Object.keys(HQ_PUBLISHERS).map(Number);
+    const [homeResult, ...publisherResults] = await Promise.allSettled([
+      getHome(),
+      ...publisherIds.map((id) => getPublisher(id, 0, 1)),
+    ]);
+    const publishers: Record<number, boolean> = {};
+    publisherIds.forEach((id, index) => {
+      publishers[id] = publisherResults[index]?.status === "fulfilled";
+    });
+    return { home: homeResult.status === "fulfilled", publishers };
+  }
+
+  // ---- controle admin (hqSettings): stats + limpar memória ----
+  // Aditivo pro painel /api/admin/hq-control: troca de domínio precisa
+  // descartar metadados/capas do host velho (coverBySeries não expira
+  // sozinho) e "limpar cache" tem que limpar a memória também, não só
+  // o disco. Inflight não é cancelado — só o cache assentado cai.
+  function getCacheStats(): { metadataEntries: number; coverEntries: number; inflight: number } {
+    return {
+      metadataEntries: metaCache.size,
+      coverEntries: coverBySeries.size,
+      inflight: inflight.size,
+    };
+  }
+
+  function clearMetadataCaches(): { metadataEntries: number; coverEntries: number } {
+    const cleared = { metadataEntries: metaCache.size, coverEntries: coverBySeries.size };
+    metaCache.clear();
+    coverBySeries.clear();
+    probeCache = null;
+    return cleared;
+  }
+
+  function getKnownChapterMeta(chapterId: number) {
+    return knownChapterMeta.get(chapterId) || null;
+  }
+
   return {
     getHome,
     getPublisher,
+    getPublisherCatalog,
+    getKnownChapterMeta,
+    /** Proxy de imagem no cache em disco compartilhado (Jon/MangaLivre). */
+    getProxiedImage: getImage,
     search,
     getSeries,
     getChapter,
@@ -917,9 +1143,20 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     getPageImage,
     getCoverImage,
     probeHealth,
+    warmCache,
+    getCacheStats,
+    clearMetadataCaches,
   };
 }
 
 export type HqNowService = ReturnType<typeof createHqNowService>;
 
 export const hqNowService = createHqNowService();
+
+/** Warm do singleton pro boot do servidor (fire-and-forget seguro). */
+export function warmHqNowCache(): Promise<{
+  home: boolean;
+  publishers: Record<number, boolean>;
+}> {
+  return hqNowService.warmCache();
+}

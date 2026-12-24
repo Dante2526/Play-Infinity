@@ -1,8 +1,9 @@
 /**
  * Testes do backend HQ MVP (/api/hq/*) com fetch fake — nenhuma rede real,
  * nenhuma biblioteca/página real baixada.
- * Cobertura: parser/normalização, gate Plus (decisão do download via
- * stub), ticket amarrado ao capítulo, proxy de página/capa, cache em
+ * Cobertura: parser/normalização, gate de leitura (decisão do
+ * hqTrial via stub; matriz completa em hq-trial.test.cjs), ticket
+ * amarrado ao capítulo, proxy de página/capa, cache em
  * disco + prune LRU, SSRF (host/credencial/IP/redirect), indisponível,
  * stale-on-error, dedupe e probe do monitor.
  */
@@ -130,13 +131,13 @@ async function fakeFetch(url, options = {}) {
   throw new Error('URL não mockada no teste HQ: ' + href);
 }
 
-// Gate: simula authorizeDownloadTicketIssue pelo header x-test-auth.
+// Gate: simula authorizeHqRead (hqTrial) pelo header x-test-auth.
 global.__hqAuthorize = async (req) => {
   const mode = req.header('x-test-auth');
-  if (mode === 'plus') return { ok: true, uid: 'user-plus' };
-  if (mode === 'base') return { ok: false, status: 403, code: 'PLUS_REQUIRED', error: 'Download é exclusivo do Plano Plus ou vitalício.' };
-  if (mode === 'down') return { ok: false, status: 503, code: 'DOWNLOAD_AUTH_UNAVAILABLE', error: 'Não foi possível confirmar seu plano agora.' };
-  return { ok: false, status: 401, code: 'AUTH_REQUIRED', error: 'Faça login para baixar.' };
+  if (mode === 'plus') return { ok: true, uid: 'user-plus', kind: 'plus', accessUntil: null, activatedNow: false, canActivate: false };
+  if (mode === 'base') return { ok: false, uid: 'user-base', kind: 'hq-trial-used', canActivate: false, status: 403, code: 'PLUS_REQUIRED', error: 'Seu teste de 30 minutos dos quadrinhos já foi usado.' };
+  if (mode === 'down') return { ok: false, canActivate: false, status: 503, code: 'HQ_AUTH_UNAVAILABLE', error: 'Não foi possível confirmar seu acesso agora.' };
+  return { ok: false, canActivate: false, status: 401, code: 'AUTH_REQUIRED', error: 'Faça login para ler os quadrinhos.' };
 };
 
 function makeService(overrides = {}) {
@@ -155,7 +156,7 @@ before(async () => {
     stdin: {
       contents: [
         "export { createHqRouter } from './server/routes/hqRoutes';",
-        "export { createHqNowService, normalizeHqItem, validateHqImageUrl, computePrevNext, pruneHqImageCache, isHqAvailableStatus } from './server/services/hqNow';",
+        "export { createHqNowService, normalizeHqItem, validateHqImageUrl, computePrevNext, pruneHqImageCache, isHqAvailableStatus, warmHqNowCache } from './server/services/hqNow';",
       ].join('\n'),
       resolveDir: root,
       loader: 'ts',
@@ -168,9 +169,9 @@ before(async () => {
     plugins: [{
       name: 'stubs',
       setup(b) {
-        b.onResolve({ filter: /downloadAccess$/ }, a => ({ path: a.path, namespace: 'stub-download' }));
-        b.onLoad({ filter: /.*/, namespace: 'stub-download' }, () => ({
-          contents: 'export const authorizeDownloadTicketIssue = async (req) => global.__hqAuthorize(req);',
+        b.onResolve({ filter: /hqTrial$/ }, a => ({ path: a.path, namespace: 'stub-hq-trial' }));
+        b.onLoad({ filter: /.*/, namespace: 'stub-hq-trial' }, () => ({
+          contents: 'export const authorizeHqRead = async (req, opts) => global.__hqAuthorize(req, opts);',
           loader: 'js',
         }));
       },
@@ -208,7 +209,9 @@ test('home/publisher/search/series normalizam pro contrato sem vazar URL upstrea
   assert.deepEqual(home.publishers, [{ id: 1, name: 'DC Comics' }, { id: 3, name: 'Marvel Comics' }]);
   assert.equal(home.recent[0].coverUrl, '/api/hq/cover/10');
   assert.equal(home.recent[0].publisherId, 1);
-  assert.equal(home.recent[0].synopsis, 'Sinopse de Batman Ano Um');
+  assert.equal(home.recent[0].synopsis, undefined, 'lista não carrega sinopse pesada');
+  assert.equal(home.recent[0].impressionsCount, undefined);
+  assert.equal(home.mostViewed[0].synopsis, undefined, 'mais lidos sem sinopse');
   assert.equal(home.recent[1].available, false, 'status Indisponível => available false');
   assert.equal(home.mostViewed[0].name, 'Homem-Aranha');
   assert.ok(!JSON.stringify(home).includes('static.hq-now.com'), 'home não pode vazar host upstream');
@@ -221,6 +224,9 @@ test('home/publisher/search/series normalizam pro contrato sem vazar URL upstrea
   assert.equal(pub.limit, 1);
   assert.equal(pub.items.length, 1);
   assert.equal(pub.items[0].name, 'Superman');
+  assert.equal(pub.items[0].synopsis, undefined, 'publisher sem sinopse (payload leve)');
+  assert.equal(pub.items[0].impressionsCount, undefined);
+  assert.equal(pub.items[0].updatedAt, undefined);
 
   const { res: badRes, body: bad } = await getJson('/api/hq/publisher/2');
   assert.equal(badRes.status, 400);
@@ -228,12 +234,14 @@ test('home/publisher/search/series normalizam pro contrato sem vazar URL upstrea
 
   const { body: search } = await getJson('/api/hq/search?q=Batman');
   assert.equal(search.items.length, 1);
-  assert.equal(search.items[0].impressionsCount, 1234);
+  assert.equal(search.items[0].synopsis, undefined, 'busca é lista leve');
+  assert.equal(search.items[0].impressionsCount, undefined);
   const { body: emptySearch } = await getJson('/api/hq/search?q=');
   assert.deepEqual(emptySearch.items, []);
 
   const { body: seriesBody } = await getJson('/api/hq/series/10');
   assert.equal(seriesBody.series.name, 'Batman Ano Um');
+  assert.equal(seriesBody.series.synopsis, 'Sinopse de Batman Ano Um', 'detalhe mantém sinopse');
   assert.equal(seriesBody.series.chapters.length, 3);
   assert.ok(seriesBody.series.chapters.every(c => c.readable === true));
 
@@ -246,7 +254,7 @@ test('home/publisher/search/series normalizam pro contrato sem vazar URL upstrea
   assert.equal(notFound.success, false);
 });
 
-test('gate: sem auth 401, base 403 PLUS_REQUIRED, falha de plano 503, Plus recebe ticket+páginas locais', async () => {
+test('gate: sem auth 401, sem direito 403 PLUS_REQUIRED, falha de acesso 503, Plus recebe ticket+páginas locais', async () => {
   const noAuth = await ticketFor(100, 'none');
   assert.equal(noAuth.res.status, 401);
   const baseUser = await ticketFor(100, 'base');
@@ -260,6 +268,7 @@ test('gate: sem auth 401, base 403 PLUS_REQUIRED, falha de plano 503, Plus receb
   assert.match(res.headers.get('cache-control'), /no-store/);
   assert.ok(body.ticket);
   assert.ok(body.expiresAt > Date.now());
+  assert.deepEqual(body.access, { kind: 'plus', accessUntil: null, activatedNow: false });
   assert.equal(body.chapter.pageCount, 3);
   assert.equal(body.chapter.seriesId, 10);
   assert.ok(body.chapter.pages.every(p => p.startsWith('/api/hq/page/100/') && p.includes('ticket=')));
@@ -369,7 +378,7 @@ test('proxy rejeita redirect pra host estranho, não-imagem e imagem acima do te
 
 test('prune LRU mantém o cache em disco dentro do teto e apaga o mais antigo', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-cache-prune-'));
-  const service = makeService({ cacheDir: dir, pageCacheMaxBytes: 450 });
+  const service = makeService({ cacheDir: dir, pageCacheMaxBytes: 560 });
   const chapter = await service.getChapter(100);
   assert.equal(chapter.pictures.length, 3);
   for (const page of [1, 2, 3]) {
@@ -379,7 +388,7 @@ test('prune LRU mantém o cache em disco dentro do teto e apaga o mais antigo', 
   }
   const files = fs.readdirSync(dir);
   const total = files.reduce((sum, f) => sum + fs.statSync(path.join(dir, f)).size, 0);
-  assert.ok(total <= 450, `cache deveria caber no teto, tem ${total} bytes`);
+  assert.ok(total <= 560, `cache deveria caber no teto, tem ${total} bytes`);
   assert.equal(files.filter(f => f.endsWith('.bin')).length, 2, 'página mais antiga foi podada');
   // Página podada volta a buscar upstream; a mais nova segue em disco.
   const before = state.imageCalls.length;
@@ -427,6 +436,109 @@ test('dedupe: homes concorrentes compartilham as chamadas GraphQL em voo', async
   const [a, b] = await Promise.all([service.getHome(), service.getHome()]);
   assert.equal(a.recent.length, b.recent.length);
   assert.equal(state.graphqlCalls.length - before, 2, 'recent+mostViewed uma vez só');
+});
+
+test('queries de lista são leves: sem synopsis/impressionsCount/updatedAt; detalhe mantém', async () => {
+  const service = makeService();
+  const before = state.graphqlCalls.length;
+  await service.getHome();
+  await service.getPublisher(3, 0, 24);
+  await service.search('Batman');
+  const listQueries = state.graphqlCalls.slice(before);
+  assert.equal(listQueries.length, 4, 'recent+mostViewed+publisher+search');
+  for (const q of listQueries) {
+    assert.ok(!q.includes('synopsis'), 'lista não pede synopsis: ' + q);
+    assert.ok(!q.includes('impressionsCount'), 'lista não pede impressionsCount');
+    assert.ok(!q.includes('updatedAt'), 'lista não pede updatedAt');
+    assert.ok(q.includes('hqCover'), 'lista mantém capa (proxy local)');
+  }
+  await service.getSeries(10);
+  const seriesQuery = state.graphqlCalls[state.graphqlCalls.length - 1];
+  assert.ok(seriesQuery.includes('synopsis'), 'detalhe pede synopsis');
+});
+
+test('SWR: cache vencido responde stale na hora e atualiza em segundo plano', async () => {
+  let round = 0;
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const fetchFn = async (url, options = {}) => {
+    const query = JSON.parse(options.body).query;
+    if (round > 0) await gate; // upstream lento na revalidação
+    const name = round === 0 ? 'Versão Velha' : 'Versão Nova';
+    const data = query.includes('getRecentlyUpdatedHqs')
+      ? { getRecentlyUpdatedHqs: [item(10, name, 1, { updatedChapters: 1 })] }
+      : { getHqsByFilters: [item(20, name, 3)] };
+    return new Response(JSON.stringify({ data }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const service = api.createHqNowService({ fetchFn, cacheDir, metadataTtlMs: 100 });
+  const first = await service.getHome();
+  assert.equal(first.recent[0].name, 'Versão Velha');
+  assert.equal(first.stale, false);
+  await new Promise(r => setTimeout(r, 130)); // TTL vence
+  round = 1;
+  const stale = await Promise.race([
+    service.getHome(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('SWR segurou a resposta no upstream')), 500)),
+  ]);
+  assert.equal(stale.stale, true, 'vencido = stale honesto imediato');
+  assert.equal(stale.recent[0].name, 'Versão Velha');
+  release();
+  await new Promise(r => setTimeout(r, 30)); // refresh de fundo conclui
+  const fresh = await service.getHome();
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.recent[0].name, 'Versão Nova', 'refresh de fundo atualizou o cache');
+});
+
+test('warmCache aquece home + Marvel(3)/DC(1) e a visita seguinte não chama upstream', async () => {
+  assert.equal(typeof api.warmHqNowCache, 'function', 'export pro boot do servidor');
+  const service = makeService();
+  const before = state.graphqlCalls.length;
+  const warmed = await service.warmCache();
+  assert.equal(warmed.home, true);
+  assert.deepEqual(warmed.publishers, { 1: true, 3: true });
+  const warmQueries = state.graphqlCalls.slice(before);
+  assert.ok(warmQueries.some(q => q.includes('publisherId: 3')), 'aqueceu Marvel');
+  assert.ok(warmQueries.some(q => q.includes('publisherId: 1')), 'aqueceu DC');
+  const afterWarm = state.graphqlCalls.length;
+  await service.getHome();
+  await service.getPublisher(3, 0, 24);
+  await service.getPublisher(1, 0, 24);
+  assert.equal(state.graphqlCalls.length, afterWarm, 'cache quente: zero GraphQL na visita');
+});
+
+test('capa: etag persistido no meta, hit sem re-hash/utimes nem nova busca upstream', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-cache-etag-'));
+  try {
+    const service = makeService({ cacheDir: dir });
+    await service.getHome(); // capa conhecida
+    const imagesBefore = state.imageCalls.length;
+    const first = await service.getCoverImage(10);
+    assert.ok(first.etag);
+    const metaFile = fs.readdirSync(dir).find(f => f.endsWith('.json'));
+    const binFile = fs.readdirSync(dir).find(f => f.endsWith('.bin'));
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, metaFile), 'utf8'));
+    assert.equal(meta.etag, first.etag, 'etag gravado no meta na escrita');
+    const mtimeBefore = fs.statSync(path.join(dir, binFile)).mtimeMs;
+    await new Promise(r => setTimeout(r, 20));
+    const second = await service.getCoverImage(10);
+    const third = await service.getCoverImage(10);
+    assert.equal(second.etag, first.etag);
+    assert.equal(third.etag, first.etag);
+    assert.equal(state.imageCalls.length, imagesBefore + 1, 'hits vêm do disco');
+    assert.equal(fs.statSync(path.join(dir, binFile)).mtimeMs, mtimeBefore, 'hit não faz utimes toda vez');
+    // Meta legado sem etag: hasheia uma vez, persiste, etag estável.
+    delete meta.etag;
+    fs.writeFileSync(path.join(dir, metaFile), JSON.stringify(meta));
+    const legacyService = makeService({ cacheDir: dir });
+    await legacyService.getHome();
+    const legacy = await legacyService.getCoverImage(10);
+    assert.equal(legacy.etag, first.etag);
+    await new Promise(r => setTimeout(r, 20));
+    const migrated = JSON.parse(fs.readFileSync(path.join(dir, metaFile), 'utf8'));
+    assert.equal(migrated.etag, first.etag, 'meta legado ganhou etag persistido');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('probe do monitor: ONLINE só com resposta válida, timeout NAO_CONFIRMADO, erro OFFLINE', async () => {

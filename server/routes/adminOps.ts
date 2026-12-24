@@ -16,6 +16,8 @@ import { listAllReferralCredits, revokeReferralCreditById } from "../services/re
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
 import { hqNowService } from "../services/hqNow";
+import { hqProvidersService } from "../services/hqProviders";
+import { applyHqControlUpdate, buildHqControlStatus, HqControlError, hqSettingsService } from "../services/hqSettings";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { classifyAndroidJobs, filterVisibleDeployRuns, isAndroidWorkflow, isDeployWorkflow, pickLatestDeployRun } from "../../src/utils/deployRuns";
 
@@ -790,14 +792,54 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     return last;
   };
 
-  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, hqResult, ...staticResults] = await Promise.all([
+  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, hqResult, hqProvidersResult, ...staticResults] = await Promise.all([
     checkEncontrei(),
     checkVizer(),
     checkSaimo(),
     checkAnidigital(),
     // HQ Now: probe GraphQL leve/cacheado — ONLINE só com resposta
     // válida, timeout NAO_CONFIRMADO, erro OFFLINE com causa.
-    hqNowService.probeHealth(freshProbe),
+    // Desligado pelo painel (Controle HQ Now) não sonda nem fica
+    // verde: OFFLINE honesto com a causa, sem bater no upstream.
+    (async () => {
+      const hqSettings = await hqSettingsService.getSettings().catch(() => null);
+      if (hqSettings && hqSettings.enabled === false) {
+        return {
+          name: "Catálogo HQ Now",
+          url: hqSettings.effectiveSiteUrl,
+          category: "catalog" as const,
+          status: "OFFLINE" as const,
+          latencyMs: null,
+          statusCode: 503,
+          note: "Desligado pelo painel (Controle HQ Now, abaixo) — /api/hq responde 503 HQ_DISABLED.",
+        };
+      }
+      return hqNowService.probeHealth(freshProbe);
+    })(),
+    // Jon/MangaLivre: probe leve/cacheado por fonte (WP REST
+    // categories / lista Madara) — ONLINE só com resposta válida,
+    // timeout NAO_CONFIRMADO, desligada pelo painel OFFLINE com a
+    // causa sem sondar. HQ desligado desliga as três fontes.
+    (async () => {
+      const hqSettings = await hqSettingsService.getSettings().catch(() => null);
+      if (hqSettings && hqSettings.enabled === false) {
+        const disabledCard = (name: string, url: string) => ({
+          name,
+          url,
+          category: "catalog" as const,
+          status: "OFFLINE" as const,
+          latencyMs: null,
+          statusCode: 503,
+          note: "Desligado pelo painel (Controle HQ, abaixo) — /api/hq responde 503 HQ_DISABLED.",
+        });
+        return [
+          disabledCard("Fonte Jon", hqSettings.effectiveJonSiteUrl),
+          disabledCard("Fonte MangaLivre", hqSettings.effectiveMangaSiteUrl),
+        ];
+      }
+      const providers = await hqProvidersService.probeHealthProviders(freshProbe);
+      return [providers.jon, providers.mangalivre];
+    })(),
     ...staticTargets.map(async (target) => {
       try {
         const start = Date.now();
@@ -909,7 +951,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     };
   })();
 
-  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, hqResult, ...staticResults, ...playbackResults];
+  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, hqResult, ...hqProvidersResult, ...staticResults, ...playbackResults];
   res.json({ success: true, timestamp: Date.now(), results });
 });
 
@@ -2012,5 +2054,48 @@ adminOpsRouter.post("/referral-credits/:creditId/revoke", async (req: Request, r
   } catch (err: any) {
     console.error("[AdminOps] Erro ao revogar crédito de indicação:", err);
     return res.status(500).json({ success: false, error: "Não foi possível revogar o desconto agora." });
+  }
+});
+
+/**
+ * Controle HQ Now: GET status/domínios/cache + POST liga/desliga,
+ * troca de domínio validada e limpar cache. Config em Firestore
+ * system_settings/hq_settings (ver server/services/hqSettings.ts).
+ * Protegido por requireAdminAuth (app.use("/api/admin", ...) no
+ * server.ts) — nenhuma rota aqui é pública.
+ */
+adminOpsRouter.get("/hq-control", async (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const status = await buildHqControlStatus(
+      hqSettingsService,
+      () => hqNowService.probeHealth(false),
+      () => hqProvidersService.probeHealthProviders(false),
+    );
+    return res.json(status);
+  } catch (err: any) {
+    console.error("[AdminOps] Erro no status do HQ Now:", err?.message || err);
+    return res.status(500).json({ success: false, error: "Não foi possível ler o controle do HQ Now." });
+  }
+});
+
+adminOpsRouter.post("/hq-control", async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const actor = (req as any).adminUser?.email || (req as any).adminUser?.uid || null;
+    const result = await applyHqControlUpdate(
+      hqSettingsService,
+      req.body,
+      actor,
+      () => hqNowService.probeHealth(false),
+      () => hqProvidersService.probeHealthProviders(false),
+    );
+    return res.json(result);
+  } catch (err: any) {
+    if (err instanceof HqControlError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    console.error("[AdminOps] Erro ao atualizar controle do HQ Now:", err?.message || err);
+    return res.status(500).json({ success: false, error: "Não foi possível atualizar o controle do HQ Now." });
   }
 });

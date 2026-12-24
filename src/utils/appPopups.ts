@@ -3,14 +3,14 @@
  *
  * Config mora em `system_settings/app_popups` (leitura p/ autenticado,
  * escrita só admin — regra já publicada). Sem config salva valem os
- * templates abaixo: indicação ligado (pedido do dono), os demais são
- * exemplos desligados que o admin habilita e edita quando quiser.
+ * templates abaixo: indicação e quadrinhos ligados (pedido do dono), os
+ * demais são exemplos desligados que o admin habilita e edita quando quiser.
  *
  * Frequência: aparece ao entrar no app; fechar some naquela sessão
  * (sessionStorage) e volta na próxima entrada — sem reabrir na navegação.
  */
 
-export type AppPopupTemplate = "referral" | "news" | "maintenance" | "plus" | "custom";
+export type AppPopupTemplate = "referral" | "comics" | "news" | "maintenance" | "plus" | "custom";
 
 export interface AppPopupConfig {
   id: string;
@@ -33,6 +33,14 @@ export const DEFAULT_APP_POPUPS: AppPopupConfig[] = [
     title: "Indique e ganhe R$ 2 de desconto",
     body: "Convide amigos pelo seu link. Quando a pessoa se cadastrar por ele e pagar a primeira mensalidade, você ganha R$ 2,00 de desconto na sua próxima mensalidade. Automático, sem precisar pedir.",
     ctaLabel: "Copiar meu link",
+  },
+  {
+    id: "quadrinhos",
+    template: "comics",
+    enabled: true,
+    title: "Novidade: Quadrinhos Marvel e DC",
+    body: "Agora você lê quadrinhos da Marvel e da DC direto no Play Infinity. Cliente Play Infinity pode testar a leitura por 30 minutos, uma vez — o teste começa ao tocar em Quero ver. Quem está no teste grátis de 30 minutos também lê dentro dele. Depois, a leitura é do Plano Plus, por R$ 17/mês no Pix, ou do vitalício.",
+    ctaLabel: "Quero ver",
   },
   {
     id: "novidade",
@@ -68,7 +76,7 @@ export const DEFAULT_APP_POPUPS: AppPopupConfig[] = [
   },
 ];
 
-const TEMPLATES: AppPopupTemplate[] = ["referral", "news", "maintenance", "plus", "custom"];
+const TEMPLATES: AppPopupTemplate[] = ["referral", "comics", "news", "maintenance", "plus", "custom"];
 
 /** Mescla a config salva sobre os templates (campo inválido cai no padrão). */
 export function mergeAppPopupsConfig(raw: any): AppPopupConfig[] {

@@ -13,6 +13,7 @@ import { getFriendlyErrorMessage } from "../utils/errorTranslator";
 import { AdminDeployMonitor } from "../components/AdminDeployMonitor";
 import { ServerBlocksAdmin } from "../components/ServerBlocksAdmin";
 import { AdminHealthMonitor } from "../components/AdminHealthMonitor";
+import { AdminHqControl } from "../components/admin/AdminHqControl";
 import { AdminBugReports } from "../components/AdminBugReports";
 import { AdminPushNotifications } from "../components/AdminPushNotifications";
 import { AdminLiveChannels } from "../components/AdminLiveChannels";
@@ -661,7 +662,10 @@ export function AdminPage({ onBack }: AdminPageProps) {
         {adminSection === "channels" ? (
           <AdminLiveChannels />
         ) : adminSection === "health" ? (
-          <AdminHealthMonitor />
+          <>
+            <AdminHealthMonitor />
+            <AdminHqControl />
+          </>
         ) : adminSection === "deploy" ? (
           <AdminDeployMonitor />
         ) : adminSection === "blocks" ? (

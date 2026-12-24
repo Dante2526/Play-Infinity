@@ -58,6 +58,8 @@ import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
 import { startCatalogSyncCron } from "./server/services/catalogueSync";
 import { renewExpiringByseTokens, syncByseSharedCache } from "./server/services/byse/core";
 import { startByseTopWatchedPrewarm } from "./server/services/byse/prewarmTopWatched";
+import { warmHqNowCache } from "./server/services/hqNow";
+import { hqSettingsService } from "./server/services/hqSettings";
 import { compressionMiddleware } from "./server/utils/compression";
 
 export const app = express();
@@ -844,6 +846,12 @@ app.use(hqRouter);
       // BYSE: prewarm dos top mais assistidos (fileIds resolvidos via
       // getByseSources; a cada 10 min, só instância primária)
       startByseTopWatchedPrewarm();
+
+      // HQ: aquece home+editoras no boot (só se ligado no admin) pra
+      // primeira abertura não pagar o upstream frio de 1,2–7,1s.
+      void hqSettingsService.getSettings()
+        .then((s) => (s.enabled ? warmHqNowCache() : null))
+        .catch(() => null);
     }
   }
 

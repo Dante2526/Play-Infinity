@@ -2471,24 +2471,6 @@ export default function App() {
             <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-red-500 animate-pulse"></span>
             <span className="whitespace-nowrap">TV Ao Vivo</span>
           </DesktopNavButton>
-          <DesktopNavButton
-            onClick={() => navigateTo({ type: 'calendar' })}
-            isActive={viewState.type === 'calendar'}
-            contentClassName="gap-1 lg:gap-1.5"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
-          >
-            <CalendarDays className="w-3 h-3 lg:w-3.5 lg:h-3.5" />
-            <span className="whitespace-nowrap">Calendário</span>
-          </DesktopNavButton>
-          <DesktopNavButton
-            onClick={() => navigateTo({ type: 'downloads' })}
-            isActive={viewState.type === 'downloads'}
-            contentClassName="gap-1 lg:gap-1.5"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
-          >
-            <ArrowDownToLine className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-blue-400" />
-            <span className="whitespace-nowrap">Downloads</span>
-          </DesktopNavButton>
           {activeProfile.kind !== 'kids' && (
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'comics' })}
@@ -2500,6 +2482,24 @@ export default function App() {
             <span className="whitespace-nowrap">Quadrinhos</span>
           </DesktopNavButton>
           )}
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'downloads' })}
+            isActive={viewState.type === 'downloads'}
+            contentClassName="gap-1 lg:gap-1.5"
+            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+          >
+            <ArrowDownToLine className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-blue-400" />
+            <span className="whitespace-nowrap">Downloads</span>
+          </DesktopNavButton>
+          <DesktopNavButton
+            onClick={() => navigateTo({ type: 'calendar' })}
+            isActive={viewState.type === 'calendar'}
+            contentClassName="gap-1 lg:gap-1.5"
+            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+          >
+            <CalendarDays className="w-3 h-3 lg:w-3.5 lg:h-3.5" />
+            <span className="whitespace-nowrap">Calendário</span>
+          </DesktopNavButton>
         </nav>
 
         <div className="flex items-center gap-2 lg:gap-3 shrink-0 mr-1">
@@ -2610,20 +2610,21 @@ export default function App() {
         
         {/* AÇÕES NO CANTO SUPERIOR DIREITO (MOBILE) */}
         <div className="pointer-events-auto shrink-0 flex items-center gap-1.5 sm:gap-2">
-          {/* BOTÃO DE QUADRINHOS (MOBILE, fora do Kids; bottom nav intacta) */}
+          {/* BOTÃO DE AGENDA (MOBILE, fora do Kids: no Kids a Agenda fica no
+              bottom nav, então aqui duplicaria; Quadrinhos tomou o bottom) */}
           {activeProfile.kind !== 'kids' && (
           <button
             tabIndex={0}
-            onClick={() => navigateTo({ type: 'comics' })}
+            onClick={() => navigateTo({ type: 'calendar' })}
             className={`p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
-              viewState.type === 'comics'
-                ? 'bg-purple-600/30 text-purple-300 border-purple-500/50 shadow-[0_0_12px_rgba(168,85,247,0.5)]'
+              viewState.type === 'calendar'
+                ? 'bg-orange-600/30 text-orange-400 border-orange-500/50 shadow-[0_0_12px_rgba(234,88,12,0.5)]'
                 : 'bg-[#161616]/90 backdrop-blur-md border-white/10 text-neutral-300 hover:text-white'
             }`}
-            title="Quadrinhos"
-            aria-label="Quadrinhos"
+            title="Agenda"
+            aria-label="Agenda"
           >
-            <BookOpen className="w-4 h-4 text-purple-300" />
+            <CalendarDays className="w-4 h-4 text-orange-400" />
           </button>
           )}
 
@@ -2782,10 +2783,10 @@ export default function App() {
             { label: "Séries", type: "series" },
             { label: "Sagas", type: "sagas" },
             { label: "TV Ao Vivo", type: "live-tv" },
-            { label: "Calendário", type: "calendar" },
+            ...(activeProfile.kind !== 'kids' ? [{ label: "Quadrinhos", type: "comics" }] : []),
             { label: "Favoritos", type: "favorites" },
             { label: "Downloads", type: "downloads" },
-            ...(activeProfile.kind !== 'kids' ? [{ label: "Quadrinhos", type: "comics" }] : []),
+            { label: "Calendário", type: "calendar" },
             { label: "Buscar", type: "search" }
           ].map(btn => (
              <button 
@@ -2860,7 +2861,11 @@ export default function App() {
             <NavItem onClick={() => navigateTo({ type: 'movies' })} icon={<Film />} label="Filmes" isActive={viewState.type === 'movies'} />
             <NavItem onClick={() => navigateTo({ type: 'series' })} icon={<Tv />} label="Séries" isActive={viewState.type === 'series'} />
             <NavItem onClick={() => navigateTo({ type: 'live-tv' })} icon={<Radio />} label="TV" isActive={viewState.type === 'live-tv'} />
-            <NavItem onClick={() => navigateTo({ type: 'calendar' })} icon={<CalendarDays />} label="Agenda" isActive={viewState.type === 'calendar'} />
+            {activeProfile.kind === 'kids' ? (
+              <NavItem onClick={() => navigateTo({ type: 'calendar' })} icon={<CalendarDays />} label="Agenda" isActive={viewState.type === 'calendar'} />
+            ) : (
+              <NavItem onClick={() => navigateTo({ type: 'comics' })} icon={<BookOpen />} label="Quadrinhos" isActive={viewState.type === 'comics'} />
+            )}
             <NavItem onClick={() => navigateTo({ type: 'search' })} icon={<Search />} label="Buscar" isActive={viewState.type === 'search'} />
           </div>
         </nav>
@@ -2895,6 +2900,7 @@ export default function App() {
           <AppPopup
             uid={currentUser.uid}
             enabled={activeProfile.kind !== "kids" && !isPaywallOpen && !playerModal.isOpen && !activeLiveChannel}
+            onOpenComics={() => navigateTo({ type: 'comics' })}
           />
         </React.Suspense>
       )}

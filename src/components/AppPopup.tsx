@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Gift, Megaphone, Share2, Sparkles, Wrench, X } from "lucide-react";
+import { BookOpen, Check, Copy, Gift, Megaphone, Share2, Sparkles, Wrench, X } from "lucide-react";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { buildReferralLink, generateReferralCode } from "../services/referralService";
@@ -16,9 +16,15 @@ import {
  * Pop-ups habilitados pelo admin, ao entrar no app. Fechar some na sessão
  * e volta na próxima entrada. O de indicação já traz o link do próprio
  * cliente (mesmo código das Configurações) p/ copiar/compartilhar, e o
- * estado do desconto dele (pendente/aplicado) quando existir.
+ * estado do desconto dele (pendente/aplicado) quando existir. O de
+ * quadrinhos leva pra página de HQ pelo CTA (onOpenComics do App) e
+ * o clique em "Quero ver" ativa o teste HQ de 30 min no servidor
+ * (POST /api/hq/trial/activate, best-effort): cliente existente ganha
+ * a janela única; Plus/vitalício/teste geral/pessoa nova não consomem
+ * nada — quem decide é o servidor. Kids nem vê o popup (enabled do
+ * App já exclui o perfil).
  */
-export function AppPopup({ uid, enabled }: { uid: string | null; enabled: boolean }) {
+export function AppPopup({ uid, enabled, onOpenComics }: { uid: string | null; enabled: boolean; onOpenComics?: () => void }) {
   const [queue, setQueue] = useState<AppPopupConfig[]>([]);
   const [referralCode, setReferralCode] = useState("");
   const [discountSummary, setDiscountSummary] = useState<any>(null);
@@ -93,11 +99,34 @@ export function AppPopup({ uid, enabled }: { uid: string | null; enabled: boolea
   if (!current || !enabled) return null;
 
   const isReferral = current.template === "referral";
+  const isComics = current.template === "comics";
   const link = referralCode ? buildReferralLink(referralCode) : "";
   const Icon = isReferral ? Gift
+    : isComics ? BookOpen
     : current.template === "maintenance" ? Wrench
     : current.template === "plus" ? Sparkles
     : Megaphone;
+
+  const openComics = async () => {
+    close();
+    // Ativa o teste HQ antes de navegar (teto de 1,2s) pra vitrine já
+    // nascer com a contagem certa; se falhar/demorar, clicar num
+    // capítulo ativa do mesmo jeito no servidor.
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        await Promise.race([
+          fetch("/api/hq/trial/activate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: "{}",
+          }),
+          new Promise((resolve) => window.setTimeout(resolve, 1200)),
+        ]);
+      }
+    } catch { /* best-effort */ }
+    onOpenComics?.();
+  };
 
   const copyLink = async () => {
     if (!link) return;
@@ -133,7 +162,7 @@ export function AppPopup({ uid, enabled }: { uid: string | null; enabled: boolea
       onClick={close}
     >
       <div
-        className={`relative w-full max-w-md rounded-[28px] border border-orange-500/25 bg-[#141414] p-6 sm:p-7 shadow-2xl ${leaving ? "pi-admin-modal-out" : "pi-admin-modal-in"}`}
+        className={`relative w-full max-w-md rounded-[28px] border ${isComics ? "border-purple-500/30" : "border-orange-500/25"} bg-[#141414] p-6 sm:p-7 shadow-2xl ${leaving ? "pi-admin-modal-out" : "pi-admin-modal-in"}`}
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -146,7 +175,7 @@ export function AppPopup({ uid, enabled }: { uid: string | null; enabled: boolea
         </button>
 
         <div className="flex items-start gap-4">
-          <div className="p-3 rounded-2xl bg-orange-500/15 text-orange-400 shrink-0">
+          <div className={`p-3 rounded-2xl shrink-0 ${isComics ? "bg-purple-500/15 text-purple-300" : "bg-orange-500/15 text-orange-400"}`}>
             <Icon className="w-6 h-6" />
           </div>
           <div className="min-w-0 pr-6">
@@ -187,12 +216,23 @@ export function AppPopup({ uid, enabled }: { uid: string | null; enabled: boolea
           </>
         )}
 
+        {isComics && (
+          <button
+            type="button"
+            onClick={() => void openComics()}
+            className="mt-5 w-full px-4 py-3 bg-purple-600 hover:bg-purple-500 active:scale-95 text-white rounded-xl text-sm font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-h-[48px]"
+          >
+            <BookOpen className="w-4 h-4" />
+            {current.ctaLabel}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={close}
           className="mt-4 w-full px-4 py-3 rounded-xl bg-white/5 hover:bg-white/10 text-white/80 text-sm font-bold transition-colors cursor-pointer min-h-[48px]"
         >
-          {isReferral ? "Agora não" : current.ctaLabel}
+          {isReferral || isComics ? "Agora não" : current.ctaLabel}
         </button>
         {queue.length > 1 && (
           <p className="mt-3 text-center text-[11px] text-white/35">
