@@ -86,6 +86,50 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     }
     throw new Error('No available BYSE source');
   };
+  // Dedupe + cache negativo da seleção: dezenas de byse-resolve 502 do
+  // MESMO título (prewarm de vários clientes/hover/efeitos) repetiam
+  // discovery+resolução inteiras — o negativo do pool dura só 5s.
+  // Requisições idênticas simultâneas compartilham UMA seleção; falha
+  // fica negativa por 30s (sem fonte: 60s) p/ todo mundo, e o próximo
+  // pedido depois da janela tenta de verdade. Renovação (refresh=1) e
+  // prepared NUNCA leem o negativo: são a recuperação explícita de quem
+  // já está assistindo. Sucesso não é cacheado aqui (pool já cacheia).
+  const selectInflight = new Map<string, Promise<any>>();
+  const selectNegative = new Map<string, { until: number; message: string; code?: string }>();
+  const selectDeduped = (query: any): Promise<any> => {
+    const id = Number(query.id || 0);
+    if (!id || query.prepared || query.refresh === '1') return select(query);
+    const key = [
+      id, query.s ?? '', query.e ?? '',
+      String(query.name || '').trim().toLowerCase().slice(0, 160),
+      String(query.exclude || '').split(',').filter(Boolean).sort().join(','),
+    ].join('|');
+    const negative = selectNegative.get(key);
+    if (negative && negative.until > Date.now()) {
+      const error = new Error(negative.message);
+      if (negative.code) (error as any).code = negative.code;
+      return Promise.reject(error);
+    }
+    if (negative) selectNegative.delete(key);
+    const inflight = selectInflight.get(key);
+    if (inflight) return inflight;
+    const promise = select(query).then(
+      (value) => { selectNegative.delete(key); return value; },
+      (error) => {
+        if (selectNegative.size >= 500) selectNegative.delete(selectNegative.keys().next().value!);
+        selectNegative.set(key, {
+          until: Date.now() + ((error as any)?.code === 'BYSE_NO_SOURCE' ? 60_000 : 30_000),
+          message: error instanceof Error ? error.message : String(error),
+          code: (error as any)?.code,
+        });
+        throw error;
+      },
+    ).finally(() => {
+      if (selectInflight.get(key) === promise) selectInflight.delete(key);
+    });
+    selectInflight.set(key, promise);
+    return promise;
+  };
   router.get(['/api/byse-resolve','/api/byse-proxy-iframe'], async (req,res) => {
     if (req.path === '/api/byse-proxy-iframe') setOwnWrapperHtmlHeaders(res);
     res.setHeader('Cache-Control','no-store');
@@ -99,7 +143,7 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
       // Cold resolution includes catalogue selection, provider authentication
       // and PoW. The modal owns the shorter deadline for switching players;
       // this route must not report a healthy cold source unavailable at 6s.
-      const resolved = await Promise.race([select(req.query), new Promise<never>((_,reject) => { timer = setTimeout(()=>reject(new Error('timeout')),45000); })]);
+      const resolved = await Promise.race([selectDeduped(req.query), new Promise<never>((_,reject) => { timer = setTimeout(()=>reject(new Error('timeout')),45000); })]);
       const proxyUrl = proxy(resolved.m3u8,resolved.fileId);
       const identity = new URLSearchParams();
       for (const field of ['id','s','e','name']) if (req.query[field]) identity.set(field,String(req.query[field]));

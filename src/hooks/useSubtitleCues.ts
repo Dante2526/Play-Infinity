@@ -310,7 +310,12 @@ export function useSubtitleCues({
       return;
     }
     let rafId = 0;
-    let lastText: string | null = null;
+    // Sentinela undefined (não null): o 1º tick de cada efeito SEMPRE
+    // publica o cue do instante atual — inclusive null. Com lastText
+    // nascendo null, seek p/ um trecho sem fala (gap) nunca limpava o
+    // cue da posição antiga: pausado/bufferizando (sem loop rAF) a
+    // legenda ficava presa na fala de onde o usuário saiu (51min→30min).
+    let lastText: string | null | undefined = undefined;
 
     const tick = () => {
       const exactTime = getInterpolatedSubtitleTime();

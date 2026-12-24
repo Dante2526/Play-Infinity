@@ -790,8 +790,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     isSeries,
     season,
     episode,
-    currentTime: playerStatus.currentTime,
-    paused: playerStatus.paused,
+    // Arrastando a timeline, a legenda acompanha o PONTO DO ARRASTE
+    // (congelada nele, sem extrapolar): voltar/avançar não deixa a
+    // fala da posição antiga na tela. Soltar/cancelar volta ao relógio
+    // real (destino otimista ou posição de origem, respectivamente).
+    currentTime: isScrubbing ? scrubTime : playerStatus.currentTime,
+    paused: playerStatus.paused || isScrubbing,
     buffering: playerStatus.buffering,
     playbackRate: playerStatus.playbackRate,
   });
@@ -3588,7 +3592,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
       {!isMiniPlayer && (
         <div
-          className={`absolute bottom-0 left-0 right-0 z-20 pt-1.5 flex flex-col transition-all duration-300 ${
+          // Prévia do scrub mora DENTRO deste container: com z-20 fixo,
+          // o z-50 do card não vencia a legenda (z-30, irmã) — a fala
+          // pintava POR CIMA da prévia. Com prévia visível o container
+          // sobe p/ z-40; sem prévia, legenda segue acima dos controles.
+          className={`absolute bottom-0 left-0 right-0 ${(hoverTime !== null || isScrubbing) && hasValidDuration && !isEffectiveExternal ? "z-40" : "z-20"} pt-1.5 flex flex-col transition-all duration-300 ${
             controlsVisible && !isLocked ? "opacity-100 translate-y-0 pointer-events-auto" : "opacity-0 translate-y-4 pointer-events-none"
           }`}
           style={{ 

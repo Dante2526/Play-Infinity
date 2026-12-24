@@ -61,12 +61,26 @@ interface ActivePrewarm {
 let pending: PendingPrewarm | null = null;
 let active: ActivePrewarm | null = null;
 const warmedKeys = new Map<string, number>();
-// Cache negativo: episódio sem fonte no Byse (404) não re-dispara a cada
-// hover/foco — era a fileira de byse-resolve 502 no console do T7E25.
-// 10min cobre a sessão de navegação; catálogo que ganha o episódio
-// aparece na próxima janela ou na abertura real (que não usa prewarm).
+// Cache negativo com backoff: título que falha no Byse não re-dispara
+// a cada hover/foco/efeito — era a fileira de byse-resolve 502 no
+// console (T7E25; Jogos Vorazes id=131631 dezenas de vezes em
+// 2026-12-23, porque só o 404 entrava no cache e o 502, não).
+// 404 definitivo: 10min direto. 502/429/rede: backoff exponencial
+// 30s -> 2min -> 10min por falha consecutiva do MESMO título.
+// Prewarm é oportunista: a abertura real do player não passa por aqui,
+// então segurar o prewarm nunca bloqueia reprodução — só para o loop.
 export const BYSE_PREWARM_NEGATIVE_TTL_MS = 10 * 60 * 1000;
-const failedKeys = new Map<string, number>();
+export const BYSE_PREWARM_FAILURE_BACKOFF_MS = [30 * 1000, 2 * 60 * 1000, BYSE_PREWARM_NEGATIVE_TTL_MS];
+const failedKeys = new Map<string, { until: number; count: number }>();
+
+function recordPrewarmFailure(key: string, definitive: boolean) {
+  const prev = failedKeys.get(key);
+  const count = definitive
+    ? BYSE_PREWARM_FAILURE_BACKOFF_MS.length
+    : Math.min((prev?.count ?? 0) + 1, BYSE_PREWARM_FAILURE_BACKOFF_MS.length);
+  if (failedKeys.size >= 80 && !failedKeys.has(key)) failedKeys.delete(failedKeys.keys().next().value!);
+  failedKeys.set(key, { until: Date.now() + BYSE_PREWARM_FAILURE_BACKOFF_MS[count - 1], count });
+}
 
 function prewarmKey(isTv: boolean, id: number, season: number, episode: number): string {
   return `${isTv ? 'tv' : 'movie'}:${id}:${season}:${episode}`;
@@ -103,9 +117,9 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
   const warmedUntil = warmedKeys.get(key);
   if (warmedUntil && warmedUntil > Date.now()) return Promise.resolve('warmed');
   if (warmedUntil) warmedKeys.delete(key);
-  const failedUntil = failedKeys.get(key);
-  if (failedUntil && failedUntil > Date.now()) return Promise.resolve('failed');
-  if (failedUntil) failedKeys.delete(key);
+  const failed = failedKeys.get(key);
+  if (failed && failed.until > Date.now()) return Promise.resolve('failed');
+  // Expirado mantém o count: a próxima falha sobe o degrau do backoff.
 
   // Mesmo item já pendente/em andamento: junta-se a ele (sem duplicar) e
   // eleva a prioridade se quem chegou agora é mais importante — assim um
@@ -172,15 +186,13 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
         if (data?.success && data?.fileId) {
           if (warmedKeys.size >= 80) warmedKeys.delete(warmedKeys.keys().next().value!);
           warmedKeys.set(key, Date.now() + BYSE_PREWARM_TTL_MS);
+          failedKeys.delete(key);
           result = 'warmed';
         } else {
           result = controller.signal.aborted ? 'aborted' : 'failed';
-          // Só o 404 definitivo entra no cache negativo; 502/timeout é
-          // transitório e pode aquecer na próxima intenção.
-          if (result === 'failed' && status === 404) {
-            if (failedKeys.size >= 80) failedKeys.delete(failedKeys.keys().next().value!);
-            failedKeys.set(key, Date.now() + BYSE_PREWARM_NEGATIVE_TTL_MS);
-          }
+          // 404 definitivo e 502/429 transitório entram no cache
+          // negativo (backoff por título); abort por preempção, não.
+          if (result === 'failed') recordPrewarmFailure(key, status === 404);
         }
         // Limpa o ativo ANTES de resolver: quem aguarda a promise (fila da
         // Home) precisa enxergar o slot livre ao disparar o próximo item.
@@ -188,7 +200,9 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
         resolvePromise(result);
       })
       .catch(() => {
-        // Ignora erros de abort ou rede (aquecimento oportunista e não-bloqueante)
+        // Erro de rede também entra no backoff (sem rede, cada hover
+        // re-disparava); abort por preempção não pune o título.
+        if (!controller.signal.aborted) recordPrewarmFailure(key, false);
         if (active === entry) active = null;
         resolvePromise(controller.signal.aborted ? 'aborted' : 'failed');
       });

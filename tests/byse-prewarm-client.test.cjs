@@ -163,11 +163,16 @@ test('mesmo item: join sem duplicar e eleva prioridade do pendente', async () =>
   assert.equal(await nextEp, 'warmed');
 });
 
-test('falha do resolve não marca como aquecido', async () => {
+test('falha do resolve não marca como aquecido (retry só após o backoff)', async () => {
+  const t0 = nativeNow();
+  Date.now = () => t0;
   const attempt = api.triggerBysePrewarm({ id: 50, type: 'movie', debounceMs: 0, priority: 'low' });
   await tick();
   calls[0].resolve({ ok: true, json: async () => ({ success: false }) });
   assert.equal(await attempt, 'failed');
+  assert.equal(await api.triggerBysePrewarm({ id: 50, type: 'movie', debounceMs: 0, priority: 'low' }), 'failed');
+  assert.equal(calls.length, 1, 'dentro do backoff não re-dispara');
+  Date.now = () => t0 + 31 * 1000;
   const retry = api.triggerBysePrewarm({ id: 50, type: 'movie', debounceMs: 0, priority: 'low' });
   await tick();
   assert.equal(calls.length, 2);
@@ -267,14 +272,24 @@ test('404 definitivo entra no cache negativo: hover repetido não re-dispara bys
   assert.equal(calls.length, 1, 'segundo hover usa o cache negativo, sem nova requisição');
 });
 
-test('502 transitório NÃO entra no cache negativo: próxima intenção tenta de novo', async () => {
-  const first = api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 24, debounceMs: 0, priority: 'low' });
+test('502 entra no backoff: repetição imediata não re-dispara; após 30s tenta e sucesso limpa', async () => {
+  assert.deepEqual(api.BYSE_PREWARM_FAILURE_BACKOFF_MS, [30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000]);
+  const t0 = nativeNow();
+  Date.now = () => t0;
+  const first = api.triggerBysePrewarm({ id: 131631, type: 'movie', name: 'Jogos Vorazes', debounceMs: 0, priority: 'low' });
   await tick();
   calls[0].resolve({ ok: false, status: 502, json: async () => ({ success: false }) });
   assert.equal(await first, 'failed');
-  const second = api.triggerBysePrewarm({ id: 15260, type: 'tv', season: 7, episode: 24, debounceMs: 0, priority: 'low' });
+  // Dezenas de hover/efeito no mesmo título: nenhuma requisição nova.
+  for (let i = 0; i < 20; i++) {
+    assert.equal(await api.triggerBysePrewarm({ id: 131631, type: 'movie', debounceMs: 0, priority: 'low' }), 'failed');
+  }
   await tick();
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1, 'backoff segura o loop de 502');
+  Date.now = () => t0 + 31 * 1000;
+  const second = api.triggerBysePrewarm({ id: 131631, type: 'movie', debounceMs: 0, priority: 'low' });
+  await tick();
+  assert.equal(calls.length, 2, 'janela vencida tenta de verdade');
   calls[1].resolve(okResponse());
   assert.equal(await second, 'warmed');
 });

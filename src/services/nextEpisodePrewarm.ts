@@ -81,6 +81,19 @@ interface ActivePrewarm {
 let pending: PendingPrewarm | null = null;
 let active: ActivePrewarm | null = null;
 const warmedKeys = new Map<string, number>();
+// Cache negativo com backoff (irmão do bysePrewarm): provedor que
+// falha p/ este episódio não re-dispara a cada ciclo de prepare —
+// 30s -> 2min -> 10min por falha consecutiva. Prewarm é oportunista;
+// a troca real de episódio resolve pela abertura normal.
+export const NEXT_EPISODE_PREWARM_FAILURE_BACKOFF_MS = [30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000];
+const failedKeys = new Map<string, { until: number; count: number }>();
+
+function recordPrewarmFailure(key: string) {
+  const prev = failedKeys.get(key);
+  const count = Math.min((prev?.count ?? 0) + 1, NEXT_EPISODE_PREWARM_FAILURE_BACKOFF_MS.length);
+  if (failedKeys.size >= 80 && !failedKeys.has(key)) failedKeys.delete(failedKeys.keys().next().value!);
+  failedKeys.set(key, { until: Date.now() + NEXT_EPISODE_PREWARM_FAILURE_BACKOFF_MS[count - 1], count });
+}
 
 function prewarmKey(input: NextEpisodePrewarmInput): string {
   return `${input.provider}:${input.id}:${input.season}:${input.episode}`;
@@ -160,6 +173,8 @@ export function triggerNextEpisodePrewarm(
   const warmedUntil = warmedKeys.get(key);
   if (warmedUntil && warmedUntil > Date.now()) return Promise.resolve('warmed');
   if (warmedUntil) warmedKeys.delete(key);
+  const failed = failedKeys.get(key);
+  if (failed && failed.until > Date.now()) return Promise.resolve('failed');
 
   if (pending?.key === key) {
     if (rank > PRIORITY_RANK[pending.priority]) pending.priority = priority;
@@ -193,7 +208,8 @@ export function triggerNextEpisodePrewarm(
     active = entry;
     // Teto do prewarm: resolução fria de recente pode levar ~10s no
     // servidor; além disso não vale segurar o slot único do cliente.
-    const capTimer = setTimeout(() => controller.abort(), 15000);
+    let capFired = false;
+    const capTimer = setTimeout(() => { capFired = true; controller.abort(); }, 15000);
 
     fetch(`${getApiBaseUrl()}${buildNextEpisodePrewarmUrl(input)}`, {
       signal: controller.signal,
@@ -205,9 +221,15 @@ export function triggerNextEpisodePrewarm(
         if (isWarmedResponse(input.provider, data)) {
           if (warmedKeys.size >= 80) warmedKeys.delete(warmedKeys.keys().next().value!);
           warmedKeys.set(key, Date.now() + WARMED_TTL_MS[input.provider]);
+          failedKeys.delete(key);
           result = 'warmed';
+        } else if (capFired) {
+          // Teto de 15s estourado é falha do provedor, não preempção.
+          recordPrewarmFailure(key);
+          result = 'failed';
         } else {
           result = controller.signal.aborted ? 'aborted' : 'failed';
+          if (result === 'failed') recordPrewarmFailure(key);
         }
         clearTimeout(capTimer);
         if (active === entry) active = null;
@@ -215,8 +237,9 @@ export function triggerNextEpisodePrewarm(
       })
       .catch(() => {
         clearTimeout(capTimer);
+        if (capFired || !controller.signal.aborted) recordPrewarmFailure(key);
         if (active === entry) active = null;
-        resolvePromise(controller.signal.aborted ? 'aborted' : 'failed');
+        resolvePromise(capFired ? 'failed' : controller.signal.aborted ? 'aborted' : 'failed');
       });
   }, delay);
 
