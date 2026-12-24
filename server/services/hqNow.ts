@@ -537,7 +537,7 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   // Ids entram como literal inteiro já validado (aceito p/ Int e ID);
   // busca entra via JSON.stringify (string escapada).
   const queries = {
-    recent: `{ getRecentlyUpdatedHqs { id name editoraId status publisherName hqCover synopsis updatedAt updatedChapters } }`,
+    recent: `{ getRecentlyUpdatedHqs { id name hqCover synopsis updatedAt updatedChapters } }`,
     mostViewed: `{ getHqsByFilters(orderByViews: true, limit: 24, loadCovers: true) { ${ITEM_FIELDS} updatedAt } }`,
     publisher: (publisherId: number) =>
       `{ getHqsByFilters(orderByViews: false, limit: ${PUBLISHER_FETCH_LIMIT}, publisherId: ${publisherId}, loadCovers: true) { ${ITEM_FIELDS} updatedAt } }`,
@@ -597,7 +597,8 @@ export function createHqNowService(deps: HqNowDeps = {}) {
 
   async function getSeries(id: number): Promise<{ series: HqSeries; stale: boolean }> {
     const { value, stale } = await cached(`series:${id}`, metadataTtlMs, async () => {
-      const raw = (await graphql(queries.series(id))).getHqsById;
+      const rawList = (await graphql(queries.series(id))).getHqsById;
+      const raw = Array.isArray(rawList) ? rawList[0] : rawList;
       if (!raw || typeof raw !== "object") {
         throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
       }

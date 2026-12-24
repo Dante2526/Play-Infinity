@@ -70,18 +70,18 @@ async function fakeFetch(url, options = {}) {
     } else if (query.includes('getHqsByName')) {
       data = { getHqsByName: query.includes('Batman') ? [item(10, 'Batman Ano Um', 1)] : [] };
     } else if (query.includes('getHqsById(id: 11)')) {
-      data = { getHqsById: { ...item(11, 'HQ Removida', 3, { status: 'Indisponível' }),
-        capitulos: [{ id: 110, name: 'Cap 1', number: 1 }] } };
+      data = { getHqsById: [{ ...item(11, 'HQ Removida', 3, { status: 'Indisponível' }),
+        capitulos: [{ id: 110, name: 'Cap 1', number: 1 }] }] };
     } else if (query.includes('getHqsById(id: 10)')) {
       const caps = [
         { id: 98, name: 'Cap 1', number: 1 },
         { id: 99, name: 'Cap 2', number: 2 },
         { id: 100, name: 'Cap 3', number: 3 },
       ];
-      data = { getHqsById: { ...item(10, 'Batman Ano Um', 1),
-        capitulos: state.chapterOrder === 'desc' ? [...caps].reverse() : caps } };
+      data = { getHqsById: [{ ...item(10, 'Batman Ano Um', 1),
+        capitulos: state.chapterOrder === 'desc' ? [...caps].reverse() : caps }] };
     } else if (query.includes('getHqsById')) {
-      data = { getHqsById: null };
+      data = { getHqsById: [] };
     } else if (query.includes('getChapterById(chapterId: 100)')) {
       const caps = [
         { id: 98, name: 'Cap 1', number: 1 },
