@@ -122,10 +122,11 @@ router.get("/api/bolodechocolate", async (req, res) => {
     // watcher), forceTokenRefresh nunca rodava com fonte presente e o
     // boloCacheMap segurava a URL expirada pelo TTL inteiro.
     const refreshRequested = isLiveRetryRefreshQuery(req.query as Record<string, unknown>);
-    res.setHeader(
-      "Cache-Control",
-      refreshRequested ? "no-store, no-cache, must-revalidate" : "public, max-age=60",
-    );
+    // Erro (400/502/500) nunca cacheável: public só no 200 válido.
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    const okCache = () => {
+      if (!refreshRequested) res.setHeader("Cache-Control", "public, max-age=60");
+    };
 
     // Nome real do canal (com espaço/acento), validado sem caracteres
     // de path: é este nome que getSaimoDashSource/getSaimoLiveDashSource
@@ -181,6 +182,7 @@ router.get("/api/bolodechocolate", async (req, res) => {
       saimoDash = getSaimoLiveDashSource(canal) || getSaimoDashSource(canal);
     }
     if (saimoDash) {
+      okCache();
       return res.json({
         mpd_url: saimoDash.url,
         ck_id: saimoDash.ckId,
@@ -195,7 +197,7 @@ router.get("/api/bolodechocolate", async (req, res) => {
     // o resultado da renovação recente.
     const cached = boloCacheMap.get(cacheKey);
     if (cached && cached.expires > Date.now()) {
-      return res.json({ mpd_url: cached.url, ck_id: cached.ck_id, ck_key: cached.ck_key, cached: true });
+      okCache(); return res.json({ mpd_url: cached.url, ck_id: cached.ck_id, ck_key: cached.ck_key, cached: true });
     }
 
     // Fetch do bolodechocolate.fit: só o slug [a-z0-9_-] entra no
@@ -233,7 +235,7 @@ router.get("/api/bolodechocolate", async (req, res) => {
     // Sem URL no log: mpd_url carrega token da CDN.
     console.log(`[bolodechocolate] Canal: ${canal} | fonte decodificada`);
 
-    return res.json({
+    okCache(); return res.json({
       mpd_url: decoded.url,
       ck_id: decoded.ck_id,
       ck_key: decoded.ck_key,

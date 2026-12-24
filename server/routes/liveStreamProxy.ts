@@ -476,8 +476,8 @@ export function continuousTsSegmentChunks(
           }
           upstreamText = cappedText;
         } else if (upstreamRes.body && typeof (upstreamRes.body as any).getReader === "function") {
+          const reader = (upstreamRes.body as any).getReader();
           try {
-            const reader = (upstreamRes.body as any).getReader();
             const chunks: Buffer[] = [];
             let total = 0;
             let treatedAsBinary = false;
@@ -534,7 +534,16 @@ export function continuousTsSegmentChunks(
               }
               upstreamText = peekText;
             }
-          } catch (_) {}
+          } catch (_) {
+            // Idle/erro no sniff: reader travado + catch mudo caía no
+            // pipe com body locked -> 502 com Cache-Control immutable.
+            // Cancela, aborta e responde 502 no-store honesto.
+            try { await reader.cancel(); } catch {}
+            try { activeFetchController?.abort(); } catch {}
+            if (clientController.signal.aborted || res.destroyed) return;
+            res.setHeader("Cache-Control", "no-store");
+            return res.status(502).send("Upstream stream unavailable");
+          }
         } else {
           try {
             const { text: peekText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
@@ -545,7 +554,12 @@ export function continuousTsSegmentChunks(
               isM3U8 = true;
             }
             upstreamText = peekText;
-          } catch (_) {}
+          } catch (_) {
+            try { activeFetchController?.abort(); } catch {}
+            if (clientController.signal.aborted || res.destroyed) return;
+            res.setHeader("Cache-Control", "no-store");
+            return res.status(502).send("Upstream stream unavailable");
+          }
         }
       }
 
@@ -768,6 +782,13 @@ export function continuousTsSegmentChunks(
       // sem 502 (resposta já fechada) e sem poluir o log.
       if (res.writableEnded || res.destroyed) return;
       console.warn("[Live Stream Proxy Warning]:", err?.message || err);
+      if (!res.headersSent) {
+        // Erro nunca herda cache de mídia (immutable/private) nem
+        // framing residual gravado antes da falha.
+        res.setHeader("Cache-Control", "no-store");
+        res.removeHeader("Content-Length");
+        res.removeHeader("Content-Range");
+      }
       return res.status(502).send("Upstream stream unavailable");
     }
   });

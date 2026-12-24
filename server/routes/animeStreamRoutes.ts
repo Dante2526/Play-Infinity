@@ -5,7 +5,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { readTextWithCap, fetchWithValidatedRedirects, RedirectBlockedError } from "../utils/httpSecurity";
 import { resolveVixsrcStream, resolveDirectAnimeStream } from "./diagnostics";
 import { Readable } from "stream";
-import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaCacheHeaders, proxyMediaFraming } from "../utils/proxyStream";
 import { classifyLiveHlsUriTag, resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 
 // Rotas de anime extraídas de videoScrapers.ts (refatoração Fase 2, sem
@@ -292,7 +292,9 @@ export function animeUpstreamRangeHeader(
       // em init fMP4 (.mp4/.m4s), AAC ou legenda .vtt quebra player
       // nativo/Safari; segmento TS disfarçado continua caindo em MP2T.
       res.setHeader("Content-Type", resolveLiveSegmentContentType(rawUrl, contentType));
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      const mediaCache = proxyMediaCacheHeaders({ status: framing.status, requestedRange: upstreamRange, publicMaxAge: 3600 });
+      res.setHeader("Cache-Control", mediaCache.cacheControl);
+      if (mediaCache.vary) res.setHeader("Vary", mediaCache.vary);
       res.setHeader("Accept-Ranges", "bytes");
       if (framing.contentLength !== null) {
         res.setHeader("Content-Length", String(framing.contentLength));

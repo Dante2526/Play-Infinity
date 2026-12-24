@@ -12,7 +12,7 @@ import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
-import { proxyMediaFraming } from "../utils/proxyStream";
+import { proxyMediaCacheHeaders, proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
@@ -569,7 +569,9 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     }
     res.status(framing.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Cache-Control", "public, max-age=300");
+    const mediaCache = proxyMediaCacheHeaders({ status: framing.status, requestedRange: streamberryUpstreamRangeHeader(targetUrl, clientRange), publicMaxAge: 300 });
+    res.setHeader("Cache-Control", mediaCache.cacheControl);
+    if (mediaCache.vary) res.setHeader("Vary", mediaCache.vary);
     res.setHeader("Accept-Ranges", "bytes");
     // CDN mascara TS como text/css ou image/* (vira mp2t), mas .m4s/.aac/
     // .vtt mantêm o tipo real pela extensão.

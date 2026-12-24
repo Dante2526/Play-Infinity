@@ -770,7 +770,7 @@ subtitlesRouter.get("/api/subtitle-file", subtitleFileLimiter, (req, res) => {
       return res.status(304).end();
     }
     const fileStream = fs.createReadStream(realPath);
-    fileStream.on("error", () => { if (!res.headersSent) res.status(500).send("Error reading file"); else res.destroy(); });
+    fileStream.on("error", () => { if (!res.headersSent) { res.setHeader("Cache-Control", "no-store"); res.status(500).send("Error reading file"); } else res.destroy(); });
     res.once("close", () => fileStream.destroy());
     fileStream.pipe(res);
   } catch (e) {

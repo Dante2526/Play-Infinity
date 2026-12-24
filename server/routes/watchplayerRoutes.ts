@@ -9,7 +9,7 @@ import { isWatchPlayerUnavailablePage } from "../services/playbackChecks";
 import { fetchWatchPlayerPageCached, type WatchPlayerPage } from "../services/watchPlayerPageCache";
 import { fetchWithValidatedRedirects, readJsonWithCap, readTextWithCap, PROXY_HTML_SANDBOX_CSP, OPAQUE_ORIGIN_SHIM_TAG } from "../utils/httpSecurity";
 import { setBoundedMapEntry } from "../utils/boundedCache";
-import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaCacheHeaders, proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { isWatchLegendadoHtml, selectWatchPlayerChoice } from "../services/playbackHealth";
 export { isWatchLegendadoHtml, selectWatchPlayerChoice };
@@ -2465,7 +2465,9 @@ const router = Router();
         "Content-Type",
         resolveLiveSegmentContentType(upstream.url || effectiveUrl, contentType),
       );
-      res.setHeader("Cache-Control", "private, max-age=600");
+      const mediaCache = proxyMediaCacheHeaders({ status: framing.status, requestedRange: lastForwardedRange, publicMaxAge: 600, privateOnly: true });
+      res.setHeader("Cache-Control", mediaCache.cacheControl);
+      if (mediaCache.vary) res.setHeader("Vary", mediaCache.vary);
       res.setHeader("X-Accel-Buffering", "no");
       res.setHeader("accept-ranges", "bytes");
       if (framing.contentLength !== null) {

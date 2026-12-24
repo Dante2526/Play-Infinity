@@ -145,6 +145,28 @@ export function proxyMediaFraming(input: {
   };
 }
 
+/**
+ * Cache de mídia proxied: 206 é fatia de Range — cache compartilhado
+ * sem Vary serviria a fatia errada pra outro Range da mesma URL
+ * (BYTERANGE/fMP4). Fatia = private + Vary: Origin, Range; 200 inteiro
+ * mantém o TTL público do chamador. Erro nunca passa por aqui.
+ */
+export function proxyMediaCacheHeaders(input: {
+  status: number;
+  requestedRange?: string | null;
+  publicMaxAge: number;
+  privateOnly?: boolean;
+}): { cacheControl: string; vary: string | null } {
+  const isSlice = input.status === 206 || Boolean(String(input.requestedRange || "").trim());
+  if (isSlice) {
+    return { cacheControl: `private, max-age=${input.publicMaxAge}`, vary: "Origin, Range" };
+  }
+  return {
+    cacheControl: `${input.privateOnly ? "private" : "public"}, max-age=${input.publicMaxAge}`,
+    vary: null,
+  };
+}
+
 interface PipeTarget {
   writableEnded?: boolean;
   destroyed?: boolean;

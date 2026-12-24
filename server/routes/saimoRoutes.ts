@@ -10,7 +10,7 @@ import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../uti
 import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
-import { pipeUpstreamToResponse, proxyMediaFraming } from "../utils/proxyStream";
+import { pipeUpstreamToResponse, proxyMediaCacheHeaders, proxyMediaFraming } from "../utils/proxyStream";
 import { resolveLiveSegmentContentType } from "../utils/liveHlsPlaylist";
 import { authorizeDownloadRequest } from "../services/downloadAccess";
 
@@ -586,6 +586,9 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Content-Length", String(buf.length));
       if (bufferedFraming.contentRange) res.setHeader("Content-Range", bufferedFraming.contentRange);
+      const bufferedCache = proxyMediaCacheHeaders({ status: bufferedFraming.status, requestedRange, publicMaxAge: 3600 });
+      res.setHeader("Cache-Control", bufferedCache.cacheControl);
+      if (bufferedCache.vary) res.setHeader("Vary", bufferedCache.vary);
       return res.end(buf);
     }
 
@@ -625,7 +628,9 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
       res.setHeader("Content-Length", String(framing.contentLength));
     }
     if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    const mediaCache = proxyMediaCacheHeaders({ status: framing.status, requestedRange, publicMaxAge: 3600 });
+    res.setHeader("Cache-Control", mediaCache.cacheControl);
+    if (mediaCache.vary) res.setHeader("Vary", mediaCache.vary);
     res.setHeader("X-Accel-Buffering", "no");
 
     const bodyAny = upstream.body as any;

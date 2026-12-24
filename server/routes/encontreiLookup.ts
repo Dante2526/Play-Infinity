@@ -587,6 +587,7 @@ router.all("/api/check-playable-batch", async (req, res) => {
     });
   } catch (err: any) {
     console.error("[check-playable-batch] Erro:", err);
+    res.setHeader("Cache-Control", "no-store");
     return res.status(500).json({ error: "Erro interno" });
   }
 });
@@ -619,6 +620,7 @@ router.get("/api/available-tmdb-ids", (req, res) => {
     });
   } catch (err: any) {
     console.error("[available-tmdb-ids] Erro:", err);
+    res.setHeader("Cache-Control", "no-store");
     return res.status(500).json({ error: "Erro interno" });
   }
 });
@@ -818,6 +820,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
     return res.json(result);
   } catch (err: any) {
     console.error("[encontrei-lookup] Erro:", err);
+    res.setHeader("Cache-Control", "no-store");
     return res.status(500).json({ error: "Erro interno" });
   }
 });
@@ -1002,6 +1005,7 @@ router.get("/api/downloads-catalog", (req, res) => {
     });
   } catch (err: any) {
     console.error("[downloads-catalog] Erro:", err);
+    res.setHeader("Cache-Control", "no-store");
     return res.status(500).json({ error: "Erro interno ao carregar catálogo de downloads" });
   }
 });

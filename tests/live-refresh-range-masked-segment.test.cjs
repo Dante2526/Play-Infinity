@@ -72,8 +72,9 @@ test('item3: bolodechocolate honra _cb com refresh, bypass e no-store', () => {
   assert.ok(src.includes('boloCacheMap.delete(cacheKey)'), 'invalida cache de 5 min');
   assert.ok(src.includes('clearExternalCatalogCache()'), 'invalida cache de arquivo que sombreava o watcher');
   assert.ok(
-    src.includes('refreshRequested ? "no-store, no-cache, must-revalidate" : "public, max-age=60"'),
-    'retry sem cache público; normal mantém o de sempre',
+    src.includes('res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate")') &&
+    src.includes('if (!refreshRequested) res.setHeader("Cache-Control", "public, max-age=60")'),
+    'erro/retry sem cache público; public só no 200 normal',
   );
   // Refresh forçado roda ANTES da busca e o watcher fresco vem primeiro.
   const forceIdx = src.indexOf('await forceTokenRefresh(canal);');
