@@ -3,6 +3,7 @@ import { getMinhaTelaEmbedHosts } from "./minhatelaCatalog";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { readTextWithCap, EMBED_HTML_SANDBOX_CSP } from "../utils/httpSecurity";
 import { isPrivateOrLocalHost, isPrivateOrLocalIp } from "../utils/helpers";
+import { deriveWatchRequestOrigin } from "./watchHlsProxy";
 
 /**
  * Hosts mortos, que retornam erro (403/404/502), caem em telas brancas com anúncio
@@ -71,6 +72,21 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 400;
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/**
+ * Origem nossa p/ absolutizar /api/embed-player em iframe filho: o
+ * <base href> do upstream sequestra caminho root-relative (resolve
+ * contra o host deles → 404/tela preta). Sem Host confiável (probe
+ * interno, testes) cai na origem de produção — nunca relativo.
+ */
+export const DEFAULT_EMBED_PROXY_ORIGIN = "https://play-infinity.stream";
+
+export function normalizeEmbedProxyOrigin(origin?: string | null): string {
+  const o = String(origin || "").trim();
+  return /^https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(o)
+    ? o
+    : DEFAULT_EMBED_PROXY_ORIGIN;
+}
 
 // ---------------------------------------------------------------------------
 // Allowlist de hosts (entry URLs)
@@ -379,7 +395,7 @@ const SANITIZER_JS = [
   "        var host = new URL(abs).hostname.toLowerCase();",
   "        if (EMBED_HOSTS.indexOf(host) < 0) return v;",
   "      } catch (e) { return v; }",
-  "      return '/api/embed-player?url=' + encodeURIComponent(abs);",
+  "      return (window.__EMBED_PROXY_ORIGIN__ || '') + '/api/embed-player?url=' + encodeURIComponent(abs);",
   "    }",
   "    var origSetAttr = HTMLIFrameElement.prototype.setAttribute;",
   "    HTMLIFrameElement.prototype.setAttribute = function (n, v) {",
@@ -521,7 +537,8 @@ function stripAdversarialScripts(html: string): string {
  * morto, blacklist ou privado fica com o src original (carrega direto,
  * herdando o sandbox) em vez de virar 403/tela preta no handler.
  */
-export function rewriteChildIframes(html: string): string {
+export function rewriteChildIframes(html: string, proxyOrigin?: string): string {
+  const origin = normalizeEmbedProxyOrigin(proxyOrigin);
   return html.replace(/(<iframe\b[^>]*?\s)src=['"]([^'"]+)['"]([^>]*)>/gi, (whole, before, src, after) => {
     const decoded = src.replace(/&amp;/g, "&").trim();
     const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;
@@ -529,7 +546,7 @@ export function rewriteChildIframes(html: string): string {
     recordDiscoveredEmbedHost(absolute);
     if (!isAllowedEmbedUrl(absolute)) return whole;
     const safeUrl = absolute.replace(/[&]/g, "%26").replace(/#/g, "%23");
-    return `${before}src="/api/embed-player?url=${safeUrl}"${after}>`;
+    return `${before}src="${origin}/api/embed-player?url=${safeUrl}"${after}>`;
   });
 }
 
@@ -564,9 +581,10 @@ export function unwrapKnownEmbedUrl(rawUrl: string): string {
 }
 
 /** Injeta <base> + sanitizador o mais cedo possível no <head>. */
-export function sanitizeEmbedHtml(html: string, baseUrl: string): string {
+export function sanitizeEmbedHtml(html: string, baseUrl: string, proxyOrigin?: string): string {
+  const origin = normalizeEmbedProxyOrigin(proxyOrigin);
   let out = stripAdversarialScripts(html);
-  out = rewriteChildIframes(out);
+  out = rewriteChildIframes(out, origin);
 
   let origSearch = "";
   let origHref = baseUrl;
@@ -595,7 +613,7 @@ export function sanitizeEmbedHtml(html: string, baseUrl: string): string {
   // JSON.stringify NÃO escapa "</script>": search/href vêm da URL do embed
   // (query do cliente) e quebravam o bloco injetado (XSS refletido).
   const scriptJson = (v: string) => JSON.stringify(v).replace(/</g, "\\u003c");
-  const searchInitJs = `window.__EMBED_SEARCH__ = ${scriptJson(origSearch)}; window.__EMBED_HREF__ = ${scriptJson(origHref)}; window.__EMBED_ALLOWED_HOSTS__ = ${allowedHostsJson};`;
+  const searchInitJs = `window.__EMBED_SEARCH__ = ${scriptJson(origSearch)}; window.__EMBED_HREF__ = ${scriptJson(origHref)}; window.__EMBED_ALLOWED_HOSTS__ = ${allowedHostsJson}; window.__EMBED_PROXY_ORIGIN__ = ${scriptJson(origin)};`;
   const inject = `${baseTag}<script>${searchInitJs}\n${SANITIZER_JS}</script>`;
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => m + inject);
@@ -668,6 +686,17 @@ export function shouldInvalidateEmbedCache(status: number): boolean {
 /** Cache-Control da resposta do handler: fallback nunca é cacheável. */
 export function embedCacheControl(fellBack: boolean): string {
   return fellBack ? "no-store" : "public, max-age=300";
+}
+
+/**
+ * Cache-Control do /api/embed-probe: só probe saudável (alive sem
+ * fallback) merece 5 min público. Fallback é falha transitória de
+ * fetch — no-store, senão o browser congela o canal como morto por
+ * 5 min depois do sinal voltar. Morto sem fallback: TTL curto privado.
+ */
+export function embedProbeCacheControl(result: { alive: boolean; fallback: boolean }): string {
+  if (result.fallback) return "no-store";
+  return result.alive ? "public, max-age=300" : "private, max-age=15";
 }
 
 async function fetchHtml(url: string, referer?: string): Promise<FetchHtmlResult> {
@@ -751,39 +780,43 @@ const htmlCache = new Map<string, { at: number; value: EmbedPlayerHtmlMeta; byte
 const CACHE_MAX_BYTES = 32 * 1024 * 1024;
 let htmlCacheBytes = 0;
 
-function cacheDelete(url: string): void {
-  const hit = htmlCache.get(url);
+function cacheDelete(key: string): void {
+  const hit = htmlCache.get(key);
   if (hit) htmlCacheBytes -= hit.bytes;
-  htmlCache.delete(url);
+  htmlCache.delete(key);
 }
 
-function cacheGet(url: string): EmbedPlayerHtmlMeta | null {
-  const hit = htmlCache.get(url);
+function cacheGet(key: string): EmbedPlayerHtmlMeta | null {
+  const hit = htmlCache.get(key);
   if (!hit) return null;
   if (Date.now() - hit.at > CACHE_TTL_MS) {
-    cacheDelete(url);
+    cacheDelete(key);
     return null;
   }
   return hit.value;
 }
 
-function cacheSet(url: string, value: EmbedPlayerHtmlMeta): void {
+function cacheSet(key: string, value: EmbedPlayerHtmlMeta): void {
   if (value.fellBack) return;
   const bytes = (value.html?.length || 0) + (value.rawHtml?.length || 0);
   if (bytes > CACHE_MAX_BYTES) return;
-  cacheDelete(url);
+  cacheDelete(key);
   while (htmlCache.size >= CACHE_MAX_ENTRIES || htmlCacheBytes + bytes > CACHE_MAX_BYTES) {
     const oldest = htmlCache.keys().next().value;
     if (oldest === undefined) break;
     cacheDelete(oldest);
   }
-  htmlCache.set(url, { at: Date.now(), value, bytes });
+  htmlCache.set(key, { at: Date.now(), value, bytes });
   htmlCacheBytes += bytes;
 }
 
 /** Remove uma entrada do cache (ex.: upstream respondeu 401/403/404/410). */
 export function invalidateEmbedCache(url: string): void {
-  cacheDelete(url);
+  // Chave inclui a origem (HTML absolutizado difere localhost × produção):
+  // invalida todas as variantes da URL.
+  for (const key of [...htmlCache.keys()]) {
+    if (key === url || key.endsWith(`\n${url}`)) cacheDelete(key);
+  }
 }
 
 /**
@@ -791,8 +824,8 @@ export function invalidateEmbedCache(url: string): void {
  * REDIRECT_HOPS saltos), sanitiza a página final e devolve o HTML pronto.
  * Em caso de falha devolve o stub de fallback (location.replace original).
  */
-export async function resolveEmbedPlayerHtml(url: string): Promise<string> {
-  const { html } = await resolveEmbedPlayerHtmlWithMeta(url);
+export async function resolveEmbedPlayerHtml(url: string, proxyOrigin?: string): Promise<string> {
+  const { html } = await resolveEmbedPlayerHtmlWithMeta(url, proxyOrigin);
   return html;
 }
 
@@ -802,8 +835,10 @@ export async function resolveEmbedPlayerHtml(url: string): Promise<string> {
  * falhou) ou de uma página real sanitizada. Sucesso é cacheado com o meta
  * completo; fallback nunca entra no cache.
  */
-export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<EmbedPlayerHtmlMeta> {
-  const cached = cacheGet(url);
+export async function resolveEmbedPlayerHtmlWithMeta(url: string, proxyOrigin?: string): Promise<EmbedPlayerHtmlMeta> {
+  const origin = normalizeEmbedProxyOrigin(proxyOrigin);
+  const cacheKey = `${origin}\n${url}`;
+  const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
   let current = unwrapKnownEmbedUrl(url);
@@ -839,8 +874,8 @@ export async function resolveEmbedPlayerHtmlWithMeta(url: string): Promise<Embed
   }
 
   if (html != null) {
-    const meta: EmbedPlayerHtmlMeta = { html: sanitizeEmbedHtml(html, current), fellBack: false, rawHtml: html };
-    cacheSet(url, meta);
+    const meta: EmbedPlayerHtmlMeta = { html: sanitizeEmbedHtml(html, current, origin), fellBack: false, rawHtml: html };
+    cacheSet(cacheKey, meta);
     return meta;
   }
   return { html: buildEmbedFallbackHtml(url), fellBack: true, rawHtml: null };
@@ -882,7 +917,12 @@ export async function handleEmbedPlayerRequest(req: Request, res: Response): Pro
     return;
   }
   try {
-    const { html, fellBack } = await resolveEmbedPlayerHtmlWithMeta(raw);
+    const requestOrigin = deriveWatchRequestOrigin(
+      req.headers?.host,
+      req.headers?.["x-forwarded-proto"] as string | undefined,
+      req.protocol,
+    );
+    const { html, fellBack } = await resolveEmbedPlayerHtmlWithMeta(raw, requestOrigin);
     res.status(200)
       .set("Content-Type", "text/html; charset=utf-8")
       .set("Cache-Control", embedCacheControl(fellBack))
@@ -950,7 +990,7 @@ const PLAYER_RE =
  *   não encontramos player → indeterminado (conservadoramente alive).
  * - status "ok" + sizeBytes pequeno: provável stub → !alive.
  */
-export async function probeEmbedPlayer(url: string): Promise<EmbedProbeResult> {
+export async function probeEmbedPlayer(url: string, proxyOrigin?: string): Promise<EmbedProbeResult> {
   const probedAt = Date.now();
   if (!isAllowedEmbedUrl(url)) {
     return { url, status: "denied", fallback: false, sizeBytes: 0, hasPlayer: false, alive: false, probedAt };
@@ -959,7 +999,7 @@ export async function probeEmbedPlayer(url: string): Promise<EmbedProbeResult> {
   let rawHtml: string | null;
   let fellBack: boolean;
   try {
-    const meta = await resolveEmbedPlayerHtmlWithMeta(url);
+    const meta = await resolveEmbedPlayerHtmlWithMeta(url, proxyOrigin);
     html = meta.html;
     rawHtml = meta.rawHtml;
     fellBack = meta.fellBack;

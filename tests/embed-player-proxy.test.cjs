@@ -451,7 +451,7 @@ test('sanitizeEmbedHtml: preserva search e parâmetros de URL (?id=premiere)', (
 test('rewriteChildIframes: roteia iframes aninhados pelo /api/embed-player', () => {
   const html = '<iframe src="https://rdcanais.org/premiere" width="100%"></iframe>';
   const rewritten = proxy.rewriteChildIframes(html);
-  assert.ok(rewritten.includes('src="/api/embed-player?url=https://rdcanais.org/premiere"'), 'iframe reescrito para o proxy');
+  assert.ok(rewritten.includes('src="https://play-infinity.stream/api/embed-player?url=https://rdcanais.org/premiere"'), 'iframe reescrito absoluto (base do upstream não sequestra)');
   assert.ok(proxy.isAllowedEmbedUrl('https://rdcanais.org/premiere'), 'host do iframe filho autorizado no allowlist');
 });
 

@@ -32,7 +32,7 @@ import { Router } from "express";
 import { validateExternalChannelName, validateExternalFormatParam } from "../utils/externalValidation";
 import { clearExternalCatalogCache, resolveExternalChannel, externalCatalogStats, getExternalSourceDetails, getAllExternalSourceDetails, testExternalSource, probeAllSourcesForExternalChannel, recordExternalSelection, getPublicLiveChannels } from "../services/externalCatalog";
 import { claimLiveRefreshCooldown, isLiveRetryRefreshQuery } from "../utils/liveHlsPlaylist";
-import { handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
+import { embedProbeCacheControl, handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { syncSaimoAllDeduped } from "../services/saimoCatalogScraper";
 import { createOpaqueProxyToken } from "../utils/helpers";
 import { getAdminDb } from "../firebaseAdmin";
@@ -308,8 +308,10 @@ router.get('/api/embed-probe', async (req, res) => {
   }
   try {
     const result = await probeEmbedPlayer(raw);
+    // Falha transitória nunca congela 5 min no cache do browser:
+    // só probe saudável (alive sem fallback) é public/max-age=300.
     res.status(200)
-      .set('Cache-Control', 'public, max-age=300')
+      .set('Cache-Control', embedProbeCacheControl(result))
       .json(result);
   } catch (err) {
     res.status(500).set('Cache-Control', 'no-store').json({
