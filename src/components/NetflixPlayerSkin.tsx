@@ -152,6 +152,8 @@ export interface NetflixPlayerSkinProps {
    * skeleton, sem lista completa nem fallback fixo. Ausente (standalone
    * sem modal) mantém o comportamento histórico. */
   serversLoading?: boolean;
+  /** Abrir o modal Áudio+Servidor pede refresh da evidência ao modal. */
+  onServersModalOpen?: () => void;
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   onBrightnessChange?: (brightness: number) => void;
   isCam?: boolean;
@@ -335,6 +337,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   onServerChange,
   serversList,
   serversLoading = false,
+  onServersModalOpen,
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
@@ -736,11 +739,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
   useEffect(() => {
     if (!showAudioSubtitleModal) return;
+    onServersModalOpen?.();
     const rafId = requestAnimationFrame(() => {
       selectedServerBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     });
     return () => cancelAnimationFrame(rafId);
-  }, [showAudioSubtitleModal]);
+  }, [showAudioSubtitleModal, onServersModalOpen]);
 
   useEffect(() => {
     if (!showEpisodeDrawer) return;

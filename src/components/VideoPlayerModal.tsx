@@ -43,7 +43,7 @@ import { CastModal } from "./CastModal";
 import { checkIsCam, getCamEvidence, effectiveQualityForItem, subscribeCamEvidence, getCamEvidenceVersion } from "../utils/mediaUtils";
 import { CamQualityNotice } from "./CamQualityNotice";
 import { detectConnectionQuality } from "../services/networkQuality";
-import { isExternalIframePlayer, preferredPlaybackServer, preferredServerStorageKey, normalizeVisibleServerKey, filterServersWithContent, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
+import { isExternalIframePlayer, preferredPlaybackServer, preferredServerStorageKey, normalizeVisibleServerKey, filterServersWithContent, selectorEvidenceProbeKeys, resolveVerifiedHints, serverContentEvidence, extractSrcFromInput, parseMediaFromUrl } from "../utils/playerIntegration";
 import { isSaimoServerKey, isAnidigitalServerKey, isSkinSupportedServerKey, urlAlreadyCarriesResumeTime, isBlockedByAdmin, isSuperflixUrl } from "../utils/playerServerKeys";
 export { isSuperflixUrl } from "../utils/playerServerKeys";
 import { fetchBlockedServers } from "../services/serverBlocksClient";
@@ -1535,6 +1535,49 @@ export function VideoPlayerModal({
     }
     return result.selected;
   };
+
+  // Refresh da evidência ao abrir o seletor: a abertura aborta probes
+  // quando o vencedor sai e a discovery em background completa os hints
+  // depois — o seletor ficava só com o ativo (Jogos Vorazes O Final).
+  // Re-busca candidates e sonda quem ficou sem prova, mergeando hints/
+  // health (mesma evidência da cascata). Throttle por título/episódio.
+  const selectorRefreshRef = useRef<{ identity: string; at: number }>({ identity: '', at: 0 });
+  const refreshSelectorEvidence = useCallback(() => {
+    const id = String(effectiveMovieId || tmdbId || resolvedId || '');
+    if (!id || selectedServerKey === 'srv_download') return;
+    const identity = healthIdentityRef.current;
+    const now = Date.now();
+    if (selectorRefreshRef.current.identity === identity && now - selectorRefreshRef.current.at < 30000) return;
+    selectorRefreshRef.current = { identity, at: now };
+    const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
+    const params = new URLSearchParams({ id, type: isSeries ? 'tv' : 'movie', s: String(season), e: String(episode), name: cleanName });
+    void (async () => {
+      try {
+        const r = await fetch(getApiBaseUrl() + '/api/playback-candidates?' + params, { cache: 'no-store' });
+        const d = await r.json().catch(() => null);
+        if (r.ok && d?.identity === identity && healthIdentityRef.current === identity) {
+          const merged = { ...(startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {}), ...(d.servers || {}) };
+          startupHintsRef.current = { identity, hints: merged };
+          setStartupHints(startupHintsRef.current);
+        }
+      } catch {}
+      if (healthIdentityRef.current !== identity) return;
+      const hints = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
+      const health = healthRef.current.identity === identity ? healthRef.current.servers : {};
+      const keys = selectorEvidenceProbeKeys(serversRef.current.map(srv => srv.key), selectedServerKey, hints, health);
+      await Promise.all(keys.map(async (key) => {
+        try {
+          const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store' });
+          const d = await r.json().catch(() => null);
+          const value = d?.servers?.[key];
+          if (!r.ok || d?.identity !== identity || !value || healthIdentityRef.current !== identity) return;
+          const mergedHealth = { ...(healthRef.current.identity === identity ? healthRef.current.servers : {}), [key]: value };
+          healthRef.current = { identity, servers: mergedHealth };
+          setServerHealth({ identity, servers: mergedHealth });
+        } catch {}
+      }));
+    })();
+  }, [effectiveMovieId, tmdbId, resolvedId, title, isSeries, season, episode, selectedServerKey]);
 
   // Pré-aquecimento silencioso do PRÓXIMO episódio enquanto o usuário assiste uma série:
   // ao avançar (ex.: E7 -> E8), a fonte já chega quente sem travar na tela preta.
@@ -5838,6 +5881,7 @@ export function VideoPlayerModal({
                 availableSeasons={availableSeasons}
                 activeServerKey={isOfflineMediaUrl ? "srv_download" : selectedServerKey}
                 onServerChange={handleServerSwitch}
+                onServersModalOpen={refreshSelectorEvidence}
                 serversLoading={!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity}
                 serversList={isOfflineMediaUrl || selectedServerKey === "srv_download"
                   ? [{ key: "srv_download", label: "Download", name: "Download", badge: "Offline", audio: "unknown" as const }]

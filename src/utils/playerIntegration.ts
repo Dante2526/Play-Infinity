@@ -275,6 +275,31 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   return visible;
 }
 
+/**
+ * Quem o seletor deve sondar ao abrir (refresh de evidência): a abertura
+ * aborta probes quando o vencedor sai e hints de discovery em background
+ * chegam depois — sem isto o seletor ficava congelado só com o ativo
+ * (Jogos Vorazes O Final: só Saimo Turbo, MixDrop/StreamTape/Watch
+ * verificados fora). Confirmado e unavailable fresco não re-sondam;
+ * inconclusivo fresco também não (throttle do modal cobre reaberturas).
+ */
+export function selectorEvidenceProbeKeys(
+  keys: readonly string[],
+  activeKey: string | null | undefined,
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+  now = Date.now(),
+): string[] {
+  return keys.filter((key) => {
+    if (key === activeKey) return false;
+    const evidence = serverContentEvidence(key, hints, health, now);
+    if (evidence === 'confirmed') return false;
+    const fresh = health[key] && !isServerHealthExpired(health[key], now);
+    if (fresh && (health[key].state === 'unavailable' || health[key].state === 'unknown')) return false;
+    return true;
+  });
+}
+
 export interface EpisodeItem {
   episode_number: number;
   name?: string;
