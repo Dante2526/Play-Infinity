@@ -52,7 +52,7 @@ import tmdbProxyRouter from "./server/routes/tmdbProxy";
 import trailerRouter from "./server/routes/trailerRoutes";
 import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
-import { hqRouter } from "./server/routes/hqRoutes";
+import { hqLibraryAdminRouter, hqRouter } from "./server/routes/hqRoutes";
 import { startSaimoLiveTokenWatcher } from "./server/services/saimoLiveTokenWatcher";
 import { startSaimoSyncCron } from "./server/services/saimoCatalogScraper";
 import { startCatalogSyncCron } from "./server/services/catalogueSync";
@@ -642,6 +642,7 @@ app.use(trailerRouter);
 // (proxy assinado para http:// / referer — Mixed Content).
 app.use(externalRouter);
 app.use(saimoLiveRouter);
+app.use(hqLibraryAdminRouter);
 app.use(hqRouter);
 
   // Em produção, isso pode ser útil, mas no ambiente DEV rouba os assets do Vite!

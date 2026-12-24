@@ -65,7 +65,7 @@ export class HqUnavailableError extends Error {
   }
 }
 
-export type HqProviderId = "hqnow" | "jon" | "mangalivre";
+export type HqProviderId = "hqnow" | "jon" | "mangalivre" | "local";
 export type HqKind = "comics" | "manga";
 /** HQ Now mantém id numérico; Jon/MangaLivre usam id string prefixado. */
 export type HqId = number | string;
@@ -84,6 +84,7 @@ export interface HqItem {
   updatedAt?: string;
   updatedChapters?: unknown;
   impressionsCount?: number;
+  collectionKey?: string | null;
 }
 
 export interface HqChapterSummary {

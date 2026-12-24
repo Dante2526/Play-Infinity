@@ -213,3 +213,13 @@ test('trial 30min: popup quero ver ativa no servidor e admin controla o teste', 
   assert.match(admin, /Teste de 30 minutos dos quadrinhos/, 'rótulo do controle');
   assert.match(admin, /Desligar teste|Desligado: ninguém ativa o teste/, 'semântica do desligar explicada');
 });
+
+test('continuar lendo: card contido no mobile, capítulo quebra sem cortar', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /aria-label="Continuar lendo"[\s\S]*grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3/, 'grade 1 coluna contida');
+  assert.match(page, /min-h-24 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden/, 'card nunca passa da tela');
+  assert.match(page, /\{entry\.chapterName\}\s*<\/span>\s*<span className="mt-0\.5 block text-xs text-neutral-500">\s*Página \{entry\.page \+ 1\} de \{entry\.pageCount\}/, 'capítulo e página em linhas próprias');
+  assert.doesNotMatch(page, /block truncate text-xs text-neutral-400">\s*\{entry\.chapterName\}/, 'sem truncate cortando capítulo');
+  assert.match(page, /mt-2 block h-1\.5 w-full overflow-hidden/, 'progresso dentro do card');
+  assert.match(page, /grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3/, 'lista de capítulos irmã contida');
+});

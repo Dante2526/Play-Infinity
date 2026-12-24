@@ -35,7 +35,7 @@ import {
 
 type HqId = string | number;
 /** Fonte do item: HQ Now (quadrinhos) ou Jon/MangaLivre (mangás). */
-type HqProvider = "hqnow" | "jon" | "mangalivre";
+type HqProvider = "hqnow" | "jon" | "mangalivre" | "local";
 type HqKind = "comics" | "manga";
 /** Seção da vitrine: Quadrinhos | Mangás. */
 type HqSection = HqKind;
@@ -74,6 +74,30 @@ interface MangaHomeResponse {
   recent: HqItem[];
   popular: HqItem[];
   stale?: boolean;
+}
+
+interface HqCollectionEntry {
+  order: number;
+  key: string;
+  title: string;
+  titlePt: string | null;
+  role: "principal" | "spin-off";
+  expectedChapters: number;
+  note: string;
+  sourceStatus: "available" | "no-source" | "unavailable";
+  available: boolean;
+  seriesId: HqId | null;
+  chapterCount: number | null;
+  item: HqItem | null;
+}
+
+interface HqCollection {
+  slug: string;
+  title: string;
+  description: string;
+  entries: HqCollectionEntry[];
+  availableEntries: number;
+  missingEntries: number;
 }
 
 interface HqChapterSummary {
@@ -254,7 +278,7 @@ function isMangaRef(ref: { id?: HqId; provider?: HqProvider; kind?: HqKind } | n
   if (!ref) return false;
   if (ref.kind === "manga" || ref.provider === "mangalivre") return true;
   const id = String(ref.id ?? "");
-  return id.startsWith("jon:") || id.startsWith("manga:");
+  return id.startsWith("jon:") || id.startsWith("manga:") || id.startsWith("local:manga:");
 }
 
 function sectionOfId(id: HqId): HqSection {
@@ -723,6 +747,7 @@ export function ComicsPage({
   const [home, setHome] = useState<HqHomeResponse | null>(null);
   const [homeLoading, setHomeLoading] = useState(true);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const [boysGuide, setBoysGuide] = useState<HqCollection | null>(null);
   const [activeTab, setActiveTab] = useState<PublisherTab>("marvel");
   const [publisherStates, setPublisherStates] = useState<Record<PublisherTab, PublisherState>>({
     marvel: emptyPublisherState(),
@@ -916,6 +941,21 @@ export function ComicsPage({
   useEffect(() => {
     void loadHome();
   }, [loadHome]);
+
+  // Guia de ordem de leitura The Boys: spin-off enviado pelo admin
+  // (biblioteca própria) entra clicável; sem fonte aparece nomeado.
+  useEffect(() => {
+    if (isKids) return;
+    let cancelled = false;
+    fetchHq<{ success: true; collection: HqCollection }>("/api/hq/collection/the-boys")
+      .then((data) => {
+        if (!cancelled && data.collection) setBoysGuide(data.collection);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isKids]);
 
   const loadMangaHome = useCallback(async () => {
     if (isKids) return;
@@ -1392,7 +1432,7 @@ export function ComicsPage({
                 Nenhum capítulo listado para esta série no momento.
               </div>
             ) : (
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {selectedSeries.chapters.map((chapter) => {
                   const readable = chapter.readable === true && selectedSeries.available !== false;
                   const saved = progress[String(selectedSeries.id)];
@@ -1403,12 +1443,12 @@ export function ComicsPage({
                       type="button"
                       disabled={!readable || openingChapter}
                       onClick={() => openChapter(chapter.id, selectedSeries.coverUrl, { seriesId: selectedSeries.id, seriesName: selectedSeries.name })}
-                      className="flex min-h-14 items-center gap-3 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-left transition enabled:hover:border-orange-500/50 enabled:hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+                      className="flex min-h-14 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-left transition enabled:hover:border-orange-500/50 enabled:hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
                       aria-label={`${chapterLabel(chapter)}${readable ? "" : " — indisponível"}`}
                     >
                       <BookOpen className={`h-5 w-5 shrink-0 ${readable ? "text-orange-400" : "text-neutral-500"}`} />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-bold text-white">{chapterLabel(chapter)}</span>
+                      <span className="min-w-0 flex-1 overflow-hidden">
+                        <span className="block break-words text-sm font-bold leading-snug text-white [overflow-wrap:anywhere]">{chapterLabel(chapter)}</span>
                         <span className="block text-xs text-neutral-400">
                           {readable
                             ? isCurrent
@@ -1528,14 +1568,14 @@ export function ComicsPage({
                 {continueReading.length > 0 && (
                   <section aria-label="Continuar lendo" className="mt-9">
                     <h2 className="mb-4 text-xl font-black sm:text-2xl">Continuar lendo</h2>
-                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {continueReading.map((entry) => (
                         <button
                           key={entry.seriesId}
                           type="button"
                           disabled={openingChapter}
                           onClick={() => openChapter(entry.chapterId, entry.coverUrl, { seriesId: entry.seriesId, seriesName: entry.seriesName })}
-                          className="flex min-h-24 items-center gap-4 rounded-3xl border border-white/10 bg-white/5 p-3 text-left transition hover:border-orange-500/50 hover:bg-white/10 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+                          className="flex min-h-24 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-3xl border border-white/10 bg-white/5 p-3 text-left transition hover:border-orange-500/50 hover:bg-white/10 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:gap-4"
                         >
                           <span className="h-20 w-14 shrink-0 overflow-hidden rounded-xl bg-neutral-900">
                             {entry.coverUrl ? (
@@ -1544,12 +1584,15 @@ export function ComicsPage({
                               <span className="flex h-full items-center justify-center text-purple-300"><BookOpen className="h-6 w-6" /></span>
                             )}
                           </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="line-clamp-2 text-sm font-black text-white">{entry.seriesName}</span>
-                            <span className="mt-1 block truncate text-xs text-neutral-400">
-                              {entry.chapterName} · página {entry.page + 1} de {entry.pageCount}
+                          <span className="min-w-0 flex-1 overflow-hidden">
+                            <span className="block break-words text-sm font-black leading-snug text-white [overflow-wrap:anywhere]">{entry.seriesName}</span>
+                            <span className="mt-1 block break-words text-xs leading-snug text-neutral-400 [overflow-wrap:anywhere]">
+                              {entry.chapterName}
                             </span>
-                            <span className="mt-2 block h-1.5 overflow-hidden rounded-full bg-white/10">
+                            <span className="mt-0.5 block text-xs text-neutral-500">
+                              Página {entry.page + 1} de {entry.pageCount}
+                            </span>
+                            <span className="mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                               <span
                                 className="block h-full rounded-full bg-orange-500"
                                 style={{ width: `${Math.min(100, Math.max(2, ((entry.page + 1) / entry.pageCount) * 100))}%` }}
@@ -1587,6 +1630,45 @@ export function ComicsPage({
                   <div className="mt-9"><ErrorBox message={homeError} onRetry={() => void loadHome()} /></div>
                 ) : home ? (
                   <>
+                                        {boysGuide && (
+                      <section aria-label="Guia de leitura The Boys" className="mt-9">
+                        <h2 className="mb-2 text-xl font-black sm:text-2xl">Guia de leitura: The Boys</h2>
+                        <p className="mb-4 max-w-3xl text-sm leading-relaxed text-neutral-400">{boysGuide.description}</p>
+                        <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                          {boysGuide.entries.map((entry) => {
+                            const clickable = entry.available && entry.item;
+                            return (
+                              <button
+                                key={entry.key}
+                                type="button"
+                                disabled={!clickable || detailLoadingId !== null}
+                                onClick={() => entry.item && void openSeries(entry.item)}
+                                className="flex min-h-24 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-3xl border border-white/10 bg-white/5 p-3 text-left transition enabled:hover:border-orange-500/50 enabled:hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+                              >
+                                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-orange-600/20 text-sm font-black text-orange-300">
+                                  {entry.order}
+                                </span>
+                                <span className="min-w-0 flex-1 overflow-hidden">
+                                  <span className="block break-words text-sm font-black leading-snug text-white [overflow-wrap:anywhere]">
+                                    {entry.title}
+                                    {entry.titlePt ? <span className="font-semibold text-neutral-400"> · {entry.titlePt}</span> : null}
+                                  </span>
+                                  <span className="mt-1 block break-words text-xs leading-snug text-neutral-400 [overflow-wrap:anywhere]">{entry.note}</span>
+                                  <span className="mt-1 block text-xs font-semibold text-neutral-500">
+                                    {entry.available
+                                      ? `${entry.chapterCount ?? entry.expectedChapters} capítulo(s) — tocar pra abrir`
+                                      : entry.sourceStatus === "no-source"
+                                        ? "Ainda sem fonte de leitura aqui"
+                                        : "Fonte indisponível no momento"}
+                                  </span>
+                                </span>
+                                {clickable ? <ChevronRight className="h-5 w-5 shrink-0 text-neutral-500" /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    )}
                     <ComicRow title="Novidades" items={home.recent} onOpen={openSeries} priorityCount={6} />
                     <ComicRow title="Mais lidos" items={home.mostViewed} onOpen={openSeries} />
                   </>

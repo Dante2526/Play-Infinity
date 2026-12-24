@@ -71,3 +71,8 @@ data/available-tmdb-ids.runtime.json
 /Play-Infinity/
 *.keystore
 android/app/src/main/res/drawable-xhdpi/tv_banner.png
+
+# Biblioteca HQ própria (upload admin): páginas guardadas na VPS.
+# Nunca commitar nem entrar no snapshot/Drive (data/ já fica fora).
+data/hq-library/
+data/hq-cache/

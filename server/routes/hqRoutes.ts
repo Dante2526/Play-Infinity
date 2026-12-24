@@ -32,8 +32,18 @@
  * todas as rotas; fonte desligada (jonEnabled/mangaEnabled=false) =
  * some das listas e 503 HQ_PROVIDER_DISABLED no acesso direto;
  * falha ao ler a config é fail-open.
+ *
+ * Aliases/coleções (hqCollections.ts): a busca de quadrinhos expande
+ * variantes pt/EN do mesmo título (ex.: "Querida Becky" busca também
+ * "Dear Becky") com dedupe canônico entre fontes e aponta a coleção
+ * tocada; GET /api/hq/collections e /api/hq/collection/:slug são o
+ * guia de ordem de leitura na mesma vitrine pública (gate
+ * HQ_DISABLED vale; leitura segue só via ticket). Entrada sem fonte
+ * é nomeada sem card falso (sourceStatus "no-source", item null).
  */
-import { Router, Request, Response } from "express";
+import express, { Router, Request, Response } from "express";
+import fs from "fs";
+import path from "path";
 import { authorizeHqRead, type HqAuthResult } from "../services/hqTrial";
 import {
   HQ_PUBLISHERS,
@@ -52,6 +62,19 @@ import {
   mergeProviderItems,
 } from "../services/hqProviders";
 import { hqSettingsService } from "../services/hqSettings";
+import {
+  HqLibraryError,
+  HqLibraryService,
+  hqLibraryService,
+} from "../services/hqLibrary";
+import {
+  buildHqCollection,
+  canonicalHqTitleKey,
+  collectionsForSearchQuery,
+  expandHqSearchQueries,
+  listHqCollections,
+  matchHqSearchAliasGroups,
+} from "../services/hqCollections";
 
 type AuthorizeHqFn = (
   req: any,
@@ -68,6 +91,7 @@ export interface HqRouteSettings {
 export interface HqRouterDeps {
   service?: HqNowService;
   providers?: HqProvidersService;
+  library?: HqLibraryService;
   authorizeHq?: AuthorizeHqFn;
   /** Controle admin (hqSettings): só false explícito desliga. */
   getSettings?: () => Promise<HqRouteSettings>;
@@ -88,6 +112,8 @@ function parseSeriesId(raw: unknown): HqId | null {
   if (numeric) return numeric;
   const match = /^(jon|manga):(.+)$/.exec(text);
   if (match && SLUG_PATTERN.test(match[2])) return `${match[1]}:${match[2]}`;
+  const local = /^local:(comics|manga):(.+)$/.exec(text);
+  if (local && SLUG_PATTERN.test(local[2])) return `local:${local[1]}:${local[2]}`;
   return null;
 }
 
@@ -98,6 +124,8 @@ function parseChapterId(raw: unknown): HqId | null {
   if (numeric) return numeric;
   const jon = /^jon:(\d{1,12})$/.exec(text);
   if (jon) return `jon:${Number(jon[1])}`;
+  const local = /^local:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(text);
+  if (local) return `local:${local[1].toLowerCase()}`;
   const manga = /^manga:([a-z0-9][a-z0-9-]{0,180}):([a-z0-9][a-z0-9._-]{0,180})$/.exec(text);
   if (manga && SLUG_PATTERN.test(manga[1]) && CHAPTER_SLUG_PATTERN.test(manga[2])) {
     return `manga:${manga[1]}:${manga[2]}`;
@@ -105,10 +133,11 @@ function parseChapterId(raw: unknown): HqId | null {
   return null;
 }
 
-function providerOfId(id: HqId): "hqnow" | "jon" | "mangalivre" {
+function providerOfId(id: HqId): "hqnow" | "jon" | "mangalivre" | "local" {
   const text = String(id);
   if (text.startsWith("jon:")) return "jon";
   if (text.startsWith("manga:")) return "mangalivre";
+  if (text.startsWith("local:")) return "local";
   return "hqnow";
 }
 
@@ -186,8 +215,20 @@ const emptyProviders = {
   },
 } as unknown as HqProvidersService;
 
+const emptyLibrary = {
+  listItems: () => [],
+  search: () => [],
+  findByCollectionKey: () => null,
+  chapterCountByCollectionKey: () => 0,
+  getSeries: () => { throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND"); },
+  getChapter: () => { throw new HqUnavailableError("Capítulo indisponível."); },
+  getPageImage: async () => { throw new HqUnavailableError("Página indisponível.", "HQ_PAGE_UNAVAILABLE"); },
+  getCoverImage: async () => { throw new HqUnavailableError("Imagem indisponível.", "HQ_IMAGE_UNAVAILABLE"); },
+} as unknown as HqLibraryService;
+
 export function createHqRouter(deps: HqRouterDeps = {}): Router {
   const service = deps.service || hqNowService;
+  const library = deps.library || (deps.service ? emptyLibrary : hqLibraryService);
   const providers = deps.providers || (deps.service ? emptyProviders : hqProvidersService);
   const authorizeHq: AuthorizeHqFn = deps.authorizeHq || authorizeHqRead;
   const getSettings = deps.getSettings || (() => hqSettingsService.getSettings());
@@ -301,7 +342,20 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       return;
     }
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
+    const localItems = library.listItems("comics");
     const jonStale = jonResult.status === "fulfilled" && jonResult.value.stale;
+    if (hqResult.status === "rejected" && localItems.length) {
+      metadataCacheHeader(res, jonStale);
+      res.json({
+        success: true,
+        recent: mergeProviderItems(localItems, jonItems, 36),
+        mostViewed: [],
+        publishers: Object.entries(HQ_PUBLISHERS).map(([id, name]) => ({ id: Number(id), name })),
+        degraded: true,
+        ...(jonStale ? { stale: true } : {}),
+      });
+      return;
+    }
     if (hqResult.status === "rejected") {
       // Reserva segura a vitrine; "mais vistos" sem dado real some.
       metadataCacheHeader(res, jonStale);
@@ -316,7 +370,7 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       return;
     }
     const { recent, mostViewed, stale, degraded } = hqResult.value;
-    const mergedRecent = mergeProviderItems(recent, jonItems, 36);
+    const mergedRecent = mergeProviderItems(localItems, mergeProviderItems(recent, jonItems, 36), 36);
     const mergedMost = mergeProviderItems(mostViewed, jonItems, 24);
     const anyStale = stale || jonStale;
     metadataCacheHeader(res, anyStale);
@@ -385,28 +439,86 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       res.json({ success: true, items: [] });
       return;
     }
-    const jonPromise = jonEnabledOf(req)
-      ? providers.jonSearch(q, "comics")
-      : Promise.reject(new Error("jon disabled"));
-    const [hqResult, jonResult] = await Promise.allSettled([service.search(q), jonPromise]);
-    if (hqResult.status === "rejected" && jonResult.status === "rejected") {
-      handleError(res, hqResult.reason);
+    // Variantes pt/EN do mesmo título expandem a busca nas duas
+    // fontes; o dedupe canônico (mergeProviderItems) impede o mesmo
+    // item de voltar duas vezes com nomes diferentes.
+    const queries = expandHqSearchQueries(q);
+    const jonEnabled = jonEnabledOf(req);
+    const attempts: { source: "hqnow" | "jon"; promise: Promise<{ items: HqItem[]; stale: boolean }> }[] = [];
+    for (const query of queries) {
+      attempts.push({ source: "hqnow", promise: service.search(query) });
+      if (jonEnabled) attempts.push({ source: "jon", promise: providers.jonSearch(query, "comics") });
+    }
+    const results = await Promise.allSettled(attempts.map((attempt) => attempt.promise));
+    const fulfilled = results.filter(
+      (result): result is PromiseFulfilledResult<{ items: HqItem[]; stale: boolean }> =>
+        result.status === "fulfilled",
+    );
+    if (!fulfilled.length && !queries.some((query) => library.search(query, "comics").length)) {
+      const firstHqFailure = results[attempts.findIndex((attempt) => attempt.source === "hqnow")];
+      handleError(res, (firstHqFailure as PromiseRejectedResult).reason);
       return;
     }
-    const hqItems = hqResult.status === "fulfilled" ? hqResult.value.items : [];
-    const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
-    const stale =
-      (hqResult.status === "fulfilled" && hqResult.value.stale) ||
-      (jonResult.status === "fulfilled" && jonResult.value.stale);
-    const degraded =
-      hqResult.status === "rejected" || (jonEnabledOf(req) && jonResult.status === "rejected");
+    const hqItems = attempts.flatMap((attempt, index) =>
+      attempt.source === "hqnow" && results[index].status === "fulfilled"
+        ? (results[index] as PromiseFulfilledResult<{ items: HqItem[]; stale: boolean }>).value.items
+        : [],
+    );
+    const jonItems = attempts.flatMap((attempt, index) =>
+      attempt.source === "jon" && results[index].status === "fulfilled"
+        ? (results[index] as PromiseFulfilledResult<{ items: HqItem[]; stale: boolean }>).value.items
+        : [],
+    );
+    const localItems = queries.flatMap((query) => library.search(query, "comics"));
+    const stale = fulfilled.some((result) => result.value.stale);
+    const degraded = results.some((result) => result.status === "rejected");
+    // Título canônico procurado primeiro; resto mantém a ordem das fontes.
+    const matchedKeys = new Set(matchHqSearchAliasGroups(q).map((group) => `alias:${group.key}`));
+    const merged = mergeProviderItems(localItems, mergeProviderItems(hqItems, jonItems, 60), 60);
+    const items = matchedKeys.size
+      ? [
+          ...merged.filter((item) => matchedKeys.has(canonicalHqTitleKey(item.name))),
+          ...merged.filter((item) => !matchedKeys.has(canonicalHqTitleKey(item.name))),
+        ]
+      : merged;
+    const collections = collectionsForSearchQuery(q);
     metadataCacheHeader(res, stale);
     res.json({
       success: true,
-      items: mergeProviderItems(hqItems, jonItems, 60),
+      items,
+      ...(queries.length > 1 ? { expandedQueries: queries } : {}),
+      ...(collections.length ? { collections } : {}),
       ...(stale ? { stale: true } : {}),
       ...(degraded ? { degraded: true } : {}),
     });
+  });
+
+  // ---- Coleções/guias de ordem de leitura (vitrine pública) ----
+  router.get("/api/hq/collections", async (_req: Request, res: Response) => {
+    metadataCacheHeader(res, false);
+    res.json({ success: true, collections: listHqCollections((key) => library.chapterCountByCollectionKey(key) > 0) });
+  });
+
+  router.get("/api/hq/collection/:slug", async (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? "").trim().toLowerCase();
+    if (!SLUG_PATTERN.test(slug)) {
+      sendError(res, 404, "HQ_COLLECTION_NOT_FOUND", "Coleção não encontrada.");
+      return;
+    }
+    const collection = await buildHqCollection(
+      slug,
+      (id) => service.getSeries(id),
+      (key) => {
+        const item = library.findByCollectionKey(key);
+        return item ? { item, chapterCount: library.chapterCountByCollectionKey(key) } : null;
+      },
+    );
+    if (!collection) {
+      sendError(res, 404, "HQ_COLLECTION_NOT_FOUND", "Coleção não encontrada.");
+      return;
+    }
+    metadataCacheHeader(res, !!collection.stale);
+    res.json({ success: true, collection });
   });
 
   // ---- Mangás: MangaLivre + categoria Mangás do Jon ----
@@ -428,6 +540,7 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       return;
     }
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
+    const localItems = library.listItems("manga");
     const manga =
       mangaResult.status === "fulfilled"
         ? mangaResult.value
@@ -441,7 +554,7 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     metadataCacheHeader(res, stale);
     res.json({
       success: true,
-      recent: mergeProviderItems(manga.recent, jonItems, 36),
+      recent: mergeProviderItems(localItems, mergeProviderItems(manga.recent, jonItems, 36), 36),
       popular: manga.popular,
       ...(stale ? { stale: true } : {}),
       ...(degraded ? { degraded: true } : {}),
@@ -473,6 +586,7 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     }
     const mangaItems = mangaResult.status === "fulfilled" ? mangaResult.value.items : [];
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
+    const localItems = library.search(q, "manga");
     const stale =
       (mangaResult.status === "fulfilled" && mangaResult.value.stale) ||
       (jonResult.status === "fulfilled" && jonResult.value.stale);
@@ -482,7 +596,7 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     metadataCacheHeader(res, stale);
     res.json({
       success: true,
-      items: mergeProviderItems(mangaItems, jonItems, 60),
+      items: mergeProviderItems(localItems, mergeProviderItems(mangaItems, jonItems, 60), 60),
       ...(stale ? { stale: true } : {}),
       ...(degraded ? { degraded: true } : {}),
     });
@@ -498,7 +612,9 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     try {
       const provider = providerOfId(id);
       const { series, stale } =
-        provider === "jon"
+        provider === "local"
+          ? library.getSeries(String(id).split(":")[2], String(id).split(":")[1] as "comics" | "manga")
+          : provider === "jon"
           ? await providers.getJonSeries(String(id).slice(4))
           : provider === "mangalivre"
             ? await providers.getMangaSeries(String(id).slice(6))
@@ -516,6 +632,9 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     chapterId: HqId,
   ): Promise<{ chapter: HqChapterInternal; fallback: boolean }> {
     const provider = providerOfId(chapterId);
+    if (provider === "local") {
+      return { chapter: library.getChapter(String(chapterId).slice(6)), fallback: false };
+    }
     if (provider === "jon") {
       return { chapter: await providers.getJonChapter(Number(String(chapterId).slice(4))), fallback: false };
     }
@@ -617,9 +736,11 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     }
     try {
       const image =
-        providerOfId(chapterId) === "hqnow"
-          ? await service.getPageImage(chapterId as number, page)
-          : await providers.getPageImage(String(chapterId), page);
+        providerOfId(chapterId) === "local"
+          ? await library.getPageImage(String(chapterId).slice(6), page)
+          : providerOfId(chapterId) === "hqnow"
+            ? await service.getPageImage(chapterId as number, page)
+            : await providers.getPageImage(String(chapterId), page);
       // Cache do navegador não passa do vencimento do ticket: página
       // do teste de 30 min não segue legível do cache depois da janela.
       const maxAge = Math.max(0, Math.min(86400, Math.floor((claims.expiresAt - Date.now()) / 1000)));
@@ -638,9 +759,14 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     if (providerDisabled(req, res, seriesId)) return;
     try {
       const image =
-        providerOfId(seriesId) === "hqnow"
-          ? await service.getCoverImage(seriesId as number)
-          : await providers.getCoverImage(String(seriesId));
+        providerOfId(seriesId) === "local"
+          ? await library.getCoverImage(
+              String(seriesId).split(":")[2],
+              String(seriesId).split(":")[1] as "comics" | "manga",
+            )
+          : providerOfId(seriesId) === "hqnow"
+            ? await service.getCoverImage(seriesId as number)
+            : await providers.getCoverImage(String(seriesId));
       sendImage(req, res, image, "public, max-age=86400, stale-while-revalidate=604800");
     } catch (err) {
       handleError(res, err);
@@ -651,3 +777,153 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
 }
 
 export const hqRouter = createHqRouter();
+
+/**
+ * Biblioteca própria (upload do admin): montado em /api/admin/*, atrás
+ * do requireAdminAuth global do server.ts. Upload é corpo cru
+ * (application/octet-stream) com metadados na query — sem multipart,
+ * sem dependência nova; o arquivo é gravado em streaming num temporário
+ * dentro de data/hq-library/.tmp e só então ingerido (extração valida
+ * tudo antes de publicar). Nada aqui baixa de fonte externa.
+ */
+export function createHqLibraryAdminRouter(
+  library: HqLibraryService = hqLibraryService,
+): Router {
+  const router = Router();
+
+  router.get("/api/admin/hq-library", (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      success: true,
+      stats: library.stats(),
+      chapters: library.listChapters().map((chapter) => ({
+        id: chapter.id,
+        seriesSlug: chapter.seriesSlug,
+        seriesName: chapter.seriesName,
+        kind: chapter.kind,
+        chapterName: chapter.chapterName,
+        number: chapter.number,
+        order: chapter.order,
+        collectionKey: chapter.collectionKey,
+        format: chapter.format,
+        originalName: chapter.originalName,
+        pageCount: chapter.pages.length,
+        totalBytes: chapter.totalBytes,
+        uploadedAt: chapter.uploadedAt,
+      })),
+    });
+  });
+
+  router.post(
+    "/api/admin/hq-library/upload",
+    async (req: Request, res: Response) => {
+      const query = req.query as Record<string, unknown>;
+      const text = (key: string) => {
+        const value = query[key];
+        return typeof value === "string" ? value : "";
+      };
+      const numberOrNull = (key: string) => {
+        const raw = text(key).trim();
+        if (!raw) return null;
+        const value = Number(raw);
+        return Number.isFinite(value) ? value : null;
+      };
+      const originalName =
+        (typeof req.headers["x-file-name"] === "string" &&
+          decodeURIComponent(req.headers["x-file-name"])) ||
+        text("originalName") ||
+        "capitulo.cbz";
+      const maxUpload = library.limitsPublic.maxUploadBytes;
+      const uploadDir = await library.uploadTempDir();
+      const uploadPath = path.join(uploadDir, "upload.bin");
+      let received = 0;
+      let tooLarge = false;
+      try {
+        const out = fs.createWriteStream(uploadPath, { mode: 0o600 });
+        try {
+          for await (const chunk of req as AsyncIterable<Buffer>) {
+            received += chunk.length;
+            if (received > maxUpload) {
+              tooLarge = true;
+              continue; // drena sem guardar
+            }
+            if (!out.write(chunk)) {
+              await new Promise<void>((resolve) => out.once("drain", resolve));
+            }
+          }
+        } finally {
+          await new Promise<void>((resolve) => out.end(resolve));
+        }
+      } catch {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true }).catch(() => undefined);
+        sendError(res, 400, "HQ_LIBRARY_UPLOAD_ABORTED", "Upload interrompido.");
+        return;
+      }
+      if (tooLarge) {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true }).catch(() => undefined);
+        sendError(
+          res,
+          413,
+          "HQ_LIBRARY_TOO_LARGE",
+          `Arquivo passa do teto de upload de ${Math.round(maxUpload / (1024 * 1024))} MB.`,
+        );
+        return;
+      }
+      try {
+        const chapter = await library.ingest(await fs.promises.readFile(uploadPath), {
+          seriesName: text("seriesName"),
+          kind: text("kind") === "manga" ? "manga" : "comics",
+          publisherName: text("publisherName") || null,
+          synopsis: text("synopsis") || null,
+          status: text("status") || null,
+          chapterName: text("chapterName") || undefined,
+          number: numberOrNull("number"),
+          order: numberOrNull("order"),
+          collectionKey: text("collectionKey") || null,
+          originalName,
+          uploadedBy:
+            typeof (req as any).adminUser?.email === "string"
+              ? (req as any).adminUser.email
+              : null,
+        });
+        res.setHeader("Cache-Control", "no-store");
+        res.status(201).json({
+          success: true,
+          chapter: {
+            id: chapter.id,
+            seriesId: `local:${chapter.kind}:${chapter.seriesSlug}`,
+            seriesName: chapter.seriesName,
+            chapterName: chapter.chapterName,
+            pageCount: chapter.pages.length,
+            totalBytes: chapter.totalBytes,
+            format: chapter.format,
+          },
+          stats: library.stats(),
+        });
+      } catch (err) {
+        if (err instanceof HqLibraryError) {
+          sendError(res, err.status, err.code, err.message);
+          return;
+        }
+        console.error("[hqLibrary] Erro inesperado:", (err as any)?.message || err);
+        sendError(res, 500, "HQ_LIBRARY_ERROR", "Erro interno ao ingerir o arquivo.");
+      } finally {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+  );
+
+  router.delete("/api/admin/hq-library/:id", async (req: Request, res: Response) => {
+    const deleted = await library.deleteChapter(String(req.params.id || ""));
+    if (!deleted) {
+      sendError(res, 404, "HQ_LIBRARY_NOT_FOUND", "Capítulo da biblioteca não encontrado.");
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ success: true, stats: library.stats() });
+  });
+
+  return router;
+}
+
+export const hqLibraryAdminRouter = createHqLibraryAdminRouter();

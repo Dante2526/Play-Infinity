@@ -14,6 +14,7 @@ import { AdminDeployMonitor } from "../components/AdminDeployMonitor";
 import { ServerBlocksAdmin } from "../components/ServerBlocksAdmin";
 import { AdminHealthMonitor } from "../components/AdminHealthMonitor";
 import { AdminHqControl } from "../components/admin/AdminHqControl";
+import { AdminHqLibrary } from "../components/admin/AdminHqLibrary";
 import { AdminBugReports } from "../components/AdminBugReports";
 import { AdminPushNotifications } from "../components/AdminPushNotifications";
 import { AdminLiveChannels } from "../components/AdminLiveChannels";
@@ -665,6 +666,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
           <>
             <AdminHealthMonitor />
             <AdminHqControl />
+            <AdminHqLibrary />
           </>
         ) : adminSection === "deploy" ? (
           <AdminDeployMonitor />

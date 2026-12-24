@@ -51,6 +51,7 @@ import {
   hqNowService,
 } from "./hqNow";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { canonicalHqTitleKey, isCanonicalAliasKey } from "./hqCollections";
 
 export const DEFAULT_JON_SITE_URL = "https://jondomingues.com";
 export const DEFAULT_MANGA_SITE_URL = "https://mangalivre.to";
@@ -172,25 +173,30 @@ function yearOfName(name: string): number | null {
  * Funde lista primária (HQ Now/MangaLivre) com a reserva (Jon):
  * primária manda na ordem; item da reserva só entra se não duplicar
  * título (ano igual ou um dos lados sem ano — título+ano do contrato).
+ * A própria primária também é deduplicada (busca expandida por alias
+ * traz o mesmo item por duas variantes) e título com alias pt/EN
+ * conhecido dedupe pela chave canônica, ignorando ano de edição:
+ * "Querida Becky (2021)" e "Dear Becky (2020)" são o mesmo item.
  */
 export function mergeProviderItems(
   primary: HqItem[],
   reserve: HqItem[],
   limit?: number,
 ): HqItem[] {
-  const seen = primary.map((item) => ({
-    key: normalizeTitleKey(item.name),
-    year: yearOfName(item.name),
-    id: String(item.id),
-  }));
-  const out = [...primary];
-  for (const item of reserve) {
-    const key = normalizeTitleKey(item.name);
+  const seen: { key: string; year: number | null; id: string }[] = [];
+  const out: HqItem[] = [];
+  for (const item of [...primary, ...reserve]) {
+    const canonical = canonicalHqTitleKey(item.name);
+    const key = isCanonicalAliasKey(canonical) ? canonical : normalizeTitleKey(item.name);
     const year = yearOfName(item.name);
     const duplicate = seen.some(
       (entry) =>
         entry.id === String(item.id) ||
-        (entry.key === key && (entry.year === null || year === null || entry.year === year)),
+        (entry.key === key &&
+          (isCanonicalAliasKey(key) ||
+            entry.year === null ||
+            year === null ||
+            entry.year === year)),
     );
     if (duplicate) continue;
     seen.push({ key, year, id: String(item.id) });
