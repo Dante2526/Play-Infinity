@@ -81,6 +81,10 @@ export function upsertHqProgress(
   const store = readHqProgress(storage, uid, profileId);
   const normalized = normalizeEntry(entry);
   if (!normalized) return store;
+  // Abrir sem capa não apaga a capa boa já salva da mesma série.
+  if (!normalized.coverUrl && store[normalized.seriesId]?.coverUrl) {
+    normalized.coverUrl = store[normalized.seriesId].coverUrl;
+  }
   store[normalized.seriesId] = normalized;
   try {
     storage.setItem(hqProgressStorageKey(uid, profileId), JSON.stringify(store));
@@ -95,4 +99,85 @@ export function listHqContinueReading(store: HqProgressStore, limit = 12): HqPro
     .filter((entry) => !entry.completed && entry.pageCount > 0)
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, Math.max(0, limit));
+}
+
+function writeHqProgress(
+  storage: StorageLike,
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+  store: HqProgressStore,
+): HqProgressStore {
+  try {
+    storage.setItem(hqProgressStorageKey(uid, profileId), JSON.stringify(store));
+  } catch {
+    // Storage cheio/indisponível não pode derrubar a leitura.
+  }
+  return store;
+}
+
+/** Remove uma série do Continuar lendo (só conta+perfil atuais). */
+export function removeHqProgress(
+  storage: StorageLike,
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+  seriesId: string,
+): HqProgressStore {
+  const store = readHqProgress(storage, uid, profileId);
+  delete store[String(seriesId)];
+  return writeHqProgress(storage, uid, profileId, store);
+}
+
+/**
+ * Limpa o histórico que o predicado aceitar (ex.: só a seção
+ * Quadrinhos ou só Mangás), sem tocar na outra seção nem em
+ * outra conta/perfil do mesmo aparelho.
+ */
+export function clearHqProgress(
+  storage: StorageLike,
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+  shouldClear: (entry: HqProgressEntry) => boolean,
+): HqProgressStore {
+  const store = readHqProgress(storage, uid, profileId);
+  for (const entry of Object.values(store)) {
+    if (shouldClear(entry)) delete store[entry.seriesId];
+  }
+  return writeHqProgress(storage, uid, profileId, store);
+}
+
+export type HqReaderMode = "vertical" | "horizontal";
+
+export function hqReaderModeStorageKey(
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+): string {
+  return `pi:hq-reader-mode:v1:${scopePart(uid, "anon")}:${scopePart(profileId, "default")}`;
+}
+
+export function readHqReaderMode(
+  storage: StorageLike,
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+): HqReaderMode {
+  try {
+    return storage.getItem(hqReaderModeStorageKey(uid, profileId)) === "horizontal"
+      ? "horizontal"
+      : "vertical";
+  } catch {
+    return "vertical";
+  }
+}
+
+export function writeHqReaderMode(
+  storage: StorageLike,
+  uid: string | null | undefined,
+  profileId: string | null | undefined,
+  mode: HqReaderMode,
+): HqReaderMode {
+  try {
+    storage.setItem(hqReaderModeStorageKey(uid, profileId), mode);
+  } catch {
+    // Sem storage, o modo vale só nesta leitura.
+  }
+  return mode;
 }

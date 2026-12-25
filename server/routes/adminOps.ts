@@ -835,10 +835,13 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         return [
           disabledCard("Fonte Jon", hqSettings.effectiveJonSiteUrl),
           disabledCard("Fonte MangaLivre", hqSettings.effectiveMangaSiteUrl),
+          disabledCard("Fonte Kami Sama", hqSettings.effectiveKamiSiteUrl),
+          disabledCard("Fonte OrangeManga", hqSettings.effectiveOrangeSiteUrl),
+          disabledCard("Fonte OxeAnimes", hqSettings.effectiveOxeSiteUrl),
         ];
       }
       const providers = await hqProvidersService.probeHealthProviders(freshProbe);
-      return [providers.jon, providers.mangalivre];
+      return [providers.jon, providers.mangalivre, providers.kamisama, providers.orangemanga, providers.oxe, providers.kitsune, providers.mangaflix];
     })(),
     ...staticTargets.map(async (target) => {
       try {

@@ -12,6 +12,38 @@
  * entra na seção de mangás. Dedupe de edição por título+ano+edição
  * (post do catálogo e post de leitura são a mesma edição).
  *
+ * Kami Sama (leitor.kamisama.com.br, tema Madara): reserva de
+ * mangá especializada em Dragon Ball (Super completo; clássico
+ * parcial) — mesmo parser Madara, capítulos via ajax/chapters
+ * quando a página da série não lista. Ids kami:<slug> /
+ * kami:<slug>:<chapterSlug>.
+ *
+ * OxeAnimes/Taiyo (oxeanimes.com.br, SSR): catálogo Taiyo em
+ * português atrás do agregador (o taiyo.moe direto pede login).
+ * Busca/home/série/leitor em HTML SSR, páginas no cdn.taiyo.moe.
+ * Preenche clássicos que faltavam (Naruto, Fullmetal, Fairy Tail,
+ * Tokyo Ghoul, Haikyuu, Slam Dunk, Tower of God). Ids
+ * oxe:<uuid> / oxe:<uuid>:<chapterUuid>.
+ *
+ * KitSuneYako (kitsuneyako.com, WordPress custom): catálogo
+ * pt-BR com Death Note e Yu Yu Hakusho (quase: falta o 59),
+ * páginas em cdn.kitsuneyako.com. Ids kitsune:<slug> /
+ * kitsune:<slug>:<numero>.
+ *
+ * MangaFlix (mangaflix.net, API JSON própria): fecha os buracos —
+ * Yu Yu Hakusho 1–175 completo (inclui o 59) e Dragon Ball
+ * clássico 1–520 sem buraco. Busca/série/capítulo via
+ * api.<host>/v1, páginas em cdn/static.mangaflix.net. Ids
+ * flix:<mongoId> / flix:<mongoId>:<numero>.
+ *
+ * OrangeManga (orangemanga.com): catálogo geral de mangá/manhwa/
+ * manhua via API JSON pública do próprio frontend
+ * (api.<host>/api/catalog/…). Preenche faltantes do MangaLivre
+ * (Vagabond, Vinland Saga, Frieren…) e reforça populares. Novel
+ * (capítulo em texto) e adulto (gênero hentai/…) ficam fora em
+ * lista, série e capítulo direto. Ids orange:<slug> /
+ * orange:<slug>:<chapterNumber>.
+ *
  * MangaLivre (mangalivre.to, tema Madara): HTML de home/busca
  * (/manga/?m_orderby=…, /?s=…&post_type=wp-manga), série
  * (/manga/<slug>/) e capítulo (/manga/<slug>/capitulo-N/, com
@@ -55,8 +87,13 @@ import { canonicalHqTitleKey, isCanonicalAliasKey } from "./hqCollections";
 
 export const DEFAULT_JON_SITE_URL = "https://jondomingues.com";
 export const DEFAULT_MANGA_SITE_URL = "https://mangalivre.to";
+export const DEFAULT_KAMI_SITE_URL = "https://leitor.kamisama.com.br";
+export const DEFAULT_ORANGE_SITE_URL = "https://orangemanga.com";
+export const DEFAULT_OXE_SITE_URL = "https://oxeanimes.com.br";
+export const DEFAULT_KITSUNE_SITE_URL = "https://kitsuneyako.com";
+export const DEFAULT_FLIX_SITE_URL = "https://mangaflix.net";
 
-type ProviderKey = "jon" | "mangalivre";
+type ProviderKey = "jon" | "mangalivre" | "kamisama" | "orangemanga" | "oxe" | "kitsune" | "mangaflix";
 type FetchFn = (url: string, init?: any) => Promise<any>;
 
 export interface ProviderHealth extends HqHealthResult {
@@ -71,8 +108,18 @@ export interface HqProvidersDeps {
   timeoutMs?: number;
   jonSiteUrl?: string | (() => string);
   mangaSiteUrl?: string | (() => string);
+  kamiSiteUrl?: string | (() => string);
+  orangeSiteUrl?: string | (() => string);
+  oxeSiteUrl?: string | (() => string);
+  kitsuneSiteUrl?: string | (() => string);
+  flixSiteUrl?: string | (() => string);
   jonEnabled?: boolean | (() => boolean);
   mangaEnabled?: boolean | (() => boolean);
+  kamiEnabled?: boolean | (() => boolean);
+  orangeEnabled?: boolean | (() => boolean);
+  oxeEnabled?: boolean | (() => boolean);
+  kitsuneEnabled?: boolean | (() => boolean);
+  flixEnabled?: boolean | (() => boolean);
   imageProxy?: (
     key: string,
     resolveUrl: () => Promise<string | null>,
@@ -104,6 +151,26 @@ export function mangaSiteUrl(): string {
   return validHttpUrl(process.env.HQ_MANGA_SITE_URL, DEFAULT_MANGA_SITE_URL);
 }
 
+export function kamiSiteUrl(): string {
+  return validHttpUrl(process.env.HQ_KAMI_SITE_URL, DEFAULT_KAMI_SITE_URL);
+}
+
+export function orangeSiteUrl(): string {
+  return validHttpUrl(process.env.HQ_ORANGE_SITE_URL, DEFAULT_ORANGE_SITE_URL);
+}
+
+export function oxeSiteUrl(): string {
+  return validHttpUrl(process.env.HQ_OXE_SITE_URL, DEFAULT_OXE_SITE_URL);
+}
+
+export function kitsuneSiteUrl(): string {
+  return validHttpUrl(process.env.HQ_KITSUNE_SITE_URL, DEFAULT_KITSUNE_SITE_URL);
+}
+
+export function flixSiteUrl(): string {
+  return validHttpUrl(process.env.HQ_FLIX_SITE_URL, DEFAULT_FLIX_SITE_URL);
+}
+
 /** Fail-open: só "0"/"false" explícito no env desliga. */
 export function jonEnabled(): boolean {
   return !/^(0|false|off)$/i.test(String(process.env.HQ_JON_ENABLED ?? "").trim());
@@ -111,6 +178,26 @@ export function jonEnabled(): boolean {
 
 export function mangaEnabled(): boolean {
   return !/^(0|false|off)$/i.test(String(process.env.HQ_MANGA_ENABLED ?? "").trim());
+}
+
+export function kamiEnabled(): boolean {
+  return !/^(0|false|off)$/i.test(String(process.env.HQ_KAMI_ENABLED ?? "").trim());
+}
+
+export function orangeEnabled(): boolean {
+  return !/^(0|false|off)$/i.test(String(process.env.HQ_ORANGE_ENABLED ?? "").trim());
+}
+
+export function oxeEnabled(): boolean {
+  return !/^(0|false|off)$/i.test(String(process.env.HQ_OXE_ENABLED ?? "").trim());
+}
+
+export function kitsuneEnabled(): boolean {
+  return !/^(0|false|off)$/i.test(String(process.env.HQ_KITSUNE_ENABLED ?? "").trim());
+}
+
+export function flixEnabled(): boolean {
+  return !/^(0|false|off)$/i.test(String(process.env.HQ_FLIX_ENABLED ?? "").trim());
 }
 
 // ---------------------------------------------------------------------
@@ -206,7 +293,7 @@ export function mergeProviderItems(
 }
 
 const ADULT_PATTERN =
-  /\b(hentai|adult|adulto|erotico|erotica|smut|porn|pornografico|pornografica|mature|nsfw)\b|18\+|\+18/i;
+  /\b(hentai|adult|adulto|erotico|erotica|smut|porn|pornografico|pornografica|mature|nsfw)\b|18\+|\+18|sem censura/i;
 
 /** Filtro adulto de mangá (gênero/badge/título/slug). */
 export function isAdultMangaText(raw: unknown): boolean {
@@ -224,6 +311,14 @@ const KNOWN_ALIAS_HOSTS: Record<ProviderKey, string[]> = {
   jon: ["jondomingues.com"],
   // O leitor de capítulo do MangaLivre redireciona pro domínio irmão.
   mangalivre: ["mangalivre.to", "mangalivre.lat", "mangalivre.net", "mangalivre.blog", "mangaler.site"],
+  kamisama: ["kamisama.com.br"],
+  // Capas/páginas do OrangeManga moram neste host exato de storage;
+  // a API é api.<site>. Host exato, nunca o domínio pai inteiro.
+  orangemanga: ["orangemanga.com", "orangemanga-storage.rocketstudio.tech"],
+  // Páginas/capas do catálogo Taiyo moram neste host exato de CDN.
+  oxe: ["oxeanimes.com.br", "cdn.taiyo.moe"],
+  kitsune: ["kitsuneyako.com", "cdn.kitsuneyako.com"],
+  mangaflix: ["mangaflix.net", "cdn.mangaflix.net", "static.mangaflix.net"],
 };
 
 function hostRoot(hostname: string): string {
@@ -375,6 +470,13 @@ function cleanMangaName(raw: string): string {
 }
 
 /** Itens de uma página Madara (home/archive/busca): link /manga/<slug>/. */
+function coverSizeScore(url: string | null | undefined): number {
+  if (!url) return 0;
+  const sized = /-(\d+)x(\d+)\.(?:webp|jpe?g|png|avif)(?:\?|$)/i.exec(url);
+  if (sized) return Number(sized[1]) * Number(sized[2]);
+  return Number.MAX_SAFE_INTEGER / 2; // sem sufixo = original, maior que thumb
+}
+
 export function parseMangaListHtml(html: string, siteUrl: string): MangaListEntry[] {
   const $ = cheerio.load(html);
   const bySlug = new Map<string, MangaListEntry>();
@@ -392,10 +494,27 @@ export function parseMangaListHtml(html: string, siteUrl: string): MangaListEntr
     if (["page", "genre", "author", "artist"].includes(slug)) return;
     const $link = $(el);
     const $img = $link.find("img").first();
+    // Container só do item: .row/li/coluna abraçam a fileira/widget
+    // inteiro e a 1ª imagem vira capa do vizinho (Colorist em TBATE/
+    // Boruto/Madrasta, print do Near em 2026-12-24).
     const container = $link.closest(
-      ".page-item-detail, .c-tabs-item, .item-thumb, .manga-item, .col-6, .col-md-3, li, .row",
+      ".page-item-detail, .c-tabs-item, .popular-item-wrap, .manga-item",
     );
-    const containerImg = container.length ? container.find("img").first() : $img;
+    // Capa só do próprio link; sem img no link, só imagem do container
+    // cujo link pai é este mesmo slug.
+    let coverImg = $img;
+    if (!coverImg.length && container.length) {
+      container.find("img").each((_j, imgEl) => {
+        if (coverImg.length) return;
+        const parentHref = String($(imgEl).closest("a[href]").attr("href") || "");
+        try {
+          const parentPath = new URL(parentHref, `${siteUrl}/`).pathname;
+          if (parentPath.toLowerCase() === `/manga/${slug}/` || parentPath.toLowerCase() === `/manga/${slug}`) {
+            coverImg = $(imgEl);
+          }
+        } catch { /* href inválido: sem capa deste container */ }
+      });
+    }
     const nameCandidates = [
       $link.attr("title") || "",
       $img.attr("alt") || "",
@@ -413,13 +532,16 @@ export function parseMangaListHtml(html: string, siteUrl: string): MangaListEntr
     const genreText = $(container.find(".genres-content, .genre, .genres, .badge, .adult, .manga-genres")).text();
     const adult =
       isAdultMangaText(genreText) || isAdultMangaText(name) || isAdultMangaText(slug.replace(/-/g, " "));
-    const coverUpstream = imgUrlFromTag(containerImg.length ? containerImg : $img);
+    const coverUpstream = imgUrlFromTag(coverImg);
     const existing = bySlug.get(slug);
     if (!existing) {
       bySlug.set(slug, { slug, name, coverUpstream, adult });
     } else {
       if (!existing.name && name) existing.name = name;
-      if (!existing.coverUpstream && coverUpstream) existing.coverUpstream = coverUpstream;
+      // Widget 75x106 não rebaixa capa 350x476 já vista; maior vence.
+      if (coverSizeScore(coverUpstream) > coverSizeScore(existing.coverUpstream)) {
+        existing.coverUpstream = coverUpstream;
+      }
       if (adult) existing.adult = true;
     }
   });
@@ -536,6 +658,227 @@ export function parseMangaChapterHtml(html: string): { title: string; images: st
   return { title, images };
 }
 
+
+// ---------------------------------------------------------------------
+// OxeAnimes/Taiyo (SSR Next): parsers de HTML
+// ---------------------------------------------------------------------
+
+const OXE_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+export interface OxeListEntry {
+  uuid: string;
+  name: string;
+  coverUpstream: string | null;
+  adult: boolean;
+  status: string | null;
+}
+
+/** Capa do card vem via /api/manga-img?u=<cdn taiyo codificado>. */
+function oxeCoverFromImg($img: any): string | null {
+  const raw = imgUrlFromTag($img);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(decodeEntities(raw), "https://oxeanimes.com.br/");
+    const upstream = parsed.searchParams.get("u");
+    if (upstream) return upstream;
+  } catch { /* cai pro raw */ }
+  return raw;
+}
+
+/** Cards da lista Oxe: link /manga/taiyo_<uuid>, título no alt. */
+export function parseOxeListHtml(html: string): OxeListEntry[] {
+  const $ = cheerio.load(html);
+  const byUuid = new Map<string, OxeListEntry>();
+  const re = new RegExp(`^/manga/taiyo_(${OXE_UUID})/?$`, "i");
+  $("a[href]").each((_i, el) => {
+    const href = String($(el).attr("href") || "");
+    let pathname = "";
+    try { pathname = new URL(href, "https://oxeanimes.com.br/").pathname; } catch { return; }
+    const match = re.exec(pathname);
+    if (!match) return;
+    const uuid = match[1].toLowerCase();
+    const $link = $(el);
+    const $img = $link.find("img").first();
+    const name = cleanMangaName($img.attr("alt") || $link.attr("title") || "");
+    if (!name) return;
+    const text = stripHtmlText($(el).text());
+    // Card sem capítulo (Yu Yu Hakusho no Taiyo: ficha vazia) não é
+    // vitrine legível — fora da lista em vez de card morto.
+    if (!/cap\.\s*\d/i.test(text)) return;
+    const adult = isAdultMangaText(text) || isAdultMangaText(name);
+    const status = /finalizado/i.test(text) ? "Finalizado" : /em publica/i.test(text) ? "Em publicação" : null;
+    const coverUpstream = oxeCoverFromImg($img);
+    const existing = byUuid.get(uuid);
+    if (!existing) byUuid.set(uuid, { uuid, name, coverUpstream, adult, status });
+    else {
+      if (!existing.coverUpstream && coverUpstream) existing.coverUpstream = coverUpstream;
+      if (adult) existing.adult = true;
+    }
+  });
+  return [...byUuid.values()];
+}
+
+export interface OxeSeriesParsed {
+  name: string;
+  coverUpstream: string | null;
+  synopsis: string;
+  adult: boolean;
+  chapters: Array<{ chapterUuid: string; name: string; number: number | null }>;
+}
+
+export function parseOxeSeriesHtml(html: string): OxeSeriesParsed {
+  const $ = cheerio.load(html);
+  const name =
+    cleanMangaName($("h1").first().text()) ||
+    cleanMangaName($('meta[property="og:title"]').attr("content") || "");
+  const synopsis = stripHtmlText(
+    $('meta[property="og:description"]').attr("content") || "",
+  ).slice(0, 4000);
+  let coverUpstream: string | null = null;
+  $("img").each((_i, el) => {
+    if (coverUpstream) return;
+    const url = oxeCoverFromImg($(el));
+    if (url && /\/covers\//.test(url)) coverUpstream = url;
+  });
+  // Adulto na série: capa ganha classe adult-cover (badge +18 só no card).
+  const adult = isAdultMangaText(name) || $("img.adult-cover").length > 0;
+  const chapters: OxeSeriesParsed["chapters"] = [];
+  const seen = new Set<string>();
+  const re = new RegExp(`^/read/taiyo_(${OXE_UUID})/?$`, "i");
+  $("a[href]").each((_i, el) => {
+    const href = String($(el).attr("href") || "");
+    let pathname = "";
+    try { pathname = new URL(href, "https://oxeanimes.com.br/").pathname; } catch { return; }
+    const match = re.exec(pathname);
+    if (!match) return;
+    const chapterUuid = match[1].toLowerCase();
+    if (seen.has(chapterUuid)) return;
+    const label = stripHtmlText($(el).text());
+    if (/começar a ler/i.test(label)) return;
+    seen.add(chapterUuid);
+    const numberMatch = /cap[ií]tulo\s*(\d+(?:\.\d+)?)/i.exec(label);
+    const number = numberMatch ? Number(numberMatch[1]) : null;
+    chapters.push({
+      chapterUuid,
+      name: label || (number !== null ? `Capítulo ${number}` : chapterUuid),
+      number,
+    });
+  });
+  chapters.sort((a, b) => Number(b.number ?? -1) - Number(a.number ?? -1));
+  return { name, coverUpstream, synopsis, adult, chapters };
+}
+
+export function parseOxeChapterHtml(html: string): string[] {
+  const $ = cheerio.load(html);
+  const images: string[] = [];
+  $("img").each((_i, el) => {
+    const url = imgUrlFromTag($(el));
+    if (url && /\/chapters\//.test(url) && !images.includes(url)) images.push(url);
+  });
+  return images;
+}
+
+
+// ---------------------------------------------------------------------
+// KitSuneYako (WordPress custom): parsers de HTML
+// ---------------------------------------------------------------------
+
+export interface KitsuneListEntry {
+  slug: string;
+  name: string;
+  coverUpstream: string | null;
+  adult: boolean;
+  status: string | null;
+}
+
+/** Cards inkra: link /manga/<slug>/ com capa+alt e título no h3. */
+export function parseKitsuneListHtml(html: string): KitsuneListEntry[] {
+  const $ = cheerio.load(html);
+  const bySlug = new Map<string, KitsuneListEntry>();
+  $("a[href]").each((_i, el) => {
+    const href = String($(el).attr("href") || "");
+    let pathname = "";
+    try { pathname = new URL(href, "https://kitsuneyako.com/").pathname; } catch { return; }
+    const match = /^\/manga\/([a-z0-9][a-z0-9-]*)\/?$/i.exec(pathname);
+    if (!match) return;
+    const slug = match[1].toLowerCase();
+    if (["feed"].includes(slug)) return;
+    const $link = $(el);
+    const $img = $link.find("img").first();
+    const container = $link.closest("article, .inkra-catalog-card");
+    const name = cleanMangaName(
+      $img.attr("alt") || container.find("h3 a").first().text() || $(el).text(),
+    );
+    if (!name || name.length > 200) return;
+    const text = stripHtmlText(container.length ? container.text() : $(el).text());
+    const adult = isAdultMangaText(text) || isAdultMangaText(name) || /adulto|maduro/i.test(text);
+    const status = /completa/i.test(text) ? "Completa" : null;
+    const coverUpstream = imgUrlFromTag($img);
+    const existing = bySlug.get(slug);
+    if (!existing) bySlug.set(slug, { slug, name, coverUpstream, adult, status });
+    else {
+      if (!existing.coverUpstream && coverUpstream) existing.coverUpstream = coverUpstream;
+      if (adult) existing.adult = true;
+    }
+  });
+  return [...bySlug.values()];
+}
+
+export interface KitsuneSeriesParsed {
+  name: string;
+  coverUpstream: string | null;
+  synopsis: string;
+  genres: string[];
+  adult: boolean;
+  chapters: Array<{ number: number; name: string }>;
+}
+
+export function parseKitsuneSeriesHtml(html: string, slug: string): KitsuneSeriesParsed {
+  const $ = cheerio.load(html);
+  const name =
+    cleanMangaName($("h1").first().text()) ||
+    cleanMangaName(($('meta[property="og:title"]').attr("content") || "").replace(/\s*[–-]\s*KitSuneYako.*$/i, ""));
+  const synopsis = stripHtmlText(
+    $('meta[property="og:description"]').attr("content") || "",
+  ).slice(0, 4000);
+  const coverUpstream =
+    decodeEntities(String($('meta[property="og:image"]').attr("content") || "")).trim() || null;
+  const genres = $('a[href*="/genres/"]')
+    .map((_i, el) => stripHtmlText($(el).text()))
+    .get()
+    .filter(Boolean);
+  const adult =
+    genres.some((genre) => isAdultMangaText(genre) || /adulto|maduro/i.test(genre)) ||
+    isAdultMangaText(name);
+  const byNumber = new Map<number, string>();
+  const re = new RegExp("^/" + slug + "-capitulo-([0-9]+(?:\.[0-9]+)?)/?$", "i");
+  $("a[href]").each((_i, el) => {
+    const href = String($(el).attr("href") || "");
+    let pathname = "";
+    try { pathname = new URL(href, "https://kitsuneyako.com/").pathname; } catch { return; }
+    const match = re.exec(pathname);
+    if (!match) return;
+    const number = Number(match[1]);
+    if (!Number.isFinite(number) || byNumber.has(number)) return;
+    const label = stripHtmlText($(el).text());
+    byNumber.set(number, label && label.length <= 160 ? label : `Capítulo ${number}`);
+  });
+  const chapters = [...byNumber.entries()]
+    .map(([number, name]) => ({ number, name }))
+    .sort((a, b) => b.number - a.number);
+  return { name, coverUpstream, synopsis, genres, adult, chapters };
+}
+
+export function parseKitsuneChapterHtml(html: string): string[] {
+  const $ = cheerio.load(html);
+  const images: string[] = [];
+  $("img").each((_i, el) => {
+    const url = imgUrlFromTag($(el));
+    if (url && /\/manga\/[^/]+\/chapter-/i.test(url) && !images.includes(url)) images.push(url);
+  });
+  return images;
+}
+
 // ---------------------------------------------------------------------
 // Serviço
 // ---------------------------------------------------------------------
@@ -594,12 +937,52 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     typeof deps.jonEnabled === "function" ? deps.jonEnabled() : deps.jonEnabled ?? jonEnabled();
   const isMangaEnabled = (): boolean =>
     typeof deps.mangaEnabled === "function" ? deps.mangaEnabled() : deps.mangaEnabled ?? mangaEnabled();
+  const resolveKamiSite = (): string =>
+    validHttpUrl(
+      typeof deps.kamiSiteUrl === "function" ? deps.kamiSiteUrl() : deps.kamiSiteUrl || kamiSiteUrl(),
+      DEFAULT_KAMI_SITE_URL,
+    );
+  const isKamiEnabled = (): boolean =>
+    typeof deps.kamiEnabled === "function" ? deps.kamiEnabled() : deps.kamiEnabled ?? kamiEnabled();
+  const resolveOrangeSite = (): string =>
+    validHttpUrl(
+      typeof deps.orangeSiteUrl === "function" ? deps.orangeSiteUrl() : deps.orangeSiteUrl || orangeSiteUrl(),
+      DEFAULT_ORANGE_SITE_URL,
+    );
+  const isOrangeEnabled = (): boolean =>
+    typeof deps.orangeEnabled === "function" ? deps.orangeEnabled() : deps.orangeEnabled ?? orangeEnabled();
+  const resolveOxeSite = (): string =>
+    validHttpUrl(
+      typeof deps.oxeSiteUrl === "function" ? deps.oxeSiteUrl() : deps.oxeSiteUrl || oxeSiteUrl(),
+      DEFAULT_OXE_SITE_URL,
+    );
+  const isOxeEnabled = (): boolean =>
+    typeof deps.oxeEnabled === "function" ? deps.oxeEnabled() : deps.oxeEnabled ?? oxeEnabled();
+  const resolveKitsuneSite = (): string =>
+    validHttpUrl(
+      typeof deps.kitsuneSiteUrl === "function" ? deps.kitsuneSiteUrl() : deps.kitsuneSiteUrl || kitsuneSiteUrl(),
+      DEFAULT_KITSUNE_SITE_URL,
+    );
+  const isKitsuneEnabled = (): boolean =>
+    typeof deps.kitsuneEnabled === "function" ? deps.kitsuneEnabled() : deps.kitsuneEnabled ?? kitsuneEnabled();
+  const resolveFlixSite = (): string =>
+    validHttpUrl(
+      typeof deps.flixSiteUrl === "function" ? deps.flixSiteUrl() : deps.flixSiteUrl || flixSiteUrl(),
+      DEFAULT_FLIX_SITE_URL,
+    );
+  const isFlixEnabled = (): boolean =>
+    typeof deps.flixEnabled === "function" ? deps.flixEnabled() : deps.flixEnabled ?? flixEnabled();
 
   // ---- cache SWR (mesma semântica do hqNow) ----
   const metaCache = new Map<string, { at: number; value: unknown; retryAfter?: number }>();
   const inflight = new Map<string, Promise<{ value: any; stale: boolean }>>();
   const jonCoverBySlug = new Map<string, string>();
   const mangaCoverBySlug = new Map<string, string>();
+  const kamiCoverBySlug = new Map<string, string>();
+  const orangeCoverBySlug = new Map<string, string>();
+  const oxeCoverByUuid = new Map<string, string>();
+  const kitsuneCoverBySlug = new Map<string, string>();
+  const flixCoverById = new Map<string, string>();
 
   function refreshInBackground<T>(
     key: string,
@@ -657,7 +1040,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     provider: ProviderKey,
     siteUrl: string,
     pathAndQuery: string,
-    opts: { accept?: string; maxBytes?: number; label: string },
+    opts: { accept?: string; maxBytes?: number; label: string; method?: string; body?: string },
   ): Promise<{ status: number; text: string; headers: any }> {
     let current = validateProviderUrl(new URL(pathAndQuery, `${siteUrl}/`).toString(), provider, siteUrl);
     if (!current) throw new HqUpstreamError(`${opts.label}: URL upstream inválida.`);
@@ -671,11 +1054,14 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
       let response: any;
       try {
         response = await fetchFn(current, {
+          method: opts.method || "GET",
+          ...(opts.body !== undefined ? { body: opts.body } : {}),
           redirect: "manual",
           headers: {
             accept: opts.accept || "text/html,application/xhtml+xml",
             "accept-language": "pt-BR,pt;q=0.9",
             referer: `${siteUrl}/`,
+            ...(opts.method === "POST" ? { "x-requested-with": "XMLHttpRequest" } : {}),
             "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           },
           signal: controller.signal,
@@ -737,7 +1123,12 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
 
   function rememberCover(map: Map<string, string>, slug: string, upstream: string | null): void {
     if (!upstream) return;
-    if (map.size > 5000) map.clear();
+    // Lista/widget com thumb não sobrescreve capa maior já conhecida.
+    if (coverSizeScore(upstream) < coverSizeScore(map.get(slug))) return;
+    if (!map.has(slug) && map.size > 5000) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
     map.set(slug, upstream);
   }
 
@@ -918,7 +1309,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
       publisherName: group.publisherName,
       status: null,
       available: true,
-      coverUrl: `/api/hq/cover/jon:${group.seriesSlug}`,
+      ...(group.coverUpstream || group.featuredMediaId ? { coverUrl: `/api/hq/cover/jon:${group.seriesSlug}` } : {}),
       updatedAt: group.latestDate || undefined,
       ...(latestEdition !== undefined && latestEdition !== null
         ? { updatedChapters: latestEdition }
@@ -1225,52 +1616,69 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
   }
 
   // =====================================================================
-  // MangaLivre
+  // Mangá Madara (MangaLivre principal + Kami Sama reserva)
   // =====================================================================
 
-  function mangaEntryToItem(entry: MangaListEntry): HqItem {
-    const cover = validateProviderUrl(entry.coverUpstream, "mangalivre", resolveMangaSite());
-    rememberCover(mangaCoverBySlug, entry.slug, cover);
+  interface MadaraSource {
+    key: "mangalivre" | "kamisama";
+    label: string;
+    idPrefix: "manga" | "kami";
+    site: () => string;
+    coverMap: Map<string, string>;
+  }
+  const mangaSource: MadaraSource = {
+    key: "mangalivre", label: "MangaLivre", idPrefix: "manga",
+    site: resolveMangaSite, coverMap: mangaCoverBySlug,
+  };
+  const kamiSource: MadaraSource = {
+    key: "kamisama", label: "Kami Sama", idPrefix: "kami",
+    site: resolveKamiSite, coverMap: kamiCoverBySlug,
+  };
+
+  function mangaEntryToItem(src: MadaraSource, entry: MangaListEntry): HqItem {
+    const cover = validateProviderUrl(entry.coverUpstream, src.key, src.site());
+    rememberCover(src.coverMap, entry.slug, cover);
     return {
-      id: `manga:${entry.slug}`,
-      provider: "mangalivre",
+      id: `${src.idPrefix}:${entry.slug}`,
+      provider: src.key,
       kind: "manga",
       name: entry.name || entry.slug.replace(/-/g, " "),
       publisherId: null,
       publisherName: null,
       status: null,
       available: true,
-      coverUrl: `/api/hq/cover/manga:${entry.slug}`,
+      ...(cover || src.coverMap.has(entry.slug) ? { coverUrl: `/api/hq/cover/${src.idPrefix}:${entry.slug}` } : {}),
     };
   }
 
   async function mangaListPage(
+    src: MadaraSource,
     pathAndQuery: string,
     cacheKey: string,
     ttlMs: number,
   ): Promise<{ items: HqItem[]; stale: boolean }> {
-    const site = resolveMangaSite();
-    const { value, stale } = await cached(`manga:${cacheKey}:${site}`, ttlMs, async () => {
-      const { status, text } = await fetchText("mangalivre", site, pathAndQuery, { label: "MangaLivre" });
+    const site = src.site();
+    const { value, stale } = await cached(`${src.idPrefix}:${cacheKey}:${site}`, ttlMs, async () => {
+      const { status, text } = await fetchText(src.key, site, pathAndQuery, { label: src.label });
       if (status < 200 || status >= 300) {
-        throw new HqUpstreamError(`MangaLivre respondeu HTTP ${status}.`, { statusCode: status });
+        throw new HqUpstreamError(`${src.label} respondeu HTTP ${status}.`, { statusCode: status });
       }
       return parseMangaListHtml(text, site)
         .filter((entry) => !entry.adult)
-        .map(mangaEntryToItem);
+        .map((entry) => mangaEntryToItem(src, entry));
     });
     return { items: value, stale };
   }
 
-  async function mangaHome(): Promise<{
+  async function mangaHome(src: MadaraSource = mangaSource): Promise<{
     recent: HqItem[];
     popular: HqItem[];
     stale: boolean;
     degraded: boolean;
   }> {
     const [recentResult, popularResult] = await Promise.allSettled([
-      mangaListPage("/manga/?m_orderby=latest", "home:recent", metadataTtlMs),
-      mangaListPage("/manga/?m_orderby=views", "home:popular", metadataTtlMs),
+      mangaListPage(src, "/manga/?m_orderby=latest", "home:recent", metadataTtlMs),
+      mangaListPage(src, "/manga/?m_orderby=views", "home:popular", metadataTtlMs),
     ]);
     let recent = recentResult.status === "fulfilled" ? recentResult.value.items : [];
     let popular = popularResult.status === "fulfilled" ? popularResult.value.items : [];
@@ -1280,7 +1688,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     let degraded = recentResult.status === "rejected" || popularResult.status === "rejected";
     if (!recent.length && !popular.length) {
       // Archive Madara fora/mudou: home crua ainda lista mangás.
-      const home = await mangaListPage("/", "home:fallback", metadataTtlMs);
+      const home = await mangaListPage(src, "/", "home:fallback", metadataTtlMs);
       recent = home.items;
       stale = stale || home.stale;
       degraded = true;
@@ -1293,51 +1701,92 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     };
   }
 
-  async function mangaSearch(query: string): Promise<{ items: HqItem[]; stale: boolean }> {
+  async function mangaSearch(query: string, src: MadaraSource = mangaSource): Promise<{ items: HqItem[]; stale: boolean }> {
+    const ttl = Math.min(metadataTtlMs, 2 * 60 * 1000);
     const path = `/?s=${encodeURIComponent(query)}&post_type=wp-manga`;
-    const result = await mangaListPage(path, `search:${query.toLowerCase()}`, Math.min(metadataTtlMs, 2 * 60 * 1000));
+    const result = await mangaListPage(src, path, `search:${query.toLowerCase()}`, ttl);
     if (result.items.length) return { items: result.items.slice(0, 60), stale: result.stale };
     const fallback = await mangaListPage(
+      src,
       `/manga/?s=${encodeURIComponent(query)}`,
       `search-archive:${query.toLowerCase()}`,
-      Math.min(metadataTtlMs, 2 * 60 * 1000),
+      ttl,
     ).catch(() => ({ items: [] as HqItem[], stale: result.stale }));
-    return { items: fallback.items.slice(0, 60), stale: result.stale || fallback.stale };
+    if (fallback.items.length) {
+      return { items: fallback.items.slice(0, 60), stale: result.stale || fallback.stale };
+    }
+    // Variantes: "Dragon Ball Super/Z/GT" pode estar catalogado só
+    // como "Dragon Ball" (e vice-versa junto/separado). Busca a base
+    // e filtra pelos termos — título que a fonte não tem segue zero
+    // honesto, sem trazer vizinho parecido.
+    const base = query.replace(/\s+(super|z|gt|kai|daima)\s*$/i, "").trim();
+    const variants = [...new Set([base, query.replace(/\s+/g, ""), base.replace(/\s+/g, "")])]
+      .filter((variant) => variant && variant.toLowerCase() !== query.toLowerCase());
+    const terms = normalizeTitleKey(base).split(" ").filter(Boolean);
+    let stale = result.stale || fallback.stale;
+    for (const variant of variants) {
+      const found = await mangaListPage(
+        src,
+        `/?s=${encodeURIComponent(variant)}&post_type=wp-manga`,
+        `search:${variant.toLowerCase()}`,
+        ttl,
+      ).catch(() => ({ items: [] as HqItem[], stale }));
+      stale = stale || found.stale;
+      const filtered = found.items.filter((item) => {
+        const key = normalizeTitleKey(item.name);
+        return terms.every((term) => key.split(" ").includes(term));
+      });
+      if (filtered.length) return { items: filtered.slice(0, 60), stale };
+    }
+    return { items: [], stale };
   }
 
-  async function getMangaSeries(slug: string): Promise<{ series: HqSeries; stale: boolean }> {
-    const site = resolveMangaSite();
-    const { value, stale } = await cached(`manga:series:${site}:${slug}`, metadataTtlMs, async () => {
-      const { status, text } = await fetchText("mangalivre", site, `/manga/${slug}/`, { label: "MangaLivre" });
+  async function getMangaSeries(slug: string, src: MadaraSource = mangaSource): Promise<{ series: HqSeries; stale: boolean }> {
+    const site = src.site();
+    const { value, stale } = await cached(`${src.idPrefix}:series:${site}:${slug}`, metadataTtlMs, async () => {
+      const { status, text } = await fetchText(src.key, site, `/manga/${slug}/`, { label: src.label });
       if (status === 404) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
       if (status < 200 || status >= 300) {
-        throw new HqUpstreamError(`MangaLivre respondeu HTTP ${status} na série.`, { statusCode: status });
+        throw new HqUpstreamError(`${src.label} respondeu HTTP ${status} na série.`, { statusCode: status });
       }
       const parsed = parseMangaSeriesHtml(text, slug, site);
       if (!parsed.name && !parsed.chapters.length) {
         throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
       }
       if (parsed.adult) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
-      const cover = validateProviderUrl(parsed.coverUpstream, "mangalivre", site);
-      rememberCover(mangaCoverBySlug, slug, cover);
+      // Madara novo (Kami Sama) lista capítulos só via ajax/chapters:
+      // página da série traz 0-1 link. Sem lista completa, busca lá.
+      if (parsed.chapters.length < 2) {
+        try {
+          const ajax = await fetchText(src.key, site, `/manga/${slug}/ajax/chapters/`, {
+            label: src.label, method: "POST", body: "",
+          });
+          if (ajax.status >= 200 && ajax.status < 300) {
+            const extra = parseMangaSeriesHtml(ajax.text, slug, site).chapters;
+            if (extra.length > parsed.chapters.length) parsed.chapters = extra;
+          }
+        } catch { /* ajax fora: fica a lista da página, honesta */ }
+      }
+      const cover = validateProviderUrl(parsed.coverUpstream, src.key, site);
+      rememberCover(src.coverMap, slug, cover);
       const chapters: HqChapterSummary[] = parsed.chapters.map((chapter) => ({
-        id: `manga:${slug}:${chapter.chapterSlug}`,
-        provider: "mangalivre",
+        id: `${src.idPrefix}:${slug}:${chapter.chapterSlug}`,
+        provider: src.key,
         kind: "manga",
         name: chapter.name,
         number: chapter.number,
         readable: true,
       }));
       const series: HqSeries = {
-        id: `manga:${slug}`,
-        provider: "mangalivre",
+        id: `${src.idPrefix}:${slug}`,
+        provider: src.key,
         kind: "manga",
         name: parsed.name || slug.replace(/-/g, " "),
         publisherId: null,
         publisherName: parsed.genres.length ? parsed.genres.slice(0, 3).join(" · ") : null,
         status: parsed.status,
         available: true,
-        coverUrl: `/api/hq/cover/manga:${slug}`,
+        ...(cover || src.coverMap.has(slug) ? { coverUrl: `/api/hq/cover/${src.idPrefix}:${slug}` } : {}),
         ...(parsed.synopsis ? { synopsis: parsed.synopsis } : {}),
         chapters,
       };
@@ -1346,17 +1795,17 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     return { series: value, stale };
   }
 
-  async function getMangaChapter(slug: string, chapterSlug: string): Promise<HqChapterInternal> {
-    const site = resolveMangaSite();
+  async function getMangaChapter(slug: string, chapterSlug: string, src: MadaraSource = mangaSource): Promise<HqChapterInternal> {
+    const site = src.site();
     const { value } = await cached(
-      `manga:chapter:${site}:${slug}:${chapterSlug}`,
+      `${src.idPrefix}:chapter:${site}:${slug}:${chapterSlug}`,
       metadataTtlMs,
       async () => {
         // Série (cacheada) confirma filtro adulto + vizinhos; falha
         // dela não bloqueia capítulo, adulto confirmado bloqueia.
         let series: HqSeries | null = null;
         try {
-          series = (await getMangaSeries(slug)).series;
+          series = (await getMangaSeries(slug, src)).series;
         } catch (err: any) {
           if (err instanceof HqUnavailableError && err.code === "HQ_ADULT_FILTERED") throw err;
         }
@@ -1369,17 +1818,17 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
         let title = "";
         let lastStatus = 0;
         for (const path of paths) {
-          const { status, text } = await fetchText("mangalivre", site, path, { label: "MangaLivre" });
+          const { status, text } = await fetchText(src.key, site, path, { label: src.label });
           lastStatus = status;
           if (status === 404) continue;
           if (status < 200 || status >= 300) {
-            throw new HqUpstreamError(`MangaLivre respondeu HTTP ${status} no capítulo.`, {
+            throw new HqUpstreamError(`${src.label} respondeu HTTP ${status} no capítulo.`, {
               statusCode: status,
             });
           }
           const parsed = parseMangaChapterHtml(text);
           const validated = parsed.images
-            .map((url) => validateProviderUrl(url, "mangalivre", site))
+            .map((url) => validateProviderUrl(url, src.key, site))
             .filter(Boolean) as string[];
           if (validated.length > pictures.length) {
             pictures = validated;
@@ -1399,20 +1848,20 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
             id: String(chapter.id),
             number: typeof chapter.number === "number" ? chapter.number : null,
           }));
-          const prevNext = computePrevNext(siblings, `manga:${slug}:${chapterSlug}`);
+          const prevNext = computePrevNext(siblings, `${src.idPrefix}:${slug}:${chapterSlug}`);
           previousChapterId = prevNext.previousChapterId;
           nextChapterId = prevNext.nextChapterId;
         }
         const chapterName =
-          series?.chapters.find((chapter) => String(chapter.id) === `manga:${slug}:${chapterSlug}`)?.name ||
+          series?.chapters.find((chapter) => String(chapter.id) === `${src.idPrefix}:${slug}:${chapterSlug}`)?.name ||
           (number !== null ? `Capítulo ${number}` : chapterSlug);
         return {
-          id: `manga:${slug}:${chapterSlug}`,
-          provider: "mangalivre",
+          id: `${src.idPrefix}:${slug}:${chapterSlug}`,
+          provider: src.key,
           kind: "manga",
           name: chapterName,
           number,
-          seriesId: `manga:${slug}`,
+          seriesId: `${src.idPrefix}:${slug}`,
           seriesName: series?.name || null,
           pictures,
           previousChapterId,
@@ -1422,6 +1871,696 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     );
     return value;
   }
+
+
+
+  // =====================================================================
+  // OrangeManga (API JSON do próprio frontend)
+  // =====================================================================
+
+  /** api.<host>/api a partir do site configurado (troca de domínio). */
+  function orangeApiBase(site: string): string {
+    const u = new URL(site);
+    const host = u.hostname.replace(/^www\./, "");
+    return `${u.protocol}//api.${host}/api`;
+  }
+
+  async function orangeFetchJson(pathAndQuery: string): Promise<{ status: number; data: any }> {
+    const site = resolveOrangeSite();
+    const absolute = `${orangeApiBase(site)}${pathAndQuery}`;
+    // fetchJson resolve relativo ao site; URL absoluta passa pelo
+    // mesmo validateProviderUrl (api.<host> é subdomínio do site).
+    return fetchJson("orangemanga", site, absolute, "OrangeManga");
+  }
+
+  function orangeIsBlocked(raw: any): boolean {
+    if (!raw || typeof raw !== "object") return true;
+    if (String(raw.origin || "").toLowerCase() === "novel") return true;
+    const genres = Array.isArray(raw.genres) ? raw.genres.map((g: any) => String(g?.name ?? g ?? "")) : [];
+    if (genres.some((genre: string) => isAdultMangaText(genre))) return true;
+    if (isAdultMangaText(raw.title) || isAdultMangaText(String(raw.slug || "").replace(/-/g, " "))) return true;
+    return false;
+  }
+
+  function orangeItem(raw: any): HqItem | null {
+    const slug = String(raw?.slug || "").toLowerCase();
+    const name = stripHtmlText(raw?.title);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(slug) || !name || orangeIsBlocked(raw)) return null;
+    const site = resolveOrangeSite();
+    const cover = validateProviderUrl(raw?.coverUrl, "orangemanga", site);
+    rememberCover(orangeCoverBySlug, slug, cover);
+    return {
+      id: `orange:${slug}`,
+      provider: "orangemanga",
+      kind: "manga",
+      name,
+      publisherId: null,
+      publisherName: null,
+      status: raw?.status ? stripHtmlText(raw.status) : null,
+      available: true,
+      ...(cover || orangeCoverBySlug.has(slug) ? { coverUrl: `/api/hq/cover/orange:${slug}` } : {}),
+    };
+  }
+
+  function orangeItems(rawList: unknown): HqItem[] {
+    const seen = new Set<string>();
+    const out: HqItem[] = [];
+    for (const raw of Array.isArray(rawList) ? rawList : []) {
+      const item = orangeItem(raw?.manga ?? raw);
+      if (!item || seen.has(String(item.id))) continue;
+      seen.add(String(item.id));
+      out.push(item);
+    }
+    return out;
+  }
+
+  async function orangeHome(): Promise<{ recent: HqItem[]; popular: HqItem[]; stale: boolean; degraded: boolean }> {
+    const site = resolveOrangeSite();
+    const { value, stale } = await cached(`orange:home:${site}`, metadataTtlMs, async () => {
+      const { status, data } = await orangeFetchJson("/catalog/home");
+      if (status < 200 || status >= 300 || !data) {
+        throw new HqUpstreamError(`OrangeManga respondeu HTTP ${status} na home.`, { statusCode: status });
+      }
+      const feedItems = orangeItems((Array.isArray(data.feed) ? data.feed : []).map((entry: any) => entry?.manga ?? entry));
+      const recent = feedItems.length ? feedItems : orangeItems(data.trending);
+      const popular = orangeItems(data.ranking?.length ? data.ranking : data.trending);
+      if (!recent.length && !popular.length) throw new HqUpstreamError("OrangeManga respondeu sem mangás na home.");
+      return { recent: recent.slice(0, 36), popular: popular.slice(0, 36) };
+    });
+    return { ...value, stale, degraded: false };
+  }
+
+  async function orangeSearch(query: string): Promise<{ items: HqItem[]; stale: boolean }> {
+    const site = resolveOrangeSite();
+    const ttl = Math.min(metadataTtlMs, 2 * 60 * 1000);
+    const { value, stale } = await cached(`orange:search:${site}:${query.toLowerCase()}`, ttl, async () => {
+      const { status, data } = await orangeFetchJson(
+        `/catalog/mangas?search=${encodeURIComponent(query)}&page=1&pageSize=60`,
+      );
+      if (status < 200 || status >= 300) {
+        throw new HqUpstreamError(`OrangeManga respondeu HTTP ${status} na busca.`, { statusCode: status });
+      }
+      return orangeItems(data?.items).slice(0, 60);
+    });
+    return { items: value, stale };
+  }
+
+  async function getOrangeSeries(slug: string): Promise<{ series: HqSeries; stale: boolean }> {
+    const site = resolveOrangeSite();
+    const { value, stale } = await cached(`orange:series:${site}:${slug}`, metadataTtlMs, async () => {
+      const { status, data } = await orangeFetchJson(`/catalog/mangas/${encodeURIComponent(slug)}`);
+      if (status === 404) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (status < 200 || status >= 300 || !data?.manga) {
+        throw new HqUpstreamError(`OrangeManga respondeu HTTP ${status} na série.`, { statusCode: status });
+      }
+      const raw = data.manga;
+      if (orangeIsBlocked(raw)) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+      const cover = validateProviderUrl(raw.coverUrl, "orangemanga", site);
+      rememberCover(orangeCoverBySlug, slug, cover);
+      const genres = (Array.isArray(raw.genres) ? raw.genres : [])
+        .map((genre: any) => stripHtmlText(genre?.name ?? genre))
+        .filter(Boolean);
+      const chapters: HqChapterSummary[] = (Array.isArray(data.chapters) ? data.chapters : [])
+        .filter((chapter: any) => Number(chapter?.pageCount) > 0 && Number.isFinite(Number(chapter?.number)))
+        .map((chapter: any) => {
+          const number = Number(chapter.number);
+          return {
+            id: `orange:${slug}:${number}`,
+            provider: "orangemanga" as const,
+            kind: "manga" as const,
+            name: stripHtmlText(chapter.title) || `Capítulo ${number}`,
+            number,
+            readable: true,
+          };
+        })
+        .sort((a: HqChapterSummary, b: HqChapterSummary) => Number(b.number) - Number(a.number));
+      const series: HqSeries = {
+        id: `orange:${slug}`,
+        provider: "orangemanga",
+        kind: "manga",
+        name: stripHtmlText(raw.title) || slug.replace(/-/g, " "),
+        publisherId: null,
+        publisherName: genres.length ? genres.slice(0, 3).join(" · ") : null,
+        status: raw.status ? stripHtmlText(raw.status) : null,
+        available: true,
+        ...(cover || orangeCoverBySlug.has(slug) ? { coverUrl: `/api/hq/cover/orange:${slug}` } : {}),
+        ...(raw.synopsis ? { synopsis: stripHtmlText(raw.synopsis).slice(0, 4000) } : {}),
+        chapters,
+      };
+      return series;
+    });
+    return { series: value, stale };
+  }
+
+  async function getOrangeChapter(slug: string, chapterNumber: string): Promise<HqChapterInternal> {
+    const site = resolveOrangeSite();
+    const { value } = await cached(
+      `orange:chapter:${site}:${slug}:${chapterNumber}`,
+      metadataTtlMs,
+      async () => {
+        const { status, data } = await orangeFetchJson(
+          `/catalog/mangas/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(chapterNumber)}`,
+        );
+        if (status === 404) throw new HqUnavailableError("Capítulo indisponível.");
+        if (status < 200 || status >= 300 || !data?.chapter) {
+          throw new HqUpstreamError(`OrangeManga respondeu HTTP ${status} no capítulo.`, { statusCode: status });
+        }
+        if (orangeIsBlocked(data.manga)) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+        const pictures = (Array.isArray(data.chapter.pages) ? data.chapter.pages : [])
+          .map((page: any) => validateProviderUrl(page?.imageUrl ?? page?.url ?? page, "orangemanga", site))
+          .filter(Boolean) as string[];
+        if (!pictures.length) throw new HqUnavailableError("Capítulo indisponível.");
+        const number = Number(data.chapter.number ?? chapterNumber);
+        const prevNumber = data.prevChapterNumber ?? data.previousChapter?.number;
+        const nextNumber = data.nextChapterNumber ?? data.nextChapter?.number;
+        return {
+          id: `orange:${slug}:${Number.isFinite(number) ? number : chapterNumber}`,
+          provider: "orangemanga",
+          kind: "manga",
+          name: stripHtmlText(data.chapter.title) || `Capítulo ${chapterNumber}`,
+          number: Number.isFinite(number) ? number : null,
+          seriesId: `orange:${slug}`,
+          seriesName: data.manga?.title ? stripHtmlText(data.manga.title) : null,
+          pictures,
+          previousChapterId:
+            prevNumber !== undefined && prevNumber !== null && Number.isFinite(Number(prevNumber))
+              ? `orange:${slug}:${Number(prevNumber)}`
+              : null,
+          nextChapterId:
+            nextNumber !== undefined && nextNumber !== null && Number.isFinite(Number(nextNumber))
+              ? `orange:${slug}:${Number(nextNumber)}`
+              : null,
+        } as HqChapterInternal;
+      },
+    );
+    return value;
+  }
+
+
+  // =====================================================================
+  // OxeAnimes/Taiyo (SSR HTML)
+  // =====================================================================
+
+  function oxeItem(entry: OxeListEntry): HqItem | null {
+    if (entry.adult || !entry.name) return null;
+    const site = resolveOxeSite();
+    const cover = validateProviderUrl(entry.coverUpstream, "oxe", site);
+    rememberCover(oxeCoverByUuid, entry.uuid, cover);
+    return {
+      id: `oxe:${entry.uuid}`,
+      provider: "oxe",
+      kind: "manga",
+      name: entry.name,
+      publisherId: null,
+      publisherName: null,
+      status: entry.status,
+      available: true,
+      ...(cover || oxeCoverByUuid.has(entry.uuid) ? { coverUrl: `/api/hq/cover/oxe:${entry.uuid}` } : {}),
+    };
+  }
+
+  function oxeItems(html: string): HqItem[] {
+    const out: HqItem[] = [];
+    for (const entry of parseOxeListHtml(html)) {
+      const item = oxeItem(entry);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  async function oxeListPage(params: Record<string, string>): Promise<HqItem[]> {
+    const site = resolveOxeSite();
+    const qs = new URLSearchParams({ fonte: "taiyo", idioma: "pt", catalogo: "1", ...params });
+    const { status, text } = await fetchText("oxe", site, `/mangas?${qs.toString()}`, {
+      label: "OxeAnimes",
+    });
+    if (status < 200 || status >= 300) {
+      throw new HqUpstreamError(`OxeAnimes respondeu HTTP ${status} na lista.`, { statusCode: status });
+    }
+    return oxeItems(text);
+  }
+
+  async function oxeHome(): Promise<{ recent: HqItem[]; popular: HqItem[]; stale: boolean; degraded: boolean }> {
+    const site = resolveOxeSite();
+    const { value, stale } = await cached(`oxe:home:${site}`, metadataTtlMs, async () => {
+      const [recent, popular] = await Promise.all([
+        oxeListPage({ order: "latest" }),
+        oxeListPage({ order: "popular" }),
+      ]);
+      if (!recent.length && !popular.length) throw new HqUpstreamError("OxeAnimes respondeu sem mangás na home.");
+      return { recent: recent.slice(0, 36), popular: popular.slice(0, 36) };
+    });
+    return { ...value, stale, degraded: false };
+  }
+
+  async function oxeSearch(query: string): Promise<{ items: HqItem[]; stale: boolean }> {
+    const site = resolveOxeSite();
+    const ttl = Math.min(metadataTtlMs, 2 * 60 * 1000);
+    const { value, stale } = await cached(`oxe:search:${site}:${query.toLowerCase()}`, ttl, async () => {
+      return (await oxeListPage({ q: query })).slice(0, 60);
+    });
+    return { items: value, stale };
+  }
+
+  async function getOxeSeries(uuid: string): Promise<{ series: HqSeries; stale: boolean }> {
+    const site = resolveOxeSite();
+    const { value, stale } = await cached(`oxe:series:${site}:${uuid}`, metadataTtlMs, async () => {
+      const { status, text } = await fetchText("oxe", site, `/manga/taiyo_${uuid}`, {
+        label: "OxeAnimes",
+        maxBytes: 4 * 1024 * 1024,
+      });
+      if (status === 404) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (status < 200 || status >= 300) {
+        throw new HqUpstreamError(`OxeAnimes respondeu HTTP ${status} na série.`, { statusCode: status });
+      }
+      const parsed = parseOxeSeriesHtml(text);
+      if (!parsed.name) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (parsed.adult) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+      const cover = validateProviderUrl(parsed.coverUpstream, "oxe", site);
+      rememberCover(oxeCoverByUuid, uuid, cover);
+      const series: HqSeries = {
+        id: `oxe:${uuid}`,
+        provider: "oxe",
+        kind: "manga",
+        name: parsed.name,
+        publisherId: null,
+        publisherName: null,
+        status: null,
+        available: parsed.chapters.length > 0,
+        ...(cover || oxeCoverByUuid.has(uuid) ? { coverUrl: `/api/hq/cover/oxe:${uuid}` } : {}),
+        ...(parsed.synopsis ? { synopsis: parsed.synopsis } : {}),
+        chapters: parsed.chapters.map((chapter) => ({
+          id: `oxe:${uuid}:${chapter.chapterUuid}`,
+          provider: "oxe" as const,
+          kind: "manga" as const,
+          name: chapter.name,
+          number: chapter.number,
+          readable: true,
+        })),
+      };
+      return series;
+    });
+    return { series: value, stale };
+  }
+
+  async function getOxeChapter(uuid: string, chapterUuid: string): Promise<HqChapterInternal> {
+    const site = resolveOxeSite();
+    const { value } = await cached(`oxe:chapter:${site}:${uuid}:${chapterUuid}`, metadataTtlMs, async () => {
+      // Série primeiro: filtro adulto e nome/número/prev-next reais.
+      const { series } = await getOxeSeries(uuid);
+      const summary = series.chapters.find((chapter) => String(chapter.id) === `oxe:${uuid}:${chapterUuid}`);
+      if (!summary) throw new HqUnavailableError("Capítulo indisponível.");
+      const { status, text } = await fetchText("oxe", site, `/read/taiyo_${chapterUuid}`, {
+        label: "OxeAnimes",
+        maxBytes: 4 * 1024 * 1024,
+      });
+      if (status === 404) throw new HqUnavailableError("Capítulo indisponível.");
+      if (status < 200 || status >= 300) {
+        throw new HqUpstreamError(`OxeAnimes respondeu HTTP ${status} no capítulo.`, { statusCode: status });
+      }
+      const pictures = parseOxeChapterHtml(text)
+        .map((url) => validateProviderUrl(url, "oxe", site))
+        .filter(Boolean) as string[];
+      if (!pictures.length) throw new HqUnavailableError("Capítulo indisponível.");
+      const siblings = series.chapters.map((chapter) => ({
+        id: String(chapter.id),
+        number: typeof chapter.number === "number" ? chapter.number : null,
+      }));
+      const prevNext = computePrevNext(siblings, `oxe:${uuid}:${chapterUuid}`);
+      return {
+        id: `oxe:${uuid}:${chapterUuid}`,
+        provider: "oxe",
+        kind: "manga",
+        name: summary.name,
+        number: summary.number ?? null,
+        seriesId: `oxe:${uuid}`,
+        seriesName: series.name,
+        pictures,
+        previousChapterId: prevNext.previousChapterId,
+        nextChapterId: prevNext.nextChapterId,
+      } as HqChapterInternal;
+    });
+    return value;
+  }
+
+
+  // =====================================================================
+  // KitSuneYako (WordPress custom)
+  // =====================================================================
+
+  function kitsuneItem(entry: KitsuneListEntry): HqItem | null {
+    if (entry.adult || !entry.name) return null;
+    const site = resolveKitsuneSite();
+    const cover = validateProviderUrl(entry.coverUpstream, "kitsune", site);
+    rememberCover(kitsuneCoverBySlug, entry.slug, cover);
+    return {
+      id: `kitsune:${entry.slug}`,
+      provider: "kitsune",
+      kind: "manga",
+      name: entry.name,
+      publisherId: null,
+      publisherName: null,
+      status: entry.status,
+      available: true,
+      ...(cover || kitsuneCoverBySlug.has(entry.slug) ? { coverUrl: `/api/hq/cover/kitsune:${entry.slug}` } : {}),
+    };
+  }
+
+  function kitsuneItems(html: string): HqItem[] {
+    const out: HqItem[] = [];
+    for (const entry of parseKitsuneListHtml(html)) {
+      const item = kitsuneItem(entry);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  async function kitsuneListPage(path: string): Promise<HqItem[]> {
+    const site = resolveKitsuneSite();
+    const { status, text } = await fetchText("kitsune", site, path, { label: "KitSuneYako" });
+    if (status < 200 || status >= 300) {
+      throw new HqUpstreamError(`KitSuneYako respondeu HTTP ${status} na lista.`, { statusCode: status });
+    }
+    return kitsuneItems(text);
+  }
+
+  async function kitsuneHome(): Promise<{ recent: HqItem[]; popular: HqItem[]; stale: boolean; degraded: boolean }> {
+    const site = resolveKitsuneSite();
+    const { value, stale } = await cached(`kitsune:home:${site}`, metadataTtlMs, async () => {
+      const [recent, popular] = await Promise.all([
+        kitsuneListPage("/manga/?order=updated"),
+        kitsuneListPage("/manga/?order=popular"),
+      ]);
+      if (!recent.length && !popular.length) throw new HqUpstreamError("KitSuneYako respondeu sem mangás na home.");
+      return { recent: recent.slice(0, 36), popular: popular.slice(0, 36) };
+    });
+    return { ...value, stale, degraded: false };
+  }
+
+  async function kitsuneSearch(query: string): Promise<{ items: HqItem[]; stale: boolean }> {
+    const site = resolveKitsuneSite();
+    const ttl = Math.min(metadataTtlMs, 2 * 60 * 1000);
+    const { value, stale } = await cached(`kitsune:search:${site}:${query.toLowerCase()}`, ttl, async () => {
+      return (await kitsuneListPage(`/?s=${encodeURIComponent(query)}`)).slice(0, 60);
+    });
+    return { items: value, stale };
+  }
+
+  async function getKitsuneSeries(slug: string): Promise<{ series: HqSeries; stale: boolean }> {
+    const site = resolveKitsuneSite();
+    const { value, stale } = await cached(`kitsune:series:${site}:${slug}`, metadataTtlMs, async () => {
+      const { status, text } = await fetchText("kitsune", site, `/manga/${slug}/`, {
+        label: "KitSuneYako",
+        maxBytes: 4 * 1024 * 1024,
+      });
+      if (status === 404) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (status < 200 || status >= 300) {
+        throw new HqUpstreamError(`KitSuneYako respondeu HTTP ${status} na série.`, { statusCode: status });
+      }
+      const parsed = parseKitsuneSeriesHtml(text, slug);
+      if (!parsed.name || !parsed.chapters.length) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (parsed.adult) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+      const cover = validateProviderUrl(parsed.coverUpstream, "kitsune", site);
+      rememberCover(kitsuneCoverBySlug, slug, cover);
+      const series: HqSeries = {
+        id: `kitsune:${slug}`,
+        provider: "kitsune",
+        kind: "manga",
+        name: parsed.name,
+        publisherId: null,
+        publisherName: null,
+        status: null,
+        available: true,
+        ...(cover || kitsuneCoverBySlug.has(slug) ? { coverUrl: `/api/hq/cover/kitsune:${slug}` } : {}),
+        ...(parsed.synopsis ? { synopsis: parsed.synopsis } : {}),
+        chapters: parsed.chapters.map((chapter) => ({
+          id: `kitsune:${slug}:${chapter.number}`,
+          provider: "kitsune" as const,
+          kind: "manga" as const,
+          name: chapter.name,
+          number: chapter.number,
+          readable: true,
+        })),
+      };
+      return series;
+    });
+    return { series: value, stale };
+  }
+
+  async function getKitsuneChapter(slug: string, numberRaw: string): Promise<HqChapterInternal> {
+    const site = resolveKitsuneSite();
+    const { value } = await cached(`kitsune:chapter:${site}:${slug}:${numberRaw}`, metadataTtlMs, async () => {
+      const { series } = await getKitsuneSeries(slug);
+      const summary = series.chapters.find((chapter) => String(chapter.id) === `kitsune:${slug}:${numberRaw}`);
+      if (!summary) throw new HqUnavailableError("Capítulo indisponível.");
+      const number = Number(numberRaw);
+      const padded = Number.isInteger(number) ? String(number).padStart(2, "0") : String(number);
+      const { status, text } = await fetchText("kitsune", site, `/${slug}-capitulo-${padded}/`, {
+        label: "KitSuneYako",
+        maxBytes: 4 * 1024 * 1024,
+      });
+      if (status === 404) throw new HqUnavailableError("Capítulo indisponível.");
+      if (status < 200 || status >= 300) {
+        throw new HqUpstreamError(`KitSuneYako respondeu HTTP ${status} no capítulo.`, { statusCode: status });
+      }
+      const pictures = parseKitsuneChapterHtml(text)
+        .map((url) => validateProviderUrl(url, "kitsune", site))
+        .filter(Boolean) as string[];
+      if (!pictures.length) throw new HqUnavailableError("Capítulo indisponível.");
+      const siblings = series.chapters.map((chapter) => ({
+        id: String(chapter.id),
+        number: typeof chapter.number === "number" ? chapter.number : null,
+      }));
+      const prevNext = computePrevNext(siblings, `kitsune:${slug}:${numberRaw}`);
+      return {
+        id: `kitsune:${slug}:${numberRaw}`,
+        provider: "kitsune",
+        kind: "manga",
+        name: summary.name,
+        number: summary.number ?? null,
+        seriesId: `kitsune:${slug}`,
+        seriesName: series.name,
+        pictures,
+        previousChapterId: prevNext.previousChapterId,
+        nextChapterId: prevNext.nextChapterId,
+      } as HqChapterInternal;
+    });
+    return value;
+  }
+
+  const kamiHome = () => mangaHome(kamiSource);
+  const kamiSearch = (query: string) => mangaSearch(query, kamiSource);
+  const getKamiSeries = (slug: string) => getMangaSeries(slug, kamiSource);
+  const getKamiChapter = (slug: string, chapterSlug: string) =>
+    getMangaChapter(slug, chapterSlug, kamiSource);
+
+
+  // =====================================================================
+  // MangaFlix (API JSON própria)
+  // =====================================================================
+
+  function flixApiBase(site: string): string {
+    const u = new URL(site);
+    const host = u.hostname.replace(/^www\./, "");
+    return `${u.protocol}//api.${host}/v1`;
+  }
+
+  async function flixFetchJson(pathAndQuery: string): Promise<{ status: number; data: any }> {
+    const site = resolveFlixSite();
+    return fetchJson("mangaflix", site, `${flixApiBase(site)}${pathAndQuery}`, "MangaFlix");
+  }
+
+  // Gêneros vêm como ids; resolve nome/adulto uma vez por TTL.
+  async function flixGenreMap(): Promise<Map<string, { name: string; adult: boolean }>> {
+    const site = resolveFlixSite();
+    const { value } = await cached(`flix:genres:${site}`, Math.max(metadataTtlMs, 60 * 60 * 1000), async () => {
+      const { status, data } = await flixFetchJson("/genres");
+      const map = new Map<string, { name: string; adult: boolean }>();
+      if (status >= 200 && status < 300 && Array.isArray(data?.data)) {
+        for (const genre of data.data) {
+          if (genre?._id) map.set(String(genre._id), { name: stripHtmlText(genre.name), adult: genre.adult === true });
+        }
+      }
+      return map;
+    });
+    return value;
+  }
+
+  function flixIsBlocked(raw: any, genres: Map<string, { name: string; adult: boolean }>): boolean {
+    if (!raw || typeof raw !== "object") return true;
+    if (isAdultMangaText(raw.name)) return true;
+    const ids = Array.isArray(raw.genres) ? raw.genres.map((g: any) => String(g?._id ?? g ?? "")) : [];
+    return ids.some((id: string) => {
+      const genre = genres.get(id);
+      return !!genre && (genre.adult || isAdultMangaText(genre.name));
+    });
+  }
+
+  function flixItem(raw: any, genres: Map<string, { name: string; adult: boolean }>): HqItem | null {
+    const id = String(raw?._id || "").toLowerCase();
+    const name = stripHtmlText(raw?.name);
+    if (!/^[a-f0-9]{24}$/.test(id) || !name || flixIsBlocked(raw, genres)) return null;
+    const site = resolveFlixSite();
+    const cover = validateProviderUrl(raw?.poster?.default_url, "mangaflix", site);
+    rememberCover(flixCoverById, id, cover);
+    return {
+      id: `flix:${id}`,
+      provider: "mangaflix",
+      kind: "manga",
+      name,
+      publisherId: null,
+      publisherName: null,
+      status: null,
+      available: true,
+      ...(cover || flixCoverById.has(id) ? { coverUrl: `/api/hq/cover/flix:${id}` } : {}),
+    };
+  }
+
+  function flixItems(rawList: unknown, genres: Map<string, { name: string; adult: boolean }>): HqItem[] {
+    const seen = new Set<string>();
+    const out: HqItem[] = [];
+    for (const raw of Array.isArray(rawList) ? rawList : []) {
+      const item = flixItem(raw, genres);
+      if (!item || seen.has(String(item.id))) continue;
+      seen.add(String(item.id));
+      out.push(item);
+    }
+    return out;
+  }
+
+  async function flixSearchWorks(query: string): Promise<any[]> {
+    const { status, data } = await flixFetchJson(`/search/mangas?query=${encodeURIComponent(query)}`);
+    if (status < 200 || status >= 300) {
+      throw new HqUpstreamError(`MangaFlix respondeu HTTP ${status} na busca.`, { statusCode: status });
+    }
+    return Array.isArray(data?.data?.works) ? data.data.works : [];
+  }
+
+  async function flixHome(): Promise<{ recent: HqItem[]; popular: HqItem[]; stale: boolean; degraded: boolean }> {
+    const site = resolveFlixSite();
+    const { value, stale } = await cached(`flix:home:${site}`, metadataTtlMs, async () => {
+      // Sem endpoint de home: a fonte entra pelos clássicos que ela
+      // fecha (Dragon Ball/Yu Yu) — busca geral segue no flixSearch.
+      const [genres, dragon, yuyu] = await Promise.all([
+        flixGenreMap(),
+        flixSearchWorks("Dragon Ball"),
+        flixSearchWorks("Yu Yu Hakusho"),
+      ]);
+      const items = flixItems([...dragon, ...yuyu], genres).slice(0, 36);
+      if (!items.length) throw new HqUpstreamError("MangaFlix respondeu sem mangás na home.");
+      return { recent: items, popular: items };
+    });
+    return { ...value, stale, degraded: false };
+  }
+
+  async function flixSearch(query: string): Promise<{ items: HqItem[]; stale: boolean }> {
+    const site = resolveFlixSite();
+    const ttl = Math.min(metadataTtlMs, 2 * 60 * 1000);
+    const { value, stale } = await cached(`flix:search:${site}:${query.toLowerCase()}`, ttl, async () => {
+      const [genres, works] = await Promise.all([flixGenreMap(), flixSearchWorks(query)]);
+      return flixItems(works, genres).slice(0, 60);
+    });
+    return { items: value, stale };
+  }
+
+  // Capítulos crus da série (id upstream por número) — capítulo
+  // nosso é flix:<serieId>:<numero>, o _id do capítulo fica interno.
+  async function flixRawSeries(id: string): Promise<any> {
+    const site = resolveFlixSite();
+    const { value } = await cached(`flix:raw:${site}:${id}`, metadataTtlMs, async () => {
+      const { status, data } = await flixFetchJson(`/mangas/${encodeURIComponent(id)}`);
+      if (status === 404) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+      if (status < 200 || status >= 300 || !data?.data) {
+        throw new HqUpstreamError(`MangaFlix respondeu HTTP ${status} na série.`, { statusCode: status });
+      }
+      return data.data;
+    });
+    return value;
+  }
+
+  async function getFlixSeries(id: string): Promise<{ series: HqSeries; stale: boolean }> {
+    const [genres, raw] = await Promise.all([flixGenreMap(), flixRawSeries(id)]);
+    if (flixIsBlocked(raw, genres)) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+    const site = resolveFlixSite();
+    const cover = validateProviderUrl(raw?.poster?.default_url, "mangaflix", site);
+    rememberCover(flixCoverById, id, cover);
+    const genreNames = (Array.isArray(raw.genres) ? raw.genres : [])
+      .map((g: any) => genres.get(String(g?._id ?? g ?? ""))?.name || "")
+      .filter(Boolean);
+    const chapters: HqChapterSummary[] = (Array.isArray(raw.chapters) ? raw.chapters : [])
+      .filter((chapter: any) => Number(chapter?.number_of_pages) > 0 && Number.isFinite(Number(chapter?.number)))
+      .map((chapter: any) => {
+        const number = Number(chapter.number);
+        return {
+          id: `flix:${id}:${number}`,
+          provider: "mangaflix" as const,
+          kind: "manga" as const,
+          name: stripHtmlText(chapter.name) || `Capítulo ${number}`,
+          number,
+          readable: true,
+        };
+      })
+      .sort((a: HqChapterSummary, b: HqChapterSummary) => Number(b.number) - Number(a.number));
+    if (!chapters.length) throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+    return {
+      series: {
+        id: `flix:${id}`,
+        provider: "mangaflix",
+        kind: "manga",
+        name: stripHtmlText(raw.name) || id,
+        publisherId: null,
+        publisherName: genreNames.length ? genreNames.slice(0, 3).join(" · ") : null,
+        status: null,
+        available: true,
+        ...(cover || flixCoverById.has(id) ? { coverUrl: `/api/hq/cover/flix:${id}` } : {}),
+        ...(raw.description ? { synopsis: stripHtmlText(raw.description).slice(0, 4000) } : {}),
+        chapters,
+      },
+      stale: false,
+    };
+  }
+
+  async function getFlixChapter(id: string, numberRaw: string): Promise<HqChapterInternal> {
+    const site = resolveFlixSite();
+    const { value } = await cached(`flix:chapter:${site}:${id}:${numberRaw}`, metadataTtlMs, async () => {
+      const [genres, raw] = await Promise.all([flixGenreMap(), flixRawSeries(id)]);
+      if (flixIsBlocked(raw, genres)) throw new HqUnavailableError("Mangá indisponível.", "HQ_ADULT_FILTERED");
+      const chapters = (Array.isArray(raw.chapters) ? raw.chapters : [])
+        .filter((chapter: any) => Number(chapter?.number_of_pages) > 0 && Number.isFinite(Number(chapter?.number)));
+      const target = chapters.find((chapter: any) => Number(chapter.number) === Number(numberRaw));
+      if (!target?._id) throw new HqUnavailableError("Capítulo indisponível.");
+      const { status, data } = await flixFetchJson(`/chapters/${encodeURIComponent(String(target._id))}`);
+      if (status === 404) throw new HqUnavailableError("Capítulo indisponível.");
+      if (status < 200 || status >= 300 || !data?.data) {
+        throw new HqUpstreamError(`MangaFlix respondeu HTTP ${status} no capítulo.`, { statusCode: status });
+      }
+      const pictures = (Array.isArray(data.data.images) ? data.data.images : [])
+        .slice()
+        .sort((a: any, b: any) => Number(a?.order ?? 0) - Number(b?.order ?? 0))
+        .map((image: any) => validateProviderUrl(image?.default_url ?? image?.url ?? image, "mangaflix", site))
+        .filter(Boolean) as string[];
+      if (!pictures.length) throw new HqUnavailableError("Capítulo indisponível.");
+      const siblings = chapters.map((chapter: any) => ({
+        id: `flix:${id}:${Number(chapter.number)}`,
+        number: Number(chapter.number),
+      }));
+      const prevNext = computePrevNext(siblings, `flix:${id}:${Number(numberRaw)}`);
+      return {
+        id: `flix:${id}:${Number(numberRaw)}`,
+        provider: "mangaflix",
+        kind: "manga",
+        name: stripHtmlText(target.name) || `Capítulo ${numberRaw}`,
+        number: Number(numberRaw),
+        seriesId: `flix:${id}`,
+        seriesName: stripHtmlText(raw.name) || null,
+        pictures,
+        previousChapterId: prevNext.previousChapterId,
+        nextChapterId: prevNext.nextChapterId,
+      } as HqChapterInternal;
+    });
+    return value;
+  }
+
 
   // =====================================================================
   // Imagens (capa/página) no cache em disco compartilhado
@@ -1463,34 +2602,109 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
         { validate: (raw) => validateProviderUrl(raw, "jon", site), referer: `${site}/`, label: "Jon" },
       );
     }
-    const slug = seriesId.replace(/^manga:/, "");
-    const site = resolveMangaSite();
+    if (seriesId.startsWith("orange:")) {
+      const slug = seriesId.slice("orange:".length);
+      const site = resolveOrangeSite();
+      return imageProxy(
+        `orange:cover:${slug}`,
+        async () => {
+          const known = orangeCoverBySlug.get(slug);
+          if (known) return known;
+          await getOrangeSeries(slug);
+          return orangeCoverBySlug.get(slug) || null;
+        },
+        { validate: (raw) => validateProviderUrl(raw, "orangemanga", site), referer: `${site}/`, label: "OrangeManga" },
+      );
+    }
+    if (seriesId.startsWith("kitsune:")) {
+      const slug = seriesId.slice("kitsune:".length);
+      const site = resolveKitsuneSite();
+      return imageProxy(
+        `kitsune:cover:${slug}`,
+        async () => {
+          const known = kitsuneCoverBySlug.get(slug);
+          if (known) return known;
+          await getKitsuneSeries(slug);
+          return kitsuneCoverBySlug.get(slug) || null;
+        },
+        { validate: (raw) => validateProviderUrl(raw, "kitsune", site), referer: `${site}/`, label: "KitSuneYako" },
+      );
+    }
+    if (seriesId.startsWith("flix:")) {
+      const id = seriesId.slice("flix:".length);
+      const site = resolveFlixSite();
+      return imageProxy(
+        `flix:cover:${id}`,
+        async () => {
+          const known = flixCoverById.get(id);
+          if (known) return known;
+          await getFlixSeries(id);
+          return flixCoverById.get(id) || null;
+        },
+        { validate: (raw) => validateProviderUrl(raw, "mangaflix", site), referer: `${site}/`, label: "MangaFlix" },
+      );
+    }
+    if (seriesId.startsWith("oxe:")) {
+      const uuid = seriesId.slice("oxe:".length);
+      const site = resolveOxeSite();
+      return imageProxy(
+        `oxe:cover:${uuid}`,
+        async () => {
+          const known = oxeCoverByUuid.get(uuid);
+          if (known) return known;
+          await getOxeSeries(uuid);
+          return oxeCoverByUuid.get(uuid) || null;
+        },
+        { validate: (raw) => validateProviderUrl(raw, "oxe", site), referer: `${site}/`, label: "OxeAnimes" },
+      );
+    }
+    const isKami = seriesId.startsWith("kami:");
+    const slug = seriesId.replace(/^(manga|kami):/, "");
+    const src = isKami ? kamiSource : mangaSource;
+    const site = src.site();
     return imageProxy(
-      `manga:cover:${slug}`,
+      `${src.idPrefix}:cover:${slug}`,
       async () => {
-        const known = mangaCoverBySlug.get(slug);
+        const known = src.coverMap.get(slug);
         if (known) return known;
-        await getMangaSeries(slug);
-        return mangaCoverBySlug.get(slug) || null;
+        await getMangaSeries(slug, src);
+        return src.coverMap.get(slug) || null;
       },
       {
-        validate: (raw) => validateProviderUrl(raw, "mangalivre", site),
+        validate: (raw) => validateProviderUrl(raw, src.key, site),
         referer: `${site}/`,
-        label: "MangaLivre",
+        label: src.label,
       },
     );
   }
 
   async function getPageImage(chapterId: string, page: number): Promise<HqImage> {
     const isJon = chapterId.startsWith("jon:");
-    const site = isJon ? resolveJonSite() : resolveMangaSite();
-    const provider: ProviderKey = isJon ? "jon" : "mangalivre";
+    const isKami = chapterId.startsWith("kami:");
+    const isOrange = chapterId.startsWith("orange:");
+    const isOxe = chapterId.startsWith("oxe:");
+    const isKitsune = chapterId.startsWith("kitsune:");
+    const isFlix = chapterId.startsWith("flix:");
+    const src = isKami ? kamiSource : mangaSource;
+    const site = isJon ? resolveJonSite() : isOrange ? resolveOrangeSite() : isOxe ? resolveOxeSite() : isKitsune ? resolveKitsuneSite() : isFlix ? resolveFlixSite() : src.site();
+    const provider: ProviderKey = isJon ? "jon" : isOrange ? "orangemanga" : isOxe ? "oxe" : isKitsune ? "kitsune" : isFlix ? "mangaflix" : src.key;
     return imageProxy(
-      `${provider === "jon" ? "jon" : "manga"}:page:${chapterId}:${page}`,
+      `${provider === "jon" ? "jon" : isOrange ? "orange" : isOxe ? "oxe" : isKitsune ? "kitsune" : isFlix ? "flix" : src.idPrefix}:page:${chapterId}:${page}`,
       async () => {
         const chapter = isJon
           ? await getJonChapter(Number(chapterId.slice(4)))
-          : await getMangaChapter(...(chapterId.split(":").slice(1) as [string, string]));
+          : isOrange
+            ? await getOrangeChapter(...(chapterId.split(":").slice(1) as [string, string]))
+            : isOxe
+              ? await getOxeChapter(...(chapterId.split(":").slice(1) as [string, string]))
+              : isKitsune
+                ? await getKitsuneChapter(...(chapterId.split(":").slice(1) as [string, string]))
+                : isFlix
+                  ? await getFlixChapter(...(chapterId.split(":").slice(1) as [string, string]))
+              : await getMangaChapter(
+                  ...(chapterId.split(":").slice(1) as [string, string]),
+                  src,
+                );
         const url = chapter.pictures[page - 1];
         if (!url) throw new HqUnavailableError("Página indisponível.", "HQ_PAGE_UNAVAILABLE");
         return url;
@@ -1498,7 +2712,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
       {
         validate: (raw) => validateProviderUrl(raw, provider, site),
         referer: `${site}/`,
-        label: isJon ? "Jon" : "MangaLivre",
+        label: isJon ? "Jon" : isOrange ? "OrangeManga" : isOxe ? "OxeAnimes" : isKitsune ? "KitSuneYako" : isFlix ? "MangaFlix" : src.label,
       },
     );
   }
@@ -1510,9 +2724,30 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
   const probeCache = new Map<ProviderKey, { at: number; result: ProviderHealth }>();
 
   async function probeOne(provider: ProviderKey, fresh: boolean): Promise<ProviderHealth> {
-    const enabled = provider === "jon" ? isJonEnabled() : isMangaEnabled();
-    const site = provider === "jon" ? resolveJonSite() : resolveMangaSite();
-    const name = provider === "jon" ? "Fonte Jon" : "Fonte MangaLivre";
+    const enabled =
+      provider === "jon" ? isJonEnabled()
+      : provider === "kamisama" ? isKamiEnabled()
+      : provider === "orangemanga" ? isOrangeEnabled()
+      : provider === "oxe" ? isOxeEnabled()
+      : provider === "kitsune" ? isKitsuneEnabled()
+      : provider === "mangaflix" ? isFlixEnabled()
+      : isMangaEnabled();
+    const site =
+      provider === "jon" ? resolveJonSite()
+      : provider === "kamisama" ? resolveKamiSite()
+      : provider === "orangemanga" ? resolveOrangeSite()
+      : provider === "oxe" ? resolveOxeSite()
+      : provider === "kitsune" ? resolveKitsuneSite()
+      : provider === "mangaflix" ? resolveFlixSite()
+      : resolveMangaSite();
+    const name =
+      provider === "jon" ? "Fonte Jon"
+      : provider === "kamisama" ? "Fonte Kami Sama"
+      : provider === "orangemanga" ? "Fonte OrangeManga"
+      : provider === "oxe" ? "Fonte OxeAnimes"
+      : provider === "kitsune" ? "Fonte KitSuneYako"
+      : provider === "mangaflix" ? "Fonte MangaFlix"
+      : "Fonte MangaLivre";
     if (!enabled) {
       return {
         provider,
@@ -1545,15 +2780,35 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
           throw new HqUpstreamError(`Jon respondeu HTTP ${status} no probe.`, { statusCode: status });
         }
         detail = "WP REST respondeu (categories) — catálogo Jon no ar.";
+      } else if (provider === "orangemanga") {
+        const { status, data } = await orangeFetchJson("/catalog/mangas?page=1&pageSize=1");
+        const total = Number(data?.total);
+        if (status < 200 || status >= 300 || !Array.isArray(data?.items) || !data.items.length) {
+          throw new HqUpstreamError(`OrangeManga respondeu HTTP ${status} no probe.`, { statusCode: status });
+        }
+        detail = `API respondeu${Number.isFinite(total) && total > 0 ? ` com ${total} título(s)` : ""} — catálogo OrangeManga no ar.`;
+      } else if (provider === "oxe") {
+        const items = await oxeListPage({ order: "latest" });
+        if (!items.length) throw new HqUpstreamError("OxeAnimes respondeu sem mangás no probe.");
+        detail = `Catálogo Taiyo respondeu com ${items.length} mangá(s) — fonte no ar.`;
+      } else if (provider === "kitsune") {
+        const items = await kitsuneListPage("/manga/?order=updated");
+        if (!items.length) throw new HqUpstreamError("KitSuneYako respondeu sem mangás no probe.");
+        detail = `Catálogo respondeu com ${items.length} mangá(s) — fonte no ar.`;
+      } else if (provider === "mangaflix") {
+        const works = await flixSearchWorks("Dragon Ball");
+        if (!works.length) throw new HqUpstreamError("MangaFlix respondeu sem mangás no probe.");
+        detail = `API respondeu com ${works.length} resultado(s) — catálogo MangaFlix no ar.`;
       } else {
-        const { status, text } = await fetchText("mangalivre", site, "/manga/?m_orderby=latest", {
-          label: "MangaLivre",
+        const label = provider === "kamisama" ? "Kami Sama" : "MangaLivre";
+        const { status, text } = await fetchText(provider, site, "/manga/?m_orderby=latest", {
+          label,
         });
         if (status < 200 || status >= 300) {
-          throw new HqUpstreamError(`MangaLivre respondeu HTTP ${status} no probe.`, { statusCode: status });
+          throw new HqUpstreamError(`${label} respondeu HTTP ${status} no probe.`, { statusCode: status });
         }
         const items = parseMangaListHtml(text, site);
-        if (!items.length) throw new HqUpstreamError("MangaLivre respondeu sem mangás no probe.");
+        if (!items.length) throw new HqUpstreamError(`${label} respondeu sem mangás no probe.`);
         detail = `Madara respondeu com ${items.length} mangá(s) na lista — catálogo no ar.`;
       }
       result = {
@@ -1592,14 +2847,22 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
   async function probeHealthProviders(
     fresh = false,
   ): Promise<Record<ProviderKey, ProviderHealth>> {
-    const [jon, mangalivre] = await Promise.all([probeOne("jon", fresh), probeOne("mangalivre", fresh)]);
-    return { jon, mangalivre };
+    const [jon, mangalivre, kamisama, orangemanga, oxe, kitsune, mangaflix] = await Promise.all([
+      probeOne("jon", fresh),
+      probeOne("mangalivre", fresh),
+      probeOne("kamisama", fresh),
+      probeOne("orangemanga", fresh),
+      probeOne("oxe", fresh),
+      probeOne("kitsune", fresh),
+      probeOne("mangaflix", fresh),
+    ]);
+    return { jon, mangalivre, kamisama, orangemanga, oxe, kitsune, mangaflix };
   }
 
   function getCacheStats(): { metadataEntries: number; coverEntries: number; inflight: number } {
     return {
       metadataEntries: metaCache.size,
-      coverEntries: jonCoverBySlug.size + mangaCoverBySlug.size,
+      coverEntries: jonCoverBySlug.size + mangaCoverBySlug.size + kamiCoverBySlug.size + orangeCoverBySlug.size + oxeCoverByUuid.size + kitsuneCoverBySlug.size + flixCoverById.size,
       inflight: inflight.size,
     };
   }
@@ -1609,6 +2872,11 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     metaCache.clear();
     jonCoverBySlug.clear();
     mangaCoverBySlug.clear();
+    kamiCoverBySlug.clear();
+    orangeCoverBySlug.clear();
+    oxeCoverByUuid.clear();
+    kitsuneCoverBySlug.clear();
+    flixCoverById.clear();
     probeCache.clear();
     return { metadataEntries: cleared.metadataEntries, coverEntries: cleared.coverEntries };
   }
@@ -1624,6 +2892,26 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     mangaSearch,
     getMangaSeries,
     getMangaChapter,
+    kamiHome,
+    kamiSearch,
+    getKamiSeries,
+    getKamiChapter,
+    orangeHome,
+    orangeSearch,
+    getOrangeSeries,
+    getOrangeChapter,
+    oxeHome,
+    oxeSearch,
+    getOxeSeries,
+    getOxeChapter,
+    kitsuneHome,
+    kitsuneSearch,
+    getKitsuneSeries,
+    getKitsuneChapter,
+    flixHome,
+    flixSearch,
+    getFlixSeries,
+    getFlixChapter,
     getCoverImage,
     getPageImage,
     probeHealthProviders,
@@ -1631,6 +2919,11 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     clearMetadataCaches,
     isJonEnabled,
     isMangaEnabled,
+    isKamiEnabled,
+    isOrangeEnabled,
+    isOxeEnabled,
+    isKitsuneEnabled,
+    isFlixEnabled,
   };
 }
 

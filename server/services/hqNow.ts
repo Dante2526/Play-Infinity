@@ -65,7 +65,7 @@ export class HqUnavailableError extends Error {
   }
 }
 
-export type HqProviderId = "hqnow" | "jon" | "mangalivre" | "local";
+export type HqProviderId = "hqnow" | "jon" | "mangalivre" | "kamisama" | "orangemanga" | "oxe" | "kitsune" | "mangaflix" | "local";
 export type HqKind = "comics" | "manga";
 /** HQ Now mantém id numérico; Jon/MangaLivre usam id string prefixado. */
 export type HqId = number | string;
@@ -79,7 +79,7 @@ export interface HqItem {
   publisherName: string | null;
   status: string | number | null;
   available: boolean;
-  coverUrl: string;
+  coverUrl?: string;
   synopsis?: string;
   updatedAt?: string;
   updatedChapters?: unknown;
@@ -246,7 +246,7 @@ export function normalizeHqItem(
       (publisherId ? HQ_PUBLISHERS[publisherId] || null : null),
     status,
     available: isHqAvailableStatus(raw.status),
-    coverUrl: `/api/hq/cover/${id}`,
+    ...(validateHqImageUrl(raw.hqCover) ? { coverUrl: `/api/hq/cover/${id}` } : {}),
   };
   if (opts.includeSynopsis !== false) {
     const synopsis = stripHtml(raw.synopsis);

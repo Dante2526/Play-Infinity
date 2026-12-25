@@ -34,6 +34,11 @@ const HQ_DEFAULT_GRAPHQL_URL = "https://admin.hq-now.com/graphql";
 // Mesmos padrões de hqProviders.ts (DEFAULT_JON/MANGA_SITE_URL).
 const JON_DEFAULT_SITE_URL = "https://jondomingues.com";
 const MANGA_DEFAULT_SITE_URL = "https://mangalivre.to";
+const KAMI_DEFAULT_SITE_URL = "https://leitor.kamisama.com.br";
+const ORANGE_DEFAULT_SITE_URL = "https://orangemanga.com";
+const OXE_DEFAULT_SITE_URL = "https://oxeanimes.com.br";
+const KITSUNE_DEFAULT_SITE_URL = "https://kitsuneyako.com";
+const FLIX_DEFAULT_SITE_URL = "https://mangaflix.net";
 
 export const HQ_SETTINGS_DOC = "hq_settings"; // system_settings/hq_settings
 const SETTINGS_TTL_MS = 15 * 1000;
@@ -59,12 +64,32 @@ export interface HqSettingsSnapshot {
   /** Fontes Jon/MangaLivre (hqProviders.ts): só false explícito desliga. */
   jonEnabled: boolean;
   mangaEnabled: boolean;
+  kamiEnabled: boolean;
+  orangeEnabled: boolean;
+  oxeEnabled: boolean;
+  kitsuneEnabled: boolean;
+  flixEnabled: boolean;
   jonSiteUrl: string | null;
   mangaSiteUrl: string | null;
+  kamiSiteUrl: string | null;
+  orangeSiteUrl: string | null;
+  oxeSiteUrl: string | null;
+  kitsuneSiteUrl: string | null;
+  flixSiteUrl: string | null;
   effectiveJonSiteUrl: string;
   effectiveMangaSiteUrl: string;
+  effectiveKamiSiteUrl: string;
+  effectiveOrangeSiteUrl: string;
+  effectiveOxeSiteUrl: string;
+  effectiveKitsuneSiteUrl: string;
+  effectiveFlixSiteUrl: string;
   jonSiteUrlSource: "firestore" | "env" | "default";
   mangaSiteUrlSource: "firestore" | "env" | "default";
+  kamiSiteUrlSource: "firestore" | "env" | "default";
+  orangeSiteUrlSource: "firestore" | "env" | "default";
+  oxeSiteUrlSource: "firestore" | "env" | "default";
+  kitsuneSiteUrlSource: "firestore" | "env" | "default";
+  flixSiteUrlSource: "firestore" | "env" | "default";
   /** Domínio salvo no Firestore (null = usando env/padrão). */
   siteUrl: string | null;
   graphqlUrl: string | null;
@@ -101,8 +126,18 @@ export interface HqSettingsDeps {
   applyProviderEnv?: (patch: {
     jonEnabled: boolean;
     mangaEnabled: boolean;
+    kamiEnabled: boolean;
+    orangeEnabled: boolean;
+    oxeEnabled: boolean;
+    kitsuneEnabled: boolean;
+    flixEnabled: boolean;
     jonSiteUrl: string | null;
     mangaSiteUrl: string | null;
+    kamiSiteUrl: string | null;
+    orangeSiteUrl: string | null;
+    oxeSiteUrl: string | null;
+    kitsuneSiteUrl: string | null;
+    flixSiteUrl: string | null;
   }) => void;
   clearMetadataCaches?: () => { metadataEntries: number; coverEntries: number } | null;
   metadataStats?: () => { metadataEntries: number; coverEntries: number; inflight: number } | null;
@@ -205,6 +240,11 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
   const originalGraphqlEnv = process.env.HQ_NOW_GRAPHQL_URL;
   const originalJonEnv = process.env.HQ_JON_SITE_URL;
   const originalMangaEnv = process.env.HQ_MANGA_SITE_URL;
+  const originalKamiEnv = process.env.HQ_KAMI_SITE_URL;
+  const originalOrangeEnv = process.env.HQ_ORANGE_SITE_URL;
+  const originalOxeEnv = process.env.HQ_OXE_SITE_URL;
+  const originalKitsuneEnv = process.env.HQ_KITSUNE_SITE_URL;
+  const originalFlixEnv = process.env.HQ_FLIX_SITE_URL;
 
   const applyEnv =
     deps.applyEnv ||
@@ -227,17 +267,47 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       : (patch: {
           jonEnabled: boolean;
           mangaEnabled: boolean;
+          kamiEnabled: boolean;
+          orangeEnabled: boolean;
+          oxeEnabled: boolean;
+          kitsuneEnabled: boolean;
+          flixEnabled: boolean;
           jonSiteUrl: string | null;
           mangaSiteUrl: string | null;
+          kamiSiteUrl: string | null;
+          orangeSiteUrl: string | null;
+          oxeSiteUrl: string | null;
+          kitsuneSiteUrl: string | null;
+          flixSiteUrl: string | null;
         }) => {
           process.env.HQ_JON_ENABLED = patch.jonEnabled ? "1" : "0";
           process.env.HQ_MANGA_ENABLED = patch.mangaEnabled ? "1" : "0";
+          process.env.HQ_KAMI_ENABLED = patch.kamiEnabled ? "1" : "0";
+          process.env.HQ_ORANGE_ENABLED = patch.orangeEnabled ? "1" : "0";
+          process.env.HQ_OXE_ENABLED = patch.oxeEnabled ? "1" : "0";
+          process.env.HQ_KITSUNE_ENABLED = patch.kitsuneEnabled ? "1" : "0";
+          process.env.HQ_FLIX_ENABLED = patch.flixEnabled ? "1" : "0";
           if (patch.jonSiteUrl) process.env.HQ_JON_SITE_URL = patch.jonSiteUrl;
           else if (originalJonEnv === undefined) delete process.env.HQ_JON_SITE_URL;
           else process.env.HQ_JON_SITE_URL = originalJonEnv;
           if (patch.mangaSiteUrl) process.env.HQ_MANGA_SITE_URL = patch.mangaSiteUrl;
           else if (originalMangaEnv === undefined) delete process.env.HQ_MANGA_SITE_URL;
           else process.env.HQ_MANGA_SITE_URL = originalMangaEnv;
+          if (patch.kamiSiteUrl) process.env.HQ_KAMI_SITE_URL = patch.kamiSiteUrl;
+          else if (originalKamiEnv === undefined) delete process.env.HQ_KAMI_SITE_URL;
+          else process.env.HQ_KAMI_SITE_URL = originalKamiEnv;
+          if (patch.orangeSiteUrl) process.env.HQ_ORANGE_SITE_URL = patch.orangeSiteUrl;
+          else if (originalOrangeEnv === undefined) delete process.env.HQ_ORANGE_SITE_URL;
+          else process.env.HQ_ORANGE_SITE_URL = originalOrangeEnv;
+          if (patch.oxeSiteUrl) process.env.HQ_OXE_SITE_URL = patch.oxeSiteUrl;
+          else if (originalOxeEnv === undefined) delete process.env.HQ_OXE_SITE_URL;
+          else process.env.HQ_OXE_SITE_URL = originalOxeEnv;
+          if (patch.kitsuneSiteUrl) process.env.HQ_KITSUNE_SITE_URL = patch.kitsuneSiteUrl;
+          else if (originalKitsuneEnv === undefined) delete process.env.HQ_KITSUNE_SITE_URL;
+          else process.env.HQ_KITSUNE_SITE_URL = originalKitsuneEnv;
+          if (patch.flixSiteUrl) process.env.HQ_FLIX_SITE_URL = patch.flixSiteUrl;
+          else if (originalFlixEnv === undefined) delete process.env.HQ_FLIX_SITE_URL;
+          else process.env.HQ_FLIX_SITE_URL = originalFlixEnv;
         });
 
   const clearMetadataCaches =
@@ -284,18 +354,28 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
 
   let cache: { at: number; snapshot: Omit<HqSettingsSnapshot, "cacheAgeMs"> } | null = null;
   let inflight: Promise<HqSettingsSnapshot> | null = null;
-  let lastApplied: { site: string; graphql: string; jon: string; manga: string } | null = null;
+  let lastApplied: { site: string; graphql: string; jon: string; manga: string; kami: string; orange: string; oxe: string; kitsune: string; flix: string } | null = null;
 
   function effectiveOf(
     siteUrl: string | null,
     graphqlUrl: string | null,
     jonSiteUrl: string | null = null,
     mangaSiteUrl: string | null = null,
+    kamiSiteUrl: string | null = null,
+    orangeSiteUrl: string | null = null,
+    oxeSiteUrl: string | null = null,
+    kitsuneSiteUrl: string | null = null,
+    flixSiteUrl: string | null = null,
   ) {
     const envSite = validEnvUrl(originalSiteEnv);
     const envGraphql = validEnvUrl(originalGraphqlEnv);
     const envJon = validEnvUrl(originalJonEnv);
     const envManga = validEnvUrl(originalMangaEnv);
+    const envKami = validEnvUrl(originalKamiEnv);
+    const envOrange = validEnvUrl(originalOrangeEnv);
+    const envOxe = validEnvUrl(originalOxeEnv);
+    const envKitsune = validEnvUrl(originalKitsuneEnv);
+    const envFlix = validEnvUrl(originalFlixEnv);
     return {
       effectiveSiteUrl: siteUrl || envSite || HQ_DEFAULT_SITE_URL,
       effectiveGraphqlUrl: graphqlUrl || envGraphql || HQ_DEFAULT_GRAPHQL_URL,
@@ -305,6 +385,16 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       effectiveMangaSiteUrl: mangaSiteUrl || envManga || MANGA_DEFAULT_SITE_URL,
       jonSiteUrlSource: (jonSiteUrl ? "firestore" : envJon ? "env" : "default") as HqSettingsSnapshot["jonSiteUrlSource"],
       mangaSiteUrlSource: (mangaSiteUrl ? "firestore" : envManga ? "env" : "default") as HqSettingsSnapshot["mangaSiteUrlSource"],
+      effectiveKamiSiteUrl: kamiSiteUrl || envKami || KAMI_DEFAULT_SITE_URL,
+      kamiSiteUrlSource: (kamiSiteUrl ? "firestore" : envKami ? "env" : "default") as HqSettingsSnapshot["kamiSiteUrlSource"],
+      effectiveOrangeSiteUrl: orangeSiteUrl || envOrange || ORANGE_DEFAULT_SITE_URL,
+      orangeSiteUrlSource: (orangeSiteUrl ? "firestore" : envOrange ? "env" : "default") as HqSettingsSnapshot["orangeSiteUrlSource"],
+      effectiveOxeSiteUrl: oxeSiteUrl || envOxe || OXE_DEFAULT_SITE_URL,
+      effectiveKitsuneSiteUrl: kitsuneSiteUrl || envKitsune || KITSUNE_DEFAULT_SITE_URL,
+      effectiveFlixSiteUrl: flixSiteUrl || envFlix || FLIX_DEFAULT_SITE_URL,
+      oxeSiteUrlSource: (oxeSiteUrl ? "firestore" : envOxe ? "env" : "default") as HqSettingsSnapshot["oxeSiteUrlSource"],
+      kitsuneSiteUrlSource: (kitsuneSiteUrl ? "firestore" : envKitsune ? "env" : "default") as HqSettingsSnapshot["kitsuneSiteUrlSource"],
+      flixSiteUrlSource: (flixSiteUrl ? "firestore" : envFlix ? "env" : "default") as HqSettingsSnapshot["flixSiteUrlSource"],
     };
   }
 
@@ -314,20 +404,40 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
     applyProviderEnv({
       jonEnabled: snapshot.jonEnabled,
       mangaEnabled: snapshot.mangaEnabled,
+      kamiEnabled: snapshot.kamiEnabled,
+      orangeEnabled: snapshot.orangeEnabled,
+      oxeEnabled: snapshot.oxeEnabled,
+      kitsuneEnabled: snapshot.kitsuneEnabled,
+      flixEnabled: snapshot.flixEnabled,
       jonSiteUrl: snapshot.jonSiteUrl,
       mangaSiteUrl: snapshot.mangaSiteUrl,
+      kamiSiteUrl: snapshot.kamiSiteUrl,
+      orangeSiteUrl: snapshot.orangeSiteUrl,
+      oxeSiteUrl: snapshot.oxeSiteUrl,
+      kitsuneSiteUrl: snapshot.kitsuneSiteUrl,
+      flixSiteUrl: snapshot.flixSiteUrl,
     });
     const changed =
       lastApplied !== null &&
       (lastApplied.site !== snapshot.effectiveSiteUrl ||
         lastApplied.graphql !== snapshot.effectiveGraphqlUrl ||
         lastApplied.jon !== snapshot.effectiveJonSiteUrl ||
-        lastApplied.manga !== snapshot.effectiveMangaSiteUrl);
+        lastApplied.manga !== snapshot.effectiveMangaSiteUrl ||
+        lastApplied.kami !== snapshot.effectiveKamiSiteUrl ||
+        lastApplied.orange !== snapshot.effectiveOrangeSiteUrl ||
+        lastApplied.oxe !== snapshot.effectiveOxeSiteUrl ||
+        lastApplied.kitsune !== snapshot.effectiveKitsuneSiteUrl ||
+        lastApplied.flix !== snapshot.effectiveFlixSiteUrl);
     lastApplied = {
       site: snapshot.effectiveSiteUrl,
       graphql: snapshot.effectiveGraphqlUrl,
       jon: snapshot.effectiveJonSiteUrl,
       manga: snapshot.effectiveMangaSiteUrl,
+      kami: snapshot.effectiveKamiSiteUrl,
+      orange: snapshot.effectiveOrangeSiteUrl,
+      oxe: snapshot.effectiveOxeSiteUrl,
+      kitsune: snapshot.effectiveKitsuneSiteUrl,
+      flix: snapshot.effectiveFlixSiteUrl,
     };
     if (changed) {
       try {
@@ -344,8 +454,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
     trialEnabled: boolean;
     jonEnabled: boolean;
     mangaEnabled: boolean;
+    kamiEnabled: boolean;
+    orangeEnabled: boolean;
+    oxeEnabled: boolean;
+    kitsuneEnabled: boolean;
+    flixEnabled: boolean;
     jonSiteUrl: string | null;
     mangaSiteUrl: string | null;
+    kamiSiteUrl: string | null;
+    orangeSiteUrl: string | null;
+    oxeSiteUrl: string | null;
+    kitsuneSiteUrl: string | null;
+    flixSiteUrl: string | null;
     siteUrl: string | null;
     graphqlUrl: string | null;
     source: HqSettingsSnapshot["source"];
@@ -356,7 +476,7 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
   }): Omit<HqSettingsSnapshot, "cacheAgeMs"> {
     return {
       ...partial,
-      ...effectiveOf(partial.siteUrl, partial.graphqlUrl, partial.jonSiteUrl, partial.mangaSiteUrl),
+      ...effectiveOf(partial.siteUrl, partial.graphqlUrl, partial.jonSiteUrl, partial.mangaSiteUrl, partial.kamiSiteUrl, partial.orangeSiteUrl, partial.oxeSiteUrl, partial.kitsuneSiteUrl, partial.flixSiteUrl),
       fetchedAt: now(),
     };
   }
@@ -367,8 +487,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       trialEnabled: true,
       jonEnabled: true,
       mangaEnabled: true,
+      kamiEnabled: true,
+      orangeEnabled: true,
+      oxeEnabled: true,
+      kitsuneEnabled: true,
+      flixEnabled: true,
       jonSiteUrl: null,
       mangaSiteUrl: null,
+      kamiSiteUrl: null,
+      orangeSiteUrl: null,
+      oxeSiteUrl: null,
+      kitsuneSiteUrl: null,
+      flixSiteUrl: null,
       siteUrl: null,
       graphqlUrl: null,
       source: "default",
@@ -414,8 +544,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
         trialEnabled: data.trialEnabled !== false,
         jonEnabled: data.jonEnabled !== false,
         mangaEnabled: data.mangaEnabled !== false,
+        kamiEnabled: data.kamiEnabled !== false,
+        orangeEnabled: data.orangeEnabled !== false,
+        oxeEnabled: data.oxeEnabled !== false,
+        kitsuneEnabled: data.kitsuneEnabled !== false,
+        flixEnabled: data.flixEnabled !== false,
         jonSiteUrl: storedUrl(data.jonSiteUrl, "site"),
         mangaSiteUrl: storedUrl(data.mangaSiteUrl, "site"),
+        kamiSiteUrl: storedUrl(data.kamiSiteUrl, "site"),
+        orangeSiteUrl: storedUrl(data.orangeSiteUrl, "site"),
+        oxeSiteUrl: storedUrl(data.oxeSiteUrl, "site"),
+        kitsuneSiteUrl: storedUrl(data.kitsuneSiteUrl, "site"),
+        flixSiteUrl: storedUrl(data.flixSiteUrl, "site"),
         siteUrl: storedUrl(data.siteUrl, "site"),
         graphqlUrl: storedUrl(data.graphqlUrl, "graphql"),
         source: "firestore",
@@ -461,8 +601,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       trialEnabled?: boolean;
       jonEnabled?: boolean;
       mangaEnabled?: boolean;
+      kamiEnabled?: boolean;
+      orangeEnabled?: boolean;
+      oxeEnabled?: boolean;
+      kitsuneEnabled?: boolean;
+      flixEnabled?: boolean;
       jonSiteUrl?: string | null;
       mangaSiteUrl?: string | null;
+      kamiSiteUrl?: string | null;
+      orangeSiteUrl?: string | null;
+      oxeSiteUrl?: string | null;
+      kitsuneSiteUrl?: string | null;
+      flixSiteUrl?: string | null;
       siteUrl?: string | null;
       graphqlUrl?: string | null;
     },
@@ -489,8 +639,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
     if (patch.trialEnabled !== undefined) fields.trialEnabled = patch.trialEnabled;
     if (patch.jonEnabled !== undefined) fields.jonEnabled = patch.jonEnabled;
     if (patch.mangaEnabled !== undefined) fields.mangaEnabled = patch.mangaEnabled;
+    if (patch.kamiEnabled !== undefined) fields.kamiEnabled = patch.kamiEnabled;
+    if (patch.orangeEnabled !== undefined) fields.orangeEnabled = patch.orangeEnabled;
+    if (patch.oxeEnabled !== undefined) fields.oxeEnabled = patch.oxeEnabled;
+    if (patch.kitsuneEnabled !== undefined) fields.kitsuneEnabled = patch.kitsuneEnabled;
+    if (patch.flixEnabled !== undefined) fields.flixEnabled = patch.flixEnabled;
     if (patch.jonSiteUrl !== undefined) fields.jonSiteUrl = patch.jonSiteUrl;
     if (patch.mangaSiteUrl !== undefined) fields.mangaSiteUrl = patch.mangaSiteUrl;
+    if (patch.kamiSiteUrl !== undefined) fields.kamiSiteUrl = patch.kamiSiteUrl;
+    if (patch.orangeSiteUrl !== undefined) fields.orangeSiteUrl = patch.orangeSiteUrl;
+    if (patch.oxeSiteUrl !== undefined) fields.oxeSiteUrl = patch.oxeSiteUrl;
+    if (patch.kitsuneSiteUrl !== undefined) fields.kitsuneSiteUrl = patch.kitsuneSiteUrl;
+    if (patch.flixSiteUrl !== undefined) fields.flixSiteUrl = patch.flixSiteUrl;
     if (patch.siteUrl !== undefined) fields.siteUrl = patch.siteUrl;
     if (patch.graphqlUrl !== undefined) fields.graphqlUrl = patch.graphqlUrl;
     try {
@@ -511,8 +671,18 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       trialEnabled: patch.trialEnabled !== undefined ? patch.trialEnabled : current.trialEnabled,
       jonEnabled: patch.jonEnabled !== undefined ? patch.jonEnabled : current.jonEnabled,
       mangaEnabled: patch.mangaEnabled !== undefined ? patch.mangaEnabled : current.mangaEnabled,
+      kamiEnabled: patch.kamiEnabled !== undefined ? patch.kamiEnabled : current.kamiEnabled,
+      orangeEnabled: patch.orangeEnabled !== undefined ? patch.orangeEnabled : current.orangeEnabled,
+      oxeEnabled: patch.oxeEnabled !== undefined ? patch.oxeEnabled : current.oxeEnabled,
+      kitsuneEnabled: patch.kitsuneEnabled !== undefined ? patch.kitsuneEnabled : current.kitsuneEnabled,
+      flixEnabled: patch.flixEnabled !== undefined ? patch.flixEnabled : current.flixEnabled,
       jonSiteUrl: patch.jonSiteUrl !== undefined ? patch.jonSiteUrl : current.jonSiteUrl,
       mangaSiteUrl: patch.mangaSiteUrl !== undefined ? patch.mangaSiteUrl : current.mangaSiteUrl,
+      kamiSiteUrl: patch.kamiSiteUrl !== undefined ? patch.kamiSiteUrl : current.kamiSiteUrl,
+      orangeSiteUrl: patch.orangeSiteUrl !== undefined ? patch.orangeSiteUrl : current.orangeSiteUrl,
+      oxeSiteUrl: patch.oxeSiteUrl !== undefined ? patch.oxeSiteUrl : current.oxeSiteUrl,
+      kitsuneSiteUrl: patch.kitsuneSiteUrl !== undefined ? patch.kitsuneSiteUrl : current.kitsuneSiteUrl,
+      flixSiteUrl: patch.flixSiteUrl !== undefined ? patch.flixSiteUrl : current.flixSiteUrl,
       siteUrl: patch.siteUrl !== undefined ? patch.siteUrl : current.siteUrl,
       graphqlUrl: patch.graphqlUrl !== undefined ? patch.graphqlUrl : current.graphqlUrl,
       source: "firestore",
@@ -635,12 +805,32 @@ export async function buildHqControlStatus(
     trialEnabled: settings.trialEnabled,
     jonEnabled: settings.jonEnabled,
     mangaEnabled: settings.mangaEnabled,
+    kamiEnabled: settings.kamiEnabled,
+    orangeEnabled: settings.orangeEnabled,
+    oxeEnabled: settings.oxeEnabled,
+    kitsuneEnabled: settings.kitsuneEnabled,
+    flixEnabled: settings.flixEnabled,
     jonSiteUrl: settings.jonSiteUrl,
     mangaSiteUrl: settings.mangaSiteUrl,
+    kamiSiteUrl: settings.kamiSiteUrl,
+    orangeSiteUrl: settings.orangeSiteUrl,
+    oxeSiteUrl: settings.oxeSiteUrl,
+    kitsuneSiteUrl: settings.kitsuneSiteUrl,
+    flixSiteUrl: settings.flixSiteUrl,
     effectiveJonSiteUrl: settings.effectiveJonSiteUrl,
     effectiveMangaSiteUrl: settings.effectiveMangaSiteUrl,
+    effectiveKamiSiteUrl: settings.effectiveKamiSiteUrl,
+    effectiveOrangeSiteUrl: settings.effectiveOrangeSiteUrl,
+    effectiveOxeSiteUrl: settings.effectiveOxeSiteUrl,
+    effectiveKitsuneSiteUrl: settings.effectiveKitsuneSiteUrl,
+    effectiveFlixSiteUrl: settings.effectiveFlixSiteUrl,
     jonSiteUrlSource: settings.jonSiteUrlSource,
     mangaSiteUrlSource: settings.mangaSiteUrlSource,
+    kamiSiteUrlSource: settings.kamiSiteUrlSource,
+    orangeSiteUrlSource: settings.orangeSiteUrlSource,
+    oxeSiteUrlSource: settings.oxeSiteUrlSource,
+    kitsuneSiteUrlSource: settings.kitsuneSiteUrlSource,
+    flixSiteUrlSource: settings.flixSiteUrlSource,
     siteUrl: settings.siteUrl,
     graphqlUrl: settings.graphqlUrl,
     effectiveSiteUrl: settings.effectiveSiteUrl,
@@ -681,8 +871,18 @@ export async function applyHqControlUpdate(
     "trialEnabled",
     "jonEnabled",
     "mangaEnabled",
+    "kamiEnabled",
+    "orangeEnabled",
+    "oxeEnabled",
+    "kitsuneEnabled",
+    "flixEnabled",
     "jonSiteUrl",
     "mangaSiteUrl",
+    "kamiSiteUrl",
+    "orangeSiteUrl",
+    "oxeSiteUrl",
+    "kitsuneSiteUrl",
+    "flixSiteUrl",
     "siteUrl",
     "graphqlUrl",
     "clearCache",
@@ -697,8 +897,18 @@ export async function applyHqControlUpdate(
     trialEnabled?: boolean;
     jonEnabled?: boolean;
     mangaEnabled?: boolean;
+    kamiEnabled?: boolean;
+    orangeEnabled?: boolean;
+    oxeEnabled?: boolean;
+    kitsuneEnabled?: boolean;
+    flixEnabled?: boolean;
     jonSiteUrl?: string | null;
     mangaSiteUrl?: string | null;
+    kamiSiteUrl?: string | null;
+    orangeSiteUrl?: string | null;
+    oxeSiteUrl?: string | null;
+    kitsuneSiteUrl?: string | null;
+    flixSiteUrl?: string | null;
     siteUrl?: string | null;
     graphqlUrl?: string | null;
   } = {};
@@ -714,7 +924,7 @@ export async function applyHqControlUpdate(
     }
     patch.trialEnabled = input.trialEnabled;
   }
-  for (const field of ["jonEnabled", "mangaEnabled"] as const) {
+  for (const field of ["jonEnabled", "mangaEnabled", "kamiEnabled", "orangeEnabled", "oxeEnabled", "kitsuneEnabled", "flixEnabled"] as const) {
     if (input[field] === undefined) continue;
     if (typeof input[field] !== "boolean") {
       throw new HqControlError(400, "HQ_CONTROL_INVALID", `${field} precisa ser true ou false.`);
@@ -726,6 +936,11 @@ export async function applyHqControlUpdate(
     ["graphqlUrl", "graphql"],
     ["jonSiteUrl", "site"],
     ["mangaSiteUrl", "site"],
+    ["kamiSiteUrl", "site"],
+    ["orangeSiteUrl", "site"],
+    ["oxeSiteUrl", "site"],
+    ["kitsuneSiteUrl", "site"],
+    ["flixSiteUrl", "site"],
   ] as const) {
     if (input[field] === undefined) continue;
     const raw = input[field];
@@ -748,7 +963,7 @@ export async function applyHqControlUpdate(
     throw new HqControlError(
       400,
       "HQ_CONTROL_INVALID",
-      "Nada pra fazer: informe enabled, trialEnabled, jonEnabled, mangaEnabled, siteUrl, graphqlUrl, jonSiteUrl, mangaSiteUrl ou clearCache.",
+      "Nada pra fazer: informe enabled, trialEnabled, jonEnabled, mangaEnabled, kamiEnabled, orangeEnabled, oxeEnabled, kitsuneEnabled, flixEnabled, siteUrl, graphqlUrl, jonSiteUrl, mangaSiteUrl, kamiSiteUrl, orangeSiteUrl, oxeSiteUrl, kitsuneSiteUrl, flixSiteUrl ou clearCache.",
     );
   }
 

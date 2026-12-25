@@ -891,3 +891,25 @@ html.pi-high-contrast *:focus-visible {
   .pi-site-bell-swing, .pi-site-badge-pop, .pi-site-plan-pop,
   .pi-site-progress-flash { animation: none; }
 }
+
+/* Leitor HQ horizontal: virada de folha (curta, uma vez, sem segurar
+   a troca de página). Perspectiva no palco, lombada no gradiente. */
+.pi-hq-leaf-stage { perspective: 1400px; }
+.pi-hq-leaf { position: relative; transform-style: preserve-3d; will-change: transform, opacity; }
+.pi-hq-leaf::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, rgba(0,0,0,0.38), rgba(0,0,0,0) 14%, rgba(0,0,0,0) 86%, rgba(0,0,0,0.22));
+}
+@keyframes pi-hq-page-next {
+  from { opacity: 0.35; transform: translateX(46px) rotateY(-16deg); }
+  to { opacity: 1; transform: translateX(0) rotateY(0deg); }
+}
+@keyframes pi-hq-page-prev {
+  from { opacity: 0.35; transform: translateX(-46px) rotateY(16deg); }
+  to { opacity: 1; transform: translateX(0) rotateY(0deg); }
+}
+.pi-hq-page-next { transform-origin: left center; animation: pi-hq-page-next 0.34s cubic-bezier(0.22,1,0.36,1) both; }
+.pi-hq-page-prev { transform-origin: right center; animation: pi-hq-page-prev 0.34s cubic-bezier(0.22,1,0.36,1) both; }
+@media (prefers-reduced-motion: reduce) {
+  .pi-hq-page-next, .pi-hq-page-prev { animation: none; }
+}

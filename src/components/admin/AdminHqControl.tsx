@@ -56,12 +56,32 @@ interface HqControlStatus {
   // Fontes de mangá — opcionais p/ compatibilidade com backend antigo.
   jonEnabled?: boolean;
   mangaEnabled?: boolean;
+  kamiEnabled?: boolean;
+  orangeEnabled?: boolean;
+  oxeEnabled?: boolean;
+  kitsuneEnabled?: boolean;
+  flixEnabled?: boolean;
   jonSiteUrl?: string | null;
   mangaSiteUrl?: string | null;
+  kamiSiteUrl?: string | null;
+  orangeSiteUrl?: string | null;
+  oxeSiteUrl?: string | null;
+  kitsuneSiteUrl?: string | null;
+  flixSiteUrl?: string | null;
   effectiveJonSiteUrl?: string | null;
   effectiveMangaSiteUrl?: string | null;
+  effectiveKamiSiteUrl?: string | null;
+  effectiveOrangeSiteUrl?: string | null;
+  effectiveOxeSiteUrl?: string | null;
+  effectiveKitsuneSiteUrl?: string | null;
+  effectiveFlixSiteUrl?: string | null;
   jonSiteUrlSource?: "firestore" | "env" | "default";
   mangaSiteUrlSource?: "firestore" | "env" | "default";
+  kamiSiteUrlSource?: "firestore" | "env" | "default";
+  orangeSiteUrlSource?: "firestore" | "env" | "default";
+  oxeSiteUrlSource?: "firestore" | "env" | "default";
+  kitsuneSiteUrlSource?: "firestore" | "env" | "default";
+  flixSiteUrlSource?: "firestore" | "env" | "default";
   healthProviders?: Record<string, ProviderHealth | null> | ProviderHealth[] | null;
   cache: {
     diskFiles: number;
@@ -133,6 +153,11 @@ export function AdminHqControl() {
   const [graphqlInput, setGraphqlInput] = useState("");
   const [jonInput, setJonInput] = useState("");
   const [mangaInput, setMangaInput] = useState("");
+  const [kamiInput, setKamiInput] = useState("");
+  const [orangeInput, setOrangeInput] = useState("");
+  const [oxeInput, setOxeInput] = useState("");
+  const [kitsuneInput, setKitsuneInput] = useState("");
+  const [flixInput, setFlixInput] = useState("");
   const seqRef = useRef(0);
 
   const applyStatus = useCallback((data: HqControlStatus) => {
@@ -141,6 +166,11 @@ export function AdminHqControl() {
     setGraphqlInput(data.graphqlUrl ?? "");
     setJonInput(data.jonSiteUrl ?? "");
     setMangaInput(data.mangaSiteUrl ?? "");
+    setKamiInput(data.kamiSiteUrl ?? "");
+    setOrangeInput(data.orangeSiteUrl ?? "");
+    setOxeInput(data.oxeSiteUrl ?? "");
+    setKitsuneInput(data.kitsuneSiteUrl ?? "");
+    setFlixInput(data.flixSiteUrl ?? "");
   }, []);
 
   const load = useCallback(async () => {
@@ -232,6 +262,76 @@ export function AdminHqControl() {
             toggleBody: { mangaEnabled: status.mangaEnabled === false },
             saveBody: { mangaSiteUrl: mangaInput.trim() === "" ? null : mangaInput.trim() },
             resetBody: { mangaSiteUrl: null },
+          },
+          {
+            key: "kami" as const,
+            label: "Kami Sama (Dragon Ball)",
+            enabled: status.kamiEnabled !== false,
+            input: kamiInput,
+            setInput: setKamiInput,
+            savedUrl: status.kamiSiteUrl ?? null,
+            effectiveUrl: status.effectiveKamiSiteUrl ?? null,
+            source: status.kamiSiteUrlSource,
+            health: providerHealth(status.healthProviders, ["kamisama", "kami"]),
+            toggleBody: { kamiEnabled: status.kamiEnabled === false },
+            saveBody: { kamiSiteUrl: kamiInput.trim() === "" ? null : kamiInput.trim() },
+            resetBody: { kamiSiteUrl: null },
+          },
+          {
+            key: "orange" as const,
+            label: "OrangeManga (mangás gerais)",
+            enabled: status.orangeEnabled !== false,
+            input: orangeInput,
+            setInput: setOrangeInput,
+            savedUrl: status.orangeSiteUrl ?? null,
+            effectiveUrl: status.effectiveOrangeSiteUrl ?? null,
+            source: status.orangeSiteUrlSource,
+            health: providerHealth(status.healthProviders, ["orangemanga", "orange"]),
+            toggleBody: { orangeEnabled: status.orangeEnabled === false },
+            saveBody: { orangeSiteUrl: orangeInput.trim() === "" ? null : orangeInput.trim() },
+            resetBody: { orangeSiteUrl: null },
+          },
+          {
+            key: "oxe" as const,
+            label: "OxeAnimes/Taiyo (clássicos)",
+            enabled: status.oxeEnabled !== false,
+            input: oxeInput,
+            setInput: setOxeInput,
+            savedUrl: status.oxeSiteUrl ?? null,
+            effectiveUrl: status.effectiveOxeSiteUrl ?? null,
+            source: status.oxeSiteUrlSource,
+            health: providerHealth(status.healthProviders, ["oxe"]),
+            toggleBody: { oxeEnabled: status.oxeEnabled === false },
+            saveBody: { oxeSiteUrl: oxeInput.trim() === "" ? null : oxeInput.trim() },
+            resetBody: { oxeSiteUrl: null },
+          },
+          {
+            key: "kitsune" as const,
+            label: "KitSuneYako (Death Note/Yu Yu)",
+            enabled: status.kitsuneEnabled !== false,
+            input: kitsuneInput,
+            setInput: setKitsuneInput,
+            savedUrl: status.kitsuneSiteUrl ?? null,
+            effectiveUrl: status.effectiveKitsuneSiteUrl ?? null,
+            source: status.kitsuneSiteUrlSource,
+            health: providerHealth(status.healthProviders, ["kitsune"]),
+            toggleBody: { kitsuneEnabled: status.kitsuneEnabled === false },
+            saveBody: { kitsuneSiteUrl: kitsuneInput.trim() === "" ? null : kitsuneInput.trim() },
+            resetBody: { kitsuneSiteUrl: null },
+          },
+          {
+            key: "flix" as const,
+            label: "MangaFlix (Dragon Ball/Yu Yu completos)",
+            enabled: status.flixEnabled !== false,
+            input: flixInput,
+            setInput: setFlixInput,
+            savedUrl: status.flixSiteUrl ?? null,
+            effectiveUrl: status.effectiveFlixSiteUrl ?? null,
+            source: status.flixSiteUrlSource,
+            health: providerHealth(status.healthProviders, ["mangaflix", "flix"]),
+            toggleBody: { flixEnabled: status.flixEnabled === false },
+            saveBody: { flixSiteUrl: flixInput.trim() === "" ? null : flixInput.trim() },
+            resetBody: { flixSiteUrl: null },
           },
         ]
       : [];

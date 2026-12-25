@@ -86,6 +86,11 @@ export interface HqRouteSettings {
   trialEnabled?: boolean;
   jonEnabled?: boolean;
   mangaEnabled?: boolean;
+  kamiEnabled?: boolean;
+  orangeEnabled?: boolean;
+  oxeEnabled?: boolean;
+  kitsuneEnabled?: boolean;
+  flixEnabled?: boolean;
 }
 
 export interface HqRouterDeps {
@@ -110,7 +115,7 @@ function parseSeriesId(raw: unknown): HqId | null {
   const text = String(raw ?? "").trim();
   const numeric = parsePositiveInt(text);
   if (numeric) return numeric;
-  const match = /^(jon|manga):(.+)$/.exec(text);
+  const match = /^(jon|manga|kami|orange|oxe|kitsune|flix):(.+)$/.exec(text);
   if (match && SLUG_PATTERN.test(match[2])) return `${match[1]}:${match[2]}`;
   const local = /^local:(comics|manga):(.+)$/.exec(text);
   if (local && SLUG_PATTERN.test(local[2])) return `local:${local[1]}:${local[2]}`;
@@ -126,17 +131,22 @@ function parseChapterId(raw: unknown): HqId | null {
   if (jon) return `jon:${Number(jon[1])}`;
   const local = /^local:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(text);
   if (local) return `local:${local[1].toLowerCase()}`;
-  const manga = /^manga:([a-z0-9][a-z0-9-]{0,180}):([a-z0-9][a-z0-9._-]{0,180})$/.exec(text);
-  if (manga && SLUG_PATTERN.test(manga[1]) && CHAPTER_SLUG_PATTERN.test(manga[2])) {
-    return `manga:${manga[1]}:${manga[2]}`;
+  const manga = /^(manga|kami|orange|oxe|kitsune|flix):([a-z0-9][a-z0-9-]{0,180}):([a-z0-9][a-z0-9._-]{0,180})$/.exec(text);
+  if (manga && SLUG_PATTERN.test(manga[2]) && CHAPTER_SLUG_PATTERN.test(manga[3])) {
+    return `${manga[1]}:${manga[2]}:${manga[3]}`;
   }
   return null;
 }
 
-function providerOfId(id: HqId): "hqnow" | "jon" | "mangalivre" | "local" {
+function providerOfId(id: HqId): "hqnow" | "jon" | "mangalivre" | "kamisama" | "orangemanga" | "oxe" | "kitsune" | "mangaflix" | "local" {
   const text = String(id);
   if (text.startsWith("jon:")) return "jon";
   if (text.startsWith("manga:")) return "mangalivre";
+  if (text.startsWith("kami:")) return "kamisama";
+  if (text.startsWith("orange:")) return "orangemanga";
+  if (text.startsWith("oxe:")) return "oxe";
+  if (text.startsWith("kitsune:")) return "kitsune";
+  if (text.startsWith("flix:")) return "mangaflix";
   if (text.startsWith("local:")) return "local";
   return "hqnow";
 }
@@ -194,16 +204,56 @@ const emptyProviders = {
   jonSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
   mangaHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
   mangaSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  kamiHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  kamiSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  orangeHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  orangeSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  oxeHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  oxeSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  kitsuneHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  kitsuneSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  flixHome: async () => { throw new HqUpstreamError('provedor não injetado'); },
+  flixSearch: async () => { throw new HqUpstreamError('provedor não injetado'); },
   getJonSeries: async () => {
     throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
   },
   getMangaSeries: async () => {
     throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
   },
+  getKamiSeries: async () => {
+    throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+  },
+  getOrangeSeries: async () => {
+    throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+  },
+  getOxeSeries: async () => {
+    throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+  },
+  getKitsuneSeries: async () => {
+    throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+  },
+  getFlixSeries: async () => {
+    throw new HqUnavailableError("Mangá não encontrado.", "HQ_NOT_FOUND");
+  },
   getJonChapter: async () => {
     throw new HqUnavailableError("Capítulo indisponível.");
   },
   getMangaChapter: async () => {
+    throw new HqUnavailableError("Capítulo indisponível.");
+  },
+  getKamiChapter: async () => {
+    throw new HqUnavailableError("Capítulo indisponível.");
+  },
+  getOrangeChapter: async () => {
+    throw new HqUnavailableError("Capítulo indisponível.");
+  },
+  getOxeChapter: async () => {
+    throw new HqUnavailableError("Capítulo indisponível.");
+  },
+  getKitsuneChapter: async () => {
+    throw new HqUnavailableError("Capítulo indisponível.");
+  },
+  getFlixChapter: async () => {
     throw new HqUnavailableError("Capítulo indisponível.");
   },
   findJonChapterByTitle: async () => null,
@@ -243,6 +293,11 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     (req as any).hqTrialEnabled = true;
     (req as any).hqJonEnabled = true;
     (req as any).hqMangaEnabled = true;
+    (req as any).hqKamiEnabled = true;
+    (req as any).hqOrangeEnabled = true;
+    (req as any).hqOxeEnabled = true;
+    (req as any).hqKitsuneEnabled = true;
+    (req as any).hqFlixEnabled = true;
     try {
       const settings = await getSettings();
       if (settings && settings.enabled === false) {
@@ -258,6 +313,21 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       if (settings && settings.mangaEnabled === false) {
         (req as any).hqMangaEnabled = false;
       }
+      if (settings && settings.kamiEnabled === false) {
+        (req as any).hqKamiEnabled = false;
+      }
+      if (settings && settings.orangeEnabled === false) {
+        (req as any).hqOrangeEnabled = false;
+      }
+      if (settings && settings.oxeEnabled === false) {
+        (req as any).hqOxeEnabled = false;
+      }
+      if (settings && settings.kitsuneEnabled === false) {
+        (req as any).hqKitsuneEnabled = false;
+      }
+      if (settings && settings.flixEnabled === false) {
+        (req as any).hqFlixEnabled = false;
+      }
     } catch {
       /* fail-open */
     }
@@ -267,13 +337,23 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
   const trialEnabledOf = (req: Request): boolean => (req as any).hqTrialEnabled !== false;
   const jonEnabledOf = (req: Request): boolean => (req as any).hqJonEnabled !== false;
   const mangaEnabledOf = (req: Request): boolean => (req as any).hqMangaEnabled !== false;
+  const kamiEnabledOf = (req: Request): boolean => (req as any).hqKamiEnabled !== false;
+  const orangeEnabledOf = (req: Request): boolean => (req as any).hqOrangeEnabled !== false;
+  const oxeEnabledOf = (req: Request): boolean => (req as any).hqOxeEnabled !== false;
+  const kitsuneEnabledOf = (req: Request): boolean => (req as any).hqKitsuneEnabled !== false;
+  const flixEnabledOf = (req: Request): boolean => (req as any).hqFlixEnabled !== false;
 
   /** Fonte desligada no painel: acesso direto é 503 honesto. */
   const providerDisabled = (req: Request, res: Response, id: HqId): boolean => {
     const provider = providerOfId(id);
     const disabled =
       (provider === "jon" && !jonEnabledOf(req)) ||
-      (provider === "mangalivre" && !mangaEnabledOf(req));
+      (provider === "mangalivre" && !mangaEnabledOf(req)) ||
+      (provider === "kamisama" && !kamiEnabledOf(req)) ||
+      (provider === "orangemanga" && !orangeEnabledOf(req)) ||
+      (provider === "oxe" && !oxeEnabledOf(req)) ||
+      (provider === "kitsune" && !kitsuneEnabledOf(req)) ||
+      (provider === "mangaflix" && !flixEnabledOf(req));
     if (disabled) {
       sendError(res, 503, "HQ_PROVIDER_DISABLED", "Esta fonte está temporariamente indisponível.");
     }
@@ -529,9 +609,34 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     const jonPromise = jonEnabledOf(req)
       ? providers.jonRecent("manga", 36)
       : Promise.reject(new Error("jon disabled"));
-    const [mangaResult, jonResult] = await Promise.allSettled([mangaPromise, jonPromise]);
-    if (mangaResult.status === "rejected" && jonResult.status === "rejected") {
-      if (!mangaEnabledOf(req) && !jonEnabledOf(req)) {
+    const kamiPromise = kamiEnabledOf(req)
+      ? providers.kamiHome()
+      : Promise.reject(new Error("kami disabled"));
+    const orangePromise = orangeEnabledOf(req)
+      ? providers.orangeHome()
+      : Promise.reject(new Error("orange disabled"));
+    const oxePromise = oxeEnabledOf(req)
+      ? providers.oxeHome()
+      : Promise.reject(new Error("oxe disabled"));
+    const kitsunePromise = kitsuneEnabledOf(req)
+      ? providers.kitsuneHome()
+      : Promise.reject(new Error("kitsune disabled"));
+    const flixPromise = flixEnabledOf(req)
+      ? providers.flixHome()
+      : Promise.reject(new Error("flix disabled"));
+    const [mangaResult, jonResult, kamiResult, orangeResult, oxeResult, kitsuneResult, flixResult] = await Promise.allSettled([
+      mangaPromise, jonPromise, kamiPromise, orangePromise, oxePromise, kitsunePromise, flixPromise,
+    ]);
+    if (
+      mangaResult.status === "rejected" &&
+      jonResult.status === "rejected" &&
+      kamiResult.status === "rejected" &&
+      orangeResult.status === "rejected" &&
+      oxeResult.status === "rejected" &&
+      kitsuneResult.status === "rejected" &&
+      flixResult.status === "rejected"
+    ) {
+      if (!mangaEnabledOf(req) && !jonEnabledOf(req) && !kamiEnabledOf(req) && !orangeEnabledOf(req) && !oxeEnabledOf(req) && !kitsuneEnabledOf(req) && !flixEnabledOf(req)) {
         metadataCacheHeader(res, false);
         res.json({ success: true, recent: [], popular: [], degraded: true });
         return;
@@ -540,22 +645,46 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       return;
     }
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
+    const kami = kamiResult.status === "fulfilled" ? kamiResult.value : null;
+    const orange = orangeResult.status === "fulfilled" ? orangeResult.value : null;
+    const oxe = oxeResult.status === "fulfilled" ? oxeResult.value : null;
+    const kitsune = kitsuneResult.status === "fulfilled" ? kitsuneResult.value : null;
+    const flix = flixResult.status === "fulfilled" ? flixResult.value : null;
     const localItems = library.listItems("manga");
     const manga =
       mangaResult.status === "fulfilled"
         ? mangaResult.value
         : { recent: [] as HqItem[], popular: [] as HqItem[], stale: false, degraded: true };
     const stale =
-      manga.stale || (jonResult.status === "fulfilled" && jonResult.value.stale);
+      manga.stale ||
+      (jonResult.status === "fulfilled" && jonResult.value.stale) ||
+      !!kami?.stale ||
+      !!orange?.stale ||
+      !!oxe?.stale ||
+      !!kitsune?.stale ||
+      !!flix?.stale;
     const degraded =
       manga.degraded ||
       (mangaEnabledOf(req) && mangaResult.status === "rejected") ||
-      (jonEnabledOf(req) && jonResult.status === "rejected");
+      (jonEnabledOf(req) && jonResult.status === "rejected") ||
+      (kamiEnabledOf(req) && kamiResult.status === "rejected") ||
+      (orangeEnabledOf(req) && orangeResult.status === "rejected") ||
+      (oxeEnabledOf(req) && oxeResult.status === "rejected") ||
+      (kitsuneEnabledOf(req) && kitsuneResult.status === "rejected") ||
+      (flixEnabledOf(req) && flixResult.status === "rejected");
     metadataCacheHeader(res, stale);
     res.json({
       success: true,
-      recent: mergeProviderItems(localItems, mergeProviderItems(manga.recent, jonItems, 36), 36),
-      popular: manga.popular,
+      recent: mergeProviderItems(
+        localItems,
+        mergeProviderItems(
+          manga.recent,
+          mergeProviderItems(flix?.recent || [], mergeProviderItems(kami?.recent || [], mergeProviderItems(orange?.recent || [], mergeProviderItems(oxe?.recent || [], mergeProviderItems(kitsune?.recent || [], jonItems, 36), 36), 36), 36), 36),
+          36,
+        ),
+        36,
+      ),
+      popular: mergeProviderItems(manga.popular, mergeProviderItems(flix?.popular || [], mergeProviderItems(kami?.popular || [], mergeProviderItems(orange?.popular || [], mergeProviderItems(oxe?.popular || [], kitsune?.popular || [], 36), 36), 36), 36), 36),
       ...(stale ? { stale: true } : {}),
       ...(degraded ? { degraded: true } : {}),
     });
@@ -574,9 +703,34 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     const jonPromise = jonEnabledOf(req)
       ? providers.jonSearch(q, "manga")
       : Promise.reject(new Error("jon disabled"));
-    const [mangaResult, jonResult] = await Promise.allSettled([mangaPromise, jonPromise]);
-    if (mangaResult.status === "rejected" && jonResult.status === "rejected") {
-      if (!mangaEnabledOf(req) && !jonEnabledOf(req)) {
+    const kamiPromise = kamiEnabledOf(req)
+      ? providers.kamiSearch(q)
+      : Promise.reject(new Error("kami disabled"));
+    const orangePromise = orangeEnabledOf(req)
+      ? providers.orangeSearch(q)
+      : Promise.reject(new Error("orange disabled"));
+    const oxePromise = oxeEnabledOf(req)
+      ? providers.oxeSearch(q)
+      : Promise.reject(new Error("oxe disabled"));
+    const kitsunePromise = kitsuneEnabledOf(req)
+      ? providers.kitsuneSearch(q)
+      : Promise.reject(new Error("kitsune disabled"));
+    const flixPromise = flixEnabledOf(req)
+      ? providers.flixSearch(q)
+      : Promise.reject(new Error("flix disabled"));
+    const [mangaResult, jonResult, kamiResult, orangeResult, oxeResult, kitsuneResult, flixResult] = await Promise.allSettled([
+      mangaPromise, jonPromise, kamiPromise, orangePromise, oxePromise, kitsunePromise, flixPromise,
+    ]);
+    if (
+      mangaResult.status === "rejected" &&
+      jonResult.status === "rejected" &&
+      kamiResult.status === "rejected" &&
+      orangeResult.status === "rejected" &&
+      oxeResult.status === "rejected" &&
+      kitsuneResult.status === "rejected" &&
+      flixResult.status === "rejected"
+    ) {
+      if (!mangaEnabledOf(req) && !jonEnabledOf(req) && !kamiEnabledOf(req) && !orangeEnabledOf(req) && !oxeEnabledOf(req) && !kitsuneEnabledOf(req) && !flixEnabledOf(req)) {
         metadataCacheHeader(res, false);
         res.json({ success: true, items: [], degraded: true });
         return;
@@ -586,17 +740,36 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     }
     const mangaItems = mangaResult.status === "fulfilled" ? mangaResult.value.items : [];
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
+    const kamiItems = kamiResult.status === "fulfilled" ? kamiResult.value.items : [];
+    const orangeItems = orangeResult.status === "fulfilled" ? orangeResult.value.items : [];
+    const oxeItems = oxeResult.status === "fulfilled" ? oxeResult.value.items : [];
+    const kitsuneItems = kitsuneResult.status === "fulfilled" ? kitsuneResult.value.items : [];
+    const flixItems = flixResult.status === "fulfilled" ? flixResult.value.items : [];
     const localItems = library.search(q, "manga");
     const stale =
       (mangaResult.status === "fulfilled" && mangaResult.value.stale) ||
-      (jonResult.status === "fulfilled" && jonResult.value.stale);
+      (jonResult.status === "fulfilled" && jonResult.value.stale) ||
+      (kamiResult.status === "fulfilled" && kamiResult.value.stale) ||
+      (orangeResult.status === "fulfilled" && orangeResult.value.stale) ||
+      (oxeResult.status === "fulfilled" && oxeResult.value.stale) ||
+      (kitsuneResult.status === "fulfilled" && kitsuneResult.value.stale) ||
+      (flixResult.status === "fulfilled" && flixResult.value.stale);
     const degraded =
       (mangaEnabledOf(req) && mangaResult.status === "rejected") ||
-      (jonEnabledOf(req) && jonResult.status === "rejected");
+      (jonEnabledOf(req) && jonResult.status === "rejected") ||
+      (kamiEnabledOf(req) && kamiResult.status === "rejected") ||
+      (orangeEnabledOf(req) && orangeResult.status === "rejected") ||
+      (oxeEnabledOf(req) && oxeResult.status === "rejected") ||
+      (kitsuneEnabledOf(req) && kitsuneResult.status === "rejected") ||
+      (flixEnabledOf(req) && flixResult.status === "rejected");
     metadataCacheHeader(res, stale);
     res.json({
       success: true,
-      items: mergeProviderItems(localItems, mergeProviderItems(mangaItems, jonItems, 60), 60),
+      items: mergeProviderItems(
+        localItems,
+        mergeProviderItems(mangaItems, mergeProviderItems(flixItems, mergeProviderItems(kamiItems, mergeProviderItems(orangeItems, mergeProviderItems(oxeItems, mergeProviderItems(kitsuneItems, jonItems, 60), 60), 60), 60), 60), 60),
+        60,
+      ),
       ...(stale ? { stale: true } : {}),
       ...(degraded ? { degraded: true } : {}),
     });
@@ -618,6 +791,16 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
           ? await providers.getJonSeries(String(id).slice(4))
           : provider === "mangalivre"
             ? await providers.getMangaSeries(String(id).slice(6))
+            : provider === "kamisama"
+              ? await providers.getKamiSeries(String(id).slice(5))
+              : provider === "orangemanga"
+                ? await providers.getOrangeSeries(String(id).slice(7))
+                : provider === "oxe"
+                  ? await providers.getOxeSeries(String(id).slice(4))
+                  : provider === "kitsune"
+                    ? await providers.getKitsuneSeries(String(id).slice(8))
+                    : provider === "mangaflix"
+                      ? await providers.getFlixSeries(String(id).slice(5))
             : await service.getSeries(id as number);
       metadataCacheHeader(res, stale);
       res.json({ success: true, series, ...(stale ? { stale: true } : {}) });
@@ -638,9 +821,21 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     if (provider === "jon") {
       return { chapter: await providers.getJonChapter(Number(String(chapterId).slice(4))), fallback: false };
     }
-    if (provider === "mangalivre") {
+    if (provider === "mangalivre" || provider === "kamisama" || provider === "orangemanga" || provider === "oxe" || provider === "kitsune" || provider === "mangaflix") {
       const [, slug, chapterSlug] = String(chapterId).split(":");
-      return { chapter: await providers.getMangaChapter(slug, chapterSlug), fallback: false };
+      const chapter =
+        provider === "kamisama"
+          ? await providers.getKamiChapter(slug, chapterSlug)
+          : provider === "orangemanga"
+            ? await providers.getOrangeChapter(slug, chapterSlug)
+            : provider === "oxe"
+              ? await providers.getOxeChapter(slug, chapterSlug)
+              : provider === "kitsune"
+                ? await providers.getKitsuneChapter(slug, chapterSlug)
+                : provider === "mangaflix"
+                  ? await providers.getFlixChapter(slug, chapterSlug)
+            : await providers.getMangaChapter(slug, chapterSlug);
+      return { chapter, fallback: false };
     }
     try {
       return { chapter: await service.getChapter(chapterId as number), fallback: false };

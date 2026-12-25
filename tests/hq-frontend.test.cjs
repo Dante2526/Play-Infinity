@@ -131,8 +131,8 @@ test('leitor: vertical, preload 3, zoom 1-3x, observer, teclado, anterior/próxi
   assert.match(page, /new IntersectionObserver/, 'página atual via IntersectionObserver');
   assert.match(page, /currentPage \+ 3/, 'preload das próximas 3');
   assert.match(page, /Math\.min\(3, Math\.max\(1, value\)\)/, 'zoom limitado 1-3x');
-  assert.match(page, /onDoubleClick/, 'zoom toque duplo/clique duplo');
-  assert.match(page, /event\.touches\.length === 2/, 'zoom pinça');
+  assert.match(page, /now - last\.at < 320/, 'zoom toque duplo/clique duplo via handleTap');
+  assert.match(page, /event\.touches\.length !== 2/, 'zoom pinça');
   assert.match(page, /"PageDown"/, 'TV/teclado rola leitor');
   assert.match(page, /event\.key === "Escape"/, 'Esc fecha');
   assert.match(page, /previousChapterId/);
@@ -222,4 +222,81 @@ test('continuar lendo: card contido no mobile, capítulo quebra sem cortar', () 
   assert.doesNotMatch(page, /block truncate text-xs text-neutral-400">\s*\{entry\.chapterName\}/, 'sem truncate cortando capítulo');
   assert.match(page, /mt-2 block h-1\.5 w-full overflow-hidden/, 'progresso dentro do card');
   assert.match(page, /grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3/, 'lista de capítulos irmã contida');
+});
+
+test('continuar lendo: remover item e limpar histórico só da seção/perfil', async () => {
+  const progress = await loadProgress();
+  const storage = fakeStorage();
+  const mk = (seriesId, updatedAt) => progress.upsertHqProgress(storage, 'u', 'p', {
+    seriesId, seriesName: seriesId, chapterId: `${seriesId}-c1`, chapterName: 'C1',
+    page: 1, pageCount: 10, updatedAt, completed: false,
+  });
+  mk('hq-1', 1); mk('manga:um', 2); mk('hq-2', 3);
+  progress.upsertHqProgress(storage, 'u', 'outro', {
+    seriesId: 'hq-1', seriesName: 'hq-1', chapterId: 'c', chapterName: 'C1',
+    page: 1, pageCount: 10, updatedAt: 1, completed: false,
+  });
+  let store = progress.removeHqProgress(storage, 'u', 'p', 'hq-1');
+  assert.deepEqual(Object.keys(store).sort(), ['hq-2', 'manga:um'], 'remove só o item');
+  store = progress.clearHqProgress(storage, 'u', 'p', (e) => !e.seriesId.startsWith('manga:'));
+  assert.deepEqual(Object.keys(store), ['manga:um'], 'limpar quadrinhos não toca mangás');
+  assert.ok(progress.readHqProgress(storage, 'u', 'outro')['hq-1'], 'outro perfil intacto');
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /Limpar histórico/, 'botão limpar histórico');
+  assert.match(page, /Remover \$\{entry\.seriesName\} do Continuar lendo/, 'remover por item');
+  assert.match(page, /<ConfirmModal/, 'confirmação antes de apagar');
+  assert.match(page, /sectionOfId\(entry\.seriesId\) === section/, 'limpeza escopada na seção');
+});
+
+test('spinner só no item clicado (continuar lendo e capítulos)', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /openingChapterId, setOpeningChapterId\] = useState<string \| null>\(null\)/);
+  assert.match(page, /setOpeningChapterId\(String\(chapterId\)\)/, 'guarda o id clicado');
+  assert.match(page, /openingChapterId === String\(entry\.chapterId\) \? <Loader2/, 'spinner só no card clicado');
+  assert.match(page, /openingChapterId === String\(chapter\.id\) \? <Loader2/, 'spinner só no capítulo clicado');
+  assert.doesNotMatch(page, /\{openingChapter \? <Loader2/, 'booleano global não acende todos');
+});
+
+test('leitor horizontal: folha, swipe, bordas, teclado e modo persistente', async () => {
+  const progress = await loadProgress();
+  const storage = fakeStorage();
+  assert.equal(progress.readHqReaderMode(storage, 'u', 'p'), 'vertical', 'padrão vertical');
+  progress.writeHqReaderMode(storage, 'u', 'p', 'horizontal');
+  assert.equal(progress.readHqReaderMode(storage, 'u', 'p'), 'horizontal');
+  assert.equal(progress.readHqReaderMode(storage, 'u', 'outro'), 'vertical', 'modo por perfil');
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /aria-label="Leitura horizontal, virando a folha"/);
+  assert.match(page, /aria-pressed=\{mode === "horizontal"\}/);
+  assert.match(page, /writeHqReaderMode\(window\.localStorage, session\.uid, session\.profileId, next\)/, 'escolha persistente');
+  assert.match(page, /pi-hq-page-next/, 'transição de folha pra frente');
+  assert.match(page, /pi-hq-page-prev/, 'transição de folha pra trás');
+  assert.match(page, /onPointerMove/, 'swipe acompanha o dedo');
+  assert.match(page, /Math\.abs\(dx\) > 56/, 'limiar do swipe');
+  assert.match(page, /aria-label="Próxima página"/, 'borda/botão próxima página');
+  assert.match(page, /modeRef\.current === "horizontal" && zoomRef\.current <= 1/, 'setas viram folha no horizontal');
+  assert.match(page, /currentPage - 1, currentPage \+ 1, currentPage \+ 2/, 'preload dos dois lados');
+  const css = read('src/index.css');
+  assert.match(css, /@keyframes pi-hq-page-next/);
+  assert.match(css, /prefers-reduced-motion: reduce\) \{\s*\.pi-hq-page-next, \.pi-hq-page-prev \{ animation: none; \}/, 'movimento reduzido desliga a folha');
+});
+
+test('pinça dois dedos: listener não passivo nos dois modos', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /root\.addEventListener\("touchmove", onTouchMove, \{ passive: false \}\)/, 'touchmove não passivo');
+  assert.match(page, /event\.touches\.length !== 2 \|\| !pinchRef\.current/, 'pinça só com dois dedos');
+  assert.match(page, /pinch\.zoom \* \(distance\(event\.touches\) \/ pinch\.distance\)/, 'zoom pela razão da pinça');
+  assert.match(page, /root\.scrollLeft = \(pinch\.scrollLeft \+ pinch\.centerX\) \* ratio - pinch\.centerX/, 'foco da pinça mantido');
+  assert.match(page, /gesturestart/, 'Safari não rouba o gesto');
+  assert.doesNotMatch(page, /pinch-zoom/, 'browser não dá zoom na página inteira');
+});
+
+test('imersivo: status bar some lendo, controles voltam no toque', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  assert.match(page, /import \{ StatusBar \} from "\.\.\/utils\/statusBar"/);
+  assert.match(page, /Capacitor\.isNativePlatform\(\)\) \{\s*void StatusBar\.hide\(\)/, 'app instalado esconde status bar ao ler');
+  assert.match(page, /StatusBar\.show\(\)/, 'status bar volta ao fechar');
+  assert.match(page, /navigationUI: "hide"/, 'web fullscreen esconde UI do navegador');
+  assert.doesNotMatch(page, /hidden rounded-full bg-white\/10 p-2\.5[^"]*sm:block/, 'botão tela cheia visível no celular');
+  assert.match(page, /setControlsVisible\(false\), 3500/, 'controles somem sozinhos');
+  assert.match(page, /Toque simples: controles somem\/voltam/, 'toque traz controles de volta');
 });

@@ -18,24 +18,35 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Rows3,
   Search,
+  Trash2,
+  Columns3,
   X,
 } from "lucide-react";
 import { onAuthStateChanged } from "firebase/auth";
+import { Capacitor } from "@capacitor/core";
+import { StatusBar } from "../utils/statusBar";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { auth } from "../services/firebase";
 import { usePlusFeatureGate } from "../components/PlusDownloadGate";
 import { startTrial } from "../hooks/useSubscription";
 import {
+  clearHqProgress,
   listHqContinueReading,
   readHqProgress,
+  readHqReaderMode,
+  removeHqProgress,
   upsertHqProgress,
+  writeHqReaderMode,
+  type HqReaderMode,
   type HqProgressEntry,
   type HqProgressStore,
 } from "../services/hqProgress";
 
 type HqId = string | number;
 /** Fonte do item: HQ Now (quadrinhos) ou Jon/MangaLivre (mangás). */
-type HqProvider = "hqnow" | "jon" | "mangalivre" | "local";
+type HqProvider = "hqnow" | "jon" | "mangalivre" | "kamisama" | "orangemanga" | "oxe" | "kitsune" | "mangaflix" | "local";
 type HqKind = "comics" | "manga";
 /** Seção da vitrine: Quadrinhos | Mangás. */
 type HqSection = HqKind;
@@ -276,9 +287,9 @@ function dedupeItems(items: HqItem[]): HqItem[] {
 /** Mangá pelo contrato (kind/provider) ou pelo prefixo do id string. */
 function isMangaRef(ref: { id?: HqId; provider?: HqProvider; kind?: HqKind } | null | undefined): boolean {
   if (!ref) return false;
-  if (ref.kind === "manga" || ref.provider === "mangalivre") return true;
+  if (ref.kind === "manga" || ref.provider === "mangalivre" || ref.provider === "kamisama" || ref.provider === "orangemanga" || ref.provider === "oxe" || ref.provider === "kitsune" || ref.provider === "mangaflix") return true;
   const id = String(ref.id ?? "");
-  return id.startsWith("jon:") || id.startsWith("manga:") || id.startsWith("local:manga:");
+  return id.startsWith("jon:") || id.startsWith("manga:") || id.startsWith("kami:") || id.startsWith("orange:") || id.startsWith("oxe:") || id.startsWith("kitsune:") || id.startsWith("flix:") || id.startsWith("local:manga:");
 }
 
 function sectionOfId(id: HqId): HqSection {
@@ -320,6 +331,33 @@ function ErrorBox({ message, onRetry }: { message: string; onRetry: () => void }
   );
 }
 
+/** Capa com placeholder honesto: sem URL ou erro de carga nunca
+ *  vira imagem quebrada (card, detalhe e continuar lendo). */
+function CoverImage({ src, alt, className, iconClassName, priority = false }: {
+  src?: string; alt: string; className?: string; iconClassName?: string; priority?: boolean;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (!src || failedSrc === src) {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-purple-950 to-neutral-900 text-purple-300">
+        <BookOpen className={iconClassName || "h-10 w-10"} />
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading={priority ? "eager" : "lazy"}
+      fetchPriority={priority ? "high" : "low"}
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setFailedSrc(src)}
+      className={className || "h-full w-full object-cover"}
+    />
+  );
+}
+
 const ComicCard = React.memo(function ComicCard({
   item,
   onOpen,
@@ -338,21 +376,12 @@ const ComicCard = React.memo(function ComicCard({
       aria-label={`${item.name}${unavailable ? " — indisponível para leitura" : ""}`}
     >
       <div className="relative aspect-[2/3] overflow-hidden rounded-2xl border border-white/10 bg-neutral-900 shadow-lg">
-        {item.coverUrl ? (
-          <img
-            src={item.coverUrl}
-            alt={`Capa de ${item.name}`}
-            loading={priority ? "eager" : "lazy"}
-            fetchPriority={priority ? "high" : "low"}
-            decoding="async"
-            referrerPolicy="no-referrer"
-            className={`h-full w-full object-cover transition duration-300 motion-reduce:transition-none group-hover:scale-[1.03] ${unavailable ? "opacity-55 grayscale" : ""}`}
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-purple-950 to-neutral-900 text-purple-300">
-            <BookOpen className="h-10 w-10" />
-          </div>
-        )}
+        <CoverImage
+          src={item.coverUrl}
+          alt={`Capa de ${item.name}`}
+          priority={priority}
+          className={`h-full w-full object-cover transition duration-300 motion-reduce:transition-none group-hover:scale-[1.03] ${unavailable ? "opacity-55 grayscale" : ""}`}
+        />
         {unavailable ? (
           <span className="absolute left-2 top-2 rounded-full bg-black/85 px-2 py-1 text-[10px] font-black uppercase tracking-wide text-amber-200">
             Indisponível
@@ -427,6 +456,17 @@ function Reader({
   const [zoom, setZoom] = useState(1);
   const [pageErrors, setPageErrors] = useState<Record<number, number>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [mode, setMode] = useState<HqReaderMode>(() => {
+    try {
+      return readHqReaderMode(window.localStorage, session.uid, session.profileId);
+    } catch {
+      return "vertical";
+    }
+  });
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [turnDirection, setTurnDirection] = useState<1 | -1>(1);
+  const [turnSeq, setTurnSeq] = useState(0);
+  const [dragX, setDragX] = useState(0);
 
   useEffect(() => {
     if (!session.accessUntil) return;
@@ -438,16 +478,64 @@ function Reader({
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Array<HTMLElement | null>>([]);
-  const pinchRef = useRef<{ distance: number; zoom: number } | null>(null);
+  const pinchRef = useRef<{
+    distance: number;
+    zoom: number;
+    centerX: number;
+    centerY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
   const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
+  const singleTapTimerRef = useRef<number | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const swipeRef = useRef<{ x: number; y: number; at: number; pointerId: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
+  const controlsTimerRef = useRef<number | null>(null);
   const initialScrollDoneRef = useRef(false);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
 
   const clampZoom = useCallback((value: number) => Math.min(3, Math.max(1, value)), []);
+
+  const showControls = useCallback(() => {
+    setControlsVisible(true);
+    if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+    controlsTimerRef.current = window.setTimeout(() => setControlsVisible(false), 3500);
+  }, []);
+
+  useEffect(() => {
+    showControls();
+    return () => {
+      if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+    };
+  }, [showControls, session.ticket.chapter.id]);
+
+  useEffect(() => {
+    if (openingChapter) showControls();
+  }, [openingChapter, showControls]);
+
+  const changeMode = useCallback((next: HqReaderMode) => {
+    setMode(next);
+    setDragX(0);
+    showControls();
+    try {
+      writeHqReaderMode(window.localStorage, session.uid, session.profileId, next);
+    } catch {
+      // Sem storage, o modo vale só nesta leitura.
+    }
+  }, [session.profileId, session.uid, showControls]);
 
   useEffect(() => {
     setCurrentPage(Math.min(Math.max(0, session.initialPage), Math.max(0, pageCount - 1)));
     setZoom(1);
     setPageErrors({});
+    setDragX(0);
     pageRefs.current = [];
     initialScrollDoneRef.current = false;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -458,14 +546,30 @@ function Reader({
     overlayRef.current?.focus({ preventScroll: true });
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const onFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFullscreen = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+      showControls();
+    };
     document.addEventListener("fullscreenchange", onFullscreen);
+    // App instalado: status bar some durante toda a leitura (plugin
+    // nativo já usado pelo player de vídeo) e volta ao fechar. O
+    // reforço periódico cobre a barra transitória que fica "presa"
+    // depois de puxar as notificações.
+    let enforceTimer: number | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void StatusBar.hide().catch(() => undefined);
+      enforceTimer = window.setInterval(() => {
+        void StatusBar.hide().catch(() => undefined);
+      }, 2500);
+    }
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("fullscreenchange", onFullscreen);
+      if (enforceTimer) window.clearInterval(enforceTimer);
+      if (Capacitor.isNativePlatform()) void StatusBar.show().catch(() => undefined);
       if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     };
-  }, []);
+  }, [showControls]);
 
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
@@ -474,15 +578,21 @@ function Reader({
   }, [currentPage, pageCount]);
 
   useEffect(() => {
-    // Pré-carrega as próximas 3 páginas sem travar a página atual.
-    for (let index = currentPage + 1; index <= Math.min(pageCount - 1, currentPage + 3); index += 1) {
+    // Pré-carrega vizinhas sem travar a página atual: vertical olha
+    // pra frente, horizontal pros dois lados da folha.
+    const indexes = mode === "horizontal"
+      ? [currentPage - 1, currentPage + 1, currentPage + 2]
+      : [currentPage + 1, currentPage + 2, currentPage + 3];
+    for (const index of indexes) {
+      if (index < 0 || index > pageCount - 1 || !pages[index]) continue;
       const image = new Image();
       image.referrerPolicy = "no-referrer";
       image.src = pages[index];
     }
-  }, [currentPage, pageCount, pages]);
+  }, [currentPage, mode, pageCount, pages]);
 
   useEffect(() => {
+    if (mode !== "vertical") return;
     const root = scrollRef.current;
     if (!root || pageCount === 0) return;
     const observer = new IntersectionObserver(
@@ -498,25 +608,56 @@ function Reader({
     );
     pageRefs.current.forEach((node) => node && observer.observe(node));
     return () => observer.disconnect();
-  }, [pageCount, session.ticket.chapter.id]);
+  }, [mode, pageCount, session.ticket.chapter.id]);
 
   useEffect(() => {
-    if (initialScrollDoneRef.current || session.initialPage <= 0) return;
+    if (mode !== "vertical" || initialScrollDoneRef.current || session.initialPage <= 0) return;
     initialScrollDoneRef.current = true;
     const timer = window.setTimeout(() => {
       pageRefs.current[session.initialPage]?.scrollIntoView({ block: "start" });
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [session.initialPage]);
+  }, [mode, session.initialPage]);
+
+  // Trocar pra vertical no meio do capítulo cai na mesma página.
+  const previousModeRef = useRef(mode);
+  useEffect(() => {
+    if (previousModeRef.current === mode) return;
+    previousModeRef.current = mode;
+    setZoom(1);
+    setDragX(0);
+    if (mode === "vertical") {
+      const timer = window.setTimeout(() => {
+        pageRefs.current[currentPageRef.current]?.scrollIntoView({ block: "start" });
+      }, 60);
+      return () => window.clearTimeout(timer);
+    }
+    scrollRef.current?.scrollTo({ top: 0, left: 0 });
+  }, [mode]);
+
+  const goToPage = useCallback((next: number) => {
+    const clamped = Math.min(Math.max(0, next), Math.max(0, pageCount - 1));
+    if (clamped === currentPageRef.current) return;
+    setTurnDirection(clamped > currentPageRef.current ? 1 : -1);
+    setTurnSeq((value) => value + 1);
+    setCurrentPage(clamped);
+    setDragX(0);
+    scrollRef.current?.scrollTo({ top: 0, left: 0 });
+  }, [pageCount]);
 
   const scrollByScreen = useCallback((direction: 1 | -1) => {
+    if (modeRef.current === "horizontal" && zoomRef.current <= 1) {
+      goToPage(currentPageRef.current + direction);
+      return;
+    }
     const root = scrollRef.current;
     if (!root) return;
     root.scrollBy({ top: direction * root.clientHeight * 0.85, behavior: "smooth" });
-  }, []);
+  }, [goToPage]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      showControls();
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
@@ -534,21 +675,162 @@ function Reader({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clampZoom, onClose, scrollByScreen]);
+  }, [clampZoom, onClose, scrollByScreen, showControls]);
 
   const toggleFullscreen = async () => {
+    showControls();
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await overlayRef.current?.requestFullscreen();
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        const elem = overlayRef.current as (HTMLDivElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        }) | null;
+        if (!elem) return;
+        try {
+          await elem.requestFullscreen({ navigationUI: "hide" } as FullscreenOptions);
+        } catch {
+          if (elem.requestFullscreen) await elem.requestFullscreen();
+          else await elem.webkitRequestFullscreen?.();
+        }
+      }
+      if (Capacitor.isNativePlatform()) void StatusBar.hide().catch(() => undefined);
     } catch {
       // Alguns navegadores/TVs não liberam tela cheia; a leitura continua.
     }
   };
 
-  const touchDistance = (touches: React.TouchList) => {
-    const [a, b] = [touches[0], touches[1]];
-    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  // Pinça de verdade: listener nativo NÃO passivo. O onTouchMove do
+  // React é passivo no Chrome e o scroll nativo roubava o gesto de
+  // dois dedos antes do zoom aplicar — era o "pinch não funciona".
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+    const distance = (touches: TouchList) =>
+      Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 2) return;
+      event.preventDefault();
+      const rect = root.getBoundingClientRect();
+      pinchRef.current = {
+        distance: Math.max(1, distance(event.touches)),
+        zoom: zoomRef.current,
+        centerX: (event.touches[0].clientX + event.touches[1].clientX) / 2 - rect.left,
+        centerY: (event.touches[0].clientY + event.touches[1].clientY) / 2 - rect.top,
+        scrollLeft: root.scrollLeft,
+        scrollTop: root.scrollTop,
+      };
+      swipeRef.current = null;
+      setDragX(0);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      if (event.touches.length !== 2 || !pinchRef.current) return;
+      event.preventDefault();
+      const pinch = pinchRef.current;
+      const nextZoom = clampZoom(pinch.zoom * (distance(event.touches) / pinch.distance));
+      setZoom(nextZoom);
+      const ratio = nextZoom / Math.max(0.01, pinch.zoom);
+      window.requestAnimationFrame(() => {
+        root.scrollLeft = (pinch.scrollLeft + pinch.centerX) * ratio - pinch.centerX;
+        root.scrollTop = (pinch.scrollTop + pinch.centerY) * ratio - pinch.centerY;
+      });
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      if (event.touches.length < 2) pinchRef.current = null;
+    };
+    const onGesture = (event: Event) => event.preventDefault();
+    root.addEventListener("touchstart", onTouchStart, { passive: false });
+    root.addEventListener("touchmove", onTouchMove, { passive: false });
+    root.addEventListener("touchend", onTouchEnd);
+    root.addEventListener("touchcancel", onTouchEnd);
+    root.addEventListener("gesturestart", onGesture);
+    root.addEventListener("gesturechange", onGesture);
+    return () => {
+      root.removeEventListener("touchstart", onTouchStart);
+      root.removeEventListener("touchmove", onTouchMove);
+      root.removeEventListener("touchend", onTouchEnd);
+      root.removeEventListener("touchcancel", onTouchEnd);
+      root.removeEventListener("gesturestart", onGesture);
+      root.removeEventListener("gesturechange", onGesture);
+    };
+  }, [clampZoom, mode]);
+
+  const handleTap = useCallback((x: number, y: number) => {
+    const now = Date.now();
+    const last = lastTapRef.current;
+    if (last && now - last.at < 320 && Math.hypot(x - last.x, y - last.y) < 40) {
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      lastTapRef.current = null;
+      setZoom((value) => (value > 1 ? 1 : 2));
+      showControls();
+      return;
+    }
+    lastTapRef.current = { at: now, x, y };
+    if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+    singleTapTimerRef.current = window.setTimeout(() => {
+      // Toque simples: controles somem/voltam (status bar segue oculta).
+      setControlsVisible((visible) => {
+        if (!visible) {
+          if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+          controlsTimerRef.current = window.setTimeout(() => setControlsVisible(false), 3500);
+        }
+        return !visible;
+      });
+    }, 280);
+  }, [showControls]);
+
+  const renderPage = (index: number, horizontal: boolean) => {
+    const url = pages[index];
+    if (!url) return null;
+    const retry = pageErrors[index] || 0;
+    const failed = retry < 0;
+    return (
+      <figure
+        key={`${chapter.id}-${index}${horizontal ? `-${turnSeq}` : ""}`}
+        ref={horizontal ? undefined : (node) => { pageRefs.current[index] = node; }}
+        data-page={index}
+        className={`relative shrink-0 bg-neutral-950 ${
+          horizontal
+            ? `pi-hq-leaf mx-auto ${turnSeq > 0 ? (turnDirection === 1 ? "pi-hq-page-next" : "pi-hq-page-prev") : ""} ${zoom <= 1 ? "h-full" : ""}`
+            : "w-full"
+        }`}
+        style={horizontal ? { width: `${zoom * 100}%`, maxWidth: zoom <= 1 ? "920px" : "none" } : undefined}
+        aria-label={`Página ${index + 1} de ${pageCount}`}
+      >
+        {failed ? (
+          <div className={`flex w-full flex-col items-center justify-center gap-3 border-y border-white/10 px-6 text-center ${horizontal && zoom <= 1 ? "h-full" : "aspect-[2/3]"}`}>
+            <AlertCircle className="h-8 w-8 text-amber-300" />
+            <p className="text-sm text-neutral-300">A página {index + 1} não carregou.</p>
+            <button
+              type="button"
+              onClick={() => setPageErrors((current) => ({ ...current, [index]: Math.abs(retry) + 1 }))}
+              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-bold text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+            >
+              <RefreshCw className="h-4 w-4" /> Recarregar página
+            </button>
+          </div>
+        ) : (
+          <img
+            key={retry}
+            src={retry > 0 ? `${url}${url.includes("?") ? "&" : "?"}retry=${retry}` : url}
+            alt={`${chapter.seriesName || "Leitura"}, ${chapterLabel(chapter)}, página ${index + 1}`}
+            loading={horizontal || index <= currentPage + 3 ? "eager" : "lazy"}
+            referrerPolicy="no-referrer"
+            draggable={false}
+            onError={() => setPageErrors((current) => ({ ...current, [index]: -(Math.abs(retry) + 1) }))}
+            className={`block w-full select-none bg-neutral-900 object-contain ${
+              horizontal && zoom <= 1 ? "h-full" : "aspect-[2/3]"
+            }`}
+          />
+        )}
+        <figcaption className="sr-only">Página {index + 1} de {pageCount}</figcaption>
+      </figure>
+    );
   };
+
+  const controlsClass = controlsVisible
+    ? "visible translate-y-0 opacity-100"
+    : "invisible pointer-events-none opacity-0";
 
   return (
     <div
@@ -560,7 +842,7 @@ function Reader({
       className="fixed inset-0 z-[90] flex flex-col bg-black text-white outline-none"
     >
       <header
-        className="z-10 flex items-center gap-2 border-b border-white/10 bg-black/95 px-3 pb-2 sm:px-5"
+        className={`absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-white/10 bg-black/90 px-3 pb-2 backdrop-blur transition duration-300 motion-reduce:transition-none sm:px-5 ${controlsClass} ${controlsVisible ? "" : "-translate-y-3"}`}
         style={{
           paddingTop: "calc(var(--pi-safe-top, 0px) + 0.5rem)",
           paddingLeft: "calc(var(--pi-safe-left, 0px) + 0.75rem)",
@@ -586,17 +868,39 @@ function Reader({
             ) : null}
           </p>
         </div>
+        <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Modo de leitura">
+          <button
+            type="button"
+            aria-pressed={mode === "vertical"}
+            aria-label="Leitura vertical"
+            title="Vertical"
+            onClick={() => changeMode("vertical")}
+            className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-2.5 py-2 text-xs font-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer ${mode === "vertical" ? "bg-orange-600 text-white" : "bg-white/10 hover:bg-white/20"}`}
+          >
+            <Rows3 className="h-4 w-4" /> <span className="hidden lg:inline">Vertical</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === "horizontal"}
+            aria-label="Leitura horizontal, virando a folha"
+            title="Horizontal"
+            onClick={() => changeMode("horizontal")}
+            className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-2.5 py-2 text-xs font-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer ${mode === "horizontal" ? "bg-orange-600 text-white" : "bg-white/10 hover:bg-white/20"}`}
+          >
+            <Columns3 className="h-4 w-4" /> <span className="hidden lg:inline">Horizontal</span>
+          </button>
+        </div>
         <div className="flex shrink-0 items-center gap-1" aria-label="Zoom do leitor">
-          <button type="button" aria-label="Diminuir zoom" onClick={() => setZoom((v) => clampZoom(v - 0.25))} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+          <button type="button" aria-label="Diminuir zoom" onClick={() => { setZoom((v) => clampZoom(v - 0.25)); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             <Minus className="h-4 w-4" />
           </button>
-          <button type="button" aria-label="Voltar zoom para 100%" onClick={() => setZoom(1)} className="min-w-14 rounded-full bg-white/10 px-2 py-2 text-xs font-black hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+          <button type="button" aria-label="Voltar zoom para 100%" onClick={() => { setZoom(1); showControls(); }} className="hidden min-w-14 rounded-full bg-white/10 px-2 py-2 text-xs font-black hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:block">
             {Math.round(zoom * 100)}%
           </button>
-          <button type="button" aria-label="Aumentar zoom" onClick={() => setZoom((v) => clampZoom(v + 0.25))} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+          <button type="button" aria-label="Aumentar zoom" onClick={() => { setZoom((v) => clampZoom(v + 0.25)); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             <Plus className="h-4 w-4" />
           </button>
-          <button type="button" aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"} onClick={() => void toggleFullscreen()} className="hidden rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:block">
+          <button type="button" aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"} onClick={() => void toggleFullscreen()} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
           </button>
           <button type="button" aria-label="Fechar leitor" onClick={onClose} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
@@ -608,108 +912,144 @@ function Reader({
       <div
         ref={scrollRef}
         tabIndex={0}
-        aria-label="Páginas do capítulo. Use as setas ou PageDown para rolar."
-        className="min-h-0 flex-1 overflow-auto overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400"
-        style={{ touchAction: "pan-x pan-y" }}
-        onDoubleClick={() => setZoom((value) => (value > 1 ? 1 : 2))}
-        onTouchStart={(event) => {
-          if (event.touches.length === 2) {
-            pinchRef.current = { distance: touchDistance(event.touches), zoom };
+        aria-label={mode === "horizontal"
+          ? "Página do capítulo. Deslize para o lado, toque nas bordas ou use as setas para virar a folha."
+          : "Páginas do capítulo. Use as setas ou PageDown para rolar."}
+        className={`relative min-h-0 flex-1 overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 ${
+          mode === "horizontal" ? "pi-hq-leaf-stage" : ""
+        } ${mode === "horizontal" && zoom <= 1 ? "overflow-hidden" : "overflow-auto"}`}
+        style={{ touchAction: mode === "horizontal" && zoom <= 1 ? "none" : "pan-x pan-y" }}
+        onPointerDown={(event) => {
+          if (mode !== "horizontal" || zoom > 1 || event.pointerType === "mouse" && event.button !== 0) return;
+          swipeRef.current = { x: event.clientX, y: event.clientY, at: Date.now(), pointerId: event.pointerId };
+        }}
+        onPointerMove={(event) => {
+          const swipe = swipeRef.current;
+          if (!swipe || swipe.pointerId !== event.pointerId) return;
+          const dx = event.clientX - swipe.x;
+          const dy = event.clientY - swipe.y;
+          if (Math.abs(dx) > Math.abs(dy)) setDragX(Math.max(-160, Math.min(160, dx)));
+        }}
+        onPointerUp={(event) => {
+          const swipe = swipeRef.current;
+          swipeRef.current = null;
+          if (!swipe || swipe.pointerId !== event.pointerId) return;
+          const dx = event.clientX - swipe.x;
+          const dy = event.clientY - swipe.y;
+          const elapsed = Math.max(1, Date.now() - swipe.at);
+          setDragX(0);
+          if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4 || Math.abs(dx) > 24 && Math.abs(dx) / elapsed > 0.35 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            suppressClickUntilRef.current = Date.now() + 350;
+            goToPage(currentPageRef.current + (dx < 0 ? 1 : -1));
           }
         }}
-        onTouchMove={(event) => {
-          if (event.touches.length === 2 && pinchRef.current) {
-            const ratio = touchDistance(event.touches) / Math.max(1, pinchRef.current.distance);
-            setZoom(clampZoom(pinchRef.current.zoom * ratio));
+        onPointerCancel={() => { swipeRef.current = null; setDragX(0); }}
+        onClick={(event) => {
+          if (Date.now() < suppressClickUntilRef.current) return;
+          if ((event.target as HTMLElement).closest("button")) return;
+          handleTap(event.clientX, event.clientY);
+        }}
+        onTouchStart={(event) => {
+          if (event.touches.length === 1) {
+            touchStartRef.current = { x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now() };
           }
         }}
         onTouchEnd={(event) => {
-          if (event.touches.length < 2) pinchRef.current = null;
+          // Clique sintético do toque não pode contar o toque de novo.
+          suppressClickUntilRef.current = Date.now() + 350;
           if (event.changedTouches.length !== 1 || event.touches.length !== 0) return;
           const touch = event.changedTouches[0];
-          const now = Date.now();
-          const last = lastTapRef.current;
-          if (last && now - last.at < 320 && Math.hypot(touch.clientX - last.x, touch.clientY - last.y) < 40) {
-            setZoom((value) => (value > 1 ? 1 : 2));
-            lastTapRef.current = null;
-          } else {
-            lastTapRef.current = { at: now, x: touch.clientX, y: touch.clientY };
-          }
+          const start = touchStartRef.current;
+          touchStartRef.current = null;
+          if (start && (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 14 || Date.now() - start.at > 500)) return;
+          if ((event.target as HTMLElement).closest("button")) return;
+          handleTap(touch.clientX, touch.clientY);
         }}
       >
-        <div
-          className="mx-auto flex flex-col items-center"
-          style={{ width: `${zoom * 100}%`, maxWidth: zoom === 1 ? "920px" : "none" }}
-        >
-          {pages.map((url, index) => {
-            const retry = pageErrors[index] || 0;
-            const failed = retry < 0;
-            return (
-              <figure
-                key={`${chapter.id}-${index}`}
-                ref={(node) => { pageRefs.current[index] = node; }}
-                data-page={index}
-                className="relative w-full shrink-0 bg-neutral-950"
-                aria-label={`Página ${index + 1} de ${pageCount}`}
-              >
-                {failed ? (
-                  <div className="flex aspect-[2/3] w-full flex-col items-center justify-center gap-3 border-y border-white/10 px-6 text-center">
-                    <AlertCircle className="h-8 w-8 text-amber-300" />
-                    <p className="text-sm text-neutral-300">A página {index + 1} não carregou.</p>
-                    <button
-                      type="button"
-                      onClick={() => setPageErrors((current) => ({ ...current, [index]: Math.abs(retry) + 1 }))}
-                      className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-bold text-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
-                    >
-                      <RefreshCw className="h-4 w-4" /> Recarregar página
-                    </button>
-                  </div>
-                ) : (
-                  <img
-                    key={retry}
-                    src={retry > 0 ? `${url}${url.includes("?") ? "&" : "?"}retry=${retry}` : url}
-                    alt={`${chapter.seriesName || "Leitura"}, ${chapterLabel(chapter)}, página ${index + 1}`}
-                    loading={index <= currentPage + 3 ? "eager" : "lazy"}
-                    referrerPolicy="no-referrer"
-                    draggable={false}
-                    onError={() => setPageErrors((current) => ({ ...current, [index]: -(Math.abs(retry) + 1) }))}
-                    className="block aspect-[2/3] w-full select-none bg-neutral-900 object-contain"
-                  />
-                )}
-                <figcaption className="sr-only">Página {index + 1} de {pageCount}</figcaption>
-              </figure>
-            );
-          })}
-        </div>
+        {mode === "horizontal" ? (
+          <div
+            className="box-border h-full px-2 pb-[88px] pt-[88px] sm:px-6"
+            style={{ transform: dragX ? `translateX(${dragX}px) rotateY(${dragX / 14}deg)` : undefined }}
+          >
+            {renderPage(currentPage, true)}
+          </div>
+        ) : (
+          <div
+            className="mx-auto flex flex-col items-center pb-[88px] pt-[88px]"
+            style={{ width: `${zoom * 100}%`, maxWidth: zoom === 1 ? "920px" : "none" }}
+          >
+            {pages.map((_, index) => renderPage(index, false))}
+          </div>
+        )}
+        {mode === "horizontal" && zoom <= 1 && (
+          <>
+            <button
+              type="button"
+              aria-label="Página anterior"
+              disabled={currentPage <= 0}
+              onClick={() => { if (Date.now() >= suppressClickUntilRef.current) goToPage(currentPage - 1); }}
+              className="absolute inset-y-0 left-0 z-10 flex w-[18%] items-center justify-start pl-2 opacity-0 transition focus-visible:opacity-100 focus-visible:outline-none disabled:pointer-events-none cursor-pointer"
+            >
+              <span className="rounded-full bg-black/70 p-2"><ChevronLeft className="h-6 w-6" /></span>
+            </button>
+            <button
+              type="button"
+              aria-label="Próxima página"
+              disabled={currentPage >= pageCount - 1}
+              onClick={() => { if (Date.now() >= suppressClickUntilRef.current) goToPage(currentPage + 1); }}
+              className="absolute inset-y-0 right-0 z-10 flex w-[18%] items-center justify-end pr-2 opacity-0 transition focus-visible:opacity-100 focus-visible:outline-none disabled:pointer-events-none cursor-pointer"
+            >
+              <span className="rounded-full bg-black/70 p-2"><ChevronRight className="h-6 w-6" /></span>
+            </button>
+          </>
+        )}
       </div>
 
       <footer
-        className="z-10 flex items-center justify-between gap-2 border-t border-white/10 bg-black/95 px-3 pt-2 sm:px-5"
+        className={`absolute inset-x-0 bottom-0 z-20 border-t border-white/10 bg-black/90 px-3 pt-2 backdrop-blur transition duration-300 motion-reduce:transition-none sm:px-5 ${controlsClass} ${controlsVisible ? "" : "translate-y-3"}`}
         style={{
           paddingBottom: "calc(var(--pi-safe-bottom, 0px) + 0.5rem)",
           paddingLeft: "calc(var(--pi-safe-left, 0px) + 0.75rem)",
           paddingRight: "calc(var(--pi-safe-right, 0px) + 0.75rem)",
         }}
       >
-        <button
-          type="button"
-          disabled={session.ticket.previousChapterId == null || session.ticket.previousChapterId === "" || openingChapter}
-          onClick={() => session.ticket.previousChapterId != null && session.ticket.previousChapterId !== "" && onOpenChapter(session.ticket.previousChapterId)}
-          className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/10 px-3 py-2 text-sm font-bold enabled:hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
-        >
-          <ChevronLeft className="h-5 w-5" /> Anterior
-        </button>
-        <span className="text-xs font-bold text-neutral-400" aria-live="polite">
-          {openingChapter ? "Abrindo capítulo…" : `${pageCount ? currentPage + 1 : 0} / ${pageCount}`}
-        </span>
-        <button
-          type="button"
-          disabled={session.ticket.nextChapterId == null || session.ticket.nextChapterId === "" || openingChapter}
-          onClick={() => session.ticket.nextChapterId != null && session.ticket.nextChapterId !== "" && onOpenChapter(session.ticket.nextChapterId)}
-          className="inline-flex min-h-11 items-center gap-1 rounded-full bg-orange-600 px-3 py-2 text-sm font-bold enabled:hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300 cursor-pointer"
-        >
-          Próximo <ChevronRight className="h-5 w-5" />
-        </button>
+        <div className="mb-2 h-1 w-full overflow-hidden rounded-full bg-white/10" aria-hidden="true">
+          <div
+            className="h-full rounded-full bg-orange-500 transition-[width] duration-300 motion-reduce:transition-none"
+            style={{ width: `${pageCount ? ((currentPage + 1) / pageCount) * 100 : 0}%` }}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            disabled={session.ticket.previousChapterId == null || session.ticket.previousChapterId === "" || openingChapter}
+            onClick={() => session.ticket.previousChapterId != null && session.ticket.previousChapterId !== "" && onOpenChapter(session.ticket.previousChapterId)}
+            className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/10 px-3 py-2 text-sm font-bold enabled:hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+          >
+            <ChevronLeft className="h-5 w-5" /> Anterior
+          </button>
+          <span className="flex items-center gap-1 text-xs font-bold text-neutral-400" aria-live="polite">
+            {mode === "horizontal" && (
+              <button type="button" aria-label="Página anterior" disabled={currentPage <= 0} onClick={() => goToPage(currentPage - 1)} className="rounded-full bg-white/10 p-2 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+            )}
+            {openingChapter ? "Abrindo capítulo…" : `${pageCount ? currentPage + 1 : 0} / ${pageCount}`}
+            {mode === "horizontal" && (
+              <button type="button" aria-label="Próxima página" disabled={currentPage >= pageCount - 1} onClick={() => goToPage(currentPage + 1)} className="rounded-full bg-white/10 p-2 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            )}
+          </span>
+          <button
+            type="button"
+            disabled={session.ticket.nextChapterId == null || session.ticket.nextChapterId === "" || openingChapter}
+            onClick={() => session.ticket.nextChapterId != null && session.ticket.nextChapterId !== "" && onOpenChapter(session.ticket.nextChapterId)}
+            className="inline-flex min-h-11 items-center gap-1 rounded-full bg-orange-600 px-3 py-2 text-sm font-bold enabled:hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300 cursor-pointer"
+          >
+            Próximo <ChevronRight className="h-5 w-5" />
+          </button>
+        </div>
       </footer>
     </div>
   );
@@ -771,7 +1111,11 @@ export function ComicsPage({
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [reader, setReader] = useState<ReaderSession | null>(null);
-  const [openingChapter, setOpeningChapter] = useState(false);
+  const [openingChapterId, setOpeningChapterId] = useState<string | null>(null);
+  const openingChapter = openingChapterId !== null;
+  const [confirmRemove, setConfirmRemove] = useState<
+    { type: "one"; entry: HqProgressEntry } | { type: "all" } | null
+  >(null);
   const [readerNotice, setReaderNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<HqProgressStore>({});
   const [trialStatus, setTrialStatus] = useState<HqTrialStatus | null>(null);
@@ -1134,10 +1478,12 @@ export function ComicsPage({
   }, [isKids]);
 
   const requestChapter = useCallback(async (chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string }) => {
-    if (isKids || openingChapter) return;
+    if (isKids || openingChapterId !== null) return;
     const capturedUid = auth.currentUser?.uid ?? null;
     const capturedProfileId = profileId;
-    setOpeningChapter(true);
+    // Spinner só no item clicado: guarda o id, não um booleano global
+    // (o booleano acendia o spinner em todos os cards/capítulos).
+    setOpeningChapterId(String(chapterId));
     setReaderNotice(null);
     try {
       const user = auth.currentUser;
@@ -1215,9 +1561,9 @@ export function ComicsPage({
         setReaderNotice(error instanceof Error ? error.message : "Não consegui abrir este capítulo agora.");
       }
     } finally {
-      setOpeningChapter(false);
+      setOpeningChapterId(null);
     }
-  }, [isKids, loadTrialStatus, openOffer, openingChapter, profileId]);
+  }, [isKids, loadTrialStatus, openOffer, openingChapterId, profileId]);
 
   const openChapter = useCallback((chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string }) => {
     if (isKids) return;
@@ -1279,6 +1625,25 @@ export function ComicsPage({
     () => listHqContinueReading(progress).filter((entry) => sectionOfId(entry.seriesId) === section),
     [progress, section],
   );
+
+  const applyConfirmRemove = useCallback(() => {
+    if (!confirmRemove) return;
+    try {
+      setProgress(
+        confirmRemove.type === "one"
+          ? removeHqProgress(window.localStorage, uid, profileId, confirmRemove.entry.seriesId)
+          : clearHqProgress(
+              window.localStorage,
+              uid,
+              profileId,
+              (entry) => sectionOfId(entry.seriesId) === section,
+            ),
+      );
+    } catch {
+      // Sem storage, nada a remover neste aparelho.
+    }
+    setConfirmRemove(null);
+  }, [confirmRemove, profileId, section, uid]);
   const publisherState = publisherStates[activeTab];
   const activePublisher: HqPublisher = {
     id: PUBLISHER_IDS[activeTab],
@@ -1387,11 +1752,7 @@ export function ComicsPage({
             <div className="flex flex-col gap-6 sm:flex-row sm:gap-8">
               <div className="mx-auto w-44 shrink-0 sm:mx-0 sm:w-56">
                 <div className="aspect-[2/3] overflow-hidden rounded-3xl border border-white/10 bg-neutral-900 shadow-2xl">
-                  {selectedSeries.coverUrl ? (
-                    <img src={selectedSeries.coverUrl} alt={`Capa de ${selectedSeries.name}`} referrerPolicy="no-referrer" className="h-full w-full object-cover" />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-purple-300"><BookOpen className="h-14 w-14" /></div>
-                  )}
+                  <CoverImage src={selectedSeries.coverUrl} alt={`Capa de ${selectedSeries.name}`} iconClassName="h-14 w-14" priority />
                 </div>
               </div>
               <div className="min-w-0 flex-1 text-center sm:text-left">
@@ -1457,7 +1818,7 @@ export function ComicsPage({
                             : "Indisponível"}
                         </span>
                       </span>
-                      {openingChapter && readable ? <Loader2 className="h-5 w-5 animate-spin text-orange-400" /> : <ChevronRight className="h-5 w-5 shrink-0 text-neutral-500" />}
+                      {openingChapterId === String(chapter.id) ? <Loader2 className="h-5 w-5 animate-spin text-orange-400" /> : <ChevronRight className="h-5 w-5 shrink-0 text-neutral-500" />}
                     </button>
                   );
                 })}
@@ -1567,40 +1928,60 @@ export function ComicsPage({
               <>
                 {continueReading.length > 0 && (
                   <section aria-label="Continuar lendo" className="mt-9">
-                    <h2 className="mb-4 text-xl font-black sm:text-2xl">Continuar lendo</h2>
+                    <div className="mb-4 flex items-center justify-between gap-3">
+                      <h2 className="text-xl font-black sm:text-2xl">Continuar lendo</h2>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemove({ type: "all" })}
+                        className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full bg-white/5 px-3.5 py-2 text-xs font-bold text-neutral-300 transition hover:bg-red-500/15 hover:text-red-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-4 w-4" /> Limpar histórico
+                      </button>
+                    </div>
                     <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {continueReading.map((entry) => (
-                        <button
+                        <div
                           key={entry.seriesId}
-                          type="button"
-                          disabled={openingChapter}
-                          onClick={() => openChapter(entry.chapterId, entry.coverUrl, { seriesId: entry.seriesId, seriesName: entry.seriesName })}
-                          className="flex min-h-24 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-3xl border border-white/10 bg-white/5 p-3 text-left transition hover:border-orange-500/50 hover:bg-white/10 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:gap-4"
+                          className="relative flex min-h-24 w-full min-w-0 max-w-full items-stretch overflow-hidden rounded-3xl border border-white/10 bg-white/5 transition hover:border-orange-500/50 hover:bg-white/10"
                         >
-                          <span className="h-20 w-14 shrink-0 overflow-hidden rounded-xl bg-neutral-900">
-                            {entry.coverUrl ? (
-                              <img src={entry.coverUrl} alt="" referrerPolicy="no-referrer" className="h-full w-full object-cover" />
-                            ) : (
-                              <span className="flex h-full items-center justify-center text-purple-300"><BookOpen className="h-6 w-6" /></span>
-                            )}
-                          </span>
-                          <span className="min-w-0 flex-1 overflow-hidden">
-                            <span className="block break-words text-sm font-black leading-snug text-white [overflow-wrap:anywhere]">{entry.seriesName}</span>
-                            <span className="mt-1 block break-words text-xs leading-snug text-neutral-400 [overflow-wrap:anywhere]">
-                              {entry.chapterName}
+                          <button
+                            type="button"
+                            disabled={openingChapter}
+                            onClick={() => openChapter(entry.chapterId, entry.coverUrl, { seriesId: entry.seriesId, seriesName: entry.seriesName })}
+                            className="flex min-w-0 flex-1 items-center gap-3 p-3 text-left disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 cursor-pointer sm:gap-4"
+                            aria-label={`Continuar ${entry.seriesName}, ${entry.chapterName}, página ${entry.page + 1} de ${entry.pageCount}`}
+                          >
+                            <span className="h-20 w-14 shrink-0 overflow-hidden rounded-xl bg-neutral-900">
+                              <CoverImage src={entry.coverUrl} alt="" iconClassName="h-6 w-6" />
                             </span>
-                            <span className="mt-0.5 block text-xs text-neutral-500">
-                              Página {entry.page + 1} de {entry.pageCount}
+                            <span className="min-w-0 flex-1 overflow-hidden">
+                              <span className="block break-words text-sm font-black leading-snug text-white [overflow-wrap:anywhere]">{entry.seriesName}</span>
+                              <span className="mt-1 block break-words text-xs leading-snug text-neutral-400 [overflow-wrap:anywhere]">
+                                {entry.chapterName}
+                              </span>
+                              <span className="mt-0.5 block text-xs text-neutral-500">
+                                Página {entry.page + 1} de {entry.pageCount}
+                              </span>
+                              <span className="mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                                <span
+                                  className="block h-full rounded-full bg-orange-500"
+                                  style={{ width: `${Math.min(100, Math.max(2, ((entry.page + 1) / entry.pageCount) * 100))}%` }}
+                                />
+                              </span>
                             </span>
-                            <span className="mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                              <span
-                                className="block h-full rounded-full bg-orange-500"
-                                style={{ width: `${Math.min(100, Math.max(2, ((entry.page + 1) / entry.pageCount) * 100))}%` }}
-                              />
-                            </span>
-                          </span>
-                          {openingChapter ? <Loader2 className="h-5 w-5 shrink-0 animate-spin text-orange-400" /> : <ChevronRight className="h-5 w-5 shrink-0 text-neutral-500" />}
-                        </button>
+                            {openingChapterId === String(entry.chapterId) ? <Loader2 className="h-5 w-5 shrink-0 animate-spin text-orange-400" /> : <ChevronRight className="h-5 w-5 shrink-0 text-neutral-500" />}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remover ${entry.seriesName} do Continuar lendo`}
+                            title="Remover do Continuar lendo"
+                            disabled={openingChapterId === String(entry.chapterId)}
+                            onClick={() => setConfirmRemove({ type: "one", entry })}
+                            className="flex w-11 shrink-0 items-start justify-center pt-3 text-neutral-500 transition hover:bg-red-500/15 hover:text-red-200 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 cursor-pointer"
+                          >
+                            <X className="h-5 w-5" />
+                          </button>
+                        </div>
                       ))}
                     </div>
                   </section>
@@ -1757,6 +2138,21 @@ export function ComicsPage({
         )}
       </div>
 
+      <ConfirmModal
+        isOpen={confirmRemove !== null}
+        title={confirmRemove?.type === "all" ? "Limpar histórico de leitura?" : "Remover do Continuar lendo?"}
+        message={confirmRemove?.type === "all"
+          ? `Todo o histórico de ${section === "manga" ? "mangás" : "quadrinhos"} deste perfil sai do Continuar lendo. A outra seção não é tocada.`
+          : confirmRemove?.type === "one"
+            ? `"${confirmRemove.entry.seriesName}" sai do Continuar lendo e perde a página salva neste perfil.`
+            : ""}
+        confirmText={confirmRemove?.type === "all" ? "Limpar histórico" : "Remover"}
+        cancelText="Cancelar"
+        variant="danger"
+        iconType="trash"
+        onConfirm={applyConfirmRemove}
+        onCancel={() => setConfirmRemove(null)}
+      />
       {reader && (
         <Reader
           session={reader}
